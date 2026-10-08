@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-081-m2-http-single-source"
 inherits: project
-tags: [m2, review-fix, reuse, http, class-level]
+tags: [m2, review-fix, reuse, http, class-level, done]
 depends: [shadow-012-mcp-client, shadow-013-hooks-system, shadow-016-lua-stdlib,
   shadow-078-m2-mcp-transport-lifecycle]
 estimate: 1.5d

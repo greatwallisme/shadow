@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-083-m2-mcp-sse-reconnect-bound"
 inherits: project
-tags: [m2, review-fix, mcp, class-level]
+tags: [m2, review-fix, mcp, class-level, done]
 depends: [shadow-078-m2-mcp-transport-lifecycle, shadow-082-m2-http-parse-hardening]
 estimate: 0.5d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-086-m2-single-source-constants-and-reload-observability"
 inherits: project
-tags: [m2, review-fix, cleanup, class-level]
+tags: [m2, review-fix, cleanup, class-level, done]
 depends: [shadow-078-m2-mcp-transport-lifecycle, shadow-081-m2-http-single-source,
   shadow-080-m2-config-provider-reliability]
 estimate: 0.5d

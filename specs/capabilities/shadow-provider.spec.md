@@ -847,3 +847,499 @@ Provider 适配（DeepSeek/OpenAI/Anthropic）的长寿命行为真相库（M2 �
   假设 Anthropic 适配器 `warm_up_supported` 为 true
   当 首次会话请求前
   那么 `warm_up` 被调用（或能力位改为 false，二者择一，消除死路径）
+
+<!-- 来源: shadow-080-m2-config-provider-reliability -->
+### Rule: debug-redaction — 任何格式化路径不泄漏明文密钥
+
+场景: Config Debug 输出不含明文 api_key（critical）
+  标签: critical
+  测试:
+    过滤: test_config_debug_redacts_api_key
+    层级: 单元
+  假设 合并后的 Config 含 `provider.deepseek.api_key = "sk-secret-value"`
+  当 `format!("{config:?}")`
+  那么 输出不含 `sk-secret-value`（安全键以 redaction 标记呈现）
+
+场景: ConfigLoader Debug 输出不含明文 api_key（负例）
+  测试:
+    过滤: test_config_loader_debug_redacts_api_key
+    层级: 单元
+  假设 global/project 层含 api_key
+  当 `format!("{loader:?}")`
+  那么 输出不含明文密钥（层内原始表同样脱敏）
+
+场景: 既有脱敏输出不回归（负例）
+  测试:
+    过滤: test_redaction_output_consistent
+    层级: 单元
+  当 既有脱敏一致性用例运行
+  那么 通过（Display/redacted_json 形状零变化）
+
+<!-- 来源: shadow-080-m2-config-provider-reliability -->
+### Rule: openai-reliability — 可靠性常数与 DeepSeek 对称
+
+场景: 429 触发指数退避重试后成功（critical）
+  标签: critical
+  测试:
+    过滤: test_openai_429_retries_with_backoff
+    层级: 单元
+  假设 mock 端点前两次回 429、第三次回 200 流
+  当 `stream_chat` 执行
+  那么 重试后成功返回流（单发即败的缺陷消除）
+
+场景: 持续 5xx 打开熔断器（负例）
+  测试:
+    过滤: test_openai_circuit_breaker_opens_on_sustained_5xx
+    层级: 单元
+  假设 本地 stub HTTP 端点（进程内 TcpListener fixture）持续回 503
+  当 连续 `stream_chat` 超过熔断阈值
+  那么 熔断器打开、后续调用快速失败（不再每 turn 全额打挂端点）
+
+场景: 401 不重试不开闸、404 不开闸（负例，对齐 DeepSeek 纪律）
+  测试:
+    过滤: test_openai_auth_and_404_do_not_trip_circuit
+    层级: 单元
+  假设 mock 端点分别回 401 与 404
+  当 `stream_chat` 执行
+  那么 401 立即 Auth 错误（零重试）、404 不开闸（配置类错误不污染熔断状态）
+
+场景: effort=max 映射表饱和到合法档位不再 400（负例）
+  测试:
+    过滤: test_openai_effort_max_maps_to_high
+    层级: 单元
+  当 `EffortLevel::Max.reasoning_effort()` 求值（映射表
+  `{Low→low, Medium→medium, High→high, Max→high}`）
+  那么 返回 `high`（wire 值恒为 OpenAI 合法档位，`FromStr` 仍接受 `max`）
+
+场景: DeepSeek 重试行为不回归（负例）
+  测试:
+    过滤: test_429_exponential_backoff
+    层级: 单元
+  当 DeepSeek 既有重试套件运行（`src/backoff.rs` 单源提升后）
+  那么 `test_429_exponential_backoff`、`test_max_retries_one_allows_one_retry`、
+  `test_404_does_not_trip_circuit_breaker`、`test_auth_error_does_not_open_circuit` 全通过
+  并且 `ExponentialBackoff`/`CircuitBreaker` 自同一单源（无 per-adapter 拷贝）
+
+<!-- 来源: shadow-080-m2-config-provider-reliability -->
+### Rule: reload-baseline — 变更报告对照持久化基线
+
+场景: 修技能后 reload 报告真实 diff（critical）
+  标签: critical
+  测试:
+    过滤: test_reload_command_rebuilds_skill_and_agent_layers
+    层级: 集成
+  假设 首次 `reload` 建立基线后，修改一个 SKILL.md 并新增一个技能目录
+  当 再次执行 `reload_cmd`
+  那么 报告含 1 modified + 1 added，且 `prefix_rebuild` 预警按变更性质触发
+
+场景: 首跑无基线记全部 added（负例）
+  测试:
+    过滤: test_reload_config_baseline_advances_on_apply
+    层级: 集成
+  假设 状态文件不存在且磁盘已有 2 个技能
+  当 首次 `reload_cmd`
+  那么 报告 2 added（空基线语义，不是 0/0/0 空转）
+
+<!-- 来源: shadow-080-m2-config-provider-reliability -->
+### Rule: skills-trust-gate — 信任门在调用点真实消费
+
+场景: 未受信项目不发现项目 tier 技能（critical）
+  标签: critical
+  测试:
+    过滤: test_none_global_dir_untrusted_collects_nothing
+    层级: 单元
+  假设 项目目录含 `.shadow/skills/x/SKILL.md` 且 `projectTrust` 为 false
+  当 CLI 侧技能发现执行
+  那么 项目 tier 技能不被发现（信任门生效；全局 tier 语义不变）
+
+场景: 受信项目项目 tier 技能正常（负例）
+  测试:
+    过滤: test_project_skill_discovery
+    层级: 单元
+  假设 同目录但 `projectTrust` 为 true
+  当 技能发现执行
+  那么 项目 tier 技能正常进入清单（既有受信语义不回归）
+
+<!-- 来源: shadow-084-m2-provider-idle-timeout-symmetry -->
+### Rule: idle-timeout-family — 三适配器 idle timeout 家族完备
+
+<!-- lint-ack: external-io-error-strength — 场景使用本地 127.0.0.1 TcpListener stub（项目既有 provider 测试纪律），无外部网络依赖 -->
+场景: 三适配器挂起流均在配置超时内断流（critical）
+  标签: critical
+  测试:
+    过滤: test_idle_timeout_family
+    层级: 单元
+  假设 三适配器（deepseek/openai/anthropic）各自的本地 stub 端点（127.0.0.1 TcpListener）接受请求后挂起不发字节，
+    超时设 200ms:
+    | 适配器    | 字段                     |
+    | deepseek  | stream_idle_timeout      |
+    | openai    | stream_idle_timeout      |
+    | anthropic | stream_idle_timeout      |
+  当 各自 `stream_chat` 后逐 chunk 消费
+  那么 三面均在 2s 内以 `ProviderError::Upstream { status: 0 }` 家族错误结束流
+  并且 错误消息含 `idle` 语义词（家族措辞单源）
+
+场景: OpenAI 配置字段默认值与 deepseek 同构（critical）
+  标签: critical
+  测试:
+    过滤: test_openai_stream_idle_timeout_default
+    层级: 单元
+  假设 模型名参数取固定值 m（任意合法模型名，断言与模型无关）
+  当 `OpenAIProviderConfig::new` 以该参数构造
+  那么 `stream_idle_timeout == STREAM_IDLE_TIMEOUT`（crate 级共享常数，三面同值）
+
+场景: 家族结构守卫封死裸 parse_sse（critical）
+  标签: critical
+  测试:
+    过滤: test_idle_timeout_family_guard
+    层级: 单元
+  当 `test_idle_timeout_family_guard` 守卫扫描三适配器 mod.rs 的 `stream_chat` 尾部
+    （任一尾部移除 `with_idle_timeout` 包裹即触发）
+  那么 守卫测试失败（家族完备是结构事实，未来第四适配器同样受约束）
+  并且 错误消息指出缺失包裹的适配器名（stdout 可观测的守卫输出）
+
+<!-- lint-ack: external-io-error-strength — 场景复用 deepseek 既有本地 stub 测试，无外部网络依赖 -->
+场景: deepseek 既有 idle 语义不回归（负例）
+  测试:
+    过滤: test_deepseek_idle_timeout_ends_stalled_stream
+    层级: 单元
+  假设 deepseek 端点接受请求后挂起不发字节（本地 127.0.0.1 测试服务器），超时设 200ms
+  当 `test_deepseek_idle_timeout_ends_stalled_stream` 运行
+  那么 通过（超时语义与常数值不变；错误家族随共享单源 `with_idle_timeout` 保持 deepseek 既有 `Upstream` 映射，`stream idle` 措辞不变）
+
+场景: 结构守卫运行（负例）
+  测试:
+    过滤: test_idle_timeout_family_guard
+    层级: 单元
+  当 守卫扫描三适配器源码 `stream_chat` 尾部
+  那么 三面均经 `with_idle_timeout` 包裹（守卫通过；移除任一包裹后守卫失败）
+
+场景: 三适配器既有行为零回归（负例）
+  测试:
+    过滤: test_openai_effort_max_maps_to_high
+    层级: 单元
+  当 `test_openai_effort_max_maps_to_high` 与 provider crate 既有全部测试运行
+  那么 全部通过（新字段默认值不改变既有构造与流行为）
+
+<!-- 来源: shadow-090-m3-anthropic-wire-contract -->
+### Rule: ttl-wire-values — TTL 只发合法枚举值
+
+场景: 静态 system 断点 TTL 序列化为 1h（critical）
+  标签: critical
+  测试:
+    过滤: test_static_core_ttl_wire_value
+    层级: 单元
+  假设 一个带 system prompt 与工具表的 ChatRequest
+  当 `build_body` 构造请求体
+  那么 `body["system"]` cached core 块的 `cache_control` 为 `{"type":"ephemeral","ttl":"1h"}` 且不存在 `"3600s"` 字符串
+
+场景: 默认断点不带 ttl 字段
+  测试:
+    过滤: test_tools_breakpoint_on_last_tool
+    层级: 单元
+  假设 同一请求
+  当 `build_body` 构造请求体
+  那么 工具表末工具与消息级 marker 的 `cache_control` 仅含 `{"type":"ephemeral"}`（无 `ttl` 键）
+
+场景: TTL 类型禁止裸秒数序列化
+  测试:
+    过滤: test_cache_ttl_no_raw_seconds
+    层级: 单元
+  当 守卫扫描 anthropic/mod.rs 非测试源码
+  那么 不存在 `format!("{ttl_seconds}s")` 或等价的秒数拼接 TTL 模式（TTL 只经 `CacheTtl` 枚举序列化）
+
+<!-- 来源: shadow-090-m3-anthropic-wire-contract -->
+### Rule: request-body-top-level — 请求体顶层无 cache_control
+
+场景: skip_cache_write 不产生顶层字段（critical）
+  标签: critical
+  测试:
+    过滤: test_skip_cache_write_no_top_level_field
+    层级: 单元
+  假设 `CacheControlOptions { skip_cache_write: true }` 的完整请求
+  当 `build_body` 构造请求体
+  那么 顶层键集合为 Messages API 合法参数（model/max_tokens/stream/system/tools/messages 等）且不含 `cache_control` 键
+  并且 messages 数组所有块均无消息级 `cache_control`[090 修订 2026-09-11 随 190：反污染由「彻底不放消息级 marker」实现，原「marker 移位到倒数第二条」语义废除——fork one-shot 前缀自 0 字节发散，移位标记从未读命中]
+
+<!-- 来源: shadow-090-m3-anthropic-wire-contract -->
+### Rule: all-leading-system-preserved — 多 system 消息全量保真
+
+场景: compact 后三条前导 system 全部到达 wire（critical）
+  标签: critical
+  测试:
+    过滤: test_all_leading_system_messages_reach_wire
+    层级: 单元
+  假设 请求消息为 `[system "You are shadow.
+
+Core", system "[compacted session summary]
+
+...", system "[file state] read: a.rs", user "继续"]`
+  当 `build_body` 构造请求体
+  那么 `body["system"]` 含 4 个块（identity header + cached core + 摘要块 + file-state 块）且后两个块不带 cache_control
+  并且 `body["messages"]` 恰含 1 条 user 消息（无任何 system 消息被静默丢弃）
+
+场景: 单 system 现状零回归
+  测试:
+    过滤: test_static_core_cache_control
+    层级: 单元
+  假设 单条 system 前导的请求
+  当 `build_body` 构造请求体
+  那么 system blocks 形状与 028 基线一致（identity header 不缓存 + core 带 1h 断点）且 ttl 断言为 "1h"
+
+场景: 无 system 前导零回归
+  测试:
+    过滤: test_no_system_message_still_places_marker
+    层级: 单元
+  假设 无 system 消息的请求
+  当 `build_body` 构造请求体
+  那么 `body["system"]` 不存在且消息级 marker 照常落位
+
+<!-- 来源: shadow-090-m3-anthropic-wire-contract -->
+### Rule: warmup-prefix-shape — warm-up 前缀语义如实钉死
+
+场景: warm-up 前缀语义（截断至最后一条 user）
+  测试:
+    过滤: test_max_tokens_zero_warmup_body
+    层级: 单元
+  假设 system + 多轮对话且首条与末条 user 不重合的请求
+  当 `warm_up` 构造 max_tokens 为 0 的 body 并经 `warmup_message_prefix` 截断
+  那么 `body["messages"]` 恰含截至最后一条 user 的前缀且 `body["max_tokens"]` 为 0
+  并且 断言驱动生产截断函数（`warmup_message_prefix`）非测试侧手抄镜像
+  （[090 修订 2026-10-06 批4c1，第三方复审 provider PN-2] 原「恰含 1 条消息（首条 user）」
+  系退役的 truncate(1) 语义：现行为截断到 LAST user（保尾部 tool_use/tool_result 配对与
+  消息级 marker，无 user 消息则 InvalidRequest 降级）；原夹具首/末 user 重合令断言空转，
+  重锚后夹具首末 user 分离使截断位置可判别）
+
+场景: warm_up 注释与行为一致性守卫
+  测试:
+    过滤: test_warmup_comment_matches_behavior
+    层级: 单元
+  当 守卫扫描 anthropic/mod.rs 的 warm_up 文档注释
+  那么 注释不含「carries no user-turn messages」表述（或等价的与「截断至最后一条 user」
+  行为矛盾的陈述）
+
+<!-- 来源: shadow-090-m3-anthropic-wire-contract -->
+### Rule: wire-regression — 既有 wire 语义零回归
+
+场景: 028 布局与映射基线零回归（critical）
+  标签: critical
+  测试:
+    过滤: test_normal_request_marker_last
+    层级: 单元
+  假设 028 修复后的基线
+  当 `test_normal_request_marker_last` / `test_skip_cache_write_no_message_marker` / `test_tool_messages_map_to_anthropic_blocks` / `test_parallel_tool_results_merge_into_single_user_message` / `test_thinking_block_never_marked` / `test_breakpoint_over_limit` / `test_warmup_config_consistency` / `test_warmup_failure_fallback` / `test_anthropic_usage_mapping` 全部执行
+  那么 全部原样通过（断点布局/预热/usage 映射/tool_use 双向映射/skip 零消息级标记不回归）[090 修订 2026-09-11 随 190：两个旧测试名更名（`test_message_marker_placement`→`test_normal_request_marker_last`、`test_skip_cache_write_marker_move`→`test_skip_cache_write_no_message_marker`），`test_plan_reflects_skip_cache_write_marker_shift` 折入后者删除]
+
+场景: 生产链路请求体合法性
+  测试:
+    过滤: test_all_adapters_serialize_system
+    层级: 单元
+  假设 三适配器共享的 system 序列化守卫基线
+  当 守卫执行
+  那么 anthropic 分支原样通过且新增的多 system 断言（4 块形状）一并成立
+
+<!-- 来源: shadow-091-m3-anthropic-reliability-symmetry -->
+### Rule: idle-authority-single-source — idle 判定唯一权威在 provider 层
+
+场景: core 不再叠加外层 idle timeout（critical）
+  标签: critical
+  测试:
+    过滤: test_core_no_outer_stream_timeout
+    层级: 单元
+  当 守卫扫描 agent/mod.rs 非测试源码的 run_provider_phase
+  那么 不存在 `tokio::time::timeout` 包裹 stream.next() 的模式且不存在 `stream_idle` 字段
+  （idle 错误由 provider 层 with_idle_timeout 单源产生）
+
+场景: anthropic 60s idle 窗口真实生效（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_idle_window_not_clamped
+    层级: 集成
+    替身: 本地 TCP 挂起流端点
+  假设 anthropic provider 配置 `stream_idle_timeout` 为 200ms 的挂起流端点与 core `AgentLoop` 驱动的完整回合
+  当 流在 200ms 内无 chunk 到达
+  那么 回合以 provider 错误族（Upstream 含 idle 语义）失败且不先于 200ms 被 core 截断
+  并且 anthropic 配置 idle 为长窗口（如 10s）时同一挂起流在 core 层无 30s 强制上限叠加
+
+场景: 084 idle 家族守卫零回归
+  测试:
+    过滤: test_idle_timeout_family
+    层级: 单元
+  假设 084 修复后的三适配器 idle 家族基线
+  当 家族测试执行
+  那么 三适配器 idle 错误族原样通过（deepseek/openai/anthropic 全绿）
+
+<!-- 来源: shadow-091-m3-anthropic-reliability-symmetry -->
+### Rule: anthropic-retry-symmetry — anthropic 有界重试与 openai/deepseek 对称
+
+场景: anthropic 429 重试后成功（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_429_retries_with_backoff
+    层级: 单元
+  假设 端点对前 2 次请求回 429 与 RateLimited 语义响应、第 3 次回 SSE 200
+  当 `stream_chat` 以 `max_retries` 为 3 的配置发起请求
+  那么 请求成功返回流且端点收到 3 次请求（1 初始 + 2 重试）
+
+场景: anthropic 重试预算耗尽上抛
+  测试:
+    过滤: test_anthropic_retries_exhausted_errors
+    层级: 单元
+  假设 端点对全部请求回 429
+  当 `stream_chat` 以 `max_retries` 为 1 的配置发起请求
+  那么 恰发 2 次请求（1 + 1 重试）后错误归入 `RateLimited` 族
+
+场景: anthropic 不可重试错误不重试
+  测试:
+    过滤: test_anthropic_auth_error_no_retry
+    层级: 单元
+  假设 端点回 401
+  当 `stream_chat` 发起请求
+  那么 恰发 1 次请求且错误归入 `Auth` 族
+
+场景: max_retries 为 0 仍做一次尝试
+  测试:
+    过滤: test_anthropic_max_retries_zero_still_attempts
+    层级: 集成
+    替身: 本地 TCP 错误端点
+  假设 端点回网络错误且 `max_retries` 为 0
+  当 `stream_chat` 发起请求
+  那么 恰发 1 次请求且错误原样上抛
+
+<!-- 来源: shadow-091-m3-anthropic-reliability-symmetry -->
+### Rule: is-retryable-single-source — 可重试判定三适配器单源
+
+场景: is_retryable 共享单源守卫
+  测试:
+    过滤: test_is_retryable_single_source
+    层级: 守卫
+  当 守卫扫描 shadow-provider 三适配器源码
+  那么 `is_retryable` 函数定义只存在一处（capability.rs 或 backoff.rs）且 deepseek/openai/anthropic 的重试判定均引用该单源（无私有副本）
+
+场景: openai/deepseek 重试行为零回归
+  测试:
+    过滤: test_openai_429_retries_with_backoff
+    层级: 单元
+  假设 080/084 修复后的 openai/deepseek 重试基线
+  当 `test_openai_429_retries_with_backoff` 与 deepseek 的 `test_max_retries_zero_still_attempts` / `test_max_retries_one_allows_one_retry` 执行
+  那么 全部原样通过（单源收敛不改行为）
+
+<!-- 来源: shadow-094-m3-anthropic-warmup-wire-compliance -->
+### Rule: warmup-zero-token-wire-shape — 零输出预热请求满足官方互斥清单
+
+场景: warm-up body 移除 stream 键（critical）
+  标签: critical
+  测试:
+    过滤: test_warmup_body_omits_stream
+    层级: 单元
+  假设 thinking 关闭的 AnthropicConfig 与含 system 前缀的请求
+  当 warm_up 构造预热 body（build_body 后零输出覆写）
+  那么 body 对象无 `stream` 键且 `max_tokens` 为 0
+  并且 system 断点布局保持 028 形状（identity 头无标记 + 核心块 1h TTL）
+
+场景: warm-up 通过语义校验端点（critical）
+  标签: critical
+  测试:
+    过滤: test_warmup_passes_strict_endpoint
+    层级: 集成
+    替身: 解析请求 body 的本地 TCP 端点（stream 存在或 max_tokens 非 0 回 400）
+  假设 本地端点按官方 Limitations 校验每个预热请求的 body 形状
+  当 首个 stream_chat 触发 warm-up 后发出真实请求
+  那么 warm-up 连接收到 200（body 形状合法）且 provider 进入 Warmed 状态
+  并且 真实请求（携带 stream: true 与正常 max_tokens）返回可消费的 SSE 流
+
+场景: thinking 会话跳过预热（critical）
+  标签: critical
+  测试:
+    过滤: test_thinking_session_skips_warmup
+    层级: 集成
+    替身: 只服务单连接的本地 TCP 端点
+  假设 thinking = true 的 provider 与仅接受 1 个连接的 SSE 端点
+  当 stream_chat 发起首个请求
+  那么 端点恰好收到 1 个连接（零预热请求）
+  并且 provider 的预热状态为 Inapplicable 且 is_warmed_up 为 false
+
+场景: thinking 跳过后 latch 一致性保留
+  测试:
+    过滤: test_thinking_skip_keeps_latch
+    层级: 单元
+  假设 thinking = true 的 provider 完成一次 stream_chat（Inapplicable 终态）
+  当 以 thinking = false 的快照调用 latch_config
+  那么 返回 InvalidRequest 且错误信息含 flip 语义（028 配置一致性不受跳过影响）
+
+场景: 非 thinking 预热行为零回归
+  测试:
+    过滤: test_anthropic_warm_up_invoked_production
+    层级: 集成
+  假设 052 建立的非 thinking 预热接线基线（端点形状按本合约迁移为校验型）
+  当 首个真实请求到达
+  那么 预热先于真实请求发生且状态机 Warmed 语义原样
+
+<!-- 来源: shadow-094-m3-anthropic-warmup-wire-compliance -->
+### Rule: legal-top-level-params — 顶层键白名单以官方 Messages API 参数集为单源
+
+场景: effort 配置不产出 reasoning_effort 键（critical）
+  标签: critical
+  测试:
+    过滤: test_effort_never_serializes_reasoning_effort
+    层级: 单元
+  假设 AnthropicConfig { effort: Some("high") } 与含 system 的请求
+  当 build_body 构造请求 body
+  那么 body 无 `reasoning_effort` 键
+  并且序列化全文不含字符串 reasoning_effort
+
+场景: 四种 options 形状的顶层键都在官方清单内（critical）
+  标签: critical
+  测试:
+    过滤: test_top_level_keys_match_official_reference
+    层级: 单元
+  当 对 default / skip_cache_write / thinking 开启 / effort=Some 四种配置各构造 body 并枚举顶层键
+  那么 每个键都属于 OFFICIAL_TOP_LEVEL_PARAMS 单源常量（12 参数全集）
+  并且 该常量内容与官方 Messages API Body Parameters 一致
+
+场景: anthropic 生产源码无 reasoning_effort 回潮（critical）
+  标签: critical
+  测试:
+    过滤: test_no_reasoning_effort_in_anthropic_source
+    层级: 单元
+  当 守卫扫描 anthropic/mod.rs 非测试源码
+  那么 不含字符串 reasoning_effort
+  并且 tests.rs 中该字符串只出现在断言「不存在」的守卫与白名单对照里
+
+场景: effort 参与 latch 零回归
+  测试:
+    过滤: test_effort_latch_flip_rejected
+    层级: 单元
+  假设 latch 已记录 effort = Some("high") 的快照且待校验快照为 effort = Some("low")
+  当 latch_config 校验待校验快照
+  那么 返回 InvalidRequest（effort 一致性校验与序列化删除正交保留）
+
+<!-- 来源: shadow-094-m3-anthropic-warmup-wire-compliance -->
+### Rule: marker-skip-shape — skipCacheWrite 请求无消息级标记（190 根治后语义）
+
+场景: 单消息请求 skip 不落末条标记
+  标签: critical
+  测试:
+    过滤: test_skip_marker_absent_on_single_message
+    层级: 单元
+  假设 system + 单条 user 消息的请求与 skip_cache_write = true
+  当 build_body 构造请求
+  那么 messages 数组唯一消息的内容块均无 cache_control
+  并且 plan_breakpoints 声明的布局不含消息级断点
+
+场景: 多消息 skip 同样零消息级标记
+  测试:
+    过滤: test_skip_cache_write_no_message_marker
+    层级: 单元
+  假设 090 建立的多消息 skip 基线
+  当 skip_cache_write = true 构造 body
+  那么 messages 数组所有块均无 cache_control 且布局至多声明静态核心与工具两断点（190：不再移位，彻底不放）
+
+场景: 合并用户 run 压阈值布局不声明（190 评审修复轮）
+  测试:
+    过滤: test_plan_breakpoints_merged_user_run_no_marker
+    层级: 单元
+  假设 system + 两条相邻 plain user 消息（实况提示 + 尾部提醒，172 合并形态）的非 skip 请求
+  当 build_body 构造请求
+  那么 合并后的单条 user 消息内容块均无 cache_control
+  并且 以合并后计数声明的布局不含消息级断点（布局声明与 wire 放置同一总体，无幻影断点）

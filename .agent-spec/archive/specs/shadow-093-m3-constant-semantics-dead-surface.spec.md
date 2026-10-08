@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-093-m3-constant-semantics-dead-surface"
 inherits: project
-tags: [m3, review-fix, cleanup, class-level]
+tags: [m3, review-fix, cleanup, class-level, done]
 estimate: 1d
 ---
 

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-076-m1r8-prefix-clone-and-persist-invariant"
 inherits: project
-tags: [m1, review-fix, efficiency, core, altitude]
+tags: [m1, review-fix, efficiency, core, altitude, done]
 depends: [shadow-068-m1r7-core-efficiency, shadow-065-m1r7-interactive-persist, shadow-072-m1r7-invariant-guards]
 estimate: 1.5d
 ---

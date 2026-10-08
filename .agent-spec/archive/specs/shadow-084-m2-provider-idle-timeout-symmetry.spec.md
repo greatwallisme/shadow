@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-084-m2-provider-idle-timeout-symmetry"
 inherits: project
-tags: [m2, review-fix, provider, class-level]
+tags: [m2, review-fix, provider, class-level, done]
 depends: [shadow-080-m2-config-provider-reliability]
 estimate: 0.5d
 ---

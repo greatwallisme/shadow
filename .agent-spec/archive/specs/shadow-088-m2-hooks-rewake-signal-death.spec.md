@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-088-m2-hooks-rewake-signal-death"
 inherits: project
-tags: [m2, review-fix, hooks, class-level]
+tags: [m2, review-fix, hooks, class-level, done]
 depends: [shadow-079-m2-hooks-decision-semantics, shadow-085-m2-hooks-async-rewake-nonblocking]
 estimate: 0.5d
 ---

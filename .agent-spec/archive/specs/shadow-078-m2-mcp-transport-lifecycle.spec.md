@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-078-m2-mcp-transport-lifecycle"
 inherits: project
-tags: [m2, review-fix, mcp, transport, lifecycle, class-level]
+tags: [m2, review-fix, mcp, transport, lifecycle, class-level, done]
 depends: [shadow-012-mcp-client]
 estimate: 2d
 ---

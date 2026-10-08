@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-085-m2-hooks-async-rewake-nonblocking"
 inherits: project
-tags: [m2, review-fix, hooks, class-level]
+tags: [m2, review-fix, hooks, class-level, done]
 depends: [shadow-079-m2-hooks-decision-semantics]
 estimate: 0.5d
 ---

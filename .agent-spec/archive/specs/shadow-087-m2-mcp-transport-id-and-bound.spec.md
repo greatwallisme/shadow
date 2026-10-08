@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-087-m2-mcp-transport-id-and-bound"
 inherits: project
-tags: [m2, review-fix, mcp, class-level]
+tags: [m2, review-fix, mcp, class-level, done]
 depends: [shadow-082-m2-http-parse-hardening, shadow-083-m2-mcp-sse-reconnect-bound, shadow-086-m2-single-source-constants-and-reload-observability]
 estimate: 1d
 ---

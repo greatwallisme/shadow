@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-091-m3-anthropic-reliability-symmetry"
 inherits: project
-tags: [m3, review-fix, anthropic, provider, core, class-level]
+tags: [m3, review-fix, anthropic, provider, core, class-level, done]
 estimate: 1d
 ---
 

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-080-m2-config-provider-reliability"
 inherits: project
-tags: [m2, review-fix, config, provider, cli, skills, class-level]
+tags: [m2, review-fix, config, provider, cli, skills, class-level, done]
 depends: [shadow-008-config-layer, shadow-019-config-hot-reload, shadow-021-provider-openai,
   shadow-004-provider-deepseek, shadow-017-skills, shadow-009-cli-modes]
 estimate: 2d

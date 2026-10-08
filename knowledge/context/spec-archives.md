@@ -2,578 +2,619 @@
 
 ## Archived Specs
 
-### shadow-055-m1r5-provider-sse
+### shadow-075-m1r8-policy-and-turn-semantics
 
-- Source: `specs/shadow-055-m1r5-provider-sse.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-055-m1r5-provider-sse.spec.md`
+- Source: `specs/shadow-075-m1r8-policy-and-turn-semantics.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-075-m1r8-policy-and-turn-semantics.spec.md`
 - Satisfies: ``
-- Depends: `shadow-004-provider-deepseek`, `shadow-045-m1r4-provider-reliability`
-- Tags: `m1`, `review-fix`, `provider`, `done`
-- Last verification: pass at 1791435578 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
+- Depends: `shadow-007-permission-model`, `shadow-063-m1r7-process-substitution`, `shadow-002-core-loop`, `shadow-027-compaction`
+- Tags: `m1`, `review-fix`, `execpolicy`, `core-loop`, `semantics`, `done`
+- Last verification: pass at 1791437305 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - EOF 中断 flush 遗留 tool_use（critical）
-  - 共享与 anthropic 解析器坏帧行为一致（critical）
-  - 双 usage 帧不双记 TurnUsage（critical）
-  - 同 chunk 带 content 与 tool_calls 时文本保留（critical）
-  - 工具块中流时 ping 不 flush 累积器（critical）
-  - 有终止符的超大事件被拒（critical）
-  - 能力声明需 usage 而流缺 usage → 报错（critical）
-  - 非 JSON data 帧返回 BadFrame（critical）
+  - Compaction 事件使用专用 turn id（critical）
+  - resume 的 last_turn 不因压缩事件回退（回归）
+  - 两判定式结构一致（守卫）
+  - 压缩后下一个真实 turn id 不受影响
+  - 压缩忙时返回错误不静默（错误路径）
+  - 双引号内行为不回归（负例）
+  - 裸位置命令替换仍拆词（负例，061 不回归）
+  - 裸位置算术展开不再拆词（critical）
 - Test selectors:
-  - test_anthropic_bad_json_frame_errors
-  - test_anthropic_eof_flushes_pending_tool_use
+  - test_arithmetic_exemption_single_source
+  - test_bare_arithmetic_expansion_not_split
+  - test_bare_command_substitution_still_splits
+  - test_compact_busy_returns_error
+  - test_compaction_event_has_dedicated_turn_id
+  - test_double_quoted_arithmetic_unchanged
+  - test_resume_last_turn_ignores_compaction_prefix
+  - test_turn_id_after_compaction_unaffected
+
+### shadow-076-m1r8-prefix-clone-and-persist-invariant
+
+- Source: `specs/shadow-076-m1r8-prefix-clone-and-persist-invariant.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-076-m1r8-prefix-clone-and-persist-invariant.spec.md`
+- Satisfies: ``
+- Depends: `shadow-068-m1r7-core-efficiency`, `shadow-065-m1r7-interactive-persist`, `shadow-072-m1r7-invariant-guards`
+- Tags: `m1`, `review-fix`, `efficiency`, `core`, `altitude`, `done`
+- Last verification: pass at 1791437305 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - submit_prompt 语义 = inject + 事件构造
+  - wire 字节稳定门禁不回归（回归）
+  - 命中路径不再全量克隆（critical）
+  - 增量与全量重建字节等价（等价性，critical）
+  - 守卫能抓回散点形态（阳性证明）
+  - 生产调用点全部走单入口（critical，结构守卫）
+  - 空 prompt 拒绝语义保持（错误路径）
+  - 缓存失效路径正确重建
+- Test selectors:
+  - test_ci_guard_steady_state_prefix_stable
+  - test_incremental_request_matches_full_rebuild
+  - test_prompt_entry_guard_detects_scattered_inject
+  - test_prompt_submission_single_production_entry
+  - test_request_cache_hit_no_full_prefix_clone
+  - test_request_cache_invalidation_rebuilds
+  - test_submit_prompt_injects_and_builds_event
+  - test_submit_prompt_rejects_empty
+
+### shadow-077-m2-lua-plugin-trust-hardening
+
+- Source: `specs/shadow-077-m2-lua-plugin-trust-hardening.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-077-m2-lua-plugin-trust-hardening.spec.md`
+- Satisfies: ``
+- Depends: `shadow-015-lua-runtime`, `shadow-016-lua-stdlib`, `shadow-012-mcp-client`
+- Tags: `m2`, `review-fix`, `lua`, `sandbox`, `security`, `class-level`, `done`
+- Last verification: pass at 1791437309 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Lua 注册同名内建工具被跳过（critical）
+  - MCP 冲突守卫经单源仍生效（负例不回归）
+  - Project tier 读凭证环境变量被拒（critical）
+  - 未列入白名单的非敏感变量返回 nil（负例，默认拒绝）
+  - 正常有限超时语义不变（正例不回归）
+  - 沙箱白名单入口与 14 模块集不增删（负例）
+  - 溢出大值不 panic（负例，1e300 封死）
+  - 白名单内非敏感变量可读（正例）
+  - 结构守卫——扩展工具注册必经守卫面
+  - 负/零/NaN 超时回退沙箱上限而非无界（critical）
+  - 非冲突 Lua 工具正常注册（正例）
+- Test selectors:
+  - test_collision_does_not_overwrite_builtin
+  - test_env_get_allows_whitelisted_vars
+  - test_env_get_default_deny_unknown
+  - test_env_get_rejects_credential_vars
+  - test_extension_registration_uses_guard
+  - test_lua_registers_tool
+  - test_lua_tool_collision_does_not_overwrite_builtin
+  - test_plugin_source_trust_tiering
+  - test_run_with_timeout_huge_value_no_panic
+  - test_run_with_timeout_negative_falls_back_to_sandbox
+  - test_shadow_process_timeout
+
+### shadow-078-m2-mcp-transport-lifecycle
+
+- Source: `specs/shadow-078-m2-mcp-transport-lifecycle.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-078-m2-mcp-transport-lifecycle.spec.md`
+- Satisfies: ``
+- Depends: `shadow-012-mcp-client`
+- Tags: `m2`, `review-fix`, `mcp`, `transport`, `lifecycle`, `class-level`, `done`
+- Last verification: pass at 1791437309 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - HTTP head 读取封顶（负例）
+  - chunked 响应正确解码（critical）
+  - drop McpClient 终结 stdio server 进程（critical）
+  - initialize 后发送 notifications/initialized（critical）
+  - 入站通知跳过与多行 SSE 帧重组不回归（负例）
+  - 响应 body 封顶（负例，不受信 server OOM 封死）
+  - 断流后下一请求自动重连（critical）
+  - 通知写出失败上浮为 transport 错误（负例）
+  - 重连失败按 transport 错误上浮（负例，不无限重试）
+  - 非 2xx 状态以状态码上浮（负例）
+- Test selectors:
+  - test_http_chunked_response_decoded
+  - test_http_error_status_surfaced
+  - test_initialize_sends_initialized_notification
+  - test_initialized_notification_write_failure_surfaces
+  - test_response_body_bounded
+  - test_sse_head_bounded
+  - test_sse_reconnect_failure_bounded
+  - test_sse_reconnects_after_stream_drop
+  - test_stdio_child_killed_on_drop
+  - test_stdio_notification_skipped_not_fatal
+
+### shadow-079-m2-hooks-decision-semantics
+
+- Source: `specs/shadow-079-m2-hooks-decision-semantics.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-079-m2-hooks-decision-semantics.spec.md`
+- Satisfies: ``
+- Depends: `shadow-013-hooks-system`
+- Tags: `m2`, `review-fix`, `hooks`, `decision`, `process`, `class-level`, `done`
+- Last verification: pass at 1791437320 (14/14 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Block 粘滞不被后续覆盖
+  - PATH 被种子、裸名解释器可 spawn（critical）
+  - asyncRewake 完成产生 rewake 记录（critical）
+  - continueOnBlock 不吞 feedback 附加
+  - http hook 公告 blocked 可阻断（critical）
+  - http 非 2xx 记 Failed 且携带状态码（负例）
+  - pre_tool_use 阻断语义不回归（负例）
+  - stop hook 公告 blocked 产出阻断（229 修订后语义，critical）
+  - 信号杀死判失败语义不回归（负例）
+  - 四类命令触发与既有决策语义套件不回归（负例，stdout 面冻结）
+  - 多 post_tool_use hook 的 feedback 累积
+  - 白名单防泄漏不削弱（负例）
+  - 纯 Async 不产生 rewake（负例）
+  - 超时 kill 达到后台孙进程（critical）
+- Test selectors:
+  - test_allowed_env_vars_whitelist
+  - test_asyncrewake_records_rewake_signal
+  - test_block_decision_sticky_across_hooks
+  - test_continue_on_block_keeps_feedback
+  - test_four_command_kinds_trigger
+  - test_hook_bare_name_resolves_via_seeded_path
+  - test_hook_timeout_kills_process_group
+  - test_http_hook_decision_can_block
+  - test_http_hook_non_2xx_failed_with_status
+  - test_multiple_feedback_hooks_accumulate
+  - test_plain_async_no_rewake
+  - test_pre_tool_use_blocked
+  - test_signal_killed_hook_is_failure_not_success
+  - test_stop_blocked_announcement_yields_block_decision
+
+### shadow-080-m2-config-provider-reliability
+
+- Source: `specs/shadow-080-m2-config-provider-reliability.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-080-m2-config-provider-reliability.spec.md`
+- Satisfies: ``
+- Depends: `shadow-008-config-layer`, `shadow-019-config-hot-reload`, `shadow-021-provider-openai`
+- Tags: `m2`, `review-fix`, `config`, `provider`, `cli`, `skills`, `class-level`, `done`
+- Last verification: pass at 1791437324 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 401 不重试不开闸、404 不开闸（负例，对齐 DeepSeek 纪律）
+  - 429 触发指数退避重试后成功（critical）
+  - Config Debug 输出不含明文 api_key（critical）
+  - ConfigLoader Debug 输出不含明文 api_key（负例）
+  - DeepSeek 重试行为不回归（负例）
+  - effort=max 映射表饱和到合法档位不再 400（负例）
+  - 修技能后 reload 报告真实 diff（critical）
+  - 受信项目项目 tier 技能正常（负例）
+  - 持续 5xx 打开熔断器（负例）
+  - 既有脱敏输出不回归（负例）
+  - 未受信项目不发现项目 tier 技能（critical）
+  - 首跑无基线记全部 added（负例）
+- Test selectors:
+  - test_429_exponential_backoff
+  - test_config_debug_redacts_api_key
+  - test_config_loader_debug_redacts_api_key
+  - test_none_global_dir_untrusted_collects_nothing
+  - test_openai_429_retries_with_backoff
+  - test_openai_auth_and_404_do_not_trip_circuit
+  - test_openai_circuit_breaker_opens_on_sustained_5xx
+  - test_openai_effort_max_maps_to_high
+  - test_project_skill_discovery
+  - test_redaction_output_consistent
+  - test_reload_command_rebuilds_skill_and_agent_layers
+  - test_reload_config_baseline_advances_on_apply
+
+### shadow-081-m2-http-single-source
+
+- Source: `specs/shadow-081-m2-http-single-source.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-081-m2-http-single-source.spec.md`
+- Satisfies: ``
+- Depends: `shadow-012-mcp-client`, `shadow-013-hooks-system`, `shadow-016-lua-stdlib`
+- Tags: `m2`, `review-fix`, `reuse`, `http`, `class-level`, `done`
+- Last verification: pass at 1791437327 (20/20 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - SSE over TLS 全链路正向（critical）
+  - SSE reader 泛化承载明文与 TLS 双流
+  - SSE 对明文 listener 冒充的 https 端点在自身 TLS 栈内失败（critical）
+  - TLS 信任面单源守卫封死第二套信任面（负例，第五轮修订）
+  - hooks http 行为不回归（负例）
+  - https 会话遇绝对 http endpoint 拒绝明文降级（2026-09-27 新增）
+  - https 无显式端口默认 443
+  - https 请求经 rustls 成功返回（critical）
+  - lua stdlib http 行为不回归（负例）
+  - sse:// 与 sse+tls:// 方言改写不破坏端点
+  - 三 crate 依赖面零新增（负例，reqwest 不引入）
+  - 三消费方均无手写 HTTP 解析（critical）
+  - 单源解析 chunked 与状态码（critical）
+  - 单源读取封顶（负例）
+  - 定界优先序 chunked > Content-Length > 读到关闭（负例）
+  - 结构守卫封死第四份手写（负例）
+  - 脚本可发 POST 带 body 与 headers
+  - 脚本重名帧键被具名拒绝
+  - 调用方头控制字符具名拒绝而自管键静默派生（2026-09-22 评审修订）
+  - 非 http(s) scheme 被拒
+- Test selectors:
+  - test_all_stdlib_modules_available
+  - test_http_consumers_no_new_dependencies
+  - test_http_hook_kind_label
+  - test_https_request_round_trip
+  - test_minimal_http_body_bounded
+  - test_minimal_http_delimiting_precedence
+  - test_minimal_http_parses_chunked_and_status
+  - test_parse_url_https_default_port
+  - test_parse_url_rejects_other_schemes
+  - test_request_header_control_chars_named_rejected
+  - test_shadow_http_forbidden_headers_rejected
+  - test_shadow_http_post_with_body_and_headers
+  - test_single_http_client_source
+  - test_sse_absolute_http_endpoint_downgrade_rejected
+  - test_sse_reader_accepts_plain_and_tls_streams
+  - test_sse_scheme_rewrite_keeps_https_explicit
+  - test_sse_transport_https_connect_tls
+  - test_sse_transport_https_round_trip_tls
+  - test_tls_trust_face_single_source
+
+### shadow-082-m2-http-parse-hardening
+
+- Source: `specs/shadow-082-m2-http-parse-hardening.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-082-m2-http-parse-hardening.spec.md`
+- Satisfies: ``
+- Depends: `shadow-081-m2-http-single-source`
+- Tags: `m2`, `review-fix`, `http`, `class-level`, `done`
+- Last verification: pass at 1791437317 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - authority 家族表驱动断言 host_header 形式（负例）
+  - chunk size 边界家族零 panic（critical）
+  - chunked 数据块内同形字节串不充当终止块（2026-09-22 收尾修订）
+  - 头部字面前缀匹配封死（负例）
+  - 小写与混合大小写 transfer-encoding 仍按 chunked 重组（critical）
+  - 既有单源行为零回归（负例）
+  - 明文 chunked 无终止块被拒（critical）
+  - 明文声明长度截断被拒（critical）
+  - 溢出 chunk size 被错误家族拦截（critical）
+  - 非默认端口出现在 Host 头（critical）
+- Test selectors:
+  - test_chunked_oversize_size_rejected
+  - test_chunked_size_boundary_family
+  - test_chunked_terminator_in_data_lookalike_rejected
+  - test_host_header_includes_port
+  - test_minimal_http_request_round_trip
+  - test_no_case_sensitive_header_prefix_match
+  - test_parse_url_authority_family
+  - test_plaintext_truncated_chunked_rejected_on_clean_close
+  - test_plaintext_truncation_rejected_on_clean_close
+  - test_transfer_encoding_case_insensitive
+
+### shadow-083-m2-mcp-sse-reconnect-bound
+
+- Source: `specs/shadow-083-m2-mcp-sse-reconnect-bound.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-083-m2-mcp-sse-reconnect-bound.spec.md`
+- Satisfies: ``
+- Depends: `shadow-078-m2-mcp-transport-lifecycle`, `shadow-082-m2-http-parse-hardening`
+- Tags: `m2`, `review-fix`, `mcp`, `class-level`, `done`
+- Last verification: pass at 1791437327 (6/6 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - POST 已发出的请求不重发（负例）
+  - SSE 既有行为零回归（负例）
+  - 单次断流重连成功语义不回归（critical）
+  - 断流循环下重连预算耗尽报错（critical）
+  - 重连失败错误家族措辞稳定（负例）
+  - 重连预算单源守卫（负例）
+- Test selectors:
+  - test_sse_connect
+  - test_sse_no_duplicate_post_after_reconnect
+  - test_sse_reconnect_budget_exhausted
+  - test_sse_reconnect_budget_single_source
+  - test_sse_reconnect_failure_bounded
+  - test_sse_reconnects_after_stream_drop
+
+### shadow-084-m2-provider-idle-timeout-symmetry
+
+- Source: `specs/shadow-084-m2-provider-idle-timeout-symmetry.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-084-m2-provider-idle-timeout-symmetry.spec.md`
+- Satisfies: ``
+- Depends: `shadow-080-m2-config-provider-reliability`
+- Tags: `m2`, `review-fix`, `provider`, `class-level`, `done`
+- Last verification: pass at 1791437369 (6/6 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - OpenAI 配置字段默认值与 deepseek 同构（critical）
+  - deepseek 既有 idle 语义不回归（负例）
+  - 三适配器挂起流均在配置超时内断流（critical）
+  - 三适配器既有行为零回归（负例）
+  - 家族结构守卫封死裸 parse_sse（critical）
+  - 结构守卫运行（负例）
+- Test selectors:
+  - test_deepseek_idle_timeout_ends_stalled_stream
+  - test_idle_timeout_family
+  - test_idle_timeout_family_guard
+  - test_openai_effort_max_maps_to_high
+  - test_openai_stream_idle_timeout_default
+
+### shadow-085-m2-hooks-async-rewake-nonblocking
+
+- Source: `specs/shadow-085-m2-hooks-async-rewake-nonblocking.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-085-m2-hooks-async-rewake-nonblocking.spec.md`
+- Satisfies: ``
+- Depends: `shadow-079-m2-hooks-decision-semantics`
+- Tags: `m2`, `review-fix`, `hooks`, `class-level`, `done`
+- Last verification: pass at 1791437333 (6/6 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - asyncRewake dispatch 非阻塞（critical）
+  - dispatch_async 注释与代码一致（负例）
+  - rewake 记录事后到达 summary（critical）
+  - rewake 记录存储有帽
+  - 后台失败与超时 outcome 措辞不回归（负例）
+  - 既有 rewake 可观测语义不回归（负例）
+- Test selectors:
+  - test_asyncrewake_dispatch_nonblocking
+  - test_asyncrewake_failure_and_timeout_outcomes
+  - test_asyncrewake_record_arrives_after_completion
+  - test_plain_async_no_rewake
+  - test_rewake_store_caps_at_limit
+
+### shadow-086-m2-single-source-constants-and-reload-observability
+
+- Source: `specs/shadow-086-m2-single-source-constants-and-reload-observability.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-086-m2-single-source-constants-and-reload-observability.spec.md`
+- Satisfies: ``
+- Depends: `shadow-078-m2-mcp-transport-lifecycle`, `shadow-081-m2-http-single-source`
+- Tags: `m2`, `review-fix`, `cleanup`, `class-level`, `done`
+- Last verification: pass at 1791437327 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - SSE 头上限行为不回归（负例）
+  - SSE 行上限行为不回归（负例）
+  - endpoint 行 move 语义（负例）
+  - mcp 本地 HTTP 上限常量定义删除（critical）
+  - reload 既有基线面不回归（负例；2026-10-07 M1.2 改绑）
+  - 文件恢复后下次 reload 正常 diff（负例）
+  - 激活树 IO 错误与帽命中可见
+  - 请求参数不再深拷贝（负例）
+  - 读取失败的 skill 跳过并报告（critical）
+- Test selectors:
+  - test_http_consts_single_source
+  - test_reload_no_changes_reports_zero
+  - test_reload_revert_to_baseline_reapplies
+  - test_reload_unreadable_skill_rejects_class
+  - test_skill_activation_tree_errors_and_cap_visible
+  - test_sse_connect
+  - test_sse_head_bounded
+  - test_sse_line_bounded
+  - test_sse_reconnects_after_stream_drop
+
+### shadow-087-m2-mcp-transport-id-and-bound
+
+- Source: `specs/shadow-087-m2-mcp-transport-id-and-bound.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-087-m2-mcp-transport-id-and-bound.spec.md`
+- Satisfies: ``
+- Depends: `shadow-082-m2-http-parse-hardening`, `shadow-083-m2-mcp-sse-reconnect-bound`, `shadow-086-m2-single-source-constants-and-reload-observability`
+- Tags: `m2`, `review-fix`, `mcp`, `class-level`, `done`
+- Last verification: pass at 1791437339 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - GET 的 Host header 携带显式端口
+  - id 不匹配的响应被忽略
+  - message_url 前缀保留 IPv6 括号
+  - notification 先到被跳过（critical）
+  - 全事件扫描无匹配 id 报错
+  - 既有单次断流重连语义不回归
+  - 既有语义零回归
+  - 本地 parse_http_url 重定义被封死
+  - 重连 connect 挂死有界报错（critical）
+  - 重连预算结构守卫不回归
+- Test selectors:
+  - test_http_ignores_mismatched_id
+  - test_http_no_matching_response_errors
+  - test_http_notification_before_response_skipped
+  - test_sse_connect
+  - test_sse_get_host_header_carries_port
+  - test_sse_message_url_keeps_ipv6_brackets
+  - test_sse_reconnect_budget_single_source
+  - test_sse_reconnect_hang_bounded
+  - test_sse_reconnects_after_stream_drop
+  - test_transport_url_parsing_single_source
+
+### shadow-088-m2-hooks-rewake-signal-death
+
+- Source: `specs/shadow-088-m2-hooks-rewake-signal-death.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-088-m2-hooks-rewake-signal-death.spec.md`
+- Satisfies: ``
+- Depends: `shadow-079-m2-hooks-decision-semantics`, `shadow-085-m2-hooks-async-rewake-nonblocking`
+- Tags: `m2`, `review-fix`, `hooks`, `class-level`, `done`
+- Last verification: pass at 1791437374 (6/6 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Some(0)|None 回归模式被封死
+  - 信号死亡记 failed（critical）
+  - 既有语义零回归
+  - 正常退出记 ok
+  - 超时记 timeout 族
+  - 非零退出记 failed
+- Test selectors:
+  - test_async_classification_single_source
+  - test_asyncrewake_failure_and_timeout_outcomes
+  - test_asyncrewake_records_rewake_signal
+
+### shadow-089-m2-mcp-frame-classification
+
+- Source: `specs/shadow-089-m2-mcp-frame-classification.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-089-m2-mcp-frame-classification.spec.md`
+- Satisfies: ``
+- Depends: `shadow-087-m2-mcp-transport-id-and-bound`
+- Tags: `m2`, `review-fix`, `mcp`, `class-level`, `done`
+- Last verification: pass at 1791437348 (17/17 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - HTTP 传输撞号 server 请求帧被跳过（critical）
+  - SSE 传输撞号 server 请求帧被跳过
+  - SSE 传输断流后重连路径错误同样保真
+  - SSE 传输结构化错误码透传（critical）
+  - event 行前导的 SSE 体被正确切分（critical）
+  - id 行前导的 SSE 体被正确切分
+  - initialize notify 错误透传守卫（2026-09-27 新增）
+  - stdio 传输撞号 server 请求帧被跳过
+  - 全部帧不可解析时报无匹配错误
+  - 单 JSON 体路径零回归
+  - 无 method 通知帧跳过零回归
+  - 既有语义零回归
+  - 注释行前导的 SSE 体被正确切分
+  - 错误重包模式被封死
+  - 非 JSON data 载荷先到被跳过（critical）
+  - 非 JSON 单帧体报 malformed response（2026-09-27 新增）
+  - 首行嗅探模式被封死
+- Test selectors:
+  - test_frame_classification_single_source
+  - test_http_all_frames_unparseable_errors
+  - test_http_comment_line_first_sse_body
+  - test_http_event_line_first_sse_body
+  - test_http_id_line_first_sse_body
+  - test_http_non_json_data_frame_skipped
+  - test_http_non_json_single_frame_reports_malformed
+  - test_http_server_request_frame_skipped
+  - test_initialize_notify_error_passthrough_guard
+  - test_response_frames_body_mode_family
+  - test_sse_error_pipe_no_rewrap
+  - test_sse_protocol_error_code_preserved
+  - test_sse_reconnect_budget_exhausted
+  - test_sse_server_request_frame_skipped
+  - test_stdio_notification_skipped_not_fatal
+  - test_stdio_server_request_frame_skipped
+  - test_stdio_transport_connect
+
+### shadow-090-m3-anthropic-wire-contract
+
+- Source: `specs/shadow-090-m3-anthropic-wire-contract.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-090-m3-anthropic-wire-contract.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m3`, `review-fix`, `anthropic`, `provider`, `class-level`, `done`
+- Last verification: pass at 1791437336 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 028 布局与映射基线零回归（critical）
+  - TTL 类型禁止裸秒数序列化
+  - compact 后三条前导 system 全部到达 wire（critical）
+  - skip_cache_write 不产生顶层字段（critical）
+  - warm-up 前缀语义（截断至最后一条 user）
+  - warm_up 注释与行为一致性守卫
+  - 单 system 现状零回归
+  - 无 system 前导零回归
+  - 生产链路请求体合法性
+  - 静态 system 断点 TTL 序列化为 1h（critical）
+  - 默认断点不带 ttl 字段
+- Test selectors:
+  - test_all_adapters_serialize_system
+  - test_all_leading_system_messages_reach_wire
+  - test_cache_ttl_no_raw_seconds
+  - test_max_tokens_zero_warmup_body
+  - test_no_system_message_still_places_marker
+  - test_normal_request_marker_last
+  - test_skip_cache_write_no_top_level_field
+  - test_static_core_cache_control
+  - test_static_core_ttl_wire_value
+  - test_tools_breakpoint_on_last_tool
+  - test_warmup_comment_matches_behavior
+
+### shadow-091-m3-anthropic-reliability-symmetry
+
+- Source: `specs/shadow-091-m3-anthropic-reliability-symmetry.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-091-m3-anthropic-reliability-symmetry.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m3`, `review-fix`, `anthropic`, `provider`, `core`, `class-level`, `done`
+- Last verification: pass at 1791437380 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 084 idle 家族守卫零回归
+  - anthropic 429 重试后成功（critical）
+  - anthropic 60s idle 窗口真实生效（critical）
+  - anthropic 不可重试错误不重试
+  - anthropic 重试预算耗尽上抛
+  - core 不再叠加外层 idle timeout（critical）
+  - is_retryable 共享单源守卫
+  - max_retries 为 0 仍做一次尝试
+  - openai/deepseek 重试行为零回归
+- Test selectors:
+  - test_anthropic_429_retries_with_backoff
+  - test_anthropic_auth_error_no_retry
+  - test_anthropic_idle_window_not_clamped
+  - test_anthropic_max_retries_zero_still_attempts
+  - test_anthropic_retries_exhausted_errors
+  - test_core_no_outer_stream_timeout
+  - test_idle_timeout_family
+  - test_is_retryable_single_source
+  - test_openai_429_retries_with_backoff
+
+### shadow-092-m3-memory-replace-loop-safety
+
+- Source: `specs/shadow-092-m3-memory-replace-loop-safety.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-092-m3-memory-replace-loop-safety.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m3`, `review-fix`, `memory`, `class-level`, `done`
+- Last verification: pass at 1791437375 (1/1 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 纯代码 dream 面退役无残留（2026-10-07 M1.2 改绑）
+- Test selectors:
+  - test_legacy_dream_pass_removed_structural
+
+### shadow-093-m3-constant-semantics-dead-surface
+
+- Source: `specs/shadow-093-m3-constant-semantics-dead-surface.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-093-m3-constant-semantics-dead-surface.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m3`, `review-fix`, `cleanup`, `class-level`, `done`
+- Last verification: pass at 1791437358 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - AgentLoop 与 Compactor 共享同一解析窗口
+  - collect_final_text 不复存在
+  - message_start 缺 usage 的内容流报 MissingUsage（critical）
+  - signature_delta 不产出 chunk
+  - subagent 结果面仍经 ResultBudget
+  - thinking_delta 作为 Text 产出（critical）
+  - 摘要上限不挪用为会话输出上限（critical）
+  - 显式 max_tokens 透传不变
+  - 标准流零回归
+  - 正常流 usage 存在零回归
+  - 混排文本分段加权
+  - 空流保持非流响应错误优先
+  - 纯 CJK 估算 1 char/token
+  - 纯拉丁估算逐值零回归（critical）
+  - 预算推导路径零回归
+- Test selectors:
+  - test_anthropic_empty_stream_badframe_first
+  - test_anthropic_missing_usage_guard
   - test_anthropic_ping_keeps_tool_accumulator
-  - test_chat_completions_usage_dedup
-  - test_delta_content_with_tool_calls_preserved
-  - test_missing_usage_error_surfaced
-  - test_parsers_bad_frame_behavior_consistent
-  - test_sse_terminated_huge_event_capped
+  - test_anthropic_signature_delta_silent
+  - test_anthropic_thinking_delta_text_passthrough
+  - test_anthropic_usage_mapping
+  - test_budget_default_unchanged
+  - test_collect_final_text_removed
+  - test_estimate_tokens_ascii_unchanged
+  - test_estimate_tokens_cjk_weighted
+  - test_estimate_tokens_mixed_script
+  - test_event_text_capped_to_result_budget
+  - test_explicit_max_tokens_passthrough
+  - test_max_tokens_default_semantic_split
+  - test_resolved_window_single_source_guard
 
-### shadow-056-m1r5-provider-credential
+### shadow-094-m3-anthropic-warmup-wire-compliance
 
-- Source: `specs/shadow-056-m1r5-provider-credential.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-056-m1r5-provider-credential.spec.md`
+- Source: `specs/shadow-094-m3-anthropic-warmup-wire-compliance.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-094-m3-anthropic-warmup-wire-compliance.spec.md`
 - Satisfies: ``
-- Depends: `shadow-004-provider-deepseek`, `shadow-036-m1r3-credential-resume`, `shadow-045-m1r4-provider-reliability`
-- Tags: `m1`, `review-fix`, `provider`, `security`, `done`
-- Last verification: pass at 1791435583 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
+- Depends: `shadow-090-m3-anthropic-wire-contract`, `shadow-091-m3-anthropic-reliability-symmetry`
+- Tags: `m3`, `review-fix`, `anthropic`, `provider`, `class-level`, `done`
+- Last verification: pass at 1791437346 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - 404 模型不存在不打开熔断（critical）
-  - 5xx/429 仍计失败触发熔断
-  - auth file 空 api_key 视为未配置（critical）
-  - deepseek/openai/anthropic 三适配器尾斜杠均归一（critical）
-  - env 空白键回退下一来源（critical）
-  - max_retries=1 执行一次重试（critical）
-  - 坏 auth 文件显式报错（critical）
-  - 预热在生产路径被调用（critical）
-  - 默认 max_retries=3 允许 3 次重试
+  - anthropic 生产源码无 reasoning_effort 回潮（critical）
+  - effort 参与 latch 零回归
+  - effort 配置不产出 reasoning_effort 键（critical）
+  - thinking 会话跳过预热（critical）
+  - thinking 跳过后 latch 一致性保留
+  - warm-up body 移除 stream 键（critical）
+  - warm-up 通过语义校验端点（critical）
+  - 单消息请求 skip 不落末条标记
+  - 合并用户 run 压阈值布局不声明（190 评审修复轮）
+  - 四种 options 形状的顶层键都在官方清单内（critical）
+  - 多消息 skip 同样零消息级标记
+  - 非 thinking 预热行为零回归
 - Test selectors:
-  - test_404_does_not_trip_circuit_breaker
-  - test_5xx_still_trips_breaker
-  - test_all_adapters_base_url_normalized
   - test_anthropic_warm_up_invoked_production
-  - test_auth_file_blank_key_treated_absent
-  - test_default_max_retries_allows_three
-  - test_env_whitespace_key_falls_through
-  - test_from_auth_file_malformed_errors
-  - test_max_retries_one_allows_one_retry
-
-### shadow-057-m1r5-session-store
-
-- Source: `specs/shadow-057-m1r5-session-store.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-057-m1r5-session-store.spec.md`
-- Satisfies: ``
-- Depends: `shadow-003-session-persistence`, `shadow-036-m1r3-credential-resume`, `shadow-046-m1r4-session-store`
-- Tags: `m1`, `review-fix`, `persistence`, `done`
-- Last verification: pass at 1791435583 (13/13 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - ToolCall 与 UserPrompt/PermissionDenied 脱敏同源同级（critical）
-  - 劈裂多字节字符的尾行不 brick 会话（critical）
-  - 命令串内 Bearer 凭证被脱敏（critical）
-  - 并发双写方 append 不产生重复 seq（critical）（2026-09-28 RO-5 修订：
-  - 撕裂尾行 trim 后追加 seq 连续
-  - 撕裂尾行不计入 count_events（critical）
-  - 新建会话 header 立即在盘且可加载（critical）（2026-09-28 RO-8 修订
-  - 无换行尾部后追加不产生拼接坏行（critical）
-  - 普通命令文本保持可读
-  - 热路径追加不整文件重数（critical）（2026-09-28 bff91a2 复审 F-4 修订
-  - 计数缓存热路径上的单事件追加 seq 正确（critical）（2026-09-28 RO-8④
-  - 超限会话文件拒绝加载（critical）
-  - 跨实例（跨进程 flock 面）append 不产生重复 seq（2026-09-28 RO-5
-- Test selectors:
-  - test_append_after_no_newline_tail_no_concat
-  - test_append_after_torn_tail_seq_continuous
-  - test_appends_land_on_warm_count_cache
-  - test_concurrent_append_no_duplicate_seq
-  - test_concurrent_cross_instance_append_no_duplicate_seq
-  - test_count_events_skips_torn_tail
-  - test_create_session_header_present_and_loadable
-  - test_export_keeps_benign_command
-  - test_export_redaction_same_source_across_events
-  - test_export_redacts_token_in_command_string
-  - test_oversized_session_rejected
-  - test_torn_multibyte_tail_recoverable
-  - test_warm_cache_appends_do_not_reread_file
-
-### shadow-058-m1r5-config-layer
-
-- Source: `specs/shadow-058-m1r5-config-layer.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-058-m1r5-config-layer.spec.md`
-- Satisfies: ``
-- Depends: `shadow-008-config-layer`, `shadow-047-m1r4-config-layer`
-- Tags: `m1`, `review-fix`, `config`, `security`, `done`
-- Last verification: pass at 1791435584 (13/13 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - SecurityKeyPolicy 有生产消费者
-  - [Provider] 与 [provider] 并存报错或确定性合并（critical）
-  - api_key_env 变更要求重启
-  - is_security_key 委托 SecurityKeyPolicy（critical）
-  - 全部真实凭据类变更均要求重启（critical）
-  - 受信项目本地层普通键仍生效
-  - 幻影 api_key_file 分支移除
-  - 指向项目外的符号链接 include 被拒（critical）
-  - 数组含非字符串项不静默丢弃
-  - 整数 enabled 报配置错误（critical）
-  - 未受信项目本地层安全键被剥离（critical）
-  - 长写入过程中不触发 reload（critical）
-  - 项目内真实 include 仍生效
-- Test selectors:
-  - test_all_credential_classes_require_restart
-  - test_api_key_env_change_requires_restart
-  - test_bool_type_mismatch_errors
-  - test_case_variant_section_collision_diagnosed
-  - test_include_inside_project_works
-  - test_include_symlink_escape_rejected
-  - test_is_security_key_delegates_single_source
-  - test_no_phantom_api_key_file_leaf
-  - test_security_key_policy_has_consumer
-  - test_string_array_type_mismatch_errors
-  - test_trusted_local_layer_normal_keys_apply
-  - test_untrusted_local_layer_security_keys_stripped
-  - test_watcher_flushes_on_quiescence
-
-### shadow-059-m1r5-cli-modes
-
-- Source: `specs/shadow-059-m1r5-cli-modes.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-059-m1r5-cli-modes.spec.md`
-- Satisfies: ``
-- Depends: `shadow-009-cli-modes`, `shadow-048-m1r4-cli-modes`
-- Tags: `m1`, `review-fix`, `cli`, `done`
-- Last verification: pass at 1791435590 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - --continue 无会话输出 ok:false JSON
-  - --no-approve 下 bash 拒绝（critical）
-  - Ctrl-C 后下一 prompt 正常执行（critical）
-  - provider 失败显示错误（critical）
-  - resume 会话 agent 有记忆且新轮持久化（critical）
-  - resume 失败输出 ok:false JSON
-  - run 裸 --resume 输出 ok:false JSON
-  - 全部前置失败路径均输出 ok:false JSON（critical）
-  - 成功路径 stdout 仅 JSON
-  - 批请求按元素处理
-  - 通知不回响应（critical）
-- Test selectors:
-  - test_interactive_ctrl_c_then_next_prompt_works
-  - test_interactive_no_approve_denies_bash
-  - test_interactive_resume_seeds_agent_and_persists
-  - test_interactive_turn_error_visible
-  - test_rpc_batch_processed_per_element
-  - test_rpc_notification_no_response
-  - test_run_json_all_pre_turn_failures_emit_report
-  - test_run_json_bare_resume_reports
-  - test_run_json_continue_empty_store_reports
-  - test_run_json_resume_failure_emits_report
-  - test_run_json_success_stdout_only_json
-
-### shadow-060-m1r5-tui-wiring
-
-- Source: `specs/shadow-060-m1r5-tui-wiring.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-060-m1r5-tui-wiring.spec.md`
-- Satisfies: ``
-- Depends: `shadow-010-tui-framework`, `shadow-011-tui-env-adaptation`, `shadow-050-m1r4-tui-wiring`
-- Tags: `m1`, `review-fix`, `tui`, `done`
-- Last verification: pass at 1791435592 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - stdin 管道时降级 Plain（critical）
-  - 内容以 ++ 开头的变更行标 Add（critical）
-  - 无换行长流单行被截断（critical）
-  - 未手动滚动时新内容可见（critical）
-  - 海量工具调用卡片不无界增长（critical）
-  - 用户手动滚动后不强制跟随
-  - 真实文件头仍标 Other
-  - 短内容不露出空行
-  - 长单行可滚到底（critical）
-- Test selectors:
-  - test_diff_add_line_starting_plusplus_classified_add
-  - test_diff_file_header_still_other
-  - test_long_wrapped_line_scrollable_to_bottom
-  - test_manual_scroll_stops_follow
-  - test_open_line_truncated_not_unbounded
-  - test_piped_stdin_mode_not_tui
-  - test_short_content_clamp_no_blank_rows
-  - test_streaming_auto_follows_bottom
-  - test_tool_cards_evict_oldest
-
-### shadow-061-m1r6-permission-security
-
-- Source: `specs/shadow-061-m1r6-permission-security.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-061-m1r6-permission-security.spec.md`
-- Satisfies: ``
-- Depends: `shadow-007-permission-model`, `shadow-035-m1r3-permission-security`, `shadow-042-m1r4-permission-security`, `shadow-052-m1r5-permission-security`
-- Tags: `m1`, `review-fix`, `security`, `done`
-- Last verification: pass at 1791435593 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 单引号内 $(...) 仍惰性
-  - 双引号内 $(...) 命令替换被拦截（critical）
-  - 双引号内 $(curl|sh) 下载执行被拦截（critical）
-  - 双引号内反引号命令替换被拦截（critical）
-  - 双引号内算术展开不误伤
-  - 双引号内纯字面控制符不误伤
-  - 引号内分号 grep 仍 Allow（不误伤回归）
-  - 拆词器在双引号内拆分 $( 与反引号
-  - 裸命令替换仍被拦截
-  - 转义反引号与转义 $( 在双引号内仍惰性
-- Test selectors:
-  - test_double_quote_arithmetic_still_safe
-  - test_double_quote_backtick_not_safe
-  - test_double_quote_dollar_paren_not_safe
-  - test_double_quote_download_exec_not_safe
-  - test_double_quote_literal_semicolon_still_safe
-  - test_escaped_substitution_in_double_quote_inert
-  - test_quoted_semicolon_grep_not_ask
-  - test_single_quote_dollar_paren_inert
-  - test_split_segments_double_quote_command_substitution
-  - test_unquoted_command_substitution_not_safe
-
-### shadow-062-m1r6-cache-flags-wiring
-
-- Source: `specs/shadow-062-m1r6-cache-flags-wiring.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-062-m1r6-cache-flags-wiring.spec.md`
-- Satisfies: ``
-- Depends: `shadow-005-cache-discipline`, `shadow-020-cache-diagnostics`, `shadow-027-compaction`, `shadow-051-m1r4-cache-diagnostics`, `shadow-054-m1r5-core-loop`
-- Tags: `m1`, `review-fix`, `cache-discipline`, `done`
-- Last verification: pass at 1791435592 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 压缩重热轮不影响稳态命中率
-  - 工具集变化后系统提示重建且指纹改变（critical）
-  - 工具集未变化时系统提示保持冻结
-  - 清空门闩使指纹回到空哈希
-  - 生产入口翻转门闩改变指纹（critical）
-  - 空键门闩写入被拒绝
-  - 调用压缩钩子后下一轮标记为 post-compact（critical）
-  - 门闩首写锁定语义保持
-- Test selectors:
-  - test_agent_latch_flip_changes_fingerprint
-  - test_clear_latches_resets_fingerprint
-  - test_compact_hook_marks_next_turn_post_compact
-  - test_latch_first_write_wins_via_agent
-  - test_post_compact_turn_excluded_from_steady_rate
-  - test_set_latch_rejects_empty_key
-  - test_system_prompt_stable_when_toolset_unchanged
-  - test_toolset_change_rebuilds_system_prompt_via_loop
-
-### shadow-063-m1r7-process-substitution
-
-- Source: `specs/shadow-063-m1r7-process-substitution.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-063-m1r7-process-substitution.spec.md`
-- Satisfies: ``
-- Depends: `shadow-007-permission-model`, `shadow-052-m1r5-permission-security`, `shadow-061-m1r6-permission-security`
-- Tags: `m1`, `review-fix`, `security`, `done`
-- Last verification: pass at 1791435600 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - > 后接空白的重定向不拆分
-  - allowlist 前缀不自动放行进程替换（critical）
-  - 全部命令替换/进程替换形态经 safe 动词不得 Safe（critical，表驱动）
-  - 单引号内 $( 与引号内分号仍 Allow（061 回归）
-  - 单引号内 <( 仍惰性
-  - 双引号内 $( 命令替换仍被拦截（061 回归）
-  - 双引号内 <( 仍惰性
-  - 双引号内反引号命令替换仍被拦截（061 回归）
-  - 拆词器对每个执行形态都拆分（结构守卫）
-  - 白名单条目保持、只读动词仍 Safe
-  - 非执行构造保持 Safe（负例，表驱动）
-- Test selectors:
-  - test_allowlist_chain_guard_process_substitution
-  - test_double_quote_backtick_still_blocked
-  - test_double_quote_command_substitution_still_blocked
-  - test_double_quote_process_substitution_inert
-  - test_non_executing_forms_stay_safe
-  - test_quoted_data_still_safe_regression
-  - test_redirect_with_space_not_split
-  - test_safe_whitelist_verbs_unchanged
-  - test_shell_execution_forms_not_safe
-  - test_single_quote_process_substitution_inert
-  - test_split_segments_handles_every_documented_form
-
-### shadow-064-m1r7-resume-dangling-toolcall
-
-- Source: `specs/shadow-064-m1r7-resume-dangling-toolcall.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-064-m1r7-resume-dangling-toolcall.spec.md`
-- Satisfies: ``
-- Depends: `shadow-003-session-persistence`, `shadow-036-m1r3-credential-resume`, `shadow-044-m1r4-core-loop`
-- Tags: `m1`, `review-fix`, `correctness`, `resume`, `done`
-- Last verification: pass at 1791435600 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 中断会话经 resume 后首个续轮请求无悬挂 tool_calls（集成）
-  - 全解析会话重建结果与现状一致（回归）
-  - 全部失败形状的重建输出满足配对不变量（critical，表驱动）
-  - 悬挂事件写入磁盘会话文件后 resume 净化（file-output 覆盖）
-  - 有正文的悬挂段保留正文、清空调用（critical）
-  - 纯悬挂 ToolCall（无正文）不进入重建消息（critical）
-  - 部分解析批量只保留已解析调用
-  - 重建路径内建 well-formedness 断言（结构守卫）
-- Test selectors:
-  - test_dangling_toolcall_persisted_to_file_then_resume_cleans
-  - test_interrupted_session_resume_continuation_wellformed
-  - test_reconstruct_drops_dangling_tool_call
-  - test_reconstruct_keeps_text_of_interrupted_segment
-  - test_reconstruct_normal_resume_unchanged
-  - test_reconstruct_output_always_wellformed
-  - test_reconstruct_partial_batch_keeps_resolved_only
-  - test_reconstruct_wellformedness_guard_active
-
-### shadow-065-m1r7-interactive-persist
-
-- Source: `specs/shadow-065-m1r7-interactive-persist.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-065-m1r7-interactive-persist.spec.md`
-- Satisfies: ``
-- Depends: `shadow-009-cli-modes`, `shadow-031-auth-audit`, `shadow-048-m1r4-cli-modes`
-- Tags: `m1`, `review-fix`, `correctness`, `persistence`, `done`
-- Last verification: pass at 1791435600 (7/7 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 交互 turn 后会话 JSONL 含用户提示（critical）
-  - 交互会话 resume 重建 user-first 会话
-  - 失败 turn 的终态事件持久化到会话（critical）
-  - 成功 turn 与提示各写一次、不重复
-  - 持久化入口与 run.rs 事件构造语义一致
-  - 持有会话存储的注入模式均产生 UserPrompt 事件（critical，表驱动）
-  - 结构性守卫：每个生产注入点有对称持久化（结构守卫）
-- Test selectors:
-  - test_inject_sites_have_symmetric_persist
-  - test_interactive_failed_turn_persists_terminal_events
-  - test_interactive_persist_helper_shared_with_run
-  - test_interactive_prompt_written_exactly_once
-  - test_interactive_resume_reconstructs_user_first
-  - test_interactive_turn_persists_user_prompt
-  - test_prompt_persistence_symmetric_across_modes
-
-### shadow-066-m1r7-compaction-fork-wiring
-
-- Source: `specs/shadow-066-m1r7-compaction-fork-wiring.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-066-m1r7-compaction-fork-wiring.spec.md`
-- Satisfies: ``
-- Depends: `shadow-027-compaction`, `shadow-062-m1r6-cache-flags-wiring`, `shadow-003-session-persistence`, `shadow-014-slash-commands`
-- Tags: `m1`, `review-fix`, `wiring`, `compaction`, `done`
-- Last verification: pass at 1791435601 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - /compact 斜杠命令可派发（critical）
-  - /compact 时 fork 零点且 child 续号正确（critical，027 修订）
-  - compact_session 替换会话消息并追加压缩事件（critical）
-  - fork 未知父会话返回错误（错误路径）
-  - fork 父链 resume 端到端（回归）
-  - 交互命令入口路由 /compact 到压缩路径
-  - 压缩与 fork 入口均有生产调用者（critical，结构守卫）
-  - 可达性守卫能抓回已知死机制（守卫有效）
-  - 生产构造经 provider 完成压缩（2026-09-29 修订：生产生成器 = 027 修订的
-- Test selectors:
-  - test_compact_fork_unknown_parent_errors
-  - test_compact_forks_session_and_child_continues
-  - test_compact_session_replaces_messages_and_marks_post_compact
-  - test_compact_slash_command_dispatch
-  - test_compaction_fork_have_production_callers
-  - test_fork_resume_chain_end_to_end
-  - test_interactive_compact_command_wires_compact_session
-  - test_production_generator_default_compacts_via_provider
-  - test_reachability_guard_detects_dead_mechanism
-
-### shadow-067-m1r7-interrupt-behavior
-
-- Source: `specs/shadow-067-m1r7-interrupt-behavior.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-067-m1r7-interrupt-behavior.spec.md`
-- Satisfies: ``
-- Depends: `shadow-006-tool-system`, `shadow-043-m1r4-tool-pipeline`
-- Tags: `m1`, `review-fix`, `correctness`, `tooling`, `done`
-- Last verification: pass at 1791435606 (5/5 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - Block 在途调用解决前后续调用不启动（critical）
-  - Block/Cancel 行为差异（行为回归）
-  - ToolDefinition 全部字段在编排路径被读取（critical，结构守卫）
-  - 同参数 Cancel 工具仍超时（对照）
-  - 慢 Block 工具在每调用超时内未完成仍得到真实结果（critical）
-- Test selectors:
-  - test_block_tool_blocks_subsequent_calls
-  - test_block_tool_runs_to_completion_on_slow
-  - test_block_vs_cancel_behavior_difference
-  - test_cancel_tool_times_out_on_slow
-  - test_tool_definition_fields_all_consumed
-
-### shadow-068-m1r7-core-efficiency
-
-- Source: `specs/shadow-068-m1r7-core-efficiency.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-068-m1r7-core-efficiency.spec.md`
-- Satisfies: ``
-- Depends: `shadow-020-cache-diagnostics`, `shadow-043-m1r4-tool-pipeline`, `shadow-005-cache-discipline`
-- Tags: `m1`, `review-fix`, `efficiency`, `done`
-- Last verification: pass at 1791435610 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - spill 文件删除后聚合预算仍正确计量（critical）
-  - spill 文件删除后聚合预算仍正确计量（行为回归）
-  - 多阶段请求消息序列与全量重建逐字节一致（critical）
-  - 失败 turn 后 last_events 含错误事件（回归）
-  - 成功 turn 不克隆 last_events
-  - 携带计数与字符数一致
-  - 窗口内稳态命中率与破坏检测仍正确
-  - 计量路径不调用整文件读取（critical，结构守卫）
-  - 记录数封顶
-  - 请求体缓存跨 turn 不残留
-- Test selectors:
-  - test_aggregate_budget_no_disk_read
-  - test_diagnostics_records_bounded
-  - test_diagnostics_window_rate_and_break_correct
-  - test_failed_turn_last_events_contains_error
-  - test_request_body_cache_resets_per_turn
-  - test_request_body_matches_full_rebuild_across_phases
-  - test_spilled_bytes_counted_without_reading_file
-  - test_spilled_count_matches_char_count
-  - test_successful_turn_does_not_grow_last_events
-
-### shadow-069-m1r7-execpolicy-efficiency
-
-- Source: `specs/shadow-069-m1r7-execpolicy-efficiency.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-069-m1r7-execpolicy-efficiency.spec.md`
-- Satisfies: ``
-- Depends: `shadow-007-permission-model`, `shadow-061-m1r6-permission-security`
-- Tags: `m1`, `review-fix`, `efficiency`, `done`
-- Last verification: pass at 1791435604 (4/4 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 判定路径不自行二次拆词（critical，结构守卫）
-  - 安全命令单次拆词仍 Allow
-  - 拆词次数收敛为每次评估一次（结构约束）
-  - 链式命令经单次拆词仍正确拒绝（critical）
-- Test selectors:
-  - test_chained_command_single_split_equivalent
-  - test_evaluate_raw_splits_once
-  - test_judgement_paths_do_not_resplit
-  - test_safe_command_single_split_equivalent
-
-### shadow-070-m1r7-cli-efficiency
-
-- Source: `specs/shadow-070-m1r7-cli-efficiency.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-070-m1r7-cli-efficiency.spec.md`
-- Satisfies: ``
-- Depends: `shadow-009-cli-modes`, `shadow-048-m1r4-cli-modes`
-- Tags: `m1`, `review-fix`, `efficiency`, `done`
-- Last verification: pass at 1791435606 (5/5 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - resume 渲染的历史与 store 一致
-  - seed 返回的事件与 store.resume 逐项一致（critical）
-  - 一次 resume 启动只读文件一次（行为证明）
-  - 未知/损坏会话的 seed 仍返回错误且不落空渲染
-  - 渲染侧使用 seed 事件且不再二次 resume（结构约束）
-- Test selectors:
-  - test_resume_renders_restored_history
-  - test_resume_restores_without_second_resume_call
-  - test_resume_seed_error_surfaces
-  - test_resume_startup_reads_file_once
-  - test_seed_returns_events_matching_store_resume
-
-### shadow-071-m1r7-tui-efficiency
-
-- Source: `specs/shadow-071-m1r7-tui-efficiency.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-071-m1r7-tui-efficiency.spec.md`
-- Satisfies: ``
-- Depends: `shadow-010-tui-framework`, `shadow-050-m1r4-tui-wiring`
-- Tags: `m1`, `review-fix`, `efficiency`, `done`
-- Last verification: pass at 1791435613 (7/7 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - resize 后高度重算
-  - 内容变更入口全部触发缓存失效（critical，结构守卫）
-  - 内容变更后缓存失效、高度反映新内容（critical）
-  - 内容未变时连续渲染复用缓存（结构约束）
-  - 多帧渲染输出与未缓存基线一致（回归）
-  - 对未知 call_id 展开/折叠不污染缓存（错误路径）
-  - 展开卡片参数行缓存且不陈旧
-- Test selectors:
-  - test_render_cache_invalidated_on_all_mutation_sites
-  - test_render_output_equivalent_across_frames
-  - test_toggle_unknown_card_does_not_poison_cache
-  - test_tool_card_args_cached_and_not_stale
-  - test_unchanged_render_reuses_cache
-  - test_wrapped_height_recomputes_on_resize
-  - test_wrapped_height_updates_after_push_delta
-
-### shadow-072-m1r7-invariant-guards
-
-- Source: `specs/shadow-072-m1r7-invariant-guards.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-072-m1r7-invariant-guards.spec.md`
-- Satisfies: ``
-- Depends: `shadow-002-core-loop`, `shadow-003-session-persistence`, `shadow-007-permission-model`, `shadow-009-cli-modes`, `shadow-020-cache-diagnostics`
-- Tags: `m1`, `review-fix`, `invariants`, `done`
-- Last verification: pass at 1791435620 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - 任意事件形状重建满足配对不变量（critical）
-  - 全部字段被执行路径读取（critical）
-  - 守卫测试集随工作区测试常驻
-  - 已知死机制被守卫抓住（critical）
-  - 悬挂形状被断言拦截
-  - 持有会话存储的注入模式均对称持久化（critical）
-  - 新增字段未消费即失败
-  - 新增注入模式未配持久化即失败
-  - 白名单 API 显式豁免
-  - 白名单变更须显式理由（守卫自守）
-- Test selectors:
-  - guard_allowlist_changes_require_explicit_reason
-  - guard_cli_prompt_persistence_symmetric
-  - guard_cli_prompt_symmetry_rejects_unpaired_inject
-  - guard_detects_known_dead_mechanism
-  - guard_resume_reconstruction_always_wellformed
-  - guard_resume_reconstruction_rejects_dangling
-  - guard_suite_runs_with_workspace_tests
-  - guard_tool_definition_field_consumption_rejects_unread
-  - guard_tool_definition_fields_all_consumed
-  - guard_zero_production_caller_allowlist_explicit
-
-### shadow-073-m1r8-compact-fork-continuation
-
-- Source: `specs/shadow-073-m1r8-compact-fork-continuation.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-073-m1r8-compact-fork-continuation.spec.md`
-- Satisfies: ``
-- Depends: `shadow-066-m1r7-compaction-fork-wiring`, `shadow-003-session-persistence`, `shadow-065-m1r7-interactive-persist`
-- Tags: `m1`, `review-fix`, `session`, `compaction`, `wiring`, `done`
-- Last verification: pass at 1791435615 (10/10 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - /compact 后下一条 prompt 写入 child 会话（critical）
-  - Compaction 事件持久化失败时指针不切换（错误路径）
-  - fork 失败时指针不切换且错误可见（错误路径）
-  - rpc agent.compact 豁免不回归（负例，066 豁免决策的覆盖）
-  - 修复后守卫通过（阴性证明）
-  - 切换语义被结构性约束（指针切换不可绕过）
-  - 压缩后的后续 turn 事件批量写入 child
-  - 守卫抓回本断层（守卫有效，阳性证明）
-  - 无会话存储时行为不变（负例）
-  - 连续两次 /compact 形成 fork 链
-- Test selectors:
-  - test_compact_command_signature_requires_session_slot
-  - test_compact_event_persist_failure_no_half_switch
-  - test_compact_fork_failure_keeps_parent_session
-  - test_compact_switches_session_and_next_prompt_writes_child
-  - test_compact_without_store_compacts_in_memory
-  - test_guard_detects_dropped_fork_session_id
-  - test_guard_fork_session_id_consumed_after_fix
-  - test_post_compact_turns_append_to_child
-  - test_repeated_compact_forks_from_child
-  - test_rpc_compact_stores_no_session
-
-### shadow-074-m1r8-redirect-target-family-guard
-
-- Source: `specs/shadow-074-m1r8-redirect-target-family-guard.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-074-m1r8-redirect-target-family-guard.spec.md`
-- Satisfies: ``
-- Depends: `shadow-007-permission-model`, `shadow-052-m1r5-permission-security`, `shadow-061-m1r6-permission-security`, `shadow-063-m1r7-process-substitution`
-- Tags: `m1`, `review-fix`, `security`, `execpolicy`, `permission`, `done`
-- Last verification: pass at 1791435618 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - HOME 归一化覆盖波浪号与变量
-  - 判定链按序生效（deny 规则 → 本守卫 → safe 启发式）
-  - 启动配置与凭证族重定向被拒
-  - 守卫能抓回旧形态（阳性证明）
-  - 家族表可扩展走单源路径（结构 + 行为）
-  - 已批准前缀不能豁免敏感重定向
-  - 引号内的重定向符号是数据（负例，061/063 语义不回归）
-  - 敏感路径字面量不允许散落正则（结构守卫）
-  - 良性重定向不回归（负例）
-  - 认证文件重定向被拒（critical，探针复现用例）
-  - 重定向形态族全覆盖（表驱动）
-- Test selectors:
-  - test_approved_prefix_with_sensitive_redirect_demoted
-  - test_benign_redirect_stays_safe
-  - test_family_table_extension_single_source
-  - test_quoted_redirect_operator_is_data
-  - test_redirect_guard_precedence_chain
-  - test_redirect_home_normalization
-  - test_redirect_operator_forms_all_covered
-  - test_redirect_to_auth_files_dangerous
-  - test_redirect_to_shell_and_credential_targets
-  - test_sensitive_targets_single_source
-  - test_single_source_guard_detects_scattered_literal
+  - test_effort_latch_flip_rejected
+  - test_effort_never_serializes_reasoning_effort
+  - test_no_reasoning_effort_in_anthropic_source
+  - test_plan_breakpoints_merged_user_run_no_marker
+  - test_skip_cache_write_no_message_marker
+  - test_skip_marker_absent_on_single_message
+  - test_thinking_session_skips_warmup
+  - test_thinking_skip_keeps_latch
+  - test_top_level_keys_match_official_reference
+  - test_warmup_body_omits_stream
+  - test_warmup_passes_strict_endpoint
 

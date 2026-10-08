@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-089-m2-mcp-frame-classification"
 inherits: project
-tags: [m2, review-fix, mcp, class-level]
+tags: [m2, review-fix, mcp, class-level, done]
 depends: [shadow-087-m2-mcp-transport-id-and-bound]
 estimate: 1d
 ---

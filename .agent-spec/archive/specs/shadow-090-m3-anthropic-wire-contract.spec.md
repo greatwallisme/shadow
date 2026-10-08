@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-090-m3-anthropic-wire-contract"
 inherits: project
-tags: [m3, review-fix, anthropic, provider, class-level]
+tags: [m3, review-fix, anthropic, provider, class-level, done]
 estimate: 1d
 ---
 

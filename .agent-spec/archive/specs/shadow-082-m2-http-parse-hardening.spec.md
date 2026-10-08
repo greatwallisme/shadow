@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-082-m2-http-parse-hardening"
 inherits: project
-tags: [m2, review-fix, http, class-level]
+tags: [m2, review-fix, http, class-level, done]
 depends: [shadow-081-m2-http-single-source]
 estimate: 0.5d
 ---

@@ -1897,3 +1897,288 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
     层级: 集成
   当 检查守卫白名单 定义，每项必须显式并注明理由
   那么 无理由的白名单项即违反（守卫自身不被静默放宽）
+
+<!-- 来源: shadow-075-m1r8-policy-and-turn-semantics -->
+### Rule: arithmetic-split-single-source — 算术展开豁免单源一致
+
+场景: 裸位置算术展开不再拆词（critical）
+  标签: critical
+  测试:
+    过滤: test_bare_arithmetic_expansion_not_split
+    层级: 单元
+  当 对 `echo $((1+1))`、`x=$((2*3))` 求值
+  那么 split_segments 返回单段、classify 不因算术降级（echo 前缀保持 Safe 路径判定）
+
+场景: 裸位置命令替换仍拆词（负例，061 不回归）
+  测试:
+    过滤: test_bare_command_substitution_still_splits
+    层级: 单元
+  当 对 `echo $(rm -rf /)` 求值
+  那么 拆为多段且不放行（命令替换拆词语义不变）
+
+场景: 双引号内行为不回归（负例）
+  测试:
+    过滤: test_double_quoted_arithmetic_unchanged
+    层级: 单元
+  当 对 `echo "$((1+1))"` 与 `echo "$(rm x)"` 求值
+  那么 前者不拆、后者拆（is_command_substitution_byte 行为零变化）
+
+场景: 两判定式结构一致（守卫）
+  测试:
+    过滤: test_arithmetic_exemption_single_source
+    层级: 单元
+  当 检查 is_control_byte 与 is_command_substitution_byte 的 `$` 分支
+  那么 `$((` 豁免判定同形（fn_body 提取对比或共享辅助函数被两者调用），
+  未来单边改动即失败
+
+<!-- 来源: shadow-075-m1r8-policy-and-turn-semantics -->
+### Rule: compaction-turn-id-disjoint — Compaction 事件 turn id 与真实 turn 不相交
+
+场景: Compaction 事件使用专用 turn id（critical）
+  标签: critical
+  测试:
+    过滤: test_compaction_event_has_dedicated_turn_id
+    层级: 单元
+  假设 turn_counter = N 的 AgentLoop
+  当 compact_session 执行
+  那么 Compaction 事件的 turn_id 不等于 `turn-{N+1}`（下一个真实 turn 的 id），
+  且属于 `compact-*` 命名族
+
+场景: 压缩后下一个真实 turn id 不受影响
+  测试:
+    过滤: test_turn_id_after_compaction_unaffected
+    层级: 单元
+  假设 压缩已发生
+  当 下一条 prompt 提交并 run_turn
+  那么 UserPrompt 与 TurnStarted 仍为 `turn-{N+1}`（计数器不被压缩消耗）
+
+场景: resume 的 last_turn 不因压缩事件回退（回归）
+  测试:
+    过滤: test_resume_last_turn_ignores_compaction_prefix
+    层级: 集成
+  假设 会话含 turn-3 的 turn 事件、compact-{x} 压缩事件、turn-4 的 turn 事件
+  当 resume 并计算 last_turn（turn_number max）
+  那么 last_turn = 4（compact 前缀解析为 0 不参与 max）
+
+场景: 压缩忙时返回错误不静默（错误路径）
+  测试:
+    过滤: test_compact_busy_returns_error
+    层级: 单元
+  假设 Compactor 的锁被占用（compact 并发重入）
+  当 compact_session 执行
+  那么 返回 CompactionFailed（Busy）错误，turn_counter 与消息 store 零变化（失败路径不产生半状态；
+  066 压缩事件字段与 061 拆词矩阵零变化 —— 已冻结行为回归锚点）
+
+<!-- 来源: shadow-076-m1r8-prefix-clone-and-persist-invariant -->
+### Rule: prefix-clone-eliminated — 每 phase 复制量降为增量
+
+场景: 命中路径不再全量克隆（critical）
+  标签: critical
+  测试:
+    过滤: test_request_cache_hit_no_full_prefix_clone
+    层级: 单元
+  假设 已建立 request_cache（前缀 P 条消息）的循环，同一 turn 内 store 又追加 k 条
+  当 第二次 build_request 执行
+  那么 产生的请求消息 = 前缀 P + 尾部 k（内容等价断言），且新分配的消息对象数与 k 同阶
+  （用计数分配器或 Arc 指针相等断言前缀段为同一份：Arc::ptr_eq 于前缀切片）
+
+场景: 增量与全量重建字节等价（等价性，critical）
+  标签: critical
+  测试:
+    过滤: test_incremental_request_matches_full_rebuild
+    层级: 单元
+  假设 多 phase turn（工具 backfill 追加消息）场景
+  当 分别用增量路径与禁用缓存的重建路径构造请求
+  那么 两者序列化字节完全一致（沿 068 既有 test_request_body_matches_full_rebuild 手法扩展）
+
+场景: 缓存失效路径正确重建
+  测试:
+    过滤: test_request_cache_invalidation_rebuilds
+    层级: 单元
+  假设 缓存已建立后 store 发生 mutation（revision 变化）
+  当 下一次 build_request
+  那么 走重建路径且包含全部消息与系统提示（不残留旧前缀尾巴）
+
+场景: wire 字节稳定门禁不回归（回归）
+  测试:
+    过滤: test_ci_guard_steady_state_prefix_stable
+    层级: 单元
+  当 运行 020 的 run_ci_guard 回放（既有 CI 门禁）
+  那么 跨轮 wire-prefix 字节稳定断言继续通过（命中率门禁不受影响）
+
+<!-- 来源: shadow-076-m1r8-prefix-clone-and-persist-invariant -->
+### Rule: prompt-submission-single-entry — prompt 提交单点收口（类型级不变量）
+
+场景: 生产调用点全部走单入口（critical，结构守卫）
+  标签: critical
+  测试:
+    过滤: test_prompt_submission_single_production_entry
+    层级: 单元
+  当 扫描非测试生产源码中 `agent.inject(`（或 inject 的等价调用形态）
+  那么 生产源码仅剩 submit_prompt 内部一个调用点（interactive/run 的散点消失）；
+  扫描为 AST 级或调用点级结构断言，非字符串 contains
+
+场景: submit_prompt 语义 = inject + 事件构造
+  测试:
+    过滤: test_submit_prompt_injects_and_builds_event
+    层级: 单元
+  假设 空 AgentLoop
+  当 submit_prompt("帮我重构")
+  那么 消息 store 增加一条 user 消息（等价 inject），返回事件的 kind 为 UserPrompt
+  且 turn_id = next_turn_id（与后续 run_turn 对齐）
+
+场景: 守卫能抓回散点形态（阳性证明）
+  测试:
+    过滤: test_prompt_entry_guard_detects_scattered_inject
+    层级: 单元
+  假设 合成源码含生产路径直调 inject（绕过 submit_prompt）
+  当 对其运行同一结构守卫
+  那么 被标记违反（守卫非 grep 字面量、能抓真实回归）
+
+场景: 空 prompt 拒绝语义保持（错误路径）
+  测试:
+    过滤: test_submit_prompt_rejects_empty
+    层级: 单元
+  当 submit_prompt("   ")（空白）
+  那么 返回 InvalidInject 错误（沿 inject 既有语义）
+  <!-- lint-ack: external-io-error-strength — 本场景是纯内存参数校验（无外部 I/O 边界），mock provider 即真实边界 -->
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: max-tokens-semantic-split — 输出上限与摘要上限解耦
+
+场景: 摘要上限不挪用为会话输出上限（critical）
+  标签: critical
+  测试:
+    过滤: test_max_tokens_default_semantic_split
+    层级: 单元
+  假设 一个 `max_tokens` 为 None 的 ChatRequest（anthropic 面按 shadow-144 resolved 值解析）
+  当 `build_body` 构造请求体并做结构检查
+  那么 anthropic 生产段不存在 `unwrap_or(SUMMARY_*)` 形态且摘要 cap 与会话输出上限为两个独立来源
+
+场景: 显式 max_tokens 透传不变
+  测试:
+    过滤: test_explicit_max_tokens_passthrough
+    层级: 单元
+  假设 一个 `max_tokens` 为 Some(1000) 的请求
+  当 `build_body` 构造请求体
+  那么 `body["max_tokens"]` 为 1000
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: context-window-single-source — 窗口解析链单源
+
+场景: AgentLoop 与 Compactor 共享同一解析窗口
+  测试:
+    过滤: test_resolved_window_single_source_guard
+    层级: 守卫
+  当 守卫扫描 context/compaction/agent 非测试源码与 capability 表
+  那么 core 侧不存在窗口默认常量与独立窗口字面量、字面量仅存于 shadow-provider capability 表且两装配点同源
+
+场景: 预算推导路径零回归
+  测试:
+    过滤: test_budget_default_unchanged
+    层级: 单元
+  假设 005/066 修复后的预算基线
+  当 `ContextBudget::new(128_000)` 以显式值构造
+  那么 effective_window 与 autocompact_threshold 数值与既有推导完全一致（128_000 - 20_000 - 13_000 路径）
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: dead-surface-removed — 死公共面清除
+
+场景: collect_final_text 不复存在
+  测试:
+    过滤: test_collect_final_text_removed
+    层级: 单元
+  当 守卫扫描 shadow-core 源码
+  那么 `collect_final_text` 符号不存在（生产与测试均无定义/引用）
+
+场景: subagent 结果面仍经 ResultBudget
+  测试:
+    过滤: test_event_text_capped_to_result_budget
+    层级: 单元
+  假设 026 修复后的预算守卫基线
+  当 既有 ResultBudget 场景执行
+  那么 事件与 final_text 共享预算的原样通过（删除死 API 不影响预算面）
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: anthropic-missing-usage — usage 缺失不静默
+
+场景: message_start 缺 usage 的内容流报 MissingUsage（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_missing_usage_guard
+    层级: 守卫
+  假设 SSE 流含 message_start（无 usage 字段）+ text delta + message_stop
+  当 流被消费完毕
+  那么 终态产出 `ProviderError::MissingUsage`（020 诊断不缺轮）
+
+场景: 空流保持非流响应错误优先
+  测试:
+    过滤: test_anthropic_empty_stream_badframe_first
+    层级: 单元
+  假设 SSE 流零 data 帧
+  当 流被消费
+  那么 错误为 BadFrame（"stream ended without any SSE data payload"）且不是 MissingUsage
+
+场景: 正常流 usage 存在零回归
+  测试:
+    过滤: test_anthropic_usage_mapping
+    层级: 单元
+  假设 M3 R2 修复后的标准流基线（message_start 携带 usage）
+  当 既有 usage 场景执行
+  那么 单 Usage 帧断言原样通过（守卫不误伤正常流）
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: cjk-weighted-estimate — CJK 加权估算
+
+场景: 纯拉丁估算逐值零回归（critical）
+  标签: critical
+  测试:
+    过滤: test_estimate_tokens_ascii_unchanged
+    层级: 单元
+  假设 输入集合 {"hello world", "" + 长拉丁文本, "a"}
+  当 `estimate_tokens` 执行
+  那么 每项结果等于 chars/4 向上取整（与改造前逐值相等）
+
+场景: 纯 CJK 估算 1 char/token
+  测试:
+    过滤: test_estimate_tokens_cjk_weighted
+    层级: 单元
+  假设 输入为 100 个 CJK 表意字符
+  当 `estimate_tokens` 执行
+  那么 结果为 100（不是 25）
+
+场景: 混排文本分段加权
+  测试:
+    过滤: test_estimate_tokens_mixed_script
+    层级: 单元
+  假设 输入为 50 个拉丁字符 + 30 个 CJK 字符
+  当 `estimate_tokens` 执行
+  那么 结果为 ceil(50/4) + 30
+
+<!-- 来源: shadow-093-m3-constant-semantics-dead-surface -->
+### Rule: thinking-delta-passthrough — 思考内容透传
+
+场景: thinking_delta 作为 Text 产出（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_thinking_delta_text_passthrough
+    层级: 单元
+  假设 SSE 流含 content_block_start(type=thinking) + 两个 thinking_delta + content_block_stop + 后续 text_delta
+  当 流被消费
+  那么 thinking 増量按到达序产出 Text chunk 且后续 text delta 照常产出
+
+场景: signature_delta 不产出 chunk
+  测试:
+    过滤: test_anthropic_signature_delta_silent
+    层级: 单元
+  假设 SSE 流含 signature_delta 帧
+  当 流被消费
+  那么 不产生对应 chunk 且流正常结束
+
+场景: 标准流零回归
+  测试:
+    过滤: test_anthropic_ping_keeps_tool_accumulator
+    层级: 单元
+  假设 052/089 修复后的解析器基线
+  当 既有解析器场景全量执行
+  那么 ping 保留累积器 / EOF flush / BadFrame 家族原样通过（新增字段不破坏既有解析路径）

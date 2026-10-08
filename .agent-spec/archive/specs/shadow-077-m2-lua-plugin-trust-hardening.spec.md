@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-077-m2-lua-plugin-trust-hardening"
 inherits: project
-tags: [m2, review-fix, lua, sandbox, security, class-level]
+tags: [m2, review-fix, lua, sandbox, security, class-level, done]
 depends: [shadow-015-lua-runtime, shadow-016-lua-stdlib, shadow-012-mcp-client]
 estimate: 2d
 ---

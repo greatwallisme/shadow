@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-075-m1r8-policy-and-turn-semantics"
 inherits: project
-tags: [m1, review-fix, execpolicy, core-loop, semantics]
+tags: [m1, review-fix, execpolicy, core-loop, semantics, done]
 depends: [shadow-007-permission-model, shadow-063-m1r7-process-substitution, shadow-002-core-loop, shadow-027-compaction]
 estimate: 1d
 ---

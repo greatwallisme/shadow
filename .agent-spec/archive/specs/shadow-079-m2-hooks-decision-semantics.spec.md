@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-079-m2-hooks-decision-semantics"
 inherits: project
-tags: [m2, review-fix, hooks, decision, process, class-level]
+tags: [m2, review-fix, hooks, decision, process, class-level, done]
 depends: [shadow-013-hooks-system]
 estimate: 2d
 ---

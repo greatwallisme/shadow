@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-092-m3-memory-replace-loop-safety"
 inherits: project
-tags: [m3, review-fix, memory, class-level]
+tags: [m3, review-fix, memory, class-level, done]
 estimate: 0.5d
 superseded_by: shadow-180-m5-memory-quality-overhaul
 superseded_date: 2026-09-02

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-094-m3-anthropic-warmup-wire-compliance"
 inherits: project
-tags: [m3, review-fix, anthropic, provider, class-level]
+tags: [m3, review-fix, anthropic, provider, class-level, done]
 depends: [shadow-090-m3-anthropic-wire-contract, shadow-091-m3-anthropic-reliability-symmetry]
 estimate: 1d
 ---
