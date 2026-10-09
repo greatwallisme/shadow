@@ -20,25 +20,23 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - sdk
 - remote control
 
-# 当前阶段：34 原生合约 + 111 修复合约（035–145）+ PRD 遗留全部实现闭环，评审修复收敛尾期
+# 当前阶段：合约库 capability 时代（批 5 M0-M6 收口），第三方复审修复战役批 6 待启动
 
-- M1（001-011）→ M2（012-024）→ M3（025-028）→ M4（029-034）**四里程碑全部实现完成**，
-  每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过。
-- 多轮代码评审修复全部闭环（M1 R3–R8 → 035–076；M2 R1–R4 → 077–089；M3 R1–R13 → 090–118；
-  M4 R4–R9 + TUI/收尾 → 119–145），每份修复合约 lifecycle 零 skip，findings 全处置
-  （见 git log 与 `doc/dev-plan.md` §合约评审记录）。
-- 遗留 pending 已闭环：PRD §6.7 bash `shell_command_prefix`（129）、§6.8 keyboard-protocol（130）
-  已实现（2026-08-20）；TUI 视觉重构 131、输入修复 132/133、config/effort/reasoning 134–139、
-  wrap parity 140、bang-shell/补全 141/142、回合边界与模型参数去硬编码 143/144、终端挂断生命周期
-  145 全部闭环（HEAD debda5f，2026-08-23）。
-- 27 crate workspace（`crates/shadow-*`），3873 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
-- 修改某合约对应代码后，重跑 `agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md` 验证再提交（跨 crate 合约必须 `--code .`，单 crate 射程会漏测）。
+- 实现史：M1（001-011）→ M4（029-034）四里程碑 + 111 修复合约（035-145）+ 146-233 修复批全部实现闭环（git log 与 `doc/dev-plan.md` §实现进度为台账）。
+- **合约库形态（2026-10-09 批 5 收口，e197854→79f179f）**：232 份 task 合约 + 34 份能力基线已全部 archive
+  （`.agent-spec/archive/specs/`），活跃集 = `project.spec.md` + `specs/capabilities/` 27 份 capability
+  （712 Rule / 3291 场景 100% 归组）；KLL 需求库 57 条 REQ（父分组+子单挂分层）全部 accepted。
+- 门禁四线全绿且已自动化（M5）：capabilities lint / lint-knowledge --gate / requirements graph --gate /
+  plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
+- 27 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
+  验证再提交（跨 crate 一律 `--code .`）；提交时 pre-commit 自动跑变更驱动缩面测试。
 
 # 常用命令
 
 ```bash
 cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
-cargo test --workspace                           # 全量测试（当前 3873 passed）
+cargo test --workspace                           # 全量测试（当前 4084 passed / 85 targets，2026-10-09 实测零失败；含 M1.4 别名拆分批次）
 cargo test -p shadow-core                        # 单 crate 全部测试
 cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
 cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
@@ -109,10 +107,10 @@ scripts/spec-gate.sh --full                                   # 本地全量门�
 | --- | --- |
 | `doc/prd.md` | 产品需求：26 REQ + 17 REL；**§1.3 非目标为硬约束**（禁 SQLite/禁 Responses API/禁本地模型/禁向量检索） |
 | `doc/hld.md` | HLD 决策定案：crate 划分（共享 crate+子模块）、会话 JSONL schema、shadow.toml、Lua stdlib 14 模块、零构建 Vanilla JS Web UI、基准 M3、provider 可靠性常数 |
-| `doc/dev-plan.md` | 34 合约 × 里程碑 × 依赖关键路径 + 评审记录（实现推进的依据） |
+| `doc/dev-plan.md` | 里程碑 × 评审修复轮次 × 实现进度台账（实现推进的依据；批 5 起 capability 时代口径） |
 | `doc/contract-audit.md` | 全量合约审计（P0/P1/P2/P3 缺口与修复过程） |
-| `specs/*.spec.md` | agent-spec 任务合约，含 `意图 / 已定决策 / 边界 / 完成条件(BDD 场景+测试选择器)`；`project.spec.md` 为项目级规格 |
-| `knowledge/requirements/req-*.md` | KLL 需求记录（EARS/29148，`[REQ-NNN] MUST/SHOULD/MAY`），规格用 `satisfies:` 反向追溯 |
+| `specs/capabilities/*.spec.md` | 27 份能力基线（长寿命行为真相库，Rule+块式场景+测试选择器）；232 份 task 合约已 archive 至 `.agent-spec/archive/specs/`；`doc/spec-capability-map.md` 为归属地图 |
+| `knowledge/requirements/req-*.md` | KLL 需求记录（EARS/29148，57 条：跨 crate 特性=父分组+子单挂），capability 用 `satisfies:` 反向追溯 |
 
 # agent-spec 工作流（核心工具链）
 
@@ -129,7 +127,7 @@ agent-spec requirements plan --gate                       # KLL 计划 DAG
 其他常用：
 ```bash
 agent-spec audit                                          # 库健康度总览（specs/rules/scenarios/open questions）
-agent-spec graph --spec-dir specs                         # 合约依赖 DOT（关键路径）
+agent-spec graph --spec-dir specs                         # 合约依赖 DOT（归档库历史口径，capability 无 depends 链）
 agent-spec lifecycle --code . <spec>                     # 实现某合约后跑：lint → verify → report（一律 --code .）
 agent-spec trace <req-id>                                 # 需求 → 满足规格 → 场景 → 裁决 追踪
 ```
