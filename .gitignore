@@ -26,3 +26,5 @@ tui_crop/
 # planning-with-files session archives (process artifacts, never committed)
 .planning/
 bug.md
+.agent-spec/graph/
+.agent-spec/code-bindings.json

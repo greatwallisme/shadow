@@ -1,0 +1,4 @@
+#!/bin/sh
+# agent-spec pre-commit gate (M5 门禁自动化, 2026-10-09)
+# staged 口径：四 gate（秒级）+ 变更驱动缩面测试（命中 capability 的选择器批量聚合跑一次 cargo）
+scripts/spec-gate.sh --staged
