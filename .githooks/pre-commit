@@ -1,4 +1,6 @@
 #!/bin/sh
 # agent-spec pre-commit gate (M5 门禁自动化, 2026-10-09)
-# staged 口径：四 gate（秒级）+ 变更驱动缩面测试（命中 capability 的选择器批量聚合跑一次 cargo）
+# staged 口径：四 gate（秒级）+ 结构守卫（2026-10-09 用户定夺收口：变更驱动缩面测试
+# 退役——提交前全量门禁由提交者先行跑过，hook 只做「spec 文档假绿」静态网；
+# 全量验证 = cargo test/clippy/lifecycle，见 CLAUDE.md 与 spec-gate.sh 头注）
 scripts/spec-gate.sh --staged

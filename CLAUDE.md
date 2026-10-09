@@ -30,7 +30,8 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
 - 27 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
-  验证再提交（跨 crate 一律 `--code .`）；提交时 pre-commit 自动跑变更驱动缩面测试。
+  验证再提交（跨 crate 一律 `--code .`）；提交前全量门禁（cargo test/clippy/lifecycle）由提交者
+  自行先行跑过，pre-commit 只做秒级静态网（2026-10-09 缩面测试退役，见 spec-gate.sh 头注）。
 
 # 常用命令
 
@@ -49,12 +50,19 @@ cargo build --release --target aarch64-unknown-linux-musl -p shadow-cli  # 同�
 
 musl 静态分发接线（`.cargo/config.toml`）：两 target 的 linker 与 `CC_/AR_` 环境变量已按 triple 配置，gnu/开发/测试构建不受影响；`[profile.release]` 含 thin LTO + codegen-units=1 + strip=symbols，panic 保持 unwind（TUI 终态恢复依赖 Drop，050 契约）。
 
-agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`；M5 起已自动化：`.githooks/pre-commit` 提交即跑 `scripts/spec-gate.sh --staged`，CI 见 `.github/workflows/spec.yml`）：
+agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`；M5 起已自动化：`.githooks/pre-commit` 提交即跑 `scripts/spec-gate.sh --staged`（四 gate+结构守卫的秒级静态网；变更驱动缩面测试已于 2026-10-09 退役），CI 见 `.github/workflows/spec.yml`）：
 ```bash
 agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 27 份 capability（活跃集=project.spec.md+27 capability，232 task 合约已 archive）
 agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md   # 改动 capability 对应代码后必跑（跨 crate 一律 --code .）
 scripts/spec-gate.sh --full                                   # 本地全量门禁（四 gate+audit+结构守卫）
 ```
+
+**lifecycle 耗时纪律（2026-10-09 实测定案，勿再踩）**：lifecycle 对 spec 的每个场景**单独 spawn 一次
+cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18-20 分钟）——它与 `cargo test
+--workspace`（85 次进程聚合跑全部测试）不重复但代价悬殊。口径：
+- 只在**改动 spec 场景语义**（增删改场景/选择器/Rule）时跑对应 capability 的 lifecycle；
+- 纯代码改动（不动 specs/）不跑 lifecycle，门禁 = cargo test + clippy + fmt + spec-gate.sh；
+- lifecycle 报 Fail 时先单跑该测试定性（满载 flake 在 M4 已有先例），**不要为看全量 verdict 干等重跑**。
 
 **M6 常态化流程（capability 时代，2026-10-09 定稿）**：
 - 小修 = 对应 capability 原地修订场景（块式选择器+层级注入），lifecycle --code . 验证后提交。

@@ -209,11 +209,13 @@ impl TaskStore {
 
     /// The store file path for one session: the sessions directory beside
     /// the transcripts, session-id stem, store suffix (contract 174
-    /// revision shape). The root is rollout's single path source — this
-    /// side never re-derives the layout.
+    /// revision shape). Both the root and the file name are rollout's
+    /// single sources — this side never re-derives the layout (2026-10-09
+    /// review F4: the suffix is [`shadow_rollout::todo_file_name`], shared
+    /// with the gc reaper's dry-run/wet accounting).
     #[must_use]
     pub fn path(cwd: &Path, session_id: &str) -> PathBuf {
-        shadow_rollout::sessions_dir_under(cwd).join(format!("{session_id}.todo.json"))
+        shadow_rollout::sessions_dir_under(cwd).join(shadow_rollout::todo_file_name(session_id))
     }
 
     /// Pure read: interprets the file without ever writing. A corrupt file

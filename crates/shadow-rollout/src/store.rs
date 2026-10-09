@@ -307,6 +307,17 @@ pub fn session_file_name(session_id: &str) -> String {
     format!("{session_id}.jsonl")
 }
 
+/// The `<session_id>.todo.json` companion-store file name — the single
+/// naming source for the contract-174 task sidecar (2026-10-09 review F4:
+/// the reaper and the write side each kept a hand-written copy; a layout
+/// change would have the reaper silently reap nothing again while both
+/// faces stayed green). The write side (`shadow-core`'s `TaskStore::path`)
+/// and the sweep's dry-run/wet accounting both read THIS face.
+#[must_use]
+pub fn todo_file_name(session_id: &str) -> String {
+    format!("{session_id}.todo.json")
+}
+
 impl SessionStore {
     /// Creates a store rooted at `<project>/.shadow`.
     #[must_use]
@@ -495,7 +506,7 @@ impl SessionStore {
             return 0;
         }
         let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
-        let todo = self.sessions_dir().join(format!("{session_id}.todo.json"));
+        let todo = self.sessions_dir().join(todo_file_name(session_id));
         let tree = self.sessions_dir().join(session_id);
         fs::metadata(&sidecar).map_or(0, |metadata| metadata.len())
             + fs::metadata(&todo).map_or(0, |metadata| metadata.len())
@@ -514,7 +525,7 @@ impl SessionStore {
         let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
         // The contract-174 todo store rides the same fate (user-observed
         // residue, 2026-10-09): a shape the `.jsonl` sweep never matched.
-        let todo = self.sessions_dir().join(format!("{session_id}.todo.json"));
+        let todo = self.sessions_dir().join(todo_file_name(session_id));
         let tree = self.sessions_dir().join(session_id);
         let sidecar_bytes = fs::metadata(&sidecar).map_or(0, |metadata| metadata.len());
         let todo_bytes = fs::metadata(&todo).map_or(0, |metadata| metadata.len());

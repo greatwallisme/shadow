@@ -13,6 +13,18 @@ set -u
 cd "$(git rev-parse --show-toplevel)"
 
 MODE="${1:---staged}"
+# The two documented modes are the ONLY accepted faces (2026-10-09 review
+# F7): a typo (`--stage`, `--full-staged`) must fail loudly, not silently
+# fall back to the pre-commit net while the operator believes the full
+# audit face ran. Every other gate entry point in this repo refuses a bad
+# flag; this one was the only permissive one.
+case "$MODE" in
+    --staged | --full) ;;
+    *)
+        echo "usage: scripts/spec-gate.sh [--staged | --full] (got: '$MODE')" >&2
+        exit 2
+        ;;
+esac
 FAILED=0
 
 echo "== agent-spec 四 gate =="

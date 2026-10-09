@@ -393,29 +393,28 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
                 Ok(Ok(wired)) => {
                     let used = queued_at.elapsed();
                     let prompts_budget = server.connect_timeout.saturating_sub(used);
-                    let (prompts, prompt_listing_warning) =
-                        match tokio::time::timeout(
-                            prompts_budget,
-                            enumerate_prompts(&wired.client, server),
-                        )
-                        .await
-                        {
-                            Ok(inner) => inner,
-                            Err(_elapsed) => (
-                                Vec::new(),
-                                Some(McpWiringWarning {
-                                    server: server.name.clone(),
-                                    kind: "prompts",
-                                    message: format!(
-                                        "prompts/list failed; slash commands degrade to zero \
+                    let (prompts, prompt_listing_warning) = match tokio::time::timeout(
+                        prompts_budget,
+                        enumerate_prompts(&wired.client, server),
+                    )
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(_elapsed) => (
+                            Vec::new(),
+                            Some(McpWiringWarning {
+                                server: server.name.clone(),
+                                kind: "prompts",
+                                message: format!(
+                                    "prompts/list failed; slash commands degrade to zero \
                                          (the tools stay wired): no answer within the remaining \
                                          connection budget ({prompts_budget:?} of {:?} after \
                                          queue + handshake)",
-                                        server.connect_timeout
-                                    ),
-                                }),
-                            ),
-                        };
+                                    server.connect_timeout
+                                ),
+                            }),
+                        ),
+                    };
                     Ok((WiredServer { prompts, ..wired }, prompt_listing_warning))
                 }
                 Ok(Err(warning)) => Err((warning, None)),
@@ -427,7 +426,8 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
                         kind: McpErrorKind::Transport.label(),
                         message: format!(
                             "queued behind the concurrency limit; connection budget of {:?} \
-                             expired before a verdict (queue wait and handshake share one deadline)",
+                             timed out before a verdict (queue wait and handshake share one \
+                             deadline)",
                             server.connect_timeout
                         ),
                     },

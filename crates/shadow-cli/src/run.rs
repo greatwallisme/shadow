@@ -94,28 +94,12 @@ pub(crate) fn resolve_effort(
     }
 }
 
-/// Builds the provider: a scripted fixture, or a config-driven adapter
-/// dispatched by `provider.default` (contract 037). All three adapters
-/// resolve their credential through the single [`CredentialResolver`] chain.
-pub(crate) fn build_provider(
-    fixture: Option<&str>,
-    config: Option<&shadow_config::Config>,
-    debug_sink: Option<shadow_provider::DebugSink>,
-) -> Result<Arc<dyn Provider>, String> {
-    build_provider_for_profile(
-        fixture,
-        config,
-        debug_sink,
-        shadow_protocol::StartupProfile::Full,
-    )
-}
-
-/// [`build_provider`] under an explicit startup profile (contract 207): the
+/// Builds the provider under an explicit startup profile (contract 207): the
 /// OS-keyring leg of the credential chain is retired entirely (review
 /// 2026-09-25 PR-1 — a configured keyring source is an assembly error in
 /// both profiles), and the Minimal profile reports a missing credential at
-/// assembly instead of deferring it to request time. The entry points
-/// without a profile face (rpc) keep the Full-delegating wrapper unchanged.
+/// assembly instead of deferring it to request time. All four entry points
+/// (run / interactive / serve / rpc) take the explicit-profile form.
 pub(crate) fn build_provider_for_profile(
     fixture: Option<&str>,
     config: Option<&shadow_config::Config>,
@@ -4689,11 +4673,11 @@ mod tests {
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
-    use shadow_protocol::{Event, EventKind, ToolResultRef};
+    use shadow_protocol::{Event, EventKind, StartupProfile, ToolResultRef};
     use shadow_provider::openai::EffortLevel;
 
     use super::{
-        apply_session_limits, assistant_text, build_provider, discover_agent_specs,
+        apply_session_limits, assistant_text, build_provider_for_profile, discover_agent_specs,
         flag_state_from, reconstruct_messages, reconstruct_messages_stamped, resolve_effort,
         wire_lua_into_registry, wire_lua_into_registry_with_global_dir,
     };
@@ -4870,7 +4854,7 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
             .expect("writes shadow.toml");
         let config = loader(&dir);
-        let error = build_provider(None, Some(&config), None)
+        let error = build_provider_for_profile(None, Some(&config), None, StartupProfile::Full)
             .expect_err("a mistyped tier fails at startup");
         assert!(error.contains("effort"), "error names the key: {error}");
     }
@@ -5795,8 +5779,13 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
             .expect("writes shadow.toml");
         let config = loader(&dir);
-        let error = build_provider(Some("unused-fixture.json"), Some(&config), None)
-            .expect_err("invalid effort fails even with a fixture");
+        let error = build_provider_for_profile(
+            Some("unused-fixture.json"),
+            Some(&config),
+            None,
+            StartupProfile::Full,
+        )
+        .expect_err("invalid effort fails even with a fixture");
         assert!(error.contains("effort"), "error names the key: {error}");
     }
 
@@ -7074,7 +7063,8 @@ mod tests {
 
     #[test]
     fn test_build_provider_default_deepseek() {
-        let provider = super::build_provider(None, None, None).expect("builds");
+        let provider = super::build_provider_for_profile(None, None, None, StartupProfile::Full)
+            .expect("builds");
         assert_eq!(provider.model(), "deepseek-v4-flash");
     }
 
@@ -7087,7 +7077,9 @@ mod tests {
         )
         .expect("writes config");
         let config = loader(&dir);
-        let provider = super::build_provider(None, Some(&config), None).expect("builds openai");
+        let provider =
+            super::build_provider_for_profile(None, Some(&config), None, StartupProfile::Full)
+                .expect("builds openai");
         assert_eq!(provider.model(), "gpt-4o-mini");
     }
 
@@ -7100,7 +7092,9 @@ mod tests {
         )
         .expect("writes config");
         let config = loader(&dir);
-        let provider = super::build_provider(None, Some(&config), None).expect("builds anthropic");
+        let provider =
+            super::build_provider_for_profile(None, Some(&config), None, StartupProfile::Full)
+                .expect("builds anthropic");
         assert_eq!(provider.model(), "claude-sonnet-5");
     }
 
@@ -7111,7 +7105,8 @@ mod tests {
             .expect("writes config");
         let config = loader(&dir);
         let err =
-            super::build_provider(None, Some(&config), None).expect_err("unknown provider errors");
+            super::build_provider_for_profile(None, Some(&config), None, StartupProfile::Full)
+                .expect_err("unknown provider errors");
         assert!(err.contains("groq"), "names the unknown provider: {err}");
     }
 

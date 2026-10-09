@@ -222,7 +222,11 @@ struct ReloadBaselines {
     clippy::too_many_lines,
     reason = "one-shot assembly + request loop: provider, limits, memory wiring and the exit drain read as one linear script; splitting it would hide the ordering constraints (limits before prompt, drain after the loop)"
 )]
-pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
+pub async fn run(
+    no_approve: bool,
+    debug: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> ExitCode {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     // The Err is bare at the source (77ec1b2 review F-1/F-2); this face's
@@ -232,10 +236,11 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         Err(e) => return crate::run::fail(false, &e, 2),
     };
     let debug_pair = crate::debug_assembly_pair(debug);
-    let provider = match crate::run::build_provider(
+    let provider = match crate::run::build_provider_for_profile(
         None,
         config.as_ref(),
         debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+        startup_profile,
     ) {
         Ok(provider) => provider,
         Err(e) => {
@@ -243,7 +248,11 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut registry = builtin_registry();
+    let mut registry = if startup_profile.is_minimal() {
+        shadow_core::tooling::minimal_core_registry()
+    } else {
+        builtin_registry()
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // Contract 042 批2修订: the project rules layer respects the trust gate —
     // untrusted `allow` entries strip (tightening-only), reported via the

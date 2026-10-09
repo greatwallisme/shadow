@@ -16,5 +16,6 @@ pub use store::{
     CheckpointFact, ExportFormat, LoadedSession, SESSION_RETENTION_DAYS, SESSION_RETENTION_SECS,
     SessionDegraded, SessionError, SessionStore, SessionSummary, SessionSweepReport, SessionTitle,
     ensure_sessions_dir, generate_session_id, session_file_name, sessions_dir_under,
+    todo_file_name,
 };
 pub use subagent_log::{SubagentRunLog, read_run_log};

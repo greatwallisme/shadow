@@ -143,25 +143,32 @@ pub fn request(
         let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("\r\n");
+    // The write arms share the read arm's classification discipline: a
+    // socket write/flush that surfaces `WouldBlock` (EAGAIN) is the
+    // set_write_timeout deadline firing — that IS a timeout, not a
+    // transport fault (2026-10-09 review: the read-arm WouldBlock
+    // classification landed in 02ccc83, the write arm kept outputting
+    // "write failed: Resource temporarily unavailable", so the same
+    // timer-race classified randomly whenever the blocking pool's
+    // scheduling let this deadline win the race against the outer async
+    // wait — the transports suite's timeout-wording assertion flaked).
+    let write_err = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("{url}: write timed out after {timeout:?} (socket write deadline)")
+        } else {
+            format!("{url}: write failed: {e}")
+        }
+    };
     let raw = if https {
         let mut tls = tls_handshake(stream, &host, url)?;
-        tls.write_all(head.as_bytes())
-            .map_err(|e| format!("{url}: write failed: {e}"))?;
-        tls.write_all(payload.as_bytes())
-            .map_err(|e| format!("{url}: write failed: {e}"))?;
-        tls.flush()
-            .map_err(|e| format!("{url}: flush failed: {e}"))?;
+        tls.write_all(head.as_bytes()).map_err(&write_err)?;
+        tls.write_all(payload.as_bytes()).map_err(&write_err)?;
+        tls.flush().map_err(&write_err)?;
         read_bounded(&mut tls, url, timeout)?
     } else {
-        stream
-            .write_all(head.as_bytes())
-            .map_err(|e| format!("{url}: write failed: {e}"))?;
-        stream
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("{url}: write failed: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("{url}: flush failed: {e}"))?;
+        stream.write_all(head.as_bytes()).map_err(&write_err)?;
+        stream.write_all(payload.as_bytes()).map_err(&write_err)?;
+        stream.flush().map_err(&write_err)?;
         read_bounded(&mut stream, url, timeout)?
     };
     parse_http_response(&raw)

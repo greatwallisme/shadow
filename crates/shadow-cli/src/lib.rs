@@ -107,6 +107,10 @@ pub(crate) fn rewire_memory_session(
 /// them: an unknown flag is a native clap usage error, and a top-level
 /// placement still reaches the dispatch refusal face
 /// (`reject_unsupported_flags`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the session switches ARE the flag set (contract 192/032/191/205/232): resume / continue / no-approve / debug / minimal are five independent operator decisions, and grouping the bools into a masked enum would hide the one-to-one clap mapping"
+)]
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct SessionFlags {
     /// Resume an existing session by id or title. Without a value,
@@ -119,7 +123,7 @@ pub struct SessionFlags {
     /// subcommand is `shadow run --resume=<id>`; the picker face is the
     /// bare flag with NO adjacent token.
     #[arg(long, num_args = 0..=1)]
-    #[expect(
+    #[allow(
         clippy::option_option,
         reason = "the tri-state IS the contract-192 grammar: absent / bare flag (the picker) / flag with an id-or-title value — clap's num_args(0..=1) cannot express it in fewer states"
     )]
@@ -162,6 +166,20 @@ pub struct SessionFlags {
 }
 
 impl SessionFlags {
+    /// The contract-192 selection fold over THIS placement's resume flags:
+    /// both at once is a usage error, a bare `--resume` is Picker
+    /// (interactive only). The placement fold in `dispatch` combines this
+    /// with the subcommand placement through [`folded_selection`].
+    #[must_use]
+    pub(crate) fn selection(&self) -> ResumeSelection {
+        match (self.continue_session, &self.resume) {
+            (true, _) => ResumeSelection::Continue,
+            (false, Some(Some(id))) => ResumeSelection::Id(id.clone()),
+            (false, Some(None)) => ResumeSelection::Picker,
+            (false, None) => ResumeSelection::Fresh,
+        }
+    }
+
     /// Folds this set into the dispatch-facing switch record.
     #[must_use]
     pub(crate) fn switches(&self) -> GlobalSwitches {
@@ -174,6 +192,75 @@ impl SessionFlags {
             add_dirs: self.add_dir.clone(),
         }
     }
+}
+
+/// The two-placement resume/continue fold (contract 192, cross-placement
+/// revision 2026-10-09): the top-level selection and the subcommand's own
+/// flags must not DISAGREE silently. Same-placement conflicts already error
+/// inside `SessionFlags::selection`; this face refuses the remaining shape
+/// — a top-level `--resume=<id>` overridden by `run --continue` (or the
+/// mirror `--continue` overridden by an id) — with the same "choose one"
+/// usage error. `None` = refuse; `Some` = the winning selection.
+fn folded_selection(
+    top: &ResumeSelection,
+    sub_resume: Option<&Option<String>>,
+    sub_continue: bool,
+) -> Option<ResumeSelection> {
+    match (sub_continue, sub_resume.map(Option::as_deref)) {
+        (true, Some(_)) => None,
+        (true, None) => {
+            // The subcommand's own `--continue` WINS as Continue: a
+            // conflicting top-level id (or the picker) is the silent-drop
+            // defect the 2026-10-09 review confirmed — refuse it; a
+            // top-level Continue or Fresh folds with it.
+            match top {
+                ResumeSelection::Fresh | ResumeSelection::Continue => {
+                    Some(ResumeSelection::Continue)
+                }
+                _ => None,
+            }
+        }
+        (false, Some(Some(id))) => match top {
+            ResumeSelection::Id(previous) if previous == id => Some(top.clone()),
+            ResumeSelection::Fresh => Some(ResumeSelection::Id((*id).to_owned())),
+            _ => None,
+        },
+        (false, Some(None)) => {
+            // A subcommand bare `--resume` IS the picker selection: the
+            // downstream run-mode face refuses it (the picker is
+            // interactive-only). Returning it verbatim — NOT `top` — is
+            // what keeps that refusal reachable when the top level is
+            // Fresh (2026-10-09 review: `Some(Fresh)` here let
+            // `run --resume --fixture x` silently run a fresh session,
+            // exit 0 instead of the usage refusal). A top-level Continue
+            // or Id alongside it is a cross-placement conflict.
+            match top {
+                ResumeSelection::Continue | ResumeSelection::Id(_) => None,
+                _ => Some(ResumeSelection::Picker),
+            }
+        }
+        (false, None) => Some(top.clone()),
+    }
+}
+
+/// The two-placement bool/vec OR fold shared by the run and serve arms —
+/// the ONE minimal-profile fold (`fold_startup_profile` reads the
+/// environment at the dispatch entry; the subcommand flag ORs into the
+/// pre-computed profile instead of re-reading the variable).
+fn folded_profile(startup_profile: StartupProfile, sub_minimal: bool) -> StartupProfile {
+    if sub_minimal {
+        StartupProfile::Minimal
+    } else {
+        startup_profile
+    }
+}
+
+/// The two-placement additional-dirs merge (contract 232): top-level first,
+/// then the subcommand's own set, in command-line order.
+fn merged_dirs(top: &[String], sub: &[String]) -> Vec<String> {
+    let mut dirs = top.to_vec();
+    dirs.extend(sub.iter().cloned());
+    dirs
 }
 
 /// The rpc-mode flag subset (contract 048): `--resume` / `--continue` /
@@ -516,7 +603,8 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
     // The two-placement flag set folds per-arm: the top-level `session`
     // (bare interactive, or before the subcommand token) ORs into the
     // subcommand's own flattened set, which is authoritative for the flags
-    // it declares. `flag_or` is that fold for the bool/vec faces.
+    // it declares. The shared fold helpers below (`folded_selection`,
+    // `folded_profile`, `merged_dirs`) are that fold.
     let top = &cli.session;
     // The non-session arms still read the TOP-LEVEL record: a session flag
     // before a non-session subcommand parses there, and the dispatch
@@ -528,19 +616,9 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         fold_startup_profile(top.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
     // The contract-192 selection folds the two resume flags once: both at
     // once is a usage error, a bare `--resume` is Picker (interactive
-    // only), and `--continue` wins nothing over an explicit id because it
-    // never reaches that combination. Only the interactive placements
-    // (bare and run) declare --resume/--continue.
-    let selection = match (top.continue_session, &top.resume) {
-        (true, Some(_)) => {
-            err_out("shadow: choose one of --continue / --resume");
-            return ExitCode::from(2);
-        }
-        (true, None) => ResumeSelection::Continue,
-        (false, Some(Some(id))) => ResumeSelection::Id(id.clone()),
-        (false, Some(None)) => ResumeSelection::Picker,
-        (false, None) => ResumeSelection::Fresh,
-    };
+    // only). Only the interactive placements (bare and run) declare
+    // --resume/--continue.
+    let selection = top.selection();
     match cli.command {
         None => {
             interactive::run(
@@ -558,36 +636,21 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             fixture,
             flags,
         }) => {
-            // The placement fold: the subcommand's own resume/continue
-            // flags override the top-level reading when present. Both at
-            // once is a usage error; the picker is an interactive surface
-            // (contract 192) — a bare `--resume` in headless run mode is a
-            // usage error reported through the same single reporter as
-            // every run pre-turn failure (contract 052/009): `--json`
-            // emits `{"ok":false,...}` on stdout, never a bare stderr-only
-            // exit.
-            let selection = if flags.resume.is_some() || flags.continue_session {
-                match (
-                    flags.continue_session,
-                    flags.resume.as_ref().map(Option::as_deref),
-                ) {
-                    (true, Some(_)) => {
-                        err_out("shadow: choose one of --continue / --resume");
-                        return ExitCode::from(2);
-                    }
-                    (true, None) => ResumeSelection::Continue,
-                    (false, Some(Some(id))) => ResumeSelection::Id((*id).to_owned()),
-                    (false, Some(None)) => {
-                        return run::fail(
-                            json,
-                            "--resume requires a value in run mode (the picker is interactive-only)",
-                            2,
-                        );
-                    }
-                    (false, None) => selection,
-                }
-            } else {
-                selection
+            // The placement fold goes through the same helpers as serve: a
+            // cross-placement --resume/--continue conflict is a usage
+            // error, and the picker is an interactive surface (contract
+            // 192) — a bare `--resume` in headless run mode is a usage
+            // error reported through the same single reporter as every run
+            // pre-turn failure (contract 052/009): `--json` emits
+            // `{"ok":false,...}` on stdout, never a bare stderr-only exit.
+            let Some(selection) =
+                folded_selection(&selection, flags.resume.as_ref(), flags.continue_session)
+            else {
+                return run::fail(
+                    json,
+                    "--resume and --continue conflict across placements (choose one)",
+                    2,
+                );
             };
             if selection == ResumeSelection::Picker {
                 return run::fail(
@@ -603,15 +666,8 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 selection,
                 top.no_approve || flags.no_approve,
                 top.debug || flags.debug,
-                fold_startup_profile(
-                    top.minimal || flags.minimal,
-                    std::env::var("SHADOW_MINIMAL").ok().as_deref(),
-                ),
-                {
-                    let mut dirs = top.add_dir.clone();
-                    dirs.extend(flags.add_dir.iter().cloned());
-                    dirs
-                },
+                folded_profile(startup_profile, flags.minimal),
+                merged_dirs(&top.add_dir, &flags.add_dir),
             )
             .await
         }
@@ -628,7 +684,12 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             ) {
                 return code;
             }
-            rpc::run(top.no_approve || flags.no_approve, top.debug || flags.debug).await
+            rpc::run(
+                top.no_approve || flags.no_approve,
+                top.debug || flags.debug,
+                folded_profile(startup_profile, flags.minimal),
+            )
+            .await
         }
         Some(Command::Serve { addr, flags }) => {
             // --debug is refused on serve (contract 191 Forbidden): the
@@ -641,15 +702,8 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             serve::run(
                 addr,
-                fold_startup_profile(
-                    top.minimal || flags.minimal,
-                    std::env::var("SHADOW_MINIMAL").ok().as_deref(),
-                ),
-                {
-                    let mut dirs = top.add_dir.clone();
-                    dirs.extend(flags.add_dir.iter().cloned());
-                    dirs
-                },
+                folded_profile(startup_profile, flags.minimal),
+                merged_dirs(&top.add_dir, &flags.add_dir),
             )
             .await
         }
@@ -721,7 +775,10 @@ impl GcOutcome {
         // windows by their constants: a big `.shadow` tree with a zero
         // count is the CORRECT reading (everything inside the windows),
         // and the line now says so instead of inviting a "gc is broken"
-        // misread.
+        // misread. The unit words ("days" / "h") are pinned to the
+        // constants' own documented units by
+        // `test_gc_report_tail_units_match_constants` — retuning a window
+        // to a different unit must move BOTH.
         format!(
             "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped ({} session, {} blob); {} staging residue removed; sessions expire after {} days, orphan blobs after {} h",
             self.sessions.deleted.len(),
@@ -1567,11 +1624,41 @@ fn doctor_cmd() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG, approval_policy_for_mode,
-        fold_startup_profile, reject_unsupported_flags,
+        Cli, GcOutcome, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG,
+        approval_policy_for_mode, fold_startup_profile, reject_unsupported_flags,
     };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
+
+    #[test]
+    fn test_gc_report_tail_units_match_constants() {
+        // 2026-10-09 review F8: the retention tail's unit words ride the
+        // constants they quote — "days" is pinned to
+        // `SESSION_RETENTION_DAYS`, "h" to `BLOB_ORPHAN_GRACE_HOURS`. A
+        // retuning that re-expresses either constant (hours, minutes) must
+        // move BOTH the word and the value; this pin turns the silent
+        // "0.5 days" / "1440 h" drift into a red test.
+        let outcome = GcOutcome {
+            sessions: shadow_rollout::SessionSweepReport::default(),
+            blobs: shadow_core::filehistory::SweepReport::default(),
+        };
+        let line = outcome.report_line(true);
+        assert!(
+            line.contains(&format!(
+                "sessions expire after {} days",
+                shadow_rollout::SESSION_RETENTION_DAYS
+            )),
+            "the days word is bound to the retention constant: {line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "orphan blobs after {} h",
+                shadow_core::filehistory::BLOB_ORPHAN_GRACE_HOURS
+            )),
+            "the hours word is bound to the grace constant: {line}"
+        );
+    }
+
     #[test]
     fn test_sample_hooks_vocabulary_matches_event_all() {
         // Contract 228 批2修订 (third-party review NF-3): the sample config's
@@ -1939,5 +2026,34 @@ mod tests {
         let (policy, never) = approval_policy_for_mode("never");
         assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
         assert!(never, "never mode carries the no-approve override");
+    }
+
+    #[test]
+    fn test_gc_report_tail_units_pin_the_constants() {
+        // 2026-10-09 review F8: the retention tail's unit words ("days",
+        // "h") are prose beside two imported constants — a future retuning
+        // that re-expresses either constant (hours, minutes) must move the
+        // WORD with the VALUE. This pin binds each unit word to its
+        // constant's own documented unit, so a silent "0.5 days" / "1440 h"
+        // drift turns red instead of printing a wrong self-explanation.
+        let outcome = GcOutcome {
+            sessions: shadow_rollout::SessionSweepReport::default(),
+            blobs: shadow_core::filehistory::SweepReport::default(),
+        };
+        let line = outcome.report_line(false);
+        assert!(
+            line.contains(&format!(
+                "sessions expire after {} days",
+                shadow_rollout::SESSION_RETENTION_DAYS
+            )),
+            "the days word is bound to SESSION_RETENTION_DAYS: {line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "orphan blobs after {} h",
+                shadow_core::filehistory::BLOB_ORPHAN_GRACE_HOURS
+            )),
+            "the hours word is bound to BLOB_ORPHAN_GRACE_HOURS: {line}"
+        );
     }
 }

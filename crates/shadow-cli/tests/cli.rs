@@ -702,6 +702,43 @@ fn test_rpc_resume_flag_not_silently_dropped() {
 }
 
 #[test]
+fn test_run_cross_placement_resume_continue_conflict_refused() {
+    // 2026-10-09 review F1: a cross-placement --resume/--continue
+    // disagreement must refuse like the same-placement one — the old fold
+    // silently DISCARDED the top-level id (`shadow --resume=x run
+    // --continue` opened the most-recent session with zero output), the
+    // exact silent-drop defect class this face exists to refuse. Both
+    // mirror shapes report the same usage error; the agreeing shape
+    // (identical id on both placements) still folds.
+    let (dir, _guard) = temp_root();
+    for args in [
+        vec!["--resume=x", "run", "--continue", "hi"],
+        vec!["--continue", "run", "--resume=y", "hi"],
+    ] {
+        let output = sandboxed_shadow(&dir, &args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("shadow run spawns");
+        assert_eq!(output.status.code(), Some(2), "usage refusal: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("conflict across placements"),
+            "names the cross-placement conflict: {stderr}"
+        );
+    }
+    // The agreeing shape folds to the one selection without an error.
+    let output = sandboxed_shadow(&dir, &["--resume=z", "run", "--resume=z", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow run spawns");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("conflict"),
+        "identical ids on both placements fold: {stderr}"
+    );
+}
+
+#[test]
 fn test_serve_no_approve_not_silently_dropped() {
     // `--no-approve` is not silently ignored in serve mode: it errors
     // (contract 048). The subcommand placement is refused natively (serve
