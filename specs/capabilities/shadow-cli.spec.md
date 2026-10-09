@@ -605,6 +605,9 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 集成
   当 运行 `shadow rpc --resume s1`
   那么 返回明确错误（不支持 resume）而非静默忽略
+  <!-- 2026-10-09 修订注（用户实测缺陷A清偿）：session 六旗标脱离 clap global——
+  子命令放置经原生 clap usage error 拒绝（rpc 不声明 --resume），顶层放置仍到
+  dispatch 拒绝面（"not supported in rpc mode"），两面同证非静默丢弃 -->
 
 场景: serve --no-approve 生效或报错
   测试:
@@ -612,6 +615,8 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 集成
   当 运行 `shadow serve --no-approve`
   那么 该模式接线到权限策略或返回明确错误
+  <!-- 2026-10-09 修订注（同上）：serve 不声明 --no-approve（权限模型固定
+  no_approve=false），子命令放置原生拒绝、顶层放置 dispatch 拒绝面同证 -->
 
 <!-- 来源: shadow-048-m1r4-cli-modes -->
 ### Rule: doctor-credential-truth — doctor 凭据诊断准确

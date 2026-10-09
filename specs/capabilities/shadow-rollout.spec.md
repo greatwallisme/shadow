@@ -632,6 +632,10 @@ satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
   假设 项目内存在超过保留期的会话文件与超过宽限期的孤儿 blob
   当 执行 `shadow gc`
   那么 两类文件被删除且报告分别含删除数与字节数
+  <!-- 2026-10-09 修订注（用户实测缺陷B清偿）：报告尾段自解释保留窗——
+  "sessions expire after 30 days, orphan blobs after 24 h" 两常数经
+  SESSION_RETENTION_DAYS / BLOB_ORPHAN_GRACE_HOURS 单源取得（禁字面量），
+  消除「大量文件却报 0」的误读 -->
 
 场景: dry-run 只报告零删除
   测试:
@@ -759,6 +763,18 @@ satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
   假设 过期会话伴存 facts sidecar 与子代理日志树
   当 执行 sessions 清扫
   那么 工件随会话删除且字节计入报告（dry-run 同账不落盘）
+
+场景: 会话清扫连带回收 todo 旁车
+  测试:
+    过滤: test_session_sweep_removes_todo_sidecar
+    层级: 单元
+    替身: 预置 .todo.json 旁车的临时 store
+  假设 过期会话伴存 174 契约的 `<id>.todo.json`
+  当 执行 sessions 清扫
+  那么 todo 旁车随会话删除且字节计入两面报告（dry-run 同账不落盘）
+  <!-- 2026-10-09 修订注（用户实测顺带发现的真缺口）：reaper 原只管
+  facts sidecar 与子代理树，todo 旁车成永久残留；session_artifact_bytes
+  与 reap_session_artifacts 双面补齐，红验先行（todo stub 字节入账） -->
 
 场景: mark 容忍断裂祖先链
   测试:

@@ -96,57 +96,60 @@ pub(crate) fn rewire_memory_session(
     }));
 }
 
-/// shadow — a lightweight agent harness.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the global switches ARE the CLI's flag set (contract 192/205): resume / continue / no-approve / debug / minimal are five independent operator decisions, and grouping the bools into a masked enum would hide the one-to-one clap mapping"
-)]
-#[derive(Debug, Parser)]
-#[command(name = "shadow", version, about, long_about = None)]
-pub struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
-
-    /// Resume an existing session by id or title (applies to run /
-    /// interactive). Without a value, interactive mode opens the session
-    /// picker at startup (contract 192); run mode requires a value. Clap
-    /// grammar note (batch 4c2, third-party review NEW-7, empirically
-    /// probed 2026-10-07): a value-shaped token next to `--resume` is
-    /// SWALLOWED as the value — even a subcommand name (`shadow --resume
-    /// run` resumes the session titled "run", no picker). The value-
-    /// carrying form past a subcommand is `shadow --resume=<id> run`; the
-    /// picker face is the bare flag with NO adjacent token.
-    #[arg(long, global = true, num_args = 0..=1)]
+/// The full session-mode flag set (contract 192/032/191/205/232): the six
+/// operator switches the bare-interactive and run modes consume. They are
+/// NOT clap globals (user decision 2026-10-09): a global flag displays on
+/// every subcommand's help and parses everywhere, which made
+/// `shadow gc --help` advertise switches gc refuses at dispatch. Each mode
+/// carries exactly the flags it honors — rpc and serve flatten their own
+/// subsets ([`RpcFlags`] / [`ServeFlags`]) — and the non-session
+/// subcommands (config/doctor/gc/audit/mcp) neither display nor accept
+/// them: an unknown flag is a native clap usage error, and a top-level
+/// placement still reaches the dispatch refusal face
+/// (`reject_unsupported_flags`).
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct SessionFlags {
+    /// Resume an existing session by id or title. Without a value,
+    /// interactive mode opens the session picker at startup (contract
+    /// 192); run mode requires a value. Clap grammar note (batch 4c2,
+    /// third-party review NEW-7, empirically probed 2026-10-07): a
+    /// value-shaped token next to `--resume` is SWALLOWED as the value —
+    /// even a subcommand name (`shadow --resume run` resumes the session
+    /// titled "run", no picker). The value-carrying form past a
+    /// subcommand is `shadow run --resume=<id>`; the picker face is the
+    /// bare flag with NO adjacent token.
+    #[arg(long, num_args = 0..=1)]
     #[expect(
         clippy::option_option,
         reason = "the tri-state IS the contract-192 grammar: absent / bare flag (the picker) / flag with an id-or-title value — clap's num_args(0..=1) cannot express it in fewer states"
     )]
-    resume: Option<Option<String>>,
+    pub resume: Option<Option<String>>,
 
     /// Resume the most recent resumable session in this project (contract
-    /// 192; applies to run / interactive).
-    #[arg(short = 'c', long = "continue", global = true)]
-    continue_session: bool,
+    /// 192).
+    #[arg(short = 'c', long = "continue")]
+    pub continue_session: bool,
 
     /// Intercept operations that would require approval (never auto-approve;
     /// contract 032 one-shot trust override).
-    #[arg(long, global = true)]
-    no_approve: bool,
+    #[arg(long)]
+    pub no_approve: bool,
 
     /// Emit redacted debug traces (provider request/response summaries,
     /// retry decisions, config reloads, per-turn cache usage) onto the live
     /// event stream — TUI dim rows / run stderr / rpc `agent.debug`
-    /// notifications (contract 191). Session modes only; serve refuses it.
-    #[arg(long, global = true)]
-    debug: bool,
+    /// notifications (contract 191). Session modes only; serve refuses it
+    /// at dispatch.
+    #[arg(long)]
+    pub debug: bool,
 
     /// Record the minimal startup profile on the session (contract 205
     /// skeleton). `SHADOW_MINIMAL=1` folds the same way; resume follows the
     /// session HEADER's profile — the flag only shapes new sessions. The
     /// profile is surfaced on the TUI status bar and the serve WebUI; the
     /// reduced discovery, prompt and tool faces land in contracts 206/207.
-    #[arg(long, global = true)]
-    minimal: bool,
+    #[arg(long)]
+    pub minimal: bool,
 
     /// Join a directory to the session's additional working directories
     /// (contract 232, claude-code parity): the set drives the isolated
@@ -154,8 +157,79 @@ pub struct Cli {
     /// discovery union. Repeatable; persisted per session and restored on
     /// resume. `rpc` refuses it (the `/cd` discipline); `serve` accepts it
     /// for its remote sessions.
-    #[arg(long = "add-dir", value_name = "DIRECTORY", global = true)]
-    add_dir: Vec<String>,
+    #[arg(long = "add-dir", value_name = "DIRECTORY")]
+    pub add_dir: Vec<String>,
+}
+
+impl SessionFlags {
+    /// Folds this set into the dispatch-facing switch record.
+    #[must_use]
+    pub(crate) fn switches(&self) -> GlobalSwitches {
+        GlobalSwitches {
+            resume_present: self.resume.is_some(),
+            continue_present: self.continue_session,
+            no_approve: self.no_approve,
+            debug: self.debug,
+            minimal: self.minimal,
+            add_dirs: self.add_dir.clone(),
+        }
+    }
+}
+
+/// The rpc-mode flag subset (contract 048): `--resume` / `--continue` /
+/// `--add-dir` are refused (a stdio programmatic session has no picker,
+/// no resume face and the `/cd` discipline), so they are not even declared
+/// here — the help face lists exactly what rpc honors.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct RpcFlags {
+    /// Intercept operations that would require approval (never
+    /// auto-approve; contract 032 one-shot trust override).
+    #[arg(long)]
+    pub no_approve: bool,
+
+    /// Emit redacted debug traces onto the live event stream as
+    /// `agent.debug` notifications (contract 191).
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Record the minimal startup profile on the session (contract 205).
+    #[arg(long)]
+    pub minimal: bool,
+}
+
+/// The serve-mode flag subset (contract 191 Forbidden + the serve face's
+/// own shape): `--debug` is refused (the remote session's log face stays
+/// on its own config surface, never the session event channel),
+/// `--resume` / `--continue` are not declared (serve::run never consumes a
+/// resume selection — a remote server runs fresh sessions per
+/// connection), and `--no-approve` is not declared either (the serve
+/// permission model is fixed at `no_approve = false`, module docs). The
+/// declared two are the flags the serve face honors.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ServeFlags {
+    /// Record the minimal startup profile for every remote session
+    /// (contract 205).
+    #[arg(long)]
+    pub minimal: bool,
+
+    /// Join a directory to the remote sessions' additional working
+    /// directories (contract 232).
+    #[arg(long = "add-dir", value_name = "DIRECTORY")]
+    pub add_dir: Vec<String>,
+}
+
+/// shadow — a lightweight agent harness.
+#[derive(Debug, Parser)]
+#[command(name = "shadow", version, about, long_about = None)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// The session-mode switches: honored by the interactive / run / rpc /
+    /// serve modes, refused (and absent from the help) on the
+    /// non-session subcommands.
+    #[command(flatten)]
+    session: SessionFlags,
 }
 
 #[derive(Debug, Subcommand)]
@@ -170,14 +244,24 @@ pub enum Command {
         /// Replay a recorded transcript fixture instead of calling a provider.
         #[arg(long)]
         fixture: Option<String>,
+        /// The session-mode switches this mode consumes.
+        #[command(flatten)]
+        flags: SessionFlags,
     },
     /// Serve JSON-RPC 2.0 over stdio.
-    Rpc,
+    Rpc {
+        /// The rpc-mode flag subset (contract 048).
+        #[command(flatten)]
+        flags: RpcFlags,
+    },
     /// Serve the remote control server (WS + Web UI, contract 029).
     Serve {
         /// Listen address (`127.0.0.1:0` picks an ephemeral port).
         #[arg(long, default_value = "127.0.0.1:8917")]
         addr: std::net::SocketAddr,
+        /// The serve-mode flag subset (contract 191 Forbidden).
+        #[command(flatten)]
+        flags: ServeFlags,
     },
     /// Show the effective configuration (secrets redacted).
     Config {
@@ -384,6 +468,13 @@ fn reject_unsupported_flags(
     Some(ExitCode::from(2))
 }
 
+/// The dispatch-facing flag reads fold ONE placement: the top-level
+/// `session` field. The flattened subcommand copies exist so the help face
+/// per subcommand is honest (and so `shadow run --debug` parses), but clap
+/// cannot merge two occurrences of the same flag into one struct here —
+/// the subcommand arm reads its own `flags` directly, and the top-level
+/// record drives the refusal faces (`reject_unsupported_flags`) that
+/// guard the non-session subcommands.
 /// Folds the two minimal switches into the startup profile (contract 205):
 /// the `--minimal` flag and `SHADOW_MINIMAL=1` OR together. The dispatch
 /// entry is the ONLY site that reads the variable — no assembly point ever
@@ -422,29 +513,31 @@ const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--continue", "--no-approve", "--d
     reason = "one flat match over the subcommands: every arm is the same guard-then-delegate pair, and splitting the arms would scatter the dispatch table"
 )]
 pub async fn dispatch(cli: Cli) -> ExitCode {
-    let switches = GlobalSwitches {
-        resume_present: cli.resume.is_some(),
-        continue_present: cli.continue_session,
-        no_approve: cli.no_approve,
-        debug: cli.debug,
-        minimal: cli.minimal,
-        add_dirs: cli.add_dir.clone(),
-    };
+    // The two-placement flag set folds per-arm: the top-level `session`
+    // (bare interactive, or before the subcommand token) ORs into the
+    // subcommand's own flattened set, which is authoritative for the flags
+    // it declares. `flag_or` is that fold for the bool/vec faces.
+    let top = &cli.session;
+    // The non-session arms still read the TOP-LEVEL record: a session flag
+    // before a non-session subcommand parses there, and the dispatch
+    // refusal face (not clap) names it.
+    let top_switches = top.switches();
     // The startup profile folds ONCE here (contract 205): the flag OR the
     // environment — and no assembly point re-reads the variable.
     let startup_profile =
-        fold_startup_profile(cli.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
+        fold_startup_profile(top.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
     // The contract-192 selection folds the two resume flags once: both at
     // once is a usage error, a bare `--resume` is Picker (interactive
     // only), and `--continue` wins nothing over an explicit id because it
-    // never reaches that combination.
-    let selection = match (cli.continue_session, cli.resume) {
+    // never reaches that combination. Only the interactive placements
+    // (bare and run) declare --resume/--continue.
+    let selection = match (top.continue_session, &top.resume) {
         (true, Some(_)) => {
             err_out("shadow: choose one of --continue / --resume");
             return ExitCode::from(2);
         }
         (true, None) => ResumeSelection::Continue,
-        (false, Some(Some(id))) => ResumeSelection::Id(id),
+        (false, Some(Some(id))) => ResumeSelection::Id(id.clone()),
         (false, Some(None)) => ResumeSelection::Picker,
         (false, None) => ResumeSelection::Fresh,
     };
@@ -452,10 +545,10 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         None => {
             interactive::run(
                 selection,
-                cli.no_approve,
-                cli.debug,
+                top.no_approve,
+                top.debug,
                 startup_profile,
-                cli.add_dir,
+                top.add_dir.clone(),
             )
             .await
         }
@@ -463,16 +556,40 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             prompt,
             json,
             fixture,
+            flags,
         }) => {
-            // The picker is an interactive surface (contract 192): a bare
-            // `--resume` in headless run mode is a usage error, not a
-            // silent fresh session. `--continue` needs no picker — the
-            // most recent session resolves directly.
+            // The placement fold: the subcommand's own resume/continue
+            // flags override the top-level reading when present. Both at
+            // once is a usage error; the picker is an interactive surface
+            // (contract 192) — a bare `--resume` in headless run mode is a
+            // usage error reported through the same single reporter as
+            // every run pre-turn failure (contract 052/009): `--json`
+            // emits `{"ok":false,...}` on stdout, never a bare stderr-only
+            // exit.
+            let selection = if flags.resume.is_some() || flags.continue_session {
+                match (
+                    flags.continue_session,
+                    flags.resume.as_ref().map(Option::as_deref),
+                ) {
+                    (true, Some(_)) => {
+                        err_out("shadow: choose one of --continue / --resume");
+                        return ExitCode::from(2);
+                    }
+                    (true, None) => ResumeSelection::Continue,
+                    (false, Some(Some(id))) => ResumeSelection::Id((*id).to_owned()),
+                    (false, Some(None)) => {
+                        return run::fail(
+                            json,
+                            "--resume requires a value in run mode (the picker is interactive-only)",
+                            2,
+                        );
+                    }
+                    (false, None) => selection,
+                }
+            } else {
+                selection
+            };
             if selection == ResumeSelection::Picker {
-                // A selection-class failure reports through the same single
-                // reporter as every run pre-turn failure (contract 052/009):
-                // `--json` emits `{"ok":false,...}` on stdout, never a bare
-                // stderr-only exit.
                 return run::fail(
                     json,
                     "--resume requires a value in run mode (the picker is interactive-only)",
@@ -484,58 +601,84 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 json,
                 fixture,
                 selection,
-                cli.no_approve,
-                cli.debug,
-                startup_profile,
-                cli.add_dir,
+                top.no_approve || flags.no_approve,
+                top.debug || flags.debug,
+                fold_startup_profile(
+                    top.minimal || flags.minimal,
+                    std::env::var("SHADOW_MINIMAL").ok().as_deref(),
+                ),
+                {
+                    let mut dirs = top.add_dir.clone();
+                    dirs.extend(flags.add_dir.iter().cloned());
+                    dirs
+                },
             )
             .await
         }
-        Some(Command::Rpc) => {
-            // rpc accepts --no-approve (the one-shot trust override rides
-            // the stdio session); only --resume is refused (contract 048).
-            if let Some(code) =
-                reject_unsupported_flags(&switches, "rpc", &["--resume", "--continue", "--add-dir"])
-            {
+        Some(Command::Rpc { flags }) => {
+            // rpc accepts --no-approve / --debug / --minimal (its own
+            // flattened subset); --resume / --continue / --add-dir are
+            // refused (contract 048) — a subcommand placement cannot carry
+            // them (not declared), so this refusal face is the top-level
+            // placement's guard.
+            if let Some(code) = reject_unsupported_flags(
+                &top_switches,
+                "rpc",
+                &["--resume", "--continue", "--add-dir"],
+            ) {
                 return code;
             }
-            rpc::run(cli.no_approve, cli.debug).await
+            rpc::run(top.no_approve || flags.no_approve, top.debug || flags.debug).await
         }
-        Some(Command::Serve { addr }) => {
+        Some(Command::Serve { addr, flags }) => {
             // --debug is refused on serve (contract 191 Forbidden): the
             // remote session's log face stays on its own config surface,
-            // never the session event channel.
-            if let Some(code) = reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG) {
+            // never the session event channel. Its subcommand placement
+            // cannot carry it (not declared), so this refusal face is the
+            // top-level placement's guard.
+            if let Some(code) = reject_unsupported_flags(&top_switches, "serve", NO_FLAGS_DEBUG) {
                 return code;
             }
-            serve::run(addr, startup_profile, cli.add_dir).await
+            serve::run(
+                addr,
+                fold_startup_profile(
+                    top.minimal || flags.minimal,
+                    std::env::var("SHADOW_MINIMAL").ok().as_deref(),
+                ),
+                {
+                    let mut dirs = top.add_dir.clone();
+                    dirs.extend(flags.add_dir.iter().cloned());
+                    dirs
+                },
+            )
+            .await
         }
         Some(Command::Config { init }) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "config", NO_FLAGS) {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "config", NO_FLAGS) {
                 return code;
             }
             config_cmd(init)
         }
         Some(Command::Doctor) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "doctor", NO_FLAGS) {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "doctor", NO_FLAGS) {
                 return code;
             }
             doctor_cmd()
         }
         Some(Command::Gc { dry_run }) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "gc", NO_FLAGS) {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "gc", NO_FLAGS) {
                 return code;
             }
             gc_cmd(dry_run)
         }
         Some(Command::Audit { session_id, out }) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "audit", NO_FLAGS) {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "audit", NO_FLAGS) {
                 return code;
             }
             audit_cmd(&session_id, out)
         }
         Some(Command::Mcp { action }) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "mcp", NO_FLAGS) {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "mcp", NO_FLAGS) {
                 return code;
             }
             mcp_cmd(action).await
@@ -574,8 +717,13 @@ impl GcOutcome {
         // the crash-residue counts report SEPARATELY — one merged number
         // cannot tell a session-side failure from a blob-side one, and the
         // new staging-residue face stays observable on the same line.
+        // The retention tail (user decision 2026-10-09) states the two
+        // windows by their constants: a big `.shadow` tree with a zero
+        // count is the CORRECT reading (everything inside the windows),
+        // and the line now says so instead of inviting a "gc is broken"
+        // misread.
         format!(
-            "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped ({} session, {} blob); {} staging residue removed",
+            "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped ({} session, {} blob); {} staging residue removed; sessions expire after {} days, orphan blobs after {} h",
             self.sessions.deleted.len(),
             self.sessions.bytes,
             self.blobs.deleted.len(),
@@ -584,6 +732,8 @@ impl GcOutcome {
             self.sessions.skipped,
             self.blobs.skipped,
             self.sessions.residue_removed + self.blobs.residue_removed,
+            shadow_rollout::SESSION_RETENTION_DAYS,
+            shadow_core::filehistory::BLOB_ORPHAN_GRACE_HOURS,
         )
     }
 }
@@ -1477,39 +1627,65 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
         let cli = super::Cli::try_parse_from(["shadow", "--resume", "run"])
             .expect("run swallowed as the resume VALUE (the picker is the bare flag only)");
-        assert_eq!(cli.resume, Some(Some("run".to_owned())));
+        assert_eq!(
+            cli.session.resume,
+            Some(Some("run".to_owned())),
+            "the top-level placement carries the value"
+        );
         assert!(cli.command.is_none(), "no subcommand followed");
         let cli = super::Cli::try_parse_from(["shadow", "--resume=myid", "run", "hi"])
             .expect("equals form carries the value past the boundary");
-        assert_eq!(cli.resume, Some(Some("myid".to_owned())));
+        assert_eq!(cli.session.resume, Some(Some("myid".to_owned())));
     }
 
     #[test]
     fn test_debug_flag_parses_all_modes() {
-        // Contract 191: the global flag parses on all three session modes
-        // with the same value, and nothing cross-talks between invocations.
+        // Contract 191: the flag parses on all three session modes with the
+        // same value, and nothing cross-talks between invocations. The
+        // top-level placement covers the bare and before-subcommand forms;
+        // the flattened subcommand placement covers the after-subcommand
+        // form (user decision 2026-10-09: the flags are NOT clap globals,
+        // and each mode carries exactly its honored subset).
         for argv in [
             vec!["shadow", "--debug"],
             vec!["shadow", "--debug", "run", "prompt"],
-            vec!["shadow", "--debug", "rpc"],
         ] {
             let cli = super::Cli::try_parse_from(argv).expect("parses with --debug");
-            assert!(cli.debug, "the flag lands on every session mode");
-            assert!(!cli.no_approve, "unrelated flags do not cross-talk");
-            assert!(cli.resume.is_none());
+            assert!(
+                cli.session.debug,
+                "the flag lands on the top-level placement"
+            );
+            assert!(!cli.session.no_approve, "unrelated flags do not cross-talk");
+            assert!(cli.session.resume.is_none());
         }
+        let run = super::Cli::try_parse_from(["shadow", "run", "--debug", "prompt"])
+            .expect("parses with --debug");
+        let Some(super::Command::Run { flags, .. }) = &run.command else {
+            panic!("run subcommand parsed");
+        };
+        assert!(flags.debug, "run carries --debug after the subcommand");
+        let rpc = super::Cli::try_parse_from(["shadow", "rpc", "--debug"]).expect("parses");
+        let Some(super::Command::Rpc { flags }) = &rpc.command else {
+            panic!("rpc subcommand parsed");
+        };
+        assert!(flags.debug, "rpc carries --debug");
         for argv in [
             vec!["shadow"],
             vec!["shadow", "run", "p"],
             vec!["shadow", "rpc"],
         ] {
             let cli = super::Cli::try_parse_from(argv).expect("parses without --debug");
-            assert!(!cli.debug, "default is off (zero emission)");
+            assert!(!cli.session.debug, "default is off (zero emission)");
         }
-        // serve PARSES the flag (clap global) and dispatch refuses it — the
-        // refusal arm is exercised by the guard below.
+        // serve REFUSES the flag at its own clap placement now (not
+        // declared) — a `serve --debug` is a native usage error, and the
+        // dispatch refusal face still guards the top-level placement
+        // (`shadow --debug serve`).
         let serve = super::Cli::try_parse_from(["shadow", "--debug", "serve"]);
-        assert!(serve.is_ok(), "clap-level parse stays global");
+        assert!(serve.is_ok(), "the top-level placement still parses");
+        let serve =
+            super::Cli::try_parse_from(["shadow", "serve", "--debug"]).expect_err("not declared");
+        assert_eq!(serve.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
@@ -1641,7 +1817,7 @@ mod tests {
         // precedent), while the serve list keeps accepting it — the
         // refusal list and the acceptance list are the SAME module
         // constants dispatch consumes.
-        let switches = GlobalSwitches {
+        let top_switches = GlobalSwitches {
             resume_present: false,
             continue_present: false,
             no_approve: false,
@@ -1650,15 +1826,15 @@ mod tests {
             add_dirs: Vec::new(),
         };
         assert!(
-            reject_unsupported_flags(&switches, "config", NO_FLAGS).is_some(),
+            reject_unsupported_flags(&top_switches, "config", NO_FLAGS).is_some(),
             "config refuses --minimal"
         );
         assert!(
-            reject_unsupported_flags(&switches, "doctor", NO_FLAGS).is_some(),
+            reject_unsupported_flags(&top_switches, "doctor", NO_FLAGS).is_some(),
             "doctor refuses --minimal"
         );
         assert!(
-            reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG).is_none(),
+            reject_unsupported_flags(&top_switches, "serve", NO_FLAGS_DEBUG).is_none(),
             "serve accepts --minimal (contract 205)"
         );
         assert!(
@@ -1681,12 +1857,21 @@ mod tests {
 
     #[test]
     fn test_minimal_flag_folds_to_startup_profile() {
-        // The clap surface carries the flag (global: every mode reaches it).
+        // The clap surface carries the flag on the session placements (the
+        // top level and the flattened subcommand set — not a clap global,
+        // user decision 2026-10-09).
         let cli = Cli::try_parse_from(["shadow", "--minimal", "run", "x"]).expect("parses");
-        assert!(cli.minimal, "--minimal parses as a global flag");
-        let profile =
-            fold_startup_profile(cli.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
+        assert!(cli.session.minimal, "--minimal parses at the top level");
+        let profile = fold_startup_profile(
+            cli.session.minimal,
+            std::env::var("SHADOW_MINIMAL").ok().as_deref(),
+        );
         assert_eq!(profile, StartupProfile::Minimal);
+        let cli = Cli::try_parse_from(["shadow", "run", "--minimal", "x"]).expect("parses");
+        let Some(super::Command::Run { flags, .. }) = &cli.command else {
+            panic!("run subcommand parsed");
+        };
+        assert!(flags.minimal, "--minimal parses on the run subcommand");
     }
 
     #[test]
@@ -1734,9 +1919,9 @@ mod tests {
         // that merely SAYS `--minimal` stays Full.
         let cli =
             Cli::try_parse_from(["shadow", "run", "please use --minimal here"]).expect("parses");
-        assert!(!cli.minimal, "prompt text never sets the flag");
+        assert!(!cli.session.minimal, "prompt text never sets the flag");
         assert_eq!(
-            fold_startup_profile(cli.minimal, None),
+            fold_startup_profile(cli.session.minimal, None),
             StartupProfile::Full
         );
     }

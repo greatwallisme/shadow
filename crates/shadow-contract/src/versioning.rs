@@ -708,6 +708,28 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v7 registration registers");
+    // The v7→v8 CLI surface revision really shipped (user decision
+    // 2026-10-09): the six session-mode flags (--resume/--continue/
+    // --no-approve/--debug/--minimal/--add-dir) left the clap-global set —
+    // a global flag displays on every subcommand's help, which made
+    // `shadow gc --help` advertise switches gc refuses at dispatch. They
+    // now ride the interactive/run/rpc/serve placements; the non-session
+    // subcommands neither display nor accept them. Dispatch-level refusal
+    // faces for the misplacements are unchanged, so no scripted
+    // invocation that previously succeeded now fails; only the help text
+    // and the post-subcommand acceptance set narrowed to the modes that
+    // already honored the flags.
+    log.register(
+        BreakingChange {
+            version: 8,
+            surface: Surface::Cli,
+            description:
+                "session flags de-globalized: --resume/--continue/--no-approve/--debug/--minimal/--add-dir accepted only by interactive/run/rpc/serve placements (the non-session subcommands no longer display or accept them)"
+                    .to_owned(),
+        },
+        "cli: placement narrowing — move session flags before the subcommand token or onto run/rpc/serve; the non-session subcommands refused them at dispatch already",
+    )
+    .expect("shipped cli v8 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

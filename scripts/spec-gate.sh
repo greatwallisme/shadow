@@ -1,8 +1,12 @@
 #!/bin/bash
-# agent-spec 门禁脚本（M5 门禁自动化，2026-10-09）
+# agent-spec 门禁脚本（M5 门禁自动化，2026-10-09；2026-10-09 用户定夺收口：
+# pre-commit 口径缩面测试退役——提交前的全量门禁（cargo test --workspace/clippy/
+# lifecycle）已在提交流程中先行跑过，hook 里再跑一遍缩面是纯重复且每次 1m29s+，
+# 只保留秒级四 gate+结构守卫作为「spec 文档假绿」的静态网；CI 的 --full 不动）
 # 用法: scripts/spec-gate.sh [--staged | --full]
-#   --staged  pre-commit 口径：四 gate（秒级）+ 变更驱动缩面测试（命中 capability 场景批量跑）
-#   --full    全量口径：四 gate + audit + 全部 capability lifecycle 等价物（CI 用）
+#   --staged  pre-commit 口径：四 gate（秒级）+ 结构守卫（无 cargo）
+#   --full    全量口径：四 gate + audit + 结构守卫（CI 用；全量验证走
+#             lifecycle/cargo test --workspace，不在本脚本内）
 # 设计约束（task_plan 铁律）：不放宽任何检查标准；guard/lifecycle 语义不重新实现。
 
 set -u
@@ -59,80 +63,10 @@ fi
 if [ "$MODE" = "--full" ]; then
     echo "== audit =="
     agent-spec audit
-    echo "== 变更驱动缩面（--full 无 staged，跳过缩面；全量验证走 lifecycle/cargo test --workspace）=="
     exit "$FAILED"
 fi
 
-# 变更驱动缩面：staged 的 crates/<X>/** → 对应 capability spec → 该文件里的测试选择器批量跑
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR -- crates/ 2>/dev/null)
-if [ -z "$STAGED" ]; then
-    echo "staged code changes: none → scenario verification skipped"
-    exit "$FAILED"
-fi
-
-# crate → capability 映射（doc/spec-capability-map.md 归属表的机器可读形态）
-select_cap_for_crate() {
-    case "$1" in
-        shadow-agents) echo "shadow-agents";;
-        shadow-audit) echo "shadow-audit";;
-        shadow-cli) echo "shadow-cli";;
-        shadow-commands) echo "shadow-commands";;
-        shadow-config) echo "shadow-config";;
-        shadow-contract) echo "shadow-contract";;
-        shadow-core) echo "shadow-core";;
-        shadow-execpolicy) echo "shadow-execpolicy";;
-        shadow-flags) echo "shadow-flags";;
-        shadow-frontmatter) echo "shadow-frontmatter";;
-        shadow-hooks) echo "shadow-hooks";;
-        shadow-instructions) echo "shadow-instructions";;
-        shadow-lsp) echo "shadow-lsp";;
-        shadow-lua) echo "shadow-lua";;
-        shadow-mcp) echo "shadow-mcp";;
-        shadow-memory) echo "shadow-memory";;
-        shadow-protocol) echo "shadow-protocol";;
-        shadow-provider) echo "shadow-provider";;
-        shadow-rollout) echo "shadow-rollout";;
-        shadow-sandbox) echo "shadow-sandbox";;
-        shadow-sanitize) echo "shadow-sanitize";;
-        shadow-sdk) echo "shadow-sdk";;
-        shadow-server) echo "shadow-server";;
-        shadow-skills) echo "shadow-skills";;
-        shadow-ssh) echo "shadow-ssh";;
-        shadow-tui) echo "shadow-tui";;
-        shadow-webui) echo "shadow-webui";;
-        *) echo "";;
-    esac
-}
-
-CRATES=$(echo "$STAGED" | cut -d/ -f2 | sort -u)
-declare -A CAPS
-for c in $CRATES; do
-    cap=$(select_cap_for_crate "$c")
-    [ -n "$cap" ] && CAPS[$cap]=1
-done
-
-if [ "${#CAPS[@]}" = "0" ]; then
-    echo "staged code changes map to no capability → scenario verification skipped"
-    exit "$FAILED"
-fi
-
-echo "== 变更驱动缩面: capabilities=[${!CAPS[@]}] =="
-for cap in "${!CAPS[@]}"; do
-    spec="specs/capabilities/${cap}.spec.md"
-    # 提取该 capability 的全部块式选择器（过滤: test_* 行），聚合一次 cargo test --workspace 多过滤跑
-    # cargo test 原生支持多次 <filter> 位置参数，任一命中即跑 → 单次编译+多选择器，避免逐场景串行
-    mapfile -t SELS < <(rg -o '过滤: (test_[A-Za-z0-9_]+)' -r '$1' "$spec" | sort -u)
-    TOTAL=${#SELS[@]}
-    [ "$TOTAL" = "0" ] && { echo "$cap: no selectors"; continue; }
-    echo "$cap: $TOTAL selectors, running batched..."
-    if ! cargo test --workspace --quiet -- "${SELS[@]}" >/tmp/spec-gate-batch.log 2>&1; then
-        echo "FAIL: $cap batched verification (log: /tmp/spec-gate-batch.log)"
-        rg 'FAILED|panicked' /tmp/spec-gate-batch.log | head -5
-        FAILED=1
-    else
-        PASSED=$(rg -o '[0-9]+ passed' /tmp/spec-gate-batch.log | awk -F' ' '{s+=$1} END {print s}')
-        echo "$cap: OK ($PASSED test executions across targets)"
-    fi
-done
-
+# pre-commit 口径到此为止（2026-10-09 用户定夺）：全量验证（cargo test --workspace/
+# clippy/lifecycle）在提交流程中先行跑过，hook 不再重复；变更驱动的缩面测试退役，
+# 其原实现（git diff→capability→选择器批量 cargo）保留在 git 历史可查。
 exit "$FAILED"

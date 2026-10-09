@@ -20,6 +20,13 @@ fn live_surface() -> shadow_contract::CliContract {
         }
         let flags = sub
             .get_arguments()
+            // The top-level session flags are NOT clap globals anymore
+            // (2026-10-09 placement revision), but clap still reports the
+            // inherited top-level args on each subcommand object; only an
+            // arg that is `global` propagates for real. Filter to what the
+            // subcommand's own help actually displays: global args plus
+            // args declared on (or flattened into) the subcommand itself.
+            .filter(|arg| arg.is_global_set() || arg.get_id() != &clap::Id::from("session"))
             .filter_map(|arg| arg.get_long())
             .map(|long| format!("--{long}"))
             .collect();
@@ -27,14 +34,15 @@ fn live_surface() -> shadow_contract::CliContract {
     }
     let global_flags = command
         .get_arguments()
+        .filter(|arg| arg.is_global_set())
         .filter_map(|arg| arg.get_long())
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v8 (contract 193 cleanup): the command set gains `gc` (project
-        // sessions + checkpoint-blob sweep); kept in lockstep with
-        // `shadow_contract::cli_surface`.
-        snapshot_version: 9,
+        // v10 (2026-10-09): the session flags left the clap-global set and
+        // ride the interactive/run/rpc/serve placements; kept in lockstep
+        // with `shadow_contract::cli_surface`.
+        snapshot_version: 10,
         global_flags,
         commands,
     }
@@ -62,16 +70,38 @@ fn test_cli_contract_stable() {
 }
 
 #[test]
-fn test_cli_contract_snapshot_covers_add_dir_flag() {
-    // Contract 232: the frozen CLI surface carries the global `--add-dir`
-    // flag at snapshot v9 — the regression face (test_cli_contract_stable)
-    // compares the LIVE clap surface against this snapshot, so the flag
-    // cannot drift out of the frozen set unnoticed.
+fn test_cli_contract_snapshot_places_session_flags() {
+    // Contract 232 + the 2026-10-09 placement revision: the frozen CLI
+    // surface is at snapshot v10, where the session-mode flags (including
+    // `--add-dir`) are NO longer clap globals — they ride the
+    // interactive/run/rpc/serve placements, so `shadow gc --help` no
+    // longer advertises switches gc refuses at dispatch (user report
+    // 2026-10-09). The regression face (test_cli_contract_stable) compares
+    // the LIVE clap surface against this snapshot, so the placement cannot
+    // drift back unnoticed.
     let snapshot = shadow_contract::cli_surface();
-    assert_eq!(snapshot.snapshot_version, 9);
+    assert_eq!(snapshot.snapshot_version, 10);
     assert!(
-        snapshot.global_flags.iter().any(|flag| flag == "--add-dir"),
-        "the frozen global flags carry --add-dir: {:?}",
+        snapshot.global_flags.is_empty(),
+        "no clap globals remain: {:?}",
         snapshot.global_flags
     );
+    let run = snapshot
+        .commands
+        .iter()
+        .find(|command| command.name == "run")
+        .expect("run frozen");
+    for flag in ["--add-dir", "--resume", "--minimal", "--debug"] {
+        assert!(
+            run.flags.contains(&flag.to_owned()),
+            "run carries {flag}: {:?}",
+            run.flags
+        );
+    }
+    let gc = snapshot
+        .commands
+        .iter()
+        .find(|command| command.name == "gc")
+        .expect("gc frozen");
+    assert_eq!(gc.flags, vec!["--dry-run".to_owned()]);
 }

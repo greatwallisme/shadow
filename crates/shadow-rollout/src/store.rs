@@ -485,17 +485,21 @@ impl SessionStore {
     }
 
     /// The byte size of one session's companion artifacts (the contract-194
-    /// facts sidecar plus the contract-211 subagent tree): the dry-run face
-    /// counts them into the report so it states the same reclaim total the
-    /// wet run delivers (review F-3 parity). The id is validated first — a
-    /// pathological name must never widen into a directory walk.
+    /// facts sidecar, the contract-174 todo store and the contract-211
+    /// subagent tree): the dry-run face counts them into the report so it
+    /// states the same reclaim total the wet run delivers (review F-3
+    /// parity). The id is validated first — a pathological name must never
+    /// widen into a directory walk.
     fn session_artifact_bytes(&self, session_id: &str) -> u64 {
         if self.session_path(session_id).is_err() {
             return 0;
         }
         let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
+        let todo = self.sessions_dir().join(format!("{session_id}.todo.json"));
         let tree = self.sessions_dir().join(session_id);
-        fs::metadata(&sidecar).map_or(0, |metadata| metadata.len()) + tree_bytes(&tree)
+        fs::metadata(&sidecar).map_or(0, |metadata| metadata.len())
+            + fs::metadata(&todo).map_or(0, |metadata| metadata.len())
+            + tree_bytes(&tree)
     }
 
     /// Reaps one deleted session's companion artifacts: the facts sidecar
@@ -508,13 +512,22 @@ impl SessionStore {
             return;
         }
         let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
+        // The contract-174 todo store rides the same fate (user-observed
+        // residue, 2026-10-09): a shape the `.jsonl` sweep never matched.
+        let todo = self.sessions_dir().join(format!("{session_id}.todo.json"));
         let tree = self.sessions_dir().join(session_id);
         let sidecar_bytes = fs::metadata(&sidecar).map_or(0, |metadata| metadata.len());
+        let todo_bytes = fs::metadata(&todo).map_or(0, |metadata| metadata.len());
         let tree_size = tree_bytes(&tree);
         let mut reclaimed = 0;
         match fs::remove_file(&sidecar) {
             Ok(()) => reclaimed += sidecar_bytes,
             Err(_) if sidecar.exists() => report.skipped += 1,
+            Err(_) => {}
+        }
+        match fs::remove_file(&todo) {
+            Ok(()) => reclaimed += todo_bytes,
+            Err(_) if todo.exists() => report.skipped += 1,
             Err(_) => {}
         }
         if tree.is_dir() {
@@ -4985,6 +4998,42 @@ mod tests {
         assert!(wet.bytes >= dry.bytes, "wet reclaims what dry reported");
         assert!(!sidecar.exists(), "the facts sidecar goes with the session");
         assert!(!tree.exists(), "the subagent tree goes with the session");
+        assert_eq!(wet.skipped, 0, "no failures: {wet:?}");
+    }
+
+    #[test]
+    fn test_session_sweep_removes_todo_sidecar() {
+        // Contract 174's `<id>.todo.json` is the third artifact shape: the
+        // reaper handled the facts sidecar and the subagent tree, so an
+        // expired session's todo store leaked forever (user-observed
+        // residue, 2026-10-09). Both faces must account it: the dry run
+        // counts its bytes, the wet run removes it.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &prompt_line(1, "hi")).expect("appends");
+        let todo = store.sessions_dir().join(format!("{id}.todo.json"));
+        std::fs::write(&todo, "{\"tasks\":[],\"completed_since\":null}").expect("todo stub");
+        backdate(&store.session_path(&id).expect("path"), 40);
+        let retention = Duration::from_secs(RETENTION_SECS);
+        let dry = store.sweep_expired_sessions(retention, SystemTime::now(), None, false);
+        assert_eq!(dry.deleted, vec![id.clone()]);
+        let dry_bytes = dry.bytes;
+        assert!(todo.exists(), "dry run deletes nothing");
+        let wet = store.sweep_expired_sessions(retention, SystemTime::now(), None, true);
+        assert_eq!(wet.deleted, vec![id.clone()]);
+        assert!(
+            wet.bytes >= dry_bytes,
+            "the todo sidecar's bytes ride both reports (dry={dry_bytes}, wet={}): {wet:?}",
+            wet.bytes
+        );
+        assert!(
+            wet.bytes > 500,
+            "the todo stub's bytes are inside the reclaim total: {wet:?}"
+        );
+        assert!(!todo.exists(), "the todo sidecar goes with the session");
         assert_eq!(wet.skipped, 0, "no failures: {wet:?}");
     }
 

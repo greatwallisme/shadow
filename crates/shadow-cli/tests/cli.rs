@@ -623,7 +623,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v7, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
+            "contract: cli v8, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -671,7 +671,9 @@ fn test_doctor_detects_auth_file_credential() {
 #[test]
 fn test_rpc_resume_flag_not_silently_dropped() {
     // `--resume` is not supported in rpc mode: it must error, not be silently
-    // ignored (contract 048).
+    // ignored (contract 048). Both placements refuse: the subcommand
+    // placement is a native clap usage error (rpc does not declare it),
+    // and the top-level placement reaches the dispatch refusal face.
     let (dir, _guard) = temp_root();
     let output = Command::new(binary())
         .current_dir(&dir)
@@ -682,15 +684,29 @@ fn test_rpc_resume_flag_not_silently_dropped() {
     assert!(!output.status.success(), "unsupported flag errors");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert!(
-        stderr.contains("--resume") && stderr.contains("not supported"),
+        stderr.contains("--resume"),
         "names the dropped flag: {stderr}"
+    );
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["--resume", "some-session", "rpc"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow rpc spawns");
+    assert!(!output.status.success(), "unsupported flag errors");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("--resume") && stderr.contains("not supported in rpc mode"),
+        "the dispatch refusal names the flag and the mode: {stderr}"
     );
 }
 
 #[test]
 fn test_serve_no_approve_not_silently_dropped() {
     // `--no-approve` is not silently ignored in serve mode: it errors
-    // (contract 048).
+    // (contract 048). The subcommand placement is refused natively (serve
+    // does not declare it); the top-level placement reaches the dispatch
+    // refusal face.
     let (dir, _guard) = temp_root();
     let output = Command::new(binary())
         .current_dir(&dir)
@@ -701,8 +717,20 @@ fn test_serve_no_approve_not_silently_dropped() {
     assert!(!output.status.success(), "unsupported flag errors");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert!(
-        stderr.contains("--no-approve") && stderr.contains("not supported"),
+        stderr.contains("--no-approve"),
         "names the dropped flag: {stderr}"
+    );
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["--no-approve", "serve"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow serve spawns");
+    assert!(!output.status.success(), "unsupported flag errors");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("--no-approve") && stderr.contains("not supported in serve mode"),
+        "the dispatch refusal names the flag and the mode: {stderr}"
     );
 }
 
@@ -826,9 +854,11 @@ fn test_invalid_flag_rejected() {
 
 #[test]
 fn test_minimal_flag_rejected_on_non_session_modes() {
-    // 205 review F9: the profile switch is a session-face input — the
-    // non-session subcommands refuse it loudly (the --debug precedent)
-    // instead of silently ignoring it.
+    // 205 review F9, tightened by the 2026-10-09 placement revision: the
+    // profile switch is a session-face input — the non-session subcommands
+    // do not even declare it (the help face stays honest), so clap refuses
+    // the subcommand placement natively; the top-level placement still
+    // reaches the dispatch refusal face, which names the mode.
     let output = Command::new(binary())
         .args(["doctor", "--minimal"])
         .output()
@@ -840,8 +870,18 @@ fn test_minimal_flag_rejected_on_non_session_modes() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
+        stderr.contains("--minimal"),
+        "the refusal names the flag: {stderr:?}"
+    );
+    let output = Command::new(binary())
+        .args(["--minimal", "doctor"])
+        .output()
+        .expect("shadow spawns");
+    assert_eq!(output.status.code(), Some(2), "top-level placement refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
         stderr.contains("--minimal") && stderr.contains("not supported in doctor mode"),
-        "the refusal names the flag and the mode: {stderr:?}"
+        "the dispatch refusal names the flag and the mode: {stderr:?}"
     );
 }
 

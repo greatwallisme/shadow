@@ -11960,11 +11960,11 @@ mod tests {
         let cli = <crate::Cli as clap::Parser>::try_parse_from(["shadow", "--minimal", "rpc"])
             .expect("parses");
         assert!(
-            cli.minimal,
-            "--minimal parses on the rpc subcommand (global flag)"
+            cli.session.minimal,
+            "--minimal parses on the top-level session placement"
         );
         assert_eq!(
-            crate::fold_startup_profile(cli.minimal, None),
+            crate::fold_startup_profile(cli.session.minimal, None),
             shadow_protocol::StartupProfile::Minimal,
             "the dispatch fold reaches the rpc invocation"
         );

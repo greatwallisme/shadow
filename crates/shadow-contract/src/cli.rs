@@ -35,15 +35,19 @@ pub struct CliContract {
 /// the additive ledger revisions: contract 029 `serve` + contract 134
 /// `config --init` + contract 165 `audit` + contract 186 revision `mcp`
 /// + contract 192 revision `resume` + contract 205 revision `minimal`
-/// + contract 193 revision `gc` + contract 232 revision `--add-dir`).
+/// + contract 193 revision `gc` + contract 232 revision `--add-dir`
+/// + the 2026-10-09 session-flag placement revision, in which the six
+///   session-mode flags left the clap-global set and ride the
+///   interactive/run/rpc/serve placements — the non-session subcommands
+///   neither display nor accept them).
 ///
 /// Two version counters ride this face and they count DIFFERENT things
-/// (review N-3, batch 4b): `snapshot_version` (9) versions THIS snapshot's
+/// (review N-3, batch 4b): `snapshot_version` (10) versions THIS snapshot's
 /// schema — it bumps whenever the captured flag/command set changes shape;
 /// `Surface::Cli` in the shipped changelog versions the user-facing surface
-/// (v7 = contract 232's `--add-dir`). Neither derives from the other; both
-/// are pinned by guards (the live-surface regression here, the changelog
-/// chain in `tests/contract.rs`).
+/// (v8 = the 2026-10-09 session-flag placement revision). Neither derives
+/// from the other; both are pinned by guards (the live-surface regression
+/// here, the changelog chain in `tests/contract.rs`).
 ///
 /// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
 /// the enum's flags or semantics must bump the contract snapshot through a
@@ -51,27 +55,47 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 9,
-        global_flags: vec![
-            "--add-dir".to_owned(),
-            "--continue".to_owned(),
-            "--debug".to_owned(),
-            "--minimal".to_owned(),
-            "--no-approve".to_owned(),
-            "--resume".to_owned(),
-        ],
+        snapshot_version: 10,
+        // No clap globals remain: the six session-mode flags are
+        // per-placement (the bare interactive top level plus the flattened
+        // run/rpc/serve sets), so a subcommand's help lists exactly what
+        // that subcommand accepts.
+        global_flags: Vec::new(),
         commands: vec![
             CliCommand {
                 name: "run".to_owned(),
-                flags: vec!["--fixture".to_owned(), "--json".to_owned()],
+                flags: vec![
+                    "--add-dir".to_owned(),
+                    "--continue".to_owned(),
+                    "--debug".to_owned(),
+                    "--fixture".to_owned(),
+                    "--json".to_owned(),
+                    "--minimal".to_owned(),
+                    "--no-approve".to_owned(),
+                    "--resume".to_owned(),
+                ],
             },
             CliCommand {
                 name: "rpc".to_owned(),
-                flags: Vec::new(),
+                flags: vec![
+                    "--debug".to_owned(),
+                    "--minimal".to_owned(),
+                    "--no-approve".to_owned(),
+                ],
             },
             CliCommand {
                 name: "serve".to_owned(),
-                flags: vec!["--addr".to_owned()],
+                // The serve face honors --add-dir / --minimal only:
+                // --debug is contract-191 Forbidden, --resume/--continue
+                // are never consumed (fresh sessions per connection) and
+                // --no-approve is fixed at false (module docs) — none are
+                // declared, so the help face lists exactly what serve
+                // honors.
+                flags: vec![
+                    "--addr".to_owned(),
+                    "--add-dir".to_owned(),
+                    "--minimal".to_owned(),
+                ],
             },
             CliCommand {
                 name: "config".to_owned(),

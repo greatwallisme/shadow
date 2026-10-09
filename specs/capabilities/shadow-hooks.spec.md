@@ -1165,11 +1165,15 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
 
 场景: cli contract 快照随迁
   测试:
-    过滤: test_cli_contract_snapshot_covers_add_dir_flag
+    过滤: test_cli_contract_snapshot_places_session_flags
     层级: 单元
   假设 shadow-contract CLI 快照
   当 快照版本 bump 且冻结面比对
-  那么 `--add-dir` 入冻结面、版本一致、三处既有消费测试随迁通过
+  那么 `--add-dir` 入冻结面（2026-10-09 起随 session 旗标挂在 run 放置而非 global 集）、
+  版本一致、三处既有消费测试随迁通过
+  <!-- 2026-10-09 修订注：原选择器 test_cli_contract_snapshot_covers_add_dir_flag
+  随放置归真改名 test_cli_contract_snapshot_places_session_flags（钉 v10 快照+
+  global 集清空+run 载六旗标+gc 只剩 --dry-run），场景体同步归真 -->
 
 <!-- 来源: shadow-232-additional-working-dirs -->
 ### Rule: doc-truth-232 — 文档归真
