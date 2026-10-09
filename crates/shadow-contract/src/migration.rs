@@ -337,6 +337,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "workspace dirs snapshot: workspace_dirs_changed kind (contract 232)",
             "header unchanged; event lines gain the additive workspace_dirs_changed kind",
         ),
+        // v28 -> v29 is purely additive (REQ-SHADOW-036, the shell cwd-reset
+        // notice revision): `tool_result` gains the optional `notice` field
+        // (serde default, absent on v28-era lines) carrying the structured
+        // harness notice — the `cwd_reset` face with the reset target — for
+        // the TUI result card and the WebUI timeline. The HEADER shape is
+        // unchanged, and the field rides the additive-field discipline (the
+        // duration_ms precedent), so the step is an identity on the header.
+        step(
+            29,
+            "tool result notice: cwd_reset field (REQ-SHADOW-036)",
+            "header unchanged; tool_result events gain the additive notice field",
+        ),
     ]
 }
 

@@ -64,6 +64,7 @@ fn skill_refusal_outcome(ctx: &ToolContext, call: &ToolCallRequest) -> Option<To
     }
     let allowed = active.allowed_tools.join(", ");
     Some(ToolCallOutcome {
+        notice: None,
         call_id: call.call_id.clone(),
         ok: false,
         reference: ToolResultRef::Inline(format!(
@@ -103,6 +104,7 @@ fn validate_slots(
     for call in calls {
         if call.original_order >= batch_len || !seen.insert(call.original_order) {
             refused.push(ToolCallOutcome {
+                notice: None,
                 call_id: call.call_id.clone(),
                 ok: false,
                 reference: ToolResultRef::Inline(format!(
@@ -242,6 +244,7 @@ impl ToolOrchestrator {
             match self.registry.get(&call.tool_name) {
                 None => {
                     let outcome = ToolCallOutcome {
+                        notice: None,
                         call_id: call.call_id.clone(),
                         ok: false,
                         reference: ToolResultRef::Inline(format!(
@@ -448,6 +451,7 @@ fn panicked_outcome(call_id: String, detail: Option<String>) -> ToolCallOutcome 
         None => "tool panicked".to_owned(),
     };
     ToolCallOutcome {
+        notice: None,
         call_id,
         ok: false,
         reference: ToolResultRef::Inline(text),
@@ -567,6 +571,7 @@ async fn run_one(
                 finish_outcome(tool.as_ref(), &call_ctx, &call_id, executed, single_limit)
             }
             Err(_) => ToolCallOutcome {
+                notice: None,
                 call_id: call_id.clone(),
                 ok: false,
                 reference: ToolResultRef::Inline(format!(
@@ -645,6 +650,9 @@ fn image_parts_outcome(call_id: &str, output: &ToolOutput) -> Option<ToolCallOut
         shadow_provider::ContentPart::Text { .. } => None,
     })?;
     Some(ToolCallOutcome {
+        // REQ-SHADOW-036: the image face still carries the tool's
+        // structured notice — the faces cannot drift on the carry.
+        notice: output.notice.clone(),
         call_id: call_id.to_owned(),
         ok: !output.is_error,
         reference: image,
@@ -682,6 +690,10 @@ fn raw_spill_outcome(
     }
     let outcome = match spill_result(&ctx.spill_dir, call_id, &output.text) {
         Ok(path) => ToolCallOutcome {
+            // REQ-SHADOW-036: the raw-spill face still carries the tool's
+            // structured notice — the event field is the UIs' source even
+            // when the textual twin rode into the spill file.
+            notice: output.notice.clone(),
             call_id: call_id.to_owned(),
             ok: !output.is_error,
             reference: ToolResultRef::Spilled {
@@ -696,6 +708,7 @@ fn raw_spill_outcome(
             ssh_warnings: Vec::new(),
         },
         Err(e) => ToolCallOutcome {
+            notice: None,
             call_id: call_id.to_owned(),
             ok: false,
             reference: ToolResultRef::Inline(format!("spill failed for tool `{tool_name}`: {e}")),
@@ -774,6 +787,7 @@ fn finish_outcome(
                         "inline".to_owned()
                     };
                     ToolCallOutcome {
+                        notice: output.notice.clone(),
                         call_id: call_id.to_owned(),
                         ok: !output.is_error,
                         reference,
@@ -787,6 +801,7 @@ fn finish_outcome(
                     }
                 }
                 Err(e) => ToolCallOutcome {
+                    notice: None,
                     call_id: call_id.to_owned(),
                     ok: false,
                     reference: ToolResultRef::Inline(format!(
@@ -815,6 +830,7 @@ fn finish_outcome(
                 error.to_string()
             };
             ToolCallOutcome {
+                notice: None,
                 call_id: call_id.to_owned(),
                 ok: false,
                 refused_by_gate: matches!(
@@ -1381,6 +1397,7 @@ mod tests {
         // double-charged against the ORIGINAL size. The degraded outcome
         // carries a fixed marker reference, so it is unmetered (None).
         let mut outcome = ToolCallOutcome {
+            notice: None,
             call_id: "c".to_owned(),
             ok: true,
             reference: ToolResultRef::Inline("big payload".to_owned()),
@@ -1654,6 +1671,7 @@ mod tests {
         .expect("spills");
         assert!(reference.is_spilled(), "oversized result spills");
         let outcome = ToolCallOutcome {
+            notice: None,
             call_id: "enc".to_owned(),
             ok: true,
             reference,
@@ -1685,6 +1703,7 @@ mod tests {
         let spill = guard.path().join("spill");
         let text = "你".repeat(100); // 100 chars, 300 UTF-8 bytes
         let inline = ToolCallOutcome {
+            notice: None,
             call_id: "in".to_owned(),
             ok: true,
             reference: ToolResultRef::Inline(text.clone()),
@@ -1700,6 +1719,7 @@ mod tests {
             .expect("spills at 99 chars");
         assert!(reference.is_spilled());
         let spilled = ToolCallOutcome {
+            notice: None,
             call_id: "sp".to_owned(),
             ok: true,
             reference,
@@ -1734,6 +1754,7 @@ mod tests {
         // degraded every post-overflow outcome indiscriminately, so a
         // "5 big reads then a screenshot" batch lost the screenshot.
         let big_text = |id: &str| ToolCallOutcome {
+            notice: None,
             call_id: id.to_owned(),
             ok: true,
             reference: ToolResultRef::Inline("x".repeat(120_000)),
@@ -1746,6 +1767,7 @@ mod tests {
             ssh_warnings: Vec::new(),
         };
         let image = ToolCallOutcome {
+            notice: None,
             call_id: "img".to_owned(),
             ok: true,
             reference: ToolResultRef::Image {
@@ -1789,6 +1811,7 @@ mod tests {
         // (CC parity), bounded by the wire cap and metered for compaction
         // instead.
         let image = ToolCallOutcome {
+            notice: None,
             call_id: "img".to_owned(),
             ok: true,
             reference: ToolResultRef::Image {
@@ -1819,6 +1842,7 @@ mod tests {
         // results either: a small text result after a huge image stays
         // inline (images and text are isolated economies).
         let image = ToolCallOutcome {
+            notice: None,
             call_id: "img".to_owned(),
             ok: true,
             reference: ToolResultRef::Image {
@@ -1838,6 +1862,7 @@ mod tests {
             ssh_warnings: Vec::new(),
         };
         let text = ToolCallOutcome {
+            notice: None,
             call_id: "txt".to_owned(),
             ok: true,
             reference: ToolResultRef::Inline("small".to_owned()),
@@ -1856,6 +1881,7 @@ mod tests {
         // Plain text results remain under the SAME cap (text semantics
         // unchanged).
         let big_text = ToolCallOutcome {
+            notice: None,
             call_id: "big".to_owned(),
             ok: true,
             reference: ToolResultRef::Inline("x".repeat(250_000)),
@@ -2433,6 +2459,7 @@ mod tests {
         assert_eq!(spill_paths.len(), 1, "one spill file written");
         std::fs::remove_file(&spill_paths[0]).expect("spill file removed");
         let outcome = ToolCallOutcome {
+            notice: None,
             call_id: "gone".to_owned(),
             ok: true,
             reference,

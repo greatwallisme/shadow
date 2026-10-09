@@ -138,6 +138,55 @@ mod asset_face_tests {
 
 #[cfg(test)]
 mod upload_dom_safety_tests {
+    /// REQ-SHADOW-036 (the tool-result notice row): the embedded `app.js`
+    /// consumes the structured `tool_result.notice` field (wire v29) — a
+    /// `cwd_reset` notice renders as its own timeline line inside the
+    /// notice guard, with the ok state on the head line. The asset is the
+    /// unit under test, so the assertions run against the same
+    /// `include_str!` source the server embeds.
+    #[test]
+    fn test_app_js_tool_result_notice_row() {
+        let app_js = include_str!("../assets/app.js");
+        // The head line renders the tool name and the ok state.
+        assert!(
+            app_js.contains("(kind.ok === false ? \"error\" : \"info\","),
+            "the tool_result head line keys its severity on the ok state"
+        );
+        // The notice row renders only inside the cwd_reset guard, from the
+        // structured field — never from sniffing the reference text.
+        assert!(
+            app_js.contains("if (kind.notice && kind.notice.kind === \"cwd_reset\")"),
+            "the notice row is guarded on the structured cwd_reset kind"
+        );
+        assert!(
+            app_js.contains("\"Shell cwd was reset to \" + (kind.notice.dir || \"\")"),
+            "the row text matches the harness notice wording with the reset dir"
+        );
+    }
+
+    #[test]
+    fn test_app_js_tool_result_without_notice_stays_silent() {
+        let app_js = include_str!("../assets/app.js");
+        // No unconditional row construction: every "Shell cwd was reset"
+        // occurrence sits inside the notice guard (the guard line precedes
+        // the only row build; there is exactly one, so a notice-less result
+        // renders no row).
+        let guards = app_js
+            .matches("if (kind.notice && kind.notice.kind === \"cwd_reset\")")
+            .count();
+        assert_eq!(guards, 1, "exactly one notice guard in the arm");
+        let row_builds = app_js.matches("Shell cwd was reset to").count();
+        assert_eq!(row_builds, 1, "the row is built only inside the guard");
+        let guard_at = app_js
+            .find("if (kind.notice && kind.notice.kind === \"cwd_reset\")")
+            .expect("guard present");
+        let row_at = app_js.find("Shell cwd was reset to").expect("row present");
+        assert!(
+            guard_at < row_at,
+            "the row build sits after the guard — no notice, no row"
+        );
+    }
+
     /// Contract 181 revision (upload-control DOM safety): the embedded
     /// `app.js` inspects file MIME types through the `regex.test(...)` call
     /// form — a regex literal directly applied as a function is a runtime

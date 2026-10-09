@@ -130,7 +130,7 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 | `text_delta` | `index`, `text` | 流式文本块 |
 | `reasoning_delta` | `text` | 思维链增量（思考模式；持久化用于回放；TUI 以 dim 时间线块渲染，不并入正文） |
 | `tool_call` | `call_id`, `tool_name`, `arguments` | 模型请求工具调用 |
-| `tool_result` | `call_id`, `ok`, `budget_kind`, `reference` | 工具结果 |
+| `tool_result` | `call_id`, `ok`, `budget_kind`, `reference`, `tool_name`?, `duration_ms`?, `notice`? | 工具结果；`notice` 为结构化 harness 提示（REQ-SHADOW-036，wire v29 纯增量）：`{"kind":"cwd_reset","dir":"<会话目录>"}`=bash shell 的 cd 未驻留、已重置回会话目录（TUI 结果卡与 WebUI 时间线消费；无提示时字段缺省） |
 | `bash_exec` | `command`, `output`, `exit_code`, `excluded`, `timed_out` | 用户 `!` 直执行终态（不经审批/沙箱；`exit_code: null` 且 `timed_out` 区分超时与取消；`excluded` 的输出不进入模型上下文重建；命令与终态入审计投影） |
 | `error` | `kind`, `message` | 中断 / 故障 |
 | `workspace_dirs_changed` | `dirs` | 附加工作目录全集合快照（合约 232，wire v28）：`--add-dir`/`[workspace] additional_directories` 种子非空时与每次 `/add-dir` 成功臂各落一条；resume 取最后一条恢复集合，fork 经父前缀继承 |

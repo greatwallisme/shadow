@@ -350,6 +350,7 @@ impl Tool for LspTool {
                         is_error: true,
                         text: truncate_output(output.text),
                         parts: output.parts,
+                        notice: output.notice,
                     });
                 }
             };

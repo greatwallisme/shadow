@@ -287,6 +287,13 @@ pub enum EventKind {
         /// interrupt backfills.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// A harness-generated notice about the call (REQ-SHADOW-036, wire
+        /// v29): the structured consumption face of the bash cwd-reset
+        /// notice for the TUI result card and the WebUI timeline. Purely
+        /// additive serde-default — absent on v28-era lines, never
+        /// serialized when `None` (the duration_ms discipline).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<ToolResultNotice>,
     },
     /// A call actually began executing (contract 219): emitted by the
     /// orchestrator at the moment the call starts running — after its
@@ -1525,6 +1532,24 @@ pub enum ToolResultRef {
     },
 }
 
+/// A harness-generated notice attached to a tool result (REQ-SHADOW-036,
+/// wire v29): structured metadata for the consumer surfaces (TUI result
+/// card, WebUI timeline), riding the same event whose inline reference
+/// carries the model's textual notice. Purely additive on the wire — serde
+/// default on the field, absent on v28-era lines; older readers ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolResultNotice {
+    /// The shell working directory did not survive the call — the tool
+    /// reset it to the session directory and told the model so (the
+    /// textual notice rides the inline reference tail). `dir` is the
+    /// directory the shell was reset TO (the session cwd).
+    CwdReset {
+        /// The session directory the shell was reset to, displayed verbatim.
+        dir: String,
+    },
+}
+
 impl ToolResultRef {
     /// True when the result was spilled to disk instead of inlined.
     #[must_use]
@@ -1805,6 +1830,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                         tool_name,
                         budget_kind,
                         duration_ms,
+                        notice,
                         reference:
                             ToolResultRef::Image {
                                 media_type,
@@ -1818,6 +1844,10 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                         tool_name,
                         budget_kind,
                         duration_ms,
+                        // The notice is header-independent metadata: the v8
+                        // downgrade projects the reference form only, the
+                        // structured notice rides through unchanged.
+                        notice,
                         reference: ToolResultRef::Inline(
                             // Dimensions die with the image form: the v8
                             // downgrade projects a summary line that never
@@ -2306,6 +2336,62 @@ mod tests {
             ),
         ];
         assert_eq!(retained_streamed_text(&plain), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_tool_result_notice_roundtrip_and_skip_none() {
+        // REQ-SHADOW-036 (wire v29): the notice field rides the tool_result
+        // event additively — present-with-payload serializes the structured
+        // shape, None serializes nothing (skip-None), and a v28-era line
+        // without the field deserializes with the default.
+        let with_notice = event(
+            1,
+            EventKind::ToolResult {
+                call_id: "call-1".to_owned(),
+                ok: true,
+                tool_name: Some("bash".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline("out".to_owned()),
+                duration_ms: Some(12),
+                notice: Some(ToolResultNotice::CwdReset {
+                    dir: "/tmp/proj".to_owned(),
+                }),
+            },
+        );
+        let json = serde_json::to_string(&with_notice).expect("serializes");
+        assert!(
+            json.contains(r#""notice":{"kind":"cwd_reset","dir":"/tmp/proj"}"#),
+            "the structured shape rides the line: {json}"
+        );
+        let parsed: Event = serde_json::from_str(&json).expect("parses");
+        assert_eq!(
+            parsed.kind, with_notice.kind,
+            "the notice survives the round trip"
+        );
+        let without_notice = event(
+            2,
+            EventKind::ToolResult {
+                call_id: "call-2".to_owned(),
+                ok: true,
+                tool_name: Some("bash".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline("out".to_owned()),
+                duration_ms: None,
+                notice: None,
+            },
+        );
+        let json = serde_json::to_string(&without_notice).expect("serializes");
+        assert!(
+            !json.contains("notice"),
+            "None serializes nothing (the duration_ms discipline): {json}"
+        );
+        // A v28-era line carries no notice field; the default fills it.
+        let legacy = r#"{"seq":1,"ts":"2026-01-01T00:00:00Z","turn_id":"t","kind":{"type":"tool_result","call_id":"call-3","ok":true,"budget_kind":"inline","reference":"out"}}"#;
+        let parsed: Event = serde_json::from_str(legacy).expect("v28-era line parses");
+        assert!(
+            matches!(&parsed.kind, EventKind::ToolResult { notice: None, .. }),
+            "the field defaults to None on old lines"
+        );
     }
 
     #[test]
@@ -2957,6 +3043,7 @@ mod tests {
         // text-only tool result stays v1.
         assert_eq!(
             EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: String::new(),
                 ok: true,
@@ -2976,6 +3063,7 @@ mod tests {
         );
         assert_eq!(
             EventKind::ToolResult {
+                notice: None,
                 call_id: String::new(),
                 ok: true,
                 tool_name: None,
@@ -3024,7 +3112,11 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 28);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 29);
+        // The tool-result notice constant names the vintage that introduced
+        // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
+        // must never drift from this bump.
+        assert_eq!(crate::SESSION_VERSION_TOOL_RESULT_NOTICE, 29);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -3095,6 +3187,7 @@ mod tests {
         let executed = event(
             2,
             EventKind::ToolResult {
+                notice: None,
                 call_id: "call_9".to_owned(),
                 ok: true,
                 tool_name: Some("glob".to_owned()),
@@ -3109,6 +3202,7 @@ mod tests {
         let refused = event(
             3,
             EventKind::ToolResult {
+                notice: None,
                 call_id: "call_9".to_owned(),
                 ok: false,
                 tool_name: None,
@@ -3532,6 +3626,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             EventKind::ToolResult {
+                notice: None,
                 call_id: "c".to_owned(),
                 ok: true,
                 tool_name: Some("read".to_owned()),
@@ -3714,6 +3809,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             EventKind::ToolResult {
+                notice: None,
                 call_id: "c".to_owned(),
                 ok: true,
                 tool_name: Some("read".to_owned()),

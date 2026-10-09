@@ -3880,6 +3880,7 @@ mod tests {
             child_event(
                 3,
                 EventKind::ToolResult {
+                    notice: None,
                     duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
@@ -7640,6 +7641,7 @@ mod tests {
                 arguments: serde_json::json!({"path": "a.rs"}),
             }),
             child(EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "c1".to_owned(),
                 ok: true,
@@ -7876,6 +7878,7 @@ mod tests {
                 ts: Utc::now(),
                 turn_id: "turn-1".to_owned(),
                 kind: EventKind::ToolResult {
+                    notice: None,
                     duration_ms: None,
                     call_id: "call-i".to_owned(),
                     ok: true,

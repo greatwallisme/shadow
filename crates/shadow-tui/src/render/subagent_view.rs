@@ -356,6 +356,7 @@ mod tests {
                 arguments: serde_json::json!({"command": "ls"}),
             },
             EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "c".to_owned(),
                 ok: false,

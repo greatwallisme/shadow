@@ -369,6 +369,7 @@ fn test_audit_rollout_projection_same_set() {
             arguments: json!({}),
         },
         EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c".into(),
             ok: true,
@@ -429,6 +430,7 @@ fn test_audit_rollout_projection_same_set() {
     );
     assert!(
         !EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c".into(),
             ok: true,

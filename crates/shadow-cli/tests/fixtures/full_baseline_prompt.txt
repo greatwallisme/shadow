@@ -127,4 +127,5 @@ You have been invoked in the following environment:
  - Search tools: <SEARCH_TOOLS>
 
 Current working directory: <FIXTURE_CWD>
+The bash tool resets the shell working directory to the session directory between calls; cd does not persist, so use absolute file paths.
 Today's date: <DATE>

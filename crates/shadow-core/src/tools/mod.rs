@@ -113,6 +113,11 @@ pub struct ToolOutput {
     /// tool message's parts face; every other consumer keeps reading
     /// `text` (which for an image result carries the meta line).
     pub parts: Option<Vec<shadow_provider::ContentPart>>,
+    /// Harness-generated structured notice (REQ-SHADOW-036) riding the
+    /// `tool_result` event's `notice` field for the TUI/WebUI consumers.
+    /// `None` for every tool but the bash cwd-reset face — the textual
+    /// twin lives at the `text` tail, the structured twin travels here.
+    pub notice: Option<shadow_protocol::ToolResultNotice>,
 }
 
 impl ToolOutput {
@@ -123,6 +128,7 @@ impl ToolOutput {
             text: text.into(),
             is_error: false,
             parts: None,
+            notice: None,
         }
     }
 
@@ -138,6 +144,7 @@ impl ToolOutput {
             text: text.into(),
             is_error: false,
             parts: Some(parts),
+            notice: None,
         }
     }
 
@@ -148,6 +155,7 @@ impl ToolOutput {
             text: text.into(),
             is_error: true,
             parts: None,
+            notice: None,
         }
     }
 }
@@ -1727,6 +1735,11 @@ pub struct ToolCallOutcome {
     /// loop emits it as the `lua_run_report` wire event. `None` for every
     /// other tool and for calls that never ran (refusals, unknown tools).
     pub lua_report: Option<LuaRunReport>,
+    /// The harness notice carried out of the executed tool (REQ-SHADOW-036):
+    /// the structured `tool_result.notice` event payload. `None` for every
+    /// call that never ran (refusals, unknown tools, panics, backfills) and
+    /// for every tool but the bash cwd-reset face.
+    pub notice: Option<shadow_protocol::ToolResultNotice>,
     /// Host-key warnings collected by THIS call's SSH dial (contract 120,
     /// SS-1 2026-10-04 third-party review): the tool drops them into the
     /// context slot; the turn loop emits each as the `ssh_host_key` error

@@ -85,6 +85,7 @@ fn interrupted_outcomes(
                 .get(&call.call_id)
                 .cloned()
                 .unwrap_or_else(|| crate::tools::ToolCallOutcome {
+                    notice: None,
                     call_id: call.call_id.clone(),
                     ok: false,
                     reference: shadow_protocol::ToolResultRef::Inline(
@@ -1552,6 +1553,7 @@ impl AgentLoop {
                         budget_kind: Some("error".to_owned()),
                         reference: shadow_protocol::ToolResultRef::Inline(text),
                         duration_ms: None,
+                        notice: None,
                     },
                     origin: None,
                 },
@@ -2225,6 +2227,7 @@ impl AgentLoop {
                             duration_ms: outcome
                                 .duration
                                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                            notice: outcome.notice.clone(),
                         },
                         origin: None,
                     },
@@ -3294,6 +3297,7 @@ mod tests {
             .collect();
         let salvaged: Vec<ToolCallOutcome> = (0..20)
             .map(|n| ToolCallOutcome {
+                notice: None,
                 call_id: format!("call-{n}"),
                 ok: true,
                 reference: ToolResultRef::Inline("x".repeat(45_000)),
@@ -3346,6 +3350,7 @@ mod tests {
             .collect();
         let salvaged: Vec<ToolCallOutcome> = (0..5)
             .map(|n| ToolCallOutcome {
+                notice: None,
                 call_id: format!("mixed-{n}"),
                 ok: true,
                 reference: ToolResultRef::Inline("x".repeat(45_000)),

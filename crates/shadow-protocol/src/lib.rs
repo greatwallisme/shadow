@@ -32,8 +32,8 @@ pub use event::{
     DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_PROVIDER_WARMUP, DEBUG_CATEGORY_RETRY_BACKOFF,
     Event, EventKind, EventOrigin, FileCheckpointEntry, FileCheckpointSource, ImageRefKind,
     POST_CAP_GRACE, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
-    TaskSnapshot, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart,
-    abandoned_stream_indices, consolidate_deltas, consolidate_deltas_for_version,
+    TaskSnapshot, ToolResultNotice, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
+    UserImagePart, abandoned_stream_indices, consolidate_deltas, consolidate_deltas_for_version,
     retained_streamed_text, subagent_record_key,
 };
 pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
@@ -239,7 +239,16 @@ pub use uri::{file_path, file_url};
 /// registered in shadow-contract's ledger and migration chain (header
 /// identity), so an older reader refuses a v28 file as version-too-new —
 /// a classified rejection, never a mid-stream deserialize failure.
-pub const CURRENT_SESSION_VERSION: u32 = 28;
+/// v28 -> v29 (REQ-SHADOW-036, the shell cwd-reset notice revision) is
+/// purely additive: `tool_result` gains the optional `notice` field (serde
+/// default, absent on v28-era lines) carrying the structured harness notice
+/// — the `cwd_reset` face with the reset target directory — for the TUI
+/// result card and the WebUI timeline to consume. The HEADER is untouched
+/// and every v1..=28 file reads unchanged. The step is registered in
+/// shadow-contract's ledger and migration chain (header identity), so an
+/// older reader refuses a v29 file as version-too-new — a classified
+/// rejection, never a mid-stream deserialize failure.
+pub const CURRENT_SESSION_VERSION: u32 = 29;
 
 /// The wire version that introduced the workspace-dirs snapshot kind
 /// (contract 232): `workspace_dirs_changed`. NEW vocabulary, not an
@@ -247,6 +256,13 @@ pub const CURRENT_SESSION_VERSION: u32 = 28;
 /// no vintage gate for correctness. The constant documents the surface
 /// boundary and anchors the migration registration and tests.
 pub const SESSION_VERSION_WORKSPACE_DIRS: u32 = 28;
+
+/// The wire version that introduced the tool-result notice field
+/// (REQ-SHADOW-036): the additive `tool_result` `notice` field. Purely
+/// additive serde-default, so readers need no vintage gate for correctness
+/// (the duration_ms discipline); the constant documents the surface
+/// boundary and anchors the migration registration and tests.
+pub const SESSION_VERSION_TOOL_RESULT_NOTICE: u32 = 29;
 
 /// The wire version that introduced the Lua sandbox run-report kind
 /// (contract 227): `lua_run_report`. NEW vocabulary, not an additive field:

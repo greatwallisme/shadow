@@ -1046,6 +1046,7 @@ fn test_file_state_rebuilt_from_session_events() {
             ts: Utc::now(),
             turn_id: "t".to_owned(),
             kind: shadow_protocol::EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "c1".to_owned(),
                 ok: true,
@@ -1062,6 +1063,7 @@ fn test_file_state_rebuilt_from_session_events() {
             ts: Utc::now(),
             turn_id: "t".to_owned(),
             kind: shadow_protocol::EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "c2".to_owned(),
                 ok: true,
@@ -1076,6 +1078,7 @@ fn test_file_state_rebuilt_from_session_events() {
             ts: Utc::now(),
             turn_id: "t".to_owned(),
             kind: shadow_protocol::EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "c3".to_owned(),
                 ok: true,
@@ -1109,6 +1112,7 @@ fn test_file_state_from_events_dedup_deterministic() {
         ts: Utc::now(),
         turn_id: "t".to_owned(),
         kind: shadow_protocol::EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c".to_owned(),
             ok: true,
@@ -1146,6 +1150,7 @@ fn test_restore_order_follows_event_recency_not_lexical() {
         ts: Utc::now(),
         turn_id: "t".to_owned(),
         kind: shadow_protocol::EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c".to_owned(),
             ok: true,
@@ -1182,6 +1187,7 @@ fn test_file_state_from_events_caps_read_paths() {
         ts: Utc::now(),
         turn_id: "t".to_owned(),
         kind: shadow_protocol::EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c".to_owned(),
             ok: true,

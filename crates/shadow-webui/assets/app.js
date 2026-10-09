@@ -464,6 +464,17 @@
         // have answered): close so a stale dialog can never re-submit
         // (contract 189 revision, 2026-09-11 review fix).
         closeQuestionDialog();
+      } else if (event.type === "tool_result") {
+        // REQ-SHADOW-036: the tool result face. One line for the tool and
+        // its ok state; a structured notice (the bash cwd-reset face, wire
+        // v29) renders as its own line INSIDE the notice guard — no
+        // notice, no row, never a silent raw-frame fallback.
+        appendEvent(kind.ok === false ? "error" : "info",
+                    "[" + event.seq + "] " + (kind.tool_name || "tool") +
+                    (kind.ok === false ? " failed" : " ok"));
+        if (kind.notice && kind.notice.kind === "cwd_reset") {
+          appendEvent("info", "Shell cwd was reset to " + (kind.notice.dir || ""));
+        }
       } else if (event.type === "text_delta") {
         appendDelta(kind.text || "");
       } else if (event.type === "user_prompt") {

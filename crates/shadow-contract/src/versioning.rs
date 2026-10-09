@@ -651,6 +651,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v28 migration registers");
+    // REQ-SHADOW-036 (the shell cwd-reset notice revision): `tool_result`
+    // gains the optional `notice` field — the structured `cwd_reset` face
+    // with the reset target, for the TUI result card and the WebUI
+    // timeline. Additive on EVENT lines only (the duration_ms serde-default
+    // discipline), header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 29,
+            surface: Surface::Session,
+            description: "tool result notice: cwd_reset field (REQ-SHADOW-036)".to_owned(),
+        },
+        "session: additive event field only — header identity, no data migration",
+    )
+    .expect("shipped session v29 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

@@ -601,12 +601,22 @@ pub struct ToolResultView {
     /// session carried one — `None` on hook denials, unknown tools, and
     /// pre-v22 records. Rendered as the head-row duration tail.
     pub duration_ms: Option<u64>,
+    /// The harness-generated structured notice (REQ-SHADOW-036, wire v29):
+    /// rendered as its own always-visible tier row — including the
+    /// summary-only and Spilled tiers the plain text tiers would hide.
+    /// `None` on every result but the bash cwd-reset face.
+    pub notice: Option<shadow_protocol::ToolResultNotice>,
 }
 
 impl ToolResultView {
     /// Projects a `ToolResult` payload into a view model.
     #[must_use]
-    pub fn from_reference(ok: bool, reference: ToolResultRef, duration_ms: Option<u64>) -> Self {
+    pub fn from_reference(
+        ok: bool,
+        reference: ToolResultRef,
+        duration_ms: Option<u64>,
+        notice: Option<shadow_protocol::ToolResultNotice>,
+    ) -> Self {
         match reference {
             ToolResultRef::Spilled { path } => Self {
                 ok,
@@ -615,6 +625,7 @@ impl ToolResultView {
                 full_text: String::new(),
                 spilled: Some(format!("(spilled) {path}")),
                 duration_ms,
+                notice,
             },
             // An image result renders as its one-line summary only: the
             // timeline never carries base64 bytes (contract 181), so the
@@ -626,6 +637,7 @@ impl ToolResultView {
                 full_text: String::new(),
                 spilled: None,
                 duration_ms,
+                notice,
             },
             ToolResultRef::Inline(text) => {
                 // Edit/write summaries carry the line-delta counts (2026-09-01
@@ -644,51 +656,72 @@ impl ToolResultView {
                     full_text: text,
                     spilled: None,
                     duration_ms,
+                    notice,
                 }
             }
         }
+    }
+
+    /// The rendered cwd-reset notice row (REQ-SHADOW-036), when the event
+    /// carried one. Non-exhaustive on purpose: a new notice kind fails to
+    /// compile here until its row rendering is declared.
+    fn notice_text(&self) -> Option<String> {
+        self.notice
+            .as_ref()
+            .map(|shadow_protocol::ToolResultNotice::CwdReset { dir }| {
+                format!("Shell cwd was reset to {dir}")
+            })
     }
 
     /// The collapsed-tier result rows (contract 151): diff preview wins,
     /// then volume tiering over the full text; Spilled renders its summary.
     /// An edit/write count summary (2026-09-01 CC parity) outranks plain
     /// text tiering — the collapsed row is the count line, never the raw
-    /// "edited ..." model text.
+    /// "edited ..." model text. A structured notice (REQ-SHADOW-036) always
+    /// closes the row set exactly once — including the summary-only and
+    /// Spilled tiers the plain text tiers would hide — with the textual
+    /// twin (the inline tail line) deduped away.
     #[must_use]
     pub fn tier_rows(&self) -> Vec<String> {
-        if let Some(diff) = &self.diff {
-            return diff.iter().map(|line| line.text.clone()).collect();
-        }
-        if let Some(spill) = &self.spilled {
-            return vec![spill.clone()];
-        }
-        if let Some(counts) = edit_write_count_summary(&self.full_text) {
-            return vec![counts];
-        }
-        let lines: Vec<&str> = self.full_text.lines().collect();
-        match lines.len() {
-            0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
-            5..=32 => {
-                const EDGE: usize = 4;
-                // A trailing newline drops out of `lines()`: a 5..=32-line
-                // body whose last line is empty lands here with exactly
-                // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
-                // (the PTY ask-dialog flake). Clamp: the elision row then
-                // reports zero hidden lines — but a zero-hidden elision row
-                // is noise (contract 177 field finding: `… (+0 行)` rendered
-                // between blank edge rows), so the tier renders the whole
-                // body instead: EDGE*2 rows fit the 5..=32 contract shape.
-                let hidden = lines.len().saturating_sub(EDGE * 2);
-                if hidden == 0 {
-                    return lines.iter().map(|line| (*line).to_owned()).collect();
+        let mut rows: Vec<String> = if let Some(diff) = &self.diff {
+            diff.iter().map(|line| line.text.clone()).collect()
+        } else if let Some(spill) = &self.spilled {
+            vec![spill.clone()]
+        } else if let Some(counts) = edit_write_count_summary(&self.full_text) {
+            vec![counts]
+        } else {
+            let lines: Vec<&str> = self.full_text.lines().collect();
+            match lines.len() {
+                0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
+                5..=32 => {
+                    const EDGE: usize = 4;
+                    // A trailing newline drops out of `lines()`: a 5..=32-line
+                    // body whose last line is empty lands here with exactly
+                    // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
+                    // (the PTY ask-dialog flake). Clamp: the elision row then
+                    // reports zero hidden lines — but a zero-hidden elision row
+                    // is noise (contract 177 field finding: `… (+0 行)` rendered
+                    // between blank edge rows), so the tier renders the whole
+                    // body instead: EDGE*2 rows fit the 5..=32 contract shape.
+                    let hidden = lines.len().saturating_sub(EDGE * 2);
+                    if hidden == 0 {
+                        lines.iter().map(|line| (*line).to_owned()).collect()
+                    } else {
+                        let mut rows: Vec<String> =
+                            lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
+                        rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
+                        rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
+                        rows
+                    }
                 }
-                let mut rows: Vec<String> = lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
-                rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
-                rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
-                rows
+                _ => vec![self.summary.clone()],
             }
-            _ => vec![self.summary.clone()],
+        };
+        if let Some(text) = self.notice_text() {
+            rows.retain(|row| row.trim_end() != text);
+            rows.push(text);
         }
+        rows
     }
 }
 
@@ -2902,8 +2935,9 @@ impl Model {
                 ok,
                 duration_ms,
                 reference,
+                notice,
                 ..
-            } => self.apply_tool_result(&call_id, ok, reference, duration_ms),
+            } => self.apply_tool_result(&call_id, ok, reference, duration_ms, notice),
             EventKind::PermissionRequest {
                 permission_kind,
                 tool,
@@ -3731,8 +3765,9 @@ impl Model {
         ok: bool,
         reference: ToolResultRef,
         duration_ms: Option<u64>,
+        notice: Option<shadow_protocol::ToolResultNotice>,
     ) {
-        let view = ToolResultView::from_reference(ok, reference, duration_ms);
+        let view = ToolResultView::from_reference(ok, reference, duration_ms, notice);
         let mut resolved = false;
         for block in &mut self.blocks {
             if let TimelineBlock::Tool { card, height } = block
@@ -6710,6 +6745,7 @@ mod tier_underflow_regression {
             true,
             shadow_protocol::ToolResultRef::Inline(text.to_owned()),
             None,
+            None,
         );
         let rows = view.tier_rows();
         assert_eq!(
@@ -6717,6 +6753,97 @@ mod tier_underflow_regression {
             vec!["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"],
             "zero-hidden body renders whole, no elision row"
         );
+    }
+
+    // REQ-SHADOW-036: the cwd-reset notice row face — guaranteed visible on
+    // EVERY collapsed tier, exactly once, with the textual twin (the inline
+    // tail line) deduped away.
+
+    #[test]
+    fn test_tool_card_cwd_reset_notice_row_summary_tier() {
+        // A 40-line body collapses to the summary-only tier; the notice row
+        // must still render, and the textual twin that rode the inline tail
+        // must not duplicate it.
+        let cwd = "/tmp/proj";
+        let twin = format!("Shell cwd was reset to {cwd}");
+        let body: Vec<String> = (1..=39).map(|i| format!("line {i}")).collect();
+        let text = format!("{}\n{twin}", body.join("\n"));
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(text),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: cwd.to_owned(),
+            }),
+        );
+        let rows = view.tier_rows();
+        let expected = vec!["line 1".to_owned(), twin.clone()];
+        assert_eq!(
+            rows, expected,
+            "the notice closes the summary-only tier exactly once"
+        );
+        // The 5..=32 head/tail tier exercises the textual-twin dedupe: the
+        // twin rides the inline tail, so the tier must not show it twice.
+        let body: Vec<String> = (1..=9).map(|i| format!("line {i}")).collect();
+        let text = format!("{}\n{twin}", body.join("\n"));
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(text),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: cwd.to_owned(),
+            }),
+        );
+        let rows = view.tier_rows();
+        let expected = vec![
+            "line 1".to_owned(),
+            "line 2".to_owned(),
+            "line 3".to_owned(),
+            "line 4".to_owned(),
+            "… (+2 行)".to_owned(),
+            "line 7".to_owned(),
+            "line 8".to_owned(),
+            "line 9".to_owned(),
+            twin.clone(),
+        ];
+        assert_eq!(rows, expected, "twin deduped, notice appended once");
+    }
+
+    #[test]
+    fn test_tool_card_cwd_reset_notice_row_spilled() {
+        // A spilled result renders only its spill summary; the notice row
+        // must still close the set.
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Spilled {
+                path: "file:///tmp/spill.out".to_owned(),
+            },
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: "/tmp/proj".to_owned(),
+            }),
+        );
+        assert_eq!(
+            view.tier_rows(),
+            vec![
+                "(spilled) file:///tmp/spill.out",
+                "Shell cwd was reset to /tmp/proj"
+            ],
+            "the notice closes the spilled tier"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_no_notice_row_without_notice() {
+        // No notice field: the tier rows are exactly the contract-151 text
+        // tiers — no trailing notice row.
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+            None,
+            None,
+        );
+        assert_eq!(view.tier_rows(), vec!["out"], "no notice row without one");
     }
 }
 
@@ -7044,6 +7171,7 @@ mod tests {
             model.apply(typed(
                 5,
                 EventKind::ToolResult {
+                    notice: None,
                     duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
@@ -7397,6 +7525,7 @@ mod tests {
                     5,
                     20,
                     EventKind::ToolResult {
+                        notice: None,
                         duration_ms: None,
                         call_id: "c1".to_owned(),
                         ok: true,
@@ -7458,6 +7587,7 @@ mod tests {
                 5,
                 20,
                 EventKind::ToolResult {
+                    notice: None,
                     duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
@@ -7571,6 +7701,7 @@ mod tests {
             model.apply(typed(
                 6,
                 EventKind::ToolResult {
+                    notice: None,
                     duration_ms: None,
                     call_id: "c2".to_owned(),
                     ok: false,
@@ -15674,6 +15805,7 @@ mod dream_tests {
         model.apply(typed_event(
             5,
             EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "call-a".to_owned(),
                 ok: true,
@@ -15714,6 +15846,7 @@ mod dream_tests {
         model.apply(typed_event(
             3,
             EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "call-a".to_owned(),
                 ok: true,

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI]
 ---
 
 ## 意图
@@ -2413,3 +2413,30 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   并且 渲染不失败不 panic
 
 <!-- lint-ack: bdd-rule-grouping — 17 场景按约束面平面铺开（宽屏/窄屏/分配/缓存/流式/退化），Rule 分组不增益，沿 213 先例 -->
+
+<!-- 来源: REQ-SHADOW-036-TUI -->
+### Rule: bash-cwd-reset-notice-row — bash 结果卡 cwd 重置提示行
+
+场景: 长输出折叠层可见
+  测试:
+    过滤: test_tool_card_cwd_reset_notice_row_summary_tier
+    层级: 单元
+  假设 一条携带 cwd_reset notice 的 40 行 bash 输出结果
+  当 结果卡折叠态取行集
+  那么 提示行在行集可见且恰一次（仅摘要层不吞提示）
+
+场景: Spilled 层可见
+  测试:
+    过滤: test_tool_card_cwd_reset_notice_row_spilled
+    层级: 单元
+  假设 一条溢出落盘且携带 notice 的结果
+  当 结果卡折叠态取行集
+  那么 溢出摘要行之外提示行可见
+
+场景: 无 notice 不渲染
+  测试:
+    过滤: test_tool_card_no_notice_row_without_notice
+    层级: 单元
+  假设 一条无 notice 的 bash 结果
+  当 结果卡取行集
+  那么 行集不含 cwd 重置提示行

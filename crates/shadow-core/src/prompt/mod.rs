@@ -20,6 +20,8 @@
 //!                                                  incl. the detected
 //!                                                  tools entry line)
 //! Current working directory: {cwd}
+//! The bash tool resets the shell working directory to the session
+//! directory between calls; cd does not persist, so use absolute file paths.
 //! Today's date: {YYYY-MM-DD}
 //! ```
 //!
@@ -345,8 +347,10 @@ pub fn compose_system_prompt(
     // Environment tail: the date rides every production assembly; PR-13
     // (batch 4c2, third-party review): an EMPTY cwd renders nothing — a
     // bare "Current working directory: " line is a broken-looking prompt,
-    // and no production assembly produces one. The non-empty shape is
-    // BYTE-IDENTICAL to the pre-PR-13 tail (the golden fixture pins it).
+    // and no production assembly produces one. The cwd line's own shape is
+    // unchanged; REQ-SHADOW-036 adds the cwd-persistence note line after it
+    // (rendered with an empty cwd too — the invariant is the bash tool's,
+    // not the cwd line's), and the date remains the terminal line.
     if layers.cwd.is_empty() {
         out.push_str("\n\n");
     } else {
@@ -354,6 +358,15 @@ pub fn compose_system_prompt(
         out.push_str(layers.cwd);
         out.push('\n');
     }
+    // REQ-SHADOW-036: state the cwd invariant up front — the bash tool
+    // resets the shell to the session directory between calls (the notice
+    // face reports it per call), so the model reaches for absolute paths
+    // first (claude-code prompts.ts parity).
+    out.push_str(
+        "The bash tool resets the shell working directory to the session \
+         directory between calls; cd does not persist, so use absolute file \
+         paths.\n",
+    );
     out.push_str("Today's date: ");
     out.push_str(&layers.date.format("%Y-%m-%d").to_string());
     out.push('\n');
@@ -944,6 +957,54 @@ mod tests {
         )
         .expect("composes");
         assert_eq!(prompt, again);
+    }
+
+    #[test]
+    fn test_compose_system_prompt_cwd_reset_note() {
+        // REQ-SHADOW-036: the cwd-persistence note rides the environment
+        // tail — the bash tool resets the shell between calls, and the note
+        // states that invariant (with the absolute-path directive) up front.
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(
+            prompt.contains(
+                "The bash tool resets the shell working directory to the session \
+                 directory between calls; cd does not persist, so use absolute file \
+                 paths."
+            ),
+            "the cwd-persistence note rides the environment tail"
+        );
+    }
+
+    #[test]
+    fn test_cwd_reset_note_follows_cwd_line() {
+        // Placement pin: the note sits after the working-directory line and
+        // before the date line, keeping the prompt's terminal line the date.
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("composes");
+        let cwd_line = prompt
+            .find("\nCurrent working directory: /tmp/proj\n")
+            .expect("cwd line present");
+        let note = prompt
+            .find("The bash tool resets the shell working directory")
+            .expect("note present");
+        let date = prompt.find("Today's date: ").expect("date line present");
+        assert!(
+            cwd_line < note && note < date,
+            "note between the cwd line and the date line"
+        );
+        assert!(
+            prompt.ends_with("Today's date: 2026-08-26\n"),
+            "the date stays the terminal line"
+        );
     }
 
     #[test]

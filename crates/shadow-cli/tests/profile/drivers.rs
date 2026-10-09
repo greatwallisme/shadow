@@ -228,6 +228,7 @@ fn scripted_events(seq: u64, turn: u32) -> Vec<Event> {
         event(
             11,
             EventKind::ToolResult {
+                notice: None,
                 call_id: format!("call-{turn}"),
                 ok: true,
                 tool_name: Some("bash".to_owned()),

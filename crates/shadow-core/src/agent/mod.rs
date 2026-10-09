@@ -2039,6 +2039,7 @@ mod tests {
             ts: Utc::now(),
             turn_id: "turn-1".to_owned(),
             kind: EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "call-i".to_owned(),
                 ok: true,
@@ -2076,6 +2077,7 @@ mod tests {
             ts: Utc::now(),
             turn_id: "turn-1".to_owned(),
             kind: EventKind::ToolResult {
+                notice: None,
                 duration_ms: None,
                 call_id: "call-i".to_owned(),
                 ok: true,
@@ -13395,8 +13397,9 @@ mod tests {
         // v25 / contract 174's 2026-09-24 revision, and the
         // file_change_notice kind at v26 / contract 225, and the
         // lua_run_report kind at v27 / contract 227, and the
-        // workspace_dirs_changed kind at v28 / contract 232).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 28);
+        // workspace_dirs_changed kind at v28 / contract 232, and the
+        // tool_result notice field at v29 / REQ-SHADOW-036).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 29);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -13566,9 +13569,10 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187, and the lsp diagnostics notice fields at
         // v18 / contract 204's 2026-09-17 revision, and the
-        // tool_call_started record at v22 / contract 219). The kind
+        // tool_call_started record at v22 / contract 219, and the
+        // tool_result notice field at v29 / REQ-SHADOW-036). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 28);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 29);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -14867,6 +14871,109 @@ mod tests {
             trail.iter().any(|line| line.contains("blocked")),
             "the blocked run is in the trail: {trail:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tool_result_event_carries_cwd_reset_notice() {
+        // REQ-SHADOW-036: the cwd-reset notice rides the tool_result EVENT
+        // as structured metadata (wire v29) — the TUI/WebUI consumption
+        // face — from the same emission whose inline reference carries the
+        // textual tail.
+        let (cwd, _guard) = temp_cwd();
+        std::fs::create_dir(cwd.join("sub")).expect("sub dir");
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "notice",
+            vec![
+                vec![bash_command("cd sub && pwd")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.inject("cd somewhere").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        let noticed = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    ok: true,
+                    notice:
+                        Some(shadow_protocol::ToolResultNotice::CwdReset { dir }),
+                    ..
+                } if dir == &cwd.to_string_lossy()
+            )
+        });
+        assert!(noticed, "the cwd_reset notice rides the event: {events:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tool_result_event_no_notice_when_sticky() {
+        // REQ-SHADOW-036: a command that never moves the shell emits a
+        // tool_result with NO notice field — silence is the sticky shape.
+        let (cwd, _guard) = temp_cwd();
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "sticky",
+            vec![vec![bash_command("pwd")], vec![text_chunk("done")]],
+        ));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.inject("stay").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        let ran = events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolResult { ok: true, .. }));
+        assert!(ran, "the bash call executed: {events:?}");
+        let clean = events.iter().all(|event| {
+            !matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    notice: Some(_),
+                    ..
+                }
+            )
+        });
+        assert!(clean, "no notice on a sticky command: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn test_hook_denied_tool_result_has_no_notice() {
+        // REQ-SHADOW-036: a hook-denied call never ran, so its tool_result
+        // event carries NO notice — the field is an executed-call face.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"blocked\"}'",
+                )),
+            )
+            .matching("bash")
+            .labeled("hooks.pre_tool_use"),
+            vec![bash_call()],
+        );
+        agent.inject("run it").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        let denied = events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolResult { ok: false, .. }));
+        assert!(denied, "the call was denied: {events:?}");
+        let clean = events.iter().all(|event| {
+            !matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    notice: Some(_),
+                    ..
+                }
+            )
+        });
+        assert!(clean, "no notice rides a denial event: {events:?}");
     }
 
     #[tokio::test]
@@ -16471,7 +16578,7 @@ mod tests {
                         tool_name: "bash".to_owned(),
                         arguments: serde_json::json!({}),
                     },
-                    shadow_hooks::HookEvent::PostToolUse => EventKind::ToolResult {
+                    shadow_hooks::HookEvent::PostToolUse => EventKind::ToolResult { notice: None,
                         duration_ms: None,
                         call_id: "c".to_owned(),
                         ok: true,
@@ -16479,7 +16586,7 @@ mod tests {
                         budget_kind: None,
                         reference: shadow_protocol::ToolResultRef::Inline("r".to_owned()),
                     },
-                    shadow_hooks::HookEvent::PostToolUseFailure => EventKind::ToolResult {
+                    shadow_hooks::HookEvent::PostToolUseFailure => EventKind::ToolResult { notice: None,
                         duration_ms: None,
                         call_id: "c".to_owned(),
                         ok: false,
@@ -16706,6 +16813,7 @@ mod tests {
         // name, so post_tool_use faces resolve the matcher payload through
         // the protocol's single accessor.
         let kind = EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c1".to_owned(),
             ok: true,
@@ -16715,6 +16823,7 @@ mod tests {
         };
         assert_eq!(kind.tool_name(), Some("bash"));
         let legacy = EventKind::ToolResult {
+            notice: None,
             duration_ms: None,
             call_id: "c1".to_owned(),
             ok: true,

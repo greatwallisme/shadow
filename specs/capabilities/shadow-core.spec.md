@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE]
 ---
 
 ## 意图
@@ -8923,3 +8923,94 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 server future 自行完成（非信号路径）
   当 进程退出
   那么 session_end fire 恰一次（出口臂不漏）
+
+<!-- 来源: REQ-SHADOW-036-CORE -->
+### Rule: bash-cwd-reset-notice — bash cwd 重置告知面
+
+场景: cd 未驻留追加消息（critical）
+  标签: critical
+  测试:
+    过滤: test_bash_cwd_reset_message_after_nonsticky_cd
+    层级: 单元
+  假设 会话 cwd 为工作根且存在子目录
+  当 bash 执行 `cd <子目录> && pwd`
+  那么 结果文本以 `Shell cwd was reset to <工作根>` 收尾且 sentinel 字节不残留
+
+场景: 驻留原地零消息
+  测试:
+    过滤: test_bash_cwd_no_reset_message_when_sticky
+    层级: 单元
+  假设 会话 cwd 为工作根
+  当 bash 执行 `pwd`
+  那么 结果不含 `Shell cwd was reset`
+
+场景: 消息位于数据边界信封之外
+  测试:
+    过滤: test_bash_cwd_reset_message_outside_boundary_envelope
+    层级: 单元
+  假设 bash 执行 cd 未驻留命令且输出经 sanitize 包裹
+  当 结果组装
+  那么 重置消息行位于尾边界标记之后（不被信封包裹）
+
+场景: sentinel 缺失静默降级
+  测试:
+    过滤: test_bash_cwd_no_message_when_sentinel_missing
+    层级: 单元
+  假设 命令在 sentinel 之前终止（`exit`）
+  当 结果组装
+  那么 无重置消息且无 sentinel 字节残留
+
+场景: sandbox 面同行为
+  测试:
+    过滤: test_bash_cwd_reset_message_via_sandbox_gate
+    层级: 单元
+  假设 挂载 stub sandbox gate 且命令经同一组装点 wrap
+  当 gate 返回含 sentinel 的输出
+  那么 检测与消息与本地面一致（sentinel 剥离 + 消息追加）
+
+<!-- 来源: REQ-SHADOW-036-CORE -->
+### Rule: bash-cwd-reset-notice-event — tool_result 结构化 notice 事件面
+
+场景: 事件携带 cwd_reset notice（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_result_event_carries_cwd_reset_notice
+    层级: 单元
+  假设 会话 cwd 为工作根且存在子目录
+  当 bash 执行 `cd <子目录> && pwd` 且回合发射 tool_result 事件
+  那么 事件 notice 字段 kind 为 `cwd_reset` 且 dir 为会话目录
+
+场景: 驻留原地事件无 notice 字段
+  测试:
+    过滤: test_tool_result_event_no_notice_when_sticky
+    层级: 单元
+  假设 会话 cwd 为工作根
+  当 bash 执行 `pwd` 且回合发射 tool_result 事件
+  那么 事件不含 notice 字段
+
+场景: hook 拒绝结果无 notice 字段
+  测试:
+    过滤: test_hook_denied_tool_result_has_no_notice
+    层级: 单元
+  假设 一条工具调用被 hook 拒绝
+  当 拒绝的 tool_result 事件发射
+  那么 事件不含 notice 字段
+
+<!-- 来源: REQ-SHADOW-036-CORE -->
+### Rule: prompt-cwd-reset-note — 系统提示词 cwd 预防句
+
+场景: 提示词含 cwd 不持久预防句
+  测试:
+    过滤: test_compose_system_prompt_cwd_reset_note
+    层级: 单元
+  假设 正常装配（cwd 非空）
+  当 compose_system_prompt 输出
+  那么 环境尾含「bash 调用间 cwd 重置、用绝对路径」预防句
+
+场景: 预防句紧随工作目录行
+  测试:
+    过滤: test_cwd_reset_note_follows_cwd_line
+    层级: 单元
+  假设 正常装配
+  当 定位 `Current working directory` 行
+  那么 预防句位于其后且在 `Today's date` 行之前
