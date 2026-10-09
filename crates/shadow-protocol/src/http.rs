@@ -151,7 +151,7 @@ pub fn request(
             .map_err(|e| format!("{url}: write failed: {e}"))?;
         tls.flush()
             .map_err(|e| format!("{url}: flush failed: {e}"))?;
-        read_bounded(&mut tls, url)?
+        read_bounded(&mut tls, url, timeout)?
     } else {
         stream
             .write_all(head.as_bytes())
@@ -162,7 +162,7 @@ pub fn request(
         stream
             .flush()
             .map_err(|e| format!("{url}: flush failed: {e}"))?;
-        read_bounded(&mut stream, url)?
+        read_bounded(&mut stream, url, timeout)?
     };
     parse_http_response(&raw)
 }
@@ -188,7 +188,11 @@ impl ReadWrite for TlsStream {}
 /// chunked terminator missing) fails in [`validate_response_framing`] — the
 /// 2026-09-22 review fix moved the check off the TLS-only exit, where a
 /// plaintext truncation came back as `Ok` with a silently short body.
-fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, String> {
+fn read_bounded(
+    stream: &mut impl ReadWrite,
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut buf = [0_u8; 4096];
     loop {
@@ -201,6 +205,19 @@ fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, Strin
             }
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
                 break;
+            }
+            // The socket read timeout (`set_read_timeout`) surfaces as
+            // `WouldBlock` on Linux (EAGAIN) — that IS the timeout firing,
+            // not a transport fault. Naming it a timeout keeps the error
+            // classification honest for every consumer that branches on the
+            // timed-out wording (e.g. the MCP wiring transport-classed
+            // connect deadline), instead of masking it as a generic read
+            // failure whenever this deadline happens to win the race against
+            // an outer async timer.
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(format!(
+                    "{url}: read timed out after {timeout:?} (socket read deadline)"
+                ));
             }
             Err(error) => return Err(format!("{url}: read failed: {error}")),
         }
@@ -1119,6 +1136,43 @@ mod tests {
                     response.status
                 );
             }
+        }
+        let _ = server.join();
+    }
+    #[test]
+    fn test_read_deadline_surfaces_as_timed_out_not_read_failed() {
+        // The socket read deadline (`set_read_timeout`) fires as WouldBlock
+        // (EAGAIN) on Linux. That IS the timeout — classifying it as a
+        // generic "read failed" raced the MCP wiring's outer async deadline
+        // (both 300ms in `test_mcp_connect_timeout_classified`) and flipped
+        // the warning text under full machine load, failing the
+        // contains("timed out") assertion. The single source names the
+        // deadline explicitly so every consumer's timed-out classification
+        // holds regardless of which timer wins.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            // Accept, read the request, then HOLD the connection open
+            // without ever answering — the deadline must fire on the client.
+            let (mut sock, _) = listener.accept().expect("accepts");
+            let mut buf = [0_u8; 1024];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(sock);
+        });
+        let response = request(
+            "POST",
+            &format!("http://127.0.0.1:{}/mcp", addr.port()),
+            &[],
+            Some("{}"),
+            std::time::Duration::from_millis(200),
+        );
+        match response {
+            Err(error) => assert!(
+                error.contains("timed out") && error.contains("socket read deadline"),
+                "read deadline surfaces as timeout semantics, not read failure: {error}"
+            ),
+            Ok(response) => panic!("a held-open server must not yield a response: {response:?}"),
         }
         let _ = server.join();
     }
