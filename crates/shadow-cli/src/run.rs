@@ -6959,7 +6959,7 @@ mod tests {
         let diagnostics = vec![shadow_mcp::McpWiringWarning {
             server: "mock".to_owned(),
             kind: shadow_mcp::REGISTRATION_WARNING_LABEL,
-            message: "tool(s) skipped by name collision (contract 077): echo_tool".to_owned(),
+            message: "tool(s) skipped by name collision: echo_tool".to_owned(),
         }];
         assert!(
             super::wiring_error_events(&diagnostics).is_empty(),

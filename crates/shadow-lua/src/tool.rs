@@ -373,7 +373,7 @@ pub fn register_user_tools_ext(
     for path in legacy {
         load.warnings.push(format!(
             "{}: top-level scripts are no longer loaded — move it into a \
-             subdirectory as `init.lua` (REQ-SHADOW-037-LAYOUT: one module per directory)",
+             subdirectory as `init.lua` (one module per directory)",
             path.display()
         ));
     }
@@ -381,8 +381,8 @@ pub fn register_user_tools_ext(
         let entry = module.join("init.lua");
         if !entry.is_file() {
             load.warnings.push(format!(
-                "{}: no `init.lua` entry — skipped (REQ-SHADOW-037-LAYOUT: \
-                 one module per directory, the entry must be `<dir>/init.lua`)",
+                "{}: no `init.lua` entry — skipped (one module per directory, \
+                 the entry must be `<dir>/init.lua`)",
                 module.display()
             ));
             continue;

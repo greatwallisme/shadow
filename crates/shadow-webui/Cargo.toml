@@ -8,7 +8,7 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Zero-build Vanilla JS Web UI assets embedded in the serve binary (contract 029)."
+description = "Zero-build Vanilla JS Web UI assets embedded in the serve binary."
 keywords = ["agent", "harness", "webui"]
 categories = ["development-tools"]
 

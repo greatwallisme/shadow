@@ -95,9 +95,11 @@ impl FlagRegistry {
                     "Emit per-delta text events to the TUI",
                     true,
                 ),
+                // Dual-gate experimental channel (contract 164): the config
+                // key and the catalogue membership both gate the load.
                 FlagDefinition::new(
                     "experimental_lua",
-                    "Load user Lua tool scripts at startup (contract 164)",
+                    "Load user Lua tool scripts at startup",
                     false,
                 )
                 .expiring(expiry_date()),

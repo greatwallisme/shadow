@@ -60,6 +60,9 @@ fn step(version: u32, description: &str, automatic: &str) -> MigrationStep {
 ///
 /// Version 1 is the initial release; the list grows with every breaking
 /// session-format change. Each step transforms one version into the next.
+/// Descriptions stay identifier-free for operators; the per-step contract
+/// provenance lives in the step comments and the implementation ledger
+/// (doc/dev-plan.md).
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -79,7 +82,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // identity on the header (the version rewrite below does the rest).
         step(
             2,
-            "event vocabulary gains reasoning_delta (contract 137)",
+            "event vocabulary gains reasoning_delta",
             "header unchanged; event lines gain an additive reasoning_delta kind",
         ),
         // v2 -> v3 is purely additive like v1 -> v2: the new `bash_exec`
@@ -87,7 +90,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // so the step is an identity on the header.
         step(
             3,
-            "event vocabulary gains bash_exec (contract 141)",
+            "event vocabulary gains bash_exec",
             "header unchanged; event lines gain an additive bash_exec kind",
         ),
         // v3 -> v4 is purely additive like its predecessors: the new
@@ -95,7 +98,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // untouched, and older readers reject v4 with VersionTooNew.
         step(
             4,
-            "event vocabulary gains turn_usage (contract 150)",
+            "event vocabulary gains turn_usage",
             "header unchanged; event lines gain an additive turn_usage kind",
         ),
         // v4 -> v5 is additive on EVENT lines only: `permission_request`
@@ -103,7 +106,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // older lines, and the HEADER is untouched.
         step(
             5,
-            "permission_request event gains text field (contract 169)",
+            "permission_request event gains text field",
             "header unchanged; permission_request events gain an additive text field",
         ),
         // v5 -> v6 is additive on EVENT lines only: the two whole-block
@@ -112,7 +115,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // HEADER is untouched and v5-and-older files read as-is.
         step(
             6,
-            "event vocabulary gains reasoning_text + assistant_text (contract 155)",
+            "event vocabulary gains reasoning_text + assistant_text",
             "header unchanged; event lines gain additive reasoning_text/assistant_text kinds",
         ),
         // v6 -> v7 is additive on EVENT lines only: `compaction` events
@@ -121,7 +124,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // file reads as-is.
         step(
             7,
-            "compaction event gains an optional summary field (contract 027 revision)",
+            "compaction event gains an optional summary field",
             "header unchanged; compaction events gain an additive summary field",
         ),
         // v7 -> v8 is additive on EVENT lines only: a `tool_result`
@@ -131,7 +134,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // serialize byte-identically).
         step(
             8,
-            "tool_result reference gains the image form (contract 181)",
+            "tool_result reference gains the image form",
             "header unchanged; tool_result references gain the additive image form",
         ),
         // v8 -> v9 is additive on EVENT lines only: the new
@@ -139,7 +142,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // is untouched, so the step is an identity on the header.
         step(
             9,
-            "event vocabulary gains hook_failed (contract 184)",
+            "event vocabulary gains hook_failed",
             "header unchanged; event lines gain an additive hook_failed kind",
         ),
         // v9 -> v10 is additive on EVENT lines only: the new
@@ -148,7 +151,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // header.
         step(
             10,
-            "event vocabulary gains hook_context_injected (contract 184 revision)",
+            "event vocabulary gains hook_context_injected",
             "header unchanged; event lines gain an additive hook_context_injected kind",
         ),
         // v10 -> v11 is additive on EVENT lines only: the new kinds and
@@ -157,7 +160,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // HEADER is untouched, so the step is an identity on the header.
         step(
             11,
-            "subagent observability: event origin field + usage/cache-guard kinds (contract 187)",
+            "subagent observability: event origin field + usage/cache-guard kinds",
             "header unchanged; event lines gain the additive origin field and two additive subagent kinds",
         ),
         // v11 -> v12 (review fix 187-F23): the `subagent_usage` kind loses
@@ -168,7 +171,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // untouched, so the step is an identity on the header.
         step(
             12,
-            "subagent_usage drops in-kind attribution fields (review fix 187-F23)",
+            "subagent_usage drops in-kind attribution fields (review fix)",
             "header unchanged; subagent_usage events attribute through the origin record only",
         ),
         // v12 -> v13 (contract 190): cache observability joins the wire —
@@ -181,7 +184,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // header.
         step(
             13,
-            "cache observability: cache_break_alert kind + turn_usage diagnostic fields (contract 190)",
+            "cache observability: cache_break_alert kind + turn_usage diagnostic fields",
             "header unchanged; turn_usage events gain additive diagnostic fields and a new alert kind",
         ),
         // v13 -> v14 is additive on EVENT lines only (contract 192): the
@@ -191,7 +194,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // the step is an identity on the header.
         step(
             14,
-            "resume surface: session_title_set + session_closed kinds (contract 192)",
+            "resume surface: session_title_set + session_closed kinds",
             "header unchanged; event lines gain additive session_title_set/session_closed kinds",
         ),
         // v14 -> v15 is additive on EVENT lines only (contract 193): the
@@ -201,7 +204,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // header.
         step(
             15,
-            "checkpointing: file_checkpoint kind (contract 193)",
+            "checkpointing: file_checkpoint kind",
             "header unchanged; event lines gain the additive file_checkpoint kind",
         ),
         // v15 -> v16 is additive on EVENT lines only (contract 199): the
@@ -211,7 +214,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // step is an identity on the header.
         step(
             16,
-            "partial compact: compaction mode + pivot_seq fields (contract 199)",
+            "partial compact: compaction mode + pivot_seq fields",
             "header unchanged; compaction events gain additive mode/pivot_seq fields",
         ),
         // v16 -> v17 is additive on EVENT lines only (contract 204): the
@@ -220,7 +223,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // files never contain it — the step is an identity on the header.
         step(
             17,
-            "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind (contract 204)",
+            "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind",
             "header unchanged; event lines gain the additive lsp_diagnostics_injected kind",
         ),
         // v17 -> v18 is additive FIELDS on one EVENT kind (contract 204's
@@ -230,7 +233,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // empty — the step is an identity on the header.
         step(
             18,
-            "LSP diagnostics notice faces: summary/preview fields (contract 204 revision)",
+            "LSP diagnostics notice faces: summary/preview fields",
             "header unchanged; lsp_diagnostics_injected lines gain additive summary/preview fields",
         ),
         // v18 -> v19 is an additive FIELDS change on the HEADER (contract
@@ -240,7 +243,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // a default-fill identity — and EVENT lines are untouched.
         step(
             19,
-            "startup profile: SessionHeader startup_profile field (contract 205)",
+            "startup profile: SessionHeader startup_profile field",
             "header gains the additive startup_profile field; missing values default to full",
         ),
         // v19 -> v20 is purely additive: `EventOrigin` gains
@@ -257,7 +260,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // identity on the header.
         step(
             21,
-            "stream idle re-dispatch: stream_retried kind (contract 216)",
+            "stream idle re-dispatch: stream_retried kind",
             "header unchanged; event lines gain the additive stream_retried kind",
         ),
         // v21 -> v22 is purely additive (contract 219): the
@@ -268,7 +271,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // header.
         step(
             22,
-            "tool start observability: tool_call_started kind + duration_ms field (contract 219)",
+            "tool start observability: tool_call_started kind + duration_ms field",
             "header unchanged; event lines gain the additive tool_call_started kind and tool_result gains an additive duration_ms field",
         ),
         // v22 -> v23 is purely additive (contract 217): the
@@ -278,7 +281,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // never contain the kinds — the step is an identity on the header.
         step(
             23,
-            "skill activation boundary: skill_activated + skill_tool_denied kinds (contract 217)",
+            "skill activation boundary: skill_activated + skill_tool_denied kinds",
             "header unchanged; event lines gain the additive skill_activated and skill_tool_denied kinds",
         ),
         // v23 -> v24 is purely additive (contract 180, the 2026-09-23
@@ -290,7 +293,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // never contain the kinds — the step is an identity on the header.
         step(
             24,
-            "memory banner + stale notice: memory_saved + memory_stale_reminder kinds (contract 180)",
+            "memory banner + stale notice: memory_saved + memory_stale_reminder kinds",
             "header unchanged; event lines gain the additive memory_saved and memory_stale_reminder kinds",
         ),
         // v24 -> v25 is purely additive (contract 174, the 2026-09-24
@@ -300,7 +303,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // the step is an identity on the header.
         step(
             25,
-            "task panel snapshot: session task-snapshot kind (contract 174)",
+            "task panel snapshot: session task-snapshot kind",
             "header unchanged; event lines gain the additive session task-snapshot kind",
         ),
         // v25 -> v26 is purely additive (contract 225, the read-before-write
@@ -311,7 +314,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // contain the kind — the step is an identity on the header.
         step(
             26,
-            "read-before-write freshness: file_change_notice kind (contract 225)",
+            "read-before-write freshness: file_change_notice kind",
             "header unchanged; event lines gain the additive file_change_notice kind",
         ),
         // v26 -> v27 is purely additive (contract 227, the lua sandbox
@@ -322,7 +325,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // an identity on the header.
         step(
             27,
-            "lua sandbox run report: lua_run_report kind (contract 227)",
+            "lua sandbox run report: lua_run_report kind",
             "header unchanged; event lines gain the additive lua_run_report kind",
         ),
         // v27 -> v28 is purely additive (contract 232, the additional
@@ -334,7 +337,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // kind — the step is an identity on the header.
         step(
             28,
-            "workspace dirs snapshot: workspace_dirs_changed kind (contract 232)",
+            "workspace dirs snapshot: workspace_dirs_changed kind",
             "header unchanged; event lines gain the additive workspace_dirs_changed kind",
         ),
         // v28 -> v29 is purely additive (REQ-SHADOW-036, the shell cwd-reset
@@ -346,7 +349,7 @@ pub fn session_migrations() -> Vec<MigrationStep> {
         // duration_ms precedent), so the step is an identity on the header.
         step(
             29,
-            "tool result notice: cwd_reset field (REQ-SHADOW-036)",
+            "tool result notice: cwd_reset field",
             "header unchanged; tool_result events gain the additive notice field",
         ),
     ]

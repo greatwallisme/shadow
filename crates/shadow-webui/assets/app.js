@@ -1,4 +1,4 @@
-// shadow remote Web UI (contract 029). Vanilla JS, zero build.
+// shadow remote Web UI. Vanilla JS, zero build.
 // Connects to the serve WebSocket on the same origin, sends user messages
 // and renders the streamed session events (text_delta et al.).
 (function () {
@@ -19,17 +19,17 @@
   // capped so long sessions cannot grow the DOM unbounded.
   var MAX_NODES = 500;
   var currentAssistant = null;
-  // The open AskUserQuestion dialog (contract 189): rendered from the
+  // The open AskUserQuestion dialog: rendered from the
   // streamed tool_call frame, answered with a question_answer frame.
   var questionDialog = null;
-  // Contract 231 control-plane state: the turn-in-flight flag rides
+  // Control-plane state: the turn-in-flight flag rides
   // turn_started / turn_completed, the stopping flag debounces a double
   // Stop click, and the pending approval card is the single open ask.
   var turnRunning = false;
   var stopPending = false;
   var pendingApproval = null;
 
-  // Contract 231: the send/stop button is ONE element with four states —
+  // The send/stop button is ONE element with four states —
   // idle (Send), running (Stop), stopping (Stop… disabled), disconnected
   // (Send disabled). The state rides the event stream and the connection;
   // the input stays editable in every state (an in-turn submit is a steer).
@@ -61,10 +61,10 @@
   // Renders the question dialog from the tool_call frame's arguments. Each
   // question lists its options (radio for single-select, checkbox for
   // multiSelect) plus a free-text "Other" row; Submit sends the answered
-  // outcome, Decline sends the declined one (contract 189 wire shape).
+  // outcome, Decline sends the declined one (wire shape).
   function openQuestionDialog(callId, questions) {
     closeQuestionDialog();
-    // The payload rides an untrusted tool_call frame (contract 189): a
+    // The payload rides an untrusted tool_call frame: a
     // non-array `questions` must not throw mid-render and leave a dead
     // body without a dialog (webui WU-5 revision). The guard answers with
     // a visible notice and keeps the session usable.
@@ -124,7 +124,7 @@
     document.body.appendChild(dialog);
     questionDialog = { callId: callId, questions: questions, root: dialog };
 
-    // Raw per-question input (contract 189 revision): checked labels plus
+    // Raw per-question input (revision): checked labels plus
     // the Other box state — the SERVER assembles the outcome through the
     // core single-source builder, so this face never re-implements the
     // answer-contract text.
@@ -199,7 +199,7 @@
     }
   }
 
-  // Contract 231: the inline approval card — inserted at the transcript end
+  // The inline approval card — inserted at the transcript end
   // (the request frame's arrival position), No / Yes buttons, and the
   // decision frame or the turn end flips it to its final state. The card
   // STAYS after the decision: the transcript keeps what was decided.
@@ -322,7 +322,7 @@
     settleApprovalCard(entry, "denied");
   }
 
-  // Contract 205: the session-meta face — show the minimal marker only
+  // The session-meta face — show the minimal marker only
   // when the serve process runs the Minimal startup profile.
   function loadProfileMarker() {
     fetch("/meta")
@@ -399,7 +399,7 @@
       } catch (err) {
         return;
       }
-      // Contract 231: the session-state summary frame — a control frame
+      // The session-state summary frame — a control frame
       // (no seq, not an Event) sent once per connection. It restores the
       // button state and re-renders a pending ask the connection missed.
       if (event.type === "session_state") {
@@ -422,7 +422,7 @@
       // payload nested under `kind` (the protocol Event shape).
       var kind = event.kind || {};
       if (event.type === "turn_started") {
-        // Contract 231: the running button state. The raw event line the
+        // The running button state. The raw event line the
         // unlisted-type fallback used to render stays — only the CONTROL
         // face is new, the stream display is unchanged.
         turnRunning = true;
@@ -441,7 +441,7 @@
         closeAssistantBlock();
         appendEvent("info", "[" + event.seq + "] " + event.type);
       } else if (event.type === "permission_request" && kind.decision === "ask") {
-        // Contract 231: the ask renders as an inline approval card. When
+        // The ask renders as an inline approval card. When
         // the card is already pending the re-sent frame re-renders nothing
         // and gets no second transcript line — one ask, one notice (webui
         // NU-6 revision).
@@ -455,17 +455,17 @@
         resolveApprovalCard(kind.tool || "?", false);
       } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
         // The question dialog renders from the ordinary tool_call frame —
-        // zero dedicated downstream frames (contract 189).
+        // zero dedicated downstream frames.
         openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
         appendEvent("info", "the assistant is asking you a question");
       } else if (event.type === "tool_result" && questionDialog &&
                  kind.call_id === questionDialog.callId) {
         // The question this dialog serves has its result (another tab may
         // have answered): close so a stale dialog can never re-submit
-        // (contract 189 revision, 2026-09-11 review fix).
+        // (revision, 2026-09-11 review fix).
         closeQuestionDialog();
       } else if (event.type === "tool_result") {
-        // REQ-SHADOW-036: the tool result face. One line for the tool and
+        // The tool result face. One line for the tool and
         // its ok state; a structured notice (the bash cwd-reset face, wire
         // v29) renders as its own line INSIDE the notice guard — no
         // notice, no row, never a silent raw-frame fallback.
@@ -481,7 +481,7 @@
         // The server echoes the prompt; the composer already rendered it.
         closeAssistantBlock();
       } else if (event.type === "error") {
-        // Contract 189: the answer error frame closes the dialog it serves
+        // The answer error frame closes the dialog it serves
         // (the tool_call's result arm closes it too; this is the error
         // path of the same rule). The question error vocabulary is
         // `kind.kind === "question"` and the server's rejection texts name
@@ -505,7 +505,7 @@
 
     ws.onclose = function () {
       setState("disconnected", false);
-      // Contract 231: an unsettled approval card closes with the
+      // An unsettled approval card closes with the
       // connection (the 2026-10-03 F-3 revision) — the server's
       // disconnect fallback denied the parked ask, and a stale entry must
       // never block a live ask's card after the reconnect.
@@ -516,7 +516,7 @@
     };
   }
 
-  // Image attachments (contract 181): picked through the file input or
+  // Image attachments: picked through the file input or
   // dropped onto the composer; each file base64-encodes locally and rides
   // one user_input_image frame at submit. Four images per message max.
   function renderAttachments() {
@@ -602,7 +602,7 @@
     }
   });
 
-  // Contract 231: the running button is Stop — its click sends the cancel
+  // The running button is Stop — its click sends the cancel
   // frame INSTEAD of submitting (the input keeps steering through the form
   // path). The transient stopping state debounces a double click; the
   // server side is idempotent anyway (the rpc agent.cancel discipline).

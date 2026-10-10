@@ -1058,7 +1058,9 @@ pub(crate) async fn sandbox_gate(
 /// security violation — credential keys (`api_key_env` / `auth_file` /
 /// `keyring` / `api_key`) are security keys the project layer may never set,
 /// so they appear only as comments pointing at the global / `.shadow.local`
-/// layers. The round-trip test pins both properties.
+/// layers. The round-trip test pins both properties. Operator-facing
+/// policy: the template carries NO contract identifiers — per-key wiring
+/// provenance lives in the implementation ledger (doc/dev-plan.md).
 const SAMPLE_CONFIG: &str = r#"# shadow.toml —— 本项目的 shadow 配置，由 `shadow config --init` 生成，可随意修改。
 #
 # == 配置从哪里来 ==
@@ -1159,25 +1161,25 @@ default = "medium"
 # 静默不生效）；写 0 等于不限。
 # [agent]
 # turn_timeout_secs = 1800
-# subagent_turn_timeout_secs = 600  # 单个 task 子代理的回合时限（0=显式不限，合约 208）
+# subagent_turn_timeout_secs = 600  # 单个 task 子代理的回合时限（0=显式不限）
 
-# ---- 子代理并发与嵌套深度（合约 188/187）----
+# ---- 子代理并发与嵌套深度----
 # [agents]
 # subagent_concurrency = 4          # 同时运行的 task 子代理上限（正整数）
 # max_depth = 1                     # 嵌套深度上限：1 = 子代理不能再派生孙代理（默认）
 
-# ---- 附加工作目录（合约 232：把其他目录放进工具可触达面）----
+# ---- 附加工作目录（把其他目录放进工具可触达面）----
 # [workspace]
 # additional_directories = ["/home/me/shared-lib"]   # 与 --add-dir flag 同效；
 #   注意：这是安全键，项目层写了会被剥离，只能放全局或 .shadow.local 层；
 #   运行中也可以用 /add-dir 斜杠命令临时追加
 
-# ---- 自动压缩的档位（合约 200）----
+# ---- 自动压缩的档位----
 # [compaction]
 # collapse_model = "deepseek-v4-flash"   # 压缩摘要用的模型（不写沿用会话模型）
 # collapse_stage_tokens = 70000          # 压缩分阶段启动阈值（token）
 
-# ---- 任务列表提醒开关（合约 174）----
+# ---- 任务列表提醒开关----
 # [todo]
 # reminder_enabled = true           # 回合末提醒未完成任务（默认开；false 关闭）
 
@@ -1235,7 +1237,7 @@ enabled = false
 # enabled = false                  # 用量遥测
 # crash_reports = false            # 崩溃报告
 
-# ---- 跨会话记忆（合约 160/180：十三键默认全部生效，注释形态即默认值）----
+# ---- 跨会话记忆（十三键默认全部生效，注释形态即默认值）----
 # 记忆是纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型 read 消费；
 # 回合结束自动 fork 一个受限子代理（只许读项目与只读检索、只许写记忆目录）
 # 沉淀新记忆；/dream 手动收敛、/remember 手动补充。全部键可写在任意配置层。
@@ -1246,8 +1248,8 @@ enabled = false
 # extract_max_turns = 5            # 抽取子代理的回合帽（正整数）
 # extract_drain_timeout_secs = 60  # 退出前等待在飞抽取收尾的上限秒数（正整数）
 # auto_dream_on_exit = false       # 会话退出时自动跑一次 /dream LLM 反思收敛
-# dream_max_turns = 30             # dream 反思子代理的回合帽（正整数，合约 180）
-# dream_timeout_secs = 120         # 退出臂 dream 反思的超时上限秒数（正整数，合约 180）
+# dream_max_turns = 30             # dream 反思子代理的回合帽（正整数）
+# dream_timeout_secs = 120         # 退出臂 dream 反思的超时上限秒数（正整数）
 # auto_extract_noninteractive = false  # 非交互面（run/rpc/serve）自动臂开关：
 #                                  # 默认关——开了才在一次性/远端会话跑回合末
 #                                  # 抽取与 dream 尝试（交互面不受此键影响）
@@ -1256,7 +1258,7 @@ enabled = false
 # dream_min_sessions = 2           # 上次整并后至少 N 个新会话才允许 dream（正整数）
 # dream_scan_throttle_secs = 600   # 两次门扫描尝试的最小间隔秒数（正整数）
 
-# ---- MCP 服务器（合约 161：把外部 MCP 服务器的工具接进会话工具表）----
+# ---- MCP 服务器（把外部 MCP 服务器的工具接进会话工具表）----
 # 每个 [mcp.servers.<name>] 段声明一台服务器，两形二选一：
 #   stdio 形：command（必填）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
 #   remote 形：url（必填），scheme 选传输 —— http(s):// 走 streamable HTTP，
@@ -1277,7 +1279,7 @@ enabled = false
 # connect_timeout_secs = 10
 
 
-# ---- LSP 服务器（合约 203：把语言智能接进会话——定义/引用/悬停/符号/调用层级）----
+# ---- LSP 服务器（把语言智能接进会话——定义/引用/悬停/符号/调用层级）----
 # 每个 [lsp.servers.<name>] 段声明一台语言服务器（用户自装自配二进制）：
 #   command（必填，argv[0]）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
 #   extension_to_language（必填，至少一项：扩展名 → languageId，扩展名小写、前导点可省）
@@ -1304,9 +1306,9 @@ enabled = false
 # [lsp.servers.go.extension_to_language]
 # go = "go"
 
-# ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
+# ---- 生命周期钩子（把外部命令/服务接进回合事件流）----
 # 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
-# 可配置的事件名 = 词汇表全集 23 个（合约 229/230/232 扩表后的现行词汇，
+# 可配置的事件名 = 词汇表全集 23 个（历次扩表后的现行词汇，
 # 单源 HookEvent::all()——下方列出与词汇表逐字一致，结构守卫钉住）：
 # session_start / session_end / user_prompt_submit / user_prompt_expansion
 # / pre_tool_use / post_tool_use / post_tool_use_failure / post_tool_batch
@@ -1314,12 +1316,12 @@ enabled = false
 # / subagent_start / subagent_stop / stop / stop_failure / config_change
 # / notification / task_created / task_completed / file_changed / cwd_changed
 # / dir_added。
-# 其中 config_change 的 auto face 刻意不进配置面（合约 013：保持 085 程序
-# 化面）；全部 23 个名字均可配置，无「配置即报错」的名字（合约 228 后该
-# 分类面退役）。
+# 其中 config_change 的 auto face 刻意不进配置面（保持程序
+# 化面）；全部 23 个名字均可配置，无「配置即报错」的名字（该
+# 分类面已退役）。
 # 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
 # 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 作为附加上下文注入在
-# 原 prompt 之后，永不替换提交原文——合约 184 修订）：
+# 原 prompt 之后，永不替换提交原文）：
 #   command = "<shell 命令行>"        —— 经平台 shell 执行；上下文 JSON 写入 stdin
 #   [hooks.<event>.http]              —— 发一个 HTTP 请求
 #   url = "https://audit.example/hook"
@@ -1354,7 +1356,7 @@ enabled = false
 # url = "https://audit.example/prompt"
 # method = "POST"
 
-# ---- 实验开关（合约 164：布尔键，键名必须在内建旗标目录里）----
+# ---- 实验开关（布尔键，键名必须在内建旗标目录里）----
 # 写 true 把对应实验功能打开（不写即默认值，全部默认关；也接受 "true" 这类
 # 布尔字符串）。内建目录：experimental_lua（写错键名会在启动报错并列出全
 # 部可用名）。当前只有 experimental_lua 一个消费者：与 [lua] enabled 一起
@@ -1362,13 +1364,13 @@ enabled = false
 # [flags]
 # experimental_lua = true
 
-# ---- checkpointing（合约 193：文件备份与 /rewind 回退）----
+# ---- checkpointing（文件备份与 /rewind 回退）----
 # false 关闭每回合文件快照与写前备份（零 blob 落盘、会话无 file_checkpoint
 # 事件），/rewind 报告不可用。不写即默认开。
 # [features]
 # checkpointing = false
 
-# ---- 用户 Lua 工具脚本（合约 164：双闸实验通道）----
+# ---- 用户 Lua 工具脚本（双闸实验通道）----
 # enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
 # .shadow/lua/ 下每个直接子目录：一个子目录即一个模块，入口固定为
 # <子目录>/init.lua，每模块一个独立 Lua 虚拟机，该模块目录是它的文件与
@@ -1405,7 +1407,7 @@ enabled = false
 # [lua]
 # enabled = true
 
-# ---- 远程服务审计（合约 165）----
+# ---- 远程服务审计----
 # shadow serve 每个回合结束、会话文件落盘后，把同批事件经同一套脱敏投影
 # 追加到审计文件 <项目根>/.shadow/audit/<会话id>.jsonl（审计随项目走，
 # 便于项目迁移）。写失败只在日志警告一次，不影响回合和远程响应。
@@ -1415,9 +1417,9 @@ enabled = false
 # [serve]
 # audit_enabled = false
 
-# ---- 自定义子代理（合约 164：默认常开，无开关）----
+# ---- 自定义子代理（默认常开，无开关）----
 # 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
-# ~/.shadow/agents/；同名时项目层胜出——与 018 优先级序一致，项目定义
+# ~/.shadow/agents/；同名时项目层胜出，项目定义
 # 覆盖全局，覆盖发生时会启动警告），frontmatter 里 name 与 description
 # 必填，可选 tools / disallowedTools / permissionMode / maxTurns /
 # mcpServers / initialPrompt；frontmatter 以下的正文即子代理的 system
@@ -1427,7 +1429,7 @@ enabled = false
 # disallowedTools 里写了注册表中不存在的工具名也会启动警告。项目目录只在
 # 项目受信时读取（同 AGENTS.md 的信任门控）。
 
-# ---- 内置 SSH 客户端（合约 030：零远端安装的远程执行与文件传输）----
+# ---- 内置 SSH 客户端（零远端安装的远程执行与文件传输）----
 # 配齐 host 与 user 后 /ssh 工具才出现在工具表；不配则模型看不到它。
 # [ssh]
 # host = "build.example.com"        # 目标主机（必填）

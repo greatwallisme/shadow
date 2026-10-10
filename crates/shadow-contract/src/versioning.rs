@@ -164,6 +164,10 @@ impl ChangeLog {
 /// The v1 shipped change log (contract 034): the baseline registrations the
 /// product actually carries, not an empty framework. The session v0→v1
 /// step mirrors the concrete migration in [`crate::migrate_header`].
+/// Descriptions stay identifier-free for operators (they surface through
+/// [`VersioningError`] messages); the per-registration contract provenance
+/// lives in the registration comments and the implementation ledger
+/// (doc/dev-plan.md).
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -191,7 +195,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 1,
             surface: Surface::Cli,
-            description: "v1 frozen CLI baseline (contract 009)".to_owned(),
+            description: "v1 frozen CLI baseline".to_owned(),
         },
         "cli: frozen v1 baseline — no data migration",
     )
@@ -228,7 +232,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 1,
             surface: Surface::Sdk,
-            description: "v1 frozen SDK type surface baseline (contract 022)".to_owned(),
+            description: "v1 frozen SDK type surface baseline".to_owned(),
         },
         "sdk: frozen v1 baseline — no data migration",
     )
@@ -242,7 +246,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 2,
             surface: Surface::Sdk,
-            description: "handle_rpc -> Option<String> (notifications unanswered) + conformance silent/ok/transport faces + is_cancelled ORs the loop's shared cancel flag (an out-of-band CancelHandle cancel now yields the Ok marker face for start() and the pinned -32000 for inject) (contract 022 SD-2/SD-4; behavior note registered 2026-09-28 review F-18)".to_owned(),
+            description: "handle_rpc -> Option<String> (notifications unanswered) + conformance silent/ok/transport faces + is_cancelled ORs the loop's shared cancel flag (an out-of-band CancelHandle cancel now yields the Ok marker face for start() and the pinned -32000 for inject) (SDK review SD-2/SD-4; behavior note registered 2026-09-28 review F-18)".to_owned(),
         },
         "sdk: signature change only — embedders match on None for notifications; no data migration",
     )
@@ -258,7 +262,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 3,
             surface: Surface::Sdk,
-            description: "client faces: request_batch -> element-wise Vec<Result<Value, RpcClientError>> (no first-error abort on any path), best-effort Drop teardown, string- and integral-float-id reply correlation (contract 022 review 2026-09-28)".to_owned(),
+            description: "client faces: request_batch -> element-wise Vec<Result<Value, RpcClientError>> (no first-error abort on any path), best-effort Drop teardown, string- and integral-float-id reply correlation (SDK review 2026-09-28)".to_owned(),
         },
         "sdk: client-face shape change only — no data migration",
     )
@@ -270,7 +274,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 2,
             surface: Surface::Session,
-            description: "event vocabulary gains reasoning_delta (contract 137)".to_owned(),
+            description: "event vocabulary gains reasoning_delta".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -282,7 +286,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 3,
             surface: Surface::Session,
-            description: "event vocabulary gains bash_exec (contract 141)".to_owned(),
+            description: "event vocabulary gains bash_exec".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -297,7 +301,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 4,
             surface: Surface::Session,
-            description: "event vocabulary gains turn_usage (contract 150)".to_owned(),
+            description: "event vocabulary gains turn_usage".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -310,7 +314,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 5,
             surface: Surface::Session,
-            description: "permission_request event gains text field (contract 169)".to_owned(),
+            description: "permission_request event gains text field".to_owned(),
         },
         "session: additive field on permission_request only — header identity, no data migration",
     )
@@ -324,8 +328,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 6,
             surface: Surface::Session,
-            description: "event vocabulary gains reasoning_text + assistant_text (contract 155)"
-                .to_owned(),
+            description: "event vocabulary gains reasoning_text + assistant_text".to_owned(),
         },
         "session: additive event kinds only — header identity, no data migration",
     )
@@ -339,8 +342,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 7,
             surface: Surface::Session,
-            description: "compaction event gains an optional summary field (contract 027 revision)"
-                .to_owned(),
+            description: "compaction event gains an optional summary field".to_owned(),
         },
         "session: additive field on compaction only — header identity, no data migration",
     )
@@ -351,7 +353,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 8,
             surface: Surface::Session,
-            description: "tool_result reference gains the image form (contract 181)".to_owned(),
+            description: "tool_result reference gains the image form".to_owned(),
         },
         "session: additive reference form on tool_result only — header identity, no data migration",
     )
@@ -362,7 +364,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 9,
             surface: Surface::Session,
-            description: "event vocabulary gains hook_failed (contract 184)".to_owned(),
+            description: "event vocabulary gains hook_failed".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -374,8 +376,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 10,
             surface: Surface::Session,
-            description: "event vocabulary gains hook_context_injected (contract 184 revision)"
-                .to_owned(),
+            description: "event vocabulary gains hook_context_injected".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -389,7 +390,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 11,
             surface: Surface::Session,
-            description: "subagent observability: event origin field + usage/cache-guard kinds (contract 187)"
+            description: "subagent observability: event origin field + usage/cache-guard kinds"
                 .to_owned(),
         },
         "session: additive event field and kinds only — header identity, no data migration",
@@ -406,8 +407,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 12,
             surface: Surface::Session,
-            description: "subagent_usage drops in-kind attribution fields (review fix 187-F23)"
-                .to_owned(),
+            description: "subagent_usage drops in-kind attribution fields (review fix)".to_owned(),
         },
         "session: usage kind attribution deduplicated — v11 usage lines read with origin fallback",
     )
@@ -422,7 +422,7 @@ pub fn shipped_changelog() -> ChangeLog {
             version: 13,
             surface: Surface::Session,
             description:
-                "cache observability: cache_break_alert kind + turn_usage diagnostic fields (contract 190)"
+                "cache observability: cache_break_alert kind + turn_usage diagnostic fields"
                     .to_owned(),
         },
         "session: additive alert kind and usage fields only — header identity, no data migration",
@@ -437,8 +437,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 14,
             surface: Surface::Session,
-            description: "resume surface: session_title_set + session_closed kinds (contract 192)"
-                .to_owned(),
+            description: "resume surface: session_title_set + session_closed kinds".to_owned(),
         },
         "session: additive metadata kinds only — header identity, no data migration",
     )
@@ -451,7 +450,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 15,
             surface: Surface::Session,
-            description: "checkpointing: file_checkpoint kind (contract 193)".to_owned(),
+            description: "checkpointing: file_checkpoint kind".to_owned(),
         },
         "session: additive checkpoint kind only — header identity, no data migration",
     )
@@ -465,8 +464,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 16,
             surface: Surface::Session,
-            description: "partial compact: compaction mode + pivot_seq fields (contract 199)"
-                .to_owned(),
+            description: "partial compact: compaction mode + pivot_seq fields".to_owned(),
         },
         "session: additive event fields only — header identity, serde defaults fill the pair",
     )
@@ -480,9 +478,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 17,
             surface: Surface::Session,
-            description:
-                "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind (contract 204)"
-                    .to_owned(),
+            description: "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind".to_owned(),
         },
         "session: additive event kind only — header identity, min_session_version gates the append",
     )
@@ -499,9 +495,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 18,
             surface: Surface::Session,
-            description:
-                "LSP diagnostics notice faces: summary/preview fields (contract 204 revision)"
-                    .to_owned(),
+            description: "LSP diagnostics notice faces: summary/preview fields".to_owned(),
         },
         "session: additive event fields only — header identity, serde defaults fill the pair",
     )
@@ -515,8 +509,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 19,
             surface: Surface::Session,
-            description: "startup profile: SessionHeader startup_profile field (contract 205)"
-                .to_owned(),
+            description: "startup profile: SessionHeader startup_profile field".to_owned(),
         },
         "session: additive header field only — missing values default to full",
     )
@@ -540,7 +533,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 21,
             surface: Surface::Session,
-            description: "stream idle re-dispatch: stream_retried kind (contract 216)".to_owned(),
+            description: "stream idle re-dispatch: stream_retried kind".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -554,7 +547,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 22,
             surface: Surface::Session,
-            description: "tool start observability: tool_call_started kind + duration_ms field (contract 219)"
+            description: "tool start observability: tool_call_started kind + duration_ms field"
                 .to_owned(),
         },
         "session: additive event kind and additive field only — header identity, no data migration",
@@ -568,7 +561,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 23,
             surface: Surface::Session,
-            description: "skill activation boundary: skill_activated + skill_tool_denied kinds (contract 217)"
+            description: "skill activation boundary: skill_activated + skill_tool_denied kinds"
                 .to_owned(),
         },
         "session: additive event kinds only — header identity, no data migration",
@@ -585,7 +578,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 24,
             surface: Surface::Session,
-            description: "memory banner + stale notice: memory_saved + memory_stale_reminder kinds (contract 180)"
+            description: "memory banner + stale notice: memory_saved + memory_stale_reminder kinds"
                 .to_owned(),
         },
         "session: additive event kinds only — header identity, no data migration",
@@ -600,8 +593,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 25,
             surface: Surface::Session,
-            description: "task panel snapshot: session task-snapshot kind (contract 174)"
-                .to_owned(),
+            description: "task panel snapshot: session task-snapshot kind".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -616,8 +608,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 26,
             surface: Surface::Session,
-            description: "read-before-write freshness: file_change_notice kind (contract 225)"
-                .to_owned(),
+            description: "read-before-write freshness: file_change_notice kind".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -631,7 +622,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 27,
             surface: Surface::Session,
-            description: "lua sandbox run report: lua_run_report kind (contract 227)".to_owned(),
+            description: "lua sandbox run report: lua_run_report kind".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -645,8 +636,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 28,
             surface: Surface::Session,
-            description: "workspace dirs snapshot: workspace_dirs_changed kind (contract 232)"
-                .to_owned(),
+            description: "workspace dirs snapshot: workspace_dirs_changed kind".to_owned(),
         },
         "session: additive event kind only — header identity, no data migration",
     )
@@ -660,7 +650,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 29,
             surface: Surface::Session,
-            description: "tool result notice: cwd_reset field (REQ-SHADOW-036)".to_owned(),
+            description: "tool result notice: cwd_reset field".to_owned(),
         },
         "session: additive event field only — header identity, no data migration",
     )
@@ -672,7 +662,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 4,
             surface: Surface::Cli,
-            description: "global `--minimal` flag (contract 205)".to_owned(),
+            description: "global `--minimal` flag".to_owned(),
         },
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
@@ -717,7 +707,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 7,
             surface: Surface::Cli,
-            description: "global `--add-dir` flag (contract 232)".to_owned(),
+            description: "global `--add-dir` flag".to_owned(),
         },
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
@@ -751,7 +741,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 1,
             surface: Surface::Config,
-            description: "v1 frozen configuration schema baseline (contract 008)".to_owned(),
+            description: "v1 frozen configuration schema baseline".to_owned(),
         },
         "config: frozen v1 baseline — no data migration",
     )
@@ -766,8 +756,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 2,
             surface: Surface::Config,
-            description: "config: [features] section + features.checkpointing key (contract 193)"
-                .to_owned(),
+            description: "config: [features] section + features.checkpointing key".to_owned(),
         },
         "config: additive section only — absent key reads the enabled default, no migration",
     )

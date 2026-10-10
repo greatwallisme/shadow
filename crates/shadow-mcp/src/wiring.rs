@@ -667,9 +667,9 @@ pub fn register_wired_with_capabilities(
             });
         }
         if !report.replaced.is_empty() {
-            // A takeover is operator-visible (review fix V-3): the script
-            // tool displaced by this server is named with the tier it lost
-            // to — never a silent shadowing.
+            // A takeover is operator-visible (review fix V-3; the tier rule
+            // is contract 164): the script tool displaced by this server is
+            // named with the tier it lost to — never a silent shadowing.
             let names: Vec<String> = report
                 .replaced
                 .iter()
@@ -679,7 +679,7 @@ pub fn register_wired_with_capabilities(
                 server: server.name.clone(),
                 kind: REGISTRATION_WARNING_LABEL,
                 message: format!(
-                    "tool(s) took over a lower-tier extension tool's name (contract 164): {}",
+                    "tool(s) took over a lower-tier extension tool's name: {}",
                     names.join(", ")
                 ),
             });
@@ -699,9 +699,10 @@ pub fn register_wired_with_capabilities(
     }
     // The capability face (contract 226): without a T0 hub the resource
     // tools land here, once per session, when any server is connected — the
-    // tier guard decides placement, and a refusal (a server tool already
-    // owns the name) is OBSERVABLE (2026-10-01 review fix): it lands as a
-    // wiring warning instead of vanishing. With a T0 hub the tools predate
+    // tier guard (contract 077 arbitration) decides placement, and a
+    // refusal (a server tool already owns the name) is OBSERVABLE
+    // (2026-10-01 review fix): it lands as a wiring warning instead of
+    // vanishing. With a T0 hub the tools predate
     // this landing and the fill alone updates them (the prefix never moves
     // mid-session); a refusal there cannot happen (the T0 registry is the
     // fresh builtin table).
@@ -717,7 +718,7 @@ pub fn register_wired_with_capabilities(
                     server: String::new(),
                     kind: REGISTRATION_WARNING_LABEL,
                     message: format!(
-                        "resource tool(s) refused by name collision (contract 077): {}",
+                        "resource tool(s) refused by name collision: {}",
                         refused.join(", ")
                     ),
                 });
@@ -761,8 +762,9 @@ fn collect_prompt_commands(
 
 /// Builds the registration-skip warning message (review round fix): the
 /// warning names the REAL reason per tool — a shape rejection is not a name
-/// collision, and folding both into one wording told the operator something
-/// false. `None` when nothing was skipped.
+/// collision (contract 077), and folding both into one wording told the
+/// operator something false; the name-shape rule itself is contract 012.
+/// `None` when nothing was skipped.
 fn skip_warning_message(report: &crate::tool::McpRegistrationReport) -> Option<String> {
     if report.skipped.is_empty() {
         return None;
@@ -771,11 +773,11 @@ fn skip_warning_message(report: &crate::tool::McpRegistrationReport) -> Option<S
     for (reason, wording) in [
         (
             crate::tool::McpToolSkipReason::NameCollision,
-            "tool(s) skipped by name collision (contract 077)",
+            "tool(s) skipped by name collision",
         ),
         (
             crate::tool::McpToolSkipReason::InvalidName,
-            "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64} (contract 012)",
+            "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64}",
         ),
     ] {
         let names: Vec<&str> = report

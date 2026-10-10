@@ -360,15 +360,15 @@ impl CommandDispatcher {
             // the interactive / rpc entry points can run their compaction
             // path on seeing this builtin (contract 066).
             Builtin::Compact => CommandResult::Output(
-                "compact: session compaction triggered (contract 066)".to_owned(),
+                "compact: session compaction triggered".to_owned(),
             ),
             // Contract 160: both memory built-ins are host-driven the same
             // way — the host owns the MemoryStore; dispatch only routes.
             Builtin::Dream => CommandResult::Output(
-                "dream: memory consolidation triggered (contract 160)".to_owned(),
+                "dream: memory consolidation triggered".to_owned(),
             ),
             Builtin::Remember => CommandResult::Output(
-                "remember: manual memory append triggered (contract 160)".to_owned(),
+                "remember: manual memory append triggered".to_owned(),
             ),
             // Contract 182: in a non-interactive dispatcher there is no
             // runtime effort state to adjust, so the builtin reports the

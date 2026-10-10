@@ -37,7 +37,7 @@ header h1 {
   background: rgba(241, 76, 76, 0.2);
 }
 
-/* Contract 205: the minimal startup-profile chip (same pill shape). */
+/* The minimal startup-profile chip (same pill shape). */
 .profile {
   font-size: 0.75rem;
   padding: 0.1rem 0.5rem;
@@ -81,7 +81,7 @@ main {
   flex: 1;
 }
 
-/* Image attachment chips (contract 181). */
+/* Image attachment chips. */
 #attachments {
   display: flex;
   gap: 6px;
@@ -104,7 +104,7 @@ main {
   padding: 0 2px;
 }
 
-/* AskUserQuestion dialog (contract 189): rendered from the streamed
+/* AskUserQuestion dialog: rendered from the streamed
    tool_call frame, answered with a question_answer frame. */
 .qdialog {
   position: fixed;
@@ -125,7 +125,7 @@ main {
 .qother-text { flex: 1; }
 .qactions { display: flex; gap: 0.5rem; justify-content: flex-end; }
 
-/* Approval card (contract 231): the inline card for a parked permission
+/* Approval card: the inline card for a parked permission
    ask — No / Yes buttons while pending, the decision line stays after.
    The `pending` class carries the undecided highlight; the settle sink
    drops it so a decided card reads as plain transcript history (webui

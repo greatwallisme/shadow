@@ -609,7 +609,7 @@ fn test_registration_diagnostics_map_to_no_session_event() {
     let skip = crate::McpWiringWarning {
         server: "mock".to_owned(),
         kind: crate::REGISTRATION_WARNING_LABEL,
-        message: "tool(s) skipped by name collision (contract 077): echo_tool".to_owned(),
+        message: "tool(s) skipped by name collision: echo_tool".to_owned(),
     };
     assert!(
         crate::error::McpErrorKind::from_label(skip.kind).is_none(),
