@@ -8277,8 +8277,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 + v28 identity steps apply"
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -8317,8 +8317,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v27 + v28 identity steps apply"
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -8368,8 +8368,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 identity steps apply"
+            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -8445,8 +8445,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 + v28 identity steps apply"
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

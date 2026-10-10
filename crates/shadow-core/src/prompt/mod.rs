@@ -22,6 +22,8 @@
 //! Current working directory: {cwd}
 //! The bash tool resets the shell working directory to the session
 //! directory between calls; cd does not persist, so use absolute file paths.
+//!                                                  (only when the bash
+//!                                                  tool is in the toolset)
 //! Today's date: {YYYY-MM-DD}
 //! ```
 //!
@@ -361,12 +363,18 @@ pub fn compose_system_prompt(
     // REQ-SHADOW-036: state the cwd invariant up front — the bash tool
     // resets the shell to the session directory between calls (the notice
     // face reports it per call), so the model reaches for absolute paths
-    // first (claude-code prompts.ts parity).
-    out.push_str(
-        "The bash tool resets the shell working directory to the session \
-         directory between calls; cd does not persist, so use absolute file \
-         paths.\n",
-    );
+    // first (claude-code prompts.ts parity). Rendered only when the bash
+    // tool is actually in the toolset — a sentence about a tool the model
+    // does not have is noise; the toolset is part of the latched stable
+    // prefix, so the condition adds no cache instability. (Review fix: the
+    // sentence used to ride unconditionally.)
+    if tools.iter().any(|(name, _)| *name == "bash") {
+        out.push_str(
+            "The bash tool resets the shell working directory to the session \
+             directory between calls; cd does not persist, so use absolute file \
+             paths.\n",
+        );
+    }
     out.push_str("Today's date: ");
     out.push_str(&layers.date.format("%Y-%m-%d").to_string());
     out.push('\n');
@@ -664,6 +672,15 @@ mod tests {
 
     fn test_tools() -> Vec<(&'static str, &'static str)> {
         vec![("read", "Read the full contents of a file.")]
+    }
+
+    /// A toolset that includes the bash tool: the cwd-reset note tests need
+    /// the note's precondition to hold (the default `test_tools` omits bash).
+    fn bash_tools() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("bash", "Run a shell command and capture stdout/stderr."),
+            ("read", "Read the full contents of a file."),
+        ]
     }
 
     #[test]
@@ -967,7 +984,7 @@ mod tests {
         let prompt = compose_system_prompt(
             BaselineSource::Custom(TEST_BASELINE),
             &test_layers(),
-            &test_tools(),
+            &bash_tools(),
         )
         .expect("composes");
         assert!(
@@ -987,7 +1004,7 @@ mod tests {
         let prompt = compose_system_prompt(
             BaselineSource::Custom(TEST_BASELINE),
             &test_layers(),
-            &test_tools(),
+            &bash_tools(),
         )
         .expect("composes");
         let cwd_line = prompt
@@ -1004,6 +1021,29 @@ mod tests {
         assert!(
             prompt.ends_with("Today's date: 2026-08-26\n"),
             "the date stays the terminal line"
+        );
+    }
+
+    #[test]
+    fn test_cwd_reset_note_absent_without_bash_tool() {
+        // Review fix: the note is conditional on the bash tool's presence —
+        // a restricted toolset (skill scope, SDK registry) must not carry a
+        // sentence about a tool the model does not have.
+        let mut tools = test_tools();
+        tools.retain(|(name, _)| *name != "bash");
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &test_layers(),
+            &tools,
+        )
+        .expect("composes");
+        assert!(
+            !prompt.contains("The bash tool resets the shell working directory"),
+            "no cwd note without the bash tool: {prompt}"
+        );
+        assert!(
+            prompt.contains("Today's date: 2026-08-26\n"),
+            "the environment tail still composes: {prompt}"
         );
     }
 

@@ -1550,6 +1550,20 @@ pub enum ToolResultNotice {
     },
 }
 
+impl ToolResultNotice {
+    /// The single-source display wording of this notice: the textual twin the
+    /// bash tool appends to the model-facing output tail, the TUI notice row,
+    /// and the WebUI row all render THIS string (the WebUI, being JS, pins it
+    /// through its source-assertion test instead). Changing the wording here
+    /// moves every face at once — no per-crate literal to drift.
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::CwdReset { dir } => format!("Shell cwd was reset to {dir}"),
+        }
+    }
+}
+
 impl ToolResultRef {
     /// True when the result was spilled to disk instead of inlined.
     #[must_use]
@@ -2391,6 +2405,21 @@ mod tests {
         assert!(
             matches!(&parsed.kind, EventKind::ToolResult { notice: None, .. }),
             "the field defaults to None on old lines"
+        );
+    }
+
+    #[test]
+    fn test_tool_result_notice_display_text_is_the_shared_wording() {
+        // REQ-SHADOW-036 revision (review fixes): the display wording is
+        // single-sourced here — the core textual twin, the TUI notice row,
+        // and the WebUI source-assertion pin all derive from this string.
+        let notice = ToolResultNotice::CwdReset {
+            dir: "/tmp/proj".to_owned(),
+        };
+        assert_eq!(
+            notice.display_text(),
+            "Shell cwd was reset to /tmp/proj",
+            "the shared wording renders the reset dir verbatim"
         );
     }
 

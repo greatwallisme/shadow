@@ -15,5 +15,8 @@ categories = ["development-tools"]
 [dependencies]
 thiserror = { workspace = true }
 
+[dev-dependencies]
+shadow-protocol = { path = "../shadow-protocol" }
+
 [lints]
 workspace = true

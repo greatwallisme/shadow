@@ -15,7 +15,9 @@ shell cwd 重置告知面（REQ-SHADOW-036）按 capability 归属拆分的 shad
 
 [REQ-SHADOW-036-CORE] bash 工具执行后，若 shell 最终目录不等于起跑目录，MUST 在工具结果尾部（数据边界信封之外）追加 `Shell cwd was reset to <会话目录>` 消息；最终目录等于起跑目录时 MUST NOT 追加。
 
-[REQ-SHADOW-036-CORE] cwd 移动检测 MUST 以运行时实测为准（shell 内建捕获最终 `$PWD`），不得依赖命令文本解析；捕获不可得（命令中途 exit/exec、输出截断吃掉 sentinel）时 MUST 静默降级为无消息。
+[REQ-SHADOW-036-CORE] cwd 移动检测 MUST 以运行时实测为准（shell 内建捕获最终 `$PWD`），不得依赖命令文本解析；捕获不可得（命令以 `exec` 替换 shell、命令自装 `EXIT` trap、输出截断吃掉 sentinel）时 MUST 静默降级为无消息。2026-10-10 评审修订：sentinel 以 `EXIT` trap 承载（stderr 尾写 + 换行终结），`exit N` 路径不再降级而是照常告知，且命令自装的 `EXIT` trap 输出不构成误报。
+
+[REQ-SHADOW-036-CORE] sentinel 机制 MUST NOT 改写命令的退出状态：失败命令（含 `exit N` 形式）的成败面与 sentinel 是否运行无关。2026-10-10 评审修订新增（原尾行式 sentinel 以恒零的 printf 覆盖 shell 退出码）。
 
 [REQ-SHADOW-036-CORE] 系统提示词 MUST 声明 bash 调用之间 cwd 不持久、模型应使用绝对路径。
 
@@ -39,8 +41,41 @@ Scenario: 消息在信封外
   Then 重置消息位于外部数据边界信封之后
 
 Scenario: sentinel 缺失静默降级
-  When bash 命令在 sentinel 之前终止（exit）
+  When bash 命令以 exec 将 shell 替换（EXIT trap 不再运行）
   Then 无消息且无残留 sentinel 字节
+
+Scenario: 失败命令退出码保全
+  When bash 命令最后一条语句非零退出（非 exit 形式）
+  Then 结果为失败（sentinel 不改写退出状态）
+
+Scenario: 退出状态值保全
+  When bash 命令以 `exit 7` 终止
+  Then 结果为失败（trap 不改写命令自选的退出码）
+
+Scenario: exit 终止仍告知
+  Given bash 命令 cd 未驻留后以 exit 终止 shell
+  When 结果组装
+  Then 重置消息照常收尾且结果为成功
+
+Scenario: stderr 输出不吞告知
+  Given bash 命令 cd 未驻留且向 stderr 写入
+  When 结果组装
+  Then 重置消息仍收尾、无 sentinel 残留且成败面真实
+
+Scenario: 驻留原地时 EXIT trap 输出不误报
+  Given 命令未移动 shell 且注册了无换行输出的 EXIT trap
+  When 结果组装
+  Then 无重置消息且命令自身输出字节保真
+
+Scenario: 回显模式无 sentinel 残留
+  Given 命令开启 shell xtrace 且 cd 未驻留
+  When 结果组装
+  Then 重置消息照常追加且回显的 sentinel 字节被剥净
+
+Scenario: symlink 别名不算移动
+  Given 会话目录经 symlink 别名可达（逻辑 PWD 同 inode 异拼写）
+  When 移动判定执行
+  Then 别名目录不判为移动、真实异目录判为移动
 
 Scenario: 系统提示词预防句
   When compose_system_prompt 装配

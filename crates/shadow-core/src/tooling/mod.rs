@@ -2986,62 +2986,126 @@ impl RemoteExecSession for LiveSshSession {
 // where a command actually LEFT the shell, and the notice face tells the
 // model so its relative-path assumptions cannot silently rot.
 
-/// Mints the per-call sentinel nonce: the process id plus a process-lifetime
-/// sequence counter. Uniqueness only has to hold within the session against
-/// content that cannot observe the nonce before the call runs, so a
-/// monotonic counter suffices — no randomness dependency.
+/// Mints the per-call sentinel nonce: the process id, a process-lifetime
+/// sequence counter, and the call-start wall-clock nanoseconds. Untrusted
+/// OUTPUT content (contract 033: files, echoes written before this call) can
+/// observe neither the clock reading nor the counter, so it cannot collide
+/// with this call's marker; the pid pin keeps parallel calls inside one
+/// process distinct even at identical nanoseconds.
 fn cwd_sentinel_nonce() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}_{}", std::process::id(), seq)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{:x}_{seq:x}_{nanos:x}", std::process::id())
 }
 
-/// The full per-call sentinel marker. The nonce makes the marker
-/// unforgedable from command OUTPUT (contract 033: output is untrusted): a
-/// file that happens to end in a bare `__shadow_cwd__…` shape cannot match
-/// a nonce minted inside this very call, so it can neither get real bytes
-/// stripped around it nor fabricate a reset notice.
+/// The full per-call sentinel marker. The fresh nonce keeps untrusted OUTPUT
+/// content (contract 033: files, echoes written before this call) from
+/// colliding with the marker, so accidental bytes can neither get real
+/// output stripped around them nor trigger a reset notice. The boundary of
+/// that defense is the command itself: the assembled input — nonce included
+/// — rides the shell's own argv, so a command that deliberately inspects its
+/// own invocation (`/proc/$$/cmdline`) can fabricate or suppress a sentinel.
+/// That is within the authorized-command boundary the permission gate
+/// already approved, not the untrusted-output boundary this marker targets.
 fn cwd_sentinel_marker(nonce: &str) -> String {
     format!("__shadow_cwd_{nonce}__")
 }
 
-/// Appends the cwd sentinel line to an assembled `sh -c` input: a builtin
-/// `printf` reporting the shell's final `$PWD` under the per-call marker.
-/// POSIX `cd` updates `$PWD`, so this is the runtime truth of where the
+/// The sentinel's `EXIT`-trap registration line: one builtin `printf` of the
+/// marker and `$PWD`, newline-terminated, written to STDERR. POSIX `cd`
+/// updates `$PWD`, so the trap reports the runtime truth of where the
 /// command left the shell — strictly more faithful than parsing the command
-/// text for `cd`, which misses variables, subshells and pushd. The line
-/// rides the SAME assembled input on both execution faces (sandbox and
-/// local), so they detect identically. A command that terminates the shell
-/// early (`exit`, `exec`) never reaches it: the marker's absence is the
-/// documented silent-degrade arm, never an error.
-fn append_cwd_sentinel(input: &str, marker: &str) -> String {
-    format!("{input}\nprintf '{marker}%s' \"$PWD\"")
+/// text for `cd`, which misses variables, subshells and pushd. The trailing
+/// newline is what makes the collected tail parseable (see
+/// `strip_cwd_sentinel`): everything after it — the collector's stderr join,
+/// a late background writer — is never part of the reported directory.
+/// stderr (not stdout) is deliberate: the collector appends stderr AFTER
+/// stdout, so the sentinel is the stream's last write on both execution
+/// faces and shell xtrace copies of the line always precede it.
+fn cwd_sentinel_trap_line(marker: &str) -> String {
+    format!("trap 'printf \"%s%s\\n\" \"{marker}\" \"$PWD\" >&2' EXIT")
 }
 
-/// Extracts and strips the sentinel from collected output. The sentinel
-/// write is the shell's LAST write, so a marker qualifies only when its
-/// remainder runs to the end of the stream without a newline (a real path
-/// contains none). Every other shape — no marker, output-cap truncation past
-/// the tail, a marker surfaced inside command output — degrades to no notice
-/// with byte-faithful output.
-fn strip_cwd_sentinel(output: &str, marker: &str) -> (String, Option<String>) {
+/// Assembles the `sh -c` input in one allocation: the sentinel trap FIRST
+/// (lowest precedence — the operator prefix and the command may both
+/// displace it, and instrumentation must never win over shell-session
+/// intent), then the operator prefix, then the command verbatim as the last
+/// line. Registering as a `trap` (not a trailing command) keeps the exit
+/// status intact (`false` stays a failure), reaches the sentinel through a
+/// plain `exit N`, and leaves the command's own bytes untouched. A command
+/// that `exec`s replaces the shell before any EXIT trap runs: the trap
+/// line's absence is the documented silent-degrade arm, never an error.
+fn assemble_bash_input(prefix: Option<&str>, trap_line: &str, command: &str) -> String {
+    match prefix {
+        Some(prefix) => format!("{trap_line}\n{prefix}\n{command}"),
+        None => format!("{trap_line}\n{command}"),
+    }
+}
+
+/// Extracts and strips the sentinel from collected output, in place — no
+/// full-output copy on either the found or the not-found path. The trap
+/// writes `marker<pwd>\n` as the stream's LAST write, so the directory is
+/// the first line after the LAST marker occurrence and everything from the
+/// marker through that newline is removed exactly; the join separator, a
+/// command's own late writes, and the truncation marker all sit AFTER the
+/// newline and never pollute the reading. Output-cap truncation that cuts
+/// the newline away degrades to no reading (the partial tail is still
+/// removed — it is ours). Any OTHER occurrence of the marker (shell xtrace
+/// of the trap registration or body) is stripped too: the nonce is
+/// unguessable to output content, so every occurrence is harness-written
+/// noise, never model data. A cap cut INSIDE the marker itself matches
+/// nothing and degrades with the partial bytes visible — the same
+/// byte-faithful arm as any other truncated tail.
+fn strip_cwd_sentinel(mut output: String, marker: &str) -> (String, Option<String>) {
+    let mut final_dir = None;
     if let Some(idx) = output.rfind(marker) {
         let rest = &output[idx + marker.len()..];
-        if !rest.is_empty() && !rest.contains(['\n', '\r']) {
-            return (output[..idx].to_owned(), Some(rest.to_owned()));
-        }
+        let taken = match rest.find('\n') {
+            // `marker<pwd>\n`: the directory is exactly the first line.
+            Some(nl) => {
+                final_dir = Some(rest[..nl].to_owned());
+                nl + 1
+            }
+            // Truncated before the newline: strip the partial tail, no reading.
+            None => rest.len(),
+        };
+        output.replace_range(idx..idx + marker.len() + taken, "");
     }
-    (output.to_owned(), None)
+    if output.contains(marker) {
+        output = output.replace(marker, "");
+    }
+    (output, final_dir)
 }
 
 /// The single moved-decision point (REQ-SHADOW-036): true when the shell
 /// ended somewhere else than it started — the cd-and-return shape stays
 /// silent. Both consumption faces branch on this one predicate — the
 /// textual notice appended to the tool output and the structured
-/// `tool_result` event field — so they cannot drift.
+/// `tool_result` event field — so they cannot drift. String equality is the
+/// fast path; a textual mismatch is resolved through the filesystem
+/// (`canonicalize`), because the shell may report a logical `$PWD` that
+/// aliases the spawn directory through a symlink (an inherited `PWD` env var
+/// pointing at the same inode under a different spelling, macOS `/tmp`) —
+/// an alias, NOT a move. A reading that fails (the directory vanished
+/// mid-call) falls back to the textual compare.
 fn shell_moved(final_dir: Option<&str>, spawn_cwd: &Path) -> bool {
-    final_dir.is_some_and(|final_dir| final_dir != spawn_cwd.to_string_lossy().as_ref())
+    let Some(final_dir) = final_dir else {
+        return false;
+    };
+    if final_dir == spawn_cwd.to_string_lossy() {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(final_dir),
+        std::fs::canonicalize(spawn_cwd),
+    ) {
+        (Ok(final_path), Ok(spawn_path)) => final_path != spawn_path,
+        _ => Path::new(final_dir) != spawn_cwd,
+    }
 }
 
 impl Tool for BashTool {
@@ -3097,21 +3161,19 @@ impl Tool for BashTool {
             }
             // Operator-trusted command prefix (contract 129): the
             // permission gate above classified ONLY the model `command`
-            // (the prefix never pollutes classification or approval);
-            // after the gate the two are concatenated into one `sh -c`
-            // input so the shell session retains the operator's aliases/
-            // env. The concatenated input then runs as a unit through the
-            // same sandbox / local path — a prefix cannot bypass the
-            // boundary (contract 032).
-            let input = match &ctx.bash_command_prefix {
-                Some(prefix) => format!("{prefix}\n{command}"),
-                None => command.to_owned(),
-            };
-            // REQ-SHADOW-036: the sentinel rides the assembled input AFTER
-            // the permission gate — classification and hook tool_input see
-            // the model's original command, never the sentinel line.
+            // (the prefix never pollutes classification or approval).
+            // REQ-SHADOW-036: the assembled `sh -c` input is ONE allocation —
+            // the cwd-sentinel trap registered FIRST (lowest precedence), the
+            // operator prefix second, the command last and verbatim — and it
+            // runs as a unit through the same sandbox / local path, so a
+            // prefix cannot bypass the boundary (contract 032) and
+            // classification and hook tool_input never see the sentinel.
             let marker = cwd_sentinel_marker(&cwd_sentinel_nonce());
-            let input = append_cwd_sentinel(&input, &marker);
+            let input = assemble_bash_input(
+                ctx.bash_command_prefix.as_deref(),
+                &cwd_sentinel_trap_line(&marker),
+                command,
+            );
             // One cwd snapshot for both the spawn and the notice comparison:
             // a /cd racing mid-execution must not split the two.
             let spawn_cwd = ctx.cwd.get();
@@ -3149,16 +3211,18 @@ impl Tool for BashTool {
             // content) and only when the command actually moved the shell.
             // One predicate drives both consumption faces — the textual tail
             // on the tool output and the structured `tool_result` event
-            // field — so they cannot drift.
-            let (stripped, final_dir) = strip_cwd_sentinel(&text, &marker);
+            // field — and the wording is single-sourced in the protocol
+            // notice type, so they cannot drift.
+            let (stripped, final_dir) = strip_cwd_sentinel(text, &marker);
             let mut sanitized = sanitize_external(&stripped);
-            let mut notice = None;
-            if shell_moved(final_dir.as_deref(), &spawn_cwd) {
-                let reset_line = format!("\nShell cwd was reset to {}", spawn_cwd.display());
-                sanitized.push_str(&reset_line);
-                notice = Some(shadow_protocol::ToolResultNotice::CwdReset {
+            let notice = shell_moved(final_dir.as_deref(), &spawn_cwd).then(|| {
+                shadow_protocol::ToolResultNotice::CwdReset {
                     dir: spawn_cwd.to_string_lossy().into_owned(),
-                });
+                }
+            });
+            if let Some(notice) = &notice {
+                sanitized.push('\n');
+                sanitized.push_str(&notice.display_text());
             }
             let mut output = if success {
                 ToolOutput::ok(sanitized)
@@ -8067,13 +8131,18 @@ mod tests {
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        // `exit` ends the shell BEFORE the sentinel line — the documented
-        // silent-degrade arm: no notice, no residue, no error.
+        // `exec` replaces the shell before any EXIT trap runs — the
+        // documented silent-degrade arm: no notice, no residue, no error.
+        // (A plain `exit` no longer degrades: the trap fires on the way out
+        // and the notice rides — see test_bash_cwd_notice_after_exit_command.)
         let out = bash
-            .run(&ctx, serde_json::json!({ "command": "cd sub && exit" }))
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "cd sub && exec true" }),
+            )
             .await
             .expect("bash runs");
-        assert!(!out.is_error, "exit 0 stays a successful call");
+        assert!(!out.is_error, "exec true stays a successful call");
         assert!(
             !out.text.contains("Shell cwd was reset"),
             "no notice without a sentinel reading: {}",
@@ -8159,6 +8228,207 @@ mod tests {
             !out.text.contains("__shadow_cwd"),
             "no sentinel residue on the sandbox face: {}",
             out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_exit_failure_stays_failure_with_sentinel() {
+        // Review fix: the sentinel must never own the exit status. A command
+        // whose last statement fails (no `exit N` form) stays a failure —
+        // the trailing-line sentinel used to overwrite it with 0.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(&ctx, serde_json::json!({ "command": "false" }))
+            .await
+            .expect("bash runs");
+        assert!(out.is_error, "a failing command stays a failure: {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_exit_status_value_preserved() {
+        // The EXIT trap fires on the way out of `exit N` and must not touch
+        // the status the command chose.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(&ctx, serde_json::json!({ "command": "exit 7" }))
+            .await
+            .expect("bash runs");
+        assert!(out.is_error, "exit 7 stays a failure: {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_cwd_notice_survives_stderr_output() {
+        // Review fix: the sentinel writes to STDERR (the collector appends
+        // stderr AFTER stdout), so a cwd-moving command that also writes
+        // stderr keeps its notice — the old stdout tail drowned in the join.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir(dir.join("sub")).expect("sub dir");
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "cd sub && ls /nonexistent-shadow-036-probe" }),
+            )
+            .await
+            .expect("bash runs");
+        assert!(
+            out.is_error,
+            "the failing ls keeps the command a failure: {out:?}"
+        );
+        let expected = format!("Shell cwd was reset to {}", dir.display());
+        assert!(
+            out.text.ends_with(&expected),
+            "the notice survives stderr output: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("__shadow_cwd"),
+            "no sentinel residue across the stderr join: {}",
+            out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_sticky_silent_when_exit_trap_writes() {
+        // Review fix: the reading is the marker line UP TO ITS newline, so a
+        // command's own displaced-trap write (or any late writer) after the
+        // sentinel can neither pollute the directory nor fake a move.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "trap 'printf BYE' EXIT; pwd" }),
+            )
+            .await
+            .expect("bash runs");
+        assert!(!out.is_error, "the sticky command stays a success: {out:?}");
+        assert!(
+            !out.text.contains("Shell cwd was reset"),
+            "a displaced-trap write must not fabricate a reset: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("BYE"),
+            "the command's own trap output stays byte-faithful: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("__shadow_cwd"),
+            "no sentinel residue: {}",
+            out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_no_sentinel_residue_under_xtrace() {
+        // Review fix: every marker occurrence is harness-written noise (the
+        // nonce is unguessable to output), so xtrace copies of the trap line
+        // are stripped too — the model never sees sentinel bytes.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir(dir.join("sub")).expect("sub dir");
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "set -x; cd sub && pwd" }),
+            )
+            .await
+            .expect("bash runs");
+        assert!(!out.is_error, "the command stays a success: {out:?}");
+        let expected = format!("Shell cwd was reset to {}", dir.display());
+        assert!(
+            out.text.ends_with(&expected),
+            "the notice rides the xtrace run: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("__shadow_cwd"),
+            "xtrace copies of the marker are stripped: {}",
+            out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_cwd_notice_after_exit_command() {
+        // The trap-based sentinel survives a plain `exit`: a command that
+        // moved the shell and then exits still reports the reset (the old
+        // trailing-line sentinel never ran on this path).
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir(dir.join("sub")).expect("sub dir");
+        let registry = builtin_registry();
+        let bash = registry.get("bash").expect("bash registered");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let out = bash
+            .run(&ctx, serde_json::json!({ "command": "cd sub && exit" }))
+            .await
+            .expect("bash runs");
+        assert!(!out.is_error, "a plain exit stays a success: {out:?}");
+        let expected = format!("Shell cwd was reset to {}", dir.display());
+        assert!(
+            out.text.ends_with(&expected),
+            "the notice rides the exit path: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("__shadow_cwd"),
+            "no sentinel residue: {}",
+            out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shell_moved_resolves_symlink_alias_as_not_moved() {
+        // Review fix: the shell may report a logical $PWD that aliases the
+        // spawn directory through a symlink (an inherited PWD spelling,
+        // macOS /tmp) — the same inode under a different string is NOT a
+        // move, or every call in a symlink-launched session false-positives.
+        let (dir, _guard) = temp_dir();
+        let link = dir.join("alias-link");
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(
+            !super::shell_moved(Some(link.to_string_lossy().as_ref()), &dir),
+            "a symlink alias of the spawn directory is not a move"
+        );
+        assert!(
+            !super::shell_moved(Some(dir.to_string_lossy().as_ref()), &dir),
+            "the exact spawn directory is not a move (fast path)"
+        );
+        let (other, _other_guard) = temp_dir();
+        assert!(
+            super::shell_moved(Some(other.to_string_lossy().as_ref()), &dir),
+            "a genuinely different directory is a move"
+        );
+        assert!(!super::shell_moved(None, &dir), "no reading, no move");
+    }
+
+    #[test]
+    fn test_cwd_sentinel_nonce_unique_across_calls() {
+        // The sequence counter alone keeps consecutive calls distinct; the
+        // clock term keeps pre-call content from colliding.
+        assert_ne!(
+            super::cwd_sentinel_nonce(),
+            super::cwd_sentinel_nonce(),
+            "consecutive nonces never repeat"
         );
     }
 
@@ -9747,21 +10017,26 @@ mod tests {
             .await
             .expect("sandboxed bash runs");
         // REQ-SHADOW-036: the cwd sentinel rides the assembled input as the
-        // single trailing line — the prefix+command unit keeps its shape.
+        // FIRST line (the EXIT trap, lowest precedence) — the prefix and the
+        // command keep their shape and order after it.
         assert_eq!(sandbox.executed().len(), 1, "one sandboxed execution");
         let unit = &sandbox.executed()[0];
         assert!(
-            unit.starts_with("export X=1\nprintf hi\n"),
-            "the prefix and command must run as one sandboxed input, prefix first: {unit:?}"
+            unit.starts_with("trap 'printf \"%s%s\\n\" \"__shadow_cwd_"),
+            "the assembled input opens with the sentinel EXIT trap: {unit:?}"
+        );
+        assert!(
+            unit.contains("&2' EXIT\nexport X=1\nprintf hi"),
+            "the trap line is followed by the operator prefix then the verbatim command: {unit:?}"
         );
         assert_eq!(
             unit.matches('\n').count(),
             2,
-            "exactly three lines — prefix, command, sentinel; nothing else rides the boundary: {unit:?}"
+            "exactly three lines — trap, prefix, command; nothing else rides the boundary: {unit:?}"
         );
         assert!(
-            unit.contains("\nprintf '__shadow_cwd_") && unit.ends_with("__%s' \"$PWD\""),
-            "the trailing line is the cwd sentinel: {unit:?}"
+            unit.ends_with("printf hi"),
+            "the command stays the input's last line, bytes untouched: {unit:?}"
         );
     }
 

@@ -8956,7 +8956,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   测试:
     过滤: test_bash_cwd_no_message_when_sentinel_missing
     层级: 单元
-  假设 命令在 sentinel 之前终止（`exit`）
+  假设 命令以 `exec` 将 shell 替换（EXIT trap 不再运行；2026-10-10 评审修订：trap 化后 `exit` 不再降级而是照常告知）
   当 结果组装
   那么 无重置消息且无 sentinel 字节残留
 
@@ -8967,6 +8967,62 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 挂载 stub sandbox gate 且命令经同一组装点 wrap
   当 gate 返回含 sentinel 的输出
   那么 检测与消息与本地面一致（sentinel 剥离 + 消息追加）
+
+场景: 失败命令退出码保全
+  测试:
+    过滤: test_bash_exit_failure_stays_failure_with_sentinel
+    层级: 单元
+  假设 命令最后一条语句非零退出（非 exit 形式）
+  当 结果组装
+  那么 is_error 为真（sentinel trap 不改写命令退出状态）
+
+场景: 退出状态值保全
+  测试:
+    过滤: test_bash_exit_status_value_preserved
+    层级: 单元
+  假设 命令以 `exit 7` 终止
+  当 结果组装
+  那么 is_error 为真（EXIT trap 不改写命令自选的退出码）
+
+场景: exit 终止仍告知
+  测试:
+    过滤: test_bash_cwd_notice_after_exit_command
+    层级: 单元
+  假设 命令 cd 未驻留后以 exit 终止 shell
+  当 结果组装
+  那么 重置消息照常收尾（EXIT trap 先于退出运行）且 is_error 为假
+
+场景: stderr 输出不吞告知
+  测试:
+    过滤: test_bash_cwd_notice_survives_stderr_output
+    层级: 单元
+  假设 命令 cd 未驻留且向 stderr 写入
+  当 结果组装
+  那么 重置消息仍收尾、无 sentinel 残留且 is_error 反映命令真实成败
+
+场景: 驻留原地时 EXIT trap 输出不误报
+  测试:
+    过滤: test_bash_sticky_silent_when_exit_trap_writes
+    层级: 单元
+  假设 命令未移动 shell 且注册了无换行输出的 EXIT trap
+  当 结果组装
+  那么 无重置消息（读取以 sentinel 换行为界）且命令自身输出字节保真
+
+场景: 回显模式无 sentinel 残留
+  测试:
+    过滤: test_bash_no_sentinel_residue_under_xtrace
+    层级: 单元
+  假设 命令开启 shell xtrace（set -x）且 cd 未驻留
+  当 结果组装
+  那么 重置消息照常追加且 xtrace 回显的 sentinel 字节被剥净
+
+场景: symlink 别名不算移动
+  测试:
+    过滤: test_shell_moved_resolves_symlink_alias_as_not_moved
+    层级: 单元
+  假设 会话目录经 symlink 别名可达（逻辑 PWD 同 inode 异拼写）
+  当 移动判定执行
+  那么 别名目录不判为移动、真实异目录判为移动、无读取不判为移动
 
 <!-- 来源: REQ-SHADOW-036-CORE -->
 ### Rule: bash-cwd-reset-notice-event — tool_result 结构化 notice 事件面

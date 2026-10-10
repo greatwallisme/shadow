@@ -137,13 +137,16 @@ mod asset_face_tests {
 }
 
 #[cfg(test)]
-mod upload_dom_safety_tests {
-    /// REQ-SHADOW-036 (the tool-result notice row): the embedded `app.js`
-    /// consumes the structured `tool_result.notice` field (wire v29) — a
-    /// `cwd_reset` notice renders as its own timeline line inside the
-    /// notice guard, with the ok state on the head line. The asset is the
-    /// unit under test, so the assertions run against the same
-    /// `include_str!` source the server embeds.
+mod tool_result_notice_tests {
+    //! REQ-SHADOW-036 (the tool-result notice row): the embedded `app.js`
+    //! consumes the structured `tool_result.notice` field (wire v29) — a
+    //! `cwd_reset` notice renders as its own timeline line inside the
+    //! notice guard, with the ok state on the head line. The asset is the
+    //! unit under test, so the assertions run against the same
+    //! `include_str!` source the server embeds. (Review fix: these pins
+    //! used to sit in `upload_dom_safety_tests`, a module whose name has
+    //! nothing to do with them.)
+
     #[test]
     fn test_app_js_tool_result_notice_row() {
         let app_js = include_str!("../assets/app.js");
@@ -187,6 +190,30 @@ mod upload_dom_safety_tests {
         );
     }
 
+    #[test]
+    fn test_app_js_wording_tracks_protocol_display_text() {
+        // Review fix (wording single-source): the JS row builds
+        // "<prefix><dir>" and the protocol's display_text renders the same
+        // sentence — this pin keeps the JS literal and the protocol helper
+        // from drifting apart (the JS side cannot call the helper directly).
+        let notice = shadow_protocol::ToolResultNotice::CwdReset {
+            dir: "/tmp/proj".to_owned(),
+        };
+        assert_eq!(
+            notice.display_text(),
+            "Shell cwd was reset to /tmp/proj",
+            "the protocol wording pins the sentence the JS row builds"
+        );
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("\"Shell cwd was reset to \""),
+            "the JS row prefix matches the protocol wording's leading text"
+        );
+    }
+}
+
+#[cfg(test)]
+mod upload_dom_safety_tests {
     /// Contract 181 revision (upload-control DOM safety): the embedded
     /// `app.js` inspects file MIME types through the `regex.test(...)` call
     /// form — a regex literal directly applied as a function is a runtime

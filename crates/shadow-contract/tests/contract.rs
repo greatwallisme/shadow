@@ -630,7 +630,7 @@ fn test_session_version6_registration_and_roundtrip() {
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
         29,
-        "changelog latest session version is the literal 28"
+        "changelog latest session version is the literal 29"
     );
     for kind in versioned_kinds() {
         let event = shadow_protocol::Event {
@@ -955,7 +955,7 @@ fn test_upstream_excluded_area_reported_ignored() {
 fn test_wire_v27_migration_and_probe() {
     // Contract 227: the v27 additive step is registered (identity on the
     // header) and names the lua_run_report kind; the changelog's session
-    // surface rides to 28; a synthetic v30 header is refused with
+    // surface rides to 29; a synthetic v30 header is refused with
     // UnknownVersion.
     assert_eq!(CURRENT_SESSION_VERSION, 29);
     let migrations = shadow_contract::migration::session_migrations();

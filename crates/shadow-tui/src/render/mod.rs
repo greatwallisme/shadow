@@ -662,15 +662,15 @@ impl ToolResultView {
         }
     }
 
-    /// The rendered cwd-reset notice row (REQ-SHADOW-036), when the event
-    /// carried one. Non-exhaustive on purpose: a new notice kind fails to
-    /// compile here until its row rendering is declared.
+    /// The rendered notice row (REQ-SHADOW-036), when the event carried one.
+    /// The wording is single-sourced in the protocol type's `display_text` —
+    /// this layer casts no literals of its own. Non-exhaustive on purpose: a
+    /// new notice kind fails to compile here until its row rendering is
+    /// declared.
     fn notice_text(&self) -> Option<String> {
         self.notice
             .as_ref()
-            .map(|shadow_protocol::ToolResultNotice::CwdReset { dir }| {
-                format!("Shell cwd was reset to {dir}")
-            })
+            .map(shadow_protocol::ToolResultNotice::display_text)
     }
 
     /// The collapsed-tier result rows (contract 151): diff preview wins,
@@ -679,49 +679,69 @@ impl ToolResultView {
     /// text tiering — the collapsed row is the count line, never the raw
     /// "edited ..." model text. A structured notice (REQ-SHADOW-036) always
     /// closes the row set exactly once — including the summary-only and
-    /// Spilled tiers the plain text tiers would hide — with the textual
-    /// twin (the inline tail line) deduped away.
+    /// Spilled tiers the plain text tiers would hide. The textual twin (the
+    /// inline tail line the core appended for the MODEL) is precisely
+    /// stripped first — only the exact trailing twin line, never a body
+    /// line that merely repeats the wording (review fix: the former
+    /// row-equality dedupe swallowed legitimate output).
     #[must_use]
     pub fn tier_rows(&self) -> Vec<String> {
-        let mut rows: Vec<String> = if let Some(diff) = &self.diff {
-            diff.iter().map(|line| line.text.clone()).collect()
-        } else if let Some(spill) = &self.spilled {
-            vec![spill.clone()]
-        } else if let Some(counts) = edit_write_count_summary(&self.full_text) {
-            vec![counts]
-        } else {
-            let lines: Vec<&str> = self.full_text.lines().collect();
-            match lines.len() {
-                0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
-                5..=32 => {
-                    const EDGE: usize = 4;
-                    // A trailing newline drops out of `lines()`: a 5..=32-line
-                    // body whose last line is empty lands here with exactly
-                    // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
-                    // (the PTY ask-dialog flake). Clamp: the elision row then
-                    // reports zero hidden lines — but a zero-hidden elision row
-                    // is noise (contract 177 field finding: `… (+0 行)` rendered
-                    // between blank edge rows), so the tier renders the whole
-                    // body instead: EDGE*2 rows fit the 5..=32 contract shape.
-                    let hidden = lines.len().saturating_sub(EDGE * 2);
-                    if hidden == 0 {
-                        lines.iter().map(|line| (*line).to_owned()).collect()
-                    } else {
-                        let mut rows: Vec<String> =
-                            lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
-                        rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
-                        rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
-                        rows
-                    }
-                }
-                _ => vec![self.summary.clone()],
-            }
+        let notice = self.notice_text();
+        let body: &str = match notice
+            .as_ref()
+            .and_then(|text| self.full_text.strip_suffix(text.as_str()))
+        {
+            // The twin rides the tail as "\n{notice}"; drop that exact suffix.
+            Some(head) => head.strip_suffix('\n').unwrap_or(head),
+            None => self.full_text.as_str(),
         };
-        if let Some(text) = self.notice_text() {
-            rows.retain(|row| row.trim_end() != text);
+        let mut rows = self.base_tier_rows(body);
+        if let Some(text) = notice {
             rows.push(text);
         }
         rows
+    }
+
+    /// The contract-151 tier ladder over a result body (diff preview, spill
+    /// summary, count summary, volume tiers), without the notice row —
+    /// extracted so `tier_rows` can strip the textual twin and close with
+    /// the structured notice without re-nesting the ladder (review fix).
+    fn base_tier_rows(&self, body: &str) -> Vec<String> {
+        if let Some(diff) = &self.diff {
+            return diff.iter().map(|line| line.text.clone()).collect();
+        }
+        if let Some(spill) = &self.spilled {
+            return vec![spill.clone()];
+        }
+        if let Some(counts) = edit_write_count_summary(body) {
+            return vec![counts];
+        }
+        let lines: Vec<&str> = body.lines().collect();
+        match lines.len() {
+            0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
+            5..=32 => {
+                const EDGE: usize = 4;
+                // A trailing newline drops out of `lines()`: a 5..=32-line
+                // body whose last line is empty lands here with exactly
+                // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
+                // (the PTY ask-dialog flake). Clamp: the elision row then
+                // reports zero hidden lines — but a zero-hidden elision row
+                // is noise (contract 177 field finding: `… (+0 行)` rendered
+                // between blank edge rows), so the tier renders the whole
+                // body instead: EDGE*2 rows fit the 5..=32 contract shape.
+                let hidden = lines.len().saturating_sub(EDGE * 2);
+                if hidden == 0 {
+                    lines.iter().map(|line| (*line).to_owned()).collect()
+                } else {
+                    let mut rows: Vec<String> =
+                        lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
+                    rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
+                    rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
+                    rows
+                }
+            }
+            _ => vec![self.summary.clone()],
+        }
     }
 }
 
@@ -6782,8 +6802,11 @@ mod tier_underflow_regression {
             rows, expected,
             "the notice closes the summary-only tier exactly once"
         );
-        // The 5..=32 head/tail tier exercises the textual-twin dedupe: the
-        // twin rides the inline tail, so the tier must not show it twice.
+        // The 5..=32 head/tail tier exercises the precise twin strip (review
+        // fix): the twin is removed from the body BEFORE tiering, so the
+        // tiers count the 9 real lines only (hidden=1, tail edge = 6..9) and
+        // the structured notice closes the set once — it is never counted as
+        // body volume the way the old row-equality dedupe implied.
         let body: Vec<String> = (1..=9).map(|i| format!("line {i}")).collect();
         let text = format!("{}\n{twin}", body.join("\n"));
         let view = ToolResultView::from_reference(
@@ -6800,13 +6823,46 @@ mod tier_underflow_regression {
             "line 2".to_owned(),
             "line 3".to_owned(),
             "line 4".to_owned(),
-            "… (+2 行)".to_owned(),
+            "… (+1 行)".to_owned(),
+            "line 6".to_owned(),
             "line 7".to_owned(),
             "line 8".to_owned(),
             "line 9".to_owned(),
             twin.clone(),
         ];
-        assert_eq!(rows, expected, "twin deduped, notice appended once");
+        assert_eq!(
+            rows, expected,
+            "twin stripped before tiering, notice appended once"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_notice_dedupe_keeps_body_line_repeating_wording() {
+        // Review fix: the twin dedupe is a precise TAIL strip, not a
+        // row-equality sweep — a body line that genuinely reads like the
+        // notice (e.g. `grep "Shell cwd was reset" docs/`) stays in the
+        // row set, and the structured notice still closes it exactly once.
+        let cwd = "/tmp/proj";
+        let twin = format!("Shell cwd was reset to {cwd}");
+        let text = format!("found:\n{twin}\ntail line\n{twin}");
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(text),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: cwd.to_owned(),
+            }),
+        );
+        assert_eq!(
+            view.tier_rows(),
+            vec![
+                "found:".to_owned(),
+                twin.clone(),
+                "tail line".to_owned(),
+                twin.clone(),
+            ],
+            "only the trailing twin is replaced by the notice row"
+        );
     }
 
     #[test]

@@ -786,7 +786,6 @@ async fn test_payload_budget_still_caps_1000() {
         .iter()
         .filter_map(|e| match &e.kind {
             EventKind::ToolResult {
-                notice: None,
                 reference: shadow_protocol::ToolResultRef::Inline(text),
                 ..
             } => Some(text.chars().count()),
@@ -902,7 +901,6 @@ async fn test_payload_exhaustion_keeps_arguments_full() {
         .iter()
         .filter_map(|e| match &e.kind {
             EventKind::ToolResult {
-                notice: None,
                 reference: shadow_protocol::ToolResultRef::Inline(text),
                 ..
             } => Some(text.chars().count()),
@@ -960,7 +958,6 @@ fn test_text_survives_payload_exhaustion() {
     );
     let payload_len = match &result.kind {
         EventKind::ToolResult {
-            notice: None,
             reference: shadow_protocol::ToolResultRef::Inline(text),
             ..
         } => text.chars().count(),
@@ -1216,7 +1213,7 @@ async fn test_tool_only_turn_final_survives_independent_budget() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(&e.kind, EventKind::ToolResult { notice: None, .. })),
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { .. })),
         "the tool executions surface as ToolResult events"
     );
 }
@@ -1279,7 +1276,6 @@ async fn test_tool_only_turn_result_budget_applies() {
         .iter()
         .filter_map(|e| match &e.kind {
             EventKind::ToolResult {
-                notice: None,
                 reference: shadow_protocol::ToolResultRef::Inline(text),
                 ..
             } => Some(crate::compaction::estimate_tokens(text)),
@@ -1554,7 +1550,6 @@ async fn test_combined_parent_visible_within_cap() {
                 text += crate::compaction::estimate_tokens(delta);
             }
             EventKind::ToolResult {
-                notice: None,
                 reference: shadow_protocol::ToolResultRef::Inline(delta),
                 ..
             } => payload += crate::compaction::estimate_tokens(delta),
@@ -4841,7 +4836,7 @@ async fn test_subagent_panic_isolated() {
     assert!(
         events.iter().any(|e| matches!(
             &e.kind,
-            EventKind::ToolResult { notice: None,
+            EventKind::ToolResult {
                 ok: false,
                 reference: shadow_protocol::ToolResultRef::Inline(text),
                 ..
@@ -5597,14 +5592,9 @@ async fn test_internal_timeout_harvests_partial_events() {
         "the failure is the child loop's internal timeout, got {error}"
     );
     assert!(
-        records.iter().any(|e| matches!(
-            &e.kind,
-            EventKind::ToolResult {
-                notice: None,
-                ok: true,
-                ..
-            }
-        )),
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { ok: true, .. })),
         "the completed tool round's result is harvested: {records:?}"
     );
     assert!(
@@ -5794,14 +5784,9 @@ async fn test_generic_error_harvests_partial_events() {
         "the provider error surfaces in the failure, got {error}"
     );
     assert!(
-        records.iter().any(|e| matches!(
-            &e.kind,
-            EventKind::ToolResult {
-                notice: None,
-                ok: true,
-                ..
-            }
-        )),
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { ok: true, .. })),
         "the completed tool round is harvested: {records:?}"
     );
     let usage = records
@@ -6323,7 +6308,7 @@ async fn test_parent_cache_stable_under_fanout() {
         assert!(
             events.iter().any(|e| matches!(
                 &e.kind,
-                EventKind::ToolResult { notice: None,  call_id: cid, ok: true, .. } if cid == call_id
+                EventKind::ToolResult { call_id: cid, ok: true, .. } if cid == call_id
             )),
             "the child result for {call_id} surfaces as a tool result: {events:?}"
         );
