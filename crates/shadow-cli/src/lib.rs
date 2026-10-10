@@ -827,8 +827,9 @@ pub(crate) fn run_gc_pass(
     // entry can never delete anything, so it skips the scan entirely
     // (2026-10-03 review F-11).
     let mut blobs = shadow_core::filehistory::SweepReport::default();
-    if engine.has_sweep_candidates() {
-        let mark = store.checkpoint_referenced_hashes(&skip, engine.oldest_blob_mtime());
+    let gate = engine.sweep_gate();
+    if gate.has_candidates {
+        let mark = store.checkpoint_referenced_hashes(&skip, gate.oldest_mtime);
         blobs = engine.sweep(
             &mark,
             now,

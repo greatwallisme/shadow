@@ -49,6 +49,17 @@ pub struct SweepReport {
     pub residue_removed: usize,
 }
 
+/// The one-listing sweep gate (the gc face's pre-scan): whether the pool
+/// holds any blob-shaped entry and the oldest blob mtime in the same walk.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SweepGate {
+    /// At least one blob-shaped pool entry exists.
+    pub has_candidates: bool,
+    /// The oldest blob mtime — the FH-6 scan floor; `None` exactly when
+    /// `has_candidates` is false.
+    pub oldest_mtime: Option<std::time::SystemTime>,
+}
+
 /// Records one sweep outcome into `report` (2026-10-03 review F-12: the
 /// delete-and-report bookkeeping has exactly this one implementation across
 /// both phases). Dry-run pushes the candidate and reports it as gone;
@@ -77,29 +88,25 @@ fn record_removal(
 }
 
 impl FileHistory {
-    /// The oldest blob mtime in the project pool — the FH-6 scan floor
-    /// (2026-10-05 批3c修订): sessions written before it cannot reference
-    /// any blob. `None` when the pool holds no blob-shaped entry.
+    /// One-listing answer to the gc face's two gate questions: whether the
+    /// project pool holds any blob-shaped entry (the cheap gate that skips
+    /// the mark build for pools with nothing to sweep, 2026-10-03 review
+    /// F-11) and the oldest blob mtime — the FH-6 scan floor (2026-10-05
+    /// 批3c修订): sessions written before it cannot reference any blob. A
+    /// single pool walk serves both, where the gc face used to pay two.
     #[must_use]
-    pub fn oldest_blob_mtime(&self) -> Option<std::time::SystemTime> {
-        self.fs
-            .list_pool(&self.root)
-            .iter()
-            .filter(|entry| is_blob_name(&entry.name))
-            .map(|entry| entry.mtime)
-            .min()
-    }
-
-    /// True when the project pool holds at least one blob-shaped entry —
-    /// the cheap gate that lets the gc face skip the mark build (a full
-    /// session scan) for pools with nothing to sweep (2026-10-03 review
-    /// F-11).
-    #[must_use]
-    pub fn has_sweep_candidates(&self) -> bool {
-        self.fs
-            .list_pool(&self.root)
-            .iter()
-            .any(|entry| is_blob_name(&entry.name))
+    pub fn sweep_gate(&self) -> SweepGate {
+        let mut gate = SweepGate::default();
+        for entry in self.fs.list_pool(&self.root) {
+            if is_blob_name(&entry.name) {
+                gate.has_candidates = true;
+                gate.oldest_mtime = Some(match gate.oldest_mtime {
+                    Some(oldest) => oldest.min(entry.mtime),
+                    None => entry.mtime,
+                });
+            }
+        }
+        gate
     }
 
     /// Sweeps the project pool (contract 193 cleanup): pool entries outside

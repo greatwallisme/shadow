@@ -107,11 +107,15 @@ pub fn read_run_log(
 }
 
 /// Writes the optional header line plus the batch's event lines in ONE
-/// append, assigning `start_seq + i` to each event, and fsyncs. Any I/O
-/// failure — including a post-write sync failure — surfaces as `Err` for
-/// the caller's best-effort handling; the count cache is then left stale
-/// on purpose, so the next append re-counts from the file and the child
-/// seq stays dense against whatever actually landed.
+/// append, assigning `start_seq + i` to each event. Deliberately NO fsync:
+/// the child run log is a best-effort diagnostics face (the session JSONL
+/// is the authoritative record), and a per-batch sync is a per-child
+/// syscall tax a fan-out batch cannot amortize — a crash loses at most the
+/// current in-flight batch of log lines, never parent data. Any I/O
+/// failure surfaces as `Err` for the caller's best-effort handling; the
+/// count cache is then left stale on purpose, so the next append re-counts
+/// from the file and the child seq stays dense against whatever actually
+/// landed.
 pub(crate) fn write_batch(
     path: &Path,
     header: Option<&SubagentLogHeader>,
@@ -142,10 +146,6 @@ pub(crate) fn write_batch(
             path: path.to_path_buf(),
             source,
         })?;
-    file.sync_all().map_err(|source| SessionError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
     Ok(())
 }
 

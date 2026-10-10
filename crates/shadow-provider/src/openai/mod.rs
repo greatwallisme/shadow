@@ -364,12 +364,15 @@ impl OpenAIProvider {
     }
 
     /// Sends one request and maps the HTTP status to a provider error.
+    /// Takes the PREBUILT request body — the body is fixed across retry
+    /// attempts (the contract 191 dispatch-cycle note), so the caller
+    /// serializes the whole message history once instead of per attempt.
     /// `retry_after_slot` receives a parsed `Retry-After` directive when the
     /// response carries one (contract 216): the caller's retry loop honors
     /// it for the next attempt instead of the exponential ladder.
     async fn attempt_once(
         &self,
-        request: &ChatRequest,
+        body: &Value,
         retry_after_slot: &mut Option<Duration>,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self
@@ -388,7 +391,7 @@ impl OpenAIProvider {
             .client
             .post(&url)
             .bearer_auth(key.expose())
-            .json(&self.build_body(request))
+            .json(body)
             .send()
             .await
             .map_err(ProviderError::Network)?;
@@ -463,13 +466,15 @@ impl Provider for OpenAIProvider {
             // replaces the ladder for that one retry (contract 216).
             let mut retry_after: Option<Duration> = None;
             // Contract 191: one redacted request summary per dispatch cycle
-            // (the body is fixed across retry attempts).
+            // (the body is fixed across retry attempts) — build it once
+            // instead of re-serializing the message history per attempt.
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
+            let body = self.build_body(&request);
             loop {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
                 }
-                match self.attempt_once(&request, &mut retry_after).await {
+                match self.attempt_once(&body, &mut retry_after).await {
                     Ok(resp) => {
                         self.record_success();
                         let bytes = resp.bytes_stream();

@@ -36,7 +36,7 @@
 //! the child's tool table.
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,10 +206,29 @@ pub struct MemoryLayerAssembly {
 /// spending an `ls` round.
 #[must_use]
 pub fn manifest(store: &MemoryStore) -> String {
+    manifest_of(&store.topic_files())
+}
+
+/// The manifest body for an ALREADY-LISTED topic set (the recall path
+/// lists once and threads the set through gate → manifest → selection
+/// instead of re-walking the store directory per face).
+fn manifest_of(topics: &[PathBuf]) -> String {
     let mut lines = Vec::new();
-    for path in store.topic_files() {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
+    for path in topics {
+        // Frontmatter lives in the file head, so a bounded probe usually
+        // settles the entry without pulling the whole body into memory. A
+        // probe without a closed frontmatter block (huge frontmatter, a
+        // multi-byte char split at the boundary, any I/O or encoding
+        // failure) falls back to the whole-file read — the exact
+        // historical behavior — so the output is byte-identical either way.
+        let content = match read_head(path, MEMORY_MANIFEST_PROBE_BYTES) {
+            Some(head) if shadow_frontmatter::split(&head).is_some() => head,
+            _ => {
+                let Ok(full) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                full
+            }
         };
         if let Some((frontmatter, _)) = shadow_frontmatter::split(&content) {
             // The manifest rides the extraction fork's prompt: same
@@ -218,12 +237,27 @@ pub fn manifest(store: &MemoryStore) -> String {
             // neutralized together with its content.
             lines.push(sanitize_memory_text(&format!(
                 "--- {} ---\n{}",
-                file_stem(&path),
+                file_stem(path),
                 frontmatter
             )));
         }
     }
     lines.join("\n")
+}
+
+/// The head probe bound for the manifest's frontmatter-only read: a topic
+/// file's frontmatter is a few lines, so 8 KiB settles every real entry
+/// without pulling the body in.
+const MEMORY_MANIFEST_PROBE_BYTES: u64 = 8 * 1024;
+
+/// Reads at most `max` bytes of `path` as UTF-8; `None` on any I/O or
+/// encoding failure (the caller falls back to the whole-file read whose
+/// error handling is the historical behavior).
+fn read_head(path: &Path, max: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// The file stem of a topic path (`memory/user-role.md` -> `user-role`).
@@ -2345,7 +2379,11 @@ impl MemoryRecaller {
         if !user_prompt.trim().contains(' ') {
             return None;
         }
-        if self.store.topic_files().is_empty() {
+        // One listing serves the whole prefetch: the gate, the manifest
+        // and the selection resolution all walk the same topic set, so it
+        // is read once here and threaded through.
+        let topics = self.store.topic_files();
+        if topics.is_empty() {
             return None;
         }
         // The session-cap gate rides the spawn decision (CC pre-spawn form):
@@ -2358,7 +2396,6 @@ impl MemoryRecaller {
         let provider = Arc::clone(&self.provider);
         let registry = Arc::clone(&self.registry);
         let prompt = user_prompt.to_owned();
-        let store = self.store.clone();
         // MEM-N4 (contract 160 批3b修订, user verdict = inherit): the
         // selector's read family is confined by the SAME parent-wrapped
         // sandbox the extractor/dream children get — a sandboxed session
@@ -2370,7 +2407,7 @@ impl MemoryRecaller {
         let facts = self.facts.clone();
         Some(RecallPrefetch {
             handle: tokio::spawn(async move {
-                run_recall_selector(provider, registry, &prompt, &store, facts).await
+                run_recall_selector(provider, registry, &prompt, facts, topics).await
             }),
         })
     }
@@ -2686,8 +2723,8 @@ async fn run_recall_selector(
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
     query: &str,
-    store: &MemoryStore,
     facts: ExtractionFacts,
+    topics: Vec<PathBuf>,
 ) -> RecallSelection {
     let child_registry = ToolRegistry::new();
     for name in ["read", "grep", "glob"] {
@@ -2714,7 +2751,7 @@ async fn run_recall_selector(
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.timeout = timeout;
     context.sandbox = sandbox;
-    let manifest = manifest(store);
+    let manifest = manifest_of(&topics);
     if manifest.is_empty() {
         return RecallSelection::default();
     }
@@ -2754,11 +2791,11 @@ async fn run_recall_selector(
         }
     }
     // Resolve the reply lines back to listed stems against the LEGAL stem
-    // set: exact whole-line membership first, a single normalization pass
-    // second — substring matching would resolve auth-cache into auth as
-    // well (review finding 10), while a formatted reply must not silently
+    // set (the SAME listing the gate and the manifest used): exact
+    // whole-line membership first, a single normalization pass second —
+    // substring matching would resolve auth-cache into auth as well
+    // (review finding 10), while a formatted reply must not silently
     // select nothing (review finding 11).
-    let topics = store.topic_files();
     let valid: std::collections::BTreeSet<String> =
         topics.iter().map(|path| file_stem(path)).collect();
     let mut listed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2781,15 +2818,15 @@ async fn run_recall_selector(
     // when its file is a parseable store topic (never an arbitrary path the
     // reply invented).
     let mut selected = Vec::new();
-    for path in topics {
-        let stem = file_stem(&path);
+    for path in &topics {
+        let stem = file_stem(path);
         if !listed.contains(&stem) {
             continue;
         }
         if selected.iter().any(|c: &RecallCandidate| c.stem == stem) {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(content) = std::fs::read_to_string(path) {
             selected.push(RecallCandidate {
                 stem,
                 body: content,

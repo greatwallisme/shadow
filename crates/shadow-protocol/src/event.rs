@@ -1661,6 +1661,21 @@ impl ToolResultRef {
 ///   projection idempotent.
 #[must_use]
 pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
+    consolidate_deltas_owned(events.to_vec())
+}
+
+/// The owned form of [`consolidate_deltas`] — this body is the single merge
+/// source; the borrowed form is a thin `to_vec` convenience for callers that
+/// only hold a slice. The persistence boundary holds the batch by value, so
+/// the owned form moves every non-delta event and every run head into the
+/// projection instead of cloning them; the merge semantics are identical to
+/// the borrowed form's documented contract, event for event.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the reasoning and text arms are symmetric halves of one merge state machine; splitting either into helpers would scatter the cut/continuation rules the whole-block projection lives on"
+)]
+pub fn consolidate_deltas_owned(events: Vec<Event>) -> Vec<Event> {
     #[derive(Clone, Copy)]
     enum Pending {
         Reasoning,
@@ -1672,12 +1687,21 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
             tail: u32,
         },
     }
+    /// The open run's FIRST event envelope. The merged block reports the
+    /// head's identity fields; the head event's own delta kind is rebuilt
+    /// at flush from `Pending`, so the envelope carries only what survives.
+    struct HeadEnvelope {
+        seq: u64,
+        ts: DateTime<Utc>,
+        turn_id: String,
+        origin: Option<EventOrigin>,
+    }
     /// Flushes the open run (if any) into `out` as one whole-block event.
     /// Runs whose joined text is empty emit nothing. A text run reports the
     /// FIRST fragment's index: the envelope tuple carries (run head index,
     /// tail index) so continuation compares the tail while the block keeps
     /// the head.
-    fn flush(out: &mut Vec<Event>, pending: &mut Option<(Pending, Event, String)>) {
+    fn flush(out: &mut Vec<Event>, pending: &mut Option<(Pending, HeadEnvelope, String)>) {
         if let Some((kind, head, text)) = pending.take()
             && !text.is_empty()
         {
@@ -1697,9 +1721,16 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
     // The open run's accumulation state: its kind (+ branch index for
     // text), its first event's envelope (ts / turn_id), and the joined
     // text. `None` means no run is open.
-    let mut pending: Option<(Pending, Event, String)> = None;
+    let mut pending: Option<(Pending, HeadEnvelope, String)> = None;
     for event in events {
-        match &event.kind {
+        let Event {
+            seq,
+            ts,
+            turn_id,
+            kind,
+            origin,
+        } = event;
+        match kind {
             EventKind::ReasoningDelta { text } => {
                 // Append to the open run when it continues; otherwise
                 // flush the (cut) run and open this delta as the new
@@ -1710,18 +1741,27 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 let open = if matches!(pending, Some((Pending::Reasoning, _, _)))
                     && pending
                         .as_ref()
-                        .is_some_and(|(_, head, _)| head.turn_id == event.turn_id)
+                        .is_some_and(|(_, head, _)| head.turn_id == turn_id)
                 {
                     pending.take()
                 } else {
                     None
                 };
                 if let Some((kind, head, mut joined)) = open {
-                    joined.push_str(text);
+                    joined.push_str(&text);
                     pending = Some((kind, head, joined));
                 } else {
                     flush(&mut out, &mut pending);
-                    pending = Some((Pending::Reasoning, event.clone(), text.clone()));
+                    pending = Some((
+                        Pending::Reasoning,
+                        HeadEnvelope {
+                            seq,
+                            ts,
+                            turn_id,
+                            origin,
+                        },
+                        text,
+                    ));
                 }
             }
             EventKind::TextDelta { index, text } => {
@@ -1740,41 +1780,52 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 // TAIL for indices, the HEAD for identity (turn_id is
                 // immutable within a source). The merged event still
                 // reports the run's FIRST index.
-                let open = if let Some((Pending::Text { tail, .. }, ref head, _)) = pending
-                    && head.turn_id == event.turn_id
-                    && (tail == *index || tail.checked_add(1) == Some(*index))
+                let open = if let Some((Pending::Text { tail, .. }, head, _)) = pending.as_ref()
+                    && head.turn_id == turn_id
+                    && (*tail == index || tail.checked_add(1) == Some(index))
                 {
                     pending.take()
                 } else {
                     None
                 };
-                if let Some((Pending::Text { head: first, .. }, head_event, mut joined)) = open {
-                    joined.push_str(text);
+                if let Some((Pending::Text { head: first, .. }, head, mut joined)) = open {
+                    joined.push_str(&text);
                     // Advance only the tail; the run's first index and the
                     // head envelope survive for the flush.
                     pending = Some((
                         Pending::Text {
                             head: first,
-                            tail: *index,
+                            tail: index,
                         },
-                        head_event,
+                        head,
                         joined,
                     ));
                 } else {
                     flush(&mut out, &mut pending);
                     pending = Some((
                         Pending::Text {
-                            head: *index,
-                            tail: *index,
+                            head: index,
+                            tail: index,
                         },
-                        event.clone(),
-                        text.clone(),
+                        HeadEnvelope {
+                            seq,
+                            ts,
+                            turn_id,
+                            origin,
+                        },
+                        text,
                     ));
                 }
             }
-            _ => {
+            kind => {
                 flush(&mut out, &mut pending);
-                out.push(event.clone());
+                out.push(Event {
+                    seq,
+                    ts,
+                    turn_id,
+                    kind,
+                    origin,
+                });
             }
         }
     }
@@ -1811,7 +1862,17 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
 /// The function is idempotent for a fixed `header_version`.
 #[must_use]
 pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> Vec<Event> {
-    let merged = consolidate_deltas(events);
+    consolidate_deltas_for_version_owned(events.to_vec(), header_version)
+}
+
+/// The owned form of [`consolidate_deltas_for_version`] — the same
+/// relationship to its borrowed form as [`consolidate_deltas_owned`] has to
+/// [`consolidate_deltas`]: the session store owns the batch, so the
+/// projection runs on the moved vec with zero per-event clones. Output is
+/// identical to the borrowed form for a fixed `header_version`.
+#[must_use]
+pub fn consolidate_deltas_for_version_owned(events: Vec<Event>, header_version: u32) -> Vec<Event> {
+    let merged = consolidate_deltas_owned(events);
     let whole_block_version = EventKind::ReasoningText {
         text: String::new(),
     }

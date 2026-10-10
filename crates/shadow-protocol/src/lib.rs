@@ -34,7 +34,8 @@ pub use event::{
     POST_CAP_GRACE, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
     TaskSnapshot, ToolResultNotice, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
     UserImagePart, abandoned_stream_indices, consolidate_deltas, consolidate_deltas_for_version,
-    retained_streamed_text, subagent_record_key,
+    consolidate_deltas_for_version_owned, consolidate_deltas_owned, retained_streamed_text,
+    subagent_record_key,
 };
 pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
 pub use gitprobe::git_repository_root;

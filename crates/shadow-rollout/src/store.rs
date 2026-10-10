@@ -1171,8 +1171,10 @@ impl SessionStore {
             path: path.clone(),
             source,
         })?;
-        let consolidated =
-            shadow_protocol::consolidate_deltas_for_version(&summary, Self::header_version(&path)?);
+        let consolidated = shadow_protocol::consolidate_deltas_for_version_owned(
+            summary,
+            Self::header_version(&path)?,
+        );
         ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -1437,8 +1439,18 @@ impl SessionStore {
         if owned.is_empty() {
             return Ok(());
         }
+        // The exact dedup cursor rides the count cache below: the (ts,
+        // source seq) of the LAST SOURCE event in this batch (emit order is
+        // monotone, so owned's last element carries the max pair), not the
+        // consolidated head ts the file's last line shows. Read before the
+        // projection moves the batch; the cache insert itself still waits
+        // for a successful write.
+        let cursor = owned
+            .last()
+            .map(|event| (event.ts, event.seq))
+            .expect("owned is non-empty past the early return");
         let consolidated =
-            shadow_protocol::consolidate_deltas_for_version(&owned, CURRENT_SESSION_VERSION);
+            shadow_protocol::consolidate_deltas_for_version_owned(owned, CURRENT_SESSION_VERSION);
         let header = fresh.then(|| {
             let first = group.first().expect("divert groups are non-empty");
             let origin = first
@@ -1463,14 +1475,6 @@ impl SessionStore {
             len: 0,
         });
         if let Ok(mut counts) = self.counts.write() {
-            // The exact dedup cursor rides the count cache: the (ts, source
-            // seq) of the LAST SOURCE event in this batch (emit order is
-            // monotone, so owned's last element carries the max pair), not
-            // the consolidated head ts the file's last line shows.
-            let cursor = owned
-                .last()
-                .map(|event| (event.ts, event.seq))
-                .expect("owned is non-empty past the early return");
             counts.insert(
                 Self::child_log_count_key(session_id, subagent_id),
                 (count + consolidated.len() as u64, stamp, Some(cursor)),

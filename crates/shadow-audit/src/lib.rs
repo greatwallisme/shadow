@@ -14,7 +14,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 
 use serde_json::Value;
 use shadow_protocol::{Event, EventKind};
@@ -104,10 +106,7 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             tool_name,
             arguments,
             ..
-        } => truncate_tool_summary(format!(
-            "tool_call {tool_name}: {}",
-            sanitize_value(arguments)
-        )),
+        } => tool_call_summary(tool_name, arguments),
         EventKind::ToolResult { call_id, ok, .. } => {
             format!("tool_result {call_id} ok={ok}")
         }
@@ -365,6 +364,99 @@ fn truncate_tool_summary(summary: String) -> String {
     cut
 }
 
+/// Byte cap for the capped serialization arm of [`tool_call_summary`]: the
+/// summary cut keeps `MAX_TOOL_SUMMARY_CHARS` chars, and a char costs at
+/// most 4 UTF-8 bytes, so retaining `4 * cap + 4` bytes always holds the
+/// whole cut region (the first 8192 chars never exceed 32768 bytes) plus
+/// slack for a trailing partial char.
+const TOOL_SUMMARY_SERIALIZED_CAP: usize = MAX_TOOL_SUMMARY_CHARS * 4 + 4;
+
+/// Builds one ToolCall audit summary with a size gate ahead of the full
+/// format (the N-3 cap follow-up). For a within-cap arguments tree the
+/// sanitize-and-format path is bounded anyway; for an over-cap tree the
+/// sanitized value is serialized straight into a byte-capped sink, so the
+/// intermediate never materializes a summary string proportional to the
+/// arguments. Both arms end at the same [`truncate_tool_summary`] cut, so
+/// the emitted summary is byte-identical to the ungated form — including
+/// the shrink case where sanitization collapses a huge payload below the
+/// cap (a giant secret value becomes `<redacted>`): that summary stays
+/// whole. The gate never skips sanitization — the audit red line requires
+/// `<redacted>` on disk, so the capped arm serializes the SANITIZED value
+/// and the retained prefix cannot leak a secret.
+fn tool_call_summary(tool_name: &str, arguments: &Value) -> String {
+    if json_byte_len(arguments) <= MAX_TOOL_SUMMARY_CHARS {
+        return truncate_tool_summary(format!(
+            "tool_call {tool_name}: {}",
+            sanitize_value(arguments)
+        ));
+    }
+    let mut sink = CappedSink::new(TOOL_SUMMARY_SERIALIZED_CAP);
+    // Serializing a `serde_json::Value` is infallible; the only error
+    // source is the sink itself, which never fails by construction.
+    let _unused = serde_json::to_writer(&mut sink, &sanitize_value(arguments));
+    truncate_tool_summary(format!("tool_call {tool_name}: {}", sink.into_string()))
+}
+
+/// Counts the compact JSON byte length of `value` without materializing
+/// the string — the gate must not pay the allocation it exists to avoid.
+fn json_byte_len(value: &Value) -> usize {
+    struct CountingSink(usize);
+    impl std::io::Write for CountingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = CountingSink(0);
+    let _unused = serde_json::to_writer(&mut sink, value);
+    sink.0
+}
+
+/// A `std::io::Write` sink that retains at most `cap` bytes and silently
+/// discards the rest. [`Self::into_string`] drops a partial trailing char
+/// (the cap can split a multi-byte sequence) so the result is valid UTF-8.
+struct CappedSink {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedSink {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut buf = self.buf;
+        // serde_json output of valid UTF-8 strings is valid UTF-8 end to
+        // end; the only invalidity possible here is the partial trailing
+        // char the cap split, so one truncate to the valid prefix always
+        // converges. The lossy fallback is unreachable defense in depth.
+        while let Err(error) = std::str::from_utf8(&buf) {
+            buf.truncate(error.valid_up_to());
+        }
+        String::from_utf8(buf)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
+}
+
+impl std::io::Write for CappedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.cap.saturating_sub(self.buf.len());
+        let retain = buf.len().min(remaining);
+        self.buf.extend_from_slice(&buf[..retain]);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The sensitive keys as lowercase strings, longest first (a longer key must
 /// win so `api_key` is matched before `key`, and a replaced marker is never
 /// re-scanned inside an already-matched key).
@@ -381,6 +473,22 @@ fn sensitive_keys_longest_first() -> &'static [&'static str] {
     })
 }
 
+/// The case-folded set of first bytes any sensitive key can start with, as
+/// a `u128` bitmask. The sanitize loop consults it at every byte position:
+/// a byte outside the set cannot start a match, so it skips the whole
+/// key-table walk — the per-position hot cost on large free-text payloads.
+fn sensitive_key_first_bytes() -> u128 {
+    static CACHE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut mask = 0u128;
+        for key in sensitive_keys_longest_first() {
+            let first = key.as_bytes()[0].to_ascii_lowercase();
+            mask |= 1u128 << first;
+        }
+        mask
+    })
+}
+
 /// Sanitizes inline `key=value` / `key: value` / `"key": "value"` /
 /// `Authorization: Bearer <token>` secrets in free text.
 ///
@@ -393,39 +501,48 @@ pub fn sanitize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < text.len() {
-        if let Some((key, key_bytes)) = sensitive_key_at(&text[i..]) {
-            let before_ok = i == 0
-                || !(text.as_bytes()[i - 1].is_ascii_alphanumeric()
-                    || text.as_bytes()[i - 1] == b'_');
-            if before_ok {
-                let bytes = text.as_bytes();
-                // Skip a closing quote (the JSON key form `"api_key"` or
-                // the shell/single-quoted form `'api_key'` — batch 4c2,
-                // third-party review AU-8: the closing quote broke the
-                // separator scan and the whole secret stayed plain), then
-                // spaces, then the `=` / `:` separator.
-                let mut j = i + key_bytes;
-                if bytes.get(j) == Some(&b'"') || bytes.get(j) == Some(&b'\'') {
-                    j += 1;
-                }
-                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
-                    let mut k = j + 1;
-                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                        k += 1;
+        // First-byte pre-filter: a byte that cannot start any sensitive key
+        // skips the key-table scan. Pure short-circuit — the scan itself
+        // and its matching semantics are unchanged.
+        let folded = text.as_bytes()[i].to_ascii_lowercase();
+        if folded.is_ascii()
+            && sensitive_key_first_bytes() & (1u128 << folded) != 0
+            && let Some((key, key_bytes)) = sensitive_key_at(&text[i..])
+        {
+            {
+                let before_ok = i == 0
+                    || !(text.as_bytes()[i - 1].is_ascii_alphanumeric()
+                        || text.as_bytes()[i - 1] == b'_');
+                if before_ok {
+                    let bytes = text.as_bytes();
+                    // Skip a closing quote (the JSON key form `"api_key"` or
+                    // the shell/single-quoted form `'api_key'` — batch 4c2,
+                    // third-party review AU-8: the closing quote broke the
+                    // separator scan and the whole secret stayed plain), then
+                    // spaces, then the `=` / `:` separator.
+                    let mut j = i + key_bytes;
+                    if bytes.get(j) == Some(&b'"') || bytes.get(j) == Some(&b'\'') {
+                        j += 1;
                     }
-                    let value_end = redact_value_end(text, k, key);
-                    out.push_str(&text[i..k]);
-                    // A valueless key (`key:` at line end with no
-                    // continuation) gets no marker: there is no secret to
-                    // hide and a bare marker would corrupt the text shape.
-                    if value_end > k {
-                        out.push_str(shadow_protocol::REDACTED);
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
                     }
-                    i = value_end;
-                    continue;
+                    if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                        let mut k = j + 1;
+                        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                            k += 1;
+                        }
+                        let value_end = redact_value_end(text, k, key);
+                        out.push_str(&text[i..k]);
+                        // A valueless key (`key:` at line end with no
+                        // continuation) gets no marker: there is no secret to
+                        // hide and a bare marker would corrupt the text shape.
+                        if value_end > k {
+                            out.push_str(shadow_protocol::REDACTED);
+                        }
+                        i = value_end;
+                        continue;
+                    }
                 }
             }
         }
@@ -813,7 +930,6 @@ pub enum AuditError {
 /// face it projects).
 #[cfg(unix)]
 fn open_audit_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

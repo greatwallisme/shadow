@@ -1,7 +1,7 @@
 //! Contract 031 audit scenarios.
 
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{Value, json};
 use shadow_audit::{AppendOutcome, AuditLog, project, sanitize_text, sanitize_value};
 use shadow_protocol::{Event, EventKind};
 
@@ -1468,6 +1468,54 @@ fn test_tool_summary_capped_with_marker() {
         record.summary.contains("truncated"),
         "the cut is explicit: {}",
         &record.summary[record.summary.len() - 120..]
+    );
+    // The size gate never leaks: the retained (truncated) prefix is the
+    // SANITIZED serialization, so a secret inside the retained region is
+    // still `<redacted>` (2026-10-10 P0-4 follow-up — the gate rides
+    // sanitize, never bypasses it).
+    let huge_with_secret = format!("safe {} token=sk-live-secret-value safe", "y".repeat(1000));
+    let mut args = serde_json::Map::new();
+    args.insert("content".to_owned(), json!(huge_with_secret));
+    args.insert(
+        "tail".to_owned(),
+        json!("z".repeat(shadow_audit::MAX_TOOL_SUMMARY_CHARS * 2)),
+    );
+    let call = event(
+        11,
+        EventKind::ToolCall {
+            call_id: "c11".to_owned(),
+            tool_name: "write".to_owned(),
+            arguments: Value::Object(args),
+        },
+    );
+    let record = project(&call).expect("tool call audited");
+    assert!(
+        !record.summary.contains("sk-live-secret-value"),
+        "the retained prefix stays sanitized: {:?}",
+        record.summary
+    );
+    assert!(
+        record.summary.contains("<redacted>"),
+        "the inline secret is redacted in the retained prefix"
+    );
+    // The shrink case stays WHOLE: sanitization collapsing an over-cap
+    // payload below the cap (a giant secret value becomes a short marker)
+    // must not truncate — the gate sizes on the RAW tree but cuts only on
+    // the SANITIZED summary, byte-identical to the ungated form.
+    let giant_secret = "s".repeat(shadow_audit::MAX_TOOL_SUMMARY_CHARS * 2);
+    let call = event(
+        12,
+        EventKind::ToolCall {
+            call_id: "c12".to_owned(),
+            tool_name: "set_key".to_owned(),
+            arguments: json!({ "api_key": giant_secret }),
+        },
+    );
+    let record = project(&call).expect("tool call audited");
+    assert_eq!(
+        record.summary, "tool_call set_key: {\"api_key\":\"<redacted>\"}",
+        "a sanitized-below-cap summary stays whole: {:?}",
+        record.summary
     );
     // A normal payload is untouched (regression guard).
     let small = event(

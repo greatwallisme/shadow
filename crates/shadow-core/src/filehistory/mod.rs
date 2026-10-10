@@ -60,7 +60,7 @@ pub use fs::{
 pub use restore::{RestoreReport, SkipReason, skip_labels};
 pub use sweep::{
     BLOB_ORPHAN_GRACE_HOURS, BLOB_ORPHAN_GRACE_SECS, BLOB_POOL_SOFT_CAP_BYTES,
-    BLOB_POOL_SOFT_CAP_MB, SweepReport,
+    BLOB_POOL_SOFT_CAP_MB, SweepGate, SweepReport,
 };
 
 /// The SHA-256 content hash of `bytes`, lowercase hex (the blob key).

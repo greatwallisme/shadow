@@ -576,13 +576,27 @@ impl LspManager {
             server.to_owned(),
             self.max_open_documents,
         );
-        if let Some(evicted) = evicted
-            && let Some(SlotState::Ready(evicted_client)) = self
+        if let Some(evicted) = evicted {
+            if let Some(SlotState::Ready(evicted_client)) = self
                 .slots
                 .get(&evicted.server)
                 .map(|slot| lock(&slot.state).clone())
-        {
-            let _ = evicted_client.did_close(&evicted.uri).await;
+            {
+                let _ = evicted_client.did_close(&evicted.uri).await;
+            }
+            // The evicted document's open mutex leaves with it: the map
+            // used to grow once per URI per session even as the LRU forgot
+            // documents. Only an UNCONTENDED lock goes — `strong_count == 1`
+            // means no in-flight open/register window still holds a clone
+            // across its await, so removing the entry cannot split the
+            // mutual exclusion two such tasks rely on.
+            let mut locks = lock(&self.open_locks);
+            if locks
+                .get(&evicted.uri)
+                .is_some_and(|mutex| Arc::strong_count(mutex) == 1)
+            {
+                locks.remove(&evicted.uri);
+            }
         }
         Ok(())
     }
@@ -651,12 +665,14 @@ impl LspManager {
     }
 
     /// Stops every live server (`shutdown` → `exit` → kill each, the 204
-    /// session-exit reaping face). Awaited sequentially; one server's stop
-    /// never blocks another's beyond its own shutdown timeout. Each stopped
-    /// slot flips to [`SlotState::Stopped`] (review round C9) so a late
-    /// call reads a clean "stopped" instead of a crash to restart from.
+    /// session-exit reaping face). Stops run concurrently and are joined:
+    /// serial awaits cost N × (shutdown timeout + grace) of exit tail
+    /// latency, while each stop owns its own timeout and the concurrent
+    /// tail is just the slowest one. Each stopped slot flips to
+    /// [`SlotState::Stopped`] (review round C9) so a late call reads a
+    /// clean "stopped" instead of a crash to restart from.
     pub async fn shutdown_all(&self) {
-        for name in &self.order {
+        let _ = futures::future::join_all(self.order.iter().map(|name| async move {
             let state = self.slots.get(name).map(|slot| lock(&slot.state).clone());
             if let Some(SlotState::Ready(client)) = state {
                 client.stop().await;
@@ -670,7 +686,8 @@ impl LspManager {
                     }
                 }
             }
-        }
+        }))
+        .await;
     }
 
     /// Starts the server when needed and returns the live client.

@@ -1414,7 +1414,15 @@ impl SubagentRuntime {
                 let sender = self.live_channel.lock().ok().map(|slot| slot.clone());
                 let subagent_id = origin.subagent_id.clone();
                 let origin = origin.clone();
-                sender.map(|sender| {
+                // A CLOSED channel has no receiver to accelerate (the
+                // initial channel's receiver is dropped at construction, so
+                // every runner that never armed a live view — nested
+                // delegations, headless parents — would otherwise spawn a
+                // 100 ms ticker that tries a dead send for the child's
+                // whole run). An open channel keeps the relay exactly as
+                // before: the depth-1 live-view path holds its receiver
+                // for the whole segment.
+                sender.filter(|sender| !sender.is_closed()).map(|sender| {
                     AbortOnDrop(tokio::spawn(async move {
                         let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
                         // 2026-09-26 review fix (AG-7 cursor revision): the

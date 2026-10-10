@@ -381,7 +381,7 @@ const UPLOAD_MAX_COUNT: usize = 4;
 const UPLOAD_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 /// Decodes one uploaded image and enforces the caps. `Err` carries the
 /// operator-facing reason.
-fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String> {
+fn validate_upload(images: Vec<ImagePart>) -> Result<Vec<(String, String)>, String> {
     if images.len() > UPLOAD_MAX_COUNT {
         return Err(format!(
             "too many images: {} attached, at most {UPLOAD_MAX_COUNT} per message",
@@ -389,7 +389,10 @@ fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String
         ));
     }
     let mut decoded_images = Vec::with_capacity(images.len());
-    for (index, image) in images.iter().enumerate() {
+    // By value (P0-2): the caller gives up the parts, so media type and
+    // payload move into the wire pair instead of a second ~5 MB-per-image
+    // base64 copy living alongside the queued original.
+    for (index, image) in images.into_iter().enumerate() {
         // Contract 181 revision: the media type is whitelisted — an
         // arbitrary string must never ride into the providers' image blocks
         // (an attacker-supplied type reaches the wire verbatim otherwise).
@@ -421,7 +424,7 @@ fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String
                 raw.len()
             ));
         }
-        decoded_images.push((image.media_type.clone(), image.data_base64.clone()));
+        decoded_images.push((image.media_type, image.data_base64));
     }
     Ok(decoded_images)
 }
@@ -899,7 +902,7 @@ async fn handle_image_input(
     images: Vec<ImagePart>,
     queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
-    match validate_upload(&images) {
+    match validate_upload(images) {
         Err(reason) => !emit_error_shared(&face.sender, state, "invalid_prompt", &reason).await,
         Ok(decoded) => submit_queued_text(face, receiver, state, text, decoded, queued).await,
     }
@@ -1178,7 +1181,13 @@ async fn drain_queued_submissions(
 ) -> bool {
     let mut index = 0;
     while index < queued.len() {
-        let submission = queued[index].clone();
+        // Take the entry instead of cloning it (P0-2): an image submission
+        // carries up to four ~5 MB base64 payloads, and the clone existed
+        // only to satisfy the mutable borrow of `queued` below. The
+        // placeholder is never re-read — the walk only advances and the
+        // vec is cleared at the end.
+        let submission =
+            std::mem::replace(&mut queued[index], QueuedSubmission::Text(String::new()));
         index += 1;
         let gone = match submission {
             QueuedSubmission::Text(text) => {
