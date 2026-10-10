@@ -12790,7 +12790,11 @@ shadow.register_tool(
         // as an unknown tool (failed result, no execution) and no subagent
         // process or events exist (every event stays parent-originated).
         let (dir, _guard) = temp_dir();
-        let mut script = tool_turn("c-task", "task", serde_json::json!({ "prompt": "derive" }));
+        let mut script = tool_turn(
+            "c-task",
+            "task",
+            serde_json::json!({ "description": "derive", "prompt": "derive" }),
+        );
         script.push(vec![shadow_provider::ProviderChunk::Text {
             text: "done".to_owned(),
         }]);
@@ -13133,7 +13137,11 @@ shadow.register_tool(
             full_specs.iter().any(|spec| spec.name == "local-only"),
             "control: the trusted Full pass loads the same definition"
         );
-        let mut script = tool_turn("c-task", "task", serde_json::json!({ "prompt": "derive" }));
+        let mut script = tool_turn(
+            "c-task",
+            "task",
+            serde_json::json!({ "description": "derive", "prompt": "derive" }),
+        );
         script.push(vec![shadow_provider::ProviderChunk::Text {
             text: "done".to_owned(),
         }]);

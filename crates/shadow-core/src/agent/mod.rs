@@ -3901,7 +3901,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-env".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "delegate" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "delegate" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -5142,7 +5142,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-t".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "do the thing" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "do the thing" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -5195,7 +5195,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-t".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "do the thing" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "do the thing" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -6258,7 +6258,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-t".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "do the thing" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "do the thing" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -9278,7 +9278,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-live".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "do the thing" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "do the thing" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "hooked",
@@ -9321,7 +9321,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-order".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "do the thing" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "do the thing" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "hooked",
@@ -9373,7 +9373,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-cap".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "fan out" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "fan out" }),
         };
         let provider = Arc::new(super::ScriptedProvider::new(
             "hooked",
@@ -16265,7 +16265,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-live".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "agent": "worker", "prompt": "go" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": "go" }),
         };
         let parent_provider = Arc::new(super::ScriptedProvider::new(
             "parent",
@@ -16383,7 +16383,7 @@ mod tests {
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-once".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "agent": "worker", "prompt": "go" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": "go" }),
         };
         let parent_provider = Arc::new(super::ScriptedProvider::new(
             "parent",

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI]
 ---
 
 ## 意图
@@ -361,6 +361,71 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 会话产生超过上限的工具调用
   当 渲染
   那么 tool_cards 不超过上限且旧卡片被淘汰（内存有界）
+
+<!-- 来源: REQ-SHADOW-038-TUI -->
+### Rule: task-card-description-head — task 卡头行 description 单行摘要
+
+场景: description 单行头
+  测试:
+    过滤: test_tool_card_task_description_head
+    层级: 单元
+  假设 一次携带 description 的 task 调用卡
+  当 取折叠行集
+  那么 头行为 description 单行摘要且不含 prompt 文本
+
+场景: 旧回放行数 fallback
+  测试:
+    过滤: test_tool_card_task_head_legacy_line_count
+    层级: 单元
+  假设 一次无 description 的历史 task 调用卡（prompt 多行）
+  当 取折叠行集
+  那么 头行为 prompt 行数计数的单行 fallback 且不含 prompt 文本
+
+<!-- 来源: REQ-SHADOW-038-TUI -->
+### Rule: task-card-row-agent-label — 委派行 label 仅 agent 名
+
+场景: 委派行仅 agent 名
+  测试:
+    过滤: test_subagent_row_label_agent_only
+    层级: 单元
+  假设 一张 task 卡收到 start 记录
+  当 取委派行 label
+  那么 label 为 agent 名且不含 prompt 摘要文本
+
+场景: 并行扇出无 prompt 墙
+  测试:
+    过滤: test_task_card_fanout_no_prompt_wall
+    层级: 单元
+  假设 一张 task 卡收到三个委派的 start/usage/stop 记录
+  当 取折叠全行集
+  那么 行集中 prompt 原文出现零次且行数有界
+
+<!-- 来源: REQ-SHADOW-038-TUI -->
+### Rule: task-card-expand-live-tail — 展开任务卡为实时活动投影尾
+
+场景: 展开实时活动尾
+  测试:
+    过滤: test_task_card_expand_live_tail
+    层级: 单元
+  假设 一张 task 卡其委派活动流已有内容
+  当 展开取行集
+  那么 各委派渲染活动投影尾且行集不含 prompt 参数面
+
+场景: 展开尾有界省略
+  测试:
+    过滤: test_task_card_expand_tail_cap
+    层级: 单元
+  假设 某委派活动流超过投影尾上限
+  当 展开取行集
+  那么 该委派至多渲染上限行并以省略行计量被隐藏块数
+
+场景: 非 task 卡展开不变
+  测试:
+    过滤: test_tool_card_expand_non_task_unchanged
+    层级: 单元
+  假设 一张 bash 卡
+  当 展开取行集
+  那么 仍为参数族与结果族（含既有行帽）
 
 <!-- 来源: shadow-060-m1r5-tui-wiring -->
 ### Rule: stdin-tty-degraded — 非交互 stdin 降级

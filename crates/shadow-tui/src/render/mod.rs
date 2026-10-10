@@ -27,13 +27,19 @@ pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, 
 use subagent_view::{SUBAGENT_STREAM_MAP_CAP, project_face};
 pub use subagent_view::{
     StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel, SubagentViewRow,
-    subagent_view_key,
+    stream_face_lines, subagent_view_key,
 };
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
+/// How many activity blocks an expanded `task` card shows per delegation
+/// (REQ-SHADOW-038-TUI): the live tail of the child's projected stream, not
+/// the prompt (the expanded prompt face is retired — the delegation's WHAT
+/// lives on the collapsed head). Bounded with an elision row so a long run
+/// stays measurable; the full history stays one Ctrl-R away.
+const SUBAGENT_EXPAND_TAIL: usize = 8;
 
 /// The input area's maximum rows: a longer wrapped prompt scrolls its tail
 /// into view so the caret stays visible (contract 132, codex-style input
@@ -2218,7 +2224,21 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         "bash" => pick("command").map(command_digest),
         "read" | "grep" | "glob" | "edit" | "write" => pick("path").map(str::to_owned),
         "ssh" => pick("action").map(str::to_owned),
-        "task" => pick("prompt").map(str::to_owned),
+        // REQ-SHADOW-038-TUI: the delegation's display identity is the
+        // model-written `description` (the schema's required short summary) —
+        // one line, mutually distinctive by construction. The prompt is never
+        // a head source: delegation prompts share fixed prefixes (the
+        // slices would be indistinguishable) and full prompt text wrapped
+        // into the card was the text-wall defect this arm replaces. Legacy
+        // records without a description (pre-038 session replay) degrade to
+        // a bounded line-count face, never to prompt text.
+        "task" => pick("description")
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                pick("prompt")
+                    .map(|prompt| format!("prompt {} \u{884c}", prompt.lines().count().max(1)))
+            }),
         // The retired single-tool face (contract 174 pre-history): old
         // sessions replay its cards, so the summary degrades to the item
         // text instead of a raw JSON wall.
@@ -2505,9 +2525,12 @@ fn format_duration_ms(duration_ms: u64) -> String {
 /// both capped families end in a `… (+N 行)` elision row so the operator
 /// always sees how much was withheld. The subagent rows are read from the
 /// card itself (review 187-F6/F5): measure and draw share one row family by
-/// construction.
+/// construction. REQ-SHADOW-038-TUI: a `task` card has NO expanded argument
+/// face — the prompt is instruction text, not operator content — and its
+/// expanded state renders each delegation's live activity tail
+/// (`task_tails`, aligned with `subagent_rows()`) under the delegation row.
 #[must_use]
-fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
+fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let marker = match &card.result {
         None => "\u{25cf}",
@@ -2544,7 +2567,11 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
         push_subagent_row_texts(&mut rows, card);
         return rows;
     }
-    if card.tool_name == "bash"
+    if card.tool_name == "task" {
+        // The expanded task face is the delegations' live activity (the
+        // caller gathered the tails), never the prompt's argument wall.
+        push_subagent_row_texts_with_tails(&mut rows, card, task_tails);
+    } else if card.tool_name == "bash"
         && let Some(command) = card
             .arguments
             .get("command")
@@ -2581,16 +2608,47 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
     for notice in &card.attached_notices {
         rows.push(format!("  \u{23bf} {notice}"));
     }
-    push_subagent_row_texts(&mut rows, card);
+    if card.tool_name != "task" {
+        push_subagent_row_texts(&mut rows, card);
+    }
     rows
 }
 
+/// Appends one card's delegation rows with their live activity tails
+/// (REQ-SHADOW-038-TUI): the expanded task face — each delegation row is
+/// directly followed by the indented tail of its projected stream. `tail`
+/// lines are already final text; the four-space indent separates them from
+/// the two-space delegation row they belong to.
+fn push_subagent_row_texts_with_tails(
+    rows: &mut Vec<String>,
+    card: &ToolCard,
+    task_tails: &[Vec<String>],
+) {
+    for (index, row) in card.subagent_rows().iter().enumerate() {
+        rows.push(format!(
+            "  \u{23bf} {} {}",
+            subagent_row_glyph(row),
+            subagent_row_face(row)
+        ));
+        if let Some(tail) = task_tails.get(index) {
+            for line in tail {
+                rows.push(format!("    {line}"));
+            }
+        }
+    }
+}
+
 /// The number of argument rows an expanded card contributes (contract 177):
-/// the bash command family for bash cards, the JSON pretty lines otherwise.
-/// The diff-offset computation and any row accounting share this so the
-/// diff alignment cannot drift from the row family shape.
+/// the bash command family for bash cards, the JSON pretty lines otherwise —
+/// and for a `task` card (REQ-SHADOW-038-TUI) the delegation rows plus their
+/// activity tails, which is exactly what sits between the head and the
+/// result family. The diff-offset computation and any row accounting share
+/// this so the diff alignment cannot drift from the row family shape.
 #[must_use]
-fn tool_card_argument_row_count(card: &ToolCard) -> usize {
+fn tool_card_argument_row_count(card: &ToolCard, task_tails: &[Vec<String>]) -> usize {
+    if card.tool_name == "task" {
+        return card.subagent_rows().len() + task_tails.iter().map(Vec::len).sum::<usize>();
+    }
     if card.tool_name == "bash"
         && let Some(command) = card
             .arguments
@@ -3445,12 +3503,16 @@ impl Model {
             // and is the Tool block that produced the index.
             unreachable!("index came from the same blocks scan");
         };
-        let description = tool_arg_summary("task", &card.arguments);
+        // REQ-SHADOW-038-TUI: the row's label is the agent name alone — the
+        // delegation row answers WHO, the card head's description answers
+        // WHAT. The former compose that embedded the card's task summary
+        // here re-rendered the whole prompt once per delegation (the text
+        // wall a parallel fan-out multiplied).
         card.subagent_rows
             .get_or_insert_with(|| Box::new(Vec::new()))
             .push(SubagentRow {
                 subagent_id: subagent_id.to_owned(),
-                label: format!("{agent_name} ({description})"),
+                label: agent_name.to_owned(),
                 usage: None,
                 state: SubagentState::Running,
                 // The elapsed anchor (review 187-F7 live face) is the start
@@ -3517,6 +3579,61 @@ impl Model {
             return;
         };
         self.stream_entry(subagent_id).push_face(face, event.ts);
+        // An expanded `task` card renders this stream as its live tail
+        // (REQ-SHADOW-038-TUI): the per-block height memo (contract 185)
+        // must drop, or the tail grows under a stale row count. The owning
+        // card is found by its delegation rows; a stream with no owning card
+        // (buffer hydrated for the Ctrl-R view only) costs nothing.
+        let mut owns_card = false;
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool { card, height } = block
+                && card.tool_name == "task"
+                && card
+                    .subagent_rows()
+                    .iter()
+                    .any(|row| row.subagent_id == subagent_id)
+            {
+                height.invalidate();
+                owns_card = true;
+            }
+        }
+        if owns_card {
+            self.invalidate_wrapped_height();
+        }
+    }
+
+    /// One expanded `task` card's per-delegation activity tails
+    /// (REQ-SHADOW-038-TUI), aligned with `card.subagent_rows()`: the last
+    /// [`SUBAGENT_EXPAND_TAIL`] blocks of each delegation's stream in the
+    /// live view's own text vocabulary ([`stream_face_lines`]), headed by an
+    /// elision row when older blocks were dropped. The row-family single
+    /// source ([`Self::tool_card_row_texts`]) indents these under their
+    /// delegation row; measure and draw both gather through here, so the two
+    /// cannot see different tails.
+    #[must_use]
+    pub fn task_card_stream_tails(&self, card: &ToolCard) -> Vec<Vec<String>> {
+        card.subagent_rows()
+            .iter()
+            .map(|row| {
+                let Some((_, stream)) = self
+                    .subagent_streams
+                    .iter()
+                    .find(|(id, _)| *id == row.subagent_id)
+                else {
+                    return Vec::new();
+                };
+                let total = stream.len();
+                let skip = total.saturating_sub(SUBAGENT_EXPAND_TAIL);
+                let mut lines = Vec::new();
+                if skip > 0 {
+                    lines.push(format!("\u{2026} (+{skip} \u{6761})"));
+                }
+                for block in stream.blocks.iter().skip(skip) {
+                    lines.extend(stream_face_lines(&block.face));
+                }
+                lines
+            })
+            .collect()
     }
 
     /// Merges one child's PERSISTED run log into its live-view stream
@@ -3608,9 +3725,19 @@ impl Model {
             let Some(card_rows) = card.subagent_rows.as_ref() else {
                 continue;
             };
+            // The picker row carries the card's description next to the agent
+            // name (REQ-SHADOW-038-TUI): the timeline row stays lean (agent
+            // only), but same-agent parallel delegations are indistinguishable
+            // in a picker without the task summary. The summary is the bounded
+            // description face — never the prompt.
+            let description = tool_arg_summary("task", &card.arguments);
             rows.extend(card_rows.iter().map(|row| SubagentViewRow {
                 subagent_id: row.subagent_id.clone(),
-                label: row.label.clone(),
+                label: if description.is_empty() {
+                    row.label.clone()
+                } else {
+                    format!("{} \u{b7} {}", row.label, description)
+                },
             }));
         }
         if rows.is_empty() {
@@ -3876,7 +4003,7 @@ impl Model {
         let height = self
             .blocks
             .iter()
-            .map(|block| Self::block_rows(block, width))
+            .map(|block| Self::block_rows(block, width, |card| self.task_card_stream_tails(card)))
             .sum::<usize>();
         self.wrapped_height_cache.set(Some((width_u16, height)));
         height
@@ -3893,7 +4020,11 @@ impl Model {
         clippy::too_many_lines,
         reason = "one ordered match per block kind is the height contract; extracting arms would scatter the per-kind wrap discipline the height cache assumes"
     )]
-    fn block_rows(block: &TimelineBlock, width: usize) -> usize {
+    fn block_rows(
+        block: &TimelineBlock,
+        width: usize,
+        task_tails: impl Fn(&ToolCard) -> Vec<Vec<String>>,
+    ) -> usize {
         let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
         let block_height = match block {
             TimelineBlock::User { height, .. }
@@ -3911,7 +4042,9 @@ impl Model {
         // Tool cards ride the same per-block memo as the other variants
         // (185 revision): the card's expanded/result/notice mutations
         // invalidate the height at the same sites that drop the global
-        // memo, so a miss here means the state genuinely changed.
+        // memo — and so does an activity-stream append on an expanded task
+        // card (REQ-SHADOW-038-TUI) — so a miss here means the state
+        // genuinely changed.
         let rows = match block {
             TimelineBlock::User { text, .. } => text
                 .split('\n')
@@ -3989,10 +4122,13 @@ impl Model {
                 .iter()
                 .map(|text| wrap_rows_ratatui([text.as_str()], width))
                 .sum::<usize>(),
-            TimelineBlock::Tool { card, .. } => tool_card_row_texts(card, width)
-                .iter()
-                .map(|text| wrap_rows_ratatui([text.as_str()], width))
-                .sum::<usize>(),
+            TimelineBlock::Tool { card, .. } => {
+                let tails = task_tails(card);
+                tool_card_row_texts(card, &tails, width)
+                    .iter()
+                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
+                    .sum::<usize>()
+            }
             TimelineBlock::Notice {
                 level,
                 message,
@@ -5998,7 +6134,11 @@ impl Renderer {
             let height = model
                 .blocks
                 .iter()
-                .map(|b| Model::block_rows(b, width.max(1) as usize))
+                .map(|b| {
+                    Model::block_rows(b, width.max(1) as usize, |card| {
+                        model.task_card_stream_tails(card)
+                    })
+                })
                 .sum::<usize>();
             return height.max(1);
         }
@@ -6041,14 +6181,17 @@ impl Renderer {
             running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         let mut offset = 0usize;
         for block in &model.blocks {
-            let rows = Model::block_rows(block, width_num);
+            let rows =
+                Model::block_rows(block, width_num, |card| model.task_card_stream_tails(card));
             let block_top = offset;
             offset += rows;
             if offset <= top {
                 continue;
             }
             let mut built = Vec::new();
-            self.push_block_lines(block, width_num, &mut built, running_marker);
+            self.push_block_lines(block, width_num, &mut built, running_marker, &|card| {
+                model.task_card_stream_tails(card)
+            });
             stats.built_rows += built.len();
             stats.blocks_built += 1;
             if block_top + rows <= top {
@@ -6112,7 +6255,8 @@ impl Renderer {
         let running_marker =
             running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         for block in &model.blocks {
-            let rows = Model::block_rows(block, width_num);
+            let rows =
+                Model::block_rows(block, width_num, |card| model.task_card_stream_tails(card));
             let block_top = offset;
             offset += rows;
             if !started {
@@ -6124,7 +6268,9 @@ impl Renderer {
             } else if block_top >= bottom {
                 break;
             }
-            self.push_block_lines(block, width_num, &mut lines, running_marker);
+            self.push_block_lines(block, width_num, &mut lines, running_marker, &|card| {
+                model.task_card_stream_tails(card)
+            });
         }
         (lines, u16::try_from(scroll_within).unwrap_or(u16::MAX))
     }
@@ -6145,7 +6291,11 @@ impl Renderer {
             let total: usize = model
                 .blocks
                 .iter()
-                .map(|block| Model::block_rows(block, width_u16 as usize))
+                .map(|block| {
+                    Model::block_rows(block, width_u16 as usize, |card| {
+                        model.task_card_stream_tails(card)
+                    })
+                })
                 .sum();
             let scroll = if model.follow {
                 model.max_scroll()
@@ -6176,7 +6326,9 @@ impl Renderer {
         let running_marker =
             running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         for block in &model.blocks {
-            self.push_block_lines(block, width, &mut lines, running_marker);
+            self.push_block_lines(block, width, &mut lines, running_marker, &|card| {
+                model.task_card_stream_tails(card)
+            });
         }
         lines
     }
@@ -6191,6 +6343,7 @@ impl Renderer {
         width: usize,
         lines: &mut Vec<Line<'_>>,
         running_marker: Option<(char, Color)>,
+        task_tails: &dyn Fn(&ToolCard) -> Vec<Vec<String>>,
     ) {
         match block {
             TimelineBlock::User { text, .. } => {
@@ -6244,7 +6397,8 @@ impl Renderer {
                 );
             }
             TimelineBlock::Tool { card, .. } => {
-                lines.extend(self.tool_card_lines(card, width, running_marker));
+                let tails = task_tails(card);
+                lines.extend(self.tool_card_lines(card, &tails, width, running_marker));
             }
             TimelineBlock::Notice {
                 level,
@@ -6335,11 +6489,12 @@ impl Renderer {
     fn tool_card_lines<'a>(
         &self,
         card: &ToolCard,
+        task_tails: &[Vec<String>],
         width: usize,
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
-        let plain = tool_card_row_texts(card, width);
-        self.styled_card_rows(card, plain, running_marker)
+        let plain = tool_card_row_texts(card, task_tails, width);
+        self.styled_card_rows(card, plain, task_tails, running_marker)
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
@@ -6353,6 +6508,7 @@ impl Renderer {
         &self,
         card: &ToolCard,
         plain: Vec<String>,
+        task_tails: &[Vec<String>],
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
         let color = match &card.result {
@@ -6370,9 +6526,11 @@ impl Renderer {
         if diff_rows.is_some() {
             // rows after head + args (expanded) or head (collapsed); the
             // expanded card's command row family occupies the arg slots
-            // (contract 177), so count its rows the same way.
+            // (contract 177) — and a task card's delegation rows plus their
+            // activity tails occupy them instead (REQ-SHADOW-038-TUI) — so
+            // count the rows the same way the family builds them.
             let arg_rows = if card.expanded {
-                tool_card_argument_row_count(card)
+                tool_card_argument_row_count(card, task_tails)
             } else {
                 0
             };
@@ -9832,7 +9990,7 @@ mod tests {
         // The measure side counts the same two rows (headline 1 + detail 2).
         let block = model.blocks.back().expect("the notice block");
         assert_eq!(
-            Model::block_rows(block, 80),
+            Model::block_rows(block, 80, |_| Vec::new()),
             3,
             "the measure counts the indent it draws"
         );
@@ -11247,7 +11405,7 @@ mod tests {
         let TimelineBlock::Tool { card, .. } = block else {
             panic!("the pending block is a tool card");
         };
-        let plain_head = super::tool_card_row_texts(card, 40).remove(0);
+        let plain_head = super::tool_card_row_texts(card, &[], 40).remove(0);
         assert!(
             plain_head.starts_with('●'),
             "the measure source keeps the static glyph"
@@ -11259,6 +11417,7 @@ mod tests {
             40,
             &mut on_frame,
             super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
+            &|_| Vec::new(),
         );
         assert_eq!(&*on_frame[0].spans[0].content, "●");
         assert_eq!(
@@ -11277,6 +11436,7 @@ mod tests {
             40,
             &mut off_frame,
             super::running_card_marker(ColorMode::Sixteen, &off_activity, warn),
+            &|_| Vec::new(),
         );
         assert_eq!(&*off_frame[0].spans[0].content, "◌");
         assert_eq!(off_frame[0].spans[0].style.fg, Some(Color::DarkGray));
@@ -11303,6 +11463,7 @@ mod tests {
             40,
             &mut done_frame,
             super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
+            &|_| Vec::new(),
         );
         assert_eq!(
             &*done_frame[0].spans[0].content, "✓",
@@ -11391,6 +11552,7 @@ mod tests {
             40,
             &mut in_flight,
             super::running_card_marker(ColorMode::Sixteen, &running, warn),
+            &|_| Vec::new(),
         );
         assert_eq!(
             in_flight[0].spans[0].style.fg,
@@ -11419,6 +11581,7 @@ mod tests {
             40,
             &mut after,
             super::running_card_marker(ColorMode::Sixteen, &running, warn),
+            &|_| Vec::new(),
         );
         assert_eq!(&*after[0].spans[0].content, "●", "the static glyph stays");
         assert_eq!(
@@ -12333,8 +12496,20 @@ mod tests {
             "exec"
         );
         assert_eq!(
-            super::tool_arg_summary("task", &serde_json::json!({ "prompt": "review" })),
-            "review"
+            super::tool_arg_summary(
+                "task",
+                &serde_json::json!({ "description": "审核渲染层", "prompt": "review" })
+            ),
+            "审核渲染层",
+            "REQ-SHADOW-038-TUI: the head identity is the model-written description"
+        );
+        assert_eq!(
+            super::tool_arg_summary(
+                "task",
+                &serde_json::json!({ "prompt": "first\nsecond\nthird" })
+            ),
+            "prompt 3 行",
+            "legacy records without a description degrade to a bounded line count, never prompt text"
         );
         assert_eq!(
             super::tool_arg_summary("TaskList", &serde_json::json!({})),
@@ -14232,12 +14407,12 @@ mod tests {
         let fresh_rows: Vec<usize> = fresh
             .blocks
             .iter()
-            .map(|b| Model::block_rows(b, 40))
+            .map(|b| Model::block_rows(b, 40, |_| Vec::new()))
             .collect();
         let resized_rows: Vec<usize> = model
             .blocks
             .iter()
-            .map(|b| Model::block_rows(b, 40))
+            .map(|b| Model::block_rows(b, 40, |_| Vec::new()))
             .collect();
         assert_eq!(
             resized_rows, fresh_rows,
@@ -14298,7 +14473,8 @@ mod tests {
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         // The measured per-block rows must equal the drawn line count of
         // the same block at the same width.
-        let measured = Model::block_rows(model.blocks.back().expect("user block"), 40);
+        let measured =
+            Model::block_rows(model.blocks.back().expect("user block"), 40, |_| Vec::new());
         let drawn = {
             use ratatui::widgets::{Paragraph, Wrap};
             let mut lines = Vec::new();
@@ -14307,6 +14483,7 @@ mod tests {
                 40,
                 &mut lines,
                 None,
+                &|_| Vec::new(),
             );
             let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
             paragraph.line_count(40)
@@ -14701,7 +14878,11 @@ mod tests {
         let measured: usize = model
             .blocks
             .iter()
-            .map(|block| Model::block_rows(block, usize::from(pane_width)))
+            .map(|block| {
+                Model::block_rows(block, usize::from(pane_width), |card| {
+                    model.task_card_stream_tails(card)
+                })
+            })
             .sum();
         assert_eq!(
             measured, bound,
@@ -14754,7 +14935,9 @@ mod tests {
         let mut model = Model::new();
         model.apply(text_delta(0, NARROW_TABLE_SOURCE));
         model.flush_text();
-        Model::block_rows(model.blocks.back().expect("assistant block"), 100);
+        Model::block_rows(model.blocks.back().expect("assistant block"), 100, |_| {
+            Vec::new()
+        });
         let palette = Palette {
             accent: Color::Red,
             ..Palette::default()
@@ -14956,7 +15139,7 @@ mod command_text_render_177 {
             "mid withheld (not rendered at all): {text}"
         );
         let card = tool_cards_of(&model)[0];
-        let rows = super::tool_card_row_texts(card, 100);
+        let rows = super::tool_card_row_texts(card, &[], 100);
         assert!(rows.iter().any(|r| r.contains("out-99")), "head row kept");
         assert!(rows.iter().any(|r| r.contains("(+300")));
         assert_eq!(rows.len(), 1 + 1 + 200, "head+args+200 capped result rows");
@@ -15082,7 +15265,7 @@ mod command_text_render_177 {
         model.toggle_tool("call_1");
         let card = tool_cards_of(&model)[0];
         assert!(card.result.as_ref().expect("result present").diff.is_some());
-        let rows = super::tool_card_row_texts(card, 100);
+        let rows = super::tool_card_row_texts(card, &[], 100);
         let rendered = &rows[1 + tool_card_argument_rows(card)..];
         assert_eq!(rendered.len(), 250, "all diff rows present, none withheld");
         assert!(
@@ -15092,7 +15275,7 @@ mod command_text_render_177 {
     }
 
     fn tool_card_argument_rows(card: &ToolCard) -> usize {
-        super::tool_card_argument_row_count(card)
+        super::tool_card_argument_row_count(card, &[])
     }
 
     #[test]
@@ -15341,7 +15524,10 @@ mod dream_tests {
             EventKind::ToolCall {
                 call_id: "call-task".to_owned(),
                 tool_name: "task".to_owned(),
-                arguments: serde_json::json!({ "prompt": "review the cache discipline" }),
+                arguments: serde_json::json!({
+                    "description": "cache review",
+                    "prompt": "review the cache discipline"
+                }),
             },
         ));
         model.apply(typed_event(
@@ -15358,14 +15544,13 @@ mod dream_tests {
         assert_eq!(rows.len(), 1, "the start row landed on the task card");
         let row = &rows[0];
         assert_eq!(row.subagent_id, "sub-9");
-        assert!(
-            row.label.contains("reviewer") && row.label.contains("review the cache discipline"),
-            "the row label carries name + description: {}",
-            row.label
+        assert_eq!(
+            row.label, "reviewer",
+            "REQ-SHADOW-038-TUI: the row label is the agent name alone — no prompt text"
         );
         assert_eq!(row.state, SubagentState::Running, "the row is running");
         // The task card's row family shows the running face.
-        let faces = tool_card_row_texts(card, 100);
+        let faces = tool_card_row_texts(card, &[], 100);
         assert!(
             faces
                 .iter()
@@ -15421,7 +15606,7 @@ mod dream_tests {
         assert_eq!(usage.duration_ms, 4_500);
         assert_eq!(usage.completion_tokens, 350);
         // The Done fold face carries duration and tokens (spec 187:146).
-        let faces = tool_card_row_texts(card, 100);
+        let faces = tool_card_row_texts(card, &[], 100);
         let done_row = faces
             .iter()
             .find(|r| r.contains("Done"))
@@ -15611,7 +15796,7 @@ mod dream_tests {
         );
         // The rendered running face carries the live fields (the elapsed
         // derives from the stamped start ts at render time).
-        let faces = tool_card_row_texts(card, 120);
+        let faces = tool_card_row_texts(card, &[], 120);
         let running = faces
             .iter()
             .find(|r| r.contains('\u{23f3}'))
@@ -15780,7 +15965,7 @@ mod dream_tests {
                         matches!(b, TimelineBlock::Tool { card, .. } if card.tool_name == "task")
                     })
                     .expect("task block");
-                let measured = Model::block_rows(block, width);
+                let measured = Model::block_rows(block, width, |_| Vec::new());
                 let mut drawn = Vec::new();
                 renderer.push_block_lines(
                     block,
@@ -15791,6 +15976,7 @@ mod dream_tests {
                         &model.activity,
                         renderer.palette.ctx_error,
                     ),
+                    &|card| model.task_card_stream_tails(card),
                 );
                 let drawn_rows = Paragraph::new(drawn)
                     .wrap(Wrap { trim: false })
@@ -15803,7 +15989,7 @@ mod dream_tests {
         }
         // The failed stop folds the cross face.
         model.apply(subagent_stop(6, "sub-10", false));
-        let faces = tool_card_row_texts(tool_card_of(&model), 40);
+        let faces = tool_card_row_texts(tool_card_of(&model), &[], 40);
         assert!(
             faces
                 .iter()
@@ -15915,11 +16101,12 @@ mod dream_tests {
         model.apply(subagent_start(5, "sub-2"));
         assert_eq!(nth_tool_card(&model, 0).subagent_rows().len(), 1);
         assert_eq!(nth_tool_card(&model, 1).subagent_rows().len(), 1);
-        let first = tool_card_row_texts(nth_tool_card(&model, 0), 40);
-        let second = tool_card_row_texts(nth_tool_card(&model, 1), 40);
+        let first = tool_card_row_texts(nth_tool_card(&model, 0), &[], 40);
+        let second = tool_card_row_texts(nth_tool_card(&model, 1), &[], 40);
         // Subagent rows render as `⎿ <glyph> <face>`: count rows that carry
-        // a row glyph face (the reviewer label), not result tiers.
-        let row_label = |rows: &[String]| rows.iter().filter(|r| r.contains("reviewer (")).count();
+        // the reviewer label (agent name only since REQ-SHADOW-038-TUI), not
+        // result tiers.
+        let row_label = |rows: &[String]| rows.iter().filter(|r| r.contains("reviewer")).count();
         assert_eq!(
             row_label(&first),
             1,
@@ -15956,7 +16143,7 @@ mod dream_tests {
         );
         assert_eq!(rows_a[1].state, SubagentState::Finished);
         // The archive fold renders the honest face, not an hourglass.
-        let faces = tool_card_row_texts(nth_tool_card(&model, 0), 40);
+        let faces = tool_card_row_texts(nth_tool_card(&model, 0), &[], 40);
         assert!(
             faces.iter().any(|r| r.contains("unknown outcome")),
             "the unknown fold is visible: {faces:?}"
@@ -15985,11 +16172,11 @@ mod dream_tests {
         model.apply(task_card(2, "call-b", "second"));
         model.apply(subagent_start(3, "sub-1"));
         model.content_width = 40;
-        let second_rows = Model::block_rows(block_of(&model, "call-b"), 40);
+        let second_rows = Model::block_rows(block_of(&model, "call-b"), 40, |_| Vec::new());
         model.apply(subagent_stop(4, "sub-1", true));
         // card-b holds no rows: its row family is identical before and after
         // the fold on card-a's row.
-        let second_after = Model::block_rows(block_of(&model, "call-b"), 40);
+        let second_after = Model::block_rows(block_of(&model, "call-b"), 40, |_| Vec::new());
         assert_eq!(second_after, second_rows, "untouched card keeps its rows");
         // And the fold IS visible on the owning card's family.
         let first = tool_card_row_texts(
@@ -15997,6 +16184,7 @@ mod dream_tests {
                 TimelineBlock::Tool { card, .. } => card,
                 _ => unreachable!("filtered to tool blocks"),
             },
+            &[],
             40,
         );
         assert!(
@@ -16004,6 +16192,298 @@ mod dream_tests {
                 .iter()
                 .any(|r| r.contains('\u{2713}') && r.contains("Done")),
             "the owning card's row folded to the Done face: {first:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod subagent_identity_038 {
+    //! REQ-SHADOW-038-TUI scenarios: the delegation card's description head,
+    //! the agent-only row label, and the expanded live-activity tail.
+
+    use super::*;
+
+    fn typed_event(seq: u64, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        }
+    }
+
+    fn task_call(seq: u64, call_id: &str, arguments: serde_json::Value) -> Event {
+        typed_event(
+            seq,
+            EventKind::ToolCall {
+                call_id: call_id.to_owned(),
+                tool_name: "task".to_owned(),
+                arguments,
+            },
+        )
+    }
+
+    fn child_tool_call(seq: u64, subagent_id: &str, tool: &str) -> Event {
+        let mut event = typed_event(
+            seq,
+            EventKind::ToolCall {
+                call_id: format!("child-{seq}"),
+                tool_name: tool.to_owned(),
+                arguments: serde_json::json!({ "path": "x.rs" }),
+            },
+        );
+        event.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: subagent_id.to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-1".to_owned()),
+        });
+        event
+    }
+
+    fn tool_card_of(model: &Model) -> &ToolCard {
+        model
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                TimelineBlock::Tool { card, .. } => Some(card),
+                _ => None,
+            })
+            .expect("a tool card is on the timeline")
+    }
+
+    #[test]
+    fn test_tool_card_task_description_head() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({
+                "description": "审核渲染层",
+                "prompt": "首行内容\n中段内容\n尾行内容"
+            }),
+        ));
+        let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
+        assert_eq!(
+            rows[0], "\u{25cf} Task(审核渲染层)",
+            "the head is the description, one line: {rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("首行") || row.contains("尾行")),
+            "the prompt never reaches the collapsed face: {rows:?}"
+        );
+        assert!(
+            !rows[0].contains("行)"),
+            "a description-bearing record shows no line-count fallback: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_task_head_legacy_line_count() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "prompt": "alpha\nbravo\ncharlie\ndelta" }),
+        ));
+        let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
+        assert_eq!(
+            rows[0], "\u{25cf} Task(prompt 4 \u{884c})",
+            "a legacy record degrades to the bounded line count: {rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("alpha") || row.contains("delta")),
+            "legacy prompt text never renders: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_subagent_row_label_agent_only() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "审核", "prompt": "review the thing" }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        let card = tool_card_of(&model);
+        let rows = card.subagent_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].label, "reviewer",
+            "the delegation row answers WHO, never the prompt"
+        );
+        let faces = tool_card_row_texts(card, &[], 100);
+        assert!(
+            faces.iter().any(|row| row.contains("reviewer")),
+            "the agent name renders on the row"
+        );
+        assert!(
+            !faces.iter().any(|row| row.contains("review the thing")),
+            "the prompt is absent from every row: {faces:?}"
+        );
+    }
+
+    #[test]
+    fn test_task_card_fanout_no_prompt_wall() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({
+                "description": "扇出",
+                "prompt": "很长的固定前缀\n很长的中段差异\n很长的尾段"
+            }),
+        ));
+        for (seq, id) in [(2u64, "sub-1"), (3, "sub-2"), (4, "sub-3")] {
+            model.apply(typed_event(
+                seq,
+                EventKind::SubagentStart {
+                    agent_name: format!("agent-{id}"),
+                    subagent_id: id.to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+            ));
+        }
+        let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
+        assert_eq!(
+            rows.len(),
+            4,
+            "head + one row per delegation, nothing else: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("很长的")),
+            "a three-way fan-out renders the prompt zero times: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_task_card_expand_live_tail() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({
+                "description": "实时尾",
+                "prompt": "指令正文第一行\n指令正文第二行"
+            }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        for (seq, tool) in [(3u64, "read"), (4, "grep"), (5, "bash")] {
+            model.apply(child_tool_call(seq, "sub-1", tool));
+        }
+        model.toggle_tool("call-1");
+        let card = tool_card_of(&model);
+        assert!(card.expanded, "the card toggled to expanded");
+        let tails = model.task_card_stream_tails(card);
+        assert_eq!(tails.len(), 1, "one delegation, one tail");
+        let rows = tool_card_row_texts(card, &tails, 100);
+        let joined = rows.join("\n");
+        for tool in ["read", "grep", "bash"] {
+            assert!(
+                joined.contains(&format!("\u{25cf} {tool}")),
+                "the expanded face shows the live activity: {rows:?}"
+            );
+        }
+        assert!(
+            !joined.contains("指令正文") && !joined.contains("prompt 2 \u{884c}"),
+            "the expanded face never renders the prompt: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_task_card_expand_tail_cap() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "有界", "prompt": "work" }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        let total = 12;
+        for seq in 3..(3 + total) {
+            model.apply(child_tool_call(seq, "sub-1", "read"));
+        }
+        let card = tool_card_of(&model);
+        let tails = model.task_card_stream_tails(card);
+        assert_eq!(
+            tails[0].len(),
+            1 + SUBAGENT_EXPAND_TAIL,
+            "elision row plus the capped tail: {:?}",
+            tails[0]
+        );
+        assert_eq!(
+            tails[0][0], "\u{2026} (+4 \u{6761})",
+            "the elision counts the hidden blocks"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_expand_non_task_unchanged() {
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-b".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "echo one\necho two" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::ToolResult {
+                notice: None,
+                duration_ms: None,
+                call_id: "call-b".to_owned(),
+                ok: true,
+                tool_name: None,
+                reference: shadow_protocol::ToolResultRef::Inline("one\ntwo".to_owned()),
+                budget_kind: None,
+            },
+        ));
+        model.toggle_tool("call-b");
+        let card = tool_card_of(&model);
+        let rows = tool_card_row_texts(card, &[], 100);
+        let joined = rows.join("\n");
+        for fragment in ["echo one", "echo two"] {
+            assert!(
+                joined.contains(fragment),
+                "the bash expansion keeps the command family: {rows:?}"
+            );
+        }
+        assert!(
+            !joined.contains("    \u{25cf}") && !joined.contains("    \u{23bf}"),
+            "a non-task expansion carries no activity-tail indentation: {rows:?}"
         );
     }
 }

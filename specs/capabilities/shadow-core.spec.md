@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE]
 ---
 
 ## 意图
@@ -189,6 +189,41 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   假设 模型依次请求 `read` → `edit` → `bash` 验证
   当 工具系统执行三步
   那么 每步 `tool_result` 正确回填且闭环完成
+
+<!-- 来源: shadow-006-tool-system -->
+### Rule: task-description-param — task 工具 description 必填参数面（REQ-SHADOW-038-CORE）
+
+场景: schema 声明 description 必填
+  测试:
+    过滤: test_task_tool_schema_requires_description
+    层级: 单元
+  假设 task 工具的 ToolDefinition
+  当 读取 input_schema
+  那么 properties 含 description 字符串属性且 required 含 description 与 prompt
+
+场景: schema 声明 agent 可选
+  测试:
+    过滤: test_task_tool_schema_declares_agent
+    层级: 单元
+  假设 task 工具的 ToolDefinition
+  当 读取 input_schema
+  那么 properties 含 agent 字符串属性且 agent 不在 required
+
+场景: 缺失 description 运行时硬错
+  测试:
+    过滤: test_task_tool_missing_description_rejected
+    层级: 单元
+  假设 一次只携带 prompt 的 task 调用
+  当 工具执行
+  那么 返回工具错误且错误面指明 description 缺失
+
+场景: JSON-in-prompt 信封保持兼容
+  测试:
+    过滤: test_task_tool_envelope_still_dispatches
+    层级: 单元
+  假设 一次 prompt 为 JSON 对象（agent+prompt 信封）且携带 description 的调用
+  当 工具执行
+  那么 按 agent 名派发且 description 不影响派发语义
 
 <!-- 来源: shadow-006-tool-system -->
 ### Rule: tool-orchestration — 编排

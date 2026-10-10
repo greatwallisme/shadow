@@ -172,6 +172,34 @@ pub struct SubagentViewRow {
     pub label: String,
 }
 
+/// The plain-text projection of one stream face (REQ-SHADOW-038-TUI): the
+/// exact visible text the live-view overlay colors (`push_stream_face`) and
+/// the expanded task card's activity tails render, so the two faces cannot
+/// drift — the card tail is a slice of the same vocabulary the view shows.
+/// Markers ride the text (`●` actions, `⎿` results); only color differs
+/// between the two consumers.
+#[must_use]
+pub fn stream_face_lines(face: &StreamFace) -> Vec<String> {
+    match face {
+        StreamFace::Text(text) => text.lines().map(str::to_owned).collect(),
+        StreamFace::Action { tool, summary } => {
+            let mut line = format!("\u{25cf} {tool}");
+            if !summary.is_empty() {
+                line.push(' ');
+                line.push_str(summary);
+            }
+            vec![line]
+        }
+        StreamFace::Result { tool, ok } => {
+            vec![format!(
+                "\u{23bf} {tool} {}",
+                if *ok { "ok" } else { "failed" }
+            )]
+        }
+        StreamFace::Lifecycle(text) | StreamFace::Failure(text) => vec![text.clone()],
+    }
+}
+
 /// The open subagent live view (contract 213): which rows the owning task
 /// card offered, the selected row, the scroll offset and the follow flag.
 /// Pure display + navigation state — the buffers live on the model, every

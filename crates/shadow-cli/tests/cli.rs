@@ -353,7 +353,7 @@ fn test_production_task_tool_invokes_subagent() {
     std::fs::write(
         &fixture,
         r#"[
-            [{"type":"tool_call","call_id":"t0","tool_name":"task","arguments":{"prompt":"summarize"}}],
+            [{"type":"tool_call","call_id":"t0","tool_name":"task","arguments":{"description":"summarize","prompt":"summarize"}}],
             [{"type":"text","text":"subagent did the work"}],
             [{"type":"text","text":"parent final answer"}]
         ]"#,

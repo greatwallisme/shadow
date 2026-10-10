@@ -3575,7 +3575,7 @@ async fn test_origin_attribution_parallel_interleave() {
     let task_call = |id: &str| ProviderChunk::ToolCall {
         call_id: id.to_owned(),
         tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-        arguments: serde_json::json!({ "agent": "worker", "prompt": "think out loud" }),
+        arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": "think out loud" }),
     };
     let parent = crate::agent::ScriptedProvider::new(
         "parent",
@@ -3848,7 +3848,7 @@ async fn test_relay_preserves_grandchild_origin() {
                     0 => vec![Ok(ProviderChunk::ToolCall {
                         call_id: "call-gc".to_owned(),
                         tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-                        arguments: serde_json::json!({ "agent": "worker", "prompt": "gc" }),
+                        arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": "gc" }),
                     })],
                     // The GRANDCHILD's turn: a slow-ish text stream so the
                     // child's relay window observes it mid-flight.
@@ -5923,7 +5923,7 @@ async fn test_backfill_follows_original_order() {
     let task_call = |id: &str, prompt: &str| ProviderChunk::ToolCall {
         call_id: id.to_owned(),
         tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-        arguments: serde_json::json!({ "agent": "worker", "prompt": prompt }),
+        arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": prompt }),
     };
     let parent = CapturingParent {
         inner: crate::agent::ScriptedProvider::new(
@@ -6267,7 +6267,7 @@ async fn test_parent_cache_stable_under_fanout() {
     let task_call = |id: &str, prompt: &str| ProviderChunk::ToolCall {
         call_id: id.to_owned(),
         tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-        arguments: serde_json::json!({ "agent": "worker", "prompt": prompt }),
+        arguments: serde_json::json!({ "description": "test delegation",  "agent": "worker", "prompt": prompt }),
     };
     // The parent loop's provider: the scripted face wrapped in a capture
     // layer so the REAL request bytes are measurable per phase.
@@ -6618,13 +6618,13 @@ async fn test_sibling_panic_isolated() {
                 crate::tools::ToolCallRequest {
                     call_id: "call-boom".to_owned(),
                     tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-                    arguments: serde_json::json!({ "agent": "alpha", "prompt": "BOOM-PROMPT" }),
+                    arguments: serde_json::json!({ "description": "test delegation",  "agent": "alpha", "prompt": "BOOM-PROMPT" }),
                     original_order: 0,
                 },
                 crate::tools::ToolCallRequest {
                     call_id: "call-fine".to_owned(),
                     tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-                    arguments: serde_json::json!({ "agent": "beta", "prompt": "all calm" }),
+                    arguments: serde_json::json!({ "description": "test delegation",  "agent": "beta", "prompt": "all calm" }),
                     original_order: 1,
                 },
             ],
@@ -7133,7 +7133,7 @@ async fn test_orchestrator_parallel_limit_unchanged() {
         calls.push(ToolCallRequest {
             call_id: format!("call-task-{i}"),
             tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
-            arguments: serde_json::json!({ "prompt": format!("probe work {i}") }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": format!("probe work {i}") }),
             original_order: 6 + i,
         });
     }
@@ -7188,7 +7188,7 @@ async fn test_task_no_longer_barriers_batch() {
         ToolCallRequest {
             call_id: "call-task".to_owned(),
             tool_name: "task".to_owned(),
-            arguments: serde_json::json!({ "prompt": "long delegation" }),
+            arguments: serde_json::json!({ "description": "test delegation",  "prompt": "long delegation" }),
             original_order: 0,
         },
         ToolCallRequest {

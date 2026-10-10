@@ -3405,8 +3405,16 @@ impl Tool for TaskTool {
             self_bounded: true,
             ..def(
                 crate::subagent::TASK_TOOL_NAME,
-                "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent. Multiple task calls in one batch run concurrently (bounded by the subagent concurrency gate).",
-                serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." } }, "required": ["prompt"] }),
+                "Run a nested subagent turn with a prompt. Description is REQUIRED: a short (3-5 word) summary of what this delegation does — the delegation's display identity. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent, and the top-level `agent` argument is the preferred way to name one. Multiple task calls in one batch run concurrently (bounded by the subagent concurrency gate).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "description": { "type": "string", "description": "A short (3-5 word) description of what this delegation does" },
+                        "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." },
+                        "agent": { "type": "string", "description": "The agent name to dispatch (from the available_agents listing); omit for the default agent. Preferred over embedding {\"agent\": ...} inside prompt." }
+                    },
+                    "required": ["description", "prompt"]
+                }),
                 // Contract 188: the task tool joins the orchestrator's
                 // parallel segments. Sibling isolation and the result
                 // backfill order are the orchestrator's own guarantees
@@ -3426,6 +3434,21 @@ impl Tool for TaskTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let prompt = arg(&args, "prompt", "task")?;
+            // REQ-SHADOW-038-CORE: `description` is the delegation's required
+            // display identity — the one channel that makes a card one line
+            // and mutually distinctive without the render layer squeezing the
+            // prompt. A call without it is rejected at the same boundary as a
+            // call without `prompt`, so a model that skips the schema gets a
+            // retriable error instead of an anonymous delegation.
+            let description = arg(&args, "description", "task")?;
+            if description.trim().is_empty() {
+                return Err(ToolError::InvalidArguments {
+                    tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+                    detail:
+                        "missing string `description` (a short summary of the task is required)"
+                            .to_owned(),
+                });
+            }
             // A top-level {"agent": ...} argument (contract 164 review fix
             // F1) names the agent without the JSON-in-prompt envelope; it
             // wins over any envelope inside the prompt string. The runner
@@ -10828,6 +10851,189 @@ mod tests {
             ask,
             task_list + 1,
             "AskUserQuestion follows the task-tool family: {names:?}"
+        );
+    }
+
+    // --- REQ-SHADOW-038-CORE: the task tool's description identity face ---
+
+    #[test]
+    fn test_task_tool_schema_requires_description() {
+        let registry = builtin_registry();
+        let schema = registry
+            .get(crate::subagent::TASK_TOOL_NAME)
+            .expect("task registered")
+            .definition()
+            .input_schema
+            .clone();
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .expect("required array");
+        let names: Vec<&str> = required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            names.contains(&"description") && names.contains(&"prompt"),
+            "description and prompt are both required: {names:?}"
+        );
+        let description_type = schema
+            .pointer("/properties/description/type")
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(
+            description_type,
+            Some("string"),
+            "description is a declared string property"
+        );
+    }
+
+    #[test]
+    fn test_task_tool_schema_declares_agent() {
+        let registry = builtin_registry();
+        let schema = registry
+            .get(crate::subagent::TASK_TOOL_NAME)
+            .expect("task registered")
+            .definition()
+            .input_schema
+            .clone();
+        let agent_type = schema
+            .pointer("/properties/agent/type")
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(
+            agent_type,
+            Some("string"),
+            "agent is a declared string property"
+        );
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .expect("required array");
+        let names: Vec<&str> = required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(!names.contains(&"agent"), "agent stays optional: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn test_task_tool_missing_description_rejected() {
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let error = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({ "prompt": "work" }),
+        )
+        .await
+        .expect_err("a description-less call is rejected");
+        let text = error.to_string();
+        assert!(
+            text.contains("description"),
+            "the error names the missing parameter: {text}"
+        );
+        let empty = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({ "description": "   ", "prompt": "work" }),
+        )
+        .await
+        .expect_err("a whitespace-only description is rejected");
+        assert!(
+            empty.to_string().contains("description"),
+            "the blank-description error names the parameter: {empty}"
+        );
+    }
+
+    /// Captures the payload each dispatch hands the runner, so the envelope
+    /// test can pin what reaches the subagent layer.
+    #[derive(Debug)]
+    struct CapturingTaskRunner {
+        payloads: std::sync::Mutex<Vec<String>>,
+    }
+    impl CapturingTaskRunner {
+        fn new() -> Self {
+            Self {
+                payloads: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn recorded(&self) -> Vec<String> {
+            self.payloads
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .clone()
+        }
+    }
+    impl crate::tools::SubagentRunner for CapturingTaskRunner {
+        fn run(
+            &self,
+            _parent_call_id: Option<&str>,
+            prompt: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
+        {
+            self.payloads
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .push(prompt.to_owned());
+            Box::pin(async move { Ok("delegation done".to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_task_tool_envelope_still_dispatches() {
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let runner = std::sync::Arc::new(CapturingTaskRunner::new());
+        ctx.subagent = Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
+        );
+        // The legacy JSON-in-prompt envelope keeps dispatching; description
+        // rides along as display identity only.
+        run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "description": "envelope check",
+                "prompt": "{\"agent\": \"worker\", \"prompt\": \"think\"}"
+            }),
+        )
+        .await
+        .expect("the envelope call dispatches");
+        // The top-level `agent` argument keeps winning over the envelope.
+        run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "agent": "top-agent",
+                "description": "top agent check",
+                "prompt": "plain text"
+            }),
+        )
+        .await
+        .expect("the top-level agent call dispatches");
+        let payloads = runner.recorded();
+        assert_eq!(payloads.len(), 2, "both calls reached the runner");
+        assert!(
+            payloads[0].contains("\"worker\"") && payloads[0].contains("\"think\""),
+            "the envelope payload passes through verbatim: {}",
+            payloads[0]
+        );
+        assert!(
+            !payloads[0].contains("description"),
+            "description never leaks into the dispatch payload: {}",
+            payloads[0]
+        );
+        assert!(
+            payloads[1].contains("\"top-agent\""),
+            "the top-level agent argument wins: {}",
+            payloads[1]
         );
     }
 
