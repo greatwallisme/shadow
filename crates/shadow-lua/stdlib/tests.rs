@@ -94,6 +94,161 @@ fn test_shadow_fs_read_write() {
     // The temp root is removed by the guard on drop (cleanup).
 }
 
+/// Builds a Project sandbox whose primary root is `script_dir` with `extra`
+/// roots appended (REQ-SHADOW-037-FSROOTS).
+fn sandbox_with_roots(script_dir: PathBuf, extra: Vec<PathBuf>) -> LuaSandbox {
+    LuaSandbox::with_terminal_sink_and_roots(
+        SandboxTier::Project,
+        script_dir,
+        extra,
+        SandboxLimits::default(),
+        crate::sandbox::TerminalSink::Stdout,
+    )
+    .expect("sandbox builds")
+}
+
+#[test]
+fn test_fs_reads_resolve_across_roots() {
+    // REQ-SHADOW-037-FSROOTS: with roots [script dir, project root], a
+    // script reads project files by project-root-relative path.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::write(project_dir.join("lib.txt"), "from project root").expect("project file writes");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir]);
+    let value = sandbox
+        .eval(r#"shadow.fs.read_file("lib.txt")"#)
+        .expect("the project file is readable across roots");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "from project root"),
+        "{value:?}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_existing_file_in_place_across_roots() {
+    // REQ-SHADOW-037-FSROOTS: an existing project file is rewritten in
+    // place — no copy lands in the script directory.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::write(project_dir.join("notes.txt"), "old").expect("project file writes");
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    sandbox
+        .exec(r#"shadow.fs.write_file("notes.txt", "new")"#)
+        .expect("writes in place");
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("notes.txt")).expect("reads"),
+        "new",
+        "the original file is updated"
+    );
+    assert!(
+        !script_dir.join("notes.txt").exists(),
+        "no duplicate lands in the script directory"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_new_file_lands_primary_root() {
+    // REQ-SHADOW-037-FSROOTS: a brand-new path lands in the PRIMARY root
+    // (the script directory), keeping sibling-file writes where they were.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    sandbox
+        .exec(r#"shadow.fs.write_file("brand-new.txt", "v")"#)
+        .expect("writes");
+    assert!(
+        script_dir.join("brand-new.txt").exists(),
+        "the new file lands in the script directory"
+    );
+    assert!(
+        !project_dir.join("brand-new.txt").exists(),
+        "the project root is not polluted"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_fs_symlink_escape_rejected_across_roots() {
+    // REQ-SHADOW-037-FSROOTS: the per-component symlink walk holds on EVERY
+    // root — a link in the script dir pointing outside both roots is still
+    // refused even though the project root is also a root.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let secret = std::env::temp_dir().join(format!("shadow-secret-{}", std::process::id()));
+    std::fs::write(&secret, "secret").expect("secret writes");
+    std::os::unix::fs::symlink(&secret, script_dir.join("leak")).expect("link creates");
+    std::fs::write(project_dir.join("ok.txt"), "visible").expect("project file writes");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    let error = sandbox
+        .eval(r#"shadow.fs.read_file("leak")"#)
+        .expect_err("the out-of-bounds link is refused");
+    assert!(
+        error.to_string().contains("not found under any"),
+        "the link never resolves to the outside file: {error}"
+    );
+    let value = sandbox
+        .eval(r#"shadow.fs.read_file("ok.txt")"#)
+        .expect("the project file reads across roots");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "visible"),
+        "{value:?}"
+    );
+    let _ = std::fs::remove_file(&secret);
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_glob_expands_across_roots() {
+    // REQ-SHADOW-037-FSROOTS: glob expands under every root; results are
+    // root-relative and cross-root duplicates merge.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::write(script_dir.join("a.lua"), "return 1").expect("script-dir file writes");
+    std::fs::write(project_dir.join("b.lua"), "return 2").expect("project file writes");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir]);
+    let value = sandbox
+        .eval(r#"shadow.glob.expand("*.lua")"#)
+        .expect("glob expands across roots");
+    let matches = match value {
+        mlua::Value::Table(table) => table
+            .sequence_values::<String>()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert!(
+        matches.contains(&"a.lua".to_owned()) && matches.contains(&"b.lua".to_owned()),
+        "both roots' matches are listed: {matches:?}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_escape_shapes_still_rejected_multiroot() {
+    // REQ-SHADOW-037-FSROOTS: the shape rejections hold against the whole
+    // root sequence, not just the first root.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir]);
+    for code in [
+        r#"shadow.fs.read_file("../x")"#,
+        r#"shadow.fs.read_file("/etc/passwd")"#,
+    ] {
+        let error = sandbox.exec(code).expect_err("the escape is rejected");
+        assert!(error.to_string().contains("escapes"), "{code}: {error}");
+    }
+    drop(script_guard);
+    drop(project_guard);
+}
+
 #[test]
 #[cfg(unix)]
 fn test_shadow_fs_symlink_escape_rejected() {
@@ -104,13 +259,15 @@ fn test_shadow_fs_symlink_escape_rejected() {
     std::fs::write(&secret, "secret-content").expect("secret writes");
     let link = root.join("leak");
     std::os::unix::fs::symlink(&secret, &link).expect("symlink creates");
-    // Reading through the link must not return the outside content.
+    // Reading through the link must not return the outside content — and the
+    // uniform not-found face keeps a script from probing whether an
+    // out-of-bounds path exists at all (REQ-SHADOW-037-FSROOTS).
     let error = sandbox
         .eval(r#"shadow.fs.read_file("leak")"#)
         .expect_err("symlink read rejected");
     assert!(
-        error.to_string().contains("escapes"),
-        "rejects the read escape: {error}"
+        error.to_string().contains("not found under any"),
+        "the linked read never resolves: {error}"
     );
     // Writing through the link must not write the outside target.
     let error = sandbox
@@ -149,8 +306,8 @@ fn test_shadow_fs_nested_symlink_escape_rejected() {
         .eval(r#"shadow.fs.read_file("vendor/a/leak/passwd")"#)
         .expect_err("nested symlink read rejected");
     assert!(
-        error.to_string().contains("escapes"),
-        "rejects the nested escape: {error}"
+        error.to_string().contains("not found under any"),
+        "the nested linked read never resolves: {error}"
     );
     let error = sandbox
         .eval(r#"shadow.fs.write_file("vendor/a/leak/pwn", "x")"#)
@@ -744,10 +901,7 @@ fn test_fs_read_fifo_hits_native_deadline() {
     let started = std::time::Instant::now();
     let result = sandbox.eval(r#"shadow.fs.read_file("flood.pipe")"#);
     let elapsed = started.elapsed();
-    let error = match result {
-        Err(error) => error,
-        Ok(value) => panic!("the endless FIFO read returned {value:?}"),
-    };
+    let error = result.expect_err("the endless FIFO read is killed, not returned");
     let text = error.to_string();
     assert!(
         text.contains("sandbox timeout exceeded"),

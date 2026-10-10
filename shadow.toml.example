@@ -310,8 +310,9 @@ enabled = false
 # ---- 用户 Lua 工具脚本（合约 164：双闸实验通道）----
 # enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
 # .shadow/lua/ 下每个 *.lua 脚本：每个脚本在自己独立的 Lua 虚拟机里执行，
-# 沙箱根是 .shadow/lua/ 目录本身（同一目录下的脚本共享这个根，与项目内
-# 其他受信文件同级——脚本可以读写同目录的其他脚本）。经
+# 脚本可用 require("lib.util") 从 .shadow/lua/ 的子目录装载自己的模块
+# （点分名映射子目录路径，模块与入口同虚拟机执行、同受沙箱钳制；顶层
+# *.lua 只作启动入口，不能被 require）。经
 # shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具会进会话
 # 工具表（与内建工具同名会被拒绝并警告，内建永远优先）；脚本里的
 # shadow.terminal.write 输出会被收集成启动诊断，不会写进终端或协议流。
@@ -321,6 +322,20 @@ enabled = false
 # 同一双闸还控制全局插件目录 ~/.shadow/lua/（操作者自己的目录，不受项目
 # 信任门控，脚本额外获得 shadow.process / shadow.http 特权模块）；项目与
 # 全局注册同名工具时项目脚本胜出并警告点名著覆盖的全局工具。
+#
+# 资源限额（可配置，不写用缺省 30 秒 / 128 MiB）：timeout_secs 钳每个脚本
+# 的执行 deadline（含 fs/http/process 等原生阻塞调用），1..=600；memory_mb
+# 是每个脚本虚拟机的内存上限，16..=1024（缺省足以容纳 shadow.fs 单次
+# 64 MiB 读帽）。越界或类型错启动即报错，不会静默取缺省。
+# timeout_secs = 30
+# memory_mb = 128
+#
+# 文件访问根：shadow.fs / shadow.glob 的访问根 = 脚本所在目录 + 当前项目
+# 根（读面依序试根取首个存在者；写已有文件就地写，新文件落脚本目录）。
+# fs_roots 追加更多根（绝对路径或相对项目根的相对路径；`..` 成分启动即
+# 拒绝）。它是安全键：只能由 managed/global/local 层设置，项目层写了会被
+# 剥除并记违规——不受信项目不能借此扩大脚本的文件视野。
+# fs_roots = ["/srv/shared-assets"]
 # [lua]
 # enabled = true
 

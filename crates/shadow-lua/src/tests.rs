@@ -942,8 +942,9 @@ fn test_load_root_whitelist_excludes_io_os_package() {
         .eval(r#"tostring(os) .. "/" .. tostring(io) .. "/" .. tostring(package) .. "/" .. tostring(require)"#)
         .expect("globals readable");
     assert!(
-        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "nil/nil/nil/nil"),
-        "io/os/package/require absent at the load root: {value:?}"
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy().starts_with("nil/nil/nil/function")),
+        "io/os/package absent at the load root and require is the host-controlled \
+         module face (REQ-SHADOW-037-MODULES revision): {value:?}"
     );
 }
 
@@ -961,6 +962,204 @@ fn test_load_root_whitelist_keeps_safe_globals() {
         matches!(&value, mlua::Value::Boolean(true)),
         "whitelist six libs plus base plus shadow entry point present: {value:?}"
     );
+}
+
+#[test]
+fn test_default_limits_thirty_seconds_128_mib() {
+    // REQ-SHADOW-037-LIMITS: the default budget fits a real tool script —
+    // the 64 MiB fs read cap holds inside the memory ceiling and a tool call
+    // gets bash-order wall clock.
+    let limits = SandboxLimits::default();
+    assert_eq!(limits.memory_bytes, 128 * 1024 * 1024);
+    assert_eq!(limits.timeout, std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn test_configured_memory_limit_enforces_kill() {
+    // REQ-SHADOW-037-LIMITS: a configured ceiling (16 MiB, the config
+    // minimum) is enforced by the VM guard.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        memory_bytes: 16 * 1024 * 1024,
+        timeout: std::time::Duration::from_secs(30),
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    let error = sandbox
+        .exec(r#"local t = {} for i = 1, 40000 do t[i] = string.rep("x", 1024) end"#)
+        .expect_err("the 40+ MiB allocation trips the 16 MiB ceiling");
+    assert!(
+        error.to_string().contains("not enough memory") || error.to_string().contains("limit"),
+        "memory guard fires: {error}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_native_call_deadline_uses_configured_timeout() {
+    // REQ-SHADOW-037-LIMITS: the configured deadline clamps native blocking
+    // calls too — one knob, no second constant.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        memory_bytes: 128 * 1024 * 1024,
+        timeout: std::time::Duration::from_millis(300),
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Global, &root, limits).expect("sandbox builds");
+    let started = std::time::Instant::now();
+    let error = sandbox
+        .exec(r#"shadow.process.run_with_timeout("sleep 30", -1)"#)
+        .expect_err("the negative script timeout falls back to the configured deadline");
+    assert!(
+        error.to_string().contains("timed out"),
+        "native call clamped by the configured deadline: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the configured 300ms deadline fired, not a longer constant: {:?}",
+        started.elapsed()
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_require_loads_and_caches_module() {
+    // REQ-SHADOW-037-MODULES: a dotted module loads from the script root's
+    // subdirectory and caches per VM — the module chunk runs exactly once.
+    let (root, guard) = temp_root();
+    std::fs::create_dir_all(root.join("lib")).expect("lib dir creates");
+    std::fs::write(
+        root.join("lib").join("util.lua"),
+        r"
+count = (count or 0) + 1
+return { counter = function() return count end }
+",
+    )
+    .expect("module writes");
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    let value = sandbox
+        .eval(
+            r#"
+local m1 = require("lib.util")
+local m2 = require("lib.util")
+return tostring(m1 == m2) .. "/" .. tostring(m1.counter())
+"#,
+        )
+        .expect("module loads and caches");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "true/1"),
+        "same table, one execution: {value:?}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_require_nested_module_chain() {
+    // REQ-SHADOW-037-MODULES: a module may require further modules — the
+    // whole chain loads inside the same VM.
+    let (root, guard) = temp_root();
+    for dir in ["x", "y", "z"] {
+        std::fs::create_dir_all(root.join(dir)).expect("module dir creates");
+    }
+    std::fs::write(
+        root.join("x").join("a.lua"),
+        r#"return { b = require("y.b") }"#,
+    )
+    .expect("module a writes");
+    std::fs::write(
+        root.join("y").join("b.lua"),
+        r#"return { c = require("z.c") }"#,
+    )
+    .expect("module b writes");
+    std::fs::write(root.join("z").join("c.lua"), r"return 42").expect("module c writes");
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    let value = sandbox
+        .eval(r#"return tostring(require("x.a").b.c)"#)
+        .expect("the chain loads");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "42"),
+        "the whole chain resolves: {value:?}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_require_missing_module_error_names_search_root() {
+    // REQ-SHADOW-037-MODULES: a missing module is a named error carrying the
+    // module name and the searched root.
+    let (sandbox, _guard) = project_sandbox();
+    let error = sandbox
+        .exec(r#"require("lib.nope")"#)
+        .expect_err("a missing module errors");
+    let text = error.to_string();
+    assert!(text.contains("lib.nope"), "{text}");
+    assert!(text.contains("module root"), "{text}");
+}
+
+#[test]
+fn test_require_rejects_top_level_entry_file() {
+    // REQ-SHADOW-037-MODULES: a top-level entry file is structurally
+    // unreachable from require — single-segment names only take the
+    // `<root>/<name>/init.lua` form.
+    let (root, guard) = temp_root();
+    std::fs::write(root.join("entry.lua"), "return 1").expect("entry writes");
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    let error = sandbox
+        .exec(r#"require("entry")"#)
+        .expect_err("a top-level entry file is not requireable");
+    assert!(
+        error.to_string().contains("module 'entry' not found"),
+        "{error}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_require_rejects_malformed_names() {
+    // REQ-SHADOW-037-MODULES: malformed names are named rejections that
+    // never touch the filesystem.
+    let (sandbox, _guard) = project_sandbox();
+    for name in ["", "a..b", ".a", "a.", "../x", "/abs", "a/b"] {
+        let code = format!(r"require('{name}')");
+        let error = sandbox
+            .exec(&code)
+            .expect_err("a malformed module name is rejected");
+        assert!(
+            error.to_string().contains("invalid module name"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_require_module_deadline_inherited() {
+    // REQ-SHADOW-037-MODULES: module code runs in the SAME VM, so the
+    // deadline hook kills a module's dead loop with no second enforcement
+    // path.
+    let (root, guard) = temp_root();
+    std::fs::create_dir_all(root.join("bad")).expect("module dir creates");
+    std::fs::write(root.join("bad").join("loop.lua"), "while true do end").expect("module writes");
+    let limits = SandboxLimits {
+        memory_bytes: 128 * 1024 * 1024,
+        timeout: std::time::Duration::from_millis(200),
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    let started = std::time::Instant::now();
+    let error = sandbox
+        .exec(r#"require("bad.loop")"#)
+        .expect_err("the module's dead loop is killed by the inherited deadline");
+    assert!(
+        error.to_string().contains("timed out"),
+        "module code is clamped: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the kill lands near the 200ms deadline: {:?}",
+        started.elapsed()
+    );
+    sandbox.eval("1 + 1").expect("vm reusable after the kill");
+    drop(guard);
 }
 
 #[test]

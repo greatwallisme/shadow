@@ -2624,6 +2624,104 @@ pub fn lua_enabled_from_config(config: Option<&Config>) -> Result<bool, String> 
     }
 }
 
+/// The resolved `[lua]` sandbox resource settings (REQ-SHADOW-037-LIMITS /
+/// REQ-SHADOW-037-FSROOTS). Defaults mirror the runtime `SandboxLimits`
+/// default; shadow-config stays dependency-free of shadow-lua, so the
+/// conversion happens at the CLI assembly edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSandboxSettings {
+    /// The sandbox deadline in seconds (1..=600): clamps both the Lua
+    /// instruction hook and every native blocking call.
+    pub timeout_secs: u64,
+    /// The VM memory ceiling in MiB (16..=1024).
+    pub memory_mb: usize,
+    /// Extra `shadow.fs` / `shadow.glob` roots (absolute, or relative to the
+    /// session cwd). Security-keyed: only operator layers can set it.
+    pub fs_roots: Vec<String>,
+}
+
+impl Default for LuaSandboxSettings {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 30,
+            memory_mb: 128,
+            fs_roots: Vec::new(),
+        }
+    }
+}
+
+/// Reads one `[lua]` integer setting with a range clamp: absent resolves to
+/// `default`, an in-range integer resolves to itself, anything else is a
+/// named error carrying the key.
+fn lua_setting_integer(
+    config: Option<&Config>,
+    key: &str,
+    low: i64,
+    high: i64,
+    default: u64,
+) -> Result<u64, String> {
+    let Some(config) = config else {
+        return Ok(default);
+    };
+    match config.get(key) {
+        None => Ok(default),
+        Some(toml::Value::Integer(value)) if (low..=high).contains(value) => u64::try_from(*value)
+            .map_err(|source| {
+                format!("{key}: the value must be an integer between {low} and {high} ({source})")
+            }),
+        Some(toml::Value::Integer(value)) => Err(format!(
+            "{key}: the value must be an integer between {low} and {high} (found {value})"
+        )),
+        Some(other) => Err(format!(
+            "{key}: the value must be an integer between {low} and {high} (found {other})"
+        )),
+    }
+}
+
+/// The single read of the `[lua]` sandbox resource settings
+/// (REQ-SHADOW-037-LIMITS): `lua.timeout_secs` (1..=600, default 30) and
+/// `lua.memory_mb` (16..=1024, default 128) plus the `lua.fs_roots` string
+/// array (REQ-SHADOW-037-FSROOTS; security-keyed at the merge layer, so a
+/// project-layer value never reaches here). Absent keys resolve to the
+/// defaults; a present-but-invalid value is a named error that fails the
+/// session build (the `lua.enabled` semantics).
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key when any value is
+/// present but mis-shaped or out of range.
+pub fn lua_sandbox_settings_from_config(
+    config: Option<&Config>,
+) -> Result<LuaSandboxSettings, String> {
+    let timeout_secs = lua_setting_integer(config, "lua.timeout_secs", 1, 600, 30)?;
+    let memory_mb_value = lua_setting_integer(config, "lua.memory_mb", 16, 1024, 128)?;
+    let memory_mb = usize::try_from(memory_mb_value).map_err(|source| {
+        format!("lua.memory_mb: the value does not fit this platform: {source}")
+    })?;
+    let fs_roots = match config.and_then(|layer| layer.get("lua.fs_roots")) {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                toml::Value::String(text) if !text.is_empty() => Ok(text.clone()),
+                other => Err(format!(
+                    "lua.fs_roots: every entry must be a non-empty string (found {other})"
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(format!(
+                "lua.fs_roots: the value must be an array of non-empty strings (found {other})"
+            ));
+        }
+    };
+    Ok(LuaSandboxSettings {
+        timeout_secs,
+        memory_mb,
+        fs_roots,
+    })
+}
+
 // --- Lifecycle hooks (contract 163) ----------------------------------------
 
 /// The default per-hook execution timeout (contract 163): generous enough
@@ -5632,6 +5730,109 @@ pub(crate) mod tests {
             .expect("loads");
         let error = super::checkpointing_from_config(Some(&config)).expect_err("non-boolean fails");
         assert!(error.contains("must be a boolean"), "{error}");
+    }
+
+    #[test]
+    fn test_lua_sandbox_settings_defaults_and_overrides() {
+        // REQ-SHADOW-037-LIMITS: absent keys resolve to the 30s / 128MiB
+        // defaults with no fs roots; present keys override them.
+        assert_eq!(
+            super::lua_sandbox_settings_from_config(None).expect("no config"),
+            super::LuaSandboxSettings::default()
+        );
+        let config = loader_with(BTreeMap::new()).load().expect("loads");
+        assert_eq!(
+            super::lua_sandbox_settings_from_config(Some(&config)).expect("defaults resolve"),
+            super::LuaSandboxSettings::default()
+        );
+
+        let config = loader_with(BTreeMap::new())
+            .with_global(
+                toml::from_str(
+                    "[lua]\ntimeout_secs = 120\nmemory_mb = 256\nfs_roots = [\"assets\"]\n",
+                )
+                .expect("toml"),
+            )
+            .load()
+            .expect("loads");
+        let settings = super::lua_sandbox_settings_from_config(Some(&config)).expect("resolves");
+        assert_eq!(settings.timeout_secs, 120);
+        assert_eq!(settings.memory_mb, 256);
+        assert_eq!(settings.fs_roots, vec!["assets".to_owned()]);
+    }
+
+    #[test]
+    fn test_lua_sandbox_settings_range_and_type_errors_named() {
+        // REQ-SHADOW-037-LIMITS: out-of-range and mis-typed values fail with
+        // the key named (session-build-fatal, same as lua.enabled).
+        let sources = [
+            "[lua]\ntimeout_secs = 0\n",
+            "[lua]\ntimeout_secs = 601\n",
+            "[lua]\ntimeout_secs = \"x\"\n",
+            "[lua]\nmemory_mb = 15\n",
+            "[lua]\nmemory_mb = 1025\n",
+            "[lua]\nmemory_mb = 3.5\n",
+        ];
+        for source in sources {
+            let config = loader_with(BTreeMap::new())
+                .with_global(toml::from_str(source).expect("toml"))
+                .load()
+                .expect("loads");
+            let error = super::lua_sandbox_settings_from_config(Some(&config))
+                .expect_err("invalid value fails");
+            assert!(
+                error.contains("lua.timeout_secs") || error.contains("lua.memory_mb"),
+                "{source}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lua_fs_roots_shape_errors_named() {
+        // REQ-SHADOW-037-FSROOTS: the fs_roots read validates the array
+        // shape and names the key on every failure form.
+        for source in [
+            "[lua]\nfs_roots = [\"\"]\n",
+            "[lua]\nfs_roots = \"assets\"\n",
+        ] {
+            // The global layer: `lua.fs_roots` is security-keyed, so a local
+            // fixture without the trusted-local state would be stripped.
+            let config = loader_with(BTreeMap::new())
+                .with_global(toml::from_str(source).expect("toml"))
+                .load()
+                .expect("loads");
+            let error = super::lua_sandbox_settings_from_config(Some(&config))
+                .expect_err("invalid fs_roots shape fails");
+            assert!(error.contains("lua.fs_roots"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_lua_fs_roots_stripped_from_project_layer() {
+        // REQ-SHADOW-037-FSROOTS: the extension list is security-keyed — a
+        // project layer cannot widen the script filesystem view, and the
+        // strip records the violation.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[lua]\nfs_roots = [\"/tmp/leak\"]\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let settings = super::lua_sandbox_settings_from_config(Some(&config)).expect("resolves");
+        assert!(
+            settings.fs_roots.is_empty(),
+            "project-layer fs_roots is stripped: {:?}",
+            settings.fs_roots
+        );
+        assert!(
+            config
+                .violations()
+                .iter()
+                .any(|violation| violation.key == "lua.fs_roots"),
+            "the strip records a violation: {:?}",
+            config.violations()
+        );
     }
 
     #[test]

@@ -53,10 +53,14 @@ pub struct SandboxLimits {
 }
 
 impl Default for SandboxLimits {
+    /// REQ-SHADOW-037-LIMITS: sized so a real tool script fits — the 64 MiB
+    /// `shadow.fs` read cap must hold inside the memory ceiling, and a tool
+    /// call gets the same order of budget as a bash invocation. The
+    /// `lua.timeout_secs` / `lua.memory_mb` config keys override both.
     fn default() -> Self {
         Self {
-            memory_bytes: 32 * 1024 * 1024,
-            timeout: std::time::Duration::from_secs(5),
+            memory_bytes: 128 * 1024 * 1024,
+            timeout: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -287,7 +291,10 @@ impl From<mlua::Error> for SandboxError {
 pub struct LuaSandbox {
     lua: Mutex<Lua>,
     tier: SandboxTier,
-    root: PathBuf,
+    /// Ordered filesystem roots (REQ-SHADOW-037-FSROOTS): index 0 is the
+    /// PRIMARY root (the script directory — also the `require` module search
+    /// root); the session project root and configured `lua.fs_roots` follow.
+    roots: Vec<PathBuf>,
     limits: SandboxLimits,
     /// The fired-deadline flag shared by every thread's instruction hook;
     /// each thread that observes it escalates ITSELF to every-instruction
@@ -362,21 +369,43 @@ impl LuaSandbox {
         limits: SandboxLimits,
         sink: TerminalSink,
     ) -> Result<Self, SandboxError> {
+        Self::with_terminal_sink_and_roots(tier, root, Vec::new(), limits, sink)
+    }
+
+    /// [`LuaSandbox::with_terminal_sink`] with the additional filesystem
+    /// roots after the primary (REQ-SHADOW-037-FSROOTS): the session project
+    /// root and the configured `lua.fs_roots` entries, in that order. The
+    /// primary root stays the script directory — `shadow.fs` writes of new
+    /// paths land there and `require` searches only there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Lua VM cannot be built or the whitelist entry
+    /// point cannot be installed.
+    pub fn with_terminal_sink_and_roots(
+        tier: SandboxTier,
+        root: impl Into<PathBuf>,
+        extra_roots: Vec<PathBuf>,
+        limits: SandboxLimits,
+        sink: TerminalSink,
+    ) -> Result<Self, SandboxError> {
         // Contract 227 load-root whitelist: only the safe Lua libraries are
         // linked into the VM. mlua always loads the base `_G` table itself
         // (state/raw.rs), so the hide list in `install_shadow_with_sink`
         // remains the defense for the base-carried escapes; `os` / `io` /
-        // `package` / `require` never exist at all.
+        // `package` never exist at all and `require` is the host-controlled
+        // module face (REQ-SHADOW-037-MODULES).
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::COROUTINE | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::new()).map_err(SandboxError::from)?;
-        let root: PathBuf = root.into();
+        let mut roots = vec![root.into()];
+        roots.extend(extra_roots);
         let terminal_text = Arc::new(Mutex::new(String::new()));
         let registrations = Arc::new(Mutex::new(Registrations::default()));
         let deadline = Arc::new(AtomicBool::new(false));
         install_shadow_with_sink(
             &lua,
             tier,
-            &root,
+            &roots,
             &registrations,
             &limits,
             sink,
@@ -390,7 +419,7 @@ impl LuaSandbox {
         Ok(Self {
             lua: Mutex::new(lua),
             tier,
-            root,
+            roots,
             limits,
             deadline,
             registrations,
@@ -419,10 +448,17 @@ impl LuaSandbox {
         self.tier
     }
 
-    /// The filesystem root scripts may touch through `shadow.fs`.
+    /// The primary filesystem root scripts may touch through `shadow.fs` (the
+    /// script directory; also the `require` module search root).
     #[must_use]
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0]
+    }
+
+    /// Every ordered filesystem root (primary first; REQ-SHADOW-037-FSROOTS).
+    #[must_use]
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     /// Executes a chunk. The deadline watchdog is armed before running.
@@ -676,7 +712,7 @@ impl LuaSandbox {
 fn install_shadow_with_sink(
     lua: &Lua,
     tier: SandboxTier,
-    root: &Path,
+    roots: &[PathBuf],
     registrations: &Arc<Mutex<Registrations>>,
     limits: &SandboxLimits,
     sink: TerminalSink,
@@ -685,13 +721,17 @@ fn install_shadow_with_sink(
     let globals = lua.globals();
     // Hide the system channels: scripts must go through `shadow.*`. `print` is
     // removed too so host stdout is only reachable via `shadow.terminal.write`.
+    // `require` is NOT on the hide list: it is reinstalled below as the
+    // host-controlled module face (REQ-SHADOW-037-MODULES) — the C `package`
+    // system stays absent, so arbitrary code loading remains impossible.
     for name in [
-        "os", "io", "package", "require", "dofile", "loadfile", "load", "debug", "print",
+        "os", "io", "package", "dofile", "loadfile", "load", "debug", "print",
     ] {
         globals.set(name, mlua::Nil)?;
     }
     let shadow = lua.create_table()?;
-    crate::stdlib::install_shadow_modules(lua, tier, root, &shadow, limits)?;
+    crate::stdlib::install_shadow_modules(lua, tier, roots, &shadow, limits)?;
+    crate::modules::install_require(lua, &roots[0])?;
     // Rebind the terminal bridge to the caller-chosen sink AFTER the stdlib
     // install (contract 164 review fix F3): the collected sink keeps the
     // module present (the 016 tier matrix is unchanged) but never lets

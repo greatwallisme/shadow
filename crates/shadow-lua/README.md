@@ -36,6 +36,9 @@ experimental_lua = true
 
 - 只扫描目录下扩展名为 `.lua` 的文件，按文件名排序逐个装载。
 - **每个脚本一个独立 VM**：脚本间注册互不冲突，但也不能互相访问。
+- 脚本内部用 `require("lib.util")` 拆分代码：点分名映射到本目录的子目录
+  （`lib/util.lua`，或 `lib/util/init.lua`），模块与本入口在**同一 VM** 执行、
+  同受沙箱钳制，结果按 VM 缓存。**顶层 `*.lua` 只作启动入口**，不能被 require。
 - 脚本在装载期执行一遍顶层代码——注册调用必须发生在装载期。
 - 某个脚本报错（语法错/运行错/没注册任何工具）只跳过该脚本，stderr 出具名诊断，
   其余脚本照常装载。
@@ -90,11 +93,11 @@ shadow.register_tool(
 
 | 模块 | 函数 | 说明 |
 | --- | --- | --- |
-| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 脚本所在目录**（`..`/绝对路径/盘符前缀被具名拒绝，symlink 逃逸同样被拒）；目标不存在时 `read_file` 报错而非返回 nil |
+| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 脚本所在目录 + 当前项目根**（`[lua] fs_roots` 可再追加，见 §4），读面依序试根取首个存在者，写已有文件就地写、新文件落脚本目录；`..`/绝对路径/盘符前缀被具名拒绝，symlink 逐根走查防逃逸；目标不存在时 `read_file` 报错而非返回 nil |
 | `shadow.path` | `join(a, b)` / `basename(p)` / `dirname(p)` | 跨平台路径拼接与拆分 |
 | `shadow.json` | `encode(value)` / `decode(text)` | JSON 序列化与解析 |
 | `shadow.regex` | `is_match(pattern, text)` / `find(pattern, text)` | 正则匹配与查找 |
-| `shadow.glob` | `expand(pattern)` | 在脚本目录根下展开 glob 模式 |
+| `shadow.glob` | `expand(pattern)` | 在每个访问根下展开 glob 模式，结果为根相对路径（跨根同名合并） |
 | `shadow.time` | `now()` / `epoch()` | 当前时间 / Unix 秒 |
 | `shadow.env` | `get(name)` | 环境变量读取，默认拒绝、凭据名单永拒、白名单放行 |
 | `shadow.terminal` | `write(text)` | 输出通道：交互会话走进程 stdout；协议/TUI 会话被收进运行报告 |
@@ -111,19 +114,27 @@ shadow.register_tool(
 
 ## 4. 沙箱边界（写脚本前必读）
 
-- **没有的东西**：Lua 的 `os`、`io`、`package`、`require`、`debug` 从装载根就不存在；
+- **没有的东西**：Lua 的 `os`、`io`、`package`、`debug` 从装载根就不存在；
   `print` 被移除（用 `shadow.terminal.write`）。一切系统能力走 `shadow.*` 白名单。
+- **唯一的代码装载面是受控 `require`**：点分名映射到脚本目录的子目录
+  （`a.b` → `a/b.lua` 或 `a/b/init.lua`；单段名只取目录形态，顶层入口文件
+  require 不到），per-VM 缓存，同 VM 执行（deadline/内存/协程守卫自动继承）。
+  `load`/`dofile`/`loadstring` 仍被移除。
 - **可用的 Lua 自身库**：`table`、`string`、`math`、`coroutine`、`utf8`（`_G`/base 随之在位，
   `pcall`/`tostring`/`select` 等常规函数可用）。
 - **协程可用且被沙箱接管**：`coroutine.create`/`coroutine.wrap` 创建的线程自动带 deadline
   hook，超时照样击杀；错误对象跨 `wrap` 边界保持原值（`pcall` 拿回的是原 table，不是字符串）。
-- **文件访问根**：`shadow.fs`/`shadow.glob` 的根是**脚本所在目录**，不是项目根——想在项目根
-  读写，路径里自己 `..` 上去是不行的，把文件放在脚本旁边即可。
-- **资源上限（当前为内建默认值，不可配置）**：
-  - 指令 deadline：5 秒。任何脚本（含协程、含 `shadow.http`/`shadow.process` 的原生阻塞调用）
-    超过 5 秒被强制终止；
-  - 内存上限：32 MB；
+- **文件访问根**：`shadow.fs`/`shadow.glob` 的根 = **脚本所在目录 + 当前项目根**，
+  `[lua] fs_roots` 可再追加（绝对路径或相对项目根；安全键，项目层不可设）。
+  读面依序试根取首个存在者；写已有文件就地写，新文件落脚本目录；
+  symlink 逐根走查防逃逸（界外目标一律「不存在」报错，无存在性探测面）。
+- **资源上限（缺省值，可用 `[lua]` 配置覆盖）**：
+  - 指令 deadline：缺省 30 秒（`lua.timeout_secs`，1..=600）。任何脚本（含协程、
+    含 `shadow.http`/`shadow.process` 的原生阻塞调用）超过 deadline 被强制终止；
+  - 内存上限：缺省 128 MB（`lua.memory_mb`，16..=1024，足以容纳 `shadow.fs`
+    单次 64 MiB 读帽）；
   - `shadow.terminal.write` 与错误消息各自截断到 2048 字节（带 `(truncated)` 标记）。
+  - 配置缺失取缺省值；越界或类型错启动即报错（不会静默取缺省）。
 
 ## 5. 工具调用与运行报告
 
@@ -155,14 +166,18 @@ TUI 只显示分类（如 `lua run spin_forever: limit failure`），错误原�
 | `attempt to index a nil value`（`os.`/`io.` 开头） | 装载根白名单：改用 `shadow.time`/`shadow.fs` 等替代面 |
 | `http headers must be a table…` | headers 传了非 table（缺省不传是合法的，等于无自定义头） |
 | `http header \`X\` is set by shadow itself…` | 该键由宿主管理（Host/Content-Length/Connection），不能覆盖 |
-| 脚本莫名被杀 | 5 秒 deadline；协程内死循环、黑洞 HTTP 都会被杀，错误带 `script timed out` |
+| 脚本莫名被杀 | deadline 到点（缺省 30 秒，`lua.timeout_secs` 可调）；协程内死循环、黑洞 HTTP 都会被杀，错误带 `script timed out` |
+| `module 'x' not found` | require 只搜脚本目录的子目录：确认 `<脚本目录>/x/y.lua` 或 `<脚本目录>/x/init.lua` 存在；顶层 `*.lua` 是启动入口，require 不到 |
+| `require: invalid module name` | 点分段只允许 `[A-Za-z0-9_-]`；`..`、绝对路径、路径分隔符都拒绝 |
 
 ## 7. 代码位置（改动时看这里）
 
 | 面 | 位置 |
 | --- | --- |
 | VM 构建/装载根白名单/deadline hook/运行报告 | `crates/shadow-lua/src/sandbox.rs` |
+| 受控 `require` 模块面 | `crates/shadow-lua/src/modules.rs` |
 | 工具桥接与注册仲裁 | `crates/shadow-lua/src/tool.rs`、`crates/shadow-lua/src/register.rs` |
 | 14 模块实现 | `crates/shadow-lua/stdlib/`（`fs.rs`/`process.rs`/`util.rs`/`text.rs`/`http.rs`；注意 stdlib 在 crate 根、不在 `src/` 内，这是 016 允许变更边界特意如此） |
-| CLI 装配（目录扫描/信任门/装载警告） | `crates/shadow-cli/src/run.rs` 的 `wire_lua_into_registry*` |
-| 合约 | `specs/shadow-015-lua-runtime.spec.md`、`specs/shadow-016-lua-stdlib.spec.md`、`specs/shadow-227-lua-sandbox-deadline-class-contract.spec.md` |
+| 限额与 fs 根配置读取 | `crates/shadow-config/src/lib.rs` 的 `lua_sandbox_settings_from_config`（安全键清单在 `crates/shadow-execpolicy/src/security.rs`） |
+| CLI 装配（目录扫描/信任门/限额与根接线/装载警告） | `crates/shadow-cli/src/run.rs` 的 `wire_lua_into_registry*` |
+| 合约 | `specs/capabilities/shadow-lua.spec.md`（REQ-SHADOW-037-LIMITS / -MODULES / -FSROOTS 三 Rules） |

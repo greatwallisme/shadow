@@ -17,31 +17,32 @@ mod process;
 mod text;
 mod util;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use mlua::{Lua, Table};
 
 use crate::sandbox::{SandboxError, SandboxLimits, SandboxTier};
 
-/// Installs every tier-appropriate module into the `shadow` table.
+/// Installs every tier-appropriate module into the `shadow` table. The roots
+/// slice is the ordered fs/glob root sequence (primary first;
+/// REQ-SHADOW-037-FSROOTS).
 pub(crate) fn install_shadow_modules(
     lua: &Lua,
     tier: SandboxTier,
-    root: &Path,
+    roots: &[std::path::PathBuf],
     shadow: &Table,
     limits: &SandboxLimits,
 ) -> Result<(), SandboxError> {
-    let root = Arc::new(root.to_path_buf());
+    let roots = Arc::new(roots.to_vec());
     // Every blocking native face carries the sandbox timeout (third-party
     // review L-1: the instruction hook cannot fire inside a native call, so
     // fs/glob/compression were a deadline gap — the same discipline the
     // privileged process/http modules already follow).
-    shadow.set("fs", fs::install(lua, &root, limits.timeout)?)?;
+    shadow.set("fs", fs::install(lua, &roots, limits.timeout)?)?;
     shadow.set("path", util::install_path(lua)?)?;
     shadow.set("json", text::install_json(lua)?)?;
     shadow.set("regex", text::install_regex(lua)?)?;
-    shadow.set("glob", text::install_glob(lua, &root, limits.timeout)?)?;
+    shadow.set("glob", text::install_glob(lua, &roots, limits.timeout)?)?;
     shadow.set("time", util::install_time(lua)?)?;
     shadow.set("env", util::install_env(lua)?)?;
     shadow.set("terminal", util::install_terminal(lua)?)?;

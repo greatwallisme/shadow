@@ -6,6 +6,7 @@
 //! commands through `shadow.register_*`; the host bridges them into the shadow
 //! tool registry ([`LuaTool`]).
 
+mod modules;
 mod register;
 mod sandbox;
 mod tool;

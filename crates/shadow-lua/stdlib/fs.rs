@@ -12,8 +12,9 @@ use crate::sandbox::SandboxError;
 /// The byte cap on one `shadow.fs.read_file` call (LU-4, third-party review
 /// 2026-10-05): the Rust-side allocation a native read performs is outside
 /// the Lua memory ceiling, so the read face needs its own bound. Aligned
-/// with the core tool family's text-read cap (64 MiB).
-pub(super) const FS_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
+/// with the core tool family's text-read cap (64 MiB). Shared with the
+/// `require` module-source load face (the same Rust-side-allocation shape).
+pub(crate) const FS_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How many bytes one deadline-checked read step collects before re-checking
 /// the sandbox deadline. Small enough that a FIFO fed by an immortal writer
@@ -53,18 +54,19 @@ impl Deadline {
     }
 }
 
-/// Installs the `shadow.fs` module table.
+/// Installs the `shadow.fs` module table over the ordered root sequence
+/// (primary first; REQ-SHADOW-037-FSROOTS).
 pub(super) fn install(
     lua: &Lua,
-    root: &Arc<PathBuf>,
+    roots: &Arc<Vec<PathBuf>>,
     sandbox_timeout: Duration,
 ) -> Result<Table, SandboxError> {
     let fs = lua.create_table()?;
-    let read_root = Arc::clone(root);
+    let read_roots = Arc::clone(roots);
     fs.set(
         "read_file",
         lua.create_function(move |_lua, path: String| {
-            let target = resolve(&read_root, &path)?;
+            let target = resolve_read(&read_roots, &path)?;
             let deadline = Deadline::new(sandbox_timeout);
             deadline.check()?;
             // Size preflight for regular files: an over-cap file is refused
@@ -107,11 +109,11 @@ pub(super) fn install(
                 .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))
         })?,
     )?;
-    let write_root = Arc::clone(root);
+    let write_roots = Arc::clone(roots);
     fs.set(
         "write_file",
         lua.create_function(move |_lua, (path, content): (String, String)| {
-            let target = resolve(&write_root, &path)?;
+            let target = resolve_write(&write_roots, &path)?;
             let deadline = Deadline::new(sandbox_timeout);
             deadline.check()?;
             std::fs::write(&target, content.as_bytes())
@@ -119,11 +121,11 @@ pub(super) fn install(
             Ok(())
         })?,
     )?;
-    let list_root = Arc::clone(root);
+    let list_roots = Arc::clone(roots);
     fs.set(
         "list_dir",
         lua.create_function(move |_lua, path: String| {
-            let target = resolve(&list_root, &path)?;
+            let target = resolve_read(&list_roots, &path)?;
             let deadline = Deadline::new(sandbox_timeout);
             deadline.check()?;
             let entries = std::fs::read_dir(&target)
@@ -146,19 +148,20 @@ pub(super) fn install(
     Ok(fs)
 }
 
-/// Resolves a script-supplied path against the sandbox root, rejecting
-/// escapes: absolute paths, parent traversal, drive prefixes, and — by
-/// symlink-resolving each component — any path that leaves the root through a
-/// link (e.g. `<root>/leak -> /etc/passwd`).
+/// Resolves a script-supplied path against the ordered root sequence,
+/// rejecting escapes: absolute paths, parent traversal, drive prefixes, and —
+/// by symlink-resolving each component — any path that leaves a root through
+/// a link (e.g. `<root>/leak -> /etc/passwd`).
 ///
-/// The check walks from the canonical root through each component; a symlink
-/// component is canonicalized and must stay under the root, and a component
-/// that does not exist (a not-yet-created `write_file` target) stops the walk
-/// once its existing prefix has been verified. This closes the obvious escape;
-/// an attacker with write access to the sandbox root could still swap a link
-/// between the check and the read (TOCTOU), which is out of scope for the
-/// in-process v1 sandbox.
-fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
+/// The shape check runs once up front; the per-root walk verifies from the
+/// canonical root through each component — a symlink component is
+/// canonicalized and must stay under that root, and a component that does not
+/// exist (a not-yet-created `write_file` target) stops the walk once its
+/// existing prefix has been verified. This closes the obvious escape; an
+/// attacker with write access to a root could still swap a link between the
+/// check and the read (TOCTOU), which is out of scope for the in-process v1
+/// sandbox.
+fn checked_shape(input: &str) -> Result<(), mlua::Error> {
     let escapes = Path::new(input).components().any(|component| {
         matches!(
             component,
@@ -168,12 +171,54 @@ fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
     if escapes {
         return Err(escape_error(input));
     }
-    let real_root = std::fs::canonicalize(root)
-        .map_err(|e| mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}")))?;
-    if !canonical_within(&real_root, Path::new(input)) {
-        return Err(escape_error(input));
+    Ok(())
+}
+
+/// Read-face resolution: the first root (in order) holding an EXISTING
+/// in-bounds target wins; when no root has one, the not-found error names
+/// how many roots were searched.
+fn resolve_read(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error> {
+    checked_shape(input)?;
+    let searched = roots.len();
+    for root in roots {
+        let Ok(real_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if canonical_within(&real_root, Path::new(input))
+            && root.join(input).symlink_metadata().is_ok()
+        {
+            return Ok(root.join(input));
+        }
     }
-    Ok(root.join(input))
+    Err(mlua::Error::RuntimeError(format!(
+        "path `{input}` not found under any of the {searched} sandbox roots"
+    )))
+}
+
+/// Write-face resolution: an existing in-bounds target is rewritten in place
+/// (same order as the read face); a brand-new path lands in the PRIMARY
+/// root — but only when it stays in-bounds there, so a dangling in-root
+/// symlink is still rejected instead of being written through.
+fn resolve_write(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error> {
+    checked_shape(input)?;
+    for root in roots {
+        let Ok(real_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if canonical_within(&real_root, Path::new(input))
+            && root.join(input).symlink_metadata().is_ok()
+        {
+            return Ok(root.join(input));
+        }
+    }
+    let primary = &roots[0];
+    let real_root = std::fs::canonicalize(primary)
+        .map_err(|e| mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}")))?;
+    if canonical_within(&real_root, Path::new(input)) {
+        Ok(primary.join(input))
+    } else {
+        Err(escape_error(input))
+    }
 }
 
 /// True when `input` (a validated relative path) resolves to a real path that

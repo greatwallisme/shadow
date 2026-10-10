@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-lua"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032]
+satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS]
 ---
 
 ## 意图
@@ -291,13 +291,14 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
 <!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
 ### Rule: load-root-whitelist — Lua 自身库白名单装载根
 
-场景: io/os/package 从装载根不可达（critical）
+场景: io/os/package 从装载根不可达而 require 为受控面（critical）
   标签: critical
   测试:
     过滤: test_load_root_whitelist_excludes_io_os_package
     层级: 单元
-  当 脚本触 `os` / `io` / `package` / `require` 全局
-  那么 查得 nil（装载根缺席，非事后摘除）
+  当 脚本触 `os` / `io` / `package` 全局与 `require` 全局
+  那么 `os` / `io` / `package` 查得 nil（装载根缺席，非事后摘除）且 `require` 为宿主受控函数
+    （2026-10-10 REQ-SHADOW-037-MODULES 修订：require 在位但只从脚本根受控装载，非 C package 系统）
 
 场景: 白名单六库与 14 模块集不回归
   测试:
@@ -481,3 +482,145 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
     层级: 单元
   当 `shadow.json` encode 整数键表
   那么 整数键被具名拒绝且 `"10"` 键解码为字符串键（serde 管道限界文档+测试钉定）
+
+<!-- 来源: REQ-SHADOW-037-LIMITS -->
+### Rule: resource-limits-config — 限额默认值与可配置面
+
+场景: 默认限额钉定（critical）
+  标签: critical
+  测试:
+    过滤: test_default_limits_thirty_seconds_128_mib
+    层级: 单元
+  当 以缺省配置构建 `SandboxLimits::default`
+  那么 内存上限为 128 MiB 且 deadline 为 30 秒
+
+场景: 配置覆盖默认值
+  测试:
+    过滤: test_lua_sandbox_settings_defaults_and_overrides
+    层级: 单元
+  Given shadow.toml 设置 `lua.timeout_secs=120` 与 `lua.memory_mb=256`
+  当 配置读取与转换执行
+  Then 两 tier 装配收到的 `SandboxLimits` 为 120 秒与 256MB（装配层不再写死 default）
+
+场景: 越界与类型错具名拒绝
+  测试:
+    过滤: test_lua_sandbox_settings_range_and_type_errors_named
+    层级: 单元
+  当 `lua.timeout_secs=0`、`lua.timeout_secs="x"` 或 `lua.memory_mb=2000`
+  Then 配置读取报含键名的错误（缺省形态取默认值不报错）
+
+场景: 配置内存帽实际击杀
+  测试:
+    过滤: test_configured_memory_limit_enforces_kill
+    层级: 单元
+  Given 沙箱以配置换算的 16MB 内存上限构建
+  当 脚本分配超过 16MB
+  Then 运行被 limit 击杀且错误分类为 limit
+
+场景: 两钳位面同源
+  测试:
+    过滤: test_native_call_deadline_uses_configured_timeout
+    层级: 单元
+  Given 沙箱以配置换算的有限 timeout 构建
+  When 脚本内原生阻塞调用超过该 timeout
+  Then 按同一 deadline 钳位（原生调用无独立超时常数）
+
+<!-- 来源: REQ-SHADOW-037-MODULES -->
+### Rule: module-require — 受控 require 模块机制
+
+场景: 模块加载并缓存（critical）
+  标签: critical
+  测试:
+    过滤: test_require_loads_and_caches_module
+    层级: 单元
+  Given 脚本根下 lib/util.lua 返回计数表
+  当 脚本两次 `require("lib.util")`
+  Then 拿到同一表且模块顶层代码只执行一次
+
+场景: 嵌套 require 链
+  测试:
+    过滤: test_require_nested_module_chain
+    层级: 单元
+  Given a 模块 require b、b 模块 require c
+  当 脚本 `require("x.a")`
+  Then 整链装载且各层返回值可用
+
+场景: 缺失模块具名报错
+  测试:
+    过滤: test_require_missing_module_error_names_search_root
+    层级: 单元
+  当 `require("lib.nope")`
+  Then 错误含模块名与脚本根路径
+
+场景: 顶层入口文件拒载
+  测试:
+    过滤: test_require_rejects_top_level_entry_file
+    层级: 单元
+  Given 脚本根顶层存在 entry.lua
+  当 `require("entry")`
+  Then 具名拒绝（顶层文件只作启动装载入口）
+
+场景: 名字形状非法具名拒绝
+  测试:
+    过滤: test_require_rejects_malformed_names
+    层级: 单元
+  当 `require("a..b")`、`require("../x")` 或 `require("/abs")`
+  Then 具名拒绝且不触碰文件系统
+
+场景: 模块代码受 deadline 钳位
+  测试:
+    过滤: test_require_module_deadline_inherited
+    层级: 单元
+  Given 模块顶层含死循环
+  当 脚本 require 该模块
+  Then 在沙箱 deadline 内被 limit 击杀（同 VM hook 继承）
+
+<!-- 来源: REQ-SHADOW-037-FSROOTS -->
+### Rule: fs-roots — shadow.fs/shadow.glob 多根访问面
+
+场景: 跨根读项目文件（critical）
+  标签: critical
+  测试:
+    过滤: test_fs_reads_resolve_across_roots
+    层级: 单元
+  Given 根序列=[脚本目录, 项目根] 且项目根存在文件
+  当 脚本 `shadow.fs.read_file` 相对项目根路径
+  Then 读到项目根下该文件内容
+
+场景: 已有项目文件就地写
+  测试:
+    过滤: test_fs_write_existing_file_in_place_across_roots
+    层级: 单元
+  Given 项目根存在已名文件
+  当 脚本 `shadow.fs.write_file` 该相对路径
+  Then 原位置文件被更新（不在脚本目录产生副本）
+
+场景: 全新路径落主根
+  测试:
+    过滤: test_fs_write_new_file_lands_primary_root
+    层级: 单元
+  当 脚本 `shadow.fs.write_file` 全新相对路径
+  Then 文件落在脚本目录（主根）而非项目根
+
+场景: symlink 逐根走查
+  测试:
+    过滤: test_fs_symlink_escape_rejected_across_roots
+    层级: 单元
+  Given 脚本目录内 link 指向两根之外文件、项目根内另有正常文件
+  当 经 link 读外部文件与直接读项目根文件
+  Then link 读取被拒且项目根文件读取成功
+
+场景: glob 跨根展开
+  测试:
+    过滤: test_glob_expands_across_roots
+    层级: 单元
+  Given 脚本目录与项目根各含匹配文件
+  当 `shadow.glob.expand` 展开模式
+  Then 两根下匹配结果均在列（根相对路径形态，跨根同名合并去重）
+
+场景: 逃逸形状仍拒（负例不回归）
+  测试:
+    过滤: test_fs_escape_shapes_still_rejected_multiroot
+    层级: 单元
+  当 read_file("../x")、read_file("/etc/passwd") 或盘符前缀路径
+  Then 具名拒绝（既有语义不回归）

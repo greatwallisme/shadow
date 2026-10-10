@@ -256,7 +256,7 @@ pub fn register_user_tools(
     tier: SandboxTier,
     limits: &SandboxLimits,
 ) -> Vec<String> {
-    register_user_tools_ext(registry, dir, tier, limits).warnings
+    register_user_tools_ext(registry, dir, &[], tier, limits).warnings
 }
 
 /// One replacement this loader performed, with BOTH sides named (contract
@@ -332,10 +332,14 @@ fn load_terminal_text(sandbox: &LuaSandbox) -> String {
 /// `register_extension_replacing` at this directory's registry tier, so the
 /// REGISTRY decides same-name arbitration (built-ins and MCP tools are
 /// refused by tier and named; a strictly lower incumbent is replaced and
-/// reported with both sides' origins).
+/// reported with both sides' origins). `extra_roots` are the filesystem
+/// roots appended after the script directory (the session project root and
+/// configured `lua.fs_roots`, REQ-SHADOW-037-FSROOTS); `require` still
+/// searches only the script directory.
 pub fn register_user_tools_ext(
     registry: &mut ToolRegistry,
     dir: &std::path::Path,
+    extra_roots: &[std::path::PathBuf],
     tier: SandboxTier,
     limits: &SandboxLimits,
 ) -> UserToolsLoad {
@@ -350,110 +354,136 @@ pub fn register_user_tools_ext(
         .filter(|path| path.extension().is_some_and(|e| e == "lua"))
         .collect::<Vec<_>>();
     scripts.sort();
-    let warnings = &mut load.warnings;
     for script in scripts {
-        let root = script.parent().map_or_else(
-            || std::path::PathBuf::from("."),
-            std::path::Path::to_path_buf,
-        );
-        let sandbox = match LuaSandbox::with_terminal_sink(
+        load_user_script(
+            registry,
+            &script,
+            registry_tier,
+            extra_roots,
             tier,
-            root,
-            limits.clone(),
-            crate::sandbox::TerminalSink::Collected,
-        ) {
-            Ok(sandbox) => sandbox,
-            Err(error) => {
-                warnings.push(format!(
-                    "{}: sandbox build failed: {error}",
-                    script.display()
-                ));
-                continue;
-            }
-        };
-        let Ok(source) = std::fs::read_to_string(&script) else {
+            limits,
+            &mut load,
+        );
+    }
+    load
+}
+
+/// Loads ONE user script: builds its own VM (primary root = the script's
+/// directory plus `extra_roots`), executes it under the load watchdog,
+/// surfaces load diagnostics and bridges the registered tools into the
+/// registry at `registry_tier`. Every refusal is a named per-script
+/// diagnostic; the script — never the session — is the blast radius.
+fn load_user_script(
+    registry: &mut ToolRegistry,
+    script: &std::path::Path,
+    registry_tier: shadow_core::tools::ExtensionTier,
+    extra_roots: &[std::path::PathBuf],
+    tier: SandboxTier,
+    limits: &SandboxLimits,
+    load: &mut UserToolsLoad,
+) {
+    let warnings = &mut load.warnings;
+    let root = script.parent().map_or_else(
+        || std::path::PathBuf::from("."),
+        std::path::Path::to_path_buf,
+    );
+    let sandbox = match LuaSandbox::with_terminal_sink_and_roots(
+        tier,
+        root,
+        extra_roots.to_vec(),
+        limits.clone(),
+        crate::sandbox::TerminalSink::Collected,
+    ) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
             warnings.push(format!(
-                "{}: script is not readable UTF-8",
+                "{}: sandbox build failed: {error}",
+                script.display()
+            ));
+            return;
+        }
+    };
+    let Ok(source) = std::fs::read_to_string(script) else {
+        warnings.push(format!(
+            "{}: script is not readable UTF-8",
+            script.display()
+        ));
+        return;
+    };
+    if let Err(error) = sandbox.exec(&source) {
+        warnings.push(format!("{}: {error}", script.display()));
+        return;
+    }
+    // Terminal writes during load are surfaced as diagnostics, never raw
+    // stdout bytes (contract 164 review fix F3 — the session stdout may
+    // be a protocol face or a TUI alternate screen).
+    let terminal_text = load_terminal_text(&sandbox);
+    if !terminal_text.is_empty() {
+        warnings.push(format!(
+            "{}: script wrote to shadow.terminal during load: {}",
+            script.display(),
+            terminal_text.trim_end()
+        ));
+    }
+    let registrations = sandbox.take_registrations();
+    report_stored_registrations(&registrations, script, warnings);
+    let tools = registrations.tools;
+    if tools.is_empty() {
+        warnings.push(format!(
+            "{}: no tool registered (scripts must call shadow.register_tool)",
+            script.display()
+        ));
+        return;
+    }
+    let sandbox = Arc::new(sandbox);
+    for tool in tools {
+        let name = tool.name.clone();
+        // Name-shape gate (contract 012 revision single source, review
+        // round fix): an out-of-shape script-side name never reaches the
+        // wire tool table or the prompt listing — the same rejection
+        // semantics as the MCP faces, through the ONE shared predicate
+        // (`is_valid_extension_tool_name`). Rewriting would desync the
+        // call name from the script's expectation; the skip is named in
+        // a per-script diagnostic like every other registration refusal.
+        if !shadow_core::tools::is_valid_extension_tool_name(&name) {
+            warnings.push(format!(
+                "{}: tool `{name}` not registered (name violates [A-Za-z0-9_-]{{1,64}})",
                 script.display()
             ));
             continue;
-        };
-        if let Err(error) = sandbox.exec(&source) {
-            warnings.push(format!("{}: {error}", script.display()));
-            continue;
         }
-        // Terminal writes during load are surfaced as diagnostics, never raw
-        // stdout bytes (contract 164 review fix F3 — the session stdout may
-        // be a protocol face or a TUI alternate screen).
-        let terminal_text = load_terminal_text(&sandbox);
-        if !terminal_text.is_empty() {
-            warnings.push(format!(
-                "{}: script wrote to shadow.terminal during load: {}",
-                script.display(),
-                terminal_text.trim_end()
-            ));
-        }
-        let registrations = sandbox.take_registrations();
-        report_stored_registrations(&registrations, &script, warnings);
-        let tools = registrations.tools;
-        if tools.is_empty() {
-            warnings.push(format!(
-                "{}: no tool registered (scripts must call shadow.register_tool)",
-                script.display()
-            ));
-            continue;
-        }
-        let sandbox = Arc::new(sandbox);
-        for tool in tools {
-            let name = tool.name.clone();
-            // Name-shape gate (contract 012 revision single source, review
-            // round fix): an out-of-shape script-side name never reaches the
-            // wire tool table or the prompt listing — the same rejection
-            // semantics as the MCP faces, through the ONE shared predicate
-            // (`is_valid_extension_tool_name`). Rewriting would desync the
-            // call name from the script's expectation; the skip is named in
-            // a per-script diagnostic like every other registration refusal.
-            if !shadow_core::tools::is_valid_extension_tool_name(&name) {
+        let outcome = registry.register_extension_replacing(
+            Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)),
+            registry_tier,
+        );
+        match outcome {
+            shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+            // A strictly lower-tier incumbent yielded: reported with
+            // BOTH sides' origins — never a silent or misattributed
+            // shadowing.
+            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+                load.overridden.push(OverriddenTool {
+                    name,
+                    incumbent,
+                    replaced_by: script.display().to_string(),
+                });
+            }
+            // A built-in owns the name: refused and named (077).
+            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_) => {
                 warnings.push(format!(
-                    "{}: tool `{name}` not registered (name violates [A-Za-z0-9_-]{{1,64}})",
+                    "{}: tool `{name}` not registered (a built-in tool owns that name)",
                     script.display()
                 ));
-                continue;
             }
-            let outcome = registry.register_extension_replacing(
-                Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)),
-                registry_tier,
-            );
-            match outcome {
-                shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
-                // A strictly lower-tier incumbent yielded: reported with
-                // BOTH sides' origins — never a silent or misattributed
-                // shadowing.
-                shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
-                    load.overridden.push(OverriddenTool {
-                        name,
-                        incumbent,
-                        replaced_by: script.display().to_string(),
-                    });
-                }
-                // A built-in owns the name: refused and named (077).
-                shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_) => {
-                    warnings.push(format!(
-                        "{}: tool `{name}` not registered (a built-in tool owns that name)",
-                        script.display()
-                    ));
-                }
-                // A same-or-higher-tier extension owns the name (an MCP
-                // server tool, or a script at this directory's own tier):
-                // refused and named with the incumbent's tier.
-                shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(incumbent) => {
-                    warnings.push(format!(
-                        "{}: tool `{name}` not registered (owned by {incumbent})",
-                        script.display()
-                    ));
-                }
+            // A same-or-higher-tier extension owns the name (an MCP
+            // server tool, or a script at this directory's own tier):
+            // refused and named with the incumbent's tier.
+            shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(incumbent) => {
+                warnings.push(format!(
+                    "{}: tool `{name}` not registered (owned by {incumbent})",
+                    script.display()
+                ));
             }
         }
     }
-    load
 }

@@ -92,6 +92,14 @@ pub enum SecurityKey {
     /// practice the trusted FILE layers, since `workspace` sits outside
     /// shadow-config's `ENV_SCOPE`; module note).
     WorkspaceDirs,
+    /// The lua sandbox filesystem-root extension list `lua.fs_roots`
+    /// (REQ-SHADOW-037-FSROOTS): the extra directories a lua script's
+    /// `shadow.fs` / `shadow.glob` may touch beyond the script directory and
+    /// the session project root. A project-layer `shadow.toml` must not be
+    /// able to widen the script filesystem view silently — the same
+    /// hostile-checkout threat as `workspace.additional_directories`, one
+    /// trust class lower in the stack.
+    LuaFsRoots,
 }
 
 /// Policy over security-sensitive keys.
@@ -124,6 +132,13 @@ impl SecurityKeyPolicy {
         // can never widen the session's own tool-reach set.
         if k == "workspace.additional_directories" {
             return Some(SecurityKey::WorkspaceDirs);
+        }
+        // The lua fs-root extension list (REQ-SHADOW-037-FSROOTS): a project
+        // layer can never widen the script filesystem view (the 232 threat
+        // shape, one trust class lower — project lua scripts are executable
+        // content gated only by the project trust switch).
+        if k == "lua.fs_roots" {
+            return Some(SecurityKey::LuaFsRoots);
         }
         // The hooks executable-shell family (contract 163, 163 review fix):
         // `hooks.<event>.command` AND `hooks.<event>.prompt` — both compile
@@ -362,6 +377,22 @@ mod tests {
                 "{key} is not an execution surface and stays project-overridable"
             );
         }
+    }
+
+    #[test]
+    fn test_lua_fs_roots_is_security_key() {
+        // REQ-SHADOW-037-FSROOTS: the lua fs-root extension list widens the
+        // script filesystem view, so only operator layers may set it; the
+        // sibling lua switches stay project-overridable (contract 164).
+        assert_eq!(
+            SecurityKeyPolicy::classify("lua.fs_roots"),
+            Some(SecurityKey::LuaFsRoots),
+            "lua.fs_roots must be classified as security-sensitive"
+        );
+        assert!(!SecurityKeyPolicy::project_can_override("lua.fs_roots"));
+        assert!(SecurityKeyPolicy::project_can_override("lua.enabled"));
+        assert!(SecurityKeyPolicy::project_can_override("lua.timeout_secs"));
+        assert!(SecurityKeyPolicy::project_can_override("lua.memory_mb"));
     }
 
     #[test]

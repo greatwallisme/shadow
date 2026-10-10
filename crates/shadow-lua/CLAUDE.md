@@ -1,12 +1,14 @@
-# shadow-lua — Lua 5.4 沙箱运行时与 stdlib（015/016/227）
+# shadow-lua — Lua 5.4 沙箱运行时与 stdlib（015/016/227/037）
 
 mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖系统 Lua 开发库，三平台同源——workspace 依赖已钉死）。
 
 ## 227 类级不变量（deadline 对一切 Lua 执行路径不可逃逸）
 
-- 装载根白名单：`Lua::new_with(TABLE|STRING|MATH|COROUTINE|UTF8)`——io/os/package/require
+- 装载根白名单：`Lua::new_with(TABLE|STRING|MATH|COROUTINE|UTF8)`——io/os/package
   从装载根不存在；mlua 的 `_G`/base 无条件装载（print/dofile/load 由 hide-list 承担）；
-  `os.date`/`os.clock`/`os.getenv` 退役为已知限界（shadow.time/os/env 替代面既有）
+  `os.date`/`os.clock`/`os.getenv` 退役为已知限界（shadow.time/os/env 替代面既有）。
+  **037 修订**：`require` 不在 hide-list——它是宿主受控模块面（`modules.rs`），
+  点分名只映射脚本根子目录，顶层入口文件结构性不可 require；`package` 系统仍不存在
 - 协程覆盖：sandbox 安装期 shadow `coroutine.create`/`coroutine.wrap`（委托原实现），
   新线程经 `Thread::set_hook` 装 deadline hook（arm_thread_hook 单点）；escalation 逐线程
   各自升级——每个观测到 deadline 的线程都把自己升为 per-instruction（077 语义逐线程复刻；
@@ -25,9 +27,26 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
   全文件无 SeqCst 点）；`LUA_VERSION` 与 `_VERSION` 断言同源；`header_pairs` 走
   mlua 表遍历（整数键具名拒绝；缺省形态——未传 headers——按空 headers 执行，081 只增不改）
 
+## 037 可用性再设计（限额/模块/文件根）
+
+- **限额**：`SandboxLimits::default` = 128 MiB / 30s（单源）；`lua.timeout_secs`(1..=600) /
+  `lua.memory_mb`(16..=1024) 经 `shadow-config::lua_sandbox_settings_from_config` 读取、
+  CLI 装配（run.rs `lua_limits_from_settings`）喂给两 tier 每个 VM；同一 timeout 钳
+  Lua hook 与全部原生阻塞调用（fs/http/process 的 `Deadline`），无第二常数
+- **文件根**：`LuaSandbox.roots: Vec<PathBuf>` 有序根序列——主根=脚本目录（require 搜索根），
+  其后=项目根与 `lua.fs_roots` 追加根（安全键：`SecurityKeyPolicy::LuaFsRoots`，
+  project 层剥除记违规；`..` 成分装配期具名拒绝）。fs 读面依序试根取首个存在者
+  （界外目标统一 not-found，无存在性 oracle）；写已有就地写、新文件落主根
+  （主根界内性复查保留 dangling-link 拒绝）；glob 跨根展开同名合并
+- **require**（`modules.rs`）：`install_require` 宿主实现；点分段 `[A-Za-z0-9_-]` 形状校验
+  结构性排除遍历；`<root>/a/b.lua` → `<root>/a/b/init.lua`（单段名仅目录形态）；
+  per-VM 命名注册表缓存 + Lua 5.4 package.loaded 纪律（先置 stand-in `true` 防循环，
+  chunk 返回非 nil 时覆盖）；源码读取共享 `FS_READ_CAP_BYTES`
+
 ## 模块
 
-- `sandbox.rs` — `LuaSandbox`：构建 mlua VM，唯一 `shadow.*` 白名单入口；分级 `SandboxTier`（`Project` 只给安全模块，`Global` 额外获得特权模块）
+- `sandbox.rs` — `LuaSandbox`：构建 mlua VM，唯一 `shadow.*` 白名单入口；分级 `SandboxTier`（`Project` 只给安全模块，`Global` 额外获得特权模块）；`with_terminal_sink_and_roots` 多根构造
+- `modules.rs` — 受控 `require`（037）
 - `stdlib/`（**在 crate 根、`src/` 之外**，016 允许变更边界特意如此）— 14 个 `shadow.*` 模块：安全面 12 个 + Global tier 特权 2 个（`process` `http`，受沙箱超时约束）；按文件分组 `fs.rs` / `text.rs` / `util.rs` / `process.rs` / `http.rs`（http 走 `shadow-protocol` 单源，081）
 - `register.rs` — 脚本侧 `shadow.register_tool/register_hook/register_command` 注册面；`register_extension` 冲突守卫单源（077，防 Lua 工具撞名劫持内建）
 - `tool.rs` — Lua 脚本作为工具暴露给 agent；`tests.rs` + `stdlib/tests.rs` — 内联测试
@@ -35,7 +54,7 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 ## 边界
 
 - 脚本经白名单 API 访问能力，无任意 io/os；阻塞型原生调用（process/http）受沙箱超时钳位（077：timeout 下限回退沙箱上限）
-- stdlib 14 模块集是 HLD §4 定案，不得随意增删
+- stdlib 14 模块集是 HLD §4 定案，不得随意增删（require 是装载面非模块，不在此列）
 - slash 命令扩展由 `shadow-commands`（依赖本 crate）承载，勿在此做命令层逻辑
 
 ## 验证
@@ -43,5 +62,5 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 ```bash
 cargo test -p shadow-lua
 cargo clippy -p shadow-lua --all-targets
-agent-spec lifecycle --code crates/shadow-lua specs/shadow-227-lua-sandbox-deadline-class-contract.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-lua.spec.md
 ```

@@ -1884,6 +1884,17 @@ async fn wire_lua_into_registry_with_global_dir(
     if !enabled || !flags.is_enabled("experimental_lua") {
         return Ok(());
     }
+    // REQ-SHADOW-037-LIMITS: the configured resource limits reach every VM
+    // both tiers load (the assembly no longer hard-codes the defaults), and
+    // REQ-SHADOW-037-FSROOTS resolves the configured fs-root entries against
+    // the session cwd — they ride below the script-directory + project-root
+    // pair each loader builds.
+    let settings = shadow_config::lua_sandbox_settings_from_config(config)?;
+    let limits = lua_limits_from_settings(&settings);
+    // REQ-SHADOW-037-FSROOTS root order: [script dir (primary, built by the
+    // loader), session project root, configured `lua.fs_roots` entries].
+    let mut extra_roots = vec![cwd.to_path_buf()];
+    extra_roots.extend(lua_fs_roots_paths(&settings.fs_roots, cwd)?);
     // Trust gate (the AGENTS.md semantics, contract 164): the PROJECT
     // scripts are executable content in the project tree — an untrusted
     // project's `.shadow/lua/` is never loaded, exactly like its
@@ -1939,8 +1950,9 @@ async fn wire_lua_into_registry_with_global_dir(
             let load = shadow_lua::register_user_tools_ext(
                 &mut registry,
                 &dir,
+                &extra_roots,
                 shadow_lua::SandboxTier::Global,
-                &shadow_lua::SandboxLimits::default(),
+                &limits,
             );
             report("global", load, &mut warnings);
         }
@@ -1948,8 +1960,9 @@ async fn wire_lua_into_registry_with_global_dir(
             let load = shadow_lua::register_user_tools_ext(
                 &mut registry,
                 &dir,
+                &extra_roots,
                 shadow_lua::SandboxTier::Project,
-                &shadow_lua::SandboxLimits::default(),
+                &limits,
             );
             report("project", load, &mut warnings);
         }
@@ -1962,6 +1975,47 @@ async fn wire_lua_into_registry_with_global_dir(
         crate::err_out(format!("shadow: warning: lua tool script: {warning}"));
     }
     Ok(())
+}
+
+/// Converts the config-side lua sandbox settings into the runtime limits
+/// (REQ-SHADOW-037-LIMITS). The config reader clamps both values, so the
+/// conversion is lossless on every supported platform.
+fn lua_limits_from_settings(
+    settings: &shadow_config::LuaSandboxSettings,
+) -> shadow_lua::SandboxLimits {
+    shadow_lua::SandboxLimits {
+        memory_bytes: settings.memory_mb.saturating_mul(1024 * 1024),
+        timeout: std::time::Duration::from_secs(settings.timeout_secs),
+    }
+}
+
+/// Resolves the configured fs-root entries against the session cwd
+/// (REQ-SHADOW-037-FSROOTS): relative entries anchor at the cwd, absolute
+/// entries pass through, and `..` components are named errors — a root that
+/// walks out of the tree would defeat the boundary the strip already keyed.
+fn lua_fs_roots_paths(
+    entries: &[String],
+    cwd: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    entries
+        .iter()
+        .map(|entry| {
+            let path = std::path::Path::new(entry);
+            if path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "lua.fs_roots: entry `{entry}` must not contain `..` components"
+                ));
+            }
+            Ok(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            })
+        })
+        .collect()
 }
 
 /// A directory under the operator's global `.shadow` root: the shared
@@ -4678,8 +4732,9 @@ mod tests {
 
     use super::{
         apply_session_limits, assistant_text, build_provider_for_profile, discover_agent_specs,
-        flag_state_from, reconstruct_messages, reconstruct_messages_stamped, resolve_effort,
-        wire_lua_into_registry, wire_lua_into_registry_with_global_dir,
+        flag_state_from, lua_fs_roots_paths, lua_limits_from_settings, reconstruct_messages,
+        reconstruct_messages_stamped, resolve_effort, wire_lua_into_registry,
+        wire_lua_into_registry_with_global_dir,
     };
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -10437,6 +10492,153 @@ mod tests {
     }
 
     #[test]
+    fn test_lua_limits_from_settings_conversion() {
+        // REQ-SHADOW-037-LIMITS: the settings-to-limits conversion lands the
+        // configured MiB and seconds on the runtime struct exactly.
+        let settings = shadow_config::LuaSandboxSettings {
+            timeout_secs: 120,
+            memory_mb: 256,
+            fs_roots: Vec::new(),
+        };
+        let limits = lua_limits_from_settings(&settings);
+        assert_eq!(limits.memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            limits.timeout,
+            std::time::Duration::from_secs(settings.timeout_secs)
+        );
+    }
+
+    #[test]
+    fn test_lua_fs_roots_paths_anchor_and_reject() {
+        // REQ-SHADOW-037-FSROOTS: relative entries anchor at the cwd,
+        // absolute entries pass through, `..` components are named errors.
+        let cwd = std::env::temp_dir();
+        let absolute = cwd.join("shadow-fs-root-absolute");
+        let roots = lua_fs_roots_paths(
+            &["assets".to_owned(), absolute.to_string_lossy().into_owned()],
+            &cwd,
+        )
+        .expect("entries resolve");
+        assert_eq!(roots, vec![cwd.join("assets"), absolute]);
+        let error = lua_fs_roots_paths(&["../escape".to_owned()], &cwd)
+            .expect_err("parent traversal is a named error");
+        assert!(
+            error.contains("lua.fs_roots") && error.contains(".."),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wire_lua_applies_configured_memory_limit() {
+        // REQ-SHADOW-037-LIMITS: the configured lua.memory_mb reaches every
+        // VM the wire loads — a load-time allocation above the configured
+        // ceiling skips the script while the default ceiling holds it.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let lua_dir = project.join(".shadow").join("lua");
+        std::fs::create_dir_all(&lua_dir).expect("lua dir creates");
+        std::fs::write(
+            lua_dir.join("alloc.lua"),
+            r#"
+local t = {}
+for i = 1, 20000 do t[i] = string.rep("x", 1024) end
+shadow.register_tool("alloc_done", "loaded", { type = "object" }, function() return "ok" end)
+"#,
+        )
+        .expect("script writes");
+        let build_config = |global_table: &str| {
+            let mut env = BTreeMap::new();
+            env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            shadow_config::ConfigLoader::new(Arc::new(env))
+                .with_project_dir(&project)
+                .with_global(toml::from_str(global_table).expect("parses global"))
+                .with_project_trust(true)
+                .load()
+                .expect("config loads")
+        };
+        let limited = build_config(
+            "[flags]\nexperimental_lua = true\n\n[lua]\nenabled = true\nmemory_mb = 16\n",
+        );
+        let flags = flag_state_from(Some(&limited)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&limited),
+            &project,
+            None,
+        )
+        .await
+        .expect("the wire itself succeeds");
+        assert!(
+            registry.get("alloc_done").is_none(),
+            "the 20 MiB allocation trips the configured 16 MiB ceiling and skips the script"
+        );
+
+        let default = build_config("[flags]\nexperimental_lua = true\n\n[lua]\nenabled = true\n");
+        let flags_default = flag_state_from(Some(&default)).expect("flags resolve");
+        let mut registry_default = builtin_registry();
+        let before_default = registry_default.len();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry_default,
+            &flags_default,
+            Some(&default),
+            &project,
+            None,
+        )
+        .await
+        .expect("loads");
+        assert_eq!(
+            registry_default.len(),
+            before_default + 1,
+            "the default ceiling holds the same script"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wire_lua_grants_project_root_fs_access() {
+        // REQ-SHADOW-037-FSROOTS: the session project root rides as the
+        // second root — a project script reads a project file at load time
+        // (the smoke-test wiring gap: config fs_roots alone is not enough).
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        std::fs::write(project.join("src.txt"), "project-root-content").expect("writes");
+        let lua_dir = project.join(".shadow").join("lua");
+        std::fs::create_dir_all(&lua_dir).expect("dir creates");
+        std::fs::write(
+            lua_dir.join("reader.lua"),
+            r#"
+local content = shadow.fs.read_file("src.txt")
+shadow.register_tool(
+    "reader_done",
+    "loaded",
+    { type = "object" },
+    function() return content end
+)
+"#,
+        )
+        .expect("script writes");
+        let config = lua_fixture_config(&project, &home, true);
+        let flags = flag_state_from(Some(&config)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        let before = registry.len();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&config),
+            &project,
+            None,
+        )
+        .await
+        .expect("loads");
+        assert_eq!(
+            registry.len(),
+            before + 1,
+            "the load-time project-root read succeeded (second root wired)"
+        );
+    }
+
+    #[test]
     fn test_invalid_lua_script_rejected_at_load_alias() {
         // Covered by the shadow-lua integration
         // (test_lua_tool_registered_via_flags_and_config_and_invalid_rejected,
@@ -10603,12 +10805,14 @@ mod tests {
         let global_load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &global_lua,
+            &[],
             shadow_lua::SandboxTier::Global,
             &shadow_lua::SandboxLimits::default(),
         );
         let project_load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &project_lua,
+            &[],
             shadow_lua::SandboxTier::Project,
             &shadow_lua::SandboxLimits::default(),
         );

@@ -56,19 +56,20 @@ pub(super) fn install_regex(lua: &Lua) -> Result<Table, SandboxError> {
     Ok(regex)
 }
 
-/// Installs the `shadow.glob` module table (patterns resolved under the root).
+/// Installs the `shadow.glob` module table (patterns resolved under each
+/// root of the ordered sequence; REQ-SHADOW-037-FSROOTS).
 pub(super) fn install_glob(
     lua: &Lua,
-    root: &Arc<PathBuf>,
+    roots: &Arc<Vec<PathBuf>>,
     sandbox_timeout: std::time::Duration,
 ) -> Result<Table, SandboxError> {
     let glob = lua.create_table()?;
-    let root = Arc::clone(root);
+    let roots = Arc::clone(roots);
     glob.set(
         "expand",
         lua.create_function(move |_lua, pattern: String| {
             // Reject absolute / parent-traversal patterns up front, matching
-            // `shadow.fs`, so the traversal itself never leaves the root.
+            // `shadow.fs`, so the traversal itself never leaves the roots.
             let escapes = std::path::Path::new(&pattern)
                 .components()
                 .any(|component| {
@@ -86,28 +87,33 @@ pub(super) fn install_glob(
             }
             let deadline = crate::stdlib::fs::Deadline::new(sandbox_timeout);
             deadline.check()?;
-            let full = root.as_ref().join(&pattern);
-            let real_root = std::fs::canonicalize(root.as_ref()).map_err(|e| {
-                mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}"))
-            })?;
             let mut matches = Vec::new();
-            for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
-                deadline.check()?;
-                let Ok(path) = entry else { continue };
-                let Ok(relative) = path.strip_prefix(root.as_ref()) else {
+            for root in roots.iter() {
+                let Ok(real_root) = std::fs::canonicalize(root) else {
                     continue;
                 };
-                // The glob walker follows symlinks while listing literal
-                // components, so a link inside the root can point outside it.
-                // Only keep a match whose real path stays under the root, so
-                // the boundary holds through links.
-                if let Ok(real) = std::fs::canonicalize(&path)
-                    && real.starts_with(&real_root)
-                {
-                    matches.push(relative.to_string_lossy().into_owned());
+                let full = root.join(&pattern);
+                for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
+                    deadline.check()?;
+                    let Ok(path) = entry else { continue };
+                    let Ok(relative) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    // The glob walker follows symlinks while listing literal
+                    // components, so a link inside the root can point outside
+                    // it. Only keep a match whose real path stays under that
+                    // root, so the boundary holds through links.
+                    if let Ok(real) = std::fs::canonicalize(&path)
+                        && real.starts_with(&real_root)
+                    {
+                        matches.push(relative.to_string_lossy().into_owned());
+                    }
                 }
             }
+            // Results are root-relative; the same relative path matching
+            // under two roots merges into one entry (sort + dedup).
             matches.sort();
+            matches.dedup();
             Ok(matches)
         })?,
     )?;
