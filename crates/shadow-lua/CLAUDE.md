@@ -27,21 +27,29 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
   全文件无 SeqCst 点）；`LUA_VERSION` 与 `_VERSION` 断言同源；`header_pairs` 走
   mlua 表遍历（整数键具名拒绝；缺省形态——未传 headers——按空 headers 执行，081 只增不改）
 
-## 037 可用性再设计（限额/模块/文件根）
+## 037 可用性再设计（限额/模块/文件根/布局）
 
-- **限额**：`SandboxLimits::default` = 128 MiB / 30s（单源）；`lua.timeout_secs`(1..=600) /
+- **限额**：`SandboxLimits::default` = 128 MiB / 30s（单源，跨 crate 同值由 run.rs
+  `test_lua_settings_default_matches_runtime_default` 钉定）；`lua.timeout_secs`(1..=600) /
   `lua.memory_mb`(16..=1024) 经 `shadow-config::lua_sandbox_settings_from_config` 读取、
   CLI 装配（run.rs `lua_limits_from_settings`）喂给两 tier 每个 VM；同一 timeout 钳
   Lua hook 与全部原生阻塞调用（fs/http/process 的 `Deadline`），无第二常数
-- **文件根**：`LuaSandbox.roots: Vec<PathBuf>` 有序根序列——主根=脚本目录（require 搜索根），
+- **布局**（REQ-SHADOW-037-LAYOUT）：装载单位=lua 根的直接子目录（`<mod>/init.lua` 为入口，
+  一模块一 VM）；模块目录即该 VM 的主 fs/require 根——兄弟模块结构性不可达，
+  删目录即删模块；顶层散置 `*.lua` 不装载（逐个迁移警告），无 `init.lua` 的子目录具名跳过；
+  仲裁报告以 `<mod>/init.lua` 路径具名
+- **文件根**：`LuaSandbox.roots: Vec<PathBuf>` 有序根序列——主根=模块目录（require 搜索根），
   其后=项目根与 `lua.fs_roots` 追加根（安全键：`SecurityKeyPolicy::LuaFsRoots`，
-  project 层剥除记违规；`..` 成分装配期具名拒绝）。fs 读面依序试根取首个存在者
-  （界外目标统一 not-found，无存在性 oracle）；写已有就地写、新文件落主根
-  （主根界内性复查保留 dangling-link 拒绝）；glob 跨根展开同名合并
+  project 层剥除记违规；`..` 成分与不存在的路径装配期具名拒绝）。fs 读面依序试根取首个存在者
+  （界外目标统一 not-found，无存在性 oracle；全根不可读时具名报错）；写已有就地写、新文件落主根
+  （主根界内性复查保留 dangling-link 拒绝）；glob 跨根展开同名合并（全根不可读具名报错）
 - **require**（`modules.rs`）：`install_require` 宿主实现；点分段 `[A-Za-z0-9_-]` 形状校验
-  结构性排除遍历；`<root>/a/b.lua` → `<root>/a/b/init.lua`（单段名仅目录形态）；
-  per-VM 命名注册表缓存 + Lua 5.4 package.loaded 纪律（先置 stand-in `true` 防循环，
-  chunk 返回非 nil 时覆盖）；源码读取共享 `FS_READ_CAP_BYTES`
+  结构性排除遍历（错误回显过帽+控制字符消毒）；`<root>/a/b.lua` → `<root>/a/b/init.lua`
+  （单段名仅目录形态）；per-VM 命名注册表缓存 + Lua 5.4 package.loaded 纪律
+  （先置 stand-in `true` 防循环，chunk 返回非 nil 时覆盖，**失败回滚 stand-in 可重试**）；
+  模块路径逐项 canonicalize 界内复查（symlink 越根拒，与 shadow.fs 同一边界）；
+  源码读取共享 `FS_READ_CAP_BYTES` + `Deadline` 分块读（禁原子整读，
+  结构守卫 `test_structural_native_faces_carry_deadline` 已把 modules.rs 纳网）
 
 ## 模块
 

@@ -29,6 +29,10 @@ MUST 使会话构建失败（与 `lua.enabled` 同语义）。
 [REQ-SHADOW-037-LIMITS] 配置后的限额 MUST 继续同时钳 Lua hook deadline 与原生调用 wall-clock
 （同一 `SandboxLimits` 单源，不得引入第二钳位常数）。
 
+[REQ-SHADOW-037-LIMITS] shadow-config 的 `LuaSandboxSettings::default` 与 shadow-lua 的
+`SandboxLimits::default` MUST 为同一值（跨 crate 一致性测试钉定，漂移即测试失败）——两 crate
+不得互相依赖，但缺省值不得双源漂移。
+
 ## Scenarios
 
 Scenario: 默认限额钉定
@@ -53,6 +57,10 @@ Scenario: 两钳位面同源
   Given 配置 lua.timeout_secs=45
   When 脚本内原生阻塞调用超过 45 秒
   Then 按同一 45 秒 deadline 钳位（原生调用无独立超时常数）
+
+Scenario: 双默认同源
+  When 对比 LuaSandboxSettings::default 与 SandboxLimits::default 的换算值
+  Then 内存与 deadline 完全一致（跨 crate 漂移被测试钉死）
 
 ## Dependencies
 

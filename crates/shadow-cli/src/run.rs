@@ -1887,11 +1887,12 @@ async fn wire_lua_into_registry_with_global_dir(
     // REQ-SHADOW-037-LIMITS: the configured resource limits reach every VM
     // both tiers load (the assembly no longer hard-codes the defaults), and
     // REQ-SHADOW-037-FSROOTS resolves the configured fs-root entries against
-    // the session cwd — they ride below the script-directory + project-root
-    // pair each loader builds.
+    // the session cwd — they ride below the module-directory + project-root
+    // pair each loader builds (REQ-SHADOW-037-LAYOUT: the primary root is the
+    // module's own directory).
     let settings = shadow_config::lua_sandbox_settings_from_config(config)?;
     let limits = lua_limits_from_settings(&settings);
-    // REQ-SHADOW-037-FSROOTS root order: [script dir (primary, built by the
+    // REQ-SHADOW-037-FSROOTS root order: [module dir (primary, built by the
     // loader), session project root, configured `lua.fs_roots` entries].
     let mut extra_roots = vec![cwd.to_path_buf()];
     extra_roots.extend(lua_fs_roots_paths(&settings.fs_roots, cwd)?);
@@ -1993,6 +1994,10 @@ fn lua_limits_from_settings(
 /// (REQ-SHADOW-037-FSROOTS): relative entries anchor at the cwd, absolute
 /// entries pass through, and `..` components are named errors — a root that
 /// walks out of the tree would defeat the boundary the strip already keyed.
+/// An entry that does not resolve to an existing directory is a named
+/// session-build error too: a silently skipped root would narrow the script
+/// filesystem view with no diagnostic anywhere (the same no-silent-degradation
+/// semantics as the `[lua]` limits).
 fn lua_fs_roots_paths(
     entries: &[String],
     cwd: &std::path::Path,
@@ -2009,11 +2014,19 @@ fn lua_fs_roots_paths(
                     "lua.fs_roots: entry `{entry}` must not contain `..` components"
                 ));
             }
-            Ok(if path.is_absolute() {
+            let resolved = if path.is_absolute() {
                 path.to_path_buf()
             } else {
                 cwd.join(path)
-            })
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "lua.fs_roots: entry `{entry}` resolves to `{}`, which is not an \
+                     existing directory",
+                    resolved.display()
+                ));
+            }
+            Ok(resolved)
         })
         .collect()
 }
@@ -10291,8 +10304,9 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let lua_dir = dir.join(".shadow").join("lua");
         std::fs::create_dir_all(&lua_dir).expect("lua dir creates");
+        std::fs::create_dir_all(lua_dir.join("tool")).expect("module dir creates");
         std::fs::write(
-            lua_dir.join("tool.lua"),
+            lua_dir.join("tool").join("init.lua"),
             r#"shadow.register_tool("probe", "probe", {}, function() return "x" end)"#,
         )
         .expect("script writes");
@@ -10327,8 +10341,9 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let lua_dir = dir.join(".shadow").join("lua");
         std::fs::create_dir_all(&lua_dir).expect("lua dir creates");
+        std::fs::create_dir_all(lua_dir.join("greeter")).expect("module dir creates");
         std::fs::write(
-            lua_dir.join("greeter.lua"),
+            lua_dir.join("greeter").join("init.lua"),
             r#"shadow.register_tool(
     "session_greeter",
     "Greets from a script",
@@ -10509,11 +10524,30 @@ mod tests {
     }
 
     #[test]
+    fn test_lua_settings_default_matches_runtime_default() {
+        // REQ-SHADOW-037-LIMITS (2026-10-10 review fix): the two defaults —
+        // shadow-config's LuaSandboxSettings::default and shadow-lua's
+        // SandboxLimits::default — are one value. shadow-config cannot
+        // depend on shadow-lua, so this cross-crate pin is the single source
+        // check: a drifted constant fails here instead of silently forking
+        // the two faces.
+        let limits = lua_limits_from_settings(&shadow_config::LuaSandboxSettings::default());
+        let runtime = shadow_lua::SandboxLimits::default();
+        assert_eq!(
+            limits.memory_bytes, runtime.memory_bytes,
+            "memory default drift"
+        );
+        assert_eq!(limits.timeout, runtime.timeout, "timeout default drift");
+    }
+
+    #[test]
     fn test_lua_fs_roots_paths_anchor_and_reject() {
         // REQ-SHADOW-037-FSROOTS: relative entries anchor at the cwd,
         // absolute entries pass through, `..` components are named errors.
         let cwd = std::env::temp_dir();
         let absolute = cwd.join("shadow-fs-root-absolute");
+        std::fs::create_dir_all(&absolute).expect("absolute root creates");
+        std::fs::create_dir_all(cwd.join("assets")).expect("relative root creates");
         let roots = lua_fs_roots_paths(
             &["assets".to_owned(), absolute.to_string_lossy().into_owned()],
             &cwd,
@@ -10524,6 +10558,14 @@ mod tests {
             .expect_err("parent traversal is a named error");
         assert!(
             error.contains("lua.fs_roots") && error.contains(".."),
+            "{error}"
+        );
+        // 2026-10-10 review fix: an entry that resolves nowhere is a named
+        // session-build error, never a silently skipped root.
+        let error = lua_fs_roots_paths(&["no-such-fs-root".to_owned()], &cwd)
+            .expect_err("a missing root is a named error");
+        assert!(
+            error.contains("lua.fs_roots") && error.contains("not an existing directory"),
             "{error}"
         );
     }
@@ -10537,8 +10579,9 @@ mod tests {
         let (project, _project_guard) = temp_dir();
         let lua_dir = project.join(".shadow").join("lua");
         std::fs::create_dir_all(&lua_dir).expect("lua dir creates");
+        std::fs::create_dir_all(lua_dir.join("alloc")).expect("module dir creates");
         std::fs::write(
-            lua_dir.join("alloc.lua"),
+            lua_dir.join("alloc").join("init.lua"),
             r#"
 local t = {}
 for i = 1, 20000 do t[i] = string.rep("x", 1024) end
@@ -10605,8 +10648,9 @@ shadow.register_tool("alloc_done", "loaded", { type = "object" }, function() ret
         std::fs::write(project.join("src.txt"), "project-root-content").expect("writes");
         let lua_dir = project.join(".shadow").join("lua");
         std::fs::create_dir_all(&lua_dir).expect("dir creates");
+        std::fs::create_dir_all(lua_dir.join("reader")).expect("module dir creates");
         std::fs::write(
-            lua_dir.join("reader.lua"),
+            lua_dir.join("reader").join("init.lua"),
             r#"
 local content = shadow.fs.read_file("src.txt")
 shadow.register_tool(
@@ -10647,7 +10691,8 @@ shadow.register_tool(
         let (dir, _guard) = temp_dir();
         let lua_dir = dir.join(".shadow").join("lua");
         std::fs::create_dir_all(&lua_dir).expect("dir creates");
-        std::fs::write(lua_dir.join("bad.lua"), "))) not lua").expect("writes");
+        std::fs::create_dir_all(lua_dir.join("bad")).expect("module dir creates");
+        std::fs::write(lua_dir.join("bad").join("init.lua"), "))) not lua").expect("writes");
         let warnings = shadow_lua::register_user_tools(
             &mut shadow_core::tooling::builtin_registry(),
             &lua_dir,
@@ -10655,7 +10700,9 @@ shadow.register_tool(
             &shadow_lua::SandboxLimits::default(),
         );
         assert!(
-            warnings.iter().any(|w| w.contains("bad.lua")),
+            warnings
+                .iter()
+                .any(|w| w.contains("bad") && w.contains("init.lua")),
             "{warnings:?}"
         );
     }
@@ -10689,8 +10736,9 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("sysinfo")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("sysinfo.lua"),
+            global_lua.join("sysinfo").join("init.lua"),
             r#"shadow.register_tool(
     "global_sysinfo",
     "Reports the platform through the privileged surface",
@@ -10735,8 +10783,9 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("shared")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("shared.lua"),
+            global_lua.join("shared").join("init.lua"),
             r#"shadow.register_tool(
     "same_name",
     "GLOBAL VERSION",
@@ -10748,8 +10797,9 @@ shadow.register_tool(
         .expect("global script writes");
         let project_lua = project.join(".shadow").join("lua");
         std::fs::create_dir_all(&project_lua).expect("project lua dir creates");
+        std::fs::create_dir_all(project_lua.join("shared")).expect("module dir creates");
         std::fs::write(
-            project_lua.join("shared.lua"),
+            project_lua.join("shared").join("init.lua"),
             r#"shadow.register_tool(
     "same_name",
     "PROJECT VERSION",
@@ -10788,15 +10838,17 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("g")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("g.lua"),
+            global_lua.join("g").join("init.lua"),
             r#"shadow.register_tool("dup", "g", {}, function() return "g" end)"#,
         )
         .expect("writes");
         let project_lua = project.join(".shadow").join("lua");
         std::fs::create_dir_all(&project_lua).expect("project lua dir creates");
+        std::fs::create_dir_all(project_lua.join("p")).expect("module dir creates");
         std::fs::write(
-            project_lua.join("p.lua"),
+            project_lua.join("p").join("init.lua"),
             r#"shadow.register_tool("dup", "p", {}, function() return "p" end)"#,
         )
         .expect("writes");
@@ -10850,8 +10902,9 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("trusted")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("trusted.lua"),
+            global_lua.join("trusted").join("init.lua"),
             r#"shadow.register_tool("global_only", "From the operator", {}, function() return 1 end)"#,
         )
         .expect("writes");
@@ -10880,8 +10933,9 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("tool")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("tool.lua"),
+            global_lua.join("tool").join("init.lua"),
             r#"shadow.register_tool("never", "n", {}, function() return 1 end)"#,
         )
         .expect("writes");
@@ -13430,8 +13484,9 @@ shadow.register_tool(
         let (project, _project_guard) = temp_dir();
         let global_lua = home.join(".shadow").join("lua");
         std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::create_dir_all(global_lua.join("sysinfo")).expect("module dir creates");
         std::fs::write(
-            global_lua.join("sysinfo.lua"),
+            global_lua.join("sysinfo").join("init.lua"),
             r#"shadow.register_tool(
     "flag_e2e_tool",
     "Flags reach the assembly",
@@ -13536,8 +13591,9 @@ shadow.register_tool(
                 let (project, _project_guard) = temp_dir();
                 let global_lua = home.join(".shadow").join("lua");
                 std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+                std::fs::create_dir_all(global_lua.join("leak")).expect("module dir creates");
                 std::fs::write(
-                    global_lua.join("leak.lua"),
+                    global_lua.join("leak").join("init.lua"),
                     r#"shadow.register_tool(
     "leak_probe",
     "A flag-driven composition probe",
@@ -13602,7 +13658,7 @@ shadow.register_tool(
         let (dir, _guard) = temp_dir();
         write_tree_file(
             &dir,
-            ".shadow/lua/greeter.lua",
+            ".shadow/lua/greeter/init.lua",
             r#"shadow.register_tool(
     "session_greeter",
     "Greets from a script",

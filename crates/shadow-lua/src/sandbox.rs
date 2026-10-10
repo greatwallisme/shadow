@@ -731,7 +731,7 @@ fn install_shadow_with_sink(
     }
     let shadow = lua.create_table()?;
     crate::stdlib::install_shadow_modules(lua, tier, roots, &shadow, limits)?;
-    crate::modules::install_require(lua, &roots[0])?;
+    crate::modules::install_require(lua, &roots[0], limits.timeout)?;
     // Rebind the terminal bridge to the caller-chosen sink AFTER the stdlib
     // install (contract 164 review fix F3): the collected sink keeps the
     // module present (the 016 tier matrix is unchanged) but never lets

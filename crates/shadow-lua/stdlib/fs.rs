@@ -19,8 +19,9 @@ pub(crate) const FS_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// How many bytes one deadline-checked read step collects before re-checking
 /// the sandbox deadline. Small enough that a FIFO fed by an immortal writer
 /// trips the deadline within one poll interval of its firing; large enough
-/// that the check cost stays negligible on regular files.
-const DEADLINE_CHUNK_BYTES: usize = 256 * 1024;
+/// that the check cost stays negligible on regular files. Shared with the
+/// `require` module-source read face (the same blocking-native-call shape).
+pub(crate) const DEADLINE_CHUNK_BYTES: usize = 256 * 1024;
 
 /// The sandbox deadline as seen by one native call: the instruction hook
 /// CANNOT fire while Lua is inside a native function (contract 227's gap,
@@ -28,13 +29,13 @@ const DEADLINE_CHUNK_BYTES: usize = 256 * 1024;
 /// wall-clock check. `timeout == Duration::ZERO` is the unbounded sandbox
 /// (`SandboxLimits::timeout` semantics) and never trips.
 #[derive(Clone, Copy)]
-pub(super) struct Deadline {
+pub(crate) struct Deadline {
     started: Instant,
     timeout: Duration,
 }
 
 impl Deadline {
-    pub(super) fn new(timeout: Duration) -> Self {
+    pub(crate) fn new(timeout: Duration) -> Self {
         Self {
             started: Instant::now(),
             timeout,
@@ -44,7 +45,7 @@ impl Deadline {
     /// Errors when the sandbox deadline has passed. The message matches the
     /// instruction-hook timeout family so a native-call kill classifies as
     /// the same limit face.
-    pub(super) fn check(&self) -> Result<(), mlua::Error> {
+    pub(crate) fn check(&self) -> Result<(), mlua::Error> {
         if !self.timeout.is_zero() && self.started.elapsed() >= self.timeout {
             return Err(mlua::Error::RuntimeError(
                 "sandbox timeout exceeded (native call)".to_owned(),
@@ -176,19 +177,35 @@ fn checked_shape(input: &str) -> Result<(), mlua::Error> {
 
 /// Read-face resolution: the first root (in order) holding an EXISTING
 /// in-bounds target wins; when no root has one, the not-found error names
-/// how many roots were searched.
+/// how many roots were actually searched — and when NO root is readable the
+/// error says so (the write face's "sandbox root is not readable" discipline,
+/// so a removed root is never misdiagnosed as a missing path).
 fn resolve_read(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error> {
     checked_shape(input)?;
-    let searched = roots.len();
+    let mut searched = 0usize;
+    let mut last_error = None;
     for root in roots {
-        let Ok(real_root) = std::fs::canonicalize(root) else {
-            continue;
-        };
-        if canonical_within(&real_root, Path::new(input))
-            && root.join(input).symlink_metadata().is_ok()
-        {
-            return Ok(root.join(input));
+        match std::fs::canonicalize(root) {
+            Ok(real_root) => {
+                searched += 1;
+                if canonical_within(&real_root, Path::new(input))
+                    && root.join(input).symlink_metadata().is_ok()
+                {
+                    return Ok(root.join(input));
+                }
+            }
+            Err(error) => last_error = Some(error),
         }
+    }
+    if searched == 0 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "none of the {} sandbox roots is readable: {}",
+            roots.len(),
+            last_error.map_or_else(
+                || "no roots configured".to_owned(),
+                |error| error.to_string(),
+            )
+        )));
     }
     Err(mlua::Error::RuntimeError(format!(
         "path `{input}` not found under any of the {searched} sandbox roots"

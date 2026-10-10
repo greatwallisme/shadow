@@ -88,27 +88,48 @@ pub(super) fn install_glob(
             let deadline = crate::stdlib::fs::Deadline::new(sandbox_timeout);
             deadline.check()?;
             let mut matches = Vec::new();
+            let mut searched = 0usize;
+            let mut last_error = None;
             for root in roots.iter() {
-                let Ok(real_root) = std::fs::canonicalize(root) else {
-                    continue;
-                };
-                let full = root.join(&pattern);
-                for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
-                    deadline.check()?;
-                    let Ok(path) = entry else { continue };
-                    let Ok(relative) = path.strip_prefix(root) else {
-                        continue;
-                    };
-                    // The glob walker follows symlinks while listing literal
-                    // components, so a link inside the root can point outside
-                    // it. Only keep a match whose real path stays under that
-                    // root, so the boundary holds through links.
-                    if let Ok(real) = std::fs::canonicalize(&path)
-                        && real.starts_with(&real_root)
-                    {
-                        matches.push(relative.to_string_lossy().into_owned());
+                match std::fs::canonicalize(root) {
+                    Ok(real_root) => {
+                        searched += 1;
+                        let full = root.join(&pattern);
+                        for entry in
+                            glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)?
+                        {
+                            deadline.check()?;
+                            let Ok(path) = entry else { continue };
+                            let Ok(relative) = path.strip_prefix(root) else {
+                                continue;
+                            };
+                            // The glob walker follows symlinks while listing
+                            // literal components, so a link inside the root
+                            // can point outside it. Only keep a match whose
+                            // real path stays under that root, so the
+                            // boundary holds through links.
+                            if let Ok(real) = std::fs::canonicalize(&path)
+                                && real.starts_with(&real_root)
+                            {
+                                matches.push(relative.to_string_lossy().into_owned());
+                            }
+                        }
                     }
+                    Err(error) => last_error = Some(error),
                 }
+            }
+            // A root that vanished is never a silent empty result: with no
+            // readable root the expansion is a named error, not "no matches"
+            // (the read face's root-unreadable discipline).
+            if searched == 0 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "none of the {} sandbox roots is readable: {}",
+                    roots.len(),
+                    last_error.map_or_else(
+                        || "no roots configured".to_owned(),
+                        |error| error.to_string(),
+                    )
+                )));
             }
             // Results are root-relative; the same relative path matching
             // under two roots merges into one entry (sort + dedup).

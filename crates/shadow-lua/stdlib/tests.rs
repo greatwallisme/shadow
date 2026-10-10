@@ -250,6 +250,40 @@ fn test_fs_escape_shapes_still_rejected_multiroot() {
 }
 
 #[test]
+fn test_fs_and_glob_name_unreadable_roots() {
+    // 2026-10-10 review fix: with NO readable root, the read and glob faces
+    // name the dead roots — the read face never misreports a removed root
+    // as a missing path (the write face's discipline), and the glob face
+    // never demotes a dead root to a silent empty match set.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::write(project_dir.join("gone.txt"), "x").expect("project file writes");
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    std::fs::remove_dir_all(&script_dir).expect("script dir removed");
+    std::fs::remove_dir_all(&project_dir).expect("project dir removed");
+    let error = sandbox
+        .eval(r#"shadow.fs.read_file("gone.txt")"#)
+        .expect_err("no readable root is a named error");
+    assert!(
+        error
+            .to_string()
+            .contains("none of the 2 sandbox roots is readable"),
+        "{error}"
+    );
+    let error = sandbox
+        .eval(r#"shadow.glob.expand("*.txt")"#)
+        .expect_err("glob over dead roots is a named error, not an empty list");
+    assert!(
+        error
+            .to_string()
+            .contains("none of the 2 sandbox roots is readable"),
+        "{error}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
 #[cfg(unix)]
 fn test_shadow_fs_symlink_escape_rejected() {
     let (sandbox, _guard) = sandbox(SandboxTier::Project);
@@ -1003,6 +1037,19 @@ fn test_structural_native_faces_carry_deadline() {
     assert!(
         !text_source.contains("read_to_string"),
         "text.rs must not use the unbounded atomic read shape"
+    );
+    // The `require` module-source face (2026-10-10 review fix: it had
+    // reintroduced the banned atomic read outside this net) lives in src/
+    // but shares the same class invariant — the chunked, deadline-checked
+    // read shape is mandatory there too.
+    let modules_source = include_str!("../src/modules.rs");
+    assert!(
+        !modules_source.contains("read_to_string"),
+        "modules.rs must not use the unbounded atomic read shape"
+    );
+    assert!(
+        modules_source.contains("Deadline::new"),
+        "the module-source read arms its own deadline"
     );
     // The glob loop checks the deadline INSIDE the iteration.
     let glob_call = text_source.find("glob::glob(").expect("the glob call site");

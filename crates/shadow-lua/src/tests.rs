@@ -449,24 +449,30 @@ fn test_extension_registration_uses_guard() {
 
 #[tokio::test]
 async fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
-    // Contract 164 integration: a directory of user scripts — one valid,
-    // one syntactically broken, one registering nothing — loads the valid
-    // tool into the registry, and each broken script is skipped with a
-    // diagnostic naming the file. The valid tool is callable end-to-end.
+    // Contract 164 integration (layout per REQ-SHADOW-037-LAYOUT): a lua
+    // root of module directories — one valid, one syntactically broken, one
+    // registering nothing — loads the valid tool into the registry, and each
+    // broken module is skipped with a diagnostic naming its entry file. The
+    // valid tool is callable end-to-end.
     let (root, _guard) = temp_root();
-    std::fs::write(
-        root.join("good.lua"),
-        r#"shadow.register_tool(
+    for (name, source) in [
+        (
+            "good",
+            r#"shadow.register_tool(
     "greet_user",
     "Greets a user",
     { type = "object", properties = { name = { type = "string" } } },
     function(args) return "hello " .. args.name end
 )
 "#,
-    )
-    .expect("good script writes");
-    std::fs::write(root.join("broken.lua"), "this is not lua (((\n").expect("writes");
-    std::fs::write(root.join("empty.lua"), "-- registers nothing\n").expect("writes");
+        ),
+        ("broken", "this is not lua (((\n"),
+        ("empty", "-- registers nothing\n"),
+    ] {
+        let module = root.join(name);
+        std::fs::create_dir_all(&module).expect("module dir creates");
+        std::fs::write(module.join("init.lua"), source).expect("entry writes");
+    }
 
     let mut registry = ToolRegistry::new();
     let before = registry.len();
@@ -494,19 +500,23 @@ async fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
         .expect("the script tool runs");
     assert_eq!(output.text_for_test(), "hello sam");
 
-    // Both failure shapes are skipped with the file named.
+    // Both failure shapes are skipped with the entry file named.
     assert_eq!(
         warnings.len(),
         2,
-        "broken and empty scripts each warn: {warnings:?}"
+        "broken and empty modules each warn: {warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w.contains("broken.lua")),
-        "the broken script is named: {warnings:?}"
+        warnings
+            .iter()
+            .any(|w| w.contains("broken") && w.contains("init.lua")),
+        "the broken module is named: {warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w.contains("empty.lua")),
-        "the empty script is named: {warnings:?}"
+        warnings
+            .iter()
+            .any(|w| w.contains("empty") && w.contains("init.lua")),
+        "the empty module is named: {warnings:?}"
     );
 }
 
@@ -517,8 +527,10 @@ fn test_lua_invalid_tool_name_rejected_with_diagnostic() {
     // tool table and the prompt listing — and the skip is named in a
     // per-script diagnostic, same semantics as the MCP faces.
     let (root, _guard) = temp_root();
+    let module = root.join("odd_names");
+    std::fs::create_dir_all(&module).expect("module dir creates");
     std::fs::write(
-        root.join("odd_names.lua"),
+        module.join("init.lua"),
         r#"shadow.register_tool("bad.dot", "dot", {}, function() return "x" end)
 shadow.register_tool("good_name", "fine", {}, function() return "y" end)
 "#,
@@ -550,13 +562,15 @@ shadow.register_tool("good_name", "fine", {}, function() return "y" end)
 
 #[test]
 fn test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected() {
-    // Contract 164 review fixes F3+F9: a script that registers hooks and
+    // Contract 164 review fixes F3+F9: a module that registers hooks and
     // commands (no consumer in the tools channel) gets a NAMED diagnostic;
     // shadow.terminal.write during load is collected into the diagnostics,
     // never written to the process stdout.
     let (root, _guard) = temp_root();
+    let module = root.join("chatty");
+    std::fs::create_dir_all(&module).expect("module dir creates");
     std::fs::write(
-        root.join("chatty.lua"),
+        module.join("init.lua"),
         r#"shadow.register_tool("tool_a", "a tool", {}, function() return "x" end)
 shadow.register_hook("user_prompt_submit", function() return "h" end)
 shadow.register_command("greet", function() return "c" end)
@@ -582,6 +596,242 @@ shadow.terminal.write("load banner")
         joined.contains("load banner"),
         "the terminal write is collected as a diagnostic: {warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn test_module_layout_loads_subdir_init() {
+    // REQ-SHADOW-037-LAYOUT: one module per direct subdirectory — the entry
+    // is `<dir>/init.lua`, the module gets its own VM, and the MODULE
+    // directory is that VM's primary fs/require root (a module-local file
+    // reads by bare relative path).
+    let (root, _guard) = temp_root();
+    let module = root.join("alpha");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(module.join("data.txt"), "module-local data").expect("data writes");
+    std::fs::write(
+        module.join("init.lua"),
+        r#"
+local data = shadow.fs.read_file("data.txt")
+shadow.register_tool("alpha_tool", "alpha", {}, function() return data end)
+"#,
+    )
+    .expect("entry writes");
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let tool = registry
+        .get("alpha_tool")
+        .expect("the module tool registers");
+    let ctx = ToolContext::new(root.clone(), root.clone());
+    let output = tool.run(&ctx, json!({})).await.expect("runs");
+    assert_eq!(output.text_for_test(), "module-local data");
+    assert_eq!(registry.len(), before + 1);
+}
+
+#[test]
+fn test_module_layout_top_level_lua_warns_and_skips() {
+    // REQ-SHADOW-037-LAYOUT: a top-level `*.lua` file is no longer loaded —
+    // it is a named migration diagnostic pointing at the new form.
+    let (root, _guard) = temp_root();
+    std::fs::write(
+        root.join("legacy.lua"),
+        r#"shadow.register_tool("legacy_tool", "old", {}, function() return "x" end)"#,
+    )
+    .expect("legacy script writes");
+    let mut registry = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert!(
+        registry.get("legacy_tool").is_none(),
+        "top-level scripts are no longer loaded"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("legacy.lua") && warnings[0].contains("init.lua"),
+        "the migration warning names the file and the new form: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_module_layout_dir_without_init_skips_named() {
+    // REQ-SHADOW-037-LAYOUT: a subdirectory without `init.lua` is a named
+    // skip, never a silent hole in the scan.
+    let (root, _guard) = temp_root();
+    let beta = root.join("beta");
+    std::fs::create_dir_all(&beta).expect("module dir creates");
+    std::fs::write(beta.join("helper.lua"), "-- not an entry\n").expect("writes");
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert_eq!(registry.len(), before, "nothing registers");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("beta") && warnings[0].contains("init.lua"),
+        "the skip names the directory and the missing entry: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_module_layout_cross_module_unreachable() {
+    // REQ-SHADOW-037-LAYOUT: sibling module directories are outside every
+    // root — a cross-module file read needs `..` (shape-rejected) and a
+    // cross-module require resolves inside the WRONG module and misses.
+    // Both refusals are named; a valid sibling module still loads.
+    let (root, _guard) = temp_root();
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
+    let delta = root.join("delta");
+    std::fs::create_dir_all(&alpha).expect("alpha creates");
+    std::fs::create_dir_all(&beta).expect("beta creates");
+    std::fs::create_dir_all(&delta).expect("delta creates");
+    std::fs::write(beta.join("secret.txt"), "beta secret").expect("secret writes");
+    std::fs::write(
+        beta.join("init.lua"),
+        r#"shadow.register_tool("beta_tool", "beta", {}, function() return "x" end)"#,
+    )
+    .expect("beta entry writes");
+    std::fs::write(
+        alpha.join("init.lua"),
+        r#"local _ = shadow.fs.read_file("../beta/secret.txt")"#,
+    )
+    .expect("alpha entry writes");
+    std::fs::write(
+        delta.join("init.lua"),
+        r#"local _ = require("beta.helper")"#,
+    )
+    .expect("delta entry writes");
+    let mut registry = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("alpha") && joined.contains("escapes"),
+        "the cross-module read is shape-rejected by name: {joined}"
+    );
+    assert!(
+        joined.contains("delta") && joined.contains("not found"),
+        "the cross-module require misses by name: {joined}"
+    );
+    assert!(
+        registry.get("beta_tool").is_some(),
+        "the valid sibling module loads untouched"
+    );
+}
+
+#[test]
+fn test_module_layout_removed_dir_leaves_no_trace() {
+    // REQ-SHADOW-037-LAYOUT: the module directory IS the deployment unit —
+    // removing it removes the tools, and the rescan is clean (no stale
+    // diagnostics, no partial state).
+    let (root, _guard) = temp_root();
+    let module = root.join("alpha");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(
+        module.join("init.lua"),
+        r#"shadow.register_tool("alpha_tool", "alpha", {}, function() return "x" end)"#,
+    )
+    .expect("entry writes");
+    let mut registry = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert!(warnings.is_empty() && registry.get("alpha_tool").is_some());
+    std::fs::remove_dir_all(&module).expect("module dir removed");
+    let mut fresh = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut fresh,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert!(
+        fresh.get("alpha_tool").is_none(),
+        "the removed module is gone"
+    );
+    assert!(warnings.is_empty(), "the rescan is clean: {warnings:?}");
+}
+
+#[test]
+fn test_module_layout_same_tool_name_arbitration_names_both_entries() {
+    // REQ-SHADOW-037-LAYOUT: same-name arbitration is unchanged — the first
+    // module wins, the loser is refused by the registry with BOTH entry
+    // paths named in the diagnostic.
+    let (root, _guard) = temp_root();
+    for name in ["alpha", "beta"] {
+        let module = root.join(name);
+        std::fs::create_dir_all(&module).expect("module dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_tool("dup_tool", "dup", {}, function() return "x" end)"#,
+        )
+        .expect("entry writes");
+    }
+    let mut registry = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert!(registry.get("dup_tool").is_some(), "the first module wins");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("beta") && warnings[0].contains("init.lua"),
+        "the refusal names the losing entry path: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_module_layout_global_dir_same_rules() {
+    // REQ-SHADOW-037-LAYOUT: the global lua root follows the same layout,
+    // and a global module keeps its privileged modules (Global tier).
+    let (root, _guard) = temp_root();
+    let module = root.join("gamma");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(
+        module.join("init.lua"),
+        r#"shadow.register_tool("gamma_tool", "gamma", {}, function()
+    return "privileged=" .. tostring(shadow.process ~= nil)
+end)"#,
+    )
+    .expect("entry writes");
+    let mut registry = ToolRegistry::new();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Global,
+        &SandboxLimits::default(),
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let tool = registry
+        .get("gamma_tool")
+        .expect("the global module tool registers");
+    let ctx = ToolContext::new(root.clone(), root.clone());
+    let output = tool.run(&ctx, json!({})).await.expect("runs");
+    assert_eq!(output.text_for_test(), "privileged=true");
 }
 
 #[test]
@@ -1160,6 +1410,109 @@ fn test_require_module_deadline_inherited() {
     );
     sandbox.eval("1 + 1").expect("vm reusable after the kill");
     drop(guard);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_require_symlink_escape_rejected() {
+    // 2026-10-10 review fix: the module face follows the SAME symlink
+    // boundary as shadow.fs — `is_file` alone reads through a link, so the
+    // winner must canonicalize inside the module root. An in-bounds link
+    // keeps working (the positive arm at the end).
+    let (root, guard) = temp_root();
+    let secret = std::env::temp_dir().join(format!("shadow-req-secret-{}", std::process::id()));
+    std::fs::write(&secret, "return 'outside'").expect("outside file writes");
+    std::fs::create_dir_all(root.join("lib")).expect("lib dir creates");
+    std::os::unix::fs::symlink(&secret, root.join("lib").join("leak.lua")).expect("link creates");
+    std::fs::write(root.join("lib").join("util.lua"), "return 'in-bounds'").expect("util writes");
+    std::os::unix::fs::symlink(
+        root.join("lib").join("util.lua"),
+        root.join("lib").join("alias.lua"),
+    )
+    .expect("in-bounds link creates");
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    let error = sandbox
+        .exec(r#"require("lib.leak")"#)
+        .expect_err("the escaping module link is refused");
+    assert!(
+        error.to_string().contains("module 'lib.leak' not found"),
+        "{error}"
+    );
+    let fs_error = sandbox
+        .eval(r#"shadow.fs.read_file("lib/leak.lua")"#)
+        .expect_err("the fs face refuses the same path");
+    assert!(
+        fs_error.to_string().contains("not found"),
+        "one boundary, both faces: {fs_error}"
+    );
+    let value = sandbox
+        .eval(r#"return require("lib.alias")"#)
+        .expect("an in-bounds module link still loads");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "in-bounds"),
+        "{value:?}"
+    );
+    let _ = std::fs::remove_file(&secret);
+    drop(guard);
+}
+
+#[test]
+fn test_require_failed_load_is_retryable() {
+    // 2026-10-10 review fix: a failed load rolls the stand-in back out — the
+    // cache keeps NO trace, so the next require retries (stock Lua touches
+    // package.loaded only after the loader returns) instead of returning the
+    // `true` stand-in forever. The VM persists across tool calls, so the
+    // retry happens in the SAME sandbox.
+    let (root, guard) = temp_root();
+    std::fs::create_dir_all(root.join("m")).expect("module dir creates");
+    let module_path = root.join("m").join("bad.lua");
+    std::fs::write(&module_path, "error('boom at load')").expect("module writes");
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    for attempt in 1..=2 {
+        let error = sandbox
+            .exec(r#"require("m.bad")"#)
+            .expect_err("the broken module errors every time");
+        assert!(
+            error.to_string().contains("boom at load"),
+            "attempt {attempt} surfaces the module's own error: {error}"
+        );
+    }
+    std::fs::write(&module_path, "return 41 + 1").expect("module rewritten");
+    let value = sandbox
+        .eval(r#"return require("m.bad")"#)
+        .expect("the fixed module loads in the same VM");
+    assert!(matches!(&value, mlua::Value::Integer(42)), "{value:?}");
+    drop(guard);
+}
+
+#[test]
+fn test_require_invalid_name_error_capped() {
+    // 2026-10-10 review fix: the invalid-name echo is capped and
+    // control-character-sanitized — a hostile or oversized name cannot ride
+    // the (uncapped) tool error face verbatim.
+    let (sandbox, _guard) = project_sandbox();
+    let hostile = format!("a {}", "x".repeat(300));
+    let code = format!(r"require('{hostile}')");
+    let error = sandbox
+        .exec(&code)
+        .expect_err("an oversized name is rejected");
+    let text = error.to_string();
+    assert!(text.contains("(truncated)"), "{text}");
+    assert!(text.len() < 400, "the echo is capped: {} bytes", text.len());
+    let error = sandbox
+        .exec(r"require('a' .. string.char(10) .. 'b')")
+        .expect_err("a newline inside a name is rejected");
+    let text = error.to_string();
+    assert!(text.contains("a?b"), "{text}");
+    let error = sandbox
+        .exec(r"require('a\1b')")
+        .expect_err("a control character inside a name is rejected");
+    assert!(
+        !error.to_string().contains('\u{1}'),
+        "control bytes are sanitized: {error}"
+    );
 }
 
 #[test]

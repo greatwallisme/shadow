@@ -32,18 +32,24 @@ experimental_lua = true
 注意 `[flags]` 与 `[lua]` 都不是安全键，可以放项目层；凭证类配置仍须放
 `.shadow.local/shadow.toml` 或全局层。
 
-### 装载规则
+### 装载规则（REQ-SHADOW-037-LAYOUT：一模块一目录一 VM）
 
-- 只扫描目录下扩展名为 `.lua` 的文件，按文件名排序逐个装载。
-- **每个脚本一个独立 VM**：脚本间注册互不冲突，但也不能互相访问。
-- 脚本内部用 `require("lib.util")` 拆分代码：点分名映射到本目录的子目录
-  （`lib/util.lua`，或 `lib/util/init.lua`），模块与本入口在**同一 VM** 执行、
-  同受沙箱钳制，结果按 VM 缓存。**顶层 `*.lua` 只作启动入口**，不能被 require。
-- 脚本在装载期执行一遍顶层代码——注册调用必须发生在装载期。
-- 某个脚本报错（语法错/运行错/没注册任何工具）只跳过该脚本，stderr 出具名诊断，
-  其余脚本照常装载。
+- 只扫描 lua 根（项目 `.shadow/lua/` 或全局 `~/.shadow/lua/`）的**直接子目录**：
+  一个子目录即一个模块，入口固定为 `<子目录>/init.lua`，按目录名排序逐个装载。
+- **每个模块一个独立 VM**：模块间注册互不冲突，且模块目录是各自的文件与
+  require 主根——兄弟模块目录不在任何根序列内，跨模块依赖结构性不可能。
+  **删除子目录即完整移除该模块**（增删改以目录为单位，无需排查脚本间依赖）；
+  不含 `init.lua` 的子目录出具名跳过诊断，顶层散置的 `*.lua` 不再装载、
+  逐个出迁移警告。
+- 模块内部用 `require("lib.util")` 拆分代码：点分名映射到**本模块目录**的子目录
+  （`lib/util.lua`，或 `lib/util/init.lua`），模块与入口在**同一 VM** 执行、
+  同受沙箱钳制，结果按 VM 缓存；失败装载不驻留缓存（可重试）。
+  入口 `init.lua` 本身结构性不可被 require。
+- 模块在装载期执行一遍顶层代码——注册调用必须发生在装载期。
+- 某个模块报错（语法错/运行错/没注册任何工具）只跳过该模块，stderr 出具名诊断，
+  其余模块照常装载。
 - 重名仲裁由注册表决定：内建工具名永远拒收；Global 装载在先、Project 在后，
-  Project 脚本可覆盖同名 Global 工具，覆盖行为会出诊断（双方来源具名）。
+  Project 模块可覆盖同名 Global 工具，覆盖行为会出诊断（双方 init.lua 路径具名）。
 
 ## 2. 注册工具
 
@@ -93,7 +99,7 @@ shadow.register_tool(
 
 | 模块 | 函数 | 说明 |
 | --- | --- | --- |
-| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 脚本所在目录 + 当前项目根**（`[lua] fs_roots` 可再追加，见 §4），读面依序试根取首个存在者，写已有文件就地写、新文件落脚本目录；`..`/绝对路径/盘符前缀被具名拒绝，symlink 逐根走查防逃逸；目标不存在时 `read_file` 报错而非返回 nil |
+| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 模块目录 + 当前项目根**（`[lua] fs_roots` 可再追加，见 §4），读面依序试根取首个存在者，写已有文件就地写、新文件落模块目录；`..`/绝对路径/盘符前缀被具名拒绝，symlink 逐根走查防逃逸；目标不存在时 `read_file` 报错而非返回 nil |
 | `shadow.path` | `join(a, b)` / `basename(p)` / `dirname(p)` | 跨平台路径拼接与拆分 |
 | `shadow.json` | `encode(value)` / `decode(text)` | JSON 序列化与解析 |
 | `shadow.regex` | `is_match(pattern, text)` / `find(pattern, text)` | 正则匹配与查找 |
@@ -116,18 +122,21 @@ shadow.register_tool(
 
 - **没有的东西**：Lua 的 `os`、`io`、`package`、`debug` 从装载根就不存在；
   `print` 被移除（用 `shadow.terminal.write`）。一切系统能力走 `shadow.*` 白名单。
-- **唯一的代码装载面是受控 `require`**：点分名映射到脚本目录的子目录
-  （`a.b` → `a/b.lua` 或 `a/b/init.lua`；单段名只取目录形态，顶层入口文件
-  require 不到），per-VM 缓存，同 VM 执行（deadline/内存/协程守卫自动继承）。
-  `load`/`dofile`/`loadstring` 仍被移除。
+- **唯一的代码装载面是受控 `require`**：点分名映射到**模块目录**的子目录
+  （`a.b` → `a/b.lua` 或 `a/b/init.lua`；单段名只取目录形态，入口 `init.lua`
+  require 不到），per-VM 缓存（失败装载不驻留，可重试），同 VM 执行
+  （deadline/内存/协程守卫自动继承）；模块路径经 symlink 越出模块目录同样被拒
+  （与 `shadow.fs` 同一边界）。`load`/`dofile`/`loadstring` 仍被移除。
 - **可用的 Lua 自身库**：`table`、`string`、`math`、`coroutine`、`utf8`（`_G`/base 随之在位，
   `pcall`/`tostring`/`select` 等常规函数可用）。
 - **协程可用且被沙箱接管**：`coroutine.create`/`coroutine.wrap` 创建的线程自动带 deadline
   hook，超时照样击杀；错误对象跨 `wrap` 边界保持原值（`pcall` 拿回的是原 table，不是字符串）。
-- **文件访问根**：`shadow.fs`/`shadow.glob` 的根 = **脚本所在目录 + 当前项目根**，
-  `[lua] fs_roots` 可再追加（绝对路径或相对项目根；安全键，项目层不可设）。
-  读面依序试根取首个存在者；写已有文件就地写，新文件落脚本目录；
-  symlink 逐根走查防逃逸（界外目标一律「不存在」报错，无存在性探测面）。
+- **文件访问根**：`shadow.fs`/`shadow.glob` 的根 = **模块目录 + 当前项目根**，
+  `[lua] fs_roots` 可再追加（绝对路径或相对项目根；安全键，项目层不可设；
+  `..` 成分与不存在的路径启动即具名拒绝）。
+  读面依序试根取首个存在者；写已有文件就地写，新文件落模块目录；
+  symlink 逐根走查防逃逸（界外目标一律「不存在」报错，无存在性探测面；
+  所有根不可读时出具名错误而非空结果）。
 - **资源上限（缺省值，可用 `[lua]` 配置覆盖）**：
   - 指令 deadline：缺省 30 秒（`lua.timeout_secs`，1..=600）。任何脚本（含协程、
     含 `shadow.http`/`shadow.process` 的原生阻塞调用）超过 deadline 被强制终止；

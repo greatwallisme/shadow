@@ -24,8 +24,8 @@ config 无入口；且与 `shadow.fs.read_file` 的 64MiB 单次读帽自相矛�
 受控模块装载面。VM-per-script 保留（注册不冲突/错误域隔离/全局表不污染三价值成立），代码组织以
 同 VM 受控 require 解决。
 
-分层说明：限额可配置面、模块机制面、文件访问根面分别经 REQ-SHADOW-037-LIMITS、REQ-SHADOW-037-MODULES
-与 REQ-SHADOW-037-FSROOTS 的验收场景裁定。
+分层说明：限额可配置面、模块机制面、文件访问根面与模块化目录布局面分别经 REQ-SHADOW-037-LIMITS、
+REQ-SHADOW-037-MODULES、REQ-SHADOW-037-FSROOTS 与 REQ-SHADOW-037-LAYOUT 的验收场景裁定。
 
 ## Requirements
 
@@ -38,6 +38,7 @@ REQ-SHADOW-037-LIMITS、REQ-SHADOW-037-MODULES 与 REQ-SHADOW-037-FSROOTS 的验
 - REQ-SHADOW-037-LIMITS
 - REQ-SHADOW-037-MODULES
 - REQ-SHADOW-037-FSROOTS
+- REQ-SHADOW-037-LAYOUT
 
 ## Dependencies
 
@@ -52,6 +53,7 @@ REQ-SHADOW-037-LIMITS、REQ-SHADOW-037-MODULES 与 REQ-SHADOW-037-FSROOTS 的验
 - crates/shadow-lua/README.md:37-43、112-126（三批评的文档面）
 - specs/capabilities/shadow-lua.spec.md: resource-limits-config / module-require / fs-roots / load-root-whitelist（修订）
 - 2026-10-10 立项（用户三批评 + 四问定夺：限额 30s/128MB 可配置；受控 require 脚本根搜索；两 tier 根=[脚本目录,项目根] 可追加；三项一批）
+- 2026-10-10 二次评审追加 LAYOUT 面（平铺布局删除需人工排查依赖；三问定夺：init.lua 入口 / 每模块一 VM+根=模块目录 / 硬切换+迁移警告）
 
 ## Open Questions
 

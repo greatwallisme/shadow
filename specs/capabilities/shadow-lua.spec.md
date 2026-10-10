@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-lua"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS]
+satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS, REQ-SHADOW-037-LAYOUT]
 ---
 
 ## 意图
@@ -525,6 +525,13 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   When 脚本内原生阻塞调用超过该 timeout
   Then 按同一 deadline 钳位（原生调用无独立超时常数）
 
+场景: 双默认同源（评审清偿）
+  测试:
+    过滤: test_lua_settings_default_matches_runtime_default
+    层级: 单元
+  When 对比 LuaSandboxSettings::default 与 SandboxLimits::default 的换算值
+  Then 内存与 deadline 完全一致（跨 crate 漂移被测试钉死）
+
 <!-- 来源: REQ-SHADOW-037-MODULES -->
 ### Rule: module-require — 受控 require 模块机制
 
@@ -575,6 +582,29 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 脚本 require 该模块
   Then 在沙箱 deadline 内被 limit 击杀（同 VM hook 继承）
 
+场景: symlink 越根模块拒载而界内 link 照常（评审清偿）
+  测试:
+    过滤: test_require_symlink_escape_rejected
+    层级: 单元
+  Given lib/leak.lua 指向模块根之外、lib/alias.lua 指向界内文件
+  当 require("lib.leak") 与 require("lib.alias")
+  Then leak 具名拒绝（shadow.fs 对同路径同样拒绝）且 alias 正常装载
+
+场景: 失败装载可重试（评审清偿）
+  测试:
+    过滤: test_require_failed_load_is_retryable
+    层级: 单元
+  Given 模块顶层装载期报错
+  When 同一 VM 内再次 require，随后修复模块再 require
+  Then 失败臂每次报模块自身错误（非 stand-in true），修复臂成功装载
+
+场景: 非法名字回显过帽消毒（评审清偿）
+  测试:
+    过滤: test_require_invalid_name_error_capped
+    层级: 单元
+  When require 收到超长或含控制字符的名字
+  Then 具名拒绝且回显过帽、控制字符消毒（原始字节不进错误面）
+
 <!-- 来源: REQ-SHADOW-037-FSROOTS -->
 ### Rule: fs-roots — shadow.fs/shadow.glob 多根访问面
 
@@ -624,3 +654,78 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
     层级: 单元
   当 read_file("../x")、read_file("/etc/passwd") 或盘符前缀路径
   Then 具名拒绝（既有语义不回归）
+
+场景: fs_roots 不存在条目启动即拒（评审清偿）
+  测试:
+    过滤: test_lua_fs_roots_paths_anchor_and_reject
+    层级: 单元
+  当 fs_roots 条目解析为不存在的路径
+  Then 具名错误（含键名与解析路径），会话构建失败（不静默跳过）
+
+场景: 全根不可读具名报错（评审清偿）
+  测试:
+    过滤: test_fs_and_glob_name_unreadable_roots
+    层级: 单元
+  Given 根序列全部不可读（目录被移除）
+  当 read_file 与 glob.expand
+  Then 均出具名「根不可读」错误（非 not-found、非静默空结果）
+
+<!-- 来源: REQ-SHADOW-037-LAYOUT -->
+### Rule: module-layout — 装载布局=每模块一目录一 VM
+
+场景: 子目录模块装载（critical）
+  标签: critical
+  测试:
+    过滤: test_module_layout_loads_subdir_init
+    层级: 单元
+  Given `.shadow/lua/alpha/init.lua` 经 register_tool 注册工具
+  当 装载器扫描 lua 根
+  Then 工具注册进 registry 且该 VM 主根=alpha 目录（模块内相对路径 fs 读通）
+
+场景: 顶层散置脚本迁移警告
+  测试:
+    过滤: test_module_layout_top_level_lua_warns_and_skips
+    层级: 单元
+  Given lua 根顶层散置 `legacy.lua`
+  当 装载器扫描 lua 根
+  Then legacy.lua 不装载且出具名迁移警告（逐脚本诊断，不致命）
+
+场景: 无入口子目录具名跳过
+  测试:
+    过滤: test_module_layout_dir_without_init_skips_named
+    层级: 单元
+  Given 子目录 beta/ 存在但无 init.lua
+  当 装载器扫描 lua 根
+  Then beta 不装载且出具名跳过诊断
+
+场景: 跨模块结构性不可达
+  测试:
+    过滤: test_module_layout_cross_module_unreachable
+    层级: 单元
+  Given alpha 与 beta 两模块目录
+  当 alpha 内 require beta 内模块路径或 fs 读 beta 内文件
+  Then 一律具名拒绝（兄弟模块目录不在根序列）
+
+场景: 删目录即删模块
+  测试:
+    过滤: test_module_layout_removed_dir_leaves_no_trace
+    层级: 单元
+  Given alpha 模块已注册工具
+  When 移除 alpha/ 目录后重新装载
+  Then 其工具不再注册且无残留诊断
+
+场景: 跨模块同名工具仲裁不变
+  测试:
+    过滤: test_module_layout_same_tool_name_arbitration_names_both_entries
+    层级: 单元
+  Given 两个模块注册同名工具
+  When 装载器依次装载
+  Then 既有 tier 仲裁语义生效且报告以两个 init.lua 路径具名
+
+场景: 全局目录同规则
+  测试:
+    过滤: test_module_layout_global_dir_same_rules
+    层级: 单元
+  Given 全局 lua 根下 gamma/init.lua 存在
+  当 global tier 装载
+  Then gamma 按同一布局装载并获得 Global 特权模块

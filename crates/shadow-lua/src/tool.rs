@@ -229,16 +229,18 @@ fn lua_tool_error(tool: &str, error: &SandboxError) -> ToolError {
     }
 }
 
-/// Loads every `*.lua` tool script in `dir` and registers its declared tools
-/// into `registry` (contract 164). Each script runs in its OWN VM (one
-/// sandbox per script, so registrations never collide) rooted at the shared
-/// script directory, at the caller-chosen [`SandboxTier`]. The directory is
-/// a TRUSTED-PROJECT face (the caller gates on project trust), so scripts
-/// share one filesystem root: any script can read or rewrite its siblings
-/// through `shadow.fs` — same trust tier as the directory itself, the same
-/// assumption an AGENTS.md chain makes. A script that fails to build,
+/// Loads every lua tool module in `dir` and registers its declared tools
+/// into `registry` (contract 164; layout per REQ-SHADOW-037-LAYOUT: one
+/// module per direct subdirectory, entry `<dir>/init.lua`). Each module
+/// runs in its OWN VM (one sandbox per module, so registrations never
+/// collide) rooted at the MODULE directory at the caller-chosen
+/// [`SandboxTier`] — sibling modules are outside every root, so cross-module
+/// file access and requires are structurally impossible and removing a
+/// directory removes the module whole. The directory is a TRUSTED-PROJECT
+/// face (the caller gates on project trust). A module that fails to build,
 /// execute or produce a readable registration is skipped with a diagnostic
-/// naming the file; the remaining scripts and the session are unaffected.
+/// naming the entry file; the remaining modules and the session are
+/// unaffected.
 ///
 /// `shadow.terminal.write` is diverted into a host-side buffer (contract
 /// 164 review fix F3): script text never reaches the process stdout, which
@@ -333,9 +335,17 @@ fn load_terminal_text(sandbox: &LuaSandbox) -> String {
 /// REGISTRY decides same-name arbitration (built-ins and MCP tools are
 /// refused by tier and named; a strictly lower incumbent is replaced and
 /// reported with both sides' origins). `extra_roots` are the filesystem
-/// roots appended after the script directory (the session project root and
+/// roots appended after the module directory (the session project root and
 /// configured `lua.fs_roots`, REQ-SHADOW-037-FSROOTS); `require` still
-/// searches only the script directory.
+/// searches only the module directory.
+///
+/// Layout (REQ-SHADOW-037-LAYOUT): one module per direct subdirectory — the
+/// entry is `<dir>/init.lua`, each module gets its own VM, and the module
+/// directory is that VM's primary `shadow.fs`/`shadow.glob`/`require` root,
+/// so sibling modules are structurally unreachable (removing a directory
+/// removes the module whole). Top-level `*.lua` files are no longer loaded:
+/// each one is a named migration diagnostic. A subdirectory without
+/// `init.lua` is a named skip; deeper nesting is module-internal code.
 pub fn register_user_tools_ext(
     registry: &mut ToolRegistry,
     dir: &std::path::Path,
@@ -348,16 +358,38 @@ pub fn register_user_tools_ext(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return load;
     };
-    let mut scripts = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "lua"))
-        .collect::<Vec<_>>();
-    scripts.sort();
-    for script in scripts {
+    let mut modules = Vec::new();
+    let mut legacy = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            modules.push(path);
+        } else if path.extension().is_some_and(|e| e == "lua") {
+            legacy.push(path);
+        }
+    }
+    modules.sort();
+    legacy.sort();
+    for path in legacy {
+        load.warnings.push(format!(
+            "{}: top-level scripts are no longer loaded — move it into a \
+             subdirectory as `init.lua` (REQ-SHADOW-037-LAYOUT: one module per directory)",
+            path.display()
+        ));
+    }
+    for module in modules {
+        let entry = module.join("init.lua");
+        if !entry.is_file() {
+            load.warnings.push(format!(
+                "{}: no `init.lua` entry — skipped (REQ-SHADOW-037-LAYOUT: \
+                 one module per directory, the entry must be `<dir>/init.lua`)",
+                module.display()
+            ));
+            continue;
+        }
         load_user_script(
             registry,
-            &script,
+            &entry,
             registry_tier,
             extra_roots,
             tier,
@@ -368,11 +400,11 @@ pub fn register_user_tools_ext(
     load
 }
 
-/// Loads ONE user script: builds its own VM (primary root = the script's
-/// directory plus `extra_roots`), executes it under the load watchdog,
-/// surfaces load diagnostics and bridges the registered tools into the
-/// registry at `registry_tier`. Every refusal is a named per-script
-/// diagnostic; the script — never the session — is the blast radius.
+/// Loads ONE module entry (`<dir>/init.lua`): builds its own VM (primary
+/// root = the module directory plus `extra_roots`), executes it under the
+/// load watchdog, surfaces load diagnostics and bridges the registered tools
+/// into the registry at `registry_tier`. Every refusal is a named per-module
+/// diagnostic; the module — never the session — is the blast radius.
 fn load_user_script(
     registry: &mut ToolRegistry,
     script: &std::path::Path,

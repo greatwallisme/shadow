@@ -31,6 +31,12 @@ dofile/load 且装载只扫顶层 `*.lua`，复杂逻辑被迫堆在单个巨文
 MUST 保持移除——require 是宿主实现的唯一代码装载面（对 shadow-227 既有「require 查得 nil」场景的
 原地修订：require 在位为受控函数，非 C package 系统回归）。
 
+[REQ-SHADOW-037-MODULES] 模块路径解析 MUST 与 `shadow.fs` 同一边界：候选路径逐项 canonicalize
+界内复查，经 symlink 越出模块根的模块 MUST 具名拒绝（界内 link 照常装载）。
+
+[REQ-SHADOW-037-MODULES] 失败装载 MUST NOT 驻留缓存（stand-in 回滚，后续 require 可重试，
+同 stock Lua 的 package.loaded 时序）；名字形状错误的回显 MUST 过帽并消毒控制字符。
+
 ## Scenarios
 
 Scenario: 模块加载并缓存
@@ -60,6 +66,16 @@ Scenario: 模块代码受 deadline 钳位
   Given 模块顶层含死循环
   When 脚本 require 该模块
   Then 在沙箱 deadline 内被 limit 击杀（同 VM hook 继承）
+
+Scenario: symlink 越根模块拒载而界内 link 照常
+  Given lib/leak.lua 指向模块根之外、lib/alias.lua 指向界内文件
+  When require("lib.leak") 与 require("lib.alias")
+  Then leak 具名拒绝（shadow.fs 对同路径同样拒绝）且 alias 正常装载
+
+Scenario: 失败装载可重试
+  Given 模块顶层装载期报错
+  When 同一 VM 内再次 require
+  Then 再次报同一错误（非 stand-in true）；模块修复后 require 成功
 
 Scenario: 装载根白名单修订态
   When 脚本触 os / io / package 全局与 require 全局

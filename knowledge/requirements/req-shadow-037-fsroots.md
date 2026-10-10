@@ -28,6 +28,12 @@ MUST 具名报错；写面（write_file）对已存在文件 MUST 就地写（�
 [REQ-SHADOW-037-FSROOTS] `lua.fs_roots`（非空字符串数组）MUST 视为安全键：仅操作员层可设，project
 层设置 MUST 被剥除并记 SecurityViolation；条目接受绝对路径或相对会话项目根的相对路径。
 
+[REQ-SHADOW-037-FSROOTS] fs_roots 条目 MUST 在装配期解析为已存在的目录，否则具名错误使会话构建
+失败（静默跳过 = 无诊断地收窄脚本文件视野，与限额的「不静默取缺省」同语义）。
+
+[REQ-SHADOW-037-FSROOTS] 全部根不可读时，读面与 glob 面 MUST 出具名错误（根消失不得误报为
+路径缺失，glob 不得降级为静默空结果）；部分根不可读时照常依序试其余根。
+
 ## Scenarios
 
 Scenario: 跨根读项目文件
@@ -67,6 +73,16 @@ Scenario: glob 跨根展开
 Scenario: 逃逸形状仍拒
   When read_file("../x")、read_file("/etc/passwd") 或盘符前缀路径
   Then 具名拒绝（既有语义不回归）
+
+Scenario: fs_roots 不存在条目启动即拒
+  Given 配置 lua.fs_roots=["no-such-root"]
+  When 会话构建
+  Then 具名错误（含键名与解析路径），会话构建失败
+
+Scenario: 全根不可读具名报错
+  Given 根序列全部不可读（目录被移除）
+  When read_file 与 glob.expand
+  Then 均出具名「根不可读」错误（非 not-found、非空结果）
 
 ## Dependencies
 
