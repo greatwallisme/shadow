@@ -3017,6 +3017,29 @@ fn dispatch_task_panel_key(
     true
 }
 
+/// The shared read-and-merge loop behind both completeness-source consumers
+/// (contract 213 + REQ-SHADOW-038-TUI): the Ctrl-R view and the Ctrl-O card
+/// tails hydrate through this one loop, so the read semantics — a missing
+/// log is a no-op that closes the hydration guard, a read failure warns
+/// once per delegation — cannot drift between the two faces.
+fn hydrate_subagent_logs(
+    model: &mut shadow_tui::render::Model,
+    sessions_dir: &std::path::Path,
+    session_id: &str,
+    ids: &[String],
+) {
+    for id in ids {
+        match shadow_rollout::read_run_log(sessions_dir, session_id, id) {
+            Ok(Some(log)) => {
+                model.hydrate_subagent_stream(id, &log.events);
+                model.mark_subagent_log_hydrated(id);
+            }
+            Ok(None) => model.mark_subagent_log_hydrated(id),
+            Err(e) => model.warn_subagent_log_read_failed(id, &e),
+        }
+    }
+}
+
 /// Hydrates the open view's streams from the persisted run logs (contract
 /// 213 revision): the log is the completeness source — the core writes it
 /// producer-side, so the consumer-side lag resync (`live view lagged`,
@@ -3040,52 +3063,55 @@ fn hydrate_subagent_view_logs(
         .map(|row| row.subagent_id.clone())
         .collect();
     let sessions_dir = store.sessions_dir();
-    for id in ids {
-        match shadow_rollout::read_run_log(&sessions_dir, session_id, &id) {
-            Ok(Some(log)) => model.hydrate_subagent_stream(&id, &log.events),
-            Ok(None) => {}
-            Err(e) => model.warn_notice(format!("subagent log read failed: {e}")),
-        }
-    }
+    hydrate_subagent_logs(model, &sessions_dir, session_id, &ids);
 }
 
-/// Hydrates every task card's delegation streams from the persisted run logs
-/// (REQ-SHADOW-038-TUI): expanding a task card (Ctrl-O) renders the live
-/// activity tail, and a resumed session's in-process buffers start empty —
-/// the run log is the completeness source (the same contract 213 reasoning
-/// behind `hydrate_subagent_view_logs`). Best-effort: a missing log leaves
-/// whatever the live buffer holds.
+/// Hydrates the toggled card's delegation streams from the persisted run
+/// logs (REQ-SHADOW-038-TUI): expanding a task card (Ctrl-O) renders the
+/// live activity tail, and a resumed session's in-process buffers start
+/// empty — the run log is the completeness source (the same contract 213
+/// reasoning behind `hydrate_subagent_view_logs`). Scoped to the card the
+/// toggle actually flipped and once per delegation (the model's hydration
+/// guard): mid-turn growth reaches the buffer through the live event
+/// channel, so re-reading every delegation's log on every press would be
+/// pure repeated IO. Best-effort: a missing log leaves whatever the live
+/// buffer holds.
 fn hydrate_task_card_streams(
     model: &mut shadow_tui::render::Model,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
+    call_id: &str,
 ) {
     let (Some(store), Some(session_id)) = (store, session_id) else {
         return;
     };
-    let mut ids: Vec<String> = Vec::new();
-    for block in &model.blocks {
-        if let shadow_tui::render::TimelineBlock::Tool { card, .. } = block
-            && card.tool_name == "task"
-        {
-            ids.extend(
-                card.subagent_rows()
-                    .iter()
-                    .map(|row| row.subagent_id.clone()),
-            );
-        }
-    }
+    // Only an EXPANDED task card renders tails — a collapse press or a
+    // non-task toggle has nothing to hydrate. Ids the guard already merged
+    // are skipped so the press costs one blocks scan, not one log read per
+    // delegation.
+    let ids: Vec<String> = model
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            shadow_tui::render::TimelineBlock::Tool { card, .. }
+                if card.call_id == call_id && card.tool_name == "task" && card.expanded =>
+            {
+                Some(
+                    card.subagent_rows()
+                        .iter()
+                        .filter(|row| !model.subagent_log_hydrated(&row.subagent_id))
+                        .map(|row| row.subagent_id.clone())
+                        .collect::<Vec<String>>(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
     if ids.is_empty() {
         return;
     }
     let sessions_dir = store.sessions_dir();
-    for id in ids {
-        match shadow_rollout::read_run_log(&sessions_dir, session_id, &id) {
-            Ok(Some(log)) => model.hydrate_subagent_stream(&id, &log.events),
-            Ok(None) => {}
-            Err(e) => model.warn_notice(format!("subagent log read failed: {e}")),
-        }
-    }
+    hydrate_subagent_logs(model, &sessions_dir, session_id, &ids);
 }
 
 /// Mid-turn streaming persistence (contract 155): the interactive turn loop
@@ -5059,8 +5085,14 @@ async fn event_loop(
             UiAction::Exit => return Ok(()),
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => {
-                model.toggle_latest_tool();
-                hydrate_task_card_streams(model, store.as_ref(), session_id.as_deref());
+                if let Some(call_id) = model.toggle_latest_tool() {
+                    hydrate_task_card_streams(
+                        model,
+                        store.as_ref(),
+                        session_id.as_deref(),
+                        &call_id,
+                    );
+                }
             }
             UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
             UiAction::OpenSubagentView => {
@@ -6615,8 +6647,14 @@ async fn submit_route(
                             UiAction::Exit => return RouteOutcome::Exit,
                             UiAction::Scroll(delta) => model.scroll_by(delta),
                             UiAction::ToggleLatestTool => {
-                                model.toggle_latest_tool();
-                                hydrate_task_card_streams(model, store, session_id.as_deref());
+                                if let Some(call_id) = model.toggle_latest_tool() {
+                                    hydrate_task_card_streams(
+                                        model,
+                                        store,
+                                        session_id.as_deref(),
+                                        &call_id,
+                                    );
+                                }
                             }
                             UiAction::ToggleTaskPanel => {
                                 model.toggle_tasks_panel();
@@ -7630,8 +7668,9 @@ async fn drive_turn(
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
                     UiAction::ToggleLatestTool => {
-                        model.toggle_latest_tool();
-                        hydrate_task_card_streams(model, store, session_id);
+                        if let Some(call_id) = model.toggle_latest_tool() {
+                            hydrate_task_card_streams(model, store, session_id, &call_id);
+                        }
                     }
                     // The task panel opens MID-TURN too (contract 174
                     // revision): the router emits the action in every loop

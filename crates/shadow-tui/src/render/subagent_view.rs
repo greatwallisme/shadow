@@ -200,6 +200,21 @@ pub fn stream_face_lines(face: &StreamFace) -> Vec<String> {
     }
 }
 
+/// The rendered line count of one stream face (REQ-SHADOW-038-TUI): the unit
+/// the expanded task card's activity tail is capped and elided in. A byte
+/// scan only — no line strings are built — so measuring a tail over large
+/// hidden [`StreamFace::Text`] blocks stays cheap.
+#[must_use]
+pub fn face_line_count(face: &StreamFace) -> usize {
+    match face {
+        StreamFace::Text(text) => text.lines().count(),
+        StreamFace::Action { .. }
+        | StreamFace::Result { .. }
+        | StreamFace::Lifecycle(_)
+        | StreamFace::Failure(_) => 1,
+    }
+}
+
 /// The open subagent live view (contract 213): which rows the owning task
 /// card offered, the selected row, the scroll offset and the follow flag.
 /// Pure display + navigation state — the buffers live on the model, every

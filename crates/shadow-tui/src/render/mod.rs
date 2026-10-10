@@ -24,7 +24,7 @@ mod subagent_view;
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
-use subagent_view::{SUBAGENT_STREAM_MAP_CAP, project_face};
+use subagent_view::{SUBAGENT_STREAM_MAP_CAP, face_line_count, project_face};
 pub use subagent_view::{
     StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel, SubagentViewRow,
     stream_face_lines, subagent_view_key,
@@ -34,11 +34,14 @@ pub use subagent_view::{
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
-/// How many activity blocks an expanded `task` card shows per delegation
+/// How many activity lines an expanded `task` card shows per delegation
 /// (REQ-SHADOW-038-TUI): the live tail of the child's projected stream, not
 /// the prompt (the expanded prompt face is retired — the delegation's WHAT
-/// lives on the collapsed head). Bounded with an elision row so a long run
-/// stays measurable; the full history stays one Ctrl-R away.
+/// lives on the collapsed head). The cap counts LINES, not blocks: one
+/// merged [`StreamFace::Text`] block can hold up to
+/// `SUBAGENT_TEXT_MERGE_MAX` bytes, so a block cap would not bound the
+/// render. An elision row counts the hidden lines; the full history stays
+/// one Ctrl-R away.
 const SUBAGENT_EXPAND_TAIL: usize = 8;
 
 /// The input area's maximum rows: a longer wrapped prompt scrolls its tail
@@ -476,8 +479,9 @@ pub struct SubagentRow {
     /// The owning delegation's subagent id — the stop/usage records key on
     /// it, and the resume replay's unknown-terminal archiver matches on it.
     pub subagent_id: String,
-    /// The rendered label face: `{agent_name} ({description})` — composed
-    /// once at start so the row stays one allocation.
+    /// The rendered label face: the agent name alone (REQ-SHADOW-038-TUI) —
+    /// the delegation row answers WHO; the card head's description answers
+    /// WHAT. Composed once at start so the row stays one allocation.
     pub label: String,
     /// Usage rollup seen so far (`SubagentUsage` folds duration and tokens
     /// here; review 187-F15: usage carries NO ok value — the face stays
@@ -1989,6 +1993,18 @@ pub struct Model {
     /// (`SUBAGENT_STREAM_CAP`) and in child count (`SUBAGENT_STREAM_MAP_CAP`,
     /// oldest-inserted evicted) — presentation state, never decisions.
     pub subagent_streams: Vec<(String, SubagentStream)>,
+    /// The delegations whose persisted run log the Ctrl-O expansion path has
+    /// already merged into the live buffer (REQ-SHADOW-038-TUI): the guard
+    /// that makes expansion hydration once-per-id instead of re-reading
+    /// every delegation's log on every keypress. The Ctrl-R view path does
+    /// not consult this set (its contract-213 semantics re-merge on every
+    /// open); mid-turn growth reaches the buffer through the live event
+    /// channel, so the guard loses nothing the live path would have shown.
+    hydrated_subagent_logs: std::collections::HashSet<String>,
+    /// The delegations already warned about an unreadable run log, so a
+    /// persistently broken sessions dir costs one notice per delegation
+    /// instead of one per keypress.
+    warned_subagent_log_reads: std::collections::HashSet<String>,
     /// The open `/status` panel (contract 190): the cache-diagnostics
     /// snapshot opened by the Status submit arm, closed by Esc — same
     /// modal discipline as the `/mcp` panel.
@@ -2234,11 +2250,18 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         // a bounded line-count face, never to prompt text.
         "task" => pick("description")
             .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
+            .map(description_digest)
+            // The bounded line-count face for pre-038 session replay — the
+            // prompt is never rendered, only counted (an empty prompt counts
+            // honestly as 0 lines).
             .or_else(|| {
-                pick("prompt")
-                    .map(|prompt| format!("prompt {} \u{884c}", prompt.lines().count().max(1)))
-            }),
+                pick("prompt").map(|prompt| format!("prompt {} \u{884c}", prompt.lines().count()))
+            })
+            // Malformed arguments (neither a string `description` nor a
+            // string `prompt`): the TUI folds the ToolCall event before the
+            // core's runtime validation rejects the call, so the head needs
+            // its own bounded face instead of the generic raw-JSON fallback.
+            .or_else(|| Some(String::from("(no task summary)"))),
         // The retired single-tool face (contract 174 pre-history): old
         // sessions replay its cards, so the summary degrades to the item
         // text instead of a raw JSON wall.
@@ -2329,6 +2352,23 @@ pub fn command_digest(command: &str) -> String {
             format!("{first} … (+{} \u{884c})", n.saturating_sub(1))
         }
     }
+}
+
+/// The bounded description digest for the `task` card head
+/// (REQ-SHADOW-038-TUI): [`command_digest`]'s first-line + line-count
+/// elision shape, additionally clamped to [`MAX_SUMMARY_CHARS`] — the
+/// model-written description is prose with no length guarantee, and an
+/// unbounded head would rebuild the text wall through the very channel
+/// this face was created to replace.
+#[must_use]
+fn description_digest(text: &str) -> String {
+    let digest = command_digest(text);
+    if digest.chars().count() <= MAX_SUMMARY_CHARS {
+        return digest;
+    }
+    let mut clipped: String = digest.chars().take(MAX_SUMMARY_CHARS).collect();
+    clipped.push('\u{2026}');
+    clipped
 }
 
 /// Cap for the expanded card's bash command row family (contract 177):
@@ -2693,6 +2733,8 @@ impl Model {
             mcp_panel: None,
             subagent_view: None,
             subagent_streams: Vec::new(),
+            hydrated_subagent_logs: std::collections::HashSet::new(),
+            warned_subagent_log_reads: std::collections::HashSet::new(),
             status_panel: None,
             resume_picker: None,
             rewind_picker: None,
@@ -3581,13 +3623,26 @@ impl Model {
         self.stream_entry(subagent_id).push_face(face, event.ts);
         // An expanded `task` card renders this stream as its live tail
         // (REQ-SHADOW-038-TUI): the per-block height memo (contract 185)
-        // must drop, or the tail grows under a stale row count. The owning
-        // card is found by its delegation rows; a stream with no owning card
-        // (buffer hydrated for the Ctrl-R view only) costs nothing.
+        // must drop, or the tail grows under a stale row count.
+        self.invalidate_expanded_task_card_heights(subagent_id);
+    }
+
+    /// Drops the per-block height memo (contract 185) of every EXPANDED
+    /// `task` card owning `subagent_id`, plus the global wrapped cache
+    /// (REQ-SHADOW-038-TUI). The single invalidation point for every stream
+    /// mutation — live appends ([`Self::record_subagent_stream`]) and
+    /// persisted-log merges ([`Self::hydrate_subagent_stream`]) alike — so
+    /// a grown tail can never sit under a stale row count on either path.
+    /// The `expanded` guard is also the hot-path bound: a collapsed card
+    /// never reads its streams (the collapsed face is head + result +
+    /// notices + delegation rows only), so the common fan-out case pays a
+    /// per-block name check instead of a row scan.
+    fn invalidate_expanded_task_card_heights(&mut self, subagent_id: &str) {
         let mut owns_card = false;
         for block in &mut self.blocks {
             if let TimelineBlock::Tool { card, height } = block
                 && card.tool_name == "task"
+                && card.expanded
                 && card
                     .subagent_rows()
                     .iter()
@@ -3604,14 +3659,21 @@ impl Model {
 
     /// One expanded `task` card's per-delegation activity tails
     /// (REQ-SHADOW-038-TUI), aligned with `card.subagent_rows()`: the last
-    /// [`SUBAGENT_EXPAND_TAIL`] blocks of each delegation's stream in the
+    /// [`SUBAGENT_EXPAND_TAIL`] LINES of each delegation's stream in the
     /// live view's own text vocabulary ([`stream_face_lines`]), headed by an
-    /// elision row when older blocks were dropped. The row-family single
-    /// source ([`Self::tool_card_row_texts`]) indents these under their
-    /// delegation row; measure and draw both gather through here, so the two
-    /// cannot see different tails.
+    /// elision row counting the hidden lines. The cap counts lines rather
+    /// than blocks because one merged [`StreamFace::Text`] block can hold up
+    /// to `SUBAGENT_TEXT_MERGE_MAX` bytes — a block cap would not bound the
+    /// render. Collapsed cards never render tails, so the early return keeps
+    /// the per-frame measure/draw passes from building discarded strings.
+    /// The row-family single source ([`Self::tool_card_row_texts`]) indents
+    /// these under their delegation row; measure and draw both gather
+    /// through here, so the two cannot see different tails.
     #[must_use]
     pub fn task_card_stream_tails(&self, card: &ToolCard) -> Vec<Vec<String>> {
+        if !card.expanded {
+            return Vec::new();
+        }
         card.subagent_rows()
             .iter()
             .map(|row| {
@@ -3622,14 +3684,40 @@ impl Model {
                 else {
                     return Vec::new();
                 };
-                let total = stream.len();
+                let counts: Vec<usize> = stream
+                    .blocks
+                    .iter()
+                    .map(|block| face_line_count(&block.face))
+                    .collect();
+                let total: usize = counts.iter().sum();
                 let skip = total.saturating_sub(SUBAGENT_EXPAND_TAIL);
-                let mut lines = Vec::new();
-                if skip > 0 {
-                    lines.push(format!("\u{2026} (+{skip} \u{6761})"));
+                if skip == 0 {
+                    return stream
+                        .blocks
+                        .iter()
+                        .flat_map(|block| stream_face_lines(&block.face))
+                        .collect();
                 }
-                for block in stream.blocks.iter().skip(skip) {
-                    lines.extend(stream_face_lines(&block.face));
+                // The block holding the cut line, and how many of its lines
+                // are hidden: the tail shows that block's remainder whole, so
+                // a 64 KiB text block still renders at most the cap.
+                let mut start = counts.len();
+                let mut within = 0usize;
+                let mut acc = 0usize;
+                for (index, count) in counts.iter().enumerate() {
+                    if acc + *count > skip {
+                        start = index;
+                        within = skip - acc;
+                        break;
+                    }
+                    acc += *count;
+                }
+                let mut lines = Vec::with_capacity(SUBAGENT_EXPAND_TAIL + 1);
+                lines.push(format!("\u{2026} (+{skip} \u{884c})"));
+                for (index, block) in stream.blocks.iter().enumerate().skip(start) {
+                    let block_lines = stream_face_lines(&block.face);
+                    let from = if index == start { within } else { 0 };
+                    lines.extend(block_lines[from..].iter().cloned());
                 }
                 lines
             })
@@ -3667,6 +3755,7 @@ impl Model {
                 self.subagent_streams.remove(0);
             }
             self.subagent_streams.push((subagent_id.to_owned(), stream));
+            self.invalidate_expanded_task_card_heights(subagent_id);
             return;
         };
         let previous = std::mem::take(&mut self.subagent_streams[index].1);
@@ -3681,6 +3770,42 @@ impl Model {
             }
         }
         self.subagent_streams[index].1 = merged;
+        // The merge can grow the stream (the lag-resync backfill this
+        // function exists for), so the owning expanded cards' height memos
+        // must drop just like on a live append (REQ-SHADOW-038-TUI).
+        self.invalidate_expanded_task_card_heights(subagent_id);
+    }
+
+    /// Whether the Ctrl-O expansion hydration guard already merged this
+    /// delegation's run log (REQ-SHADOW-038-TUI).
+    #[must_use]
+    pub fn subagent_log_hydrated(&self, subagent_id: &str) -> bool {
+        self.hydrated_subagent_logs.contains(subagent_id)
+    }
+
+    /// Marks one delegation's run log as merged — or as having nothing to
+    /// merge (`Ok(None)` on a legacy child): both outcomes close the Ctrl-O
+    /// hydration guard so a missing log is not re-read on every press.
+    pub fn mark_subagent_log_hydrated(&mut self, subagent_id: &str) {
+        self.hydrated_subagent_logs.insert(subagent_id.to_owned());
+    }
+
+    /// Warns about an unreadable run log once per delegation
+    /// (REQ-SHADOW-038-TUI): repeated keypresses over a broken sessions dir
+    /// must not append a notice per press.
+    pub fn warn_subagent_log_read_failed(
+        &mut self,
+        subagent_id: &str,
+        error: impl std::fmt::Display,
+    ) {
+        if self
+            .warned_subagent_log_reads
+            .insert(subagent_id.to_owned())
+        {
+            self.push_notice(Notice::warn(format!(
+                "subagent log read failed for {subagent_id}: {error}"
+            )));
+        }
     }
 
     /// The lazily-created, evicted stream slot for one child.
@@ -4175,15 +4300,16 @@ impl Model {
     /// Toggles the expanded state of the card identified by `call_id`.
     /// Toggles the NEWEST tool card's expanded state (Ctrl-O, contract 151):
     /// single-key cycling addresses the most recent card; older cards stay
-    /// as they were.
-    pub fn toggle_latest_tool(&mut self) {
-        let Some(call_id) = self.blocks.iter().rev().find_map(|block| match block {
+    /// as they were. Returns the toggled card's call id so the host can
+    /// scope follow-up work (REQ-SHADOW-038-TUI: run-log hydration) to the
+    /// card actually toggled instead of every card on the timeline.
+    pub fn toggle_latest_tool(&mut self) -> Option<String> {
+        let call_id = self.blocks.iter().rev().find_map(|block| match block {
             TimelineBlock::Tool { card, .. } => Some(card.call_id.clone()),
             _ => None,
-        }) else {
-            return;
-        };
+        })?;
         self.toggle_tool(&call_id);
+        Some(call_id)
     }
 
     pub fn toggle_tool(&mut self, call_id: &str) {
@@ -12511,6 +12637,33 @@ mod tests {
             "prompt 3 行",
             "legacy records without a description degrade to a bounded line count, never prompt text"
         );
+        let long_description = "a".repeat(200);
+        assert_eq!(
+            super::tool_arg_summary(
+                "task",
+                &serde_json::json!({ "description": long_description, "prompt": "work" })
+            ),
+            format!("{}{}", "a".repeat(super::MAX_SUMMARY_CHARS), "\u{2026}"),
+            "an over-long description is clamped at the summary cap: the head stays one bounded line"
+        );
+        assert_eq!(
+            super::tool_arg_summary(
+                "task",
+                &serde_json::json!({ "description": "第一行\n第二行\n第三行", "prompt": "work" })
+            ),
+            "第一行 … (+2 行)",
+            "a multi-line description rides the command digest's line-count elision"
+        );
+        assert_eq!(
+            super::tool_arg_summary("task", &serde_json::json!({})),
+            "(no task summary)",
+            "malformed arguments get a bounded face, never the raw-JSON wall"
+        );
+        assert_eq!(
+            super::tool_arg_summary("task", &serde_json::json!({ "prompt": "" })),
+            "prompt 0 行",
+            "an empty prompt counts honestly as zero lines"
+        );
         assert_eq!(
             super::tool_arg_summary("TaskList", &serde_json::json!({})),
             "{}",
@@ -16434,6 +16587,7 @@ mod subagent_identity_038 {
         for seq in 3..(3 + total) {
             model.apply(child_tool_call(seq, "sub-1", "read"));
         }
+        model.toggle_tool("call-1");
         let card = tool_card_of(&model);
         let tails = model.task_card_stream_tails(card);
         assert_eq!(
@@ -16443,8 +16597,205 @@ mod subagent_identity_038 {
             tails[0]
         );
         assert_eq!(
-            tails[0][0], "\u{2026} (+4 \u{6761})",
-            "the elision counts the hidden blocks"
+            tails[0][0], "\u{2026} (+4 \u{884c})",
+            "the elision counts the hidden lines, same unit as the other elision families"
+        );
+    }
+
+    #[test]
+    fn test_task_card_expand_tail_caps_text_block_lines() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "长文", "prompt": "work" }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        // ONE merged Text block carrying more lines than the cap: the bound
+        // is lines, not blocks, so the tail must cut INSIDE the block — a
+        // block cap would have rendered all 20 lines (the 64 KiB merged
+        // text-wall regression this test pins).
+        let text = (0..20)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut event = typed_event(3, EventKind::AssistantText { index: 0, text });
+        event.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-1".to_owned()),
+        });
+        model.apply(event);
+        model.toggle_tool("call-1");
+        let card = tool_card_of(&model);
+        let tails = model.task_card_stream_tails(card);
+        assert_eq!(
+            tails[0].len(),
+            1 + SUBAGENT_EXPAND_TAIL,
+            "one huge text block still renders at most the cap: {:?}",
+            tails[0]
+        );
+        assert_eq!(
+            tails[0][0], "\u{2026} (+12 \u{884c})",
+            "the elision counts the lines hidden inside the cut block"
+        );
+        let joined = tails[0].join("\n");
+        assert!(
+            joined.contains("line-19"),
+            "the newest line stays: {joined}"
+        );
+        assert!(
+            joined.contains("line-12"),
+            "the cut lands inside the merged block: {joined}"
+        );
+        assert!(
+            !joined.contains("line-11"),
+            "hidden head lines stay hidden: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_task_card_stream_tails_collapsed_is_empty() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "折叠", "prompt": "work" }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        model.apply(child_tool_call(3, "sub-1", "read"));
+        let card = tool_card_of(&model);
+        let tails = model.task_card_stream_tails(card);
+        assert!(
+            tails.is_empty(),
+            "a collapsed card never builds tails: {tails:?}"
+        );
+    }
+
+    #[test]
+    fn test_hydrate_grown_stream_invalidates_expanded_card_height() {
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "失效", "prompt": "work" }),
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        model.apply(child_tool_call(3, "sub-1", "read"));
+        model.toggle_tool("call-1");
+        let block_height = |model: &Model| {
+            let block = model
+                .blocks
+                .iter()
+                .find(|block| {
+                    matches!(block, TimelineBlock::Tool { card, .. } if card.tool_name == "task")
+                })
+                .expect("task block");
+            Model::block_rows(block, 100, |card| model.task_card_stream_tails(card))
+        };
+        let before = block_height(&model);
+        // The completeness-source scenario (contract 213): the log holds
+        // events the live channel dropped. The merge grows the expanded
+        // card's tails, so the per-block height memo must have been
+        // dropped — a stale memo returns `before` here.
+        let backfill: Vec<Event> = (4..20)
+            .map(|seq| child_tool_call(seq, "sub-1", "read"))
+            .collect();
+        model.hydrate_subagent_stream("sub-1", &backfill);
+        let after = block_height(&model);
+        assert!(
+            after > before,
+            "a merged-log tail growth must invalidate the memo: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn test_toggle_latest_tool_returns_call_id() {
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "ls" }),
+            },
+        ));
+        assert_eq!(
+            model.toggle_latest_tool().as_deref(),
+            Some("call-1"),
+            "the host learns which card the toggle flipped"
+        );
+        assert_eq!(
+            model.toggle_latest_tool().as_deref(),
+            Some("call-1"),
+            "the same (still newest) card toggles back"
+        );
+        assert!(
+            Model::new().toggle_latest_tool().is_none(),
+            "an empty timeline toggles nothing"
+        );
+    }
+
+    #[test]
+    fn test_subagent_log_hydration_guard_and_warn_once() {
+        let mut model = Model::new();
+        assert!(
+            !model.subagent_log_hydrated("sub-1"),
+            "an unseen delegation is not hydrated"
+        );
+        model.mark_subagent_log_hydrated("sub-1");
+        assert!(
+            model.subagent_log_hydrated("sub-1"),
+            "the guard closes after the merge"
+        );
+        let notice_count = |model: &Model| {
+            model
+                .blocks
+                .iter()
+                .filter(|block| {
+                    matches!(block, TimelineBlock::Notice { message, .. }
+                        if message.contains("subagent log read failed"))
+                })
+                .count()
+        };
+        model.warn_subagent_log_read_failed("sub-1", "disk gone");
+        assert_eq!(notice_count(&model), 1, "the first failure warns");
+        model.warn_subagent_log_read_failed("sub-1", "disk gone");
+        assert_eq!(
+            notice_count(&model),
+            1,
+            "a repeated failure for the same delegation warns once"
+        );
+        model.warn_subagent_log_read_failed("sub-2", "disk gone");
+        assert_eq!(
+            notice_count(&model),
+            2,
+            "a different delegation still gets its own warning"
         );
     }
 
