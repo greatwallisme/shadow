@@ -83,10 +83,12 @@ const MAX_SHORT_SUMMARY_CHARS: usize = 60;
 /// Kebab-slug bound on `category` (the CC `.max(40)` face).
 const MAX_CATEGORY_CHARS: usize = 40;
 
-/// The card-head label: `{level} · {n} findings`, CC `renderToolUseMessage`
-/// parity. Levelless re-reports (the `--fix` flow's second call) degrade to
-/// `review`. Shared with the TUI summary arm through the payload type so
-/// the two faces cannot drift.
+/// The card-head label: `{level} · {count phrase}`, CC `renderToolUseMessage`
+/// parity (CC pluralizes through its `finding(s)` helper: `1 finding` /
+/// `N findings`). The phrase rides the protocol count single-source, the same
+/// one the result body uses. Levelless re-reports (the `--fix` flow's second
+/// call) degrade to `review`. Shared with the TUI summary arm through the
+/// payload type so the two faces cannot drift.
 impl ReportFindingsArgs {
     /// The single-line head label.
     #[must_use]
@@ -99,7 +101,10 @@ impl ReportFindingsArgs {
             Some(ReviewLevel::Max) => "max",
             None => "review",
         };
-        format!("{level} \u{b7} {} findings", self.findings.len())
+        format!(
+            "{level} \u{b7} {}",
+            shadow_protocol::count_phrase(self.findings.len(), "finding", "findings")
+        )
     }
 }
 
@@ -379,7 +384,7 @@ mod tests {
             serde_json::json!({ "level": "xhigh", "findings": [finding_json("a")] }),
         )
         .expect("parses");
-        assert_eq!(payload.head_label(), "xhigh \u{b7} 1 findings");
+        assert_eq!(payload.head_label(), "xhigh \u{b7} 1 finding");
         let levelless: ReportFindingsArgs =
             serde_json::from_value(serde_json::json!({ "findings": [] })).expect("parses");
         assert_eq!(levelless.head_label(), "review \u{b7} 0 findings");

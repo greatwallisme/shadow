@@ -2628,6 +2628,31 @@ fn report_finding_anchor(finding: &shadow_core::tooling::report_findings::Review
     }
 }
 
+/// The finding's one-line head row shared by the collapsed digest and the
+/// expanded group: marker, anchor, digested claim — one format literal so
+/// the two faces cannot drift.
+fn report_finding_row(
+    finding: &shadow_core::tooling::report_findings::ReviewFinding,
+    claim: &str,
+) -> String {
+    format!(
+        "  \u{23bf} {} {} \u{2014} {}",
+        report_finding_marker(finding),
+        report_finding_anchor(finding),
+        description_digest(claim)
+    )
+}
+
+/// The withheld-count elision row shared by the collapsed and expanded
+/// families; the count rides the protocol count single-source
+/// (`(+1 finding)` / `(+N findings)`).
+fn report_findings_elision_row(hidden: usize) -> String {
+    format!(
+        "  \u{23bf} \u{2026} (+{})",
+        shadow_protocol::count_phrase(hidden, "finding", "findings")
+    )
+}
+
 /// The one-line collapsed face of a finding: marker, anchor, and the claim
 /// label (`short_summary` when authored, else the full summary) through the
 /// shared bounded digest so a long claim cannot rebuild a text wall.
@@ -2639,12 +2664,7 @@ fn report_finding_collapsed_row(
         .as_deref()
         .filter(|text| !text.trim().is_empty())
         .unwrap_or(&finding.summary);
-    format!(
-        "  \u{23bf} {} {} \u{2014} {}",
-        report_finding_marker(finding),
-        report_finding_anchor(finding),
-        description_digest(claim)
-    )
+    report_finding_row(finding, claim)
 }
 
 /// The collapsed finding family (2026-10-11 用户批准呈现面): up to
@@ -2663,7 +2683,7 @@ fn report_findings_collapsed_rows(card: &ToolCard) -> Vec<String> {
         .collect();
     let hidden = payload.findings.len().saturating_sub(rows.len());
     if hidden > 0 {
-        rows.push(format!("  \u{23bf} \u{2026} (+{hidden} findings)"));
+        rows.push(report_findings_elision_row(hidden));
     }
     rows
 }
@@ -2680,12 +2700,7 @@ fn report_findings_expanded_rows(card: &ToolCard) -> Vec<String> {
     let mut rows = Vec::new();
     let shown = payload.findings.len().min(REPORT_FINDINGS_EXPANDED_CAP);
     for finding in &payload.findings[..shown] {
-        rows.push(format!(
-            "  \u{23bf} {} {} \u{2014} {}",
-            report_finding_marker(finding),
-            report_finding_anchor(finding),
-            description_digest(&finding.summary)
-        ));
+        rows.push(report_finding_row(finding, &finding.summary));
         rows.push(format!("      Failure: {}", finding.failure_scenario));
         let mut meta = Vec::new();
         if let Some(verdict) = finding.verdict {
@@ -2703,7 +2718,7 @@ fn report_findings_expanded_rows(card: &ToolCard) -> Vec<String> {
     }
     let hidden = payload.findings.len() - shown;
     if hidden > 0 {
-        rows.push(format!("  \u{23bf} \u{2026} (+{hidden} findings)"));
+        rows.push(report_findings_elision_row(hidden));
     }
     rows
 }

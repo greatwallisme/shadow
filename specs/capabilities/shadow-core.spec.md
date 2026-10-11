@@ -9139,7 +9139,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
     层级: 单元
   假设 带 level 与不带 level 的两个载荷
   当 取头行标签
-  Then 分别为 `{level} · N findings` 与 `review · N findings`（输出：level 回显或退化词）
+  Then 分别为 `{level} · 计数短语` 与 `review · 计数短语`（输出：level 回显或退化词；计数短语经 count_phrase 单源，`1 finding` 单数、其余复数）
 
 场景: 编排属性声明
   测试:
