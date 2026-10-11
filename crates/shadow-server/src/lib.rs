@@ -1057,9 +1057,21 @@ async fn forward_stream_and_answers(
                 else {
                     // The stream closes when the driver task ends (turn +
                     // persistence): the lease is free, so the replayed
-                    // summary reports the IDLE truth.
-                    let _unused = state.refresh.send(());
-                    return true;
+                    // summary reports the IDLE truth. A stream that ends
+                    // WITHOUT its boundary — the bounded forwarder's
+                    // terminal give-up against a wedged sink, or a mid-turn
+                    // harness drop at shutdown — is a protocol violation
+                    // for this connection: close it, so the client sees a
+                    // fast, visible end instead of an open, silent socket
+                    // (the reconnect `session_state` summary is the
+                    // recovery path; the suite-time guard keeps every
+                    // client read bounded either way).
+                    if completed {
+                        let _unused = state.refresh.send(());
+                        return true;
+                    }
+                    decline_parked_question(state);
+                    return false;
                 },
             frame = receiver.next() => match frame {
                 Some(Ok(Message::Text(text))) => {

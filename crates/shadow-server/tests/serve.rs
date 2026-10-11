@@ -438,12 +438,27 @@ async fn connect(
 /// callers assert on the frames they require. The session-state summary
 /// frame (contract 231) is a per-connection control frame, not a session
 /// event, so it is consumed here: tests assert on the event stream.
+///
+/// Every read is bounded (the suite-time guard): an open, silent socket
+/// resolves `Err(())` within [`TEST_READ_BOUND`] instead of hanging the
+/// await past the helpers' elapsed checks — a stalled stream surfaces as a
+/// fast panic, never as an open-ended test. The bound sits BELOW the
+/// helpers' outer bounds so their elapsed panics stay reachable.
+const TEST_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn next_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Result<serde_json::Value, ()> {
-    while let Some(Ok(frame)) = ws.next().await {
+    loop {
+        let frame = match tokio::time::timeout(TEST_READ_BOUND, ws.next()).await {
+            Ok(frame) => frame,
+            Err(_elapsed) => return Err(()),
+        };
+        let Some(Ok(frame)) = frame else {
+            return Err(());
+        };
         if let Message::Text(text) = frame {
             let value: serde_json::Value = serde_json::from_str(&text).ok().ok_or(())?;
             if value["type"].as_str() == Some("session_state") {
@@ -452,7 +467,6 @@ async fn next_json(
             return Ok(value);
         }
     }
-    Err(())
 }
 
 /// Sends a user input frame.
@@ -3823,4 +3837,135 @@ async fn test_serve_slow_connection_lag_reports_gap() {
         arm.contains("RecvError::Lagged(skipped)") && arm.contains("fan-out lagged: {skipped}"),
         "the lag arm surfaces the gap frame"
     );
+}
+
+#[tokio::test]
+async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
+    // opt.md P0-1 (v2, 2026-10-11): a submitting connection that stops
+    // reading must not stall the turn. At HEAD the driver's fused forward
+    // blocks on the full 64-slot mpsc inside the biased select arm body,
+    // which stops polling `drive` — the turn never advances and the
+    // single-flight lease never frees. The v2 bounded-await forwarder
+    // degrades after the stall budget (gap frame + drop, the session file
+    // keeps the truth) so the turn ends, the terminal boundary gets its
+    // own bounded retry, and the lease frees for the next submitter. The
+    // 32 MiB flood past the unread socket wedges the sink the way the
+    // SER-4 slow-connection test wedges its fan-out.
+    let chunks: Vec<ProviderChunk> = (0..2000)
+        .map(|index| ProviderChunk::Text {
+            text: "x".repeat(16 * 1024) + &format!(" {index}"),
+        })
+        .collect();
+    let fixture = Arc::new(Fixture::with_turns_and_audit_accepting(
+        vec![chunks.clone(), chunks],
+        false,
+        false,
+    ));
+    let addr = fixture.spawn("wedged").await;
+    let mut wedged = connect(addr, "wedged").await;
+    send_input(&mut wedged, "flood past the wedged sink").await;
+    // Deliberately NOT reading `wedged` again: the kernel socket buffers
+    // fill within the first megabytes, the fused loop wedges in its sink
+    // send, and the driver queue backs up behind it.
+
+    // A second connection must be able to submit within the bounded wait:
+    // the lease freeing is the observable "the wedged client did not stall
+    // the turn" (the wedged client itself reports nothing — it reads
+    // nothing).
+    let mut second = connect(addr, "wedged").await;
+    let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let mut turn_two_frames: Vec<serde_json::Value> = Vec::new();
+    while started.elapsed() < std::time::Duration::from_secs(30) {
+        send_input(&mut second, "after the stall budget").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut busy = false;
+        loop {
+            let frame = match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                next_json(&mut second),
+            )
+            .await
+            {
+                Ok(frame) => frame.expect("frame"),
+                Err(_) => break,
+            };
+            if frame["type"] == "error" && frame["kind"]["kind"] == "busy" {
+                busy = true;
+                break;
+            }
+            turn_two_frames.push(frame);
+            if turn_two_frames
+                .last()
+                .is_some_and(|frame| frame["type"] == "turn_completed")
+            {
+                submitted.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        if submitted.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if !busy {
+            // A partial stream that stalled mid-turn is also a failure to
+            // free the lease — keep polling until the overall bound.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    assert!(
+        submitted.load(std::sync::atomic::Ordering::SeqCst),
+        "the wedged submitter never stalled the lease; a second connection \
+         submits and runs its turn"
+    );
+    assert!(
+        turn_two_frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_started"),
+        "the second turn actually ran: {turn_two_frames:?}"
+    );
+
+    // The session file is the authority: BOTH prompts persisted and the
+    // first turn's completion boundary is in the file even though its wire
+    // delivery degraded.
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    let prompts = loaded
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, shadow_protocol::EventKind::UserPrompt { .. }))
+        .count();
+    assert_eq!(prompts, 2, "both turns persisted");
+    let completions = loaded
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, shadow_protocol::EventKind::TurnCompleted { .. }))
+        .count();
+    assert_eq!(completions, 2, "both completion boundaries persisted");
+
+    // No silent limbo (the suite-time guard, server half): the wedged
+    // connection's stream ended WITHOUT its boundary — the terminal retry
+    // gave up against the unread socket — so the server must CLOSE the
+    // connection. Once this test drains the socket, the buffered frames
+    // flush and the connection reaches a visible end within a bounded
+    // wait; an open, silent socket here is exactly the hang shape that
+    // once cost the suite minutes.
+    let drain_started = std::time::Instant::now();
+    loop {
+        assert!(
+            drain_started.elapsed() < std::time::Duration::from_secs(20),
+            "the wedged connection drains to a visible end, never silence"
+        );
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), wedged.next())
+            .await
+            .expect("the per-read bound never fires while the outer bound is checked first");
+        match frame {
+            Some(Ok(_frame)) => {}
+            None | Some(Err(_)) => break,
+        }
+    }
 }

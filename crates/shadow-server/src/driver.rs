@@ -514,7 +514,7 @@ impl ServeDriver for ServeHarness {
             // parked.
             let approval_gate = self.approval_gate.clone();
             let question_gate = self.question_gate.clone();
-            let (tx, rx) = mpsc::channel::<Event>(64);
+            let (tx, rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
             let prompt_for_persist = prompt_event.clone();
             // Contract 193 review: capture the turn's file checkpoint NOW —
             // the snapshot is the PRE-turn disk state, while persistence
@@ -538,12 +538,11 @@ impl ServeDriver for ServeHarness {
                 // even if the task panics (RAII).
                 let _lease = owned_lease;
                 // Prompt frame first (contract 076 ordering: the client's
-                // stream matches the persisted file's head).
-                if tx.send(prompt_event).await.is_err() {
-                    // The submitting client is gone; keep the turn running
-                    // for persistence — a disconnected remote still gets its
-                    // session file completed.
-                }
+                // stream matches the persisted file's head). The bounded
+                // forwarder keeps the closed-stream arm's semantics: a gone
+                // submitting client never stops the persistence tail.
+                let mut forwarder = TurnForwarder::new();
+                forwarder.forward(&tx, prompt_event).await;
                 // Drive the turn and forward its events concurrently: the
                 // loop selects the live bus (biased — forwarding latency
                 // first) against turn completion.
@@ -556,26 +555,29 @@ impl ServeDriver for ServeHarness {
                         biased;
                         delivery = live.recv() => match delivery {
                             Ok(event) => {
-                                let _ = tx.send(event).await;
+                                forwarder.forward(&tx, event).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 // A slow client fell behind the ring: surface
                                 // the gap instead of skipping in silence —
                                 // the session file keeps the full stream.
-                                let _ = tx
-                                    .send(Event {
-                                        seq: 0,
-                                        ts: chrono::Utc::now(),
-                                        turn_id: "stream".to_owned(),
-                                        kind: shadow_protocol::EventKind::Error {
-                                            kind: "stream_lagged".to_owned(),
-                                            message: format!(
-                                                "the stream fell {skipped} events behind; \
-                                                 the session file keeps the full stream"
-                                            ),
+                                forwarder
+                                    .forward(
+                                        &tx,
+                                        Event {
+                                            seq: 0,
+                                            ts: chrono::Utc::now(),
+                                            turn_id: "stream".to_owned(),
+                                            kind: shadow_protocol::EventKind::Error {
+                                                kind: "stream_lagged".to_owned(),
+                                                message: format!(
+                                                    "the stream fell {skipped} events behind; \
+                                                     the session file keeps the full stream"
+                                                ),
+                                            },
+                                            origin: None,
                                         },
-                                        origin: None,
-                                    })
+                                    )
                                     .await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -587,7 +589,7 @@ impl ServeDriver for ServeHarness {
                             // holds so the stream tail is never truncated
                             // behind the completion arm.
                             while let Ok(event) = live.try_recv() {
-                                let _ = tx.send(event).await;
+                                forwarder.forward(&tx, event).await;
                             }
                             break Some(result);
                         }
@@ -664,6 +666,175 @@ impl ServeDriver for ServeHarness {
     }
 }
 
+/// The adaptive backpressure face (opt.md P0-1 v2, 2026-10-11): the turn
+/// task never blocks indefinitely on its submitting connection's sink, and
+/// the healthy path's poll structure stays identical to the plain
+/// `send().await` it wraps — v1's never-yielding `try_send` hot loop
+/// reshuffled the 231 tail-window interleavings at ~1/2 probability under
+/// parallel suite load, which is why it was reverted (planning archive).
+///
+/// The turn stream's stall arm never drops the terminal boundary silently:
+/// `turn_completed` is the single wire-and-file closing word (protocol
+/// single source), so it gets a bounded-await retry of its own before the
+/// session file is accepted as the recovery path.
+const TURN_STREAM_CAPACITY: usize = 64;
+
+/// How long a full queue is waited on (a yielding timer wait, never a spin)
+/// before forwarding degrades: a healthy consumer frees a slot in
+/// microseconds, so the budget never fires on the healthy path — the
+/// immediately-ready `reserve()` resolves on the FIRST poll without
+/// registering a timer, which is exactly the scheduling shape the plain
+/// `send().await` had.
+const FORWARD_STALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Total deadline for the terminal `turn_completed` boundary: it never
+/// silently drops while a stalled sink might still drain, but a submitter
+/// wedged past this bound recovers through the session file and the
+/// reconnect `session_state` summary instead of holding the turn task (and
+/// the single-flight lease) hostage.
+const FORWARD_TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Free-slot count at which a lagging forwarder re-arms the bounded await:
+/// recovery is observed (the queue visibly drained past half), not assumed.
+const LAG_EXIT_CAPACITY: usize = TURN_STREAM_CAPACITY / 2;
+
+/// Per-turn forwarding state (opt.md P0-1 v2): healthy until a bounded send
+/// times out, then lagging — non-terminal events go try-or-drop, one
+/// explicit gap frame announces the episode, and the queue visibly draining
+/// past half re-arms the bounded await.
+#[derive(Default)]
+struct TurnForwarder {
+    lagging: bool,
+    pending_gap: bool,
+    dropped: u64,
+}
+
+impl TurnForwarder {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forwards one event with the production budgets.
+    async fn forward(&mut self, tx: &mpsc::Sender<Event>, event: Event) {
+        self.forward_with(tx, event, FORWARD_STALL_BUDGET, FORWARD_TERMINAL_DEADLINE)
+            .await;
+    }
+
+    /// The budget-parameterized body (unit tests inject small budgets). The
+    /// healthy path and every terminal boundary walk the bounded await:
+    /// `timeout` polls `reserve()` first, so an immediately-ready permit
+    /// resolves on the first poll with no timer registration — fast
+    /// consumers observe zero scheduling difference from the unbounded
+    /// `send().await` this replaced, which keeps the 231 tail-window
+    /// family's interleavings on their HEAD distribution.
+    async fn forward_with(
+        &mut self,
+        tx: &mpsc::Sender<Event>,
+        event: Event,
+        stall_budget: std::time::Duration,
+        terminal_deadline: std::time::Duration,
+    ) {
+        let terminal = matches!(event.kind, shadow_protocol::EventKind::TurnCompleted { .. });
+        if self.lagging && !terminal {
+            self.forward_lagging(tx, event);
+            return;
+        }
+        let deadline = std::time::Instant::now()
+            + if terminal {
+                terminal_deadline
+            } else {
+                stall_budget
+            };
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match tokio::time::timeout(remaining, tx.reserve()).await {
+                Ok(Ok(permit)) => {
+                    if self.pending_gap && !terminal {
+                        // The stall announce rides this permit; the event it
+                        // displaces is exactly the skip the gap announces
+                        // (and the session file keeps it regardless).
+                        self.pending_gap = false;
+                        self.dropped += 1;
+                        permit.send(Self::stall_gap_frame(self.dropped));
+                        if tx.capacity() >= LAG_EXIT_CAPACITY {
+                            self.lagging = false;
+                        }
+                        return;
+                    }
+                    permit.send(event);
+                    if tx.capacity() >= LAG_EXIT_CAPACITY {
+                        self.lagging = false;
+                    }
+                    return;
+                }
+                // The receiver is gone (the submitting client left): keep
+                // the turn running for persistence — the HEAD arm, unchanged.
+                Ok(Err(_)) => return,
+                Err(_elapsed) => {
+                    if !self.lagging {
+                        self.lagging = true;
+                        self.pending_gap = true;
+                    }
+                    if !terminal {
+                        self.forward_lagging(tx, event);
+                        return;
+                    }
+                    if remaining.is_zero() {
+                        // Terminal deadline exhausted: give up without
+                        // holding the turn hostage — the session file keeps
+                        // the boundary, the reconnect summary reports idle.
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Degraded non-terminal forwarding: never waits, never spins. The
+    /// pending stall announce precedes the first frame that fits, so the
+    /// wire order is [buffered frames][gap][resumed frames] on every path.
+    fn forward_lagging(&mut self, tx: &mpsc::Sender<Event>, event: Event) {
+        if self.pending_gap {
+            match tx.try_send(Self::stall_gap_frame(self.dropped)) {
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                // A placed announce ends the episode; a gone receiver makes
+                // it moot either way.
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending_gap = false;
+                }
+            }
+        }
+        match tx.try_send(event) {
+            Ok(()) => {
+                if tx.capacity() >= LAG_EXIT_CAPACITY {
+                    self.lagging = false;
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_skipped)) => self.dropped += 1,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// The one explicit gap frame a stall episode announces (the same wire
+    /// word as the ring-lag arm — one wire word per semantic).
+    fn stall_gap_frame(dropped: u64) -> Event {
+        Event {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            turn_id: "stream".to_owned(),
+            kind: shadow_protocol::EventKind::Error {
+                kind: "stream_lagged".to_owned(),
+                message: format!(
+                    "the client stalled behind a full turn stream; \
+                     {dropped} frame(s) may skip until it drains; \
+                     the session file keeps the full stream"
+                ),
+            },
+            origin: None,
+        }
+    }
+}
+
 /// The execution driver face (contract 162).
 ///
 /// `shadow-server` defines the face and consumes it from the WS session
@@ -695,4 +866,232 @@ pub trait ServeDriver: Send + std::fmt::Debug {
     /// discipline, mirrored here). Idempotent: no in-flight turn makes it a
     /// harmless no-op.
     fn cancel_handle(&self) -> shadow_core::agent::CancelHandle;
+}
+
+#[cfg(test)]
+mod forwarder_tests {
+    use super::{LAG_EXIT_CAPACITY, TURN_STREAM_CAPACITY, TurnForwarder};
+    use shadow_protocol::{Event, EventKind};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    fn probe_event(n: usize) -> Event {
+        Event {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::Error {
+                kind: "probe".to_owned(),
+                message: format!("e{n}"),
+            },
+            origin: None,
+        }
+    }
+
+    fn terminal_event() -> Event {
+        Event {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::TurnCompleted {
+                usage: None,
+                failure: None,
+            },
+            origin: None,
+        }
+    }
+
+    fn probe_message(event: &Event) -> Option<String> {
+        match &event.kind {
+            EventKind::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_healthy_path_forwards_in_order_without_degrading() {
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        let mut forwarder = TurnForwarder::new();
+        for n in 0..8 {
+            forwarder
+                .forward_with(
+                    &tx,
+                    probe_event(n),
+                    Duration::from_millis(20),
+                    Duration::from_millis(80),
+                )
+                .await;
+        }
+        for n in 0..8 {
+            let event = rx.try_recv().expect("every healthy event lands");
+            let expected = format!("e{n}");
+            assert_eq!(probe_message(&event), Some(expected));
+        }
+        assert!(rx.try_recv().is_err(), "the queue holds no extras");
+        assert!(!forwarder.lagging);
+        assert!(!forwarder.pending_gap);
+        assert_eq!(forwarder.dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_stall_degrades_and_announces_one_gap() {
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        for n in 0..TURN_STREAM_CAPACITY {
+            tx.try_send(probe_event(n)).expect("fill");
+        }
+        let mut forwarder = TurnForwarder::new();
+        // The queue is full: the bounded await times out, the event
+        // degrades to try-or-drop, and the episode is announced once.
+        forwarder
+            .forward_with(
+                &tx,
+                probe_event(100),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(forwarder.lagging);
+        assert!(forwarder.pending_gap);
+        assert_eq!(forwarder.dropped, 1);
+
+        // The consumer drains everything: the announce precedes the first
+        // resumed frame on the wire (the gap names the one dropped probe).
+        let mut drained = 0;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, TURN_STREAM_CAPACITY);
+        forwarder
+            .forward_with(
+                &tx,
+                probe_event(101),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            )
+            .await;
+        let gap = rx.try_recv().expect("the gap announce lands");
+        match gap.kind {
+            EventKind::Error { kind, message } => {
+                assert_eq!(kind, "stream_lagged");
+                assert!(message.contains("1 frame(s) may skip"), "{message}");
+            }
+            other => panic!("expected the gap error frame, got {other:?}"),
+        }
+        let resumed = rx.try_recv().expect("the first resumed probe lands");
+        assert_eq!(probe_message(&resumed), Some("e101".to_owned()));
+        assert!(rx.try_recv().is_err(), "nothing else was queued");
+        assert_eq!(forwarder.dropped, 1, "only the stalled probe was dropped");
+        assert!(!forwarder.pending_gap, "the episode was announced once");
+        assert!(
+            !forwarder.lagging,
+            "a visibly drained queue re-arms the bounded await"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_terminal_survives_a_full_queue_once_it_drains() {
+        let (tx, rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        for n in 0..TURN_STREAM_CAPACITY {
+            tx.try_send(probe_event(n)).expect("fill");
+        }
+        let rx = std::sync::Arc::new(tokio::sync::Mutex::new(rx));
+        let drainer_rx = std::sync::Arc::clone(&rx);
+        // A consumer frees the queue shortly after the stall budget trips.
+        let drainer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut guard = drainer_rx.lock().await;
+            let mut drained = 0u64;
+            while let Ok(event) = guard.try_recv() {
+                assert!(matches!(event.kind, EventKind::Error { .. }));
+                drained += 1;
+            }
+            drained
+        });
+        let mut forwarder = TurnForwarder::new();
+        forwarder
+            .forward_with(
+                &tx,
+                terminal_event(),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+            .await;
+        let drained_count = drainer.await.expect("drainer joins");
+        assert_eq!(drained_count, TURN_STREAM_CAPACITY as u64);
+        let mut guard = rx.lock().await;
+        let event = guard.try_recv().expect("the boundary lands");
+        assert!(matches!(event.kind, EventKind::TurnCompleted { .. }));
+        assert_eq!(forwarder.dropped, 0, "the boundary is never displaced");
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_terminal_gives_up_after_its_deadline_without_hanging() {
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        for n in 0..TURN_STREAM_CAPACITY {
+            tx.try_send(probe_event(n)).expect("fill");
+        }
+        let started = std::time::Instant::now();
+        let mut forwarder = TurnForwarder::new();
+        forwarder
+            .forward_with(
+                &tx,
+                terminal_event(),
+                Duration::from_millis(10),
+                Duration::from_millis(60),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "the deadline bound held: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "no hang past the deadline"
+        );
+        assert!(forwarder.lagging, "the stall episode stays announced");
+        assert_eq!(forwarder.dropped, 0);
+        let head = rx.try_recv().expect("the buffered head is untouched");
+        assert!(
+            matches!(head.kind, EventKind::Error { .. }),
+            "the boundary never displaced a queued frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_lagging_path_drops_fast_without_waiting() {
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        for n in 0..TURN_STREAM_CAPACITY {
+            tx.try_send(probe_event(n)).expect("fill");
+        }
+        let mut forwarder = TurnForwarder::new();
+        forwarder
+            .forward_with(
+                &tx,
+                probe_event(100),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            )
+            .await;
+        let started = std::time::Instant::now();
+        for n in 101..108 {
+            forwarder
+                .forward_with(
+                    &tx,
+                    probe_event(n),
+                    Duration::from_millis(20),
+                    Duration::from_millis(200),
+                )
+                .await;
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the lagging path never waits: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(forwarder.dropped, 8, "every skipped probe is accounted");
+        assert!(rx.try_recv().is_ok(), "the buffered head is intact");
+    }
+
+    const _: () = assert!(LAG_EXIT_CAPACITY == 32);
 }
