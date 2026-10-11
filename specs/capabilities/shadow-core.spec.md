@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE]
 ---
 
 ## 意图
@@ -9105,3 +9105,62 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 正常装配
   当 定位 `Current working directory` 行
   那么 预防句位于其后且在 `Today's date` 行之前
+
+<!-- 来源: REQ-SHADOW-039-CORE -->
+### Rule: report-findings-tool — code-review findings 上报工具
+
+场景: 计数行两态
+  测试:
+    过滤: test_count_line_faces
+    层级: 单元
+  假设 一次空 findings 报告与一次两条 findings 的报告
+  当 工具执行
+  Then 结果正文分别为 `No findings reported.` 与 `2 findings reported.`（输出计数行如实反映载荷条数）
+
+场景: 未知字段与坏枚举拒绝
+  测试:
+    过滤: test_schema_rejects_unknown_fields_and_bad_enums
+    层级: 单元
+  假设 载荷携带未声明字段或 verdict 为 REFUTED 的 finding
+  当 工具执行
+  Then 返回 InvalidArguments 且不产出结果（输出：拒绝面带工具名）
+
+场景: 有界字段运行时强校验
+  测试:
+    过滤: test_bounded_fields_enforced_at_runtime
+    层级: 单元
+  假设 某 finding 的 short_summary 超 60 字符
+  当 工具执行
+  Then 返回 InvalidArguments 且错误信息点名该字段（输出：字段名可定位）
+
+场景: 头行标签两态
+  测试:
+    过滤: test_head_label_faces
+    层级: 单元
+  假设 带 level 与不带 level 的两个载荷
+  当 取头行标签
+  Then 分别为 `{level} · N findings` 与 `review · N findings`（输出：level 回显或退化词）
+
+场景: 编排属性声明
+  测试:
+    过滤: test_definition_orchestration_attributes
+    层级: 单元
+  假设 report_findings 的工具定义
+  当 检查编排属性
+  Then 并发安全与 main-agent-only 为真，外部输出/操作员驻停/自 bounded 为假
+
+场景: 注册序尾穷举钉死
+  测试:
+    过滤: test_builtin_tools_registered_in_order
+    层级: 单元
+  假设 内建注册表
+  当 取名字序
+  Then 十六名精确匹配且 `report_findings` 居追加序尾（输出：名字集与序完全一致）
+
+场景: search hint 穷举守卫
+  测试:
+    过滤: test_all_builtin_tools_have_single_line_search_hint
+    层级: 单元
+  假设 内建注册表与手写 hint 表
+  当 对账
+  Then 名字集与序一致且每条 hint 非空单行

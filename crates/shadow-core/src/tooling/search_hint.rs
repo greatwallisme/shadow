@@ -134,6 +134,12 @@ impl SearchHint for AskUserQuestionTool {
     }
 }
 
+impl SearchHint for super::report_findings::ReportFindingsTool {
+    fn search_hint(&self) -> &'static str {
+        "Report verified code-review findings as a typed list for the host UI to render."
+    }
+}
+
 impl SearchHint for WebSearchTool {
     fn search_hint(&self) -> &'static str {
         "Search the web to discover unknown information sources; returns title/link/snippet rows."
@@ -212,11 +218,12 @@ mod tests {
     use super::*;
 
     /// Every built-in tool with its authored hint, in `builtin_registry`
-    /// insertion order (ten core tools, the four task tools from 174, and
-    /// contract 189's ask tool — fifteen total; the former "fixed eleven"
-    /// comment predated the task-tool family). The name list doubles as the
-    /// registry-shape guard: a tool added to `builtin_registry` without a
-    /// line here goes red on the name-set assert below.
+    /// insertion order (ten core tools, the four task tools from 174,
+    /// contract 189's ask tool, and the code-review reporting tool — sixteen
+    /// total; the former "fixed eleven" comment predated the task-tool
+    /// family). The name list doubles as the registry-shape guard: a tool
+    /// added to `builtin_registry` without a line here goes red on the
+    /// name-set assert below.
     fn builtin_hint_pairs() -> Vec<(&'static str, &'static str)> {
         vec![
             ("read", ReadTool.search_hint()),
@@ -234,6 +241,10 @@ mod tests {
             ("TaskGet", TaskGetTool.search_hint()),
             ("TaskList", TaskListTool.search_hint()),
             ("AskUserQuestion", AskUserQuestionTool.search_hint()),
+            (
+                "report_findings",
+                crate::tooling::report_findings::ReportFindingsTool.search_hint(),
+            ),
         ]
     }
 

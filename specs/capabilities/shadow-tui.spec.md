@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI]
 ---
 
 ## 意图
@@ -2505,3 +2505,46 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 一条无 notice 的 bash 结果
   当 结果卡取行集
   那么 行集不含 cwd 重置提示行
+
+<!-- 来源: REQ-SHADOW-039-TUI -->
+### Rule: report-findings-card — code-review findings 卡呈现面
+
+场景: 头行与 display name
+  测试:
+    过滤: test_report_findings_head_summary_and_display_name
+    层级: 单元
+  假设 一次 level=high 两条 findings 的调用与一次参数畸形调用
+  当 取头行摘要与 display name
+  Then 头行为 `high · 2 findings`，畸形退化为 `(findings report)`，display name 为 `Code review`
+
+场景: 折叠逐条行
+  测试:
+    过滤: test_report_findings_collapsed_face
+    层级: 单元
+  假设 一张折叠卡含 verdict 与无 verdict 两 findings
+  当 取折叠行集
+  Then 头行为标签形态且两行各含 `[C]`/`[·]` 标记、file:line 锚与紧凑标签
+
+场景: 折叠上限省略
+  测试:
+    过滤: test_report_findings_collapsed_cap_elision
+    层级: 单元
+  假设 一张折叠卡含 10 条 findings
+  当 取折叠行集
+  Then 恰渲染折叠上限条且尾行以省略行计量其余 2 条（输出：省略行含计数）
+
+场景: 展开组行与 outcome 替换
+  测试:
+    过滤: test_report_findings_expanded_face_and_outcome_markers
+    层级: 单元
+  假设 一张展开卡含 PLAUSIBLE+category 与 outcome=fixed 两 findings
+  当 取展开行集
+  Then 各 finding 渲染 marker/锚/摘要行、Failure 行与（有则）verdict/category 元行，且 outcome 替换 verdict 标记
+
+场景: 行族与估计器同源
+  测试:
+    过滤: test_report_findings_row_count_matches_family
+    层级: 单元
+  假设 折叠与展开两态各一张卡
+  当 估计器取数与行族长度对账
+  Then 两态均恰差一头行（输出：计数一致）

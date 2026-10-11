@@ -44,6 +44,16 @@ const MAX_SUMMARY_CHARS: usize = 80;
 /// one Ctrl-R away.
 const SUBAGENT_EXPAND_TAIL: usize = 8;
 
+/// How many finding rows a collapsed `report_findings` card shows before
+/// the `… (+N findings)` elision row: the collapsed card stays a scannable
+/// digest; the full list is one Ctrl-O away (the report itself is uncapped
+/// — 2026-10-11 用户定夺 — so the display, not the payload, is what binds).
+const REPORT_FINDINGS_COLLAPSED_CAP: usize = 8;
+/// How many findings an EXPANDED `report_findings` card renders before the
+/// elision row. Capped at the finding COUNT (never mid-finding) so a
+/// finding's failure/meta rows can never separate from their marker row.
+const REPORT_FINDINGS_EXPANDED_CAP: usize = 24;
+
 /// The input area's maximum rows: a longer wrapped prompt scrolls its tail
 /// into view so the caret stays visible (contract 132, codex-style input
 /// height).
@@ -2262,6 +2272,17 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
             // core's runtime validation rejects the call, so the head needs
             // its own bounded face instead of the generic raw-JSON fallback.
             .or_else(|| Some(String::from("(no task summary)"))),
+        // The findings card head (CC `renderToolUseMessage` parity): the
+        // level and the count, parsed through the core payload type so the
+        // shape has one definition. Malformed arguments (a pre-schema
+        // session replay) degrade to a bounded fixed face, never to the
+        // raw-JSON fallback.
+        "report_findings" => serde_json::from_value::<
+            shadow_core::tooling::report_findings::ReportFindingsArgs,
+        >(arguments.clone())
+        .ok()
+        .map(|payload| payload.head_label())
+        .or_else(|| Some(String::from("(findings report)"))),
         // The retired single-tool face (contract 174 pre-history): old
         // sessions replay its cards, so the summary degrades to the item
         // text instead of a raw JSON wall.
@@ -2295,6 +2316,7 @@ pub fn tool_display_name(tool_name: &str) -> &str {
         "ssh" => "Ssh",
         "task" => "Task",
         "todo" => "Todo",
+        "report_findings" => "Code review",
         other => other,
     }
 }
@@ -2569,6 +2591,123 @@ fn format_duration_ms(duration_ms: u64) -> String {
 /// face — the prompt is instruction text, not operator content — and its
 /// expanded state renders each delegation's live activity tail
 /// (`task_tails`, aligned with `subagent_rows()`) under the delegation row.
+/// The parsed findings payload of a `report_findings` card, when the call
+/// arguments still parse (a pre-schema replay degrades to the generic JSON
+/// face instead).
+fn report_findings_payload(
+    card: &ToolCard,
+) -> Option<shadow_core::tooling::report_findings::ReportFindingsArgs> {
+    serde_json::from_value(card.arguments.clone()).ok()
+}
+
+/// The finding's marker label: the verify verdict on the initial report,
+/// replaced by the post-`--fix` outcome on the re-report (CC outcome
+/// semantics — the re-report answers "what happened", not "was it real").
+fn report_finding_marker(finding: &shadow_core::tooling::report_findings::ReviewFinding) -> String {
+    use shadow_core::tooling::report_findings::{ReviewOutcome, ReviewVerdict};
+    if let Some(outcome) = finding.outcome {
+        return match outcome {
+            ReviewOutcome::Fixed => String::from("[fixed]"),
+            ReviewOutcome::Skipped => String::from("[skipped]"),
+            ReviewOutcome::NoChangeNeeded => String::from("[no change needed]"),
+        };
+    }
+    match finding.verdict {
+        Some(ReviewVerdict::Confirmed) => String::from("[C]"),
+        Some(ReviewVerdict::Plausible) => String::from("[P]"),
+        None => String::from("[\u{b7}]"),
+    }
+}
+
+/// The finding's `file:line` anchor (the line face only when the finding
+/// carries one).
+fn report_finding_anchor(finding: &shadow_core::tooling::report_findings::ReviewFinding) -> String {
+    match finding.line {
+        Some(line) => format!("{}:{line}", finding.file),
+        None => finding.file.clone(),
+    }
+}
+
+/// The one-line collapsed face of a finding: marker, anchor, and the claim
+/// label (`short_summary` when authored, else the full summary) through the
+/// shared bounded digest so a long claim cannot rebuild a text wall.
+fn report_finding_collapsed_row(
+    finding: &shadow_core::tooling::report_findings::ReviewFinding,
+) -> String {
+    let claim = finding
+        .short_summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(&finding.summary);
+    format!(
+        "  \u{23bf} {} {} \u{2014} {}",
+        report_finding_marker(finding),
+        report_finding_anchor(finding),
+        description_digest(claim)
+    )
+}
+
+/// The collapsed finding family (2026-10-11 用户批准呈现面): up to
+/// [`REPORT_FINDINGS_COLLAPSED_CAP`] one-liners, then one elision row
+/// counting the withheld findings. An empty report contributes nothing —
+/// the `No findings reported.` result line carries the face.
+fn report_findings_collapsed_rows(card: &ToolCard) -> Vec<String> {
+    let Some(payload) = report_findings_payload(card) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<String> = payload
+        .findings
+        .iter()
+        .take(REPORT_FINDINGS_COLLAPSED_CAP)
+        .map(report_finding_collapsed_row)
+        .collect();
+    let hidden = payload.findings.len().saturating_sub(rows.len());
+    if hidden > 0 {
+        rows.push(format!("  \u{23bf} \u{2026} (+{hidden} findings)"));
+    }
+    rows
+}
+
+/// The expanded finding family: each finding's marker row, then its
+/// concrete failure scenario and (when present) the verdict/category meta
+/// line. Capped at the finding count — never mid-finding — with one
+/// elision row; the elision lands between findings so a finding's group
+/// never splits across the cut.
+fn report_findings_expanded_rows(card: &ToolCard) -> Vec<String> {
+    let Some(payload) = report_findings_payload(card) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let shown = payload.findings.len().min(REPORT_FINDINGS_EXPANDED_CAP);
+    for finding in &payload.findings[..shown] {
+        rows.push(format!(
+            "  \u{23bf} {} {} \u{2014} {}",
+            report_finding_marker(finding),
+            report_finding_anchor(finding),
+            description_digest(&finding.summary)
+        ));
+        rows.push(format!("      Failure: {}", finding.failure_scenario));
+        let mut meta = Vec::new();
+        if let Some(verdict) = finding.verdict {
+            // The enum's Debug face is `Confirmed`/`Plausible`; the ladder's
+            // wire spelling is the SCREAMING form (the schema enum), which
+            // is what the meta line shows.
+            meta.push(format!("{verdict:?}").to_uppercase());
+        }
+        if let Some(category) = &finding.category {
+            meta.push(format!("category: {category}"));
+        }
+        if !meta.is_empty() {
+            rows.push(format!("      ({})", meta.join(" \u{b7} ")));
+        }
+    }
+    let hidden = payload.findings.len() - shown;
+    if hidden > 0 {
+        rows.push(format!("  \u{23bf} \u{2026} (+{hidden} findings)"));
+    }
+    rows
+}
+
 #[must_use]
 fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) -> Vec<String> {
     let mut rows = Vec::new();
@@ -2596,6 +2735,9 @@ fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usiz
         card.summary()
     ));
     if !card.expanded {
+        if card.tool_name == "report_findings" {
+            rows.extend(report_findings_collapsed_rows(card));
+        }
         if let Some(result) = &card.result {
             for row in result.tier_rows() {
                 rows.push(format!("  \u{23bf} {row}"));
@@ -2618,6 +2760,12 @@ fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usiz
             .and_then(serde_json::Value::as_str)
     {
         rows.extend(command_row_family(command).unwrap_or_default());
+    } else if card.tool_name == "report_findings" {
+        // The expanded findings face is the typed finding groups, never the
+        // JSON argument wall (the task-card precedent: the payload is
+        // content, and the parse already succeeded or the family is empty
+        // with the generic JSON face retired for this tool).
+        rows.extend(report_findings_expanded_rows(card));
     } else {
         for arg in card.arg_lines() {
             rows.push(format!("  {arg}"));
@@ -2688,6 +2836,13 @@ fn push_subagent_row_texts_with_tails(
 fn tool_card_argument_row_count(card: &ToolCard, task_tails: &[Vec<String>]) -> usize {
     if card.tool_name == "task" {
         return card.subagent_rows().len() + task_tails.iter().map(Vec::len).sum::<usize>();
+    }
+    if card.tool_name == "report_findings" {
+        return if card.expanded {
+            report_findings_expanded_rows(card).len()
+        } else {
+            report_findings_collapsed_rows(card).len()
+        };
     }
     if card.tool_name == "bash"
         && let Some(command) = card
@@ -12600,6 +12755,157 @@ mod tests {
         ] {
             assert_eq!(super::activity_label(elapsed), want);
         }
+    }
+
+    fn report_findings_args(findings: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "level": "high", "findings": findings })
+    }
+
+    fn one_finding(summary: &str, line: u32) -> serde_json::Value {
+        serde_json::json!({
+            "file": "src/lib.rs",
+            "line": line,
+            "summary": summary,
+            "failure_scenario": "empty input -> panic",
+            "verdict": "CONFIRMED",
+            "category": "correctness"
+        })
+    }
+
+    #[test]
+    fn test_report_findings_head_summary_and_display_name() {
+        // The card head rides the core payload type (one shape definition):
+        // level, count, and the bounded fallback for unparseable arguments.
+        assert_eq!(
+            super::tool_arg_summary(
+                "report_findings",
+                &report_findings_args(&serde_json::json!([
+                    one_finding("a", 1),
+                    one_finding("b", 2)
+                ]))
+            ),
+            "high \u{b7} 2 findings"
+        );
+        assert_eq!(
+            super::tool_arg_summary(
+                "report_findings",
+                &serde_json::json!({ "findings": "not-an-array" })
+            ),
+            "(findings report)"
+        );
+        assert_eq!(super::tool_display_name("report_findings"), "Code review");
+    }
+
+    #[test]
+    fn test_report_findings_collapsed_face() {
+        let card = super::ToolCard::new(
+            "call-1",
+            "report_findings",
+            report_findings_args(&serde_json::json!([
+                one_finding("wedged submitter stalls the turn", 655),
+                { "file": "a.rs", "summary": "no line face", "failure_scenario": "f" }
+            ])),
+        );
+        assert!(!card.expanded);
+        let rows = super::tool_card_row_texts(&card, &[], 100);
+        assert_eq!(
+            rows[0], "\u{25cf} Code review(high \u{b7} 2 findings)",
+            "head: display name + level/count label"
+        );
+        assert_eq!(
+            rows[1], "  \u{23bf} [C] src/lib.rs:655 \u{2014} wedged submitter stalls the turn",
+            "verdict marker + file:line anchor + claim"
+        );
+        assert_eq!(
+            rows[2], "  \u{23bf} [\u{b7}] a.rs \u{2014} no line face",
+            "no verdict and no line degrade honestly"
+        );
+    }
+
+    #[test]
+    fn test_report_findings_collapsed_cap_elision() {
+        let findings: Vec<_> = (1..=10)
+            .map(|n| one_finding(&format!("bug {n}"), n))
+            .collect();
+        let card = super::ToolCard::new(
+            "call-2",
+            "report_findings",
+            report_findings_args(&serde_json::Value::Array(findings)),
+        );
+        let rows = super::tool_card_row_texts(&card, &[], 100);
+        assert_eq!(rows.len(), 1 + super::REPORT_FINDINGS_COLLAPSED_CAP + 1);
+        assert_eq!(
+            rows.last().map(String::as_str),
+            Some("  \u{23bf} \u{2026} (+2 findings)"),
+            "the elision row counts the withheld findings"
+        );
+    }
+
+    #[test]
+    fn test_report_findings_expanded_face_and_outcome_markers() {
+        let card = super::ToolCard::new(
+            "call-3",
+            "report_findings",
+            report_findings_args(&serde_json::json!([
+                {
+                    "file": "src/lib.rs",
+                    "line": 7,
+                    "summary": "off-by-one on the boundary",
+                    "failure_scenario": "n == cap -> index out of bounds",
+                    "verdict": "PLAUSIBLE",
+                    "category": "correctness"
+                },
+                {
+                    "file": "a.rs",
+                    "summary": "dup helper",
+                    "failure_scenario": "drift",
+                    "outcome": "fixed"
+                }
+            ])),
+        );
+        let mut expanded = card.clone();
+        expanded.expanded = true;
+        let rows = super::tool_card_row_texts(&expanded, &[], 100);
+        assert_eq!(
+            rows[1], "  \u{23bf} [P] src/lib.rs:7 \u{2014} off-by-one on the boundary",
+            "PLAUSIBLE carries its own marker"
+        );
+        assert_eq!(
+            rows[2], "      Failure: n == cap -> index out of bounds",
+            "the failure scenario rides the expanded face"
+        );
+        assert_eq!(
+            rows[3], "      (PLAUSIBLE \u{b7} category: correctness)",
+            "verdict + category meta line"
+        );
+        assert_eq!(
+            rows[4], "  \u{23bf} [fixed] a.rs \u{2014} dup helper",
+            "the post-fix re-report replaces the verdict with the outcome"
+        );
+    }
+
+    #[test]
+    fn test_report_findings_row_count_matches_family() {
+        // The wrap estimator and the row family share one source; the count
+        // face is pinned here so a future fork goes red (140 discipline).
+        let findings: Vec<_> = (1..=3)
+            .map(|n| one_finding(&format!("bug {n}"), n))
+            .collect();
+        let collapsed = super::ToolCard::new(
+            "call-4",
+            "report_findings",
+            report_findings_args(&serde_json::Value::Array(findings.clone())),
+        );
+        let mut expanded = collapsed.clone();
+        expanded.expanded = true;
+        assert_eq!(
+            super::tool_card_argument_row_count(&collapsed, &[]),
+            super::tool_card_row_texts(&collapsed, &[], 100).len() - 1
+        );
+        assert_eq!(
+            super::tool_card_argument_row_count(&expanded, &[]),
+            super::tool_card_row_texts(&expanded, &[], 100).len() - 1
+        );
     }
 
     #[test]

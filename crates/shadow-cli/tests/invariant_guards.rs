@@ -137,6 +137,16 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "preview",
         "shadow-core tools::QueuedPrompts preview; the production caller is shadow-tui render's queued_preview_line, past that file's early testutil split",
     ),
+    // --- 2026-10-11 report_findings (the code-review workflow's terminal
+    // face): the card-head label's production caller is the TUI
+    // report_findings summary arm in shadow-tui render/mod.rs, which sits
+    // BEHIND that file's early testutil `#[cfg(test)]` split (line 1069)
+    // and is therefore invisible to this guard's per-file production scan
+    // (the contract-224 `preview` precedent, same blind spot).
+    (
+        "head_label",
+        "shadow-core report_findings payload head label; the production caller is shadow-tui render's report_findings summary arm, past that file's early testutil split",
+    ),
     // --- contract-201: the isolation-audit helper surface is exported as the
     // crate's public audit face; the 201 guard tests and future assembly-side
     // checks consume it (the inventory constants are the single source the
@@ -851,13 +861,17 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        44,
+        45,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
     // 2026-10-06 批4b: 45 → 44 — the `wire_prefix` entry retired with the
     // accessor itself (review CTX-10, batch 4b); the `run_ci_guard` and
     // `current_date` entry wordings were made truthful in the same change
     // (review DIAG-2). No new entry.
+    // 2026-10-11: 44 → 45 — the `head_label` entry added with the
+    // report_findings card face (the contract-224 `preview` blind-spot
+    // precedent: the production caller sits past render/mod.rs's early
+    // testutil split).
 }
 
 // --- shared reconstruction driver -------------------------------------------

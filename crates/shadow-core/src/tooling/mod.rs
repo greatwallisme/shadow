@@ -17,6 +17,7 @@ use crate::tools::{
 };
 
 pub mod image;
+pub mod report_findings;
 mod search_hint;
 pub mod tasks;
 pub use search_hint::minimal_core_registry;
@@ -53,10 +54,15 @@ pub fn builtin_registry() -> ToolRegistry {
     // grew to fourteen prefix tools once ssh and the 174 task family
     // landed.)
     registry.register(Arc::new(crate::tools::ask::AskUserQuestionTool));
+    // Appended after the ask tool (append-only order, the contract-189
+    // precedent): the code-review workflow's terminal reporting face. The
+    // tool table serialization stays byte-stable within a session; the
+    // Full-profile golden (contract 205) is regenerated with the registry.
+    registry.register(Arc::new(report_findings::ReportFindingsTool));
     registry
 }
 
-/// Appends the contract-156 web tools after the built-in fifteen (append-only:
+/// Appends the contract-156 web tools after the built-in sixteen (append-only:
 /// the existing insertion order and serialized tool table stay byte-stable,
 /// contract 006). `web_search` enters the table ONLY when a resolved provider
 /// target is attached — the model never sees an unconfigured tool (the
@@ -5946,7 +5952,8 @@ mod tests {
                 "TaskUpdate",
                 "TaskGet",
                 "TaskList",
-                "AskUserQuestion"
+                "AskUserQuestion",
+                "report_findings"
             ]
         );
     }
@@ -10772,7 +10779,7 @@ mod tests {
 
     #[test]
     fn test_registry_appends_web_tools_order_stable() {
-        // The built-in fifteen keep their exact order (the fixed fourteen
+        // The built-in sixteen keep their exact order (the fixed fourteen
         // plus AskUserQuestion, contract 189); web tools append after; two
         // builds serialize identically (006 byte stability).
         let expected_prefix = [
@@ -10791,6 +10798,7 @@ mod tests {
             "TaskGet",
             "TaskList",
             "AskUserQuestion",
+            "report_findings",
         ];
         let mut first = builtin_registry();
         super::register_web_tools(&mut first, true);

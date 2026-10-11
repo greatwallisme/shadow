@@ -108,7 +108,7 @@ fn temp_context() -> Arc<ToolContext> {
 /// A minimal NON-empty registry for child runtimes (review fix PR-6/D5β):
 /// the spawn now rejects the empty-registry + identity-less shape, so a
 /// helper registry always carries one static tool — production registries
-/// are never empty (fifteen built-ins minimum).
+/// are never empty (sixteen built-ins minimum).
 fn stub_child_registry() -> Arc<ToolRegistry> {
     let registry = ToolRegistry::new();
     registry.register(Arc::new(StaticTool::with_output("echo", "ok")));
