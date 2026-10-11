@@ -273,11 +273,19 @@ impl DocumentLru {
     }
 
     /// Drops every document of one server (a restarted server never saw
-    /// them; no compensating `didClose` is possible).
-    fn purge_server(&mut self, server: &str) {
+    /// them; no compensating `didClose` is possible). Returns the purged
+    /// URIs so the caller can release their per-URI open mutexes.
+    fn purge_server(&mut self, server: &str) -> Vec<String> {
+        let purged: Vec<String> = self
+            .order
+            .iter()
+            .filter(|uri| self.docs.get(*uri).is_some_and(|doc| doc.server == server))
+            .cloned()
+            .collect();
         self.order
             .retain(|uri| self.docs.get(uri).is_some_and(|doc| doc.server != server));
         self.docs.retain(|_, doc| doc.server != server);
+        purged
     }
 }
 
@@ -584,19 +592,9 @@ impl LspManager {
             {
                 let _ = evicted_client.did_close(&evicted.uri).await;
             }
-            // The evicted document's open mutex leaves with it: the map
-            // used to grow once per URI per session even as the LRU forgot
-            // documents. Only an UNCONTENDED lock goes — `strong_count == 1`
-            // means no in-flight open/register window still holds a clone
-            // across its await, so removing the entry cannot split the
-            // mutual exclusion two such tasks rely on.
-            let mut locks = lock(&self.open_locks);
-            if locks
-                .get(&evicted.uri)
-                .is_some_and(|mutex| Arc::strong_count(mutex) == 1)
-            {
-                locks.remove(&evicted.uri);
-            }
+            // The evicted document's open mutex leaves with it (the rule
+            // lives in [`Self::release_uncontended_lock`]).
+            Self::release_uncontended_lock(&mut lock(&self.open_locks), &evicted.uri);
         }
         Ok(())
     }
@@ -662,6 +660,22 @@ impl LspManager {
         }
         slot.manual_restarts.fetch_add(1, Ordering::Relaxed);
         self.start_locked(name, slot).await
+    }
+
+    /// Releases an evicted document's open mutex: the map used to grow
+    /// once per URI per session as documents left the LRU. Only an
+    /// UNCONTENDED lock goes — `strong_count == 1` means no in-flight
+    /// open/register window still holds a clone across its await, so
+    /// removing the entry cannot split the mutual exclusion two such tasks
+    /// rely on. (A lock contended at its URI's eviction moment lingers
+    /// until `reset_session_state` — best-effort by design.)
+    fn release_uncontended_lock(open_locks: &mut OpenLocks, uri: &str) {
+        if open_locks
+            .get(uri)
+            .is_some_and(|mutex| Arc::strong_count(mutex) == 1)
+        {
+            open_locks.remove(uri);
+        }
     }
 
     /// Stops every live server (`shutdown` → `exit` → kill each, the 204
@@ -809,8 +823,13 @@ impl LspManager {
             return Err(error);
         }
         // A restarted server never saw the old instance's documents: purge
-        // them so the next access re-opens (no didClose is possible).
-        lock(&self.documents).purge_server(name);
+        // them so the next access re-opens (no didClose is possible). The
+        // purged documents' open mutexes leave with them — the same
+        // uncontended-only rule as the LRU eviction arm, or the map grows
+        // once per URI across every restart of a hot server.
+        for uri in lock(&self.documents).purge_server(name) {
+            Self::release_uncontended_lock(&mut lock(&self.open_locks), &uri);
+        }
         *lock(&slot.state) = SlotState::Ready(Arc::clone(&client));
         Ok(client)
     }

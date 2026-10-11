@@ -564,19 +564,10 @@ impl ServeDriver for ServeHarness {
                                 forwarder
                                     .forward(
                                         &tx,
-                                        Event {
-                                            seq: 0,
-                                            ts: chrono::Utc::now(),
-                                            turn_id: "stream".to_owned(),
-                                            kind: shadow_protocol::EventKind::Error {
-                                                kind: "stream_lagged".to_owned(),
-                                                message: format!(
-                                                    "the stream fell {skipped} events behind; \
-                                                     the session file keeps the full stream"
-                                                ),
-                                            },
-                                            origin: None,
-                                        },
+                                        stream_gap_event(format!(
+                                            "the stream fell {skipped} events behind; \
+                                             the session file keeps the full stream"
+                                        )),
                                     )
                                     .await;
                             }
@@ -698,6 +689,21 @@ const FORWARD_TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from
 /// recovery is observed (the queue visibly drained past half), not assumed.
 const LAG_EXIT_CAPACITY: usize = TURN_STREAM_CAPACITY / 2;
 
+/// The one wire shape for a stream-gap notice (the ring-lag arm and the
+/// turn-stream stall arm share it — one wire word per semantic).
+fn stream_gap_event(message: String) -> Event {
+    Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "stream".to_owned(),
+        kind: shadow_protocol::EventKind::Error {
+            kind: "stream_lagged".to_owned(),
+            message,
+        },
+        origin: None,
+    }
+}
+
 /// Per-turn forwarding state (opt.md P0-1 v2): healthy until a bounded send
 /// times out, then lagging — non-terminal events go try-or-drop, one
 /// explicit gap frame announces the episode, and the queue visibly draining
@@ -727,6 +733,12 @@ impl TurnForwarder {
     /// consumers observe zero scheduling difference from the unbounded
     /// `send().await` this replaced, which keeps the 231 tail-window
     /// family's interleavings on their HEAD distribution.
+    ///
+    /// The stall announce never vanishes behind the terminal: with frames
+    /// actually dropped, the announce rides the first acquired permit and
+    /// the boundary acquires its own (wire order
+    /// [buffered frames][gap][boundary]); with nothing actually dropped a
+    /// pending announce clears without a false-alarm frame.
     async fn forward_with(
         &mut self,
         tx: &mpsc::Sender<Event>,
@@ -739,38 +751,56 @@ impl TurnForwarder {
             self.forward_lagging(tx, event);
             return;
         }
-        let deadline = std::time::Instant::now()
-            + if terminal {
-                terminal_deadline
-            } else {
-                stall_budget
-            };
+        let budget = if terminal {
+            terminal_deadline
+        } else {
+            stall_budget
+        };
+        let deadline = std::time::Instant::now() + budget;
+        // The wait is loop-invariant on the healthy path — it recomputes
+        // ONLY on the stall arms (the elapsed arm and the announce
+        // hand-off), so a forwarded event pays zero explicit clock reads.
+        let mut remaining = budget;
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(remaining, tx.reserve()).await {
                 Ok(Ok(permit)) => {
-                    if self.pending_gap && !terminal {
-                        // The stall announce rides this permit; the event it
-                        // displaces is exactly the skip the gap announces
-                        // (and the session file keeps it regardless).
-                        self.pending_gap = false;
-                        self.dropped += 1;
-                        permit.send(Self::stall_gap_frame(self.dropped));
-                        if tx.capacity() >= LAG_EXIT_CAPACITY {
-                            self.lagging = false;
+                    if self.pending_gap && self.dropped > 0 {
+                        if !terminal {
+                            // The stall announce rides this permit; the event
+                            // it displaces is exactly the skip the gap
+                            // announces (and the session file keeps it
+                            // regardless).
+                            self.pending_gap = false;
+                            self.dropped += 1;
+                            permit.send(Self::stall_gap_frame(self.dropped));
+                            self.rearm_if_drained(tx);
+                            return;
                         }
-                        return;
+                        // A terminal never displaces the announce and is
+                        // never displaced by it: with a real hole on the
+                        // wire the announce goes out on THIS permit and the
+                        // boundary acquires its own behind it. The channel
+                        // has a single sender and a draining-only consumer,
+                        // so the re-await below is immediately ready.
+                        self.pending_gap = false;
+                        permit.send(Self::stall_gap_frame(self.dropped));
+                        self.rearm_if_drained(tx);
+                        remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        continue;
                     }
+                    // A pending announce with nothing actually dropped is a
+                    // stall that never materialized into a loss: no hole,
+                    // no announce — the frame (or boundary) alone goes out.
+                    self.pending_gap = false;
                     permit.send(event);
-                    if tx.capacity() >= LAG_EXIT_CAPACITY {
-                        self.lagging = false;
-                    }
+                    self.rearm_if_drained(tx);
                     return;
                 }
                 // The receiver is gone (the submitting client left): keep
                 // the turn running for persistence — the HEAD arm, unchanged.
                 Ok(Err(_)) => return,
                 Err(_elapsed) => {
+                    remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if !self.lagging {
                         self.lagging = true;
                         self.pending_gap = true;
@@ -790,6 +820,15 @@ impl TurnForwarder {
         }
     }
 
+    /// Re-arms the bounded await once the queue visibly drained past half
+    /// (recovery is observed, not assumed) — the one recovery rule, shared
+    /// by every send path.
+    fn rearm_if_drained(&mut self, tx: &mpsc::Sender<Event>) {
+        if tx.capacity() >= LAG_EXIT_CAPACITY {
+            self.lagging = false;
+        }
+    }
+
     /// Degraded non-terminal forwarding: never waits, never spins. The
     /// pending stall announce precedes the first frame that fits, so the
     /// wire order is [buffered frames][gap][resumed frames] on every path.
@@ -805,33 +844,21 @@ impl TurnForwarder {
             }
         }
         match tx.try_send(event) {
-            Ok(()) => {
-                if tx.capacity() >= LAG_EXIT_CAPACITY {
-                    self.lagging = false;
-                }
-            }
+            Ok(()) => self.rearm_if_drained(tx),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_skipped)) => self.dropped += 1,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
     /// The one explicit gap frame a stall episode announces (the same wire
-    /// word as the ring-lag arm — one wire word per semantic).
+    /// word as the ring-lag arm — one wire word per semantic; the envelope
+    /// shape is [`stream_gap_event`]'s).
     fn stall_gap_frame(dropped: u64) -> Event {
-        Event {
-            seq: 0,
-            ts: chrono::Utc::now(),
-            turn_id: "stream".to_owned(),
-            kind: shadow_protocol::EventKind::Error {
-                kind: "stream_lagged".to_owned(),
-                message: format!(
-                    "the client stalled behind a full turn stream; \
-                     {dropped} frame(s) may skip until it drains; \
-                     the session file keeps the full stream"
-                ),
-            },
-            origin: None,
-        }
+        stream_gap_event(format!(
+            "the client stalled behind a full turn stream; \
+             {dropped} frame(s) may skip until it drains; \
+             the session file keeps the full stream"
+        ))
     }
 }
 
@@ -1022,6 +1049,75 @@ mod forwarder_tests {
         let event = guard.try_recv().expect("the boundary lands");
         assert!(matches!(event.kind, EventKind::TurnCompleted { .. }));
         assert_eq!(forwarder.dropped, 0, "the boundary is never displaced");
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_terminal_hands_its_permit_to_the_pending_announce() {
+        let (tx, rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        for n in 0..TURN_STREAM_CAPACITY {
+            tx.try_send(probe_event(n)).expect("fill");
+        }
+        let mut forwarder = TurnForwarder::new();
+        // The stall fires while the queue is full: the probe degrades, the
+        // announce stays pending (it never fit), and one frame is accounted
+        // dropped.
+        forwarder
+            .forward_with(
+                &tx,
+                probe_event(100),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(forwarder.lagging);
+        assert!(forwarder.pending_gap);
+        assert_eq!(forwarder.dropped, 1);
+        // A consumer frees the queue mid-deadline; the boundary then goes
+        // out ANNOUNCE-FIRST: the gap names the lost frame and the terminal
+        // keeps its own closing word behind it — [buffered][gap][boundary].
+        let rx = std::sync::Arc::new(tokio::sync::Mutex::new(rx));
+        let drainer_rx = std::sync::Arc::clone(&rx);
+        let drainer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut guard = drainer_rx.lock().await;
+            let mut drained = 0u64;
+            while let Ok(event) = guard.try_recv() {
+                assert!(matches!(event.kind, EventKind::Error { .. }));
+                drained += 1;
+            }
+            drained
+        });
+        forwarder
+            .forward_with(
+                &tx,
+                terminal_event(),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+            .await;
+        let drained_count = drainer.await.expect("drainer joins");
+        assert_eq!(drained_count, TURN_STREAM_CAPACITY as u64);
+        let mut guard = rx.lock().await;
+        let gap = guard
+            .try_recv()
+            .expect("the announce precedes the boundary");
+        match gap.kind {
+            EventKind::Error { kind, message } => {
+                assert_eq!(kind, "stream_lagged");
+                assert!(message.contains("1 frame(s) may skip"), "{message}");
+            }
+            other => panic!("expected the gap announce, got {other:?}"),
+        }
+        let boundary = guard
+            .try_recv()
+            .expect("the boundary lands behind the announce");
+        assert!(matches!(boundary.kind, EventKind::TurnCompleted { .. }));
+        assert!(guard.try_recv().is_err(), "nothing else was queued");
+        assert_eq!(
+            forwarder.dropped, 1,
+            "the boundary displaces nothing on the announce hand-off"
+        );
+        assert!(!forwarder.pending_gap);
     }
 
     #[tokio::test]

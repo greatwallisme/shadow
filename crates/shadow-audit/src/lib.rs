@@ -436,12 +436,12 @@ impl CappedSink {
         // serde_json output of valid UTF-8 strings is valid UTF-8 end to
         // end; the only invalidity possible here is the partial trailing
         // char the cap split, so one truncate to the valid prefix always
-        // converges. The lossy fallback is unreachable defense in depth.
+        // converges — the expect guards that invariant, it does not fall
+        // back (a silently mangled output would hide a broken cap).
         while let Err(error) = std::str::from_utf8(&buf) {
             buf.truncate(error.valid_up_to());
         }
-        String::from_utf8(buf)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        String::from_utf8(buf).expect("the truncate loop converges to valid UTF-8")
     }
 }
 
@@ -499,6 +499,8 @@ fn sensitive_key_first_bytes() -> u128 {
 #[must_use]
 pub fn sanitize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    // The mask is loop-invariant: read it once, not once per byte.
+    let first_bytes = sensitive_key_first_bytes();
     let mut i = 0usize;
     while i < text.len() {
         // First-byte pre-filter: a byte that cannot start any sensitive key
@@ -506,7 +508,7 @@ pub fn sanitize_text(text: &str) -> String {
         // and its matching semantics are unchanged.
         let folded = text.as_bytes()[i].to_ascii_lowercase();
         if folded.is_ascii()
-            && sensitive_key_first_bytes() & (1u128 << folded) != 0
+            && first_bytes & (1u128 << folded) != 0
             && let Some((key, key_bytes)) = sensitive_key_at(&text[i..])
         {
             {

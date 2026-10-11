@@ -1196,7 +1196,7 @@ async fn drain_queued_submissions(
         // Take the entry instead of cloning it (P0-2): an image submission
         // carries up to four ~5 MB base64 payloads, and the clone existed
         // only to satisfy the mutable borrow of `queued` below. The
-        // placeholder is never re-read — the walk only advances and the
+        // vacated slot is never re-read — the walk only advances and the
         // vec is cleared at the end.
         let submission =
             std::mem::replace(&mut queued[index], QueuedSubmission::Text(String::new()));

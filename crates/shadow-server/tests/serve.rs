@@ -3840,6 +3840,10 @@ async fn test_serve_slow_connection_lag_reports_gap() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear scenario script: the wedged submitter, the second connection's bounded submit loop, the session-file authority poll and the drain-to-visible-end guard read as one story top to bottom — splitting it would scatter the setup/assertion pairing the hang-regression verdict lives on"
+)]
 async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
     // opt.md P0-1 (v2, 2026-10-11): a submitting connection that stops
     // reading must not stall the turn. At HEAD the driver's fused forward
@@ -3929,22 +3933,38 @@ async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
 
     // The session file is the authority: BOTH prompts persisted and the
     // first turn's completion boundary is in the file even though its wire
-    // delivery degraded.
-    let loaded = fixture
-        .store
-        .load(&fixture.session_id)
-        .expect("session loads");
-    let prompts = loaded
-        .events
-        .iter()
-        .filter(|event| matches!(event.kind, shadow_protocol::EventKind::UserPrompt { .. }))
-        .count();
+    // delivery degraded. The wire boundary is forwarded BEFORE the driver's
+    // persistence tail runs (the terminal rides the result drain arm, the
+    // batch lands after — only the stream END is persistence-ordered), and
+    // this turn's batch is ~32 MiB, so the load POLLS until the file
+    // settles instead of racing the write.
+    let settle = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (prompts, completions) = loop {
+        let loaded = fixture
+            .store
+            .load(&fixture.session_id)
+            .expect("session loads");
+        let prompts = loaded
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::UserPrompt { .. }))
+            .count();
+        let completions = loaded
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::TurnCompleted { .. }))
+            .count();
+        if prompts == 2 && completions == 2 {
+            break (prompts, completions);
+        }
+        assert!(
+            std::time::Instant::now() < settle,
+            "the session file settles with both turns: \
+             prompts={prompts} completions={completions}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
     assert_eq!(prompts, 2, "both turns persisted");
-    let completions = loaded
-        .events
-        .iter()
-        .filter(|event| matches!(event.kind, shadow_protocol::EventKind::TurnCompleted { .. }))
-        .count();
     assert_eq!(completions, 2, "both completion boundaries persisted");
 
     // No silent limbo (the suite-time guard, server half): the wedged

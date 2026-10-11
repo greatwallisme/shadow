@@ -1659,6 +1659,9 @@ impl ToolResultRef {
 ///   collapses to no event, so empty deltas never materialize a line;
 /// - already-consolidated forms pass through untouched, which makes the
 ///   projection idempotent.
+///
+/// Holding the batch by value? [`consolidate_deltas_owned`] is the same
+/// projection on the moved vec — this slice form deep-copies via `to_vec`.
 #[must_use]
 pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
     consolidate_deltas_owned(events.to_vec())
@@ -1671,7 +1674,7 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
 /// projection instead of cloning them; the merge semantics are identical to
 /// the borrowed form's documented contract, event for event.
 #[must_use]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "the reasoning and text arms are symmetric halves of one merge state machine; splitting either into helpers would scatter the cut/continuation rules the whole-block projection lives on"
 )]
@@ -1860,6 +1863,10 @@ pub fn consolidate_deltas_owned(events: Vec<Event>) -> Vec<Event> {
 /// foreign line is a `Corrupt` on every older reader).
 ///
 /// The function is idempotent for a fixed `header_version`.
+///
+/// Holding the batch by value? [`consolidate_deltas_for_version_owned`] is
+/// the same projection on the moved vec — this slice form deep-copies via
+/// `to_vec`.
 #[must_use]
 pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> Vec<Event> {
     consolidate_deltas_for_version_owned(events.to_vec(), header_version)
