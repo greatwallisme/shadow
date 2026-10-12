@@ -20,5 +20,5 @@
 ```bash
 cargo test -p shadow-hooks --test four_kinds
 cargo clippy -p shadow-hooks --all-targets
-agent-spec lifecycle --code crates/shadow-hooks specs/shadow-013-hooks-system.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-hooks.spec.md   # 跨 crate 一律 --code .
 ```

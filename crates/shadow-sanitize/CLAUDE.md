@@ -30,5 +30,5 @@
 ```bash
 cargo test -p shadow-sanitize  # 内联单测 + defense 集成套（SN-10，批4c1）
 cargo clippy -p shadow-sanitize --all-targets
-agent-spec lifecycle --code crates/shadow-sanitize specs/shadow-033-prompt-injection-defense.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-sanitize.spec.md   # 跨 crate 一律 --code .
 ```

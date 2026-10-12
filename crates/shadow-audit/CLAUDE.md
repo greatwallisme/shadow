@@ -12,5 +12,5 @@
 ```bash
 cargo test -p shadow-audit --test audit
 cargo clippy -p shadow-audit --all-targets
-agent-spec lifecycle --code crates/shadow-audit specs/shadow-031-auth-audit.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-audit.spec.md   # 跨 crate 一律 --code .
 ```

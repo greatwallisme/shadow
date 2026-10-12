@@ -17,5 +17,5 @@
 ```bash
 cargo test -p shadow-config
 cargo clippy -p shadow-config --all-targets
-agent-spec lifecycle --code crates/shadow-config specs/shadow-008-config-layer.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-config.spec.md   # 跨 crate 一律 --code .
 ```

@@ -14,5 +14,5 @@ v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默�
 ```bash
 cargo test -p shadow-contract --test contract
 cargo clippy -p shadow-contract --all-targets
-agent-spec lifecycle --code crates/shadow-contract specs/shadow-034-contract-stability.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-contract.spec.md   # 跨 crate 一律 --code .
 ```

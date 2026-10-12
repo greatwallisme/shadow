@@ -15,5 +15,5 @@
 ```bash
 cargo test -p shadow-agents          # 含内联 tests
 cargo clippy -p shadow-agents --all-targets
-agent-spec lifecycle --code crates/shadow-agents specs/shadow-018-agents.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-agents.spec.md   # 跨 crate 一律 --code .
 ```

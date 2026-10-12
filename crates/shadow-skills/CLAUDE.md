@@ -41,5 +41,5 @@
 ```bash
 cargo test -p shadow-skills          # 含内联 tests
 cargo clippy -p shadow-skills --all-targets
-agent-spec lifecycle --code crates/shadow-skills specs/shadow-017-skills.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-skills.spec.md   # 跨 crate 一律 --code .
 ```

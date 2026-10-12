@@ -43,7 +43,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo test -p shadow-tui
 cargo clippy -p shadow-tui --all-targets
-agent-spec lifecycle --code crates/shadow-tui specs/shadow-010-tui-framework.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-tui.spec.md   # 跨 crate 一律 --code .
 ```
 
 ## tmux 实机 TUI 调试法（不依赖用户截图）

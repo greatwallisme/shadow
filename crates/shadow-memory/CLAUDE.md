@@ -21,5 +21,5 @@
 ```bash
 cargo test -p shadow-memory
 cargo clippy -p shadow-memory --all-targets
-agent-spec lifecycle --code . specs/shadow-025-auto-memory.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-memory.spec.md   # 跨 crate 一律 --code .
 ```

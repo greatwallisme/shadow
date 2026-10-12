@@ -38,6 +38,5 @@
 cargo test -p shadow-flags --test buildtime
 cargo clippy -p shadow-flags --all-targets
 # 024/221 的场景锚跨 crate（cli/config 侧测试），lifecycle 须以仓库根为 --code：
-agent-spec lifecycle --code . specs/shadow-024-feature-flags.spec.md
-agent-spec lifecycle --code . specs/shadow-221-experimental-command-wiring.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-flags.spec.md   # 跨 crate 一律 --code .
 ```

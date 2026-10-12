@@ -20,5 +20,5 @@
 ```bash
 cargo test -p shadow-frontmatter
 cargo clippy -p shadow-frontmatter --all-targets
-agent-spec lifecycle --code crates/shadow-frontmatter specs/shadow-220-frontmatter-split-semantics.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-frontmatter.spec.md   # 跨 crate 一律 --code .
 ```

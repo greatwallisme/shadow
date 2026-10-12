@@ -61,5 +61,5 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo test -p shadow-sdk                       # 全部（lib 内联 + sdk.rs + sdk_surface.rs）
 cargo clippy -p shadow-sdk --all-targets
-agent-spec lifecycle --code . specs/shadow-022-sdk.spec.md   # 场景触约跨 crate，用全仓口径
+agent-spec lifecycle --code . specs/capabilities/shadow-sdk.spec.md   # 跨 crate 一律 --code .
 ```

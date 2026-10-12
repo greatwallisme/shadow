@@ -30,7 +30,7 @@
 ```bash
 cargo test -p shadow-mcp                                   # 全量：lib 内联 + transports + wiring
 cargo clippy -p shadow-mcp --all-targets
-agent-spec lifecycle --code crates/shadow-mcp specs/shadow-012-mcp-client.spec.md specs/shadow-078-m2-mcp-transport-lifecycle.spec.md specs/shadow-081-m2-http-single-source.spec.md specs/shadow-083-m2-mcp-sse-reconnect-bound.spec.md specs/shadow-087-m2-mcp-transport-id-and-bound.spec.md specs/shadow-089-m2-mcp-frame-classification.spec.md specs/shadow-161-m4-mcp-production-wiring.spec.md specs/shadow-183-tui-mcp-completion.spec.md specs/shadow-186-m5-mcp-concurrent-startup.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-mcp.spec.md   # 跨 crate 一律 --code .
 ```
 
 `src/bin/mock_server.rs`（bin 名 `shadow-mcp-mock`）供集成测试。

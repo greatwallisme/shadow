@@ -13,5 +13,5 @@
 ```bash
 cargo test -p shadow-ssh --test ssh
 cargo clippy -p shadow-ssh --all-targets
-agent-spec lifecycle --code crates/shadow-ssh specs/shadow-030-ssh-remote.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-ssh.spec.md   # 跨 crate 一律 --code .
 ```

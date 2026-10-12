@@ -18,5 +18,5 @@
 ```bash
 cargo test -p shadow-rollout
 cargo clippy -p shadow-rollout --all-targets
-agent-spec lifecycle --code crates/shadow-rollout specs/shadow-003-session-persistence.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-rollout.spec.md   # 跨 crate 一律 --code .
 ```

@@ -26,5 +26,5 @@ server 请求应答钩子/EOF-崩溃双判据回收）→ `client.rs`（握手�
 ```bash
 cargo test -p shadow-lsp
 cargo clippy -p shadow-lsp --all-targets
-agent-spec lifecycle --code crates/shadow-lsp specs/shadow-202-lsp-client-base.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-lsp.spec.md   # 跨 crate 一律 --code .
 ```

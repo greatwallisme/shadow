@@ -20,5 +20,5 @@
 ```bash
 cargo test -p shadow-sandbox --test sandbox
 cargo clippy -p shadow-sandbox --all-targets
-agent-spec lifecycle --code crates/shadow-sandbox specs/shadow-032-linux-sandbox.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-sandbox.spec.md   # 跨 crate 一律 --code .
 ```

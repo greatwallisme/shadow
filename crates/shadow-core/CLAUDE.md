@@ -72,5 +72,5 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 ```bash
 cargo test -p shadow-core                                    # 含内联 tests.rs（agent/compaction/subagent）
 cargo clippy -p shadow-core --all-targets                    # 零警告
-agent-spec lifecycle --code crates/shadow-core specs/shadow-002-core-loop.spec.md   # 改 002 后
+agent-spec lifecycle --code . specs/capabilities/shadow-core.spec.md   # 跨 crate 一律 --code .
 ```

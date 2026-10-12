@@ -19,5 +19,5 @@
 ```bash
 cargo test -p shadow-execpolicy
 cargo clippy -p shadow-execpolicy --all-targets
-agent-spec lifecycle --code crates/shadow-execpolicy specs/shadow-007-permission-model.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-execpolicy.spec.md   # 跨 crate 一律 --code .
 ```

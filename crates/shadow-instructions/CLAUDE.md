@@ -27,5 +27,5 @@
 ```bash
 cargo test -p shadow-instructions
 cargo clippy -p shadow-instructions --all-targets
-agent-spec lifecycle --code . specs/shadow-023-project-instruction-files.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-instructions.spec.md   # 跨 crate 一律 --code .
 ```
