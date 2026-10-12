@@ -745,19 +745,13 @@ impl HookRunner {
             if let Ok(mut slot) = done.lock() {
                 *slot = Some(outcome.clone());
             }
-            // Contract 013 批2修订 (third-party review NF-2): a completed
-            // "ok" dispatch leaves the registry — it carries no signal the
-            // exit reaper needs (only failures / cancels ride out), so
-            // keeping it was pure unbounded growth. A failed / timed-out
-            // dispatch STAYS (the reaper must see it at exit).
-            if outcome == "ok"
-                && let Ok(mut flights) = in_flight.lock()
-                && let Some(index) = flights
-                    .iter()
-                    .position(|flight| std::sync::Arc::ptr_eq(&flight.done, &done))
-            {
-                flights.remove(index);
-            }
+            // REQ-SHADOW-041 review fix: the notice lands BEFORE the "ok"
+            // self-removal, so `in_flight_len() == 0` is a deterministic
+            // "the completion notice is enqueued" signal — the observation
+            // face the drain tests poll (the old push-after-removal order
+            // left a same-tick reader a registry-drained notice-in-flight
+            // window).
+            let completed_ok = outcome == "ok";
             if let Some(sink) = rewake_sink {
                 push_rewake_record(
                     &sink,
@@ -785,6 +779,19 @@ impl HookRunner {
                 // completion landed (the drain face takes all of them).
                 notices_notify.notify_one();
             }
+            // Contract 013 批2修订 (third-party review NF-2): a completed
+            // "ok" dispatch leaves the registry — it carries no signal the
+            // exit reaper needs (only failures / cancels ride out), so
+            // keeping it was pure unbounded growth. A failed / timed-out
+            // dispatch STAYS (the reaper must see it at exit).
+            if completed_ok
+                && let Ok(mut flights) = in_flight.lock()
+                && let Some(index) = flights
+                    .iter()
+                    .position(|flight| std::sync::Arc::ptr_eq(&flight.done, &done))
+            {
+                flights.remove(index);
+            }
         });
     }
 
@@ -796,6 +803,31 @@ impl HookRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// The mid-session harvest reaper: drains every dispatch whose
+    /// outcome has been RECORDED (completed or failed — its true reason),
+    /// and leaves still-running ones untouched. No `cancelled` stamp
+    /// exists on this face: a hook that outlives its turn is never
+    /// misreported, and a dispatch that fails later stays here until a
+    /// harvest face sees its recorded reason. The loud-cancel face stays
+    /// [`Self::reap_at_exit`] alone (its exit-path-only doc rule).
+    #[must_use]
+    pub fn reap_completed(&self) -> Vec<(String, HookEvent, String)> {
+        let mut reaped = Vec::new();
+        if let Ok(mut flights) = self.in_flight.lock() {
+            let mut index = 0;
+            while index < flights.len() {
+                match flights[index].reason() {
+                    Some(reason) => {
+                        let flight = flights.remove(index);
+                        reaped.push((flight.label, flight.event, reason));
+                    }
+                    None => index += 1,
+                }
+            }
+        }
+        reaped
     }
 
     /// The exit reaper (contract 184 F4 revision, claude-code

@@ -342,18 +342,21 @@ impl AgentHarness {
         &self.agent
     }
 
-    /// The exit background harvest (contract 184 F4 + REQ-SHADOW-041):
-    /// reaps completed / cancelled background hook dispatches and mints
-    /// the pending failure kinds plus every asyncrewake completion as
-    /// parent-attributed events — the tail batch a transport host
-    /// persists on its own response face (the serve session file, the
-    /// parity face rpc answers with on every run). Envelope seqs are
-    /// positional carry-along; a store-backed caller renumbers at its
-    /// write boundary.
+    /// The mid-session background harvest (contract 184 F4 + the 041
+    /// review): records every background hook dispatch that has FINISHED
+    /// under its true outcome and mints the pending failure kinds plus
+    /// every asyncrewake completion as parent-attributed events — the
+    /// tail batch a transport host persists on its own response face
+    /// (the serve session file, the parity face rpc answers with on
+    /// every run). Completed-only by design: a hook still running at a
+    /// turn boundary is NOT a cancellation, so the loud-cancel stamp
+    /// stays an exit-path fact. Envelope seqs are positional
+    /// carry-along; a store-backed caller renumbers at its write
+    /// boundary.
     #[must_use]
-    pub fn exit_background_harvest(&mut self) -> Vec<shadow_protocol::Event> {
+    pub fn harvest_background_faces(&mut self) -> Vec<shadow_protocol::Event> {
         self.agent
-            .exit_background_harvest()
+            .harvest_background_faces()
             .into_iter()
             .enumerate()
             .map(|(index, kind)| self.agent.parent_envelope(index as u64 + 1, kind))

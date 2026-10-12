@@ -1104,11 +1104,9 @@ mod tests {
         registry_hooks.add(shadow_hooks::Hook::new(
             shadow_hooks::HookSpec::new(
                 shadow_hooks::HookEvent::PostToolUse,
-                shadow_hooks::HookCommand::Command(vec![
-                    "/bin/sh".to_owned(),
-                    "-c".to_owned(),
-                    format!("echo done > {marker_text}"),
-                ]),
+                shadow_hooks::HookCommand::Command(shadow_hooks::HookCommand::shell_argv(
+                    &format!("echo done > {marker_text}"),
+                )),
             )
             .mode(shadow_hooks::HookMode::AsyncRewake),
         ));
@@ -1135,15 +1133,28 @@ mod tests {
                 .await
                 .expect("the host face fires");
         };
-        let mut landed = false;
+        // The marker proves the child ran; the REGISTRY drain proves the
+        // notice is enqueued — the runner pushes the notice before its
+        // "ok" self-removal, so len()==0 is a deterministic
+        // "notice landed" signal (no take-away poll, the harvest is the
+        // face under test).
+        let runner = {
+            let agent = fixture.shared.agent.lock().await;
+            agent.hook_runner_handle()
+        };
+        let mut drained = false;
         for _ in 0..100 {
-            if marker.exists() {
-                landed = true;
+            if marker.exists()
+                && runner
+                    .as_ref()
+                    .is_some_and(|runner| runner.in_flight_len() == 0)
+            {
+                drained = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(landed, "the background dispatch completes (marker lands)");
+        assert!(drained, "the background dispatch completes (marker lands)");
         let reply = answer_line(
             &fixture.shared.clone(),
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,

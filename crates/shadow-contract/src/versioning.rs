@@ -277,7 +277,7 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 4,
             surface: Surface::Sdk,
-            description: "exit background harvest face: AgentHarness::exit_background_harvest mints reaped hook failures plus asyncrewake completions (contract 184 F4 serve parity; REQ-SHADOW-041 residual closure)".to_owned(),
+            description: "mid-session background harvest face: AgentHarness::harvest_background_faces records completed hook dispatch outcomes (never a loud-cancel stamp — that stays an exit-path fact) and mints the pending failure kinds plus every asyncrewake completion for transport turn tails".to_owned(),
         },
         "sdk: additive face only — no data migration",
     )

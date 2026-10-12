@@ -635,12 +635,14 @@ impl ServeDriver for ServeHarness {
 
                 // Contract 184 F4 + REQ-SHADOW-041 serve tail: the
                 // transport's response face is the session file — the
-                // turn's background faces (reaped hook failures plus every
-                // asyncrewake completion) harvest into their own persisted
-                // batch here, the batch rpc rides on its run response. No
-                // wake face on serve: the reminder bodies drop, their facts
-                // ride the events.
-                let tail = harness.lock().await.exit_background_harvest();
+                // turn's COMPLETED background faces harvest into their own
+                // persisted batch here, the batch rpc rides on its run
+                // response. Completed-only (the mid-session harvest, never
+                // the exit reaper): a hook still running at a turn boundary
+                // is not a cancellation — it reports under its true outcome
+                // at a later tail. No wake face on serve: the reminder
+                // bodies drop, their facts ride the events.
+                let tail = harness.lock().await.harvest_background_faces();
                 if !tail.is_empty() {
                     persist_logged(&store, &session_id, &tail, false);
                     if let Some(audit) = &audit {

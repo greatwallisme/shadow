@@ -1022,11 +1022,9 @@ mod tests {
         registry_hooks.add(shadow_hooks::Hook::new(
             shadow_hooks::HookSpec::new(
                 shadow_hooks::HookEvent::PostToolUse,
-                shadow_hooks::HookCommand::Command(vec![
-                    "/bin/sh".to_owned(),
-                    "-c".to_owned(),
-                    "echo done > rewake-marker".to_owned(),
-                ]),
+                shadow_hooks::HookCommand::Command(shadow_hooks::HookCommand::shell_argv(
+                    "echo done > rewake-marker",
+                )),
             )
             .mode(shadow_hooks::HookMode::AsyncRewake),
         ));
@@ -1058,15 +1056,23 @@ mod tests {
             .fire_host_event(shadow_hooks::HookEvent::PostToolUse, hook_context)
             .await
             .expect("the host face fires");
-        let mut landed = false;
+        // The marker proves the child ran; the REGISTRY drain proves the
+        // notice is enqueued (push-before-removal in the runner) — no
+        // take-away poll: the tail harvest is the face under test.
+        let runner = agent.hook_runner_handle();
+        let mut drained = false;
         for _ in 0..100 {
-            if marker.exists() {
-                landed = true;
+            if marker.exists()
+                && runner
+                    .as_ref()
+                    .is_some_and(|runner| runner.in_flight_len() == 0)
+            {
+                drained = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(landed, "the background dispatch completes (marker lands)");
+        assert!(drained, "the background dispatch completes (marker lands)");
 
         let harness = shadow_sdk::AgentHarness::from_assembled(agent);
         let store = std::sync::Arc::new(shadow_rollout::SessionStore::new(

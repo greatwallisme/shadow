@@ -7041,12 +7041,27 @@ fn log_rewake_events(
     model.flush_text();
 }
 
-/// Envelopes and persists one exit-harvest batch (contract 184 F4 /
-/// 187-F14): the kinds ride the loop's own envelope face — positional
-/// carry-along seqs, `append_batch` renumbers at the write boundary —
-/// and one `append_batch` lands them; a failed write is a warning
-/// notice, never a blocked exit. Empty kinds are a no-op, so a caller
-/// arm stays flat when nothing is pending.
+/// Envelopes one exit-harvest batch (contract 184 F4 / 187-F14): the kinds
+/// ride the loop's own envelope face from `base` — positional carry-along
+/// seqs, `append_batch` renumbers at the write boundary.
+fn exit_event_batch(
+    agent: &AgentLoop,
+    kinds: Vec<shadow_protocol::EventKind>,
+    base: u64,
+) -> Vec<shadow_protocol::Event> {
+    kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| agent.parent_envelope(base + index as u64, kind))
+        .collect()
+}
+
+/// Persists one exit-harvest batch for the session faces that exit without
+/// a turn stream (the /quit route, the idle key exit): one envelope walk,
+/// one `append_batch`; a failed write is a warning notice, never a blocked
+/// exit. Empty kinds are a no-op. A batch with only one of the two
+/// persistence handles present warns the same way a failed write does — a
+/// silent drop would bury background facts.
 fn persist_exit_batch(
     agent: &AgentLoop,
     model: &mut Model,
@@ -7057,15 +7072,14 @@ fn persist_exit_batch(
     if kinds.is_empty() {
         return;
     }
-    if let (Some(session_id), Some(store)) = (session_id, store) {
-        let batch: Vec<shadow_protocol::Event> = kinds
-            .into_iter()
-            .enumerate()
-            .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
-            .collect();
-        if let Err(e) = store.append_batch(session_id, &batch) {
-            model.warn_notice(format!("persist failed: {e}"));
+    match (session_id, store) {
+        (Some(session_id), Some(store)) => {
+            let batch = exit_event_batch(agent, kinds, 1);
+            if let Err(e) = store.append_batch(session_id, &batch) {
+                model.warn_notice(format!("persist failed: {e}"));
+            }
         }
+        _ => model.warn_notice("hook exit batch dropped: no session to persist it into".to_owned()),
     }
 }
 
@@ -7073,13 +7087,16 @@ fn persist_exit_batch(
 /// with contract 184 F4): every terminal exit inside the select, a draw
 /// failure, a mid-turn exit action, a dead input stream, the hangup, used
 /// to skip every drain face, so the drained-but-unlogged rewake notices,
-/// the runner's final completions and the pending failure kinds died
-/// with the per-turn slots. One body: settle the flush lane, land the
-/// streamed residue, log the notices (slot plus a final runner take) and
-/// persist the failure batch. `land_residue` is false on the completion
-/// arm's draw-failure exit: that arm already persisted the turn's
-/// authoritative list, and a residue drain there would re-append lines
-/// the tail covered.
+/// the runner's final completions and the pending failure kinds died with
+/// the per-turn slots. One body: settle the flush lane, land the streamed
+/// residue above `residue_cursor`, then ONE merged batch in the run-mode
+/// exit order — failure kinds first, completion notices behind them — one
+/// envelope walk, one append, one apply pass. `residue_cursor` is the seq
+/// floor the residue drain re-lands above: the completion arm passes the
+/// cursor its own tail persist advanced (its authoritative list already
+/// covered the residue, so only true tail lines survive the filter; a
+/// cursor-0 drain there would re-append covered lines), every other arm
+/// passes 0.
 #[expect(
     clippy::too_many_arguments,
     reason = "the funnel is the hangup arm's discipline, named; every argument is a distinct select collaborator (the same shape drive_turn documents)"
@@ -7093,16 +7110,14 @@ async fn turn_exit_harvest(
     flush_lane: &mut FlushLane,
     rewake_unlogged: &std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
     rewake_runner: Option<&std::sync::Arc<shadow_hooks::HookRunner>>,
-    land_residue: bool,
+    residue_cursor: u64,
 ) {
-    if land_residue {
-        flusher.settle_waiting(flush_lane).await;
-        if let Some(store) = store
-            && flusher.has_residue()
-        {
-            let residue = flusher.drain_residue();
-            flusher.cursor = persist_turn_tail(store, session_id, &residue, 0, model);
-        }
+    flusher.settle_waiting(flush_lane).await;
+    if let Some(store) = store
+        && flusher.has_residue()
+    {
+        let residue = flusher.drain_residue();
+        flusher.cursor = persist_turn_tail(store, session_id, &residue, residue_cursor, model);
     }
     let mut notices = rewake_unlogged
         .lock()
@@ -7111,9 +7126,22 @@ async fn turn_exit_harvest(
     if let Some(runner) = rewake_runner {
         notices.extend(runner.take_rewake_notices());
     }
-    log_rewake_events(agent, model, store, session_id, &notices);
-    let kinds = agent.exit_background_harvest();
-    persist_exit_batch(agent, model, store, session_id, kinds);
+    let mut kinds = agent.exit_background_harvest();
+    kinds.extend(
+        notices
+            .into_iter()
+            .map(shadow_core::agent::rewake_notice_kind),
+    );
+    let events = exit_event_batch(agent, kinds, 1);
+    if let (Some(session_id), Some(store)) = (session_id, store)
+        && let Err(e) = store.append_batch(session_id, &events)
+    {
+        model.warn_notice(format!("persist failed: {e}"));
+    }
+    for event in events {
+        model.apply(event);
+    }
+    model.flush_text();
 }
 
 enum TurnDrive {
@@ -7585,6 +7613,7 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                 {
+                        let residue_cursor = flusher.cursor;
                     turn_exit_harvest(
                         agent,
                         model,
@@ -7594,7 +7623,7 @@ async fn drive_turn(
                         &mut flush_lane,
                         &rewake_unlogged,
                         rewake_runner.as_ref(),
-                        false,
+                        residue_cursor,
                     )
                     .await;
                     return TurnDrive::Exit;
@@ -7676,7 +7705,7 @@ async fn drive_turn(
                     &mut flush_lane,
                     &rewake_unlogged,
                     rewake_runner.as_ref(),
-                    true,
+                    0,
                 )
                 .await;
                 return TurnDrive::Exit;
@@ -7724,7 +7753,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -7755,7 +7784,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -7861,7 +7890,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8070,7 +8099,7 @@ async fn drive_turn(
                         &mut flush_lane,
                         &rewake_unlogged,
                         rewake_runner.as_ref(),
-                        true,
+                        0,
                     )
                     .await;
                     return TurnDrive::Exit;
@@ -8133,7 +8162,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8159,7 +8188,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8191,7 +8220,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8218,7 +8247,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8265,7 +8294,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;
@@ -8363,7 +8392,7 @@ async fn drive_turn(
                             &mut flush_lane,
                             &rewake_unlogged,
                             rewake_runner.as_ref(),
-                            true,
+                            0,
                         )
                         .await;
                         return TurnDrive::Exit;

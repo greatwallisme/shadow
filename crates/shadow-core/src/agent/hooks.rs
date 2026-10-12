@@ -1044,28 +1044,11 @@ impl AgentLoop {
         )
     }
 
-    /// The exit reaper (contract 184 F4 revision): reaps completed AND
-    /// cancelled background hook dispatches through the runner's in-flight
-    /// registry, queueing each as a `hook_failed` kind exactly like the
-    /// boundary drain. Callers (run / rpc / interactive exits) drain the
-    /// queue afterwards and persist the batch — a background failure then
-    /// never dies with the process (claude-code `finalizePendingAsyncHooks`
-    /// parity: finished hooks are awaited, in-flight ones are cancelled
-    /// loudly). Turn semantics untouched: this runs only on exit paths.
-    pub fn reap_background_hook_failures(&mut self) {
-        let Some(runner) = slot_read(&self.hooks) else {
-            return;
-        };
-        let reaped = runner.reap_at_exit();
+    /// Folds reaped dispatch records into the pending-failure queue (the
+    /// "ok" skip is the truth rule: a clean completion manufactures no
+    /// failure record).
+    fn record_reaped_dispatches(&mut self, reaped: Vec<(String, shadow_hooks::HookEvent, String)>) {
         for (label, event, reason) in reaped {
-            // NF-1 (2026-10-04 third-party review): a dispatch that
-            // COMPLETED successfully is stamped "ok" by the runner task —
-            // reaping it must not manufacture a `hook_failed` record. Only
-            // real failure reasons (`failed: …` / `timeout …`) and the
-            // loud `cancelled` marker (a still-running dispatch that the
-            // exit reaper killed) are persisted as failures; the JSONL,
-            // audit and TUI faces then tell the truth about hooks that
-            // ran clean.
             if reason == "ok" {
                 continue;
             }
@@ -1077,12 +1060,35 @@ impl AgentLoop {
         }
     }
 
-    /// The queued-but-unreaped failure kinds, drained for exit persistence
-    /// (the [`Event`] envelopes are allocated by the caller with the
-    /// session's own seq face).
+    pub fn reap_background_hook_failures(&mut self) {
+        let Some(runner) = slot_read(&self.hooks) else {
+            return;
+        };
+        self.record_reaped_dispatches(runner.reap_at_exit());
+    }
+
+    /// The mid-session background harvest (the transport turn-tail
+    /// face): the completed-only counterpart of
+    /// [`Self::exit_background_harvest`] — it records every dispatch that
+    /// has FINISHED under its true outcome (ok or failed) and leaves
+    /// still-running ones alone, because the loud `cancelled` stamp is an
+    /// exit-path fact and a turn boundary is not an exit: a hook that
+    /// outlives its turn completes later and reports through this face
+    /// then. The rpc response face and the serve turn tail consume this;
+    /// process-exit faces keep the loud-cancel harvest.
     #[must_use]
-    pub fn take_pending_hook_failures(&self) -> Vec<EventKind> {
-        self.hook_engine.take_pending_events()
+    pub fn harvest_background_faces(&mut self) -> Vec<EventKind> {
+        if let Some(runner) = slot_read(&self.hooks) {
+            let reaped = runner.reap_completed();
+            self.record_reaped_dispatches(reaped);
+        }
+        let mut kinds = self.take_pending_hook_failures();
+        kinds.extend(
+            self.take_rewake_notices()
+                .into_iter()
+                .map(rewake_notice_kind),
+        );
+        kinds
     }
 
     /// The drained asyncrewake completion notices (REQ-SHADOW-041),
@@ -1108,6 +1114,10 @@ impl AgentLoop {
     /// a face that bypasses this for its failure kinds also silently
     /// drops the completion notices, so the two stay welded here.
     #[must_use]
+    pub fn take_pending_hook_failures(&self) -> Vec<EventKind> {
+        self.hook_engine.take_pending_events()
+    }
+
     pub fn exit_background_harvest(&mut self) -> Vec<EventKind> {
         self.reap_background_hook_failures();
         let mut kinds = self.take_pending_hook_failures();

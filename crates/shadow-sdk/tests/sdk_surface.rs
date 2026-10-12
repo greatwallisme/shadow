@@ -105,7 +105,7 @@ mod signature_pins {
         let _: NewFace = AgentHarness::new;
         let _: fn(AgentLoop) -> AgentHarness = AgentHarness::from_assembled;
         let _: fn(&mut AgentHarness) -> Vec<shadow_protocol::Event> =
-            AgentHarness::exit_background_harvest;
+            AgentHarness::harvest_background_faces;
         let _: fn(&mut AgentHarness, &str) -> Result<(), SdkError> = AgentHarness::inject;
         let _: fn(&mut AgentHarness) = AgentHarness::cancel;
         let _: fn(&mut AgentHarness) = AgentHarness::reset;
@@ -191,7 +191,7 @@ fn test_sdk_type_surface_frozen() {
     let _ = AgentHarness::last_events;
     let _ = AgentHarness::subscribe;
     let _ = AgentHarness::agent_ref;
-    let _ = AgentHarness::exit_background_harvest;
+    let _ = AgentHarness::harvest_background_faces;
     let _ = AgentHarness::is_cancelled;
     let _ = AgentHarness::interrupt_event;
     let _ = AgentHarness::cancel;
