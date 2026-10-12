@@ -2880,7 +2880,7 @@ pub const HOOKS_DEFAULT_TIMEOUT_MS: u64 = 5000;
 /// The execution mode of a `[hooks.<event>]` hook (contract 013 review
 /// fix: the config surface can now express the background face — `sync`
 /// (default) blocks the dispatching flow, `async` runs fire-and-forget in
-/// the background task registry; `asyncRewake` stays a programmatic 085
+/// the background task registry; `asyncrewake` stays a programmatic 085
 /// face and is deliberately not config-expressible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEntryMode {

@@ -1271,7 +1271,7 @@ fn test_asyncrewake_records_rewake_signal_88() {
 
 #[tokio::test]
 async fn test_asyncrewake_records_rewake_signal() {
-    // asyncRewake: the record surfaces after background completion — the run
+    // asyncrewake: the record surfaces after background completion — the run
     // itself returns without waiting (contract 085), so the test reads the
     // summary snapshot after a completion window. Assertion semantics from
     // 079 (one record, "ok" outcome, right event) are unchanged.
@@ -1337,7 +1337,7 @@ async fn test_plain_async_no_rewake() {
 
 #[tokio::test]
 async fn test_asyncrewake_dispatch_nonblocking() {
-    // Family state 1 (contract 085): dispatching an asyncRewake hook never
+    // Family state 1 (contract 085): dispatching an asyncrewake hook never
     // blocks the host run — a hook sleeping far longer than the run budget
     // must not serialize the run into a synchronous wait. A guard reads the
     // dispatch_async doc comment: no absolute "never blocks" style claim may

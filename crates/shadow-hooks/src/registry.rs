@@ -14,7 +14,7 @@ pub struct HookSpec {
     pub matcher: Option<String>,
     /// Which command kind executes.
     pub command: HookCommand,
-    /// Sync (await) vs async / asyncRewake.
+    /// Sync (await) vs async / asyncrewake.
     pub mode: HookMode,
     /// Run once and then remove the hook.
     pub once: bool,
@@ -85,7 +85,7 @@ impl HookSpec {
         self
     }
 
-    /// Runs the hook in the background (async / asyncRewake).
+    /// Runs the hook in the background (async / asyncrewake).
     #[must_use]
     pub fn mode(mut self, mode: HookMode) -> Self {
         self.mode = mode;

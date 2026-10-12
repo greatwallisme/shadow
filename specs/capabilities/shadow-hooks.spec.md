@@ -212,14 +212,14 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   那么 汇总决策保持 Block（后续软决策不覆盖）
 
 <!-- 来源: shadow-079-m2-hooks-decision-semantics -->
-### Rule: rewake-signal — asyncRewake 与 Async 可区分
+### Rule: rewake-signal — asyncrewake 与 Async 可区分
 
-场景: asyncRewake 完成产生 rewake 记录（critical）
+场景: asyncrewake 完成产生 rewake 记录（critical）
   标签: critical
   测试:
     过滤: test_asyncrewake_records_rewake_signal
     层级: 单元
-  假设 一个 asyncRewake 模式 hook 配置
+  假设 一个 asyncrewake 模式 hook 配置
   当 该 hook 后台执行完成
   那么 `HookRunSummary` 携带 rewake 信号（可观察、与纯 Async 的 SpawnedAsync 区分）
 
@@ -281,12 +281,12 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
 <!-- 来源: shadow-085-m2-hooks-async-rewake-nonblocking -->
 ### Rule: async-rewake-nonblocking — rewake 上浮不阻塞宿主 run
 
-场景: asyncRewake dispatch 非阻塞（critical）
+场景: asyncrewake dispatch 非阻塞（critical）
   标签: critical
   测试:
     过滤: test_asyncrewake_dispatch_nonblocking
     层级: 单元
-  假设 asyncRewake 钩子睡眠 100ms（timeout 更长），宿主计时
+  假设 asyncrewake 钩子睡眠 100ms（timeout 更长），宿主计时
   当 `run` 执行该钩子的 dispatch 流程
   那么 run 在 50ms 内返回（非阻塞断言；后台完成远慢于 run 返回）
 
@@ -295,7 +295,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_record_arrives_after_completion
     层级: 单元
-  假设 asyncRewake 钩子睡眠 100ms
+  假设 asyncrewake 钩子睡眠 100ms
   当 run 返回后宿主等待 200ms 再读 summary.rewakes
   那么 含该记录（event/matcher/outcome 字段齐全，事后上浮语义）
   并且 plain Async 对照组无记录（可区分性不回归）
@@ -312,7 +312,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
     层级: 单元
-  假设 asyncRewake 钩子分别以非零退出与超时（sleep 超过 timeout）结束
+  假设 asyncrewake 钩子分别以非零退出与超时（sleep 超过 timeout）结束
   当 宿主等待后台完成后读 summary.rewakes
   那么 失败例 outcome 含 `failed:` 家族、超时例含 `timeout after` 家族
   并且 决策仍为 Continue（async 不上浮决策，013 语义不回归）
@@ -340,7 +340,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
     层级: 单元
-  假设 asyncRewake 钩子进程被信号杀死（无退出码）
+  假设 asyncrewake 钩子进程被信号杀死（无退出码）
   当 后台任务完成、宿主读取 rewake 记录
   那么 outcome 归入 `failed:` 族（含 signal-death 语义措辞），绝不记 `ok`
 
@@ -348,7 +348,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
     层级: 单元
-  假设 asyncRewake 骨架码 `exit 3`
+  假设 asyncrewake 骨架码 `exit 3`
   当 后台任务完成、宿主读取 rewake 讅录
   那么 outcome 归入 `failed:` 族（含退出码语义措辞）
 
@@ -356,7 +356,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
     层级: 单元
-  假设 asyncRewake 骨架码 `exit 0`
+  假设 asyncrewake 骨架码 `exit 0`
   当 后台任务完成、宿主读取 rewake 记录
   那么 outcome 精确等于 `ok`
 
@@ -364,7 +364,7 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
     层级: 集成
-  假设 asyncRewake 钩子睡眠超过 per-hook timeout
+  假设 asyncrewake 钩子睡眠超过 per-hook timeout
   当 后台任务超时
   那么 outcome 归入 `timeout after` 族
 

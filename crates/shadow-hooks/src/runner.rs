@@ -132,7 +132,7 @@ pub enum HookStatus {
     SpawnedAsync,
 }
 
-/// An observable rewake signal: an `asyncRewake` hook finished in the
+/// An observable rewake signal: an `asyncrewake` hook finished in the
 /// background and asks the host to re-invoke the flow (contract 079). The
 /// runner records the signal; it does not re-schedule the flow itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +187,7 @@ pub struct HookRunSummary {
     pub executions: Vec<HookExecution>,
     /// The aggregated decision.
     pub decision: HookDecision,
-    /// Rewake signals from `asyncRewake` hooks (observable; the host decides
+    /// Rewake signals from `asyncrewake` hooks (observable; the host decides
     /// whether to re-invoke the flow — contract 079).
     ///
     /// Read-time snapshot semantics (contract 085): the run does NOT wait for
@@ -200,7 +200,7 @@ pub struct HookRunSummary {
 
 /// A shared, read-time-snapshot view of the rewake records (contract 085).
 ///
-/// Spawned `asyncRewake` tasks append their record on completion; the host's
+/// Spawned `asyncrewake` tasks append their record on completion; the host's
 /// `run` never blocks on them. A clone shares the same underlying store, so a
 /// summary handed off before a background hook finishes still observes the
 /// record later. The store is bounded: past [`REWAKE_RECORD_CAP`] the oldest
@@ -212,7 +212,7 @@ pub struct Rewakes {
 
 /// The cap on the shared rewake record store: past it the oldest record is
 /// dropped (the same bounded-trail discipline as the core hook diagnostic
-/// trail). Each completed `asyncRewake` hook appends exactly one record, so
+/// trail). Each completed `asyncrewake` hook appends exactly one record, so
 /// the store grows by one per background-hook completion and the cap keeps
 /// snapshots cheap (2026-09-23 audit fix).
 pub const REWAKE_RECORD_CAP: usize = 256;
@@ -423,7 +423,7 @@ impl HookRunner {
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::AsyncRewake => {
-                    // asyncRewake: dispatch is fire-and-forget like plain
+                    // asyncrewake: dispatch is fire-and-forget like plain
                     // async — the run does NOT wait for background completion
                     // (contract 085 fixes the 079 regression that serialized
                     // the wait here). The spawned task appends its record to
@@ -515,7 +515,7 @@ impl HookRunner {
     }
 
     /// Dispatches an async hook to the background. The hook never blocks the
-    /// dispatching flow. For `asyncRewake` hooks (`rewake_sink` is `Some`),
+    /// dispatching flow. For `asyncrewake` hooks (`rewake_sink` is `Some`),
     /// the spawned task appends its completion record to the shared sink when
     /// it finishes — the summary surfaces a read-time snapshot, not a
     /// completion wait (contract 085); plain `async` remains fire-and-forget.
@@ -1286,7 +1286,7 @@ impl Drop for TreeKillGuard {
     }
 }
 
-/// A detached background hook task (async / asyncRewake).
+/// A detached background hook task (async / asyncrewake).
 #[derive(Debug)]
 struct AsyncTask {
     hook_event: HookEvent,

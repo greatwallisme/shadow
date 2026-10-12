@@ -461,7 +461,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 
 | 类型 | 字段 | 说明 |
 | --- | --- | --- |
-| `command` | command / args / if / shell(bash·powershell) / timeout / statusMessage / once / async / asyncRewake | shell 命令；`async` 后台不阻塞，`asyncRewake` 后台 + 退出码 2 唤醒模型 |
+| `command` | command / args / if / shell(bash·powershell) / timeout / statusMessage / once / async / asyncrewake | shell 命令；`async` 后台不阻塞，`asyncrewake` 后台 + 退出码 2 唤醒模型 |
 | `prompt` | prompt($ARGUMENTS) / if / timeout / model / continueOnBlock | LLM 评估；`continueOnBlock` 阻断但允许继续（soft-fail 验证器） |
 | `http` | url / headers / allowedEnvVars | HTTP 回调，环境变量白名单 |
 | `agent` | prompt / model | 派发子代理执行（对齐 claude-code `agent` hook） |
@@ -477,7 +477,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 
 #### 6.9.5 执行模型
 
-- 同步 / `async` / `asyncRewake` 三种执行方式（§6.9.3）。
+- 同步 / `async` / `asyncrewake` 三种执行方式（§6.9.3）。
 - 环境变量白名单 `allowedEnvVars`，不暴露 secrets。
 - `once`：运行一次后移除。
 - hooks 错误进入会话事件流（§11.2），`--debug` 可见。
@@ -495,7 +495,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 #### 6.9.8 热加载与验收
 
 - hooks 配置变更**即时生效**（§9.3 已含）。
-- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation（连续帽，合约 229）；`post_tool_use` feedback（合约 229）；`async`/`asyncRewake`；失败语义（FailedContinue / FailedAbort）。
+- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation（连续帽，合约 229）；`post_tool_use` feedback（合约 229）；`async`/`asyncrewake`；失败语义（FailedContinue / FailedAbort）。
 
 ### 6.10 推理控制（Effort / Fast Mode / Thinking）
 
@@ -924,7 +924,7 @@ invalidationCauses: [...]                 # 归因诊断用
 
 - Lua stdlib 三平台一致性：三平台跑同一测试集。
 - 热加载：改 skill/agent/插件文件 → 断言增量宣告与沙箱重建、进行中工作不打断、缓存重建触发。
-- hooks：四类命令触发、`pre_tool_use` 阻断/改写、`continueOnBlock`、`async`/`asyncRewake`、失败语义（FailedContinue / FailedAbort）。
+- hooks：四类命令触发、`pre_tool_use` 阻断/改写、`continueOnBlock`、`async`/`asyncrewake`、失败语义（FailedContinue / FailedAbort）。
 - skills/agents 解析：frontmatter 边界、优先级、同名覆盖诊断。
 
 ### 14.5 质量红线

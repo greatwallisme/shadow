@@ -13,7 +13,7 @@
 - 4 种 `HookCommand`：`command` / `prompt` / `http` / `agent`
 - 决策（079 矩阵单源 `allowed_decisions`，229 修订）：`pre_tool_use` 可 `block`/`rewrite`；`stop`/`subagent_stop` 可 `block`（continuation 语义，消费方带连续帽）；`post_tool_use` 可 `feedback`（block+reason 公告解析为 `HookDecision::Feedback`）；其余事件公告按 `Ran` 记录。公告前提：决策 JSON 必须占据 stdout 全部内容，其他输出走 stderr；`config_change` veto 已退役
 - 失败：`FailedAbort` 停止操作与后续钩子；`FailedContinue` 继续；超时 kill 走进程组（对齐 lua，组 id 转换失败即放弃、fail-closed）
-- 执行：`sync`（awaited）或 `async`/`asyncRewake`（后台）；支持 `once` 配额与每钩子 `timeout`；rewake 记录存储有帽（`REWAKE_RECORD_CAP`，丢最旧）；`reap_at_exit` 仅限退出路径调用（不真取消任务）
+- 执行：`sync`（awaited）或 `async`/`asyncrewake`（后台）；支持 `once` 配额与每钩子 `timeout`；rewake 记录存储有帽（`REWAKE_RECORD_CAP`，丢最旧）；`reap_at_exit` 仅限退出路径调用（不真取消任务）
 
 ## 验证
 
