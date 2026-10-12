@@ -405,6 +405,15 @@ fn is_ctl_char(c: char) -> bool {
     c.is_ascii_control()
 }
 
+/// True when `text` carries an HTTP-invisible control character — the shared
+/// refusal predicate for faces that assemble raw requests outside
+/// [`request`] (e.g. the mcp SSE stream GET), so every outbound face applies
+/// the same rule [`request`] enforces.
+#[must_use]
+pub fn has_ctl_char(text: &str) -> bool {
+    text.chars().any(is_ctl_char)
+}
+
 /// Extracts a `Content-Length` header value, when present.
 fn content_length(head: &str) -> Option<usize> {
     head.lines().skip(1).find_map(|line| {

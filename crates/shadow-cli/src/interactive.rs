@@ -4966,18 +4966,29 @@ async fn event_loop(
             continue;
         }
         // The `/vault` panel owns the keyboard exclusively while open
-        // (REQ-SHADOW-040-TUI): Enter submits the masked unlock attempt,
-        // `l` locks an unlocked store, typing feeds the masked buffer, Esc
-        // (or Ctrl-C) closes — the same modal discipline as `/mcp`, so a
-        // passphrase character can never leak into the editor line, the
-        // scrollback or the session log.
+        // (REQ-SHADOW-040-TUI): while the unlock row is open every
+        // printable key — SHIFT included — is passphrase input, Enter
+        // submits (an empty buffer SKIPS, never a doomed attempt), Esc
+        // cancels the row, a second Esc or Ctrl-C closes the panel; `l`
+        // locks an unlocked store. The same modal discipline as `/mcp`,
+        // so a passphrase character can never leak into the editor line,
+        // the scrollback or the session log.
         if model.vault_panel.is_some() {
-            match shadow_tui::render::vault_panel_key(&event) {
+            let unlocking = model
+                .vault_panel
+                .as_ref()
+                .is_some_and(|panel| panel.unlocking);
+            match shadow_tui::render::vault_panel_key(&event, unlocking) {
                 Some(shadow_tui::render::VaultPanelKey::Close) => {
                     model.vault_panel = None;
                 }
-                Some(shadow_tui::render::VaultPanelKey::UnlockInput) => {
+                Some(shadow_tui::render::VaultPanelKey::CancelUnlock) => {
                     if let Some(panel) = model.vault_panel.as_mut() {
+                        panel.cancel_unlock();
+                    }
+                }
+                Some(shadow_tui::render::VaultPanelKey::UnlockInput) => {
+                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.locked) {
                         panel.open_unlock_input();
                     }
                 }
@@ -4994,12 +5005,16 @@ async fn event_loop(
                     }
                 }
                 Some(shadow_tui::render::VaultPanelKey::Unlock) => {
-                    if let Some(panel) = model.vault_panel.as_mut() {
-                        if panel.unlocking {
-                            let passphrase = panel.take_passphrase();
+                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
+                    {
+                        let passphrase = panel.take_passphrase();
+                        if passphrase.is_empty() {
+                            // An empty submit is the skip face (the
+                            // startup prompt's discipline), never a
+                            // doomed decrypt attempt.
+                            panel.cancel_unlock();
+                        } else {
                             crate::vault_cmd::vault_panel_unlock(panel, &passphrase);
-                        } else if panel.locked {
-                            panel.open_unlock_input();
                         }
                     }
                 }

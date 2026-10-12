@@ -1105,8 +1105,23 @@ impl SseTransport {
         // The per-server authentication/header pairs ride the stream GET
         // too (REQ-SHADOW-040-MCP): a token-gated endpoint event URL is the
         // common shape, so an unauthenticated GET would fail before any
-        // POST could carry the same pairs.
+        // POST could carry the same pairs. The pairs join under the SAME
+        // two rules the protocol single source enforces for the POST face:
+        // managed headers (Host/Content-Length/Connection) are skipped —
+        // they are derived here — and a control character anywhere in a
+        // name or value is a classified refusal, never wire bytes.
         for (name, value) in extra_headers {
+            if shadow_protocol::http::is_managed_header(name) {
+                continue;
+            }
+            if shadow_protocol::http::has_ctl_char(name)
+                || shadow_protocol::http::has_ctl_char(value)
+            {
+                return Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!("header `{name}` contains a control character; refused"),
+                });
+            }
             request.push_str(name);
             request.push_str(": ");
             request.push_str(value);

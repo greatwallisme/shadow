@@ -1183,6 +1183,18 @@ fn test_lua_vault_concat_compare_rejected() {
         matches!(leaked, mlua::Value::Boolean(false)),
         "the stringified face never contains the value: {leaked:?}"
     );
+    // The RIGHT-operand concat (`"Bearer " .. secret`) cannot reach the
+    // metamethod (mlua pins self to stack position one): it raises a
+    // classified error — the value stays sealed on this path too.
+    let rhs = sandbox.eval(r#""prefix-" .. shadow.vault.get("vault://user/tok")"#);
+    let Err(rhs_error) = rhs else {
+        panic!("right-operand concat must not evaluate to a value: {rhs:?}")
+    };
+    let rhs_text = rhs_error.to_string();
+    assert!(
+        !rhs_text.contains("tok-secret-value"),
+        "the error never carries the value: {rhs_text}"
+    );
 }
 
 #[test]

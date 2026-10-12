@@ -47,9 +47,14 @@ impl UserData for OpaqueSecret {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(this.reference.to_string())
         });
-        // Concatenation degrades to the reference text (both sides of the
-        // operator are discarded): any composed string a script could build
-        // from a secret carries the pointer, never the value.
+        // Concatenation degrades to the reference text when the secret is
+        // the LEFT operand (`secret .. "x"`): any composed string a script
+        // could build from a secret carries the pointer, never the value.
+        // A RIGHT-operand concat (`"Bearer " .. secret`) cannot reach this
+        // callback — mlua requires the userdata at stack position one — and
+        // raises a classified bad-argument error instead; both directions
+        // keep the value sealed, only the left direction keeps the script
+        // running.
         methods.add_meta_method(MetaMethod::Concat, |_, this, ()| {
             Ok(this.reference.to_string())
         });

@@ -11,11 +11,10 @@ use std::{fs, io, path::Path};
 use std::{io, path::Path};
 
 /// Exclusive advisory lock on the vault's parent directory for the duration
-/// of one persist (temp write + rename).
+/// of one persist (temp write + rename); the same fd also fsyncs the
+/// directory after the rename so the swap itself is durable.
 #[cfg(unix)]
-pub(crate) struct DirLock(
-    #[expect(dead_code, reason = "held for its Drop: the flock dies with the fd")] fs::File,
-);
+pub(crate) struct DirLock(fs::File);
 
 #[cfg(unix)]
 impl DirLock {
@@ -36,6 +35,16 @@ impl DirLock {
         }
         Ok(Self(file))
     }
+
+    /// fsyncs the directory after the rename: without this the confirmed
+    /// swap can silently roll back to the previous frame on a power loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error from the directory fsync.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
 }
 
 /// Windows has no flock; the temp+rename swap alone guards frame integrity.
@@ -51,5 +60,14 @@ impl DirLock {
     /// Never.
     pub(crate) fn acquire(_dir: &Path) -> io::Result<Self> {
         Ok(Self)
+    }
+
+    /// No-op directory sync on platforms without flock.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        Ok(())
     }
 }

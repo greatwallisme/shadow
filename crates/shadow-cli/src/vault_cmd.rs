@@ -35,10 +35,21 @@ pub(crate) const PASSPHRASE_ENV: &str = "SHADOW_VAULT_PASSPHRASE";
 /// answers entry values from the piped stdin line).
 const VALUE_PROMPT_PREFIX: &str = "value for ";
 
+/// The `passwd` rotation prompt prefix: single-sourced with the
+/// non-interactive routing in `vault_prompt` — change both together (the
+/// automation face answers the new passphrase and its confirmation from
+/// piped stdin lines, while the STORE's current passphrase keeps coming
+/// from `SHADOW_VAULT_PASSPHRASE`).
+const ROTATE_PROMPT_PREFIX: &str = "rotate passphrase, ";
+
 /// The session's installed vault source. The boot assembly installs it once
 /// (via [`install_vault_source`]); the reload re-arm reuses THE SAME
 /// unlocked instance — a `/reload` must never re-prompt for the passphrase
-/// mid-session.
+/// mid-session. The instance is bound to the STARTUP working directory's
+/// stores: a later `/cd` into another project does NOT re-install (that
+/// would need a fresh unlock face), so `vault://project/…` references keep
+/// resolving against the startup project's store until the session
+/// restarts in the new project.
 static SESSION_SOURCE: std::sync::OnceLock<Arc<FileVaultSource>> = std::sync::OnceLock::new();
 
 /// The session's vault source, when the boot assembly installed one.
@@ -360,12 +371,16 @@ fn prompt_passphrase_if_tty() -> Option<String> {
 /// commands: an interactive terminal prompts with echo disabled; a
 /// non-interactive stdin answers entry values from the piped line and
 /// passphrases from `SHADOW_VAULT_PASSPHRASE` — a missing passphrase is a
-/// classified error, never a raw ioctl failure.
+/// classified error, never a raw ioctl failure. The piped line also
+/// answers the ROTATION prompts (new + confirm): a rotation needs two
+/// DISTINCT secrets, so the env var (which unlocks the store) cannot
+/// double as the new passphrase — silently reusing it would report a
+/// rotation that changed nothing.
 fn vault_prompt(prompt: &str) -> std::io::Result<String> {
     if std::io::stdin().is_terminal() {
         return read_passphrase(prompt);
     }
-    if prompt.starts_with(VALUE_PROMPT_PREFIX) {
+    if prompt.starts_with(VALUE_PROMPT_PREFIX) || prompt.starts_with(ROTATE_PROMPT_PREFIX) {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         return Ok(line.trim_end_matches(['\n', '\r']).to_owned());
@@ -629,8 +644,12 @@ pub(crate) fn cmd_get(
     let path = paths
         .scope_path(scope)
         .ok_or_else(|| "no home directory: the user vault path cannot be resolved".to_owned())?;
-    let mut file = open_store(path, scope, read)?;
-    let _ = &mut file;
+    // A read face never CREATES a store: an absent file is the classified
+    // no-vault-file failure (only `set` opens the creation path).
+    if !path.exists() {
+        return Err(format!("no vault file at `{}`", path.display()));
+    }
+    let file = open_store(path, scope, read)?;
     let length = file
         .list()
         .map_err(|e| e.to_string())?
@@ -697,6 +716,11 @@ pub(crate) fn cmd_remove(
     let path = paths
         .scope_path(scope)
         .ok_or_else(|| "no home directory: the user vault path cannot be resolved".to_owned())?;
+    // Same read-face guard as `get`: an absent store fails classified,
+    // it never gets created as a side effect.
+    if !path.exists() {
+        return Err(format!("no vault file at `{}`", path.display()));
+    }
     let mut file = open_store(path, scope, read)?;
     file.remove(name).map_err(|e| e.to_string())?;
     Ok(format!("removed {name} ({})", scope.label()))
@@ -721,11 +745,16 @@ pub(crate) fn cmd_passwd(
         return Err(format!("no vault file at `{}`", path.display()));
     }
     let mut file = open_store(path, scope, read)?;
-    let pass = read("new vault passphrase: ").map_err(|e| e.to_string())?;
+    // The rotation prompts carry the ROTATE prefix: in a terminal they
+    // read with echo off like any secret; non-interactively they answer
+    // from piped stdin lines (the env var stays the store's CURRENT
+    // passphrase — reusing it as the new one would silently rotate to the
+    // same passphrase and report success).
+    let pass = read(&format!("{ROTATE_PROMPT_PREFIX}new: ")).map_err(|e| e.to_string())?;
     if pass.trim().is_empty() {
         return Err("empty passphrase".to_owned());
     }
-    let confirm = read("confirm passphrase: ").map_err(|e| e.to_string())?;
+    let confirm = read(&format!("{ROTATE_PROMPT_PREFIX}confirm: ")).map_err(|e| e.to_string())?;
     if pass != confirm {
         return Err("passphrases do not match".to_owned());
     }
@@ -753,6 +782,11 @@ pub(crate) fn resolve_run_envs(
             let path = paths.scope_path(scope).ok_or_else(|| {
                 "no home directory: the user vault path cannot be resolved".to_owned()
             })?;
+            // Same read-face guard as `get`/`remove`: `run` resolves, it
+            // never creates a store as a side effect.
+            if !path.exists() {
+                return Err(format!("no vault file at `{}`", path.display()));
+            }
             let file = open_store(path, scope, read)?;
             slot.insert(file);
         }
@@ -764,7 +798,23 @@ pub(crate) fn resolve_run_envs(
             Some((var, entry)) => (var, entry),
             None => (spec.as_str(), spec.as_str()),
         };
-        let value = if let Some(reference) = VaultReference::parse(entry) {
+        // Spec shape gates: an empty variable name panics inside
+        // `Command::env` at spawn, so it is refused here instead; a BARE
+        // `vault://…` spec would inject a variable literally named like the
+        // URI (unusable from any shell), so the aliased form is required.
+        if var.is_empty() {
+            return Err(format!(
+                "run: malformed --env spec `{spec}` (empty variable name)"
+            ));
+        }
+        if VaultReference::is_reference_text(entry) && var == entry {
+            return Err(format!(
+                "run: bare vault reference `{entry}` needs the aliased form `VAR={entry}`"
+            ));
+        }
+        let value = if VaultReference::is_reference_text(entry) {
+            let reference = VaultReference::parse(entry)
+                .ok_or_else(|| format!("run: malformed vault reference `{entry}`"))?;
             open(reference.scope(), &mut stores)?;
             stores
                 .get(&reference.scope())
@@ -813,7 +863,22 @@ pub(crate) fn cmd_run(
     let status = child
         .status()
         .map_err(|e| format!("spawn `{}`: {e}", command[0]))?;
-    Ok(status.code().unwrap_or(1))
+    Ok(status.code().unwrap_or_else(|| signal_exit_code(status)))
+}
+
+/// The shell-convention `128 + signal` exit for a signal-killed child
+/// (unix); elsewhere a plain failure. Without it a SIGKILL/SIGTERM death
+/// would surface as exit 1, indistinguishable from an ordinary failure.
+#[cfg(unix)]
+fn signal_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    128 + status.signal().unwrap_or(1)
+}
+
+/// The non-unix fallback (no signal concept on the status).
+#[cfg(not(unix))]
+fn signal_exit_code(_status: std::process::ExitStatus) -> i32 {
+    1
 }
 
 /// Resolves one reference outside a session assembly (the serve token
@@ -983,6 +1048,111 @@ mod tests {
         let err = resolve_run_envs(&paths, false, &["missing".to_owned()], &read)
             .expect_err("unknown entry");
         assert!(err.contains("missing"), "error names the entry: {err}");
+    }
+
+    #[test]
+    fn test_vault_read_faces_absent_store_fail_without_creating() {
+        // get / remove / run are READ faces: an absent store is the
+        // classified no-vault-file failure — none of them may CREATE an
+        // empty store as a side effect (only `set` opens the creation
+        // path).
+        let dir = temp_dir("absent-store");
+        let paths = paths_in(&dir);
+        let read = static_reader("pass-alpha");
+        for name in ["get", "remove"] {
+            let outcome = match name {
+                "get" => cmd_get(&paths, false, "k", &read),
+                _ => cmd_remove(&paths, false, "k", &read),
+            };
+            let error = outcome.expect_err("{name} on an absent store fails");
+            assert!(error.contains("no vault file"), "{name}: {error}");
+            assert!(
+                !paths.project.exists(),
+                "{name} must not create the store as a side effect"
+            );
+        }
+        let error = resolve_run_envs(&paths, false, &["k".to_owned()], &read)
+            .expect_err("run on an absent store fails");
+        assert!(error.contains("no vault file"), "run: {error}");
+        assert!(
+            !paths.project.exists(),
+            "run must not create the store as a side effect"
+        );
+    }
+
+    #[test]
+    fn test_vault_run_env_spec_shape_gates() {
+        let dir = temp_dir("spec-gates");
+        let paths = paths_in(&dir);
+        let project = paths.project.clone();
+        let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
+        store.set("k", "v").expect("set");
+        drop(store);
+        let read = static_reader("pass-alpha");
+
+        // An empty variable name would panic inside `Command::env`.
+        let error = resolve_run_envs(&paths, false, &["=vault://project/k".to_owned()], &read)
+            .expect_err("empty variable name refused");
+        assert!(error.contains("empty variable name"), "{error}");
+
+        // A bare reference needs the aliased form (otherwise the child
+        // would get a variable literally named like the URI).
+        let error = resolve_run_envs(&paths, false, &["vault://project/k".to_owned()], &read)
+            .expect_err("bare reference refused");
+        assert!(error.contains("aliased form"), "{error}");
+
+        // Malformed reference intent is classified, not a not-found.
+        let error = resolve_run_envs(&paths, false, &["T=vault://bad".to_owned()], &read)
+            .expect_err("malformed reference refused");
+        assert!(error.contains("malformed vault reference"), "{error}");
+
+        // The aliased happy path still resolves.
+        let resolved = resolve_run_envs(
+            &paths,
+            false,
+            &["TOKEN=vault://project/k".to_owned()],
+            &read,
+        )
+        .expect("aliased reference resolves");
+        assert_eq!(resolved, vec![("TOKEN".to_owned(), "v".to_owned())]);
+    }
+
+    #[test]
+    fn test_vault_passwd_rotates_with_distinct_new_passphrase() {
+        // The rotation answers its OWN prompts (rotate prefix) for the new
+        // secret — the store's current passphrase only unlocks. After the
+        // rotation the old passphrase is dead and the new one opens.
+        let dir = temp_dir("passwd-rotate");
+        let paths = paths_in(&dir);
+        let project = paths.project.clone();
+        let mut store = VaultFile::create(&project, Scope::Project, "pass-old").expect("create");
+        store.set("k", "v").expect("set");
+        drop(store);
+
+        let answers: BTreeMap<&str, &str> = BTreeMap::from([
+            ("shadow vault (project) passphrase: ", "pass-old"),
+            ("rotate passphrase, new: ", "pass-new"),
+            ("rotate passphrase, confirm: ", "pass-new"),
+        ]);
+        let read = |prompt: &str| -> std::io::Result<String> {
+            Ok(answers
+                .iter()
+                .find(|(prefix, _)| prompt.starts_with(*prefix))
+                .map(|(_, answer)| (*answer).to_owned())
+                .unwrap_or_default())
+        };
+        cmd_passwd(&paths, false, &read).expect("rotation succeeds");
+
+        let mut reopened = VaultFile::open(&project, Scope::Project).expect("open");
+        assert!(
+            reopened.unlock("pass-old").is_err(),
+            "the old passphrase is dead"
+        );
+        let mut reopened = VaultFile::open(&project, Scope::Project).expect("open");
+        reopened
+            .unlock("pass-new")
+            .expect("the new passphrase opens");
+        assert_eq!(reopened.get("k").expect("get").as_str(), "v");
     }
 
     #[test]
@@ -1194,6 +1364,7 @@ pub(crate) fn vault_panel_snapshot() -> shadow_tui::render::VaultPanel {
         unlocking: false,
         passphrase: String::new(),
         failure: None,
+        partial: None,
     };
     let Some(source) = session_vault_source() else {
         return panel;
@@ -1219,15 +1390,35 @@ pub(crate) fn vault_panel_unlock(panel: &mut shadow_tui::render::VaultPanel, pas
         panel.set_failure("no vault store installed in this session".to_owned());
         return;
     };
-    let attempts = [Scope::User, Scope::Project]
-        .into_iter()
-        .filter(|scope| source.slot_exists(*scope));
+    unlock_panel_with(panel, &source, passphrase);
+}
+
+/// The unlock core the production session face and the tests share (the
+/// single copy of the attempt loop): every EXISTING store gets the
+/// passphrase — both may open, one may open (a PARTIAL success: the panel
+/// lands the rows AND names the still-locked store, whose passphrase
+/// differs), none may open (the retryable classified failure). Zero
+/// existing stores is its own named failure, never a blank line.
+fn unlock_panel_with(
+    panel: &mut shadow_tui::render::VaultPanel,
+    source: &Arc<FileVaultSource>,
+    passphrase: &str,
+) {
     let mut any_ok = false;
+    let mut still_locked = Vec::new();
     let mut last_error = String::new();
-    for scope in attempts {
+    let mut attempted = false;
+    for scope in [Scope::User, Scope::Project] {
+        if !source.slot_exists(scope) {
+            continue;
+        }
+        attempted = true;
         match source.unlock(scope, passphrase) {
             Ok(()) => any_ok = true,
-            Err(error) => last_error = error,
+            Err(error) => {
+                still_locked.push(scope.label());
+                last_error = error;
+            }
         }
     }
     if any_ok {
@@ -1237,8 +1428,16 @@ pub(crate) fn vault_panel_unlock(panel: &mut shadow_tui::render::VaultPanel, pas
                 .map(|(scope, name, len)| shadow_tui::render::VaultPanelEntry { scope, name, len })
                 .collect(),
         );
-    } else {
+        if !still_locked.is_empty() {
+            panel.set_partial(format!(
+                "{} store still locked (its passphrase differs)",
+                still_locked.join(" + ")
+            ));
+        }
+    } else if attempted {
         panel.set_failure(last_error);
+    } else {
+        panel.set_failure("no vault store available in this session".to_owned());
     }
 }
 
@@ -1279,9 +1478,10 @@ mod vault_panel_tests {
             unlocking: false,
             passphrase: String::new(),
             failure: None,
+            partial: None,
         };
         // Wrong passphrase: classified retryable failure, zero entry data.
-        vault_panel_unlock_with(&mut panel, &source, "wrong");
+        unlock_panel_with(&mut panel, &source, "wrong");
         assert!(panel.unlocking, "the input row reopens for retry");
         let failure = panel.failure.clone().expect("failure line");
         assert!(
@@ -1293,11 +1493,62 @@ mod vault_panel_tests {
         assert!(panel.entries.is_empty(), "zero entries on failure");
 
         // The retry with the correct passphrase lands the entries.
-        vault_panel_unlock_with(&mut panel, &source, "pass-alpha");
+        unlock_panel_with(&mut panel, &source, "pass-alpha");
         assert!(!panel.locked);
         assert_eq!(panel.entries.len(), 1);
         assert_eq!(panel.entries[0].name, "k");
         assert_eq!(panel.entries[0].scope, "project");
+    }
+
+    #[test]
+    fn test_vault_unlock_partial_names_still_locked_store() {
+        // Two stores with DIFFERENT passphrases: one opens, the other stays
+        // locked — the panel lands the rows AND names the still-locked
+        // store (a silent full-success face would send the operator hunting
+        // later resolution failures). Both paths stay inside the temp dir —
+        // `ScopePaths::resolve` would aim the user slot at the REAL home
+        // store, and `create` overwrites.
+        let dir = temp_dir("partial-unlock");
+        // Both slots inside the temp dir (the same shape `mod tests`'
+        // `paths_in` builds; this module has no access to it).
+        let paths = ScopePaths {
+            user: Some(dir.join("user").join("vault.enc")),
+            project: dir.join("proj").join(".shadow").join("vault.enc"),
+        };
+        std::fs::create_dir_all(dir.join("user")).expect("user dir");
+        let project = paths.project.clone();
+        let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
+        store.set("k", "v").expect("set");
+        drop(store);
+        let user = paths.user.as_deref().expect("user path").to_path_buf();
+        let mut user_store = VaultFile::create(&user, Scope::User, "pass-beta").expect("create");
+        user_store.set("u", "v").expect("set");
+        drop(user_store);
+
+        let source = Arc::new(FileVaultSource::new(&paths));
+        let mut panel = shadow_tui::render::VaultPanel::default();
+        unlock_panel_with(&mut panel, &source, "pass-alpha");
+        assert!(!panel.locked, "the opened store lands the unlocked face");
+        assert_eq!(panel.entries.len(), 1);
+        let partial = panel.partial.clone().expect("partial notice");
+        assert!(
+            partial.contains("user") && partial.contains("locked"),
+            "the notice names the still-locked store: {partial}"
+        );
+
+        // Zero existing stores: a named failure, never a blank line.
+        let empty_dir = temp_dir("partial-none");
+        let empty_paths = ScopePaths::resolve(&empty_dir);
+        let source = Arc::new(FileVaultSource::new(&empty_paths));
+        let mut panel = shadow_tui::render::VaultPanel::default();
+        unlock_panel_with(&mut panel, &source, "pass-alpha");
+        assert!(
+            panel
+                .failure
+                .as_deref()
+                .is_some_and(|failure| !failure.is_empty()),
+            "zero stores is a named failure, never a blank red line"
+        );
     }
 
     #[test]
@@ -1314,54 +1565,13 @@ mod vault_panel_tests {
         assert!(source.is_unlocked(Scope::Project));
 
         let mut panel = shadow_tui::render::VaultPanel::default();
-        vault_panel_lock_with(&mut panel, &source);
+        source.lock_all();
+        panel.apply_locked();
         assert!(panel.locked);
         assert!(panel.entries.is_empty());
         assert!(
             !source.is_unlocked(Scope::Project),
             "the KEK cache is cleared"
         );
-    }
-
-    /// The unlock face with the source injected (the session-static variant
-    /// delegates here).
-    fn vault_panel_unlock_with(
-        panel: &mut shadow_tui::render::VaultPanel,
-        source: &Arc<FileVaultSource>,
-        passphrase: &str,
-    ) {
-        let attempts = [Scope::User, Scope::Project]
-            .into_iter()
-            .filter(|scope| source.slot_exists(*scope));
-        let mut any_ok = false;
-        let mut last_error = String::new();
-        for scope in attempts {
-            match source.unlock(scope, passphrase) {
-                Ok(()) => any_ok = true,
-                Err(error) => last_error = error,
-            }
-        }
-        if any_ok {
-            let (rows, _) = source.panel_rows();
-            panel.apply_unlocked(
-                rows.into_iter()
-                    .map(|(scope, name, len)| shadow_tui::render::VaultPanelEntry {
-                        scope,
-                        name,
-                        len,
-                    })
-                    .collect(),
-            );
-        } else {
-            panel.set_failure(last_error);
-        }
-    }
-
-    fn vault_panel_lock_with(
-        panel: &mut shadow_tui::render::VaultPanel,
-        source: &Arc<FileVaultSource>,
-    ) {
-        source.lock_all();
-        panel.apply_locked();
     }
 }

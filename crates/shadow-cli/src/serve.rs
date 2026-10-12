@@ -48,7 +48,8 @@ type VaultTokenResolver = dyn Fn(&shadow_config::VaultReference) -> Result<Strin
 /// Builds the serve auth from the token environment: absent → startup
 /// generated; a literal → configured; a `vault://` reference → resolved
 /// through `resolver` (a missing resolver or a refusal is a classified
-/// startup failure naming the reference, never an empty-token start).
+/// startup failure naming the reference, never an empty-token start). The
+/// classification dance is the vault crate's single source.
 pub(crate) fn build_serve_auth(
     token_env: Option<String>,
     resolver: Option<&VaultTokenResolver>,
@@ -56,17 +57,8 @@ pub(crate) fn build_serve_auth(
     let Some(configured) = token_env else {
         return Ok(TokenAuth::generate());
     };
-    if !shadow_config::VaultReference::is_reference_text(&configured) {
-        return TokenAuth::from_config(configured).map_err(|e| format!("{TOKEN_ENV}: {e}"));
-    }
-    let reference = shadow_config::VaultReference::parse(configured.trim())
-        .ok_or_else(|| format!("{TOKEN_ENV}: malformed vault reference `{configured}`"))?;
-    let token = resolver.ok_or_else(|| {
-        format!(
-            "{TOKEN_ENV}: vault reference `{reference}` cannot be resolved: \
-                 no vault source installed"
-        )
-    })?(&reference)?;
+    let token = shadow_vault::resolve_secret_text(&configured, resolver)
+        .map_err(|e| format!("{TOKEN_ENV}: {e}"))?;
     TokenAuth::from_config(token).map_err(|e| format!("{TOKEN_ENV}: {e}"))
 }
 

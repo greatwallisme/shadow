@@ -2159,3 +2159,86 @@ fn test_vault_cli_noninteractive_automation_roundtrip() {
         "the raw ioctl text never surfaces: {stderr}"
     );
 }
+
+#[test]
+fn test_vault_cli_noninteractive_passwd_rotation() {
+    // The rotation face in automation: the store's CURRENT passphrase
+    // rides SHADOW_VAULT_PASSPHRASE while the NEW passphrase and its
+    // confirmation answer from piped stdin lines — the env var alone can
+    // never rotate (it would silently re-encrypt under the same
+    // passphrase and report success).
+    let (dir, _guard) = temp_root();
+    let run = |args: &[&str], stdin_text: Option<&str>, pass: Option<&str>| {
+        let mut cmd = Command::new(binary());
+        cmd.args(args)
+            .current_dir(&dir)
+            .env_remove("SHADOW_VAULT_PASSPHRASE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(pass) = pass {
+            cmd.env("SHADOW_VAULT_PASSPHRASE", pass);
+        }
+        if let Some(text) = stdin_text {
+            cmd.stdin(Stdio::piped());
+            let mut child = cmd.spawn().expect("shadow vault spawns");
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(text.as_bytes())
+                .expect("writes the piped lines");
+            child.wait_with_output().expect("waits for the child")
+        } else {
+            cmd.stdin(Stdio::null());
+            cmd.output().expect("shadow vault runs")
+        }
+    };
+
+    let out = run(
+        &["vault", "set", "apikey"],
+        Some("s3cret-value-42\n"),
+        Some("pass-old"),
+    );
+    assert!(
+        out.status.success(),
+        "set succeeds: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(
+        &["vault", "passwd"],
+        Some("pass-new\npass-new\n"),
+        Some("pass-old"),
+    );
+    assert!(
+        out.status.success(),
+        "non-interactive rotation succeeds with piped new passphrase: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&["vault", "get", "apikey"], None, Some("pass-new"));
+    assert!(
+        out.status.success(),
+        "the new passphrase unlocks after the rotation: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["vault", "get", "apikey"], None, Some("pass-old"));
+    assert!(
+        !out.status.success(),
+        "the old passphrase is dead after the rotation"
+    );
+
+    // A mismatched confirmation refuses without touching the store.
+    let out = run(
+        &["vault", "passwd"],
+        Some("pass-x\npass-y\n"),
+        Some("pass-new"),
+    );
+    assert!(!out.status.success(), "a mismatched confirmation refuses");
+    let out = run(&["vault", "get", "apikey"], None, Some("pass-new"));
+    assert!(
+        out.status.success(),
+        "the store survives the refused rotation: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -517,10 +517,12 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
 /// expressed in `shadow.toml` as the optional `[ssh]` section
 /// (`host` / `user` / `port` / `key_path` / `agent`).
 ///
-/// Credentials beyond a key-file PATH never enter this struct (contract
-/// 030/121): private key material and passwords stay out of the tool
-/// context, session, and logs — only the path travels.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Private key material never enters this struct (contract 030/121) — only
+/// the key-file path travels. The one resolved credential here is
+/// `password` (a vault-resolved value), and the hand-written `Debug` masks
+/// it: no `{:?}` of an endpoint, an `SshTarget`, or a `ToolContext` may
+/// ever print the plaintext (the REQ-SHADOW-040-SSH zero-material rule).
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshEndpoint {
     /// Hostname or IP of the remote host.
     pub host: String,
@@ -532,12 +534,31 @@ pub struct SshEndpoint {
     pub key_path: Option<PathBuf>,
     /// The resolved login password (REQ-SHADOW-040-SSH): `Some` only when
     /// the config declared a `vault://` reference and the assembly resolved
-    /// it — a plaintext password never parses. Zeroized on drop.
+    /// it — a plaintext password never parses. Zeroized on drop and masked
+    /// by `Debug`.
     pub password: Option<Zeroizing<String>>,
     /// Transport keepalive interval (SS-N8, 2026-10-05 批3c修订; `None` =
     /// the russh default, no keepalives). Plumbs to
     /// `SshConnectOptions.keepalive_interval` at the dial.
     pub keepalive_interval: Option<std::time::Duration>,
+}
+
+impl std::fmt::Debug for SshEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Hand-written like the vault handle's: a derived impl would render
+        // the resolved password through `Zeroizing`'s transparent Debug.
+        f.debug_struct("SshEndpoint")
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("port", &self.port)
+            .field("key_path", &self.key_path)
+            .field(
+                "password",
+                &self.password.as_ref().map(|_| shadow_protocol::REDACTED),
+            )
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
 }
 
 /// Why the `[ssh]` section failed to resolve into an endpoint (contract
@@ -1937,6 +1958,28 @@ mod tests {
         ToolDefinition, ToolError, ToolOutput, ToolRegistry, materialize_result,
     };
     use shadow_protocol::ToolResultRef;
+
+    #[test]
+    fn test_ssh_endpoint_debug_masks_password() {
+        // The resolved vault password must never render through `{:?}` —
+        // the endpoint, and anything deriving Debug above it (SshTarget,
+        // ToolContext), shows the redaction marker only.
+        let endpoint = super::SshEndpoint {
+            host: "h".to_owned(),
+            user: "u".to_owned(),
+            port: 22,
+            key_path: None,
+            password: Some(zeroize::Zeroizing::new("s3cret-plaintext".to_owned())),
+            keepalive_interval: None,
+        };
+        let rendered = format!("{endpoint:?}");
+        assert!(
+            !rendered.contains("s3cret-plaintext"),
+            "the password never prints: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
     #[test]
     fn test_result_inline_under_limit() {
         let dir = std::env::temp_dir().join("shadow-tools-inline");

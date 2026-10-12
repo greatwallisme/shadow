@@ -1198,20 +1198,27 @@ pub(crate) fn resolve_mcp_servers(
         let build =
             |entry: &shadow_config::McpServerEntry| -> Result<shadow_mcp::McpWiringServer, String> {
                 let timeout = std::time::Duration::from_secs(entry.connect_timeout_secs);
+                // The classification dance itself is the vault crate's
+                // single source; this adapter only bridges the
+                // config-installed source trait.
                 let resolved = |value: &str| -> Result<String, String> {
-                    if !shadow_vault::VaultReference::is_reference_text(value) {
-                        return Ok(value.to_owned());
-                    }
-                    let reference = shadow_vault::VaultReference::parse(value.trim())
-                        .ok_or_else(|| format!("malformed vault reference `{value}`"))?;
-                    vault
-                        .ok_or_else(|| {
-                            format!(
-                                "vault reference `{reference}` cannot be resolved: \
-                             no vault source installed"
+                    let adapter;
+                    let resolver = match vault {
+                        Some(source) => {
+                            adapter = |reference: &shadow_vault::VaultReference| {
+                                source.resolve(reference)
+                            };
+                            Some(
+                                &adapter
+                                    as &dyn Fn(
+                                        &shadow_vault::VaultReference,
+                                    )
+                                        -> Result<String, String>,
                             )
-                        })?
-                        .resolve(&reference)
+                        }
+                        None => None,
+                    };
+                    shadow_vault::resolve_secret_text(value, resolver)
                 };
                 match &entry.declaration {
                     shadow_config::McpServerDeclaration::Stdio { argv, env } => {

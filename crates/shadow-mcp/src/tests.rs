@@ -838,6 +838,83 @@ fn test_roots_uri_percent_encodes_special_characters() {
 }
 
 #[tokio::test]
+async fn test_sse_get_extra_headers_managed_skipped_ctl_refused() {
+    // The stream GET face enforces the same two header rules as the POST
+    // face (the protocol single source): managed headers are skipped
+    // (Host is derived here) and a control character is a classified
+    // refusal, never wire bytes.
+    use crate::transport::SseTransport;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut sock, _) = listener.accept().await.expect("accepts");
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).await.expect("reads GET head");
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /messages\n\n",
+        )
+        .await
+        .expect("writes the endpoint event");
+        sock.flush().await.expect("flushes");
+        String::from_utf8_lossy(&head).into_owned()
+    });
+    let _transport = SseTransport::connect(
+        "header-rules",
+        &format!("http://127.0.0.1:{}/sse", addr.port()),
+        std::time::Duration::from_secs(10),
+        vec![
+            ("Host".to_owned(), "evil.example".to_owned()),
+            ("Authorization".to_owned(), "Bearer tok-4".to_owned()),
+        ],
+    )
+    .await
+    .expect("managed-skip connect succeeds");
+    let captured = server.await.expect("server joins");
+    assert_eq!(
+        captured.matches("Host:").count(),
+        1,
+        "the managed Host pair is skipped, not duplicated: {captured}"
+    );
+    assert!(
+        !captured.contains("evil.example"),
+        "the operator Host value never reaches the wire: {captured}"
+    );
+    assert!(
+        captured.contains("Authorization: Bearer tok-4"),
+        "the custom pair rides the GET: {captured}"
+    );
+
+    // The ctl refusal: a header value carrying CRLF is a classified
+    // transport error, never request bytes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = listener.accept().await;
+    });
+    let error = SseTransport::connect(
+        "ctl-refusal",
+        &format!("http://127.0.0.1:{}/sse", addr.port()),
+        std::time::Duration::from_secs(10),
+        vec![("X-Smuggle".to_owned(), "a\r\nInjected: y".to_owned())],
+    )
+    .await
+    .expect_err("a control character is refused before the wire");
+    assert!(
+        error.to_string().contains("control character"),
+        "the refusal names the class: {error}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn test_mcp_http_header_vault_reference_sent() {
     // The wiring face resolves references BEFORE the transport sees them:
     // the transport receives plain pairs and every outbound POST carries

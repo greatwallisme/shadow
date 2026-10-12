@@ -69,20 +69,22 @@ pub trait VaultResolver: fmt::Debug + Send + Sync {
 /// goes through `vault`; anything else returns byte-identical. Reference
 /// intent that fails strict parsing, or a reference with no resolver
 /// installed, is a classified failure carrying the reference text — never
-/// a silent inline-literal degradation.
+/// a silent inline-literal degradation. The classification dance itself is
+/// the vault crate's single source ([`shadow_vault::resolve_secret_text`]);
+/// this adapter only bridges the hooks-owned resolver trait.
 pub(crate) fn resolve_secret_value(
     value: &str,
     vault: Option<&Arc<dyn VaultResolver>>,
 ) -> Result<String, String> {
-    if !VaultReference::is_reference_text(value) {
-        return Ok(value.to_owned());
-    }
-    let reference = VaultReference::parse(value.trim())
-        .ok_or_else(|| format!("malformed vault reference `{value}`"))?;
-    let resolver = vault.ok_or_else(|| {
-        format!("vault reference `{reference}` cannot be resolved: no vault resolver installed")
-    })?;
-    resolver.resolve(&reference)
+    let adapter;
+    let resolver = match vault {
+        Some(vault) => {
+            adapter = |reference: &VaultReference| vault.resolve(reference);
+            Some(&adapter as &dyn Fn(&VaultReference) -> Result<String, String>)
+        }
+        None => None,
+    };
+    shadow_vault::resolve_secret_text(value, resolver)
 }
 
 /// The process-facing environment bundle one dispatch carries: the

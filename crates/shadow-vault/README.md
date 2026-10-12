@@ -39,7 +39,7 @@ project deepseek-key 43
 然后让配置引用它，而不是写明文：
 
 ```toml
-[providers.deepseek]
+[provider.deepseek]
 api_key = "vault://project/deepseek-key"
 ```
 
@@ -86,11 +86,14 @@ shadow 自身零输出；值只存在于子进程的环境里。
 - 口令读环境变量 `SHADOW_VAULT_PASSPHRASE`；没设则报分类错误
   （`no passphrase available (set SHADOW_VAULT_PASSPHRASE or rerun in a terminal)`），
   绝不静默降级；
-- `set` 的值从管道 stdin 读一行：
+- `set` 的值从管道 stdin 读一行；
+- `passwd` 轮换时：环境变量只供**旧口令**（解锁用），新口令与确认各从管道 stdin
+  读一行（两个秘密不能共用一个环境变量，否则就是「原地轮换」假成功）：
 
 ```console
 $ printf 'sk-xxxx' | SHADOW_VAULT_PASSPHRASE='库口令' shadow vault set deepseek-key
 $ SHADOW_VAULT_PASSPHRASE='库口令' shadow vault get deepseek-key
+$ printf '新口令\n新口令\n' | SHADOW_VAULT_PASSPHRASE='库口令' shadow vault passwd
 ```
 
 `SHADOW_VAULT_PASSPHRASE` 只为当前命令可见（上例的行内前缀形式），不要写入
@@ -108,15 +111,15 @@ vault://project/<条目名>
 - `vault://x`（缺 scope）、`vault://user/`（空名称）、`xxvault://user/k`（近似前缀）
   都不是引用；以 `vault://` 开头但解析不过的值按「坏引用」分类报错，不会当成普通
   字符串静默使用。
-- 引用出现在安全敏感键（如 `providers.*.api_key`）的项目层是**允许**的——引用不含
+- 引用出现在安全敏感键（如 `provider.*.api_key`）的项目层是**允许**的——引用不含
   秘密本身；内联明文依旧被剥除并记警告。
 
 ## 哪些配置能引用 vault
 
 | 消费点 | 配置位置 | 说明 |
 | --- | --- | --- |
-| provider api_key | `[providers.<n>]` `api_key` | 引用与其他凭据通道（keyring/env）并存 |
-| serve token | `[serve]` `token` | 引用解析失败时启动被拒 |
+| provider api_key | `[provider.<n>]` `api_key` | 引用与其他凭据通道（keyring/env）并存 |
+| serve token | `SHADOW_SERVE_TOKEN` 环境变量 | 值为引用时装配解析，解析失败时启动被拒 |
 | mcp env / headers | `[mcp.servers.<n>]` `env` / `headers` | 派发前逐值解析，失败的服务器跳过并报行 |
 | hooks env / HttpHook headers | `[hooks.<事件>]` `env` / `headers` | 派发前解析；失败按 `failure_policy` 上浮 |
 | ssh 口令 | `[ssh]` `password` | **只接受**引用，明文口令在装载期直接拒绝 |
@@ -131,7 +134,9 @@ header 值。
 - `/vault` 打开面板：锁定态显示解锁入口；解锁后按 `scope 名称 长度` 列出条目，
   值永不显示。
 - 面板内 `Enter` 进入解锁输入（逐键回显为 `*`，口令不进输入行历史/回滚缓冲/会话
-  记录），`l` 立即锁定（清掉进程内的派生钥），`Esc` 关闭面板。
+  记录；大小写与符号键均可输入），输入中 `Esc` 取消输入、再按 `Esc` 或 `Ctrl-C`
+  关闭面板；空输入直接回车等于跳过；`l` 立即锁定（清掉进程内的派生钥）。
+- 两库口令不同时一次输入可能只解开一个库——面板会提示另一库仍在锁定态。
 - 新增和修改回 CLI 做（TUI 不写字）。
 
 ## 解锁生命周期
@@ -141,6 +146,12 @@ header 值。
 - 非 tty 场景（run/serve/CI）无提示，走 `SHADOW_VAULT_PASSPHRASE`。
 - 解锁态只在进程内有效；`/vault lock` 或退出即清。每次 persist 都换随机 nonce，
   口令轮换换盐重派生。
+- 库绑定随**启动时**工作目录定位：会话内 `/cd` 到其他项目不会重挂库（`/reload`
+  复用同一解锁实例），跨项目切换后 `vault://project/...` 仍解析启动项目的库，
+  需要新项目的库时重启会话。
+- 已在启动装配期物化的消费者（如 provider key）持有当时的解析值：会话中途用
+  `vault set` 改值后，`/vault` 重新解锁只刷新库本身，已装配的消费者要**重启会话**
+  才拿到新值（与明文 api_key 改配置不热载同一语义）。
 
 ## 库文件与格式
 

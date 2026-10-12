@@ -9,18 +9,34 @@ use crate::Scope;
 use crate::error::VaultError;
 use crate::format::Header;
 
+/// Sanity bounds on header KDF parameters (the create-time baseline is
+/// 19 MiB / 2 / 1). The header is cleartext and unauthenticated before
+/// derivation, and argon2's own validation caps nothing above (`MAX_M_COST`
+/// is `u32::MAX`): a corrupt or crafted header would otherwise command a
+/// multi-GiB allocation abort or an effectively unbounded iteration count
+/// before the passphrase is even authenticated. These caps leave generous
+/// headroom over any plausible retune while keeping the failure a classified
+/// [`VaultError::Corrupt`].
+const MAX_KDF_M_KIB: u32 = 1_048_576; // 1 GiB
+const MAX_KDF_T: u32 = 64;
+const MAX_KDF_P: u32 = 64;
+
 /// Derives the 256-bit key encryption key from the passphrase with Argon2id
 /// (v0x13) under the header parameters. This is also the single point where
 /// header KDF parameters meet Argon2's domain validation.
 ///
 /// # Errors
 ///
-/// [`VaultError::Kdf`] when the parameters are outside Argon2's domain or
-/// derivation itself fails.
+/// [`VaultError::Corrupt`] when the header parameters exceed the sanity
+/// bounds; [`VaultError::Kdf`] when the parameters are outside Argon2's
+/// domain or derivation itself fails.
 pub(crate) fn derive_kek(
     passphrase: &str,
     header: &Header,
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if header.kdf_m > MAX_KDF_M_KIB || header.kdf_t > MAX_KDF_T || header.kdf_p > MAX_KDF_P {
+        return Err(VaultError::Corrupt("kdf params out of range"));
+    }
     let params = Params::new(header.kdf_m, header.kdf_t, header.kdf_p, Some(32))
         .map_err(|err| VaultError::Kdf(format!("invalid header parameters: {err}")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);

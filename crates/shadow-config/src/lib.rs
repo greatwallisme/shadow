@@ -2010,8 +2010,6 @@ pub struct McpServerEntry {
     pub trusted: bool,
     /// The handshake timeout in seconds; defaults to 10.
     pub connect_timeout_secs: u64,
-    /// Per-server request headers (remote form; REQ-SHADOW-040-MCP).
-    pub headers: BTreeMap<String, String>,
 }
 
 /// The default handshake timeout for one MCP server (contract 161).
@@ -2047,7 +2045,6 @@ pub fn mcp_servers_from_config(config: Option<&Config>) -> Result<Vec<McpServerE
             declaration: resolve_mcp_declaration(name, value)?,
             trusted: resolve_mcp_trusted(name, value)?,
             connect_timeout_secs: resolve_mcp_connect_timeout(name, value)?,
-            headers: resolve_mcp_headers(name, value.as_table().unwrap_or(&toml::Table::new()))?,
         });
     }
     Ok(entries)

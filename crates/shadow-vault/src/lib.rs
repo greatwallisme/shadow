@@ -20,7 +20,7 @@ use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 
 use crate::format::{Header, TAG_LEN};
 
@@ -126,6 +126,39 @@ impl fmt::Display for VaultReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{}/{}", Self::SCHEME, self.scope.label(), self.name)
     }
+}
+
+/// One vault-reference resolver bridge: the closure shape every consumer
+/// face adapts its own resolver trait into.
+pub type SecretResolver<'a> = &'a dyn Fn(&VaultReference) -> Result<String, String>;
+
+/// Resolves one configured value through the vault channel — the consumer
+/// faces' single classification point (config/hooks/lua/mcp/serve/cli all
+/// depend on this crate, so the dance lives here once). A non-reference
+/// value passes through byte-identical; reference intent that fails strict
+/// parsing is a classified malformed failure carrying the raw text, never a
+/// silent inline-literal degradation; a well-formed reference resolves
+/// through `resolver`, and a missing resolver is the classified no-source
+/// failure. Error text carries the reference (a pointer) only, never a
+/// resolved value.
+///
+/// # Errors
+///
+/// Classified messages for malformed reference intent, a missing resolver,
+/// or the resolver's own refusal.
+pub fn resolve_secret_text(
+    value: &str,
+    resolver: Option<SecretResolver<'_>>,
+) -> Result<String, String> {
+    if !VaultReference::is_reference_text(value) {
+        return Ok(value.to_owned());
+    }
+    let reference = VaultReference::parse(value.trim())
+        .ok_or_else(|| format!("malformed vault reference `{value}`"))?;
+    let resolve = resolver.ok_or_else(|| {
+        format!("vault reference `{reference}` cannot be resolved: no vault source installed")
+    })?;
+    resolve(&reference)
 }
 
 /// Metadata for one entry: name and serialized value length.
@@ -410,13 +443,17 @@ fn write_atomically(path: &Path, frame: &[u8]) -> Result<(), VaultError> {
     // Held across the swap section only: the lock's job is torn or
     // interleaved frame writes, not lost-update prevention (whole-file
     // rewrite is last-writer-wins by design).
-    let _lock = flock::DirLock::acquire(dir)?;
+    let lock = flock::DirLock::acquire(dir)?;
     let tmp = dir.join(format!(
         ".{}{}.tmp",
         name.to_string_lossy(),
         std::process::id()
     ));
-    let outcome = write_tmp_file(&tmp, frame).and_then(|()| fs::rename(&tmp, path));
+    let outcome = write_tmp_file(&tmp, frame)
+        .and_then(|()| fs::rename(&tmp, path))
+        // The rename's own durability: without a directory fsync a crash
+        // after the reported success can roll back to the previous frame.
+        .and_then(|()| lock.sync());
     if outcome.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -424,20 +461,28 @@ fn write_atomically(path: &Path, frame: &[u8]) -> Result<(), VaultError> {
 }
 
 fn write_tmp_file(tmp: &Path, frame: &[u8]) -> io::Result<()> {
-    let file = fs::File::create(tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // The 0600 mode rides the creation itself: a post-create chmod would
+    // leave a umask-permissions window between create and chmod.
     #[cfg(unix)]
-    fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))?;
-    let mut file = file;
+    options.mode(0o600);
+    let mut file = options.open(tmp)?;
     file.write_all(frame)?;
     file.sync_all()?;
     Ok(())
 }
 
 fn validate_name(name: &str) -> Result<(), VaultError> {
+    // The scheme prefix is refused outright: an entry literally named
+    // `vault://…` would be unreachable through any reference face (the
+    // reference parser claims that shape first), so allowing it would only
+    // plant a dead entry.
     if name.is_empty()
         || name.len() > NAME_MAX_LEN
         || name.trim() != name
         || name.chars().any(char::is_control)
+        || name.starts_with(VaultReference::SCHEME)
     {
         return Err(VaultError::InvalidName(name.to_owned()));
     }
@@ -447,6 +492,9 @@ fn validate_name(name: &str) -> Result<(), VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("shadow-vault-{tag}-{}", std::process::id()));
@@ -678,5 +726,81 @@ mod tests {
         );
         assert!(VaultReference::is_reference_text("  vault://user/k"));
         assert!(!VaultReference::is_reference_text("xxvault://user/k"));
+    }
+
+    #[test]
+    fn test_vault_oversized_kdf_params_classified_not_aborted() {
+        // A corrupt or crafted header (kdf_m = u32::MAX) must fail
+        // classified at unlock — never a multi-GiB allocation abort.
+        let dir = test_dir("kdfcap");
+        let path = dir.join("vault.enc");
+        let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
+        vault.set("k", "v").expect("set");
+        drop(vault);
+
+        let mut raw = fs::read(&path).expect("read raw frame");
+        // kdf_m spans bytes 13..17 of the frame header.
+        raw[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(dir.join("huge.enc"), &raw).expect("write huge-params case");
+        let mut huge =
+            VaultFile::open(dir.join("huge.enc"), Scope::User).expect("header still decodes");
+        let error = huge.unlock("pass-alpha").expect_err("insane params refuse");
+        assert!(
+            matches!(error, VaultError::Corrupt(_)),
+            "classified as a corrupt frame, not an abort: {error}"
+        );
+    }
+
+    #[test]
+    fn test_vault_scheme_prefixed_entry_name_refused() {
+        // An entry literally named `vault://…` would be unreachable through
+        // every reference face, so `set` refuses it at the name gate.
+        let dir = test_dir("schemename");
+        let path = dir.join("vault.enc");
+        let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
+        assert!(matches!(
+            vault.set("vault://user/kludge", "v"),
+            Err(VaultError::InvalidName(_))
+        ));
+        assert!(
+            VaultReference::parse("vault://user/vault://x").is_none(),
+            "a reference cannot smuggle a scheme-prefixed name either"
+        );
+    }
+
+    #[test]
+    fn test_resolve_secret_text_single_classification_point() {
+        let resolver = |reference: &VaultReference| -> Result<String, String> {
+            match reference.to_string().as_str() {
+                "vault://user/tok" => Ok("resolved".to_owned()),
+                other => Err(format!("no entry {other}")),
+            }
+        };
+        // A non-reference passes through byte-identical, resolver or not.
+        assert_eq!(
+            resolve_secret_text("plain-value", None).expect("passthrough"),
+            "plain-value"
+        );
+        // Malformed reference intent names the raw text.
+        let malformed = resolve_secret_text("vault://bad", Some(&resolver)).expect_err("malformed");
+        assert!(malformed.contains("vault://bad"), "{malformed}");
+        // A missing resolver is the classified no-source failure.
+        let no_source = resolve_secret_text("vault://user/tok", None).expect_err("no source");
+        assert!(
+            no_source.contains("no vault source installed")
+                && no_source.contains("vault://user/tok"),
+            "{no_source}"
+        );
+        // The resolver's refusal passes through; success resolves.
+        let refusal =
+            resolve_secret_text("vault://user/missing", Some(&resolver)).expect_err("refusal");
+        assert!(
+            refusal.contains("no entry vault://user/missing"),
+            "{refusal}"
+        );
+        assert_eq!(
+            resolve_secret_text("vault://user/tok", Some(&resolver)).expect("resolves"),
+            "resolved"
+        );
     }
 }

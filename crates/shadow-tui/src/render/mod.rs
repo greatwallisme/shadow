@@ -1318,6 +1318,9 @@ pub struct VaultPanel {
     pub passphrase: String,
     /// The classified unlock failure line (retryable; `None` clears it).
     pub failure: Option<String>,
+    /// The partial-unlock notice (one store opened, another still locked —
+    /// their passphrases differ): a dim hint row, not a failure.
+    pub partial: Option<String>,
 }
 
 impl VaultPanel {
@@ -1326,6 +1329,7 @@ impl VaultPanel {
         self.unlocking = true;
         self.passphrase.clear();
         self.failure = None;
+        self.partial = None;
     }
 
     /// Cancels the unlock input row.
@@ -1357,6 +1361,12 @@ impl VaultPanel {
         self.failure = Some(message);
     }
 
+    /// Records a partial-unlock notice on the unlocked face (a hint row,
+    /// not a failure — the opened stores keep their rows).
+    pub fn set_partial(&mut self, notice: String) {
+        self.partial = Some(notice);
+    }
+
     /// Applies a successful unlock: entries land, the lock face closes.
     pub fn apply_unlocked(&mut self, entries: Vec<VaultPanelEntry>) {
         self.entries = entries;
@@ -1364,6 +1374,7 @@ impl VaultPanel {
         self.unlocking = false;
         self.passphrase.clear();
         self.failure = None;
+        self.partial = None;
     }
 
     /// Applies a lock: entries leave, the locked face returns.
@@ -1373,21 +1384,27 @@ impl VaultPanel {
         self.unlocking = false;
         self.passphrase.clear();
         self.failure = None;
+        self.partial = None;
     }
 }
 
-/// The `/vault` panel keyboard vocabulary: Esc (or Ctrl-C) closes, Enter
-/// submits the unlock attempt, `l` locks an unlocked store, typing feeds
-/// the masked buffer while the unlock row is open.
+/// The `/vault` panel keyboard vocabulary: Esc cancels the in-flight
+/// unlock input (a second Esc closes), Ctrl-C closes outright, Enter
+/// submits the typed passphrase (or opens the input row when locked), `l`
+/// locks an unlocked store, typing feeds the masked buffer while the
+/// unlock row is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultPanelKey {
-    /// Close the panel.
+    /// Close the panel (Esc outside the unlock input; Ctrl-C anywhere).
     Close,
+    /// Cancel the in-flight unlock input (Esc while typing) — the row
+    /// closes, the panel stays.
+    CancelUnlock,
     /// Submit the typed passphrase (unlock row open only).
     Unlock,
     /// Lock the unlocked store.
     Lock,
-    /// Open the unlock input row (locked, row closed only).
+    /// Open the unlock input row (Enter while locked, row closed only).
     UnlockInput,
     /// A typed character into the masked buffer.
     Char(char),
@@ -1395,9 +1412,13 @@ pub enum VaultPanelKey {
     Backspace,
 }
 
-/// Classifies one event against the open `/vault` panel (pure).
+/// Classifies one event against the open `/vault` panel (pure). While the
+/// unlock row is open (`unlocking`), every printable key — SHIFT-modified
+/// included, `l` included — is passphrase input: a passphrase must accept
+/// the full keyboard, so only Enter/Esc/Backspace/Ctrl-C stay commands
+/// there. Outside the row the panel keeps its small command vocabulary.
 #[must_use]
-pub fn vault_panel_key(event: &crossterm::event::Event) -> Option<VaultPanelKey> {
+pub fn vault_panel_key(event: &crossterm::event::Event, unlocking: bool) -> Option<VaultPanelKey> {
     use crossterm::event::{KeyCode, KeyModifiers};
     let crossterm::event::Event::Key(key) = event else {
         return None;
@@ -1405,15 +1426,28 @@ pub fn vault_panel_key(event: &crossterm::event::Event) -> Option<VaultPanelKey>
     if key.kind != crossterm::event::KeyEventKind::Press {
         return None;
     }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if unlocking {
+        return match key.code {
+            KeyCode::Esc => Some(VaultPanelKey::CancelUnlock),
+            KeyCode::Char('c') if ctrl => Some(VaultPanelKey::Close),
+            KeyCode::Enter => Some(VaultPanelKey::Unlock),
+            KeyCode::Backspace => Some(VaultPanelKey::Backspace),
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::META) =>
+            {
+                Some(VaultPanelKey::Char(ch))
+            }
+            _ => None,
+        };
+    }
     match key.code {
         KeyCode::Esc => Some(VaultPanelKey::Close),
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            Some(VaultPanelKey::Close)
-        }
-        KeyCode::Enter => Some(VaultPanelKey::Unlock),
-        KeyCode::Backspace => Some(VaultPanelKey::Backspace),
+        KeyCode::Char('c') if ctrl => Some(VaultPanelKey::Close),
+        KeyCode::Enter => Some(VaultPanelKey::UnlockInput),
         KeyCode::Char('l') if key.modifiers == KeyModifiers::NONE => Some(VaultPanelKey::Lock),
-        KeyCode::Char(ch) if key.modifiers == KeyModifiers::NONE => Some(VaultPanelKey::Char(ch)),
         _ => None,
     }
 }
@@ -5472,18 +5506,11 @@ impl Renderer {
         );
     }
 
-    /// The `/mcp` panel view (contract 183 revision): the same floating-card
-    /// mode replacement the approval view uses (the 010 card-zone shape — a
-    /// closed rounded box anchored above the activity row) — every
-    /// wired server as a `name · transport · trust · N tools` row, the
-    /// expanded server's tools indented beneath, failed and connecting
-    /// servers surfaced, the cursor row highlighted. Navigation state comes
-    /// from [`McpPanel::rows`] — the single row model navigation walks.
     /// Draws the `/vault` panel overlay (REQ-SHADOW-040-TUI) on the shared
     /// floating-card face: the locked face (prompt + masked input row when
     /// unlocking, the failure line in red) or the entry inventory with the
-    /// status/hint rows. Tail-anchored like `/status` so the close hint
-    /// survives clipping.
+    /// status/hint rows (a partial-unlock notice included). Tail-anchored
+    /// like `/status` so the close hint survives clipping.
     fn draw_vault_panel_overlay(&self, frame: &mut Frame, panel: &VaultPanel, card_zone: Rect) {
         let mut rows: Vec<Line> = Vec::new();
         if panel.locked {
@@ -5513,6 +5540,11 @@ impl Renderer {
                     None,
                 )));
             }
+            if let Some(partial) = &panel.partial {
+                rows.push(Line::from(
+                    self.span(partial.as_str(), Some(self.palette.dim)),
+                ));
+            }
             if panel.unlocking {
                 let masked = "*".repeat(panel.passphrase.chars().count());
                 rows.push(Line::from(self.span(format!("passphrase: {masked}"), None)));
@@ -5537,6 +5569,13 @@ impl Renderer {
         );
     }
 
+    /// The `/mcp` panel view (contract 183 revision): the same floating-card
+    /// mode replacement the approval view uses (the 010 card-zone shape — a
+    /// closed rounded box anchored above the activity row) — every
+    /// wired server as a `name · transport · trust · N tools` row, the
+    /// expanded server's tools indented beneath, failed and connecting
+    /// servers surfaced, the cursor row highlighted. Navigation state comes
+    /// from [`McpPanel::rows`] — the single row model navigation walks.
     fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, card_zone: Rect) {
         let mut rows: Vec<Line> = Vec::new();
         if panel.servers.is_empty() && panel.failed.is_empty() {
@@ -17361,17 +17400,29 @@ mod subagent_identity_038 {
 mod vault_panel_tests {
     use super::*;
 
+    fn panel(locked: bool) -> VaultPanel {
+        VaultPanel {
+            entries: Vec::new(),
+            locked,
+            unlocking: false,
+            passphrase: String::new(),
+            failure: None,
+            partial: None,
+        }
+    }
+
+    fn key_event(
+        code: crossterm::event::KeyCode,
+        modifiers: crossterm::event::KeyModifiers,
+    ) -> crossterm::event::Event {
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
     #[test]
     fn test_vault_command_readonly_card_states() {
         // Unlocked face: three-column entry rows (scope / name / length)
         // plus the status footer; the values never appear anywhere.
-        let mut panel = VaultPanel {
-            entries: Vec::new(),
-            locked: false,
-            unlocking: false,
-            passphrase: String::new(),
-            failure: None,
-        };
+        let mut panel = panel(false);
         panel.apply_unlocked(vec![
             VaultPanelEntry {
                 scope: "user".to_owned(),
@@ -17395,13 +17446,7 @@ mod vault_panel_tests {
 
     #[test]
     fn test_masked_passphrase_input_echo_and_history() {
-        let mut panel = VaultPanel {
-            entries: Vec::new(),
-            locked: true,
-            unlocking: false,
-            passphrase: String::new(),
-            failure: None,
-        };
+        let mut panel = panel(true);
         panel.open_unlock_input();
         for ch in "pass-alpha".chars() {
             panel.push_passphrase_char(ch);
@@ -17420,5 +17465,78 @@ mod vault_panel_tests {
         let taken = panel.take_passphrase();
         assert_eq!(taken.len(), 9);
         assert!(panel.passphrase.is_empty());
+    }
+
+    #[test]
+    fn test_vault_panel_key_full_keyboard_while_unlocking() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // While the unlock row is open the classifier must pass the FULL
+        // keyboard through as passphrase input: SHIFT-modified characters
+        // (uppercase letters and shifted symbols) and the `l` key, which is
+        // the Lock command only OUTSIDE the row. A passphrase can contain
+        // any of these, and swallowing one silently corrupts the attempt.
+        for (code, modifiers, expected) in [
+            (KeyCode::Char('A'), KeyModifiers::SHIFT, 'A'),
+            (KeyCode::Char('!'), KeyModifiers::SHIFT, '!'),
+            (KeyCode::Char('l'), KeyModifiers::NONE, 'l'),
+            (KeyCode::Char('Z'), KeyModifiers::NONE, 'Z'),
+        ] {
+            assert_eq!(
+                vault_panel_key(&key_event(code, modifiers), true),
+                Some(VaultPanelKey::Char(expected)),
+                "{code:?} with {modifiers:?} must reach the passphrase buffer"
+            );
+        }
+        // The command keys while typing: Enter submits, Esc cancels the
+        // ROW (not the panel), Ctrl-C closes outright, Backspace edits.
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Enter, KeyModifiers::NONE), true),
+            Some(VaultPanelKey::Unlock)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Esc, KeyModifiers::NONE), true),
+            Some(VaultPanelKey::CancelUnlock)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Char('c'), KeyModifiers::CONTROL), true),
+            Some(VaultPanelKey::Close)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Backspace, KeyModifiers::NONE), true),
+            Some(VaultPanelKey::Backspace)
+        );
+    }
+
+    #[test]
+    fn test_vault_panel_key_command_vocabulary_when_idle() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // Outside the unlock row the panel keeps its small vocabulary:
+        // Enter opens the input, `l` locks, Esc/Ctrl-C close, and every
+        // other key is ignored (never swallowed into a hidden buffer).
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Enter, KeyModifiers::NONE), false),
+            Some(VaultPanelKey::UnlockInput)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Char('l'), KeyModifiers::NONE), false),
+            Some(VaultPanelKey::Lock)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Esc, KeyModifiers::NONE), false),
+            Some(VaultPanelKey::Close)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Char('c'), KeyModifiers::CONTROL), false),
+            Some(VaultPanelKey::Close)
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Char('x'), KeyModifiers::NONE), false),
+            None
+        );
+        assert_eq!(
+            vault_panel_key(&key_event(KeyCode::Char('L'), KeyModifiers::SHIFT), false),
+            None,
+            "a shifted `L` is not the lock key"
+        );
     }
 }
