@@ -846,6 +846,41 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
     reconstruct_messages_stamped(events).0
 }
 
+/// The `<system-reminder>` body for one asyncrewake completion
+/// (REQ-SHADOW-041): the single formatter for every consumption face —
+/// the resume replay (this module), the idle wake submission and the busy
+/// boundary injection (interactive) — so the model reads byte-identical
+/// text whichever route delivered the completion. The tail is already
+/// redacted and byte-capped at the notice edge; this face only frames it.
+pub(crate) fn hook_rewake_reminder_body(
+    hook: &str,
+    event: &str,
+    outcome: &str,
+    blocking: bool,
+    output: Option<&str>,
+) -> String {
+    let mut body = String::from(shadow_instructions::REMINDER_OPEN);
+    body.push_str("Background hook `");
+    body.push_str(hook);
+    body.push_str("` (");
+    body.push_str(event);
+    body.push_str(") finished: ");
+    body.push_str(outcome);
+    if blocking {
+        body.push_str(" — woke the agent");
+    }
+    body.push('\n');
+    if let Some(output) = output.filter(|tail| !tail.trim().is_empty()) {
+        body.push_str("Output tail:\n");
+        body.push_str(output);
+        if !output.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    body.push_str(shadow_instructions::REMINDER_CLOSE);
+    body
+}
+
 /// [`reconstruct_messages`] with the parallel rollout-seq stamps (contract
 /// 199): the pivot identity a partial compaction carries survives resume
 /// because every rebuilt message knows the seq of the event that produced
@@ -915,6 +950,26 @@ pub(crate) fn reconstruct_messages_stamped(
             kind if let Some(content) = kind.injected_reminder_text() => {
                 state.push_injected_user_deferred(content);
             }
+            // The asyncrewake completion record replays as the same tail
+            // user message face (REQ-SHADOW-041): the live turn's provider
+            // prefix carried the reminder body the host injected or
+            // submitted, so a resume that drops one changes bytes the
+            // provider already saw. The body is DERIVED here — the event
+            // carries structured fields, the formatter is the shared
+            // single source with the live injection faces.
+            EventKind::HookRewake {
+                hook,
+                event,
+                outcome,
+                blocking,
+                output,
+            } => state.push_injected_user_deferred(&hook_rewake_reminder_body(
+                hook,
+                event,
+                outcome,
+                *blocking,
+                output.as_deref(),
+            )),
             EventKind::BashExec {
                 command,
                 output,
@@ -2511,9 +2566,14 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
         .labeled(format!("hooks.{}", entry.event));
     // Contract 013 review fix: the config `mode` key reaches the registry —
     // `async` parks the run in the background task registry (fire-and-
-    // forget), `sync` (default) keeps the awaited dispatch.
+    // forget), `sync` (default) keeps the awaited dispatch, and
+    // `asyncrewake` (REQ-SHADOW-041) additionally arms the completion-notice
+    // channel the host drains at its own boundaries.
     if entry.mode == shadow_config::HookEntryMode::Async {
         spec = spec.mode(shadow_hooks::HookMode::Async);
+    }
+    if entry.mode == shadow_config::HookEntryMode::AsyncRewake {
+        spec = spec.mode(shadow_hooks::HookMode::AsyncRewake);
     }
     if let Some(matcher) = &entry.matcher {
         spec = spec.matching(matcher.clone());
@@ -4442,8 +4502,20 @@ pub async fn run(
     // own counter, not inferred from `events` — a delegation-failing turn's
     // tail can be a child-attributed record whose turn id is a subagent_id,
     // which would misattribute the hook failure to that subagent.
-    let mut exit_reap: Vec<shadow_protocol::Event> = agent
-        .take_pending_hook_failures()
+    // REQ-SHADOW-041: the asyncrewake completions join the same harvest —
+    // EVERY completion (blocking or not) persists as a `hook_rewake` event;
+    // run has no next-turn semantics, so nothing wakes here.
+    let mut exit_kinds: Vec<EventKind> = agent.take_pending_hook_failures();
+    exit_kinds.extend(agent.take_rewake_notices().into_iter().map(|notice| {
+        EventKind::HookRewake {
+            hook: notice.label,
+            event: notice.event.as_str().to_owned(),
+            outcome: notice.outcome,
+            blocking: notice.blocking,
+            output: notice.output_tail,
+        }
+    }));
+    let mut exit_reap: Vec<shadow_protocol::Event> = exit_kinds
         .into_iter()
         .enumerate()
         .map(|(index, kind)| {
@@ -5655,6 +5727,74 @@ mod tests {
         );
     }
 
+    // REQ-SHADOW-041: a persisted hook_rewake completion replays as the
+    // same tail user message face — after the run's last tool message, not
+    // splitting the tool-run adjacency.
+    #[test]
+    fn test_hook_rewake_resume_replays_tail_user_message() {
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                    images: Vec::new(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "call_1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "echo" }),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ToolResult {
+                    notice: None,
+                    call_id: "call_1".to_owned(),
+                    ok: true,
+                    tool_name: Some("bash".to_owned()),
+                    budget_kind: Some("inline".to_owned()),
+                    reference: shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+                    duration_ms: None,
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::HookRewake {
+                    hook: "hooks.user_prompt_submit".to_owned(),
+                    event: "user_prompt_submit".to_owned(),
+                    outcome: "ok".to_owned(),
+                    blocking: true,
+                    output: Some("background detail".to_owned()),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert!(
+            super::well_formed_tool_pairs(&messages),
+            "the completion record must not split the tool-run adjacency: {}",
+            super::unpaired_tool_calls(&messages)
+        );
+        let tail = messages.last().expect("the replay lands a tail message");
+        assert_eq!(
+            tail.role, "user",
+            "the completion replays as a user message"
+        );
+        let body = tail.content.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("Background hook `hooks.user_prompt_submit`")
+                && body.contains("woke the agent")
+                && body.contains("background detail"),
+            "the body is the shared formatter's reminder envelope: {body}"
+        );
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -6260,6 +6400,30 @@ mod tests {
         let hooks = shadow_config::hooks_from_config(Some(&config))
             .expect("session_end resolves — it has a producer now");
         assert_eq!(hooks.len(), 1);
+    }
+
+    // REQ-SHADOW-041: the config third state reaches the registry —
+    // `mode = "asyncrewake"` assembles a HookMode::AsyncRewake spec (the
+    // same bridge the sync/async mapping uses, so the reload face cannot
+    // drift from the boot-built shape).
+    #[test]
+    fn test_asyncrewake_mode_assembly_mapping() {
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"asyncrewake\"\n")
+                    .expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let entries = shadow_config::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].mode, shadow_config::HookEntryMode::AsyncRewake);
+        let spec = super::hook_from_entry(&entries[0]);
+        assert_eq!(
+            spec.mode,
+            shadow_hooks::HookMode::AsyncRewake,
+            "the third state assembles to the runtime rewake mode"
+        );
     }
 
     #[test]

@@ -2880,14 +2880,19 @@ pub const HOOKS_DEFAULT_TIMEOUT_MS: u64 = 5000;
 /// The execution mode of a `[hooks.<event>]` hook (contract 013 review
 /// fix: the config surface can now express the background face — `sync`
 /// (default) blocks the dispatching flow, `async` runs fire-and-forget in
-/// the background task registry; `asyncrewake` stays a programmatic 085
-/// face and is deliberately not config-expressible).
+/// the background task registry; `asyncrewake` (REQ-SHADOW-041) additionally
+/// asks the host to wake the agent on a blocking completion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEntryMode {
     /// The default: the dispatch awaits the run (within its timeout).
     Sync,
     /// Fire-and-forget: the run parks in the background task registry.
     Async,
+    /// Background like [`HookEntryMode::Async`], plus a drainable completion
+    /// notice the host consumes (REQ-SHADOW-041): every completion is
+    /// observable, a blocking one (exit 2 / `decision=blocked`) wakes the
+    /// agent.
+    AsyncRewake,
 }
 
 impl HookEntryMode {
@@ -2897,6 +2902,7 @@ impl HookEntryMode {
         match self {
             Self::Sync => "sync",
             Self::Async => "async",
+            Self::AsyncRewake => "asyncrewake",
         }
     }
 }
@@ -3341,7 +3347,10 @@ fn resolve_hook_mode(event: &str, table: &toml::Table) -> Result<HookEntryMode, 
         None => Ok(HookEntryMode::Sync),
         Some(toml::Value::String(mode)) if mode == "sync" => Ok(HookEntryMode::Sync),
         Some(toml::Value::String(mode)) if mode == "async" => Ok(HookEntryMode::Async),
-        Some(other) => Err(format!("{key} must be `sync` or `async`, got `{other}`")),
+        Some(toml::Value::String(mode)) if mode == "asyncrewake" => Ok(HookEntryMode::AsyncRewake),
+        Some(other) => Err(format!(
+            "{key} must be `sync`, `async` or `asyncrewake`, got `{other}`"
+        )),
     }
 }
 
@@ -3782,12 +3791,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_hook_mode_asyncrewake_expressible() {
+        // REQ-SHADOW-041: the third execution state is config-expressible —
+        // `mode = "asyncrewake"` resolves to the AsyncRewake entry mode, the
+        // same lowercase discipline as `sync` / `async`.
+        let table: Table =
+            toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"asyncrewake\"\n")
+                .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].mode, super::HookEntryMode::AsyncRewake);
+    }
+
+    #[test]
+    fn test_hook_mode_rejects_camelcase_spelling() {
+        // REQ-SHADOW-041: the vocabulary is the three lowercase words — a
+        // camelCase hybrid is a classified error that names the key and the
+        // full legal set, never a silent fold onto `async`.
+        let table: Table =
+            toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"asyncRewake\"\n")
+                .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let error = super::hooks_from_config(Some(&config)).expect_err("camelCase rejected");
+        assert!(
+            error.contains("`sync`, `async` or `asyncrewake`") && error.contains("hooks.stop.mode"),
+            "the classified error names the key and all three spellings: {error}"
+        );
+    }
+
+    #[test]
     fn test_hook_config_mode_async_resolves() {
         // Contract 013 review fix: the config surface can express the
         // background face — `mode = "async"` resolves to the Async entry
         // mode (the pre-fix shape always built Sync, so a background hook
         // was unconfigurable), `sync` resolves explicitly, and an unknown
-        // spelling is a classified error naming the two.
+        // spelling is a classified error naming the set.
         let table: Table = toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"async\"\n")
             .expect("parses");
         let config = loader_with(BTreeMap::new())
@@ -3816,7 +3861,7 @@ pub(crate) mod tests {
             .expect("loads");
         let error = super::hooks_from_config(Some(&config)).expect_err("unknown mode rejected");
         assert!(
-            error.contains("`sync` or `async`") && error.contains("hooks.stop.mode"),
+            error.contains("`sync`, `async` or `asyncrewake`") && error.contains("hooks.stop.mode"),
             "the classified error names the key and the spellings: {error}"
         );
     }

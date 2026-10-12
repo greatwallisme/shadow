@@ -237,6 +237,91 @@ pub(crate) fn push_rewake_record(store: &Mutex<Vec<RewakeRecord>>, record: Rewak
     }
 }
 
+/// One drained asyncrewake completion notice (REQ-SHADOW-041): the
+/// host-consumable face of a background completion. The v1 [`Rewakes`]
+/// snapshot stays a passive observation store; the notice queue is the
+/// active take-away channel the host drains at turn boundaries (wake the
+/// agent on a blocking arm, persist every completion as a `hook_rewake`
+/// event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRewakeNotice {
+    /// The operator-facing hook label.
+    pub label: String,
+    /// The lifecycle event the hook was attached to.
+    pub event: HookEvent,
+    /// The classified completion (`ok` / `failed: …` / `timeout after …` —
+    /// the v1 rewake-record outcome shape, byte-for-byte).
+    pub outcome: String,
+    /// Whether this completion must wake the agent (the single-source
+    /// predicate, [`is_blocking_completion`]).
+    pub blocking: bool,
+    /// Byte-capped redacted stdout+stderr tail; `None` = no output.
+    pub output_tail: Option<String>,
+}
+
+/// The cap on the runner-owned notice queue: past it the oldest notice
+/// drops (the same bounded-trail discipline as [`REWAKE_RECORD_CAP`]).
+pub const REWAKE_NOTICE_CAP: usize = 256;
+
+/// The byte cap on a notice's merged stdout+stderr tail (the same byte-tail
+/// discipline as the LuaRunReport terminal output; a smaller budget — this
+/// tail feeds a wake reminder inside a model turn, not a result card).
+pub const REWAKE_OUTPUT_TAIL_CAP_BYTES: usize = 4 * 1024;
+
+/// The single source for "this asyncrewake completion must wake the agent"
+/// (REQ-SHADOW-041): exit code 2 — the blocking spelling — or a stdout
+/// announcement whose decision is `blocked`/`block`, parsed by the SAME
+/// strict announcement parser the sync face uses. The event's own decision
+/// matrix does not gate the notice: the hook author expressed "the model
+/// must know" explicitly, and the notice only reports that intent (the
+/// in-loop veto vocabulary stays governed by [`allowed_decisions`]).
+pub(crate) fn is_blocking_completion(exit_code: Option<i32>, stdout: &str) -> bool {
+    exit_code == Some(2)
+        || parse_announcement(stdout).is_some_and(|announcement| {
+            matches!(announcement.decision.as_deref(), Some("blocked" | "block"))
+        })
+}
+
+/// Appends `notice` to the runner-owned queue, dropping the oldest entries
+/// past [`REWAKE_NOTICE_CAP`].
+fn push_rewake_notice(store: &Mutex<Vec<HookRewakeNotice>>, notice: HookRewakeNotice) {
+    if let Ok(mut notices) = store.lock() {
+        if notices.len() >= REWAKE_NOTICE_CAP {
+            let overflow = notices.len() + 1 - REWAKE_NOTICE_CAP;
+            notices.drain(..overflow);
+        }
+        notices.push(notice);
+    }
+}
+
+/// Merges stdout+stderr into the byte-capped redacted notice tail
+/// (REQ-SHADOW-041): the TAIL of the merged output survives the cap (the
+/// freshest bytes are the signal), the cut lands on a char boundary (a
+/// split code point would corrupt every downstream renderer), and the
+/// whole tail passes the protocol value-level wash before it can reach
+/// any event or render face. `None` when the hook produced no output.
+pub(crate) fn rewake_output_tail(stdout: &str, stderr: &str) -> Option<String> {
+    if stdout.is_empty() && stderr.is_empty() {
+        return None;
+    }
+    let mut merged = String::with_capacity(stdout.len() + stderr.len() + 1);
+    merged.push_str(stdout);
+    if !stdout.is_empty() && !stderr.is_empty() {
+        merged.push('\n');
+    }
+    merged.push_str(stderr);
+    let tail = if merged.len() > REWAKE_OUTPUT_TAIL_CAP_BYTES {
+        let mut start = merged.len() - REWAKE_OUTPUT_TAIL_CAP_BYTES;
+        while !merged.is_char_boundary(start) {
+            start += 1;
+        }
+        merged[start..].to_owned()
+    } else {
+        merged
+    };
+    Some(shadow_protocol::sanitize_text(&tail))
+}
+
 impl Rewakes {
     /// Creates an empty shared store.
     #[must_use]
@@ -332,6 +417,17 @@ pub struct HookRunner {
     /// process exit and an in-flight one is cancelled LOUDLY (a
     /// `cancelled` failure record) instead of silently dying.
     in_flight: Arc<std::sync::Mutex<Vec<InFlightHook>>>,
+    /// The runner-owned asyncrewake completion notices (REQ-SHADOW-041):
+    /// one entry per completed `asyncrewake` dispatch, drained by the host
+    /// at turn boundaries. Bounded past [`REWAKE_NOTICE_CAP`] (drop-oldest),
+    /// take-away semantics — a notice is consumed exactly once.
+    rewake_notices: Arc<std::sync::Mutex<Vec<HookRewakeNotice>>>,
+    /// The wake source for the notice queue (REQ-SHADOW-041): one
+    /// `notify_one` per enqueued notice, so an IDLE host learns a
+    /// completion landed instead of polling. Payload-free on purpose —
+    /// the queue drain is authoritative (a wake with an empty queue is a
+    /// spurious tick, drained for nothing).
+    rewake_notify: Arc<tokio::sync::Notify>,
 }
 
 /// One in-flight background hook dispatch (contract 184 F4 revision).
@@ -364,7 +460,29 @@ impl HookRunner {
             agent_runner: None,
             vault: None,
             in_flight: Arc::new(std::sync::Mutex::new(Vec::new())),
+            rewake_notices: Arc::new(std::sync::Mutex::new(Vec::new())),
+            rewake_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// The wake-source handle for the notice queue (REQ-SHADOW-041): the
+    /// host awaits `notified()` in its own select loop; the drain face
+    /// (`take_rewake_notices`) stays the single authority over WHAT
+    /// arrived.
+    #[must_use]
+    pub fn rewake_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.rewake_notify)
+    }
+
+    /// Drains the asyncrewake completion notices (REQ-SHADOW-041):
+    /// take-away semantics — a notice is consumed exactly once by whichever
+    /// face drains first, and a second drain returns an empty vector.
+    #[must_use]
+    pub fn take_rewake_notices(&self) -> Vec<HookRewakeNotice> {
+        self.rewake_notices
+            .lock()
+            .map(|mut notices| std::mem::take(&mut *notices))
+            .unwrap_or_default()
     }
 
     /// Installs an injectable environment source (hermetic tests).
@@ -558,10 +676,12 @@ impl HookRunner {
         // failure-carrying face keeps the most recent signals; a long-lived
         // serve session no longer grows the registry one entry per dispatch.
         let label = execution_label_of(hook);
+        let notices = Arc::clone(&self.rewake_notices);
+        let notices_notify = Arc::clone(&self.rewake_notify);
         let done: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         if let Ok(mut flights) = self.in_flight.lock() {
             flights.push(InFlightHook {
-                label,
+                label: label.clone(),
                 event,
                 done: Arc::clone(&done),
             });
@@ -571,24 +691,39 @@ impl HookRunner {
             }
         }
         tokio::spawn(async move {
-            let outcome = match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
-                Ok(Ok(())) => "ok".to_owned(),
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        matcher = matcher.as_deref().unwrap_or(""),
-                        "async hook failed: {error}"
-                    );
-                    format!("failed: {error}")
-                }
-                Err(_elapsed) => {
-                    let detail = format!("timeout after {} ms", task.timeout.as_millis());
-                    tracing::warn!(
-                        matcher = matcher.as_deref().unwrap_or(""),
-                        "async hook {detail}"
-                    );
-                    detail
-                }
-            };
+            let (outcome, blocking, output_tail) =
+                match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
+                    Ok(Ok((exit_code, stdout, stderr))) => {
+                        // The v1 outcome shape is byte-for-byte unchanged:
+                        // `ok` / `failed: <exit_failure_message>` — the
+                        // blocking judgment (REQ-SHADOW-041) is a SEPARATE
+                        // fact computed from the raw triple, never a
+                        // rewording of the outcome.
+                        let outcome = if exit_code == Some(0) {
+                            "ok".to_owned()
+                        } else {
+                            format!("failed: {}", exit_failure_message(exit_code, &stderr))
+                        };
+                        let blocking = is_blocking_completion(exit_code, &stdout);
+                        let output_tail = rewake_output_tail(&stdout, &stderr);
+                        (outcome, blocking, output_tail)
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            matcher = matcher.as_deref().unwrap_or(""),
+                            "async hook failed: {error}"
+                        );
+                        (format!("failed: {error}"), false, None)
+                    }
+                    Err(_elapsed) => {
+                        let detail = format!("timeout after {} ms", task.timeout.as_millis());
+                        tracing::warn!(
+                            matcher = matcher.as_deref().unwrap_or(""),
+                            "async hook {detail}"
+                        );
+                        (detail, false, None)
+                    }
+                };
             if let Ok(mut slot) = done.lock() {
                 *slot = Some(outcome.clone());
             }
@@ -611,9 +746,26 @@ impl HookRunner {
                     RewakeRecord {
                         event,
                         matcher,
-                        outcome,
+                        outcome: outcome.clone(),
                     },
                 );
+                // REQ-SHADOW-041: the take-away notice joins the passive
+                // record — only `asyncrewake` dispatches enqueue (plain
+                // async stays invisible fire-and-forget), and the host
+                // drains the queue at its own boundaries.
+                push_rewake_notice(
+                    &notices,
+                    HookRewakeNotice {
+                        label,
+                        event,
+                        outcome,
+                        blocking,
+                        output_tail,
+                    },
+                );
+                // One wake per enqueued notice: an idle host learns a
+                // completion landed (the drain face takes all of them).
+                notices_notify.notify_one();
             }
         });
     }
@@ -1312,14 +1464,18 @@ struct AsyncTask {
 }
 
 impl AsyncTask {
-    /// Runs the hook body once in the background.
-    ///
-    /// The outcome classification consumes the SAME single source as the sync
-    /// `interpret` path ([`exit_failure_message`], contract 088): a missing
-    /// exit code means the hook died to a signal, which is a failure — the
-    /// rewake record carries `failed:` with the signal-death wording, never a
-    /// misleading `ok`.
-    async fn run(&self, env: &dyn EnvSource) -> Result<(), HookError> {
+    /// Runs the hook body once in the background, returning the raw
+    /// `(exit_code, stdout, stderr)` triple on transport success. The
+    /// outcome classification stays at the completion site — it consumes the
+    /// SAME single source as the sync `interpret` path
+    /// ([`exit_failure_message`], contract 088): a missing exit code means
+    /// the hook died to a signal, which is a failure — the rewake record
+    /// carries `failed:` with the signal-death wording, never a misleading
+    /// `ok`. The raw triple (not a pre-classified verdict) is what the
+    /// blocking predicate needs (REQ-SHADOW-041): exit code 2 and the
+    /// stdout announcement live here, and only the completion site may
+    /// mint a notice from them.
+    async fn run(&self, env: &dyn EnvSource) -> Result<(Option<i32>, String, String), HookError> {
         let context = HookContext {
             tool_name: self.tool_name.clone(),
             tool_input: self.tool_input.clone(),
@@ -1331,7 +1487,7 @@ impl AsyncTask {
             added_dir: self.added_dir.clone(),
             dirs: self.dirs.clone(),
         };
-        let (exit_code, _stdout, stderr) = run_command_kind(
+        let (exit_code, stdout, stderr) = run_command_kind(
             &self.command_kind,
             self.hook_event,
             &context,
@@ -1345,11 +1501,6 @@ impl AsyncTask {
             self.agent_runner.as_deref(),
         )
         .await?;
-        match exit_code {
-            Some(0) => Ok(()),
-            None | Some(_) => Err(HookError::CommandSpawn(exit_failure_message(
-                exit_code, &stderr,
-            ))),
-        }
+        Ok((exit_code, stdout, stderr))
     }
 }

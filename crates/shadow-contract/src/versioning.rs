@@ -655,6 +655,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event field only — header identity, no data migration",
     )
     .expect("shipped session v29 migration registers");
+    // REQ-SHADOW-041 (the asyncrewake completion record): the `hook_rewake`
+    // event kind joins the vocabulary — the background-completion record the
+    // host drains to observe every `asyncrewake` hook and to wake the agent
+    // on the blocking arm. NEW vocabulary on EVENT lines only, header
+    // identity, no data migration (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 30,
+            surface: Surface::Session,
+            description: "asyncrewake completion: hook_rewake kind".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v30 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

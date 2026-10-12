@@ -743,6 +743,27 @@ pub enum EventKind {
         /// submitted prompt.
         content: String,
     },
+    /// A background `asyncrewake` hook completed (REQ-SHADOW-041): the
+    /// completion fact is always observable — session JSONL, TUI activity
+    /// line, audit projection and the transport passthrough alike — while
+    /// only a BLOCKING completion (exit code 2 or a `decision=blocked`
+    /// announcement, the single-source predicate in shadow-hooks) asks the
+    /// host to wake the agent. `output` carries the byte-capped redacted
+    /// stdout+stderr tail produced before the event was minted.
+    HookRewake {
+        /// The operator-facing hook label (`hooks.<event>` for a
+        /// config-assembled hook, the event name otherwise).
+        hook: String,
+        /// The lifecycle event the hook was attached to.
+        event: String,
+        /// The classified completion (`"ok"`, `"failed: …"`,
+        /// `"timeout after …"` — the v1 rewake-record outcome shape).
+        outcome: String,
+        /// Whether this completion woke the agent (the blocking arm).
+        blocking: bool,
+        /// Byte-capped redacted stdout+stderr tail; `None` = no output.
+        output: Option<String>,
+    },
     /// A subagent's terminal usage rollup (contract 187): the four token
     /// counts summed over the child's request rounds plus the turn count and
     /// wall-clock duration. Emitted once, right before the child's
@@ -997,6 +1018,7 @@ impl EventKind {
             Self::LuaRunReport { .. } => "lua_run_report",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
+            Self::HookRewake { .. } => "hook_rewake",
             Self::SubagentUsage { .. } => "subagent_usage",
             Self::SubagentCacheGuard { .. } => "subagent_cache_guard",
             Self::CacheBreakAlert { .. } => "cache_break_alert",
@@ -1099,6 +1121,14 @@ impl EventKind {
             // 184 F6 revision): the event only appears when a prompt-form
             // hook produced non-empty stdout.
             Self::HookContextInjected { .. } => 10,
+            // An asyncrewake completion record is v30 vocabulary
+            // (REQ-SHADOW-041): the kind appears only when a background
+            // `asyncrewake` hook finished and the host drained the notice.
+            // Writing into a pre-v30 header file OMITS the line (the
+            // established downgrade discipline — a bounded observability
+            // loss) instead of emitting a shape an older reader would
+            // reject.
+            Self::HookRewake { .. } => 30,
             // Subagent observability records are v11+ vocabulary (contract
             // 187): the cache guard only appears when a prefix fingerprint
             // drifted (v11). The usage rollup appears once per completed
@@ -1392,6 +1422,13 @@ impl EventKind {
                 // outside the permission gate and the sandbox: which hook
                 // failed and why is audit-relevant (contract 184 F4).
                 | Self::HookFailed { .. }
+                // An asyncrewake completion record is the same class of
+                // operator-facing execution fact (REQ-SHADOW-041): which
+                // background hook finished, with what classified outcome,
+                // and whether it woke the agent are audit-relevant. The
+                // output tail is redacted at the export edge, never
+                // dropped here.
+                | Self::HookRewake { .. }
                 // Hook-provided additional context is harness-injected
                 // conversation content the model actually receives: the same
                 // audit face as the lazy/todo/recall injection channel
@@ -3203,17 +3240,23 @@ mod tests {
         // 216 to 21 (the `stream_retried` mid-stream retry face) and
         // contract 219 to 22 (the `tool_call_started` per-call start face)
         // and contract 217 to 23 (the `skill_activated` / `skill_tool_denied`
-        // activation-boundary faces).
+        // activation-boundary faces) and REQ-SHADOW-036 to 29 (the additive
+        // `tool_result` `notice` field) and REQ-SHADOW-041 to 30 (the
+        // `hook_rewake` asyncrewake completion kind).
         // Whole-block
         // kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 29);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 30);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
         assert_eq!(crate::SESSION_VERSION_TOOL_RESULT_NOTICE, 29);
+        // The asyncrewake completion constant names the vintage that
+        // introduced the `hook_rewake` kind (REQ-SHADOW-041) and must never
+        // drift from this bump.
+        assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -3461,6 +3504,72 @@ mod tests {
         };
         assert!(started.is_audit_event(), "DreamStarted is audited");
         assert!(finished.is_audit_event(), "DreamFinished is audited");
+    }
+
+    // REQ-SHADOW-041: the asyncrewake completion record is v30 vocabulary,
+    // audit-in, and roundtrips through serde snake_case tagging. The
+    // projection-arm agreement is asserted on the shadow-audit side (audit
+    // depends on protocol, never the reverse).
+    #[test]
+    fn test_hook_rewake_event_version_gate() {
+        let blocking = EventKind::HookRewake {
+            hook: "hooks.session_start".to_owned(),
+            event: "session_start".to_owned(),
+            outcome: "failed: exit 2".to_owned(),
+            blocking: true,
+            output: Some("background failure detail".to_owned()),
+        };
+        assert_eq!(blocking.min_session_version(), 30);
+        assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 30);
+        assert_eq!(blocking.type_name(), "hook_rewake");
+        assert!(blocking.is_audit_event());
+        // A silent (non-blocking) completion is the same vocabulary — the
+        // blocking bit only decides whether the HOST wakes the agent.
+        let silent = EventKind::HookRewake {
+            hook: "hooks.post_tool_use".to_owned(),
+            event: "post_tool_use".to_owned(),
+            outcome: "ok".to_owned(),
+            blocking: false,
+            output: None,
+        };
+        assert_eq!(silent.min_session_version(), 30);
+        assert!(silent.is_audit_event());
+    }
+
+    #[test]
+    fn test_hook_rewake_event_wire_roundtrip() {
+        // Both field shapes roundtrip: the fully-populated record and the
+        // output-less one (the wire omits nothing — `output` is a plain
+        // Option serialized as null when absent).
+        for kind in [
+            EventKind::HookRewake {
+                hook: "hooks.pre_tool_use".to_owned(),
+                event: "pre_tool_use".to_owned(),
+                outcome: "ok".to_owned(),
+                blocking: true,
+                output: Some("decision=blocked".to_owned()),
+            },
+            EventKind::HookRewake {
+                hook: "hooks.post_tool_use".to_owned(),
+                event: "post_tool_use".to_owned(),
+                outcome: "timeout after 30s".to_owned(),
+                blocking: false,
+                output: None,
+            },
+        ] {
+            let event = Event {
+                seq: 7,
+                ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+                turn_id: "turn-1".to_owned(),
+                kind,
+                origin: None,
+            };
+            let line = serde_json::to_string(&event).expect("serializes");
+            assert!(line.contains("\"hook_rewake\""), "{line}");
+            let back: Event = serde_json::from_str(&line).expect("roundtrips");
+            assert_eq!(back, event);
+        }
     }
 
     #[test]

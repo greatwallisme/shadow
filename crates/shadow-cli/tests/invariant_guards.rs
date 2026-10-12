@@ -1990,10 +1990,12 @@ fn guard_parent_attributed_envelopes_use_loop_turn_id() {
     // zero means the write path vanished; an uncounted site appearing means
     // a new face joined — extend the expected set, never widen the pattern).
     // rpc: the reap batch + the parked-recall consumption. run: the recall
-    // injection + the exit reap batch (the 3381-region site lives in the
-    // test module). interactive: the exit reap batch + the parked-recall
-    // consumption.
-    let expected: &[(&str, usize)] = &[("rpc.rs", 2), ("run.rs", 2), ("interactive.rs", 2)];
+    // injection + the exit reap batch — the batch map already covers the
+    // asyncrewake completions (REQ-SHADOW-041: they join the SAME harvest
+    // kinds list; the 3381-region site lives in the test module).
+    // interactive: the exit reap batch + the parked-recall consumption +
+    // the rewake event minting (log_rewake_events, REQ-SHADOW-041).
+    let expected: &[(&str, usize)] = &[("rpc.rs", 2), ("run.rs", 2), ("interactive.rs", 3)];
     for (file, expected_count) in expected {
         let source = cli_source(file);
         let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);

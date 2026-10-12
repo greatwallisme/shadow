@@ -96,6 +96,74 @@ fn poll_marker(marker: &Path, want_lines: usize) -> String {
 }
 
 #[test]
+fn test_run_exit_harvest_persists_rewake_events() {
+    // REQ-SHADOW-041: a headless run persists EVERY completed asyncrewake
+    // hook as a `hook_rewake` event at the exit harvest — blocking or not —
+    // and wakes nothing (run has no next-turn semantics). The sync `stop`
+    // hook parks the flow for 2s at turn end (the awaited stop anchor), so
+    // the instant `user_prompt_submit` asyncrewake hook — spawned at
+    // submit — is deterministically complete by harvest time. (Measured
+    // anchors: session_start does NOT gate the run-mode flow — 89ms total
+    // with a sleep-2 sync hook; stop does — 2090ms.) The
+    // `decision=blocked` announcement exercises the blocking arm end to
+    // end.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".shadow")).expect("shadow dir");
+    std::fs::write(
+        dir.join(".shadow/shadow.toml"),
+        "[hooks.user_prompt_submit]\ncommand = \"echo '{\\\"decision\\\":\\\"blocked\\\",\\\"reason\\\":\\\"harvest\\\"}'\"\nmode = \"asyncrewake\"\ntimeout_ms = 30000\n\n[hooks.stop]\ncommand = \"sleep 2\"\ntimeout_ms = 30000\n",
+    )
+    .expect("writes global layer");
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(
+        output.status.success(),
+        "the fixture run succeeds: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("the json report parses");
+    let session_id = report
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("the report carries the session id");
+    let session_path = dir
+        .join(".shadow/sessions")
+        .join(format!("{session_id}.jsonl"));
+    let mut recorded = String::new();
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&session_path)
+            && text.contains("\"hook_rewake\"")
+        {
+            recorded = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        recorded.contains("\"hook_rewake\""),
+        "the completion persists as a hook_rewake event: {}",
+        std::fs::read_to_string(&session_path).unwrap_or_default()
+    );
+    let rewake_line = recorded
+        .lines()
+        .find(|line| line.contains("\"hook_rewake\""))
+        .expect("the rewake line");
+    assert!(
+        rewake_line.contains("\"blocking\":true"),
+        "the blocked announcement wakes: {rewake_line}"
+    );
+    assert!(
+        rewake_line.contains("\"outcome\":\"ok\""),
+        "exit 0 keeps the v1 outcome shape: {rewake_line}"
+    );
+}
+
+#[test]
 fn test_session_end_fires_on_headless_run_exit() {
     // Contract 229: the host-produced session_end hook fires once when the
     // headless run's session closes cleanly — even on the fixture face

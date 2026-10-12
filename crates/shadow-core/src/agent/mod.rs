@@ -8836,6 +8836,56 @@ mod tests {
 
     // ---- contract 229: the event faces + the continuation loop ----------
 
+    // REQ-SHADOW-041: the loop delegates the notice drain to the runner —
+    // take-away semantics through the agent face; the turn path itself
+    // stays unaware of background completions (contract 085).
+    #[tokio::test]
+    async fn test_agent_loop_takes_rewake_notices_from_runner() {
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PostToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("echo done")),
+            )
+            .mode(shadow_hooks::HookMode::AsyncRewake),
+        ));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        let hook_context = shadow_hooks::HookContext {
+            cwd: std::env::temp_dir(),
+            ..shadow_hooks::HookContext::default()
+        };
+        agent
+            .fire_host_event(shadow_hooks::HookEvent::PostToolUse, hook_context)
+            .await
+            .expect("fires");
+        let mut notices = Vec::new();
+        for _ in 0..50 {
+            notices = agent.take_rewake_notices();
+            if !notices.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice through the agent face: {notices:?}"
+        );
+        assert_eq!(notices[0].outcome, "ok");
+        assert!(!notices[0].blocking, "a plain ok never blocks");
+        assert!(
+            agent.take_rewake_notices().is_empty(),
+            "the drain is take-away"
+        );
+    }
+
     /// Polls for a background hook's marker file (contract 229): the
     /// background faces spawn their hook run — the test polls instead of
     /// racing the scheduler, the same discipline the 184 F4 tests use.
@@ -13399,8 +13449,9 @@ mod tests {
         // file_change_notice kind at v26 / contract 225, and the
         // lua_run_report kind at v27 / contract 227, and the
         // workspace_dirs_changed kind at v28 / contract 232, and the
-        // tool_result notice field at v29 / REQ-SHADOW-036).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 29);
+        // tool_result notice field at v29 / REQ-SHADOW-036, and the
+        // hook_rewake completion kind at v30 / REQ-SHADOW-041).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 30);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -13571,9 +13622,10 @@ mod tests {
         // at v11 / contract 187, and the lsp diagnostics notice fields at
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219, and the
-        // tool_result notice field at v29 / REQ-SHADOW-036). The kind
+        // tool_result notice field at v29 / REQ-SHADOW-036, and the
+        // hook_rewake completion kind at v30 / REQ-SHADOW-041). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 29);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 30);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

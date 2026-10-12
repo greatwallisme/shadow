@@ -607,14 +607,16 @@ fn test_sensitive_keys_cached_once() {
     assert!(!out.contains("sk2"), "{out}");
     assert_eq!(out.matches(shadow_protocol::REDACTED).count(), 2, "{out}");
 
-    // Structural guard: the production source routes key-table construction
-    // through a OnceLock and keeps the SENSITIVE_KEYS single source.
+    // Structural guard: the production source (REQ-SHADOW-041 moved the
+    // value scrub beside the key LIST, into shadow-protocol's redact
+    // module) routes key-table construction through a OnceLock and keeps
+    // the SENSITIVE_KEYS single source.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(std::path::Path::parent)
         .expect("workspace root");
-    let source = std::fs::read_to_string(root.join("crates/shadow-audit/src/lib.rs"))
-        .expect("audit source readable");
+    let source = std::fs::read_to_string(root.join("crates/shadow-protocol/src/redact.rs"))
+        .expect("protocol redact source readable");
     let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
     assert!(
         non_test.contains("OnceLock"),
@@ -1138,6 +1140,18 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
             WitnessExpect::Redacted,
         ),
         (
+            "HookRewake",
+            EventKind::HookRewake {
+                hook: "hooks.post_tool_use".to_owned(),
+                event: "post_tool_use".to_owned(),
+                outcome: "failed: exit 2 api_key=sk-hr000".to_owned(),
+                blocking: true,
+                output: Some("child stdout api_key=sk-hr001".to_owned()),
+            },
+            "sk-hr000",
+            WitnessExpect::Redacted,
+        ),
+        (
             "HookContextInjected",
             EventKind::HookContextInjected {
                 hook: "hooks.h".to_owned(),
@@ -1403,6 +1417,62 @@ fn test_projection_family_summaries_nonempty_and_witnessed() {
             WitnessExpect::NonEmptyOnly => {}
         }
     }
+}
+
+// REQ-SHADOW-041: the asyncrewake completion family projects one record per
+// event — the blocking arm names the wake fact, the silent arm does not,
+// and the output tail (conversation-adjacent child output) never enters the
+// summary line in either arm.
+#[test]
+fn test_audit_hook_rewake_family_projected() {
+    let blocking = project(&event(
+        1,
+        EventKind::HookRewake {
+            hook: "hooks.session_start".to_owned(),
+            event: "session_start".to_owned(),
+            outcome: "failed: exit 2".to_owned(),
+            blocking: true,
+            output: Some("child stdout api_key=sk-hr010".to_owned()),
+        },
+    ))
+    .unwrap_or_else(|| panic!("hook_rewake must project to a record"));
+    assert!(
+        blocking.summary.contains("hook_rewake hooks.session_start"),
+        "{}",
+        blocking.summary
+    );
+    assert!(
+        blocking.summary.contains("failed: exit 2"),
+        "{}",
+        blocking.summary
+    );
+    assert!(
+        blocking.summary.contains("woke the agent"),
+        "{}",
+        blocking.summary
+    );
+    assert!(
+        !blocking.summary.contains("sk-hr010"),
+        "the output tail must not enter the summary: {}",
+        blocking.summary
+    );
+    let silent = project(&event(
+        2,
+        EventKind::HookRewake {
+            hook: "hooks.post_tool_use".to_owned(),
+            event: "post_tool_use".to_owned(),
+            outcome: "ok".to_owned(),
+            blocking: false,
+            output: Some("child stdout api_key=sk-hr011".to_owned()),
+        },
+    ))
+    .unwrap_or_else(|| panic!("hook_rewake must project to a record"));
+    assert!(silent.summary.contains("ok"), "{}", silent.summary);
+    assert!(
+        !silent.summary.contains("woke the agent") && !silent.summary.contains("sk-hr011"),
+        "the silent arm names no wake fact and no output: {}",
+        silent.summary
+    );
 }
 
 #[test]

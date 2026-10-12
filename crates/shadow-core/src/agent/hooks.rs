@@ -275,6 +275,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // record (contract 184 F6 revision): it is PRODUCED by the prompt
         // face, never a dispatch trigger of its own.
         | EventKind::HookContextInjected { .. }
+        // An asyncrewake completion record is the drainable OUTCOME of a
+        // background hook (REQ-SHADOW-041): the host consumes it at the
+        // turn boundary (wake / persist), and it must never re-enter hook
+        // dispatch — a completion record dispatching hooks would recurse.
+        | EventKind::HookRewake { .. }
         // Subagent observability records (contract 187) are summary/warning
         // bookkeeping, not lifecycle boundaries: the subagent_start /
         // subagent_stop faces already cover the delegation lifecycle.
@@ -1062,6 +1067,39 @@ impl AgentLoop {
     #[must_use]
     pub fn take_pending_hook_failures(&self) -> Vec<EventKind> {
         self.hook_engine.take_pending_events()
+    }
+
+    /// The drained asyncrewake completion notices (REQ-SHADOW-041),
+    /// delegated to the runner: take-away semantics, the host consumes them
+    /// at its own boundaries (wake the agent on a blocking arm, persist
+    /// every completion). The turn path itself stays unaware of background
+    /// completions — contract 085's non-blocking discipline is untouched.
+    #[must_use]
+    pub fn take_rewake_notices(&self) -> Vec<shadow_hooks::HookRewakeNotice> {
+        let Some(runner) = slot_read(&self.hooks) else {
+            return Vec::new();
+        };
+        runner.take_rewake_notices()
+    }
+
+    /// The wake-source handle for the notice queue (REQ-SHADOW-041),
+    /// delegated to the runner: `None` when no runner is installed (the
+    /// host arm retires — a session without hooks never rewakes).
+    #[must_use]
+    pub fn rewake_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        let runner = slot_read(&self.hooks)?;
+        Some(runner.rewake_notify())
+    }
+
+    /// The installed hook runner handle (REQ-SHADOW-041): the host face a
+    /// live turn's SELECT ARM uses to drain rewake notices while the turn
+    /// future holds the exclusive `&mut` borrow — every drained operation
+    /// (`take_rewake_notices` / `rewake_notify`) is `&self`, so the Arc
+    /// reaches the same runner the dispatch path uses. `None` when no
+    /// runner is installed.
+    #[must_use]
+    pub fn hook_runner_handle(&self) -> Option<Arc<shadow_hooks::HookRunner>> {
+        slot_read(&self.hooks)
     }
 
     /// The hook diagnostic trail (contract 163 执行留痕): rendered lines for

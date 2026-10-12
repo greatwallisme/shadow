@@ -352,6 +352,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "tool result notice: cwd_reset field",
             "header unchanged; tool_result events gain the additive notice field",
         ),
+        // v29 -> v30 is NEW event vocabulary (REQ-SHADOW-041, the
+        // asyncrewake completion record): the `hook_rewake` EVENT kind joins
+        // the vocabulary — the background-completion record the host drains
+        // to observe every `asyncrewake` hook and to wake the agent on the
+        // blocking arm. The HEADER shape is unchanged, and older files never
+        // contain the kind — the step is an identity on the header.
+        step(
+            30,
+            "asyncrewake completion: hook_rewake kind",
+            "header unchanged; event lines gain the additive hook_rewake kind",
+        ),
     ]
 }
 

@@ -3322,6 +3322,24 @@ fn redact_event(event: &Event) -> Event {
             // the same wash the audit summary face applies before export.
             reason: shadow_audit::sanitize_text(reason),
         },
+        EventKind::HookRewake {
+            hook,
+            event,
+            outcome,
+            blocking,
+            output,
+        } => EventKind::HookRewake {
+            hook: hook.clone(),
+            event: event.clone(),
+            // The classified completion shape is identifier-like, but the
+            // failed/timeout forms embed free text: the same wash as the
+            // HookFailed reason (REQ-SHADOW-041).
+            outcome: shadow_audit::sanitize_text(outcome),
+            blocking: *blocking,
+            // Already redacted at the enqueue edge (REQ-SHADOW-041); the
+            // export edge re-washes like every free-text family.
+            output: output.as_deref().map(shadow_audit::sanitize_text),
+        },
         // Pass-through families, listed explicitly because the `other`
         // fallback is RETIRED (review RO-1): the match is exhaustive, so a
         // new variant without an arm is a compile error instead of a silent
@@ -6308,6 +6326,18 @@ mod tests {
                 true,
             ),
             (
+                "HookRewake",
+                EventKind::HookRewake {
+                    hook: "hooks.post_tool_use".to_owned(),
+                    event: "post_tool_use".to_owned(),
+                    outcome: "failed: exit 2 api_key=sk-hr000".to_owned(),
+                    blocking: true,
+                    output: Some("child stdout api_key=sk-hr001".to_owned()),
+                },
+                "sk-hr000",
+                true,
+            ),
+            (
                 "LazyInstructionInjected",
                 EventKind::LazyInstructionInjected {
                     path: "AGENTS.md".to_owned(),
@@ -8282,9 +8312,9 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
+                14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
             ],
-            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -8323,8 +8353,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
-            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -8374,8 +8404,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
-            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
+            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -8451,8 +8481,10 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
-            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 identity steps apply"
+            vec![
+                15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+            ],
+            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

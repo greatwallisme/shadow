@@ -1269,6 +1269,230 @@ fn test_asyncrewake_records_rewake_signal_88() {
     test_asyncrewake_records_rewake_signal();
 }
 
+/// Waits until `probe` turns true or the completion window elapses.
+async fn wait_for_notice(
+    runner: &HookRunner,
+    ready: impl Fn(&[crate::runner::HookRewakeNotice]) -> bool,
+) -> Vec<crate::runner::HookRewakeNotice> {
+    for _ in 0..50 {
+        let notices = runner.take_rewake_notices();
+        if ready(&notices) {
+            return notices;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runner.take_rewake_notices()
+}
+
+/// REQ-SHADOW-041 blocking arm 1: exit code 2 is the blocking spelling.
+#[tokio::test]
+async fn test_rewake_notice_blocking_exit_two() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("echo guard >&2; exit 2")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    let notices = wait_for_notice(&runner, |notices| !notices.is_empty()).await;
+    assert_eq!(notices.len(), 1, "one notice drained: {notices:?}");
+    assert!(notices[0].blocking, "exit 2 blocks: {notices:?}");
+    assert!(
+        notices[0].outcome.starts_with("failed:"),
+        "the v1 outcome shape is preserved: {}",
+        notices[0].outcome
+    );
+    assert_eq!(notices[0].event, HookEvent::PostToolUse);
+    assert!(
+        notices[0].label.contains("post_tool_use"),
+        "{}",
+        notices[0].label
+    );
+}
+
+/// REQ-SHADOW-041 blocking arm 2: a stdout announcement with
+/// `decision=blocked` blocks even at exit 0 (the same strict 013 parser).
+#[tokio::test]
+async fn test_rewake_notice_blocking_blocked_announcement() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Command(shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"wakeup\"}'",
+            )),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    let notices = wait_for_notice(&runner, |notices| !notices.is_empty()).await;
+    assert_eq!(notices.len(), 1, "one notice drained: {notices:?}");
+    assert!(
+        notices[0].blocking,
+        "a blocked announcement blocks: {notices:?}"
+    );
+    assert_eq!(
+        notices[0].outcome, "ok",
+        "exit 0 stays outcome ok: {notices:?}"
+    );
+}
+
+/// REQ-SHADOW-041: a silent completion still enqueues a notice — every
+/// completion is observable — but never claims the wake.
+#[tokio::test]
+async fn test_rewake_notice_nonblocking_enqueued() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("echo done")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    let notices = wait_for_notice(&runner, |notices| !notices.is_empty()).await;
+    assert_eq!(notices.len(), 1, "one notice drained: {notices:?}");
+    assert!(!notices[0].blocking, "a plain ok never blocks: {notices:?}");
+    assert_eq!(notices[0].outcome, "ok");
+    let tail = notices[0].output_tail.as_deref().unwrap_or_default();
+    assert!(
+        tail.contains("done"),
+        "the tail carries the output: {tail:?}"
+    );
+}
+
+/// REQ-SHADOW-041: the queue is bounded (drop-oldest, FIFO survivors) and
+/// the drain is take-away — a second drain comes back empty.
+#[tokio::test]
+async fn test_rewake_notices_bounded_drop_oldest() {
+    let mut registry = HookRegistry::new();
+    // 260 distinct completions against one cap: the four oldest (m0..m3)
+    // must drop, the FIFO order of the survivors must hold.
+    // Each completion stamps its own marker directory entry: readiness is
+    // DERIVED (260 markers exist), never a wall-clock guess — a fixed
+    // grace window lost this race under lifecycle's serialized-cargo load.
+    let done_dir = std::env::temp_dir().join(format!(
+        "rewake-bounded-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&done_dir).expect("marker dir creates");
+    for index in 0..260 {
+        registry.add(Hook::new(
+            HookSpec::new(
+                HookEvent::PostToolUse,
+                HookCommand::Command(shell_argv(&format!(
+                    "echo m{index} && mkdir {}",
+                    done_dir.join(index.to_string()).display()
+                ))),
+            )
+            .mode(HookMode::AsyncRewake),
+        ));
+    }
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    // Readiness: every one of the 260 completions stamped its marker —
+    // the notice queue is final the moment the count reaches 260.
+    for _ in 0..600 {
+        if std::fs::read_dir(&done_dir).map_or(0, |entries| entries.count()) == 260 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stamped = std::fs::read_dir(&done_dir).map_or(0, |entries| entries.count());
+    assert_eq!(stamped, 260, "every completion landed");
+    // The marker is stamped by the CHILD; the record + notice pushes ride
+    // the task continuation polled AFTER the child exit. Yield so every
+    // finished child's continuation has run — the continuation holds no
+    // further await, so these yields are a barrier, not a timing bet.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(summary.rewakes.len(), 256, "the record store saturated");
+    let _ = std::fs::remove_dir_all(&done_dir);
+    let notices = runner.take_rewake_notices();
+    assert_eq!(
+        notices.len(),
+        256,
+        "the queue holds exactly the cap: {}",
+        notices.len()
+    );
+    let first = notices[0].output_tail.as_deref().unwrap_or_default();
+    assert!(
+        first.contains("m4") && !first.contains("m0"),
+        "the oldest four dropped, FIFO order holds: {first:?}"
+    );
+    let last = notices[255].output_tail.as_deref().unwrap_or_default();
+    assert!(last.contains("m259"), "the newest survives: {last:?}");
+    assert!(
+        runner.take_rewake_notices().is_empty(),
+        "the drain is take-away"
+    );
+}
+
+/// REQ-SHADOW-041: the tail is byte-capped on a char boundary and passes
+/// the protocol value-level wash — both through the real completion path
+/// and through the tail builder directly.
+#[tokio::test]
+async fn test_rewake_notice_output_tail_capped_redacted() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("echo 'api_key=sk-tailsecret'")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    let notices = wait_for_notice(&runner, |notices| !notices.is_empty()).await;
+    let tail = notices[0].output_tail.as_deref().unwrap_or_default();
+    assert!(
+        !tail.contains("sk-tailsecret"),
+        "the tail is washed: {tail:?}"
+    );
+    assert!(
+        tail.contains("api_key"),
+        "the key name survives the wash: {tail:?}"
+    );
+
+    // Cap face: a 3-byte-char multibyte string proves the char-boundary cut.
+    let big = "日".repeat(crate::runner::REWAKE_OUTPUT_TAIL_CAP_BYTES / 3 + 10);
+    let capped = crate::runner::rewake_output_tail(&big, "").expect("non-empty tail");
+    assert!(capped.len() <= crate::runner::REWAKE_OUTPUT_TAIL_CAP_BYTES);
+    assert!(
+        capped.chars().all(|ch| ch == '日'),
+        "no split code point: {capped:?}"
+    );
+    assert!(
+        crate::runner::rewake_output_tail("", "").is_none(),
+        "no output means no tail"
+    );
+}
+
 #[tokio::test]
 async fn test_asyncrewake_records_rewake_signal() {
     // asyncrewake: the record surfaces after background completion — the run

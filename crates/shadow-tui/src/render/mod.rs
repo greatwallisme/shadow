@@ -3731,6 +3731,24 @@ impl Model {
                     "hook {hook} failed on {event}: {reason}"
                 )));
             }
+            // REQ-SHADOW-041: an asyncrewake completion is an activity-row
+            // notice — every completion is visible, a blocking one is
+            // warning-highlighted with the wake fact named. The output tail
+            // never renders as timeline content (the LuaRunReport
+            // discipline: bodies stay out of the block stream).
+            EventKind::HookRewake {
+                ref hook,
+                ref outcome,
+                blocking,
+                ..
+            } => {
+                let face = format!("background hook {hook} finished: {outcome}");
+                if blocking {
+                    self.push_notice(Notice::warn(format!("{face} (woke the agent)")));
+                } else {
+                    self.push_notice(Notice::info(face));
+                }
+            }
             // Contract 190: a cache-break alert renders as a warning-level
             // timeline notice — the attribution label is the single text
             // the diagnostics source rendered (core owns the cause
@@ -16050,6 +16068,62 @@ mod dream_tests {
             _ => false,
         });
         assert!(warned, "the notice level is warn");
+    }
+
+    // REQ-SHADOW-041: an asyncrewake completion renders as an activity-row
+    // notice — every completion names the hook and the outcome, the
+    // blocking arm is warning-highlighted with the wake fact, and the
+    // output tail never enters the timeline (the LuaRunReport body
+    // discipline). Geometry: notices render inside the block stream, never
+    // over the input bar (the c8045d4 discipline — pinned by the block
+    // stream layout itself, no overlay is involved).
+    #[test]
+    fn test_tui_hook_rewake_activity_line() {
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"hook_rewake","hook":"hooks.session_start","event":"session_start","outcome":"failed: exit 2","blocking":true,"output":"child stdout tail"}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "background hook hooks.session_start"),
+            "the activity row names the hook"
+        );
+        assert!(
+            last_notice_contains(&model, "failed: exit 2"),
+            "the row carries the outcome"
+        );
+        assert!(
+            last_notice_contains(&model, "woke the agent"),
+            "the blocking arm names the wake fact"
+        );
+        assert!(
+            !last_notice_contains(&model, "child stdout tail"),
+            "the output tail never renders as timeline content"
+        );
+        let warned = model.blocks.back().is_some_and(|block| match block {
+            TimelineBlock::Notice { level, .. } => matches!(level, NoticeLevel::Warn),
+            _ => false,
+        });
+        assert!(warned, "the blocking row is warning-highlighted");
+
+        // The silent arm: info level, no wake fact.
+        model.apply(event(
+            2,
+            r#"{"type":"hook_rewake","hook":"hooks.post_tool_use","event":"post_tool_use","outcome":"ok","blocking":false,"output":null}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "background hook hooks.post_tool_use finished: ok"),
+            "the silent row carries the completion shape"
+        );
+        assert!(
+            !last_notice_contains(&model, "woke the agent"),
+            "the silent row names no wake fact (the accessor reads the LAST block only)"
+        );
+        let silent_info = model.blocks.back().is_some_and(|block| match block {
+            TimelineBlock::Notice { level, .. } => matches!(level, NoticeLevel::Info),
+            _ => false,
+        });
+        assert!(silent_info, "the silent row is info-level");
     }
 
     #[test]

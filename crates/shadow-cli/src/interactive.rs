@@ -3657,6 +3657,10 @@ fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
 /// completion debounce deadline that demands a loop-back so the head-of-body
 /// refresh turns the dirty flag into a menu (contract 152 revision).
 enum IdleWake {
+    /// An asyncrewake completion landed while idle (REQ-SHADOW-041): the
+    /// wake arm drains, persists every completion as an event, and a
+    /// blocking one takes the user submission path as a new turn.
+    Rewake,
     /// A question dialog signal arrived with no turn to own it (contract
     /// 189): the same stale-window discipline as [`IdleWake::Approval`].
     Question,
@@ -4047,6 +4051,10 @@ async fn event_loop(
     // the key->frame path stays free of synchronous scans (the IME lag fix).
     let mut completion_dirty = false;
     let mut last_key_at = std::time::Instant::now();
+    // REQ-SHADOW-041: the chained-rewake turn counter, shared with the
+    // turn driver and the mid-turn injection source (all reset faces store
+    // zero into this one atomic).
+    let rewake_chain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     // Contract 142 completion wiring: the dispatcher registry plus invocable
     // skills form the slash candidates; project files are scanned per
     // keystroke under the entry cap. Contract 183 revision: no MCP source —
@@ -4107,6 +4115,10 @@ async fn event_loop(
         // select: a hangup while idle must break this loop within moments —
         // waiting on `rx.recv()` alone parked the process for up to an hour
         // per iteration with nobody consuming the flipped watch (shadow-145).
+        // REQ-SHADOW-041: the completion wake source, re-read PER
+        // ITERATION — a /reload swaps the runner mid-session and an old
+        // handle would go silent forever. `None` (no hooks) retires the arm.
+        let rewake_notify = agent.rewake_notify();
         let idle = tokio::select! {
             () = async {
                 let _ = shutdown_rx.changed().await;
@@ -4262,6 +4274,18 @@ async fn event_loop(
                 } else {
                     IdleWake::AutoReload
                 }
+            }
+            // REQ-SHADOW-041: the asyncrewake completion wake. Read PER
+            // ITERATION — a /reload swaps the runner mid-session and an old
+            // handle would go silent forever. Payload-free on purpose: the
+            // drain face is the single authority over WHAT arrived.
+            () = async {
+                match rewake_notify.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if rewake_notify.is_some() => {
+                IdleWake::Rewake
             }
         };
         let event = match idle {
@@ -4488,6 +4512,139 @@ async fn event_loop(
                 // prompt face existed, so there is nothing new to list —
                 // the JoinHandle landing arm owns the post-landing rebuild
                 // (contract 226: the menu carries the mcp prompt commands).
+                continue;
+            }
+            IdleWake::Rewake => {
+                // REQ-SHADOW-041: a completion landed while idle. The drain
+                // face persists EVERY completion as a `hook_rewake` event
+                // and renders it; the first blocking body takes the user
+                // submission path VERBATIM (history + submit_route + the
+                // 223 chain), the rest queue behind it. The chain cap is
+                // the drain helper's count — past it the completion stays
+                // event-only with the named diagnostic.
+                let notices = agent.take_rewake_notices();
+                if notices.is_empty() {
+                    // A spurious wake (the drain is authoritative).
+                    continue;
+                }
+                log_rewake_events(
+                    agent,
+                    model,
+                    store.as_ref(),
+                    session_id.as_deref(),
+                    &notices,
+                );
+                let mut warn = |line: String| model.warn_notice(line);
+                let bodies = rewake_bodies_from(&notices, rewake_chain.as_ref(), &mut warn);
+                for extra in bodies.iter().skip(1) {
+                    if !model.queued.push(extra.clone()) {
+                        model.warn_notice(
+                            "rewake body dropped: the queued-input queue is full".to_owned(),
+                        );
+                    }
+                }
+                let Some(first) = bodies.into_iter().next() else {
+                    continue;
+                };
+                // The submission sequence, single-source with the submit
+                // arm above: history record, route, then the 223 chain —
+                // a driven turn hands its queued head back through the
+                // same route.
+                let mut pending = Some(first);
+                'rewake: while let Some(line) = pending.take() {
+                    crate::history::record(
+                        history.as_ref(),
+                        &line,
+                        session_id.as_deref(),
+                        chrono::Utc::now(),
+                    );
+                    invalidate_history_recall(&mut history_nav, &mut history_entries_session);
+                    let outcome = submit_route(
+                        &line,
+                        agent,
+                        model,
+                        &mut terminal,
+                        &renderer,
+                        store.as_ref(),
+                        session_id,
+                        runtime_effort,
+                        &mut prompt,
+                        &mut router,
+                        &mut exec_counter,
+                        &mut rx,
+                        shutdown_rx.clone(),
+                        tool_context,
+                        recaller,
+                        memory_tx.as_ref(),
+                        &dispatcher,
+                        flags,
+                        command_profile,
+                        &sources,
+                        &mut mcp_background,
+                        &mcp_reports,
+                        &mcp_failed,
+                        &mcp_face,
+                        &mut resume_all,
+                        &mut rename_target,
+                        &mut rewind_checkpoints,
+                        &mut skills,
+                        &mut config_text,
+                        &mut local_config_text,
+                        &mut hinted_config_text,
+                        no_approve,
+                        project_trusted,
+                        runtime_mode,
+                        &mut reload_signal_rx,
+                        &mut reload_watcher_stop,
+                        additional_signal_tx.as_ref(),
+                        &mut additional_watcher_stops,
+                        !model.startup_profile.is_minimal(),
+                        &mut branch,
+                    )
+                    .await;
+                    match outcome {
+                        RouteOutcome::Exit => return Ok(()),
+                        RouteOutcome::Handled => match model.queued.pop_first() {
+                            Some(next) => pending = Some(next),
+                            None => break 'rewake,
+                        },
+                        RouteOutcome::Turn(effective) => {
+                            match drive_turn(
+                                &effective,
+                                agent,
+                                model,
+                                &mut terminal,
+                                &renderer,
+                                store.as_ref(),
+                                session_id.as_deref(),
+                                &branch,
+                                approval_gate,
+                                &mut notify_rx,
+                                question_gate,
+                                &mut question_rx,
+                                tool_context,
+                                recaller_shared.clone(),
+                                memory_arms,
+                                history.as_ref(),
+                                &mut rx,
+                                shutdown_rx.clone(),
+                                &cancel,
+                                &mut router,
+                                &mut prompt,
+                                debug_tx.as_ref(),
+                                &mut title_pending,
+                                &rewake_chain,
+                            )
+                            .await
+                            {
+                                TurnDrive::Exit => return Ok(()),
+                                TurnDrive::Handled => break 'rewake,
+                                TurnDrive::Queued(next) => pending = Some(next),
+                            }
+                        }
+                    }
+                }
+                invalidate_history_recall(&mut history_nav, &mut history_entries_session);
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -5242,6 +5399,10 @@ async fn event_loop(
                 // 902d26d fix cleared the flag on the recall arm; the submit
                 // is the other arm of the same discipline.
                 completion_dirty = false;
+                // REQ-SHADOW-041: a real user submission resets the
+                // chained-rewake counter (the shared atomic the turn
+                // driver and the mid-turn source also see).
+                rewake_chain.store(0, std::sync::atomic::Ordering::Relaxed);
                 // The submit leaves the input bar in the SAME frame: the
                 // render copy syncs here, because the 176 rework removed the
                 // turn-loop-head draw — the turn loop's only sync point is
@@ -5379,6 +5540,7 @@ async fn event_loop(
                                 &mut prompt,
                                 debug_tx.as_ref(),
                                 &mut title_pending,
+                                &rewake_chain,
                             )
                             .await
                             {
@@ -6801,6 +6963,89 @@ async fn submit_route(
 }
 
 /// How one driven turn resolves for the idle loop.
+/// The cap on chained rewake-driven turns (REQ-SHADOW-041): after three
+/// consecutive pure-rewake turns the FOURTH blocking completion degrades to
+/// event + named diagnostic — a hook looping on its own wake cannot spin
+/// the session. Any real user submission resets the count (the shared
+/// atomic the submit faces store zero into).
+const REWAKE_CHAIN_CAP: u32 = 3;
+
+/// Builds the reminder bodies for the BLOCKING notices, enforcing the chain
+/// cap (REQ-SHADOW-041): past [`REWAKE_CHAIN_CAP`] consecutive chain turns
+/// the body is withheld and the named diagnostic goes to `warn`. Shared by
+/// the idle face and the busy select arm so both degrade identically.
+fn rewake_bodies_from(
+    notices: &[shadow_hooks::HookRewakeNotice],
+    chain: &std::sync::atomic::AtomicU32,
+    warn: &mut dyn FnMut(String),
+) -> Vec<String> {
+    use std::sync::atomic::Ordering;
+    notices
+        .iter()
+        .filter(|notice| notice.blocking)
+        .filter_map(|notice| {
+            if chain.load(Ordering::Relaxed) >= REWAKE_CHAIN_CAP {
+                warn(format!(
+                    "rewake chain cap reached ({REWAKE_CHAIN_CAP} chained turns); background \
+                     hook `{}` completion recorded without waking the agent",
+                    notice.label
+                ));
+                return None;
+            }
+            chain.fetch_add(1, Ordering::Relaxed);
+            Some(crate::run::hook_rewake_reminder_body(
+                &notice.label,
+                notice.event.as_str(),
+                &notice.outcome,
+                true,
+                notice.output_tail.as_deref(),
+            ))
+        })
+        .collect()
+}
+
+/// Mints, persists and renders the `hook_rewake` events for `notices`
+/// (REQ-SHADOW-041): the agent's own envelope (clock + turn attribution),
+/// one `append_batch`, one model apply per event — the session JSONL, the
+/// audit projection and the TUI activity row all consume that one event.
+fn log_rewake_events(
+    agent: &AgentLoop,
+    model: &mut Model,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    notices: &[shadow_hooks::HookRewakeNotice],
+) {
+    if notices.is_empty() {
+        return;
+    }
+    let events: Vec<shadow_protocol::Event> = notices
+        .iter()
+        .enumerate()
+        .map(|(index, notice)| {
+            agent.parent_envelope(
+                index as u64 + 1,
+                shadow_protocol::EventKind::HookRewake {
+                    hook: notice.label.clone(),
+                    event: notice.event.as_str().to_owned(),
+                    outcome: notice.outcome.clone(),
+                    blocking: notice.blocking,
+                    output: notice.output_tail.clone(),
+                },
+            )
+        })
+        .collect();
+    if let Some(session_id) = session_id
+        && let Some(store) = store
+        && let Err(e) = store.append_batch(session_id, &events)
+    {
+        model.warn_notice(format!("persist failed: {e}"));
+    }
+    for event in &events {
+        model.apply(event.clone());
+    }
+    model.flush_text();
+}
+
 enum TurnDrive {
     /// The turn ran (or its submission failed): the caller `continue`s its
     /// idle loop.
@@ -6876,7 +7121,28 @@ async fn drive_turn(
     prompt: &mut crate::editing::LineEdit,
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
     title_pending: &mut bool,
+    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
 ) -> TurnDrive {
+    // REQ-SHADOW-041: the wake source and the runner handle, read PER TURN
+    // — a /reload swaps the runner mid-session and an old handle would go
+    // silent forever. The HANDLE (not the agent) is what the busy select
+    // arm drains through: the turn future owns the exclusive `&mut`
+    // borrow, and every drained operation is `&self`.
+    let rewake_notify = agent.rewake_notify();
+    let rewake_runner = agent.hook_runner_handle();
+    // REQ-SHADOW-041: the mid-turn rewake bodies slot — completions that
+    // land WHILE the turn runs are drained by the busy select arm below and
+    // ride THIS slot into the queued-prompt source, so the model sees them
+    // at the next tool boundary. A body is a harness fact, never a user
+    // prompt: no history record, no prose gate. Leftovers at turn end (the
+    // turn never consulted the source again) return as the next submission.
+    let rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The completions the busy arm drained: their `hook_rewake` EVENTS are
+    // minted here at the completion arm, where the agent (envelope clock +
+    // turn attribution) is free again — never inside the select.
+    let rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // Contract 224: install the mid-turn injection source for THIS turn.
     // The closure drains the Model's shared queue (the single source — no
     // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
@@ -6894,10 +7160,24 @@ async fn drive_turn(
             let session = session_id.map(str::to_owned);
             let recall = recaller.clone();
             let arms = memory_arms.clone();
+            let bodies = std::sync::Arc::clone(&rewake_bodies);
+            // REQ-SHADOW-041: the consumed lines are real user input — the
+            // chain cap resets here too (the same discipline the idle
+            // submit face applies).
+            let chain = std::sync::Arc::clone(rewake_chain);
             // Captured on the driver's runtime: the spawned arm below rides
             // the session runtime even though core invokes the source inline.
             let spawner = tokio::runtime::Handle::current();
             move || {
+                // REQ-SHADOW-041: harness reminder bodies FIRST — the
+                // model reads the completion facts before any fresh
+                // steering. Side-effect-free by design (see the slot doc).
+                // Any USER line consumed here resets the chain cap.
+                chain.store(0, std::sync::atomic::Ordering::Relaxed);
+                let mut injected: Vec<String> = bodies
+                    .lock()
+                    .map(|mut slot| std::mem::take(&mut *slot))
+                    .unwrap_or_default();
                 let lines =
                     queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
                 for line in &lines {
@@ -6906,7 +7186,8 @@ async fn drive_turn(
                     // consumption point (the 196 history record and the 160
                     // prose gate; the 223 drain chain arms its lines at the
                     // drive_turn entry — this is the injection family's face
-                    // of the same ritual).
+                    // of the same ritual). A rewake body (already in
+                    // `injected`) skips both — it is not a user prompt.
                     let line = line.clone();
                     let history = history.clone();
                     let session = session.clone();
@@ -6924,7 +7205,8 @@ async fn drive_turn(
                         }
                     }));
                 }
-                lines
+                injected.extend(lines);
+                injected
             }
         })));
     // Submit the prompt through the single entry: inject plus the
@@ -7250,6 +7532,23 @@ async fn drive_turn(
                 // Contract 223: a queued line becomes the next submission —
                 // popped here so the preview count drops with the finished
                 // turn, then handed to the idle submit chain by the tail.
+                // REQ-SHADOW-041: the mid-turn completions log their events
+                // here (the agent is free again — envelope clock + turn
+                // attribution), and their undelivered bodies join BEHIND
+                // any user lines as the next submissions.
+                if let Ok(mut slot) = rewake_unlogged.lock() {
+                    let drained = std::mem::take(&mut *slot);
+                    log_rewake_events(agent, model, store, session_id, &drained);
+                }
+                if let Ok(mut slot) = rewake_bodies.lock() {
+                    for body in std::mem::take(&mut *slot) {
+                        if !model.queued.push(body) {
+                            model.warn_notice(
+                                "rewake body dropped: the queued-input queue is full".to_owned(),
+                            );
+                        }
+                    }
+                }
                 break model.queued.pop_first();
             }
             // Turn-loop hangup arm (shadow-145): drain and exit.
@@ -7335,6 +7634,36 @@ async fn drive_turn(
                     {
                         return TurnDrive::Exit;
                     }
+                }
+            }
+            // REQ-SHADOW-041: a background asyncrewake completion while the
+            // turn runs. Drained through the RUNNER HANDLE (the turn future
+            // owns the exclusive agent borrow): the blocking completions'
+            // reminder bodies ride the mid-turn slot — the queued-prompt
+            // source delivers them at the NEXT tool boundary of THIS turn
+            // (the CC busy attachment semantics) — and every notice lands
+            // in the unlogged slot for the completion arm to mint, persist
+            // and render with the agent's own envelope. The chain cap
+            // counts here too: past it the completion degrades to the
+            // event plus a named diagnostic, no body.
+            () = async {
+                match rewake_notify.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if rewake_notify.is_some() => {
+                let drained = rewake_runner
+                    .as_ref()
+                    .map(|runner| runner.take_rewake_notices())
+                    .unwrap_or_default();
+                let mut warn = |line: String| model.warn_notice(line);
+                for body in rewake_bodies_from(&drained, rewake_chain, &mut warn) {
+                    if let Ok(mut slot) = rewake_bodies.lock() {
+                        slot.push(body);
+                    }
+                }
+                if let Ok(mut slot) = rewake_unlogged.lock() {
+                    slot.extend(drained);
                 }
             }
             _ = ticker.tick() => {
@@ -13428,6 +13757,149 @@ mod tests {
         );
     }
 
+    // REQ-SHADOW-041: the chain cap degrades the FOURTH pure-rewake hop —
+    // three bodies pass, the fourth is withheld with the named diagnostic,
+    // and a reset lets bodies flow again.
+    #[test]
+    fn test_rewake_chain_cap_degrades_fourth_hop() {
+        let chain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let notice = |index: usize| shadow_hooks::HookRewakeNotice {
+            label: format!("hooks.stop-{index}"),
+            event: shadow_hooks::HookEvent::Stop,
+            outcome: "failed: exit 2".to_owned(),
+            blocking: true,
+            output_tail: None,
+        };
+        let notices: Vec<_> = (0..4).map(notice).collect();
+        let mut warnings = Vec::new();
+        let mut warn = |line: String| warnings.push(line);
+        let bodies = super::rewake_bodies_from(&notices, chain.as_ref(), &mut warn);
+        assert_eq!(bodies.len(), 3, "three chained turns wake: {bodies:?}");
+        assert_eq!(warnings.len(), 1, "the fourth hop degrades: {warnings:?}");
+        assert!(
+            warnings[0].contains("hooks.stop-3") && warnings[0].contains("chain cap"),
+            "the diagnostic names the withheld completion: {}",
+            warnings[0]
+        );
+        // A reset (any real user submission) re-arms the wake.
+        chain.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut warnings = Vec::new();
+        let mut warn = |line: String| warnings.push(line);
+        assert!(
+            !super::rewake_bodies_from(&notices[..1], chain.as_ref(), &mut warn).is_empty(),
+            "after a reset a blocking completion wakes again"
+        );
+        assert!(warnings.is_empty(), "no cap diagnostic after reset");
+    }
+
+    // REQ-SHADOW-041 structural guards: the four wiring faces of the wake
+    // (idle drain → user submission path, busy drain → mid-turn slot →
+    // queued source, completion-arm event minting, and BOTH reset faces).
+    #[test]
+    fn test_idle_rewake_blocking_opens_new_turn() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let start = production
+            .find("IdleWake::Rewake => {")
+            .expect("the idle rewake wake arm exists");
+        let arm = &production[start
+            ..production
+                .find("IdleWake::Event(recv) => match recv")
+                .expect("the wake arm ends at the next arm")];
+        assert!(
+            arm.contains("agent.take_rewake_notices()"),
+            "the idle face drains through the agent face"
+        );
+        assert!(
+            arm.contains("log_rewake_events("),
+            "every completion persists as a hook_rewake event"
+        );
+        assert!(
+            arm.contains("crate::history::record(") && arm.contains("submit_route("),
+            "the first blocking body takes the USER submission path (history + route)"
+        );
+        assert!(
+            arm.contains("match drive_turn("),
+            "the driven turn rides the same 223 chain"
+        );
+    }
+
+    #[test]
+    fn test_busy_rewake_injects_reminder_at_tool_boundary() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        // The turn driver installs the wake: the runner handle (the turn
+        // future owns the exclusive agent borrow) and the mid-turn slot.
+        let driver_start = production
+            .find("async fn drive_turn(")
+            .expect("the turn driver exists");
+        let driver = &production[driver_start..];
+        assert!(
+            driver.contains("agent.hook_runner_handle()"),
+            "the busy face drains through the runner handle, never the borrowed agent"
+        );
+        assert!(
+            driver.contains("let rewake_bodies"),
+            "the mid-turn bodies slot exists"
+        );
+        // The busy select arm drains into the slot; the queued source
+        // (installed for THIS turn) delivers the bodies at the next tool
+        // boundary, ahead of any user lines, side-effect-free.
+        let arm_start = driver
+            .find("rewake_runner")
+            .expect("the busy arm drains the runner handle");
+        let arm = &driver[arm_start..];
+        assert!(
+            arm.contains("slot.push(body)"),
+            "the busy arm feeds the mid-turn slot"
+        );
+        let source_start = driver
+            .find("queued_prompt_source")
+            .expect("the mid-turn injection source is installed");
+        let source_arm = &driver[source_start..];
+        assert!(
+            source_arm.contains("bodies.lock()") && source_arm.contains("std::mem::take"),
+            "the queued source drains the bodies slot"
+        );
+        // The completion arm logs the unlogged notices and queues leftovers.
+        let completion = &driver[driver
+            .find("rewake_unlogged.lock()")
+            .expect("the unlogged slot exists")..];
+        assert!(
+            completion.contains("log_rewake_events("),
+            "the completion arm mints the hook_rewake events"
+        );
+    }
+
+    #[test]
+    fn test_user_input_resets_rewake_chain_cap() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        // BOTH reset faces store zero into the shared atomic: a real user
+        // submission (the idle submit arm) and a mid-turn injected user
+        // line (the queued source closure — its captured clone spells the
+        // variable `chain`).
+        let resets = production
+            .matches(".store(0, std::sync::atomic::Ordering::Relaxed)")
+            .count();
+        assert_eq!(
+            resets, 2,
+            "exactly two reset faces (submit arm + mid-turn source): {resets}"
+        );
+    }
+
     #[test]
     fn test_turn_loop_struct_prefers_completion_over_shutdown() {
         // Structural guard (155 review fix): the turn loop's select must be
@@ -14963,18 +15435,54 @@ mod tests {
                 && !non_test.contains("RouteOutcome::Handled | RouteOutcome::Turn"),
             "Handled must not share a match arm with Turn: a handled command would be re-submitted as a prompt"
         );
-        let handled_arm = non_test
+        // REQ-SHADOW-041: the idle rewake arm routes bodies through the same
+        // discipline, so the whole-file first-occurrence scan would anchor on
+        // the WRONG site — both routings are checked inside their OWN arm
+        // slices (submit arm first, then the wake arm's).
+        let submit_slice = &non_test[non_test
+            .find("UiAction::Submit(text)")
+            .expect("the submit arm exists")..];
+        let submit_slice = &submit_slice[..submit_slice
+            .find("UiAction::Char(c)")
+            .expect("the submit arm ends at the next action arm")];
+        let handled_arm = submit_slice
             .find("RouteOutcome::Handled => {}")
             .expect("the Handled arm ends the submit");
-        let turn_arm = non_test
+        let turn_arm = submit_slice
             .find("RouteOutcome::Turn(effective) => {")
             .expect("the Turn arm is its own block");
-        let drive = non_test
+        let drive = submit_slice
             .find("match drive_turn(")
             .expect("the drive_turn call site");
         assert!(
             handled_arm < turn_arm && turn_arm < drive,
             "drive_turn nests inside the Turn arm only"
+        );
+        // REQ-SHADOW-041: the idle rewake arm routes its bodies through the
+        // SAME discipline — the scan above anchors on first occurrences, so
+        // the wake handler's own routing site is checked in ITS slice: its
+        // drive_turn call must also nest inside its own Turn arm, with the
+        // Handled arm popping the queue instead of re-submitting.
+        let wake_slice = &non_test[non_test
+            .find("IdleWake::Rewake => {")
+            .expect("the idle rewake wake arm exists")..];
+        let wake_slice = &wake_slice[..wake_slice
+            .find("IdleWake::Event(recv)")
+            .expect("the wake arm ends at the next arm")];
+        let wake_turn = wake_slice
+            .find("RouteOutcome::Turn(effective) => {")
+            .expect("the wake arm's Turn arm is its own block");
+        let wake_drive = wake_slice
+            .find("match drive_turn(")
+            .expect("the wake arm's drive_turn call site");
+        assert!(
+            wake_turn < wake_drive,
+            "the wake arm nests drive_turn inside its Turn arm only"
+        );
+        assert!(
+            !wake_slice.contains("RouteOutcome::Turn | RouteOutcome::Handled")
+                && !wake_slice.contains("RouteOutcome::Handled | RouteOutcome::Turn"),
+            "the wake arm must keep Handled and Turn in separate arms"
         );
     }
 

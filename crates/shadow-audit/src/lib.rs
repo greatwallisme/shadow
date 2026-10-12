@@ -27,6 +27,7 @@ use shadow_protocol::{Event, EventKind};
 /// export, ssh) matches against, so no two components can drift on what
 /// counts as a secret.
 pub use shadow_protocol::SENSITIVE_KEYS;
+pub use shadow_protocol::sanitize_text;
 
 /// One sanitized audit record.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -345,6 +346,25 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // if ever, not here).
             format!("hook_context_injected {hook} on {event}")
         }
+        EventKind::HookRewake {
+            hook,
+            event,
+            outcome,
+            blocking,
+            ..
+        } => {
+            // REQ-SHADOW-041: the auditable fact is WHICH background hook
+            // completed, with what classified outcome, and whether it woke
+            // the agent. The output tail is conversation-adjacent child
+            // output: it never enters the summary line (the
+            // HookContextInjected body face — the rollout redaction arm
+            // washes it at the export edge).
+            let wake = if *blocking { " (woke the agent)" } else { "" };
+            format!(
+                "hook_rewake {hook} on {event}: {}{wake}",
+                sanitize_text(outcome)
+            )
+        }
         EventKind::Error { kind, message } => {
             // AU-2 (2026-10-05 review of this batch): the Error family IS
             // audit-admitted (`is_audit_event`) but had no summary arm —
@@ -492,229 +512,6 @@ impl std::io::Write for CappedSink {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-/// The sensitive keys as lowercase strings, longest first (a longer key must
-/// win so `api_key` is matched before `key`, and a replaced marker is never
-/// re-scanned inside an already-matched key).
-///
-/// The table is cached process-wide in a `OnceLock`: the sanitize loop
-/// consults it at every byte position, so it is sorted exactly once instead
-/// of being re-allocated and re-sorted per position.
-fn sensitive_keys_longest_first() -> &'static [&'static str] {
-    static CACHE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut keys: Vec<&'static str> = SENSITIVE_KEYS.to_vec();
-        keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-        keys
-    })
-}
-
-/// The case-folded set of first bytes any sensitive key can start with, as
-/// a `u128` bitmask. The sanitize loop consults it at every byte position:
-/// a byte outside the set cannot start a match, so it skips the whole
-/// key-table walk — the per-position hot cost on large free-text payloads.
-fn sensitive_key_first_bytes() -> u128 {
-    static CACHE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let mut mask = 0u128;
-        for key in sensitive_keys_longest_first() {
-            let first = key.as_bytes()[0].to_ascii_lowercase();
-            mask |= 1u128 << first;
-        }
-        mask
-    })
-}
-
-/// Sanitizes inline `key=value` / `key: value` / `"key": "value"` /
-/// `Authorization: Bearer <token>` secrets in free text.
-///
-/// A key is matched only at a word boundary (the character before it is not
-/// alphanumeric or `_`), so `monkey=banana` / `turnkey=value` / `hockey=stick`
-/// are not over-redacted, while `api_key = sk`, `"api_key": "sk"` and
-/// `Authorization: Bearer sk` all redact their value (contract 049).
-#[must_use]
-pub fn sanitize_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    // The mask is loop-invariant: read it once, not once per byte.
-    let first_bytes = sensitive_key_first_bytes();
-    let mut i = 0usize;
-    while i < text.len() {
-        // First-byte pre-filter: a byte that cannot start any sensitive key
-        // skips the key-table scan. Pure short-circuit — the scan itself
-        // and its matching semantics are unchanged.
-        let folded = text.as_bytes()[i].to_ascii_lowercase();
-        if folded.is_ascii()
-            && first_bytes & (1u128 << folded) != 0
-            && let Some((key, key_bytes)) = sensitive_key_at(&text[i..])
-        {
-            {
-                let before_ok = i == 0
-                    || !(text.as_bytes()[i - 1].is_ascii_alphanumeric()
-                        || text.as_bytes()[i - 1] == b'_');
-                if before_ok {
-                    let bytes = text.as_bytes();
-                    // Skip a closing quote (the JSON key form `"api_key"` or
-                    // the shell/single-quoted form `'api_key'` — batch 4c2,
-                    // third-party review AU-8: the closing quote broke the
-                    // separator scan and the whole secret stayed plain), then
-                    // spaces, then the `=` / `:` separator.
-                    let mut j = i + key_bytes;
-                    if bytes.get(j) == Some(&b'"') || bytes.get(j) == Some(&b'\'') {
-                        j += 1;
-                    }
-                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                        j += 1;
-                    }
-                    if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
-                        let mut k = j + 1;
-                        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                            k += 1;
-                        }
-                        let value_end = redact_value_end(text, k, key);
-                        out.push_str(&text[i..k]);
-                        // A valueless key (`key:` at line end with no
-                        // continuation) gets no marker: there is no secret to
-                        // hide and a bare marker would corrupt the text shape.
-                        if value_end > k {
-                            out.push_str(shadow_protocol::REDACTED);
-                        }
-                        i = value_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = text[i..].chars().next().expect("char boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// True when `text` starts with a sensitive key (case-insensitive), returned
-/// as `(key, byte_length)`. The key must end at a word boundary so a longer
-/// word is not misread as a key.
-fn sensitive_key_at(text: &str) -> Option<(&'static str, usize)> {
-    let bytes = text.as_bytes();
-    for key in sensitive_keys_longest_first() {
-        let key_bytes = key.as_bytes();
-        if bytes.len() >= key_bytes.len()
-            && bytes[..key_bytes.len()].eq_ignore_ascii_case(key_bytes)
-        {
-            let after = bytes.get(key_bytes.len());
-            let after_ok = after.is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-            if after_ok {
-                return Some((key, key_bytes.len()));
-            }
-        }
-    }
-    None
-}
-
-/// The byte index where a redacted value ends, starting at `start`.
-///
-/// A JSON-quoted value runs to its closing quote, honoring backslash
-/// escapes (`\"` is not a terminator, `\\` does not truncate) so a value
-/// like `"sk-a\"b"` is redacted whole; an authorization-style header
-/// (`Authorization: Bearer <token>`, `Cookie: <value>`) runs to the end of
-/// the line so the token after `Bearer ` is redacted too; any other value
-/// runs to the next whitespace / structural delimiter — except that the
-/// value region continues onto indented YAML-style continuation lines
-/// (`key:\n  value`, folded `key: value\n  cont`, blank-line-separated
-/// `key:\n\n  cont`, block scalars `key: |\n  body`) instead of leaving
-/// the secret in plaintext on a later line. Continuation swallowing stops
-/// at the first following line that does not start with whitespace
-/// indentation (the next key) or at end of input.
-fn redact_value_end(text: &str, start: usize, key: &str) -> usize {
-    let bytes = text.as_bytes();
-    if bytes.get(start) == Some(&b'"') {
-        // Scan for the closing quote; a backslash escapes the next byte, so
-        // `\"` inside the value is not a terminator. A trailing lone `\`
-        // before end of input simply ends the scan (no panic).
-        let mut i = start + 1;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                b'"' => return i + 1,
-                _ => i += 1,
-            }
-        }
-        return text.len();
-    }
-    let to_line_end = matches!(key, "authorization" | "bearer" | "cookie");
-    let mut end = start;
-    let mut at_eol = false;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if to_line_end {
-            if b == b'\n' || b == b'\r' {
-                at_eol = true;
-                break;
-            }
-        } else if b == b'\n' || b == b'\r' {
-            // A line terminator ends the inline value region. Any following
-            // indented line joins the value (YAML continuation semantics,
-            // empty or not); a non-indented line (the next key) does not.
-            at_eol = true;
-            break;
-        } else if b == b' ' || b == b'\t' || b == b'"' || b == b'}' || b == b']' || b == b',' {
-            break;
-        }
-        end += 1;
-    }
-    if at_eol {
-        return yaml_continuation_end(bytes, end);
-    }
-    end
-}
-
-/// The end of a YAML-style continuation value: from a line terminator at
-/// `nl` (with the inline value region having started at `start`), the
-/// following line joins the value region when it starts with whitespace
-/// indentation (the continuation body); a line that does not start with
-/// whitespace (the next key) or end of input ends the region. Blank lines
-/// between the key line and an indented continuation are stepped over
-/// (`key:\n\n  cont` still belongs to the value). Returns `nl` itself when
-/// no continuation line follows (empty value, next key, or only blank
-/// lines).
-fn yaml_continuation_end(bytes: &[u8], nl: usize) -> usize {
-    let mut i = nl;
-    // End of the value region consumed so far: `nl` until at least one
-    // continuation line has been included.
-    let mut end = nl;
-    loop {
-        // Step over the line terminator at i.
-        if i >= bytes.len() {
-            return end;
-        }
-        i += if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            2
-        } else {
-            1
-        };
-        // A blank line does not join the value but does not end it either
-        // (`key:\n\n  cont` still belongs to the value); an indented line
-        // joins; anything else (the next key) or end of input ends it.
-        if i >= bytes.len() {
-            return end;
-        }
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            continue;
-        }
-        if bytes[i] != b' ' && bytes[i] != b'\t' {
-            return end;
-        }
-        // Consume the indented line body; another terminator may introduce
-        // a further continuation line.
-        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-            i += 1;
-        }
-        end = i;
-        if i >= bytes.len() {
-            return end;
-        }
     }
 }
 

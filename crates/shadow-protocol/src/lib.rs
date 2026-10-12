@@ -45,7 +45,8 @@ pub use question::{
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,
 };
 pub use redact::{
-    REDACTED, redact_sensitive_leaves, redact_tree, redact_tree_mapped, strip_sensitive_leaves,
+    REDACTED, redact_sensitive_leaves, redact_tree, redact_tree_mapped, sanitize_text,
+    strip_sensitive_leaves,
 };
 pub use rpc::{
     CODE_PARSE_ERROR, CODE_SERVER_ERROR, ERR_INJECT_AFTER_CANCEL, InboundLine, RPC_METHODS,
@@ -251,7 +252,17 @@ pub use uri::{file_path, file_url};
 /// shadow-contract's ledger and migration chain (header identity), so an
 /// older reader refuses a v29 file as version-too-new — a classified
 /// rejection, never a mid-stream deserialize failure.
-pub const CURRENT_SESSION_VERSION: u32 = 29;
+/// v29 -> v30 (REQ-SHADOW-041, the asyncrewake completion event) is NEW
+/// vocabulary: the `hook_rewake` EVENT kind joins the vocabulary — the
+/// background-completion record the host drains to observe every
+/// `asyncrewake` hook and to wake the agent on a blocking arm (exit 2 or a
+/// `decision=blocked` announcement). The HEADER is untouched and every
+/// v1..=29 file reads unchanged (older files simply never contain the
+/// kind). The step is registered in shadow-contract's ledger and migration
+/// chain (header identity), so an older reader refuses a v30 file as
+/// version-too-new — a classified rejection, never a mid-stream deserialize
+/// failure.
+pub const CURRENT_SESSION_VERSION: u32 = 30;
 
 /// The wire version that introduced the workspace-dirs snapshot kind
 /// (contract 232): `workspace_dirs_changed`. NEW vocabulary, not an
@@ -266,6 +277,13 @@ pub const SESSION_VERSION_WORKSPACE_DIRS: u32 = 28;
 /// (the duration_ms discipline); the constant documents the surface
 /// boundary and anchors the migration registration and tests.
 pub const SESSION_VERSION_TOOL_RESULT_NOTICE: u32 = 29;
+
+/// The wire version that introduced the asyncrewake completion-event kind
+/// (REQ-SHADOW-041): `hook_rewake`. NEW vocabulary, not an additive field:
+/// an older file simply never contains it, so readers need no vintage gate
+/// for correctness. The constant documents the surface boundary and anchors
+/// the migration registration and tests.
+pub const SESSION_VERSION_HOOK_REWAKE: u32 = 30;
 
 /// The wire version that introduced the Lua sandbox run-report kind
 /// (contract 227): `lua_run_report`. NEW vocabulary, not an additive field:
