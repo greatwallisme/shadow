@@ -31,33 +31,99 @@ pub fn redact_tree<F>(value: &Value, sensitive: &F) -> Value
 where
     F: Fn(&str, &Value) -> bool,
 {
-    redact_impl(value, sensitive, &mut Vec::new())
+    redact_walk(
+        value,
+        sensitive,
+        &mut String::new(),
+        &mut LeafStrings::Identity,
+    )
 }
 
-fn redact_impl<'a, F>(value: &'a Value, sensitive: &F, path: &mut Vec<&'a str>) -> Value
+/// [`redact_tree`] with a caller transform applied to every string leaf in
+/// the SAME walk: sensitive replacements flow through the hook too. A
+/// caller that used to re-walk the redacted tree to scrub string values
+/// (the audit pipeline) gets both passes in one traversal instead of
+/// holding an intermediate copy per nesting level (2026-10-12 P0-4
+/// residual: the old two-pass `sanitize_value` re-entered the walk at
+/// every object depth, keeping ~depth+1 concurrent copies of a large
+/// payload alive).
+///
+/// Byte-identical to the two-pass composition: the predicate sees the same
+/// nodes with the same dotted paths, and the two-pass form applied the
+/// string map to the `<redacted>` markers as well — this walk feeds the
+/// marker through the hook the same way.
+#[must_use]
+pub fn redact_tree_mapped<F, M>(value: &Value, sensitive: &F, map_string: &mut M) -> Value
+where
+    F: Fn(&str, &Value) -> bool,
+    M: FnMut(&str) -> String,
+{
+    redact_walk(
+        value,
+        sensitive,
+        &mut String::new(),
+        &mut LeafStrings::Custom(map_string),
+    )
+}
+
+/// The string-leaf transform hook behind [`redact_tree`] /
+/// [`redact_tree_mapped`]: `Identity` clones the leaf verbatim (the
+/// historical behavior, zero extra cost), `Custom` runs the caller's
+/// mapper.
+enum LeafStrings<'a> {
+    Identity,
+    Custom(&'a mut dyn FnMut(&str) -> String),
+}
+
+impl LeafStrings<'_> {
+    fn apply(&mut self, text: &str) -> String {
+        match self {
+            Self::Identity => text.to_owned(),
+            Self::Custom(map) => map(text),
+        }
+    }
+}
+
+/// The single redaction walk (contract 041). The dotted path is carried in
+/// one reusable buffer — a leaf sees the exact string `path.join(".")`
+/// would have built, without a per-key allocation.
+fn redact_walk<F>(
+    value: &Value,
+    sensitive: &F,
+    prefix: &mut String,
+    leaf_strings: &mut LeafStrings<'_>,
+) -> Value
 where
     F: Fn(&str, &Value) -> bool,
 {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
+            let base = prefix.len();
             for (key, value) in map {
-                path.push(key.as_str());
-                if sensitive(&path.join("."), value) {
-                    out.insert(key.clone(), Value::String(REDACTED.to_owned()));
-                } else {
-                    out.insert(key.clone(), redact_impl(value, sensitive, path));
+                if base > 0 {
+                    prefix.push('.');
                 }
-                path.pop();
+                prefix.push_str(key);
+                if sensitive(prefix.as_str(), value) {
+                    out.insert(key.clone(), Value::String(leaf_strings.apply(REDACTED)));
+                } else {
+                    out.insert(
+                        key.clone(),
+                        redact_walk(value, sensitive, prefix, leaf_strings),
+                    );
+                }
+                prefix.truncate(base);
             }
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_impl(item, sensitive, path))
+                .map(|item| redact_walk(item, sensitive, prefix, leaf_strings))
                 .collect(),
         ),
+        Value::String(text) => Value::String(leaf_strings.apply(text)),
         other => other.clone(),
     }
 }
@@ -257,6 +323,57 @@ mod tests {
         assert_eq!(redacted["headers"]["Authorization"], REDACTED);
         assert_eq!(redacted["nested"][0]["safe"], "keep");
         assert_eq!(redacted["nested"][0]["token"], REDACTED);
+    }
+
+    #[test]
+    fn test_redact_tree_mapped_applies_the_string_hook() {
+        // The mapped walk feeds EVERY string leaf through the hook —
+        // surviving values and the `<redacted>` marker alike — while
+        // non-strings pass through untouched and the predicate still sees
+        // the same nodes. The identity form stays equal to `redact_tree`.
+        let leaf_vocabulary = |path: &str, _value: &serde_json::Value| {
+            let leaf = path.rsplit('.').next().unwrap_or(path);
+            crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+        };
+        let value = json!({
+            "note": "plain",
+            "nested": { "token": "secret", "keep": "visible" },
+            "list": ["text", 1, null, false],
+        });
+        let mapped = super::redact_tree_mapped(&value, &leaf_vocabulary, &mut |text: &str| {
+            format!("[{text}]")
+        });
+        assert_eq!(mapped["note"], "[plain]");
+        assert_eq!(mapped["nested"]["token"], format!("[{REDACTED}]"));
+        assert_eq!(mapped["nested"]["keep"], "[visible]");
+        assert_eq!(mapped["list"][0], "[text]");
+        assert_eq!(mapped["list"][1], 1);
+        assert!(mapped["list"][2].is_null());
+        assert_eq!(mapped["list"][3], false);
+        let mut expected = value.clone();
+        expected["nested"]["token"] = json!(REDACTED);
+        assert_eq!(super::redact_tree(&value, &leaf_vocabulary), expected);
+    }
+
+    #[test]
+    fn test_redact_walk_paths_reach_deep_leaves_dotted() {
+        // The reusable path buffer must hand the predicate the exact dotted
+        // path `join(".")` built — deep leaves included. The buffer is an
+        // allocation detail, never a semantics change.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let recorder = |path: &str, _value: &serde_json::Value| {
+            seen.borrow_mut().push(path.to_owned());
+            false
+        };
+        let value = json!({ "a": { "b": { "c": "leaf" } }, "top": 1 });
+        let _untouched = super::redact_tree(&value, &recorder);
+        let seen = seen.into_inner();
+        for expected in ["a", "a.b", "a.b.c", "top"] {
+            assert!(
+                seen.iter().any(|path| path == expected),
+                "predicate never saw {expected:?} (saw {seen:?})"
+            );
+        }
     }
 
     #[test]

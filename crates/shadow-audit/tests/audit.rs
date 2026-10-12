@@ -1530,6 +1530,110 @@ fn test_tool_summary_capped_with_marker() {
     assert!(!record.summary.contains("truncated"));
 }
 
+fn legacy_two_pass_sanitize(value: &Value) -> Value {
+    // The retired two-pass shape (redact the whole tree, then re-walk it to
+    // scrub strings), kept here as the independent oracle pinning the fused
+    // single-walk `sanitize_value` byte-identical (2026-10-12 P0-4 residual
+    // refactor).
+    let redacted = shadow_protocol::redact_tree(value, &|path, _value| {
+        let leaf = path.rsplit('.').next().unwrap_or(path);
+        shadow_audit::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+    });
+    match redacted {
+        Value::String(text) => Value::String(shadow_audit::sanitize_text(&text)),
+        Value::Array(items) => Value::Array(items.iter().map(legacy_two_pass_sanitize).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, legacy_two_pass_sanitize(&value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+#[test]
+fn test_sanitize_value_fused_walk_matches_two_pass_form() {
+    // Deep trees: sensitive keys at several depths, a sensitive key holding
+    // a whole subtree, arrays, inline credentials in long strings and
+    // non-string leaves — the fused walk must emit exactly what the retired
+    // two-pass pipeline emitted.
+    let cases = vec![
+        json!({}),
+        json!("top-level string with token=sk-plain inside"),
+        json!([1, "two", null, false, { "password": "pw=hunter2" }]),
+        json!({ "api_key": "sk-a", "note": "api_key=sk-hidden tail" }),
+        json!({ "a": { "b": { "c": { "token": "deep", "keep": "x=1 y=2" } } } }),
+        json!({ "key": { "nested_secret": "value", "inner": "k=v" } }),
+        json!({ "list": [{ "password": "p=1" }, { "password": "p=2" }], "n": 3 }),
+    ];
+    for tree in cases {
+        assert_eq!(
+            shadow_audit::sanitize_value(&tree),
+            legacy_two_pass_sanitize(&tree),
+            "fused walk diverged from the two-pass form on {tree}"
+        );
+    }
+}
+
+#[test]
+fn test_tool_call_summary_gated_truncating_walk_is_byte_identical() {
+    // 2026-10-12 P0-4 residual: the gated arm sanitizes through the
+    // truncating single walk (string leaves cut AFTER their scrub, at the
+    // serialized byte cap measured in chars). The cut sits past the byte
+    // cap the sink retains, so the emitted summary must equal the full
+    // pipeline's — verified against an oracle assembled from the pub faces
+    // only, replicating the byte cap and the audit row cut.
+    let args = json!({
+        "api_key": "sk-live-secret-value",
+        "content": "x".repeat(300_000),
+    });
+    let call = event(
+        13,
+        EventKind::ToolCall {
+            call_id: "c13".to_owned(),
+            tool_name: "write".to_owned(),
+            arguments: args.clone(),
+        },
+    );
+    let record = project(&call).expect("tool call audited");
+    assert!(
+        !record.summary.contains("sk-live-secret-value"),
+        "the retained prefix stays sanitized: {:?}",
+        record.summary
+    );
+    assert!(
+        record.summary.contains("<redacted>"),
+        "the keyed secret is redacted in the retained prefix"
+    );
+    let sanitized = shadow_audit::sanitize_value(&args);
+    let serialized = serde_json::to_string(&sanitized).expect("value serializes");
+    let cap = shadow_audit::MAX_TOOL_SUMMARY_CHARS * 4 + 4;
+    let mut retained = serialized.as_bytes();
+    if retained.len() > cap {
+        retained = &retained[..cap];
+    }
+    while let Err(error) = std::str::from_utf8(retained) {
+        retained = &retained[..error.valid_up_to()];
+    }
+    let retained = std::str::from_utf8(retained).expect("the utf8 repair converges");
+    let mut summary = format!("tool_call write: {retained}");
+    if summary.chars().count() > shadow_audit::MAX_TOOL_SUMMARY_CHARS {
+        let mut cut: String = summary
+            .chars()
+            .take(shadow_audit::MAX_TOOL_SUMMARY_CHARS)
+            .collect();
+        while !cut.is_empty() && !cut.chars().next_back().is_some_and(char::is_alphanumeric) {
+            cut.pop();
+        }
+        cut.push_str(" …(arguments truncated at the audit row cap)");
+        summary = cut;
+    }
+    assert_eq!(
+        record.summary, summary,
+        "the gated summary left the full-pipeline byte path"
+    );
+}
+
 #[test]
 fn test_header_line_escapes_session_id() {
     // Batch 4c2 (third-party review N-7): an id carrying a quote or

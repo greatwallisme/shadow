@@ -59,19 +59,40 @@ pub struct AuditRecord {
 /// command string under `args`) into the audit summary — the value-level
 /// pass is the same `sanitize_text` single source the rollout export face
 /// applies to tool arguments, so both faces redact identically.
+///
+/// 2026-10-12 P0-4 residual: the whole sanitize is ONE protocol walk — the
+/// text scrub rides `redact_tree_mapped` instead of re-walking the redacted
+/// tree, so a large payload is duplicated exactly once instead of once per
+/// nesting level. Output is byte-identical to the retired two-pass form
+/// (both redaction and the scrub are idempotent, and the `<redacted>`
+/// marker flows through the scrub in both forms).
 #[must_use]
 pub fn sanitize_value(value: &Value) -> Value {
-    let redacted = shadow_protocol::redact_tree(value, &sensitive_leaf);
-    match redacted {
-        Value::String(text) => Value::String(sanitize_text(&text)),
-        Value::Array(items) => Value::Array(items.iter().map(sanitize_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, sanitize_value(&value)))
-                .collect(),
-        ),
-        other => other,
+    shadow_protocol::redact_tree_mapped(value, &sensitive_leaf, &mut sanitize_text)
+}
+
+/// The gated-arm form of [`sanitize_value`]: the same single walk with
+/// string leaves cut to `max_string_chars` chars AFTER their scrub — the
+/// cut never precedes sanitization, so the retained prefix stays scrubbed
+/// text (the audit red line). This bounds the sanitized copy of an
+/// over-cap payload: the walk's output holds at most ~4 bytes per kept
+/// char per string leaf instead of a full-size duplicate of the arguments.
+fn sanitize_value_truncated(value: &Value, max_string_chars: usize) -> Value {
+    shadow_protocol::redact_tree_mapped(value, &sensitive_leaf, &mut |text: &str| {
+        truncate_chars(sanitize_text(text), max_string_chars)
+    })
+}
+
+/// Char-boundary-safe cut to `max_chars` chars, no marker appended: the
+/// gated arm's byte cap sits at or below the cut length in bytes (a char
+/// costs at least one byte), so a cut tail can never reach the serialized
+/// region the capped sink retains — the output cannot tell the truncated
+/// walk from the untruncated one.
+fn truncate_chars(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
     }
+    text.chars().take(max_chars).collect()
 }
 
 /// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
@@ -391,9 +412,16 @@ fn tool_call_summary(tool_name: &str, arguments: &Value) -> String {
         ));
     }
     let mut sink = CappedSink::new(TOOL_SUMMARY_SERIALIZED_CAP);
+    // The capped arm sanitizes through the truncating walk: string leaves
+    // are cut at the serialized byte cap AFTER their scrub, so the
+    // sanitized tree never duplicates a huge payload at full size. The cut
+    // length sits at/after the byte cap (a char costs >= 1 byte), so the
+    // serialized prefix the sink retains is byte-identical to the
+    // untruncated form — the summary below cannot tell the two apart.
+    let sanitized = sanitize_value_truncated(arguments, TOOL_SUMMARY_SERIALIZED_CAP);
     // Serializing a `serde_json::Value` is infallible; the only error
     // source is the sink itself, which never fails by construction.
-    let _unused = serde_json::to_writer(&mut sink, &sanitize_value(arguments));
+    let _unused = serde_json::to_writer(&mut sink, &sanitized);
     truncate_tool_summary(format!("tool_call {tool_name}: {}", sink.into_string()))
 }
 
@@ -905,13 +933,18 @@ impl AuditLog {
     ///
     /// Returns [`AuditError::Serialize`] when a record cannot be serialized.
     pub fn export_bytes(events: &[Event]) -> Result<Vec<u8>, AuditError> {
-        let records = events.iter().filter_map(project).collect::<Vec<_>>();
+        // One pass: project, serialize, emit (2026-10-12 sweep). The retired
+        // record `Vec` bought nothing — this loop was its only consumer —
+        // and held every projected record in memory at once. Byte shape
+        // unchanged: same order, same newline termination.
         let mut bytes = Vec::new();
-        for record in &records {
-            let line =
-                serde_json::to_string(record).map_err(|e| AuditError::Serialize(e.to_string()))?;
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
+        for event in events {
+            if let Some(record) = project(event) {
+                let line = serde_json::to_string(&record)
+                    .map_err(|e| AuditError::Serialize(e.to_string()))?;
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.push(b'\n');
+            }
         }
         Ok(bytes)
     }

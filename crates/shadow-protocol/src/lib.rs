@@ -44,7 +44,9 @@ pub use question::{
     ASK_USER_QUESTION_TOOL_NAME, QuestionAnnotationEntry, QuestionAnswer, QuestionOption,
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,
 };
-pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
+pub use redact::{
+    REDACTED, redact_sensitive_leaves, redact_tree, redact_tree_mapped, strip_sensitive_leaves,
+};
 pub use rpc::{
     CODE_PARSE_ERROR, CODE_SERVER_ERROR, ERR_INJECT_AFTER_CANCEL, InboundLine, RPC_METHODS,
     ReplyLine, RpcImmediateArm, RpcMethod, RpcMethodDispatch, RpcMethodFace, RpcRequest,
