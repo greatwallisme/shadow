@@ -1415,12 +1415,12 @@ async fn test_rewake_notices_bounded_drop_oldest() {
     // Readiness: every one of the 260 completions stamped its marker —
     // the notice queue is final the moment the count reaches 260.
     for _ in 0..600 {
-        if std::fs::read_dir(&done_dir).map_or(0, |entries| entries.count()) == 260 {
+        if std::fs::read_dir(&done_dir).map_or(0, std::iter::Iterator::count) == 260 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let stamped = std::fs::read_dir(&done_dir).map_or(0, |entries| entries.count());
+    let stamped = std::fs::read_dir(&done_dir).map_or(0, std::iter::Iterator::count);
     assert_eq!(stamped, 260, "every completion landed");
     // The marker is stamped by the CHILD; the record + notice pushes ride
     // the task continuation polled AFTER the child exit. Yield so every

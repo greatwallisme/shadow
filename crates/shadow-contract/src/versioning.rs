@@ -267,6 +267,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "sdk: client-face shape change only — no data migration",
     )
     .expect("shipped sdk v3 migration registers");
+    // The v3→v4 SDK surface addition (contract 184 F4 + REQ-SHADOW-041,
+    // 2026-10-13): the transport hosts' tail harvest — reaped background
+    // hook failures plus every asyncrewake completion as parent-attributed
+    // events (`AgentHarness::exit_background_harvest`) — so the serve face's session file
+    // carries the same background-face batch the rpc face rides on its run
+    // response. Additive control-plane face only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 4,
+            surface: Surface::Sdk,
+            description: "exit background harvest face: AgentHarness::exit_background_harvest mints reaped hook failures plus asyncrewake completions (contract 184 F4 serve parity; REQ-SHADOW-041 residual closure)".to_owned(),
+        },
+        "sdk: additive face only — no data migration",
+    )
+    .expect("shipped sdk v4 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

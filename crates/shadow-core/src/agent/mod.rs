@@ -34,6 +34,9 @@ pub use self::compaction::{
     AUDITED_SHARED_SURFACES, MAIN_COMPACT_RESET_SURFACES, audit_compactor_independence,
     crosscheck_audit_report, detect_shared_state_touch,
 };
+// The notice-shape single source (REQ-SHADOW-041): every exit face maps
+// its drained completions through this one function.
+pub use self::hooks::rewake_notice_kind;
 use self::hooks::{HookEngine, HookVerdict};
 pub use self::title::{clean_title, conversation_tail_text, generate_session_title};
 

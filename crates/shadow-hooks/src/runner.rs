@@ -647,15 +647,10 @@ impl HookRunner {
     /// A background failure or timeout is logged (it must not vanish
     /// silently), but never escalates into the sync decision — async hooks do
     /// not block by contract 013.
-    fn dispatch_async(
-        &self,
-        hook: &Hook,
-        event: HookEvent,
-        context: &HookContext,
-        rewake_sink: Option<Arc<Mutex<Vec<RewakeRecord>>>>,
-    ) {
-        hook.mark_run();
-        let task = AsyncTask {
+    /// Snapshots the dispatch inputs into the background task's owned
+    /// envelope: the spawn moves the task, the dispatcher keeps none of it.
+    fn background_task(&self, hook: &Hook, event: HookEvent, context: &HookContext) -> AsyncTask {
+        AsyncTask {
             hook_event: event,
             tool_name: context.tool_name.clone(),
             tool_input: context.tool_input.clone(),
@@ -672,7 +667,18 @@ impl HookRunner {
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
             agent_runner: self.agent_runner.clone(),
-        };
+        }
+    }
+
+    fn dispatch_async(
+        &self,
+        hook: &Hook,
+        event: HookEvent,
+        context: &HookContext,
+        rewake_sink: Option<Arc<Mutex<Vec<RewakeRecord>>>>,
+    ) {
+        hook.mark_run();
+        let task = self.background_task(hook, event, context);
         let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
         let in_flight = Arc::clone(&self.in_flight);

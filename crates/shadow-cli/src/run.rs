@@ -886,20 +886,6 @@ pub(crate) fn hook_rewake_reminder_body(
     body
 }
 
-/// The single `HookRewakeNotice` -> `EventKind::HookRewake` event-shape
-/// mapping (REQ-SHADOW-041): the run-mode exit harvest and the interactive
-/// drain faces persist the SAME five fields, so the persisted shape cannot
-/// drift between the headless and interactive sessions.
-pub(crate) fn rewake_notice_kind(notice: shadow_hooks::HookRewakeNotice) -> EventKind {
-    EventKind::HookRewake {
-        hook: notice.label,
-        event: notice.event.as_str().to_owned(),
-        outcome: notice.outcome,
-        blocking: notice.blocking,
-        output: notice.output_tail,
-    }
-}
-
 /// The delivered-body set for the HookRewake replay dedup (REQ-SHADOW-041
 /// review fix): a body that already owns a `UserPrompt` record — the idle
 /// wake face submits it through the standard prompt path, the 224 mid-turn
@@ -4540,7 +4526,6 @@ pub async fn run(
     // failure records into the same batch — a background failure never dies
     // with the process (CC finalizePendingAsyncHooks parity). Exit-path
     // only: the turn flow and 013's fire-and-forget faces are untouched.
-    agent.reap_background_hook_failures();
     // Contract 204 exit arm: the single teardown point (reap_lsp).
     reap_lsp(lsp_manager.as_ref()).await;
     // 187-F14: the reap batch's turn id is parent-attributed from the loop's
@@ -4550,13 +4535,7 @@ pub async fn run(
     // REQ-SHADOW-041: the asyncrewake completions join the same harvest —
     // EVERY completion (blocking or not) persists as a `hook_rewake` event;
     // run has no next-turn semantics, so nothing wakes here.
-    let mut exit_kinds: Vec<EventKind> = agent.take_pending_hook_failures();
-    exit_kinds.extend(
-        agent
-            .take_rewake_notices()
-            .into_iter()
-            .map(rewake_notice_kind),
-    );
+    let exit_kinds: Vec<EventKind> = agent.exit_background_harvest();
     let mut exit_reap: Vec<shadow_protocol::Event> = exit_kinds
         .into_iter()
         .enumerate()

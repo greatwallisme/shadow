@@ -705,12 +705,14 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                         )
                         .await;
                         // Contract 184 F4 revision (exit reap): rpc owns no
-                        // session store, so reaped background failures ride
-                        // THIS response's event face — the last stream a
-                        // client sees before the process may exit.
-                        agent.reap_background_hook_failures();
+                        // session store, so the background faces ride THIS
+                        // response's event face — the last stream a client
+                        // sees before the process may exit. REQ-SHADOW-041:
+                        // the asyncrewake completions join the same batch;
+                        // rpc has no wake face, so the reminder bodies drop
+                        // here and their facts ride the events.
                         let mut reaped: Vec<shadow_protocol::Event> = agent
-                            .take_pending_hook_failures()
+                            .exit_background_harvest()
                             .into_iter()
                             .enumerate()
                             .map(|(index, kind)| {
@@ -1070,6 +1072,96 @@ mod tests {
             "the lane carries exactly the notification: {written:?}"
         );
         assert!(!reply.is_empty(), "the reply returns through the value");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_run_response_harvests_rewake_completion() {
+        // Contract 184 F4 + REQ-SHADOW-041: the run response is rpc's
+        // drain face — a completion sitting in the runner queue when the
+        // turn ends rides THIS response's event list (the residual the
+        // 6aec668 review left: rpc and serve had no drain face at all).
+        struct TempDir(std::path::PathBuf);
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "shadow-rpc-tail-{tag}-{}-{}",
+                    std::process::id(),
+                    chrono::Utc::now().timestamp_subsec_nanos()
+                ));
+                std::fs::create_dir_all(&path).expect("dir creates");
+                Self(path)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir::new("rewake");
+        let marker = dir.0.join("rewake-marker");
+        let marker_text = marker.display().to_string();
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PostToolUse,
+                shadow_hooks::HookCommand::Command(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    format!("echo done > {marker_text}"),
+                ]),
+            )
+            .mode(shadow_hooks::HookMode::AsyncRewake),
+        ));
+        let mut agent = shared_agent(Arc::new(ScriptedProvider::new(
+            "rpc-rewake",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        )));
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        let fixture = fixture(agent);
+        {
+            // The fire is the host face; the MARKER FILE is the completion
+            // observation (the queue must stay UNTOUCHED — the harvest is
+            // the face under test, and take-away polling would eat the
+            // notice before the response can drain it).
+            let agent = fixture.shared.agent.lock().await;
+            let context = shadow_hooks::HookContext {
+                cwd: dir.0.clone(),
+                ..shadow_hooks::HookContext::default()
+            };
+            agent
+                .fire_host_event(shadow_hooks::HookEvent::PostToolUse, context)
+                .await
+                .expect("the host face fires");
+        };
+        let mut landed = false;
+        for _ in 0..100 {
+            if marker.exists() {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(landed, "the background dispatch completes (marker lands)");
+        let reply = answer_line(
+            &fixture.shared.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&reply).expect("the reply is json");
+        let events = value["result"]["events"]
+            .as_array()
+            .expect("the event list");
+        let rewakes: Vec<_> = events
+            .iter()
+            .filter(|event| event.to_string().contains("hook_rewake"))
+            .collect();
+        assert_eq!(
+            rewakes.len(),
+            1,
+            "the harvest lands the completion on the response face"
+        );
     }
 
     /// A throwaway memory store under the system temp dir, removed by the

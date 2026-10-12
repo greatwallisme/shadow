@@ -691,7 +691,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v9, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
+            "contract: cli v9, config v2, session v{CURRENT_SESSION_VERSION}, sdk v4"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"

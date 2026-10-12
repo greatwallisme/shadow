@@ -5306,7 +5306,14 @@ async fn event_loop(
         let action = key_router(&event, &mut router, false, prompt.text(), prompt.cursor());
         match action {
             UiAction::Scroll(delta) => model.scroll_by(delta),
-            UiAction::Exit => return Ok(()),
+            UiAction::Exit => {
+                // Contract 184 F4 + REQ-SHADOW-041 exit parity: the key exit runs
+                // the same background harvest the /quit route does — a completion
+                // or a failure racing the exit key would die with the process.
+                let kinds = agent.exit_background_harvest();
+                persist_exit_batch(agent, model, store.as_ref(), session_id.as_deref(), kinds);
+                return Ok(());
+            }
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => {
                 if let Some(call_id) = model.toggle_latest_tool() {
@@ -5952,37 +5959,16 @@ async fn submit_route(
             // append_batch allocates the on-disk seqs itself;
             // the in-memory seq face here is just the event's
             // carry-along envelope.
-            agent.reap_background_hook_failures();
-            let mut reaped = agent.take_pending_hook_failures();
-            // REQ-SHADOW-041: the asyncrewake completions join the same
-            // harvest — every completion persists as a hook_rewake event
-            // before the session closes (the run-mode exit harvest parity).
-            reaped.extend(
-                agent
-                    .take_rewake_notices()
-                    .into_iter()
-                    .map(crate::run::rewake_notice_kind),
-            );
-            if !reaped.is_empty()
-                && let Some(sid) = session_id.as_deref()
-                && let Some(store) = store
-            {
-                // 187-F14: the reap batch's turn id comes from the
-                // loop's own counter — the session file's last
-                // line can be a child-attributed record (turn id
-                // = subagent_id), so positional inference from the
-                // file tail misattributes the failure. seqs are
-                // positional carry-along only: `append_batch`
-                // renumbers at the write boundary.
-                let batch: Vec<shadow_protocol::Event> = reaped
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
-                    .collect();
-                if let Err(e) = store.append_batch(sid, &batch) {
-                    model.warn_notice(format!("persist failed: {e}"));
-                }
-            }
+            // Contract 184 F4 revision (exit reap) + REQ-SHADOW-041: the core
+            // harvest reaps completed / cancelled background hook dispatches and
+            // collects their pending failure kinds plus every asyncrewake
+            // completion — a background failure or completion never dies with the
+            // process (CC finalizePendingAsyncHooks parity; the run-mode exit
+            // batch parity). persist_exit_batch lands it through the envelope
+            // face (append_batch allocates the on-disk seqs itself; the in-memory
+            // seqs here are carry-along only).
+            let kinds = agent.exit_background_harvest();
+            persist_exit_batch(agent, model, store, session_id.as_deref(), kinds);
             return RouteOutcome::Exit;
         }
         SubmitRoute::Prompt => {}
@@ -7037,7 +7023,10 @@ fn log_rewake_events(
         .cloned()
         .enumerate()
         .map(|(index, notice)| {
-            agent.parent_envelope(index as u64 + 1, crate::run::rewake_notice_kind(notice))
+            agent.parent_envelope(
+                index as u64 + 1,
+                shadow_core::agent::rewake_notice_kind(notice),
+            )
         })
         .collect();
     if let Some(session_id) = session_id
@@ -7050,6 +7039,81 @@ fn log_rewake_events(
         model.apply(event);
     }
     model.flush_text();
+}
+
+/// Envelopes and persists one exit-harvest batch (contract 184 F4 /
+/// 187-F14): the kinds ride the loop's own envelope face — positional
+/// carry-along seqs, `append_batch` renumbers at the write boundary —
+/// and one `append_batch` lands them; a failed write is a warning
+/// notice, never a blocked exit. Empty kinds are a no-op, so a caller
+/// arm stays flat when nothing is pending.
+fn persist_exit_batch(
+    agent: &AgentLoop,
+    model: &mut Model,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    kinds: Vec<shadow_protocol::EventKind>,
+) {
+    if kinds.is_empty() {
+        return;
+    }
+    if let (Some(session_id), Some(store)) = (session_id, store) {
+        let batch: Vec<shadow_protocol::Event> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
+            .collect();
+        if let Err(e) = store.append_batch(session_id, &batch) {
+            model.warn_notice(format!("persist failed: {e}"));
+        }
+    }
+}
+
+/// The turn select's shared exit funnel (REQ-SHADOW-041 residual closure
+/// with contract 184 F4): every terminal exit inside the select, a draw
+/// failure, a mid-turn exit action, a dead input stream, the hangup, used
+/// to skip every drain face, so the drained-but-unlogged rewake notices,
+/// the runner's final completions and the pending failure kinds died
+/// with the per-turn slots. One body: settle the flush lane, land the
+/// streamed residue, log the notices (slot plus a final runner take) and
+/// persist the failure batch. `land_residue` is false on the completion
+/// arm's draw-failure exit: that arm already persisted the turn's
+/// authoritative list, and a residue drain there would re-append lines
+/// the tail covered.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the funnel is the hangup arm's discipline, named; every argument is a distinct select collaborator (the same shape drive_turn documents)"
+)]
+async fn turn_exit_harvest(
+    agent: &mut AgentLoop,
+    model: &mut Model,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    flusher: &mut LiveTurnFlusher,
+    flush_lane: &mut FlushLane,
+    rewake_unlogged: &std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
+    rewake_runner: Option<&std::sync::Arc<shadow_hooks::HookRunner>>,
+    land_residue: bool,
+) {
+    if land_residue {
+        flusher.settle_waiting(flush_lane).await;
+        if let Some(store) = store
+            && flusher.has_residue()
+        {
+            let residue = flusher.drain_residue();
+            flusher.cursor = persist_turn_tail(store, session_id, &residue, 0, model);
+        }
+    }
+    let mut notices = rewake_unlogged
+        .lock()
+        .map(|mut slot| std::mem::take(&mut *slot))
+        .unwrap_or_default();
+    if let Some(runner) = rewake_runner {
+        notices.extend(runner.take_rewake_notices());
+    }
+    log_rewake_events(agent, model, store, session_id, &notices);
+    let kinds = agent.exit_background_harvest();
+    persist_exit_batch(agent, model, store, session_id, kinds);
 }
 
 enum TurnDrive {
@@ -7521,6 +7585,18 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                 {
+                    turn_exit_harvest(
+                        agent,
+                        model,
+                        store,
+                        session_id,
+                        &mut flusher,
+                        &mut flush_lane,
+                        &rewake_unlogged,
+                        rewake_runner.as_ref(),
+                        false,
+                    )
+                    .await;
                     return TurnDrive::Exit;
                 }
                 // A cancelled / failed turn must not poison the next
@@ -7586,29 +7662,23 @@ async fn drive_turn(
                 // it (155 review fix — a stale prior-failure list
                 // here duplicated already-landed lines).
                 drop(run);
-                // Wait out an in-flight mid-turn write before the residue
-                // drain filters (settle_waiting, 2026-09-21 review fix).
-                flusher.settle_waiting(&mut flush_lane).await;
-                if let Some(store) = store
-                    && flusher.has_residue()
-                {
-                    let residue = flusher.drain_residue();
-                    flusher.cursor = persist_turn_tail(
-                        store,
-                        session_id,
-                        &residue,
-                        0,
-                        model,
-                    );
-                }
-                // REQ-SHADOW-041: the hangup still lands the mid-turn
-                // completions' observability events — the same discipline
-                // as the residue flush above (the terminal face must not
-                // eat what already happened).
-                if let Ok(mut slot) = rewake_unlogged.lock() {
-                    let drained = std::mem::take(&mut *slot);
-                    log_rewake_events(agent, model, store, session_id, &drained);
-                }
+                // REQ-SHADOW-041 residual closure: the hangup is one face of the
+                // shared exit funnel — settle the flush lane, land the residue,
+                // log the notices (slot + a final runner take) and persist the
+                // pending failure batch (contract 184 F4), like every other
+                // terminal exit.
+                turn_exit_harvest(
+                    agent,
+                    model,
+                    store,
+                    session_id,
+                    &mut flusher,
+                    &mut flush_lane,
+                    &rewake_unlogged,
+                    rewake_runner.as_ref(),
+                    true,
+                )
+                .await;
                 return TurnDrive::Exit;
             }
             // Park-driven dialog (contract 169 revision): an ask
@@ -7644,6 +7714,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                 }
@@ -7662,6 +7745,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                 }
@@ -7755,6 +7851,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                 }
@@ -7952,21 +8061,18 @@ async fn drive_turn(
                     // rule as the hangup arm: the flusher's own
                     // residue, never the completed-turn view.
                     drop(run);
-                    // Wait out an in-flight mid-turn write before the
-                    // residue drain filters (settle_waiting, review fix).
-                    flusher.settle_waiting(&mut flush_lane).await;
-                    if let Some(store) = store
-                        && flusher.has_residue()
-                    {
-                        let residue = flusher.drain_residue();
-                        flusher.cursor = persist_turn_tail(
-                            store,
-                            session_id,
-                            &residue,
-                            0,
-                            model,
-                        );
-                    }
+                    turn_exit_harvest(
+                        agent,
+                        model,
+                        store,
+                        session_id,
+                        &mut flusher,
+                        &mut flush_lane,
+                        &rewake_unlogged,
+                        rewake_runner.as_ref(),
+                        true,
+                    )
+                    .await;
                     return TurnDrive::Exit;
                 };
                 // Dialog keys first (contract 153 / 169 revision):
@@ -8017,6 +8123,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                     continue;
@@ -8030,6 +8149,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                     continue;
@@ -8049,6 +8181,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                     continue;
@@ -8063,6 +8208,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                     continue;
@@ -8096,7 +8254,22 @@ async fn drive_turn(
                         // frame.
                         restore_queue_into_editor(&model.queued, prompt);
                     }
-                    UiAction::Exit => return TurnDrive::Exit,
+                    UiAction::Exit => {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
+                        return TurnDrive::Exit;
+                    }
                     UiAction::Scroll(delta) => model.scroll_by(delta),
                     UiAction::ToggleLatestTool => {
                         if let Some(call_id) = model.toggle_latest_tool() {
@@ -8180,6 +8353,19 @@ async fn drive_turn(
                         .draw(|frame| renderer.draw(frame, model))
                         .is_err()
                     {
+                        drop(run);
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            true,
+                        )
+                        .await;
                         return TurnDrive::Exit;
                     }
                 }
@@ -13985,9 +14171,24 @@ mod tests {
                     .map(|end| &hangup_rest[..end])
             })
             .expect("the hangup arm exists");
+        // REQ-SHADOW-041 residual closure: the hangup arm routes the
+        // SHARED exit funnel, and the funnel body — not the arm — lands
+        // the flusher's own residue (every terminal exit rides one body).
+        let funnel = production
+            .find("async fn turn_exit_harvest(")
+            .expect("the shared exit funnel exists");
+        let funnel_body = &production[funnel
+            ..production[funnel..]
+                .find("\n}\n")
+                .expect("the funnel closes")
+                + funnel];
         assert!(
-            hangup.contains("drain_residue()"),
-            "the hangup arm persists the flusher's own residue"
+            hangup.contains("turn_exit_harvest("),
+            "the hangup arm routes the shared exit funnel"
+        );
+        assert!(
+            funnel_body.contains("has_residue()") && funnel_body.contains("persist_turn_tail("),
+            "the funnel persists the flusher's own residue"
         );
         // The CALL form, not a comment mention: no `agent.last_events()`
         // expression inside the hangup arm (comments explaining the ban are
@@ -23021,4 +23222,33 @@ mod rearm_watcher_tests {
         rearm_additional_watchers(&agent, None, &mut stops);
         assert!(stops.is_empty(), "nothing arms without the signal lane");
     }
+}
+
+// REQ-SHADOW-041 residual closure: EVERY terminal exit inside the turn
+// select rides the shared exit funnel — a bare `return TurnDrive::Exit` in the
+// driver strands the drained rewake notices, the runner's final
+// completions and the pending failure kinds in the dying per-turn
+// slots (the 6aec668 review's residual, closed 2026-10-13).
+#[test]
+fn test_every_turn_exit_runs_the_exit_funnel() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+    let production = source
+        .find("mod tests {")
+        .map_or(source.as_str(), |pos| &source[..pos]);
+    let start = production
+        .find("async fn drive_turn(")
+        .expect("the turn driver exists");
+    let driver = &production[start..];
+    let returns = driver.matches("return TurnDrive::Exit").count();
+    let funnels = driver.matches("turn_exit_harvest(").count();
+    assert_eq!(
+        returns, funnels,
+        "every terminal exit rides the shared funnel: {returns} returns /
+ {funnels} funnels"
+    );
+    assert!(
+        returns >= 10,
+        "the exit census holds (twelve terminal faces): {returns}"
+    );
 }

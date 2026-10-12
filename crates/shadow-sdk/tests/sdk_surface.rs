@@ -104,6 +104,8 @@ mod signature_pins {
         ) -> AgentHarness;
         let _: NewFace = AgentHarness::new;
         let _: fn(AgentLoop) -> AgentHarness = AgentHarness::from_assembled;
+        let _: fn(&mut AgentHarness) -> Vec<shadow_protocol::Event> =
+            AgentHarness::exit_background_harvest;
         let _: fn(&mut AgentHarness, &str) -> Result<(), SdkError> = AgentHarness::inject;
         let _: fn(&mut AgentHarness) = AgentHarness::cancel;
         let _: fn(&mut AgentHarness) = AgentHarness::reset;
@@ -189,6 +191,7 @@ fn test_sdk_type_surface_frozen() {
     let _ = AgentHarness::last_events;
     let _ = AgentHarness::subscribe;
     let _ = AgentHarness::agent_ref;
+    let _ = AgentHarness::exit_background_harvest;
     let _ = AgentHarness::is_cancelled;
     let _ = AgentHarness::interrupt_event;
     let _ = AgentHarness::cancel;
@@ -235,8 +238,8 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         ledger.latest_version(shadow_contract::Surface::Sdk),
-        3,
-        "the ledger carries v2 (handle_rpc/conformance) and v3 (client faces): \
+        4,
+        "the ledger carries v2 (handle_rpc/conformance), v3 (client faces) and v4 (exit background harvest): \
          {sdk_versions:?}"
     );
 }

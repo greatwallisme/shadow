@@ -38,6 +38,22 @@ fn slot_read(slot: &HookSlot) -> Option<Arc<shadow_hooks::HookRunner>> {
     )
 }
 
+/// The single `HookRewakeNotice` -> `EventKind::HookRewake` event-shape
+/// mapping (REQ-SHADOW-041): every drain face — the run exit harvest, the
+/// rpc response tail, the serve turn tail, the interactive drains —
+/// persists the SAME five fields, so the persisted shape cannot drift
+/// between the headless, remote and interactive sessions.
+#[must_use]
+pub fn rewake_notice_kind(notice: shadow_hooks::HookRewakeNotice) -> EventKind {
+    EventKind::HookRewake {
+        hook: notice.label,
+        event: notice.event.as_str().to_owned(),
+        outcome: notice.outcome,
+        blocking: notice.blocking,
+        output: notice.output_tail,
+    }
+}
+
 /// The shared trail handle: the `Arc` moves into spawned observability
 /// dispatches (which outlive the dispatch call) and backs the engine's
 /// private field.
@@ -1080,6 +1096,27 @@ impl AgentLoop {
             return Vec::new();
         };
         runner.take_rewake_notices()
+    }
+
+    /// The exit background harvest (contract 184 F4 + REQ-SHADOW-041):
+    /// reaps completed / cancelled background hook dispatches, then
+    /// collects their pending failure kinds plus every asyncrewake
+    /// completion as event kinds for the caller's exit batch. Exit-path
+    /// only: the turn flow and 013's fire-and-forget faces are untouched.
+    /// The single source every exit face consumes (run's exit batch, the
+    /// rpc response tail, the serve turn tail, the interactive drains) —
+    /// a face that bypasses this for its failure kinds also silently
+    /// drops the completion notices, so the two stay welded here.
+    #[must_use]
+    pub fn exit_background_harvest(&mut self) -> Vec<EventKind> {
+        self.reap_background_hook_failures();
+        let mut kinds = self.take_pending_hook_failures();
+        kinds.extend(
+            self.take_rewake_notices()
+                .into_iter()
+                .map(rewake_notice_kind),
+        );
+        kinds
     }
 
     /// The wake-source handle for the notice queue (REQ-SHADOW-041),

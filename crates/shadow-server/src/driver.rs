@@ -632,6 +632,21 @@ impl ServeDriver for ServeHarness {
                     // nothing to persist beyond the prompt already sent.
                     None => {}
                 }
+
+                // Contract 184 F4 + REQ-SHADOW-041 serve tail: the
+                // transport's response face is the session file — the
+                // turn's background faces (reaped hook failures plus every
+                // asyncrewake completion) harvest into their own persisted
+                // batch here, the batch rpc rides on its run response. No
+                // wake face on serve: the reminder bodies drop, their facts
+                // ride the events.
+                let tail = harness.lock().await.exit_background_harvest();
+                if !tail.is_empty() {
+                    persist_logged(&store, &session_id, &tail, false);
+                    if let Some(audit) = &audit {
+                        append_audit_logged(audit, &session_id, &tail).await;
+                    }
+                }
                 // Contract 231 revision (2026-10-03 F-4): a turn that died
                 // without walking a cancel / disconnect release path (a
                 // timeout unwind, a failure) leaves its ask parked in the

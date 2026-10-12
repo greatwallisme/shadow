@@ -1002,4 +1002,110 @@ mod tests {
             "each injected line feeds the 160 prose gate (F-14)"
         );
     }
+
+    /// REQ-SHADOW-041 residual closure + contract 184 F4: the serve face
+    /// had NO drain at all — a completion sitting in the runner queue when
+    /// the turn task ends never persisted anywhere. The tail harvest must
+    /// land the notice in the session file (the batch rpc answers with on
+    /// its run response; serve's response face is the session file).
+    #[tokio::test]
+    async fn test_serve_turn_tail_harvests_rewakes_completion() {
+        let guard = ServeTestDir::new("rewake-tail");
+        let provider: std::sync::Arc<dyn shadow_provider::Provider> =
+            std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
+                "test-model",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok".to_owned(),
+                }]],
+            ));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PostToolUse,
+                shadow_hooks::HookCommand::Command(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "echo done > rewake-marker".to_owned(),
+                ]),
+            )
+            .mode(shadow_hooks::HookMode::AsyncRewake),
+        ));
+        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let context = std::sync::Arc::new(shadow_core::tools::ToolContext::new(
+            guard.path.clone(),
+            std::env::temp_dir(),
+        ));
+        let mut agent = shadow_core::agent::AgentLoop::new(
+            std::sync::Arc::clone(&provider),
+            std::sync::Arc::clone(&registry),
+            std::sync::Arc::clone(&context),
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(std::sync::Arc::new(
+            registry_hooks,
+        )));
+        // The completion is IN the runner queue before the submit: the fire
+        // is the host face (the same shape the 041 core test uses) and the
+        // poll waits out the background dispatch (the 229 discipline).
+        // The MARKER FILE is the completion observation: the queue must
+        // stay UNTOUCHED — the tail harvest is the face under test, and a
+        // take-away poll would eat the notice before the turn can drain it.
+        let marker = guard.path.join("rewake-marker");
+        let hook_context = shadow_hooks::HookContext {
+            cwd: guard.path.clone(),
+            ..shadow_hooks::HookContext::default()
+        };
+        agent
+            .fire_host_event(shadow_hooks::HookEvent::PostToolUse, hook_context)
+            .await
+            .expect("the host face fires");
+        let mut landed = false;
+        for _ in 0..100 {
+            if marker.exists() {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(landed, "the background dispatch completes (marker lands)");
+
+        let harness = shadow_sdk::AgentHarness::from_assembled(agent);
+        let store = std::sync::Arc::new(shadow_rollout::SessionStore::new(
+            guard.path.join(".shadow"),
+        ));
+        let serve_harness = ServeHarness::new(
+            harness,
+            std::sync::Arc::clone(&store),
+            None,
+            false,
+            &guard.path,
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("serve harness builds");
+        let session_id = serve_harness.session_id().to_owned();
+        let runner = shadow_server::driver::ServeRunner::new(Box::new(serve_harness));
+        let mut stream = runner
+            .try_submit("hello", Vec::new())
+            .await
+            .expect("the turn submits");
+        while stream.next().await.is_some() {}
+        // The turn task's tail harvest persists the completion into the
+        // session file — the drain face serve never had.
+        let path = store
+            .sessions_dir()
+            .join(shadow_rollout::session_file_name(&session_id));
+        let raw = std::fs::read_to_string(&path).expect("session file reads");
+        let events: Vec<shadow_protocol::Event> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let rewakes: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::HookRewake { .. }))
+            .collect();
+        assert_eq!(
+            rewakes.len(),
+            1,
+            "the tail harvest lands the completion in the session file"
+        );
+    }
 }
