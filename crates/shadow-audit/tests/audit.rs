@@ -1564,6 +1564,7 @@ fn test_sanitize_value_fused_walk_matches_two_pass_form() {
         json!({ "api_key": "sk-a", "note": "api_key=sk-hidden tail" }),
         json!({ "a": { "b": { "c": { "token": "deep", "keep": "x=1 y=2" } } } }),
         json!({ "key": { "nested_secret": "value", "inner": "k=v" } }),
+        json!({ "": { "token": "t", "keep": "k=v" } }),
         json!({ "list": [{ "password": "p=1" }, { "password": "p=2" }], "n": 3 }),
     ];
     for tree in cases {
@@ -1575,22 +1576,15 @@ fn test_sanitize_value_fused_walk_matches_two_pass_form() {
     }
 }
 
-#[test]
-fn test_tool_call_summary_gated_truncating_walk_is_byte_identical() {
-    // 2026-10-12 P0-4 residual: the gated arm sanitizes through the
-    // truncating single walk (string leaves cut AFTER their scrub, at the
-    // serialized byte cap measured in chars). The cut sits past the byte
-    // cap the sink retains, so the emitted summary must equal the full
-    // pipeline's — verified against an oracle assembled from the pub faces
-    // only, replicating the byte cap and the audit row cut.
-    let args = json!({
-        "api_key": "sk-live-secret-value",
-        "content": "x".repeat(300_000),
-    });
+/// The byte-identity oracle for the gated arm, assembled from the pub faces
+/// only: sanitize the FULL value, apply the sink's byte cap plus its UTF-8
+/// repair, then the audit row cut — and demand the gated arm's summary
+/// match it byte for byte (2026-10-12 P0-4 residual).
+fn assert_gated_summary_is_byte_identical(call_id: &str, args: &Value) {
     let call = event(
         13,
         EventKind::ToolCall {
-            call_id: "c13".to_owned(),
+            call_id: call_id.to_owned(),
             tool_name: "write".to_owned(),
             arguments: args.clone(),
         },
@@ -1605,7 +1599,7 @@ fn test_tool_call_summary_gated_truncating_walk_is_byte_identical() {
         record.summary.contains("<redacted>"),
         "the keyed secret is redacted in the retained prefix"
     );
-    let sanitized = shadow_audit::sanitize_value(&args);
+    let sanitized = shadow_audit::sanitize_value(args);
     let serialized = serde_json::to_string(&sanitized).expect("value serializes");
     let cap = shadow_audit::MAX_TOOL_SUMMARY_CHARS * 4 + 4;
     let mut retained = serialized.as_bytes();
@@ -1631,6 +1625,37 @@ fn test_tool_call_summary_gated_truncating_walk_is_byte_identical() {
     assert_eq!(
         record.summary, summary,
         "the gated summary left the full-pipeline byte path"
+    );
+}
+
+#[test]
+fn test_tool_call_summary_gated_truncating_walk_is_byte_identical() {
+    // The gated arm sanitizes through the truncating single walk (string
+    // leaves cut AFTER their scrub, at the serialized byte cap measured in
+    // chars); the cut sits past the byte cap the sink retains, so the
+    // emitted summary must equal the full pipeline's.
+    assert_gated_summary_is_byte_identical(
+        "c13",
+        &json!({
+            "api_key": "sk-live-secret-value",
+            "content": "x".repeat(300_000),
+        }),
+    );
+}
+
+#[test]
+fn test_tool_call_summary_gated_cut_survives_a_char_split_at_the_byte_cap() {
+    // The sink cap (32772 bytes) is divisible by 2, 3 and 4, so a repeated
+    // single character can never split a multi-byte sequence at the cap —
+    // one leading ASCII byte plus a CJK run lands the cap MID-CHAR and the
+    // retained tail needs the UTF-8 repair. Truncated and untruncated
+    // pipelines must still agree on that repaired byte shape.
+    assert_gated_summary_is_byte_identical(
+        "c14",
+        &json!({
+            "api_key": "sk-live-secret-value",
+            "content": format!("x{}", "語".repeat(150_000)),
+        }),
     );
 }
 

@@ -77,6 +77,9 @@ pub fn sanitize_value(value: &Value) -> Value {
 /// text (the audit red line). This bounds the sanitized copy of an
 /// over-cap payload: the walk's output holds at most ~4 bytes per kept
 /// char per string leaf instead of a full-size duplicate of the arguments.
+/// The bound is per string leaf — a tree of MANY small leaves still
+/// duplicates at output size; capping that shape needs a streaming
+/// serializer (recorded future work, not a walk fix).
 fn sanitize_value_truncated(value: &Value, max_string_chars: usize) -> Value {
     shadow_protocol::redact_tree_mapped(value, &sensitive_leaf, &mut |text: &str| {
         truncate_chars(sanitize_text(text), max_string_chars)
@@ -87,12 +90,14 @@ fn sanitize_value_truncated(value: &Value, max_string_chars: usize) -> Value {
 /// gated arm's byte cap sits at or below the cut length in bytes (a char
 /// costs at least one byte), so a cut tail can never reach the serialized
 /// region the capped sink retains — the output cannot tell the truncated
-/// walk from the untruncated one.
-fn truncate_chars(text: String, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text;
+/// walk from the untruncated one. One in-place pass (`char_indices` +
+/// `truncate`): no second buffer, so the cut never holds a full sanitized
+/// leaf and its copy alive at the same time.
+fn truncate_chars(mut text: String, max_chars: usize) -> String {
+    if let Some((boundary, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(boundary);
     }
-    text.chars().take(max_chars).collect()
+    text
 }
 
 /// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
@@ -391,6 +396,11 @@ fn truncate_tool_summary(summary: String) -> String {
 /// whole cut region (the first 8192 chars never exceed 32768 bytes) plus
 /// slack for a trailing partial char.
 const TOOL_SUMMARY_SERIALIZED_CAP: usize = MAX_TOOL_SUMMARY_CHARS * 4 + 4;
+// The gated arm's byte-identity argument leans on the retained window
+// covering the whole row-cut region (the first MAX chars, each >= 1 byte);
+// pin it so an edit to the cap formula cannot silently move the truncating
+// walk's cut inside the serialized prefix the sink keeps.
+const _: () = assert!(TOOL_SUMMARY_SERIALIZED_CAP >= MAX_TOOL_SUMMARY_CHARS);
 
 /// Builds one ToolCall audit summary with a size gate ahead of the full
 /// format (the N-3 cap follow-up). For a within-cap arguments tree the

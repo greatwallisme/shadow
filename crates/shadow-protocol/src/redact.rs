@@ -35,6 +35,7 @@ where
         value,
         sensitive,
         &mut String::new(),
+        0,
         &mut LeafStrings::Identity,
     )
 }
@@ -53,15 +54,19 @@ where
 /// string map to the `<redacted>` markers as well — this walk feeds the
 /// marker through the hook the same way.
 #[must_use]
-pub fn redact_tree_mapped<F, M>(value: &Value, sensitive: &F, map_string: &mut M) -> Value
+pub fn redact_tree_mapped<F>(
+    value: &Value,
+    sensitive: &F,
+    map_string: &mut dyn FnMut(&str) -> String,
+) -> Value
 where
     F: Fn(&str, &Value) -> bool,
-    M: FnMut(&str) -> String,
 {
     redact_walk(
         value,
         sensitive,
         &mut String::new(),
+        0,
         &mut LeafStrings::Custom(map_string),
     )
 }
@@ -86,11 +91,17 @@ impl LeafStrings<'_> {
 
 /// The single redaction walk (contract 041). The dotted path is carried in
 /// one reusable buffer — a leaf sees the exact string `path.join(".")`
-/// would have built, without a per-key allocation.
+/// would have built, without a per-key allocation. `key_depth` counts the
+/// KEY COMPONENTS already on the buffer (arrays add none): the separator
+/// belongs BETWEEN components, so an empty component still gets one —
+/// `{"": {"x": 1}}` must show the predicate `".x"`, the string
+/// `["", "x"].join(".")` builds, not `"x"` (a prefix-length test would
+/// drop that leading dot and silently move the shared predicate's input).
 fn redact_walk<F>(
     value: &Value,
     sensitive: &F,
     prefix: &mut String,
+    key_depth: usize,
     leaf_strings: &mut LeafStrings<'_>,
 ) -> Value
 where
@@ -101,7 +112,7 @@ where
             let mut out = serde_json::Map::new();
             let base = prefix.len();
             for (key, value) in map {
-                if base > 0 {
+                if key_depth > 0 {
                     prefix.push('.');
                 }
                 prefix.push_str(key);
@@ -110,7 +121,7 @@ where
                 } else {
                     out.insert(
                         key.clone(),
-                        redact_walk(value, sensitive, prefix, leaf_strings),
+                        redact_walk(value, sensitive, prefix, key_depth + 1, leaf_strings),
                     );
                 }
                 prefix.truncate(base);
@@ -120,7 +131,7 @@ where
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_walk(item, sensitive, prefix, leaf_strings))
+                .map(|item| redact_walk(item, sensitive, prefix, key_depth, leaf_strings))
                 .collect(),
         ),
         Value::String(text) => Value::String(leaf_strings.apply(text)),
@@ -372,6 +383,36 @@ mod tests {
             assert!(
                 seen.iter().any(|path| path == expected),
                 "predicate never saw {expected:?} (saw {seen:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redact_walk_paths_match_join_byte_for_byte() {
+        // `join(".")` puts a separator BETWEEN components regardless of
+        // emptiness: `["", "x"].join(".")` is ".x" and `["a", "", "b"]` is
+        // "a..b". The reusable buffer must reproduce those strings byte for
+        // byte — the config display face predicates on the whole component
+        // list, so a dropped leading dot would silently move its decisions.
+        for (tree, mut expected) in [
+            (
+                json!({ "": { "x": { "y": 1 } }, "k": "v" }),
+                vec!["", ".x", ".x.y", "k"],
+            ),
+            (json!({ "a": { "": { "b": 1 } } }), vec!["a", "a.", "a..b"]),
+        ] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let recorder = |path: &str, _value: &serde_json::Value| {
+                seen.borrow_mut().push(path.to_owned());
+                false
+            };
+            let _untouched = super::redact_tree(&tree, &recorder);
+            let mut seen = seen.into_inner();
+            seen.sort();
+            expected.sort_unstable();
+            assert_eq!(
+                seen, expected,
+                "predicate paths diverged from join(\".\") for {tree}"
             );
         }
     }
