@@ -67,7 +67,12 @@ fn strip_into(clean: &mut Table, prefix: &mut Vec<String>, table: Table, denied:
     for (key, value) in table {
         prefix.push(key.clone());
         let parts = parts_of(prefix);
-        if is_security_key(&parts) {
+        // A full `vault://` reference is a pointer, not a secret: the value
+        // names a vault entry and carries no credential material, so the
+        // project layer (and the untrusted local layer) may write it at a
+        // security-key path. Inline plaintext keeps the hard strip
+        // (REQ-SHADOW-040-CONFIG).
+        if is_security_key(&parts) && !is_vault_reference_value(&value) {
             denied.push(parts.join("."));
         } else if let Value::Table(nested) = value {
             let mut sub = Table::new();
@@ -84,6 +89,14 @@ fn strip_into(clean: &mut Table, prefix: &mut Vec<String>, table: Table, denied:
         }
         prefix.pop();
     }
+}
+
+/// True when the config value is a `vault://` reference string. The
+/// whole-string shape check is the vault crate's single parse vocabulary.
+fn is_vault_reference_value(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(shadow_vault::VaultReference::is_reference_text)
 }
 
 /// Borrows the current path segments as `&str`.

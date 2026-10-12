@@ -734,6 +734,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: placement narrowing — move session flags before the subcommand token or onto run/rpc/serve; the non-session subcommands refused them at dispatch already",
     )
     .expect("shipped cli v8 registration registers");
+    // The v8→v9 CLI surface extension really shipped (REQ-SHADOW-040, the
+    // encrypted credential vault): the command set gains `vault` (nested
+    // set/get/list/remove/passwd/run actions over the user- and
+    // project-scoped stores). Additive command only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 9,
+            surface: Surface::Cli,
+            description:
+                "`vault` command added (encrypted credential store management: set/get/list/remove/passwd/run)"
+                    .to_owned(),
+        },
+        "cli: additive command only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v9 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

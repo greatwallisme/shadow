@@ -1287,6 +1287,137 @@ pub struct McpPanel {
     pub expanded: Option<usize>,
 }
 
+/// One vault entry row of the `/vault` panel (REQ-SHADOW-040-TUI): the
+/// CLI boundary builds these from the unlocked store — `shadow-tui` holds
+/// no vault types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPanelEntry {
+    /// Scope label (`user` / `project`).
+    pub scope: String,
+    /// The entry name.
+    pub name: String,
+    /// The value length in bytes (metadata only — values never cross here).
+    pub len: usize,
+}
+
+/// The open `/vault` panel: a read-only entry inventory plus the in-panel
+/// masked unlock input. Modal view state like `/mcp` — the loop owns the
+/// keyboard while it is open. The passphrase buffer holds the operator's
+/// typing for the unlock attempt; the render face masks it to asterisks,
+/// it never enters the timeline, the scrollback, or the session log.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VaultPanel {
+    /// The entry rows (empty while locked — the whole-file ciphertext
+    /// domain cannot be listed before unlock).
+    pub entries: Vec<VaultPanelEntry>,
+    /// Whether the store is locked (no entries visible).
+    pub locked: bool,
+    /// Whether the masked unlock input row is active.
+    pub unlocking: bool,
+    /// The in-flight passphrase typing (masked at render time).
+    pub passphrase: String,
+    /// The classified unlock failure line (retryable; `None` clears it).
+    pub failure: Option<String>,
+}
+
+impl VaultPanel {
+    /// Opens the masked unlock input row (clears any stale failure line).
+    pub fn open_unlock_input(&mut self) {
+        self.unlocking = true;
+        self.passphrase.clear();
+        self.failure = None;
+    }
+
+    /// Cancels the unlock input row.
+    pub fn cancel_unlock(&mut self) {
+        self.unlocking = false;
+        self.passphrase.clear();
+    }
+
+    /// Appends one typed character to the passphrase buffer.
+    pub fn push_passphrase_char(&mut self, ch: char) {
+        self.passphrase.push(ch);
+    }
+
+    /// Removes the last typed character.
+    pub fn pop_passphrase_char(&mut self) {
+        self.passphrase.pop();
+    }
+
+    /// Takes the typed passphrase for the unlock attempt (clears the
+    /// buffer; the row stays open until the attempt's verdict lands).
+    pub fn take_passphrase(&mut self) -> String {
+        self.unlocking = false;
+        std::mem::take(&mut self.passphrase)
+    }
+
+    /// Records a retryable unlock failure (the row reopens for typing).
+    pub fn set_failure(&mut self, message: String) {
+        self.unlocking = true;
+        self.failure = Some(message);
+    }
+
+    /// Applies a successful unlock: entries land, the lock face closes.
+    pub fn apply_unlocked(&mut self, entries: Vec<VaultPanelEntry>) {
+        self.entries = entries;
+        self.locked = false;
+        self.unlocking = false;
+        self.passphrase.clear();
+        self.failure = None;
+    }
+
+    /// Applies a lock: entries leave, the locked face returns.
+    pub fn apply_locked(&mut self) {
+        self.entries.clear();
+        self.locked = true;
+        self.unlocking = false;
+        self.passphrase.clear();
+        self.failure = None;
+    }
+}
+
+/// The `/vault` panel keyboard vocabulary: Esc (or Ctrl-C) closes, Enter
+/// submits the unlock attempt, `l` locks an unlocked store, typing feeds
+/// the masked buffer while the unlock row is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultPanelKey {
+    /// Close the panel.
+    Close,
+    /// Submit the typed passphrase (unlock row open only).
+    Unlock,
+    /// Lock the unlocked store.
+    Lock,
+    /// Open the unlock input row (locked, row closed only).
+    UnlockInput,
+    /// A typed character into the masked buffer.
+    Char(char),
+    /// Remove the last typed character.
+    Backspace,
+}
+
+/// Classifies one event against the open `/vault` panel (pure).
+#[must_use]
+pub fn vault_panel_key(event: &crossterm::event::Event) -> Option<VaultPanelKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => Some(VaultPanelKey::Close),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(VaultPanelKey::Close)
+        }
+        KeyCode::Enter => Some(VaultPanelKey::Unlock),
+        KeyCode::Backspace => Some(VaultPanelKey::Backspace),
+        KeyCode::Char('l') if key.modifiers == KeyModifiers::NONE => Some(VaultPanelKey::Lock),
+        KeyCode::Char(ch) if key.modifiers == KeyModifiers::NONE => Some(VaultPanelKey::Char(ch)),
+        _ => None,
+    }
+}
+
 /// One navigable row of the MCP panel (contract 183 revision): either a
 /// server headline or one of the expanded server's tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1970,6 +2101,10 @@ pub struct Model {
     /// inventory snapshot opened by the Mcp submit arm, closed by Esc —
     /// modal view state, the loop owns the keyboard while it is open.
     pub mcp_panel: Option<McpPanel>,
+    /// The open `/vault` panel (REQ-SHADOW-040-TUI): the read-only entry
+    /// inventory plus the in-panel masked unlock input — the same modal
+    /// discipline as `/mcp`, the loop owns the keyboard while it is open.
+    pub vault_panel: Option<VaultPanel>,
     /// The open subagent live view (contract 213): the newest task card's
     /// row snapshot under the same modal discipline — the loop owns the
     /// keyboard while it is open, the editor suspends, the timeline is
@@ -2901,6 +3036,7 @@ impl Model {
             approval_selected: 0,
             completion: None,
             mcp_panel: None,
+            vault_panel: None,
             subagent_view: None,
             subagent_streams: Vec::new(),
             hydrated_subagent_logs: std::collections::HashSet::new(),
@@ -5072,6 +5208,9 @@ impl Renderer {
         if let Some(panel) = &model.mcp_panel {
             self.draw_mcp_panel_overlay(frame, panel, card_zone);
         }
+        if let Some(panel) = &model.vault_panel {
+            self.draw_vault_panel_overlay(frame, panel, card_zone);
+        }
         if let Some(panel) = &model.status_panel {
             self.draw_status_panel_overlay(frame, panel, card_zone);
         }
@@ -5340,6 +5479,64 @@ impl Renderer {
     /// expanded server's tools indented beneath, failed and connecting
     /// servers surfaced, the cursor row highlighted. Navigation state comes
     /// from [`McpPanel::rows`] — the single row model navigation walks.
+    /// Draws the `/vault` panel overlay (REQ-SHADOW-040-TUI) on the shared
+    /// floating-card face: the locked face (prompt + masked input row when
+    /// unlocking, the failure line in red) or the entry inventory with the
+    /// status/hint rows. Tail-anchored like `/status` so the close hint
+    /// survives clipping.
+    fn draw_vault_panel_overlay(&self, frame: &mut Frame, panel: &VaultPanel, card_zone: Rect) {
+        let mut rows: Vec<Line> = Vec::new();
+        if panel.locked {
+            rows.push(Line::from(
+                self.span("vault is locked.", Some(self.palette.dim)),
+            ));
+            if let Some(failure) = &panel.failure {
+                rows.push(Line::from(
+                    self.span(failure.as_str(), Some(self.palette.error)),
+                ));
+            }
+            if panel.unlocking {
+                let masked = "*".repeat(panel.passphrase.chars().count());
+                rows.push(Line::from(self.span(format!("passphrase: {masked}"), None)));
+                rows.push(Line::from(
+                    self.span("enter unlock · esc cancel", Some(self.palette.dim)),
+                ));
+            } else {
+                rows.push(Line::from(
+                    self.span("enter unlock · esc close", Some(self.palette.dim)),
+                ));
+            }
+        } else {
+            for entry in &panel.entries {
+                rows.push(Line::from(self.span(
+                    format!("{:<8} {:<28} {:>6} B", entry.scope, entry.name, entry.len),
+                    None,
+                )));
+            }
+            if panel.unlocking {
+                let masked = "*".repeat(panel.passphrase.chars().count());
+                rows.push(Line::from(self.span(format!("passphrase: {masked}"), None)));
+                rows.push(Line::from(
+                    self.span("enter unlock · esc cancel", Some(self.palette.dim)),
+                ));
+            } else {
+                rows.push(Line::from(self.span(
+                    format!("{} entries · unlocked · l lock", panel.entries.len()),
+                    Some(self.palette.dim),
+                )));
+                rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
+            }
+        }
+        let last = rows.len().saturating_sub(1);
+        self.draw_floating_card(
+            frame,
+            card_zone,
+            rows,
+            " vault ".to_owned(),
+            Some((last, 1)),
+        );
+    }
+
     fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, card_zone: Rect) {
         let mut rows: Vec<Line> = Vec::new();
         if panel.servers.is_empty() && panel.failed.is_empty() {
@@ -17157,5 +17354,71 @@ mod subagent_identity_038 {
             !joined.contains("    \u{25cf}") && !joined.contains("    \u{23bf}"),
             "a non-task expansion carries no activity-tail indentation: {rows:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod vault_panel_tests {
+    use super::*;
+
+    #[test]
+    fn test_vault_command_readonly_card_states() {
+        // Unlocked face: three-column entry rows (scope / name / length)
+        // plus the status footer; the values never appear anywhere.
+        let mut panel = VaultPanel {
+            entries: Vec::new(),
+            locked: false,
+            unlocking: false,
+            passphrase: String::new(),
+            failure: None,
+        };
+        panel.apply_unlocked(vec![
+            VaultPanelEntry {
+                scope: "user".to_owned(),
+                name: "db-password".to_owned(),
+                len: 12,
+            },
+            VaultPanelEntry {
+                scope: "project".to_owned(),
+                name: "db-url".to_owned(),
+                len: 38,
+            },
+        ]);
+        assert_eq!(panel.entries.len(), 2);
+        assert!(!panel.locked);
+        // Locked face: no entries, the lock prompt only.
+        panel.apply_locked();
+        assert!(panel.locked);
+        assert!(panel.entries.is_empty());
+        assert!(panel.failure.is_none());
+    }
+
+    #[test]
+    fn test_masked_passphrase_input_echo_and_history() {
+        let mut panel = VaultPanel {
+            entries: Vec::new(),
+            locked: true,
+            unlocking: false,
+            passphrase: String::new(),
+            failure: None,
+        };
+        panel.open_unlock_input();
+        for ch in "pass-alpha".chars() {
+            panel.push_passphrase_char(ch);
+        }
+        // The buffer holds the typing; the RENDER face masks every char to
+        // `*` — the masked row's asterisk count equals the char count and
+        // no plaintext character ever appears in a renderable line.
+        assert_eq!(panel.passphrase.chars().count(), 10);
+        let masked = "*".repeat(panel.passphrase.chars().count());
+        assert_eq!(masked, "**********");
+        assert!(!masked.contains("pass-alpha"));
+        // Backspace edits the buffer.
+        panel.pop_passphrase_char();
+        assert_eq!(panel.passphrase.chars().count(), 9);
+        // The submitted attempt CLEARS the buffer (no stale typing reuse).
+        let taken = panel.take_passphrase();
+        assert_eq!(taken.len(), 9);
+        assert!(panel.passphrase.is_empty());
     }
 }

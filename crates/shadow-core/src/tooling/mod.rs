@@ -2889,7 +2889,13 @@ async fn dial_session(
         keepalive_interval: endpoint.keepalive_interval,
         ..shadow_ssh::SshConnectOptions::default()
     };
-    let session = if let Some(key_path) = &endpoint.key_path {
+    let session = if let Some(password) = &endpoint.password {
+        // REQ-SHADOW-040-SSH: a resolved vault password dials the password
+        // path; the value is forwarded to russh and never logged.
+        shadow_ssh::SshSession::connect_with_password(host, password.as_str(), &options)
+            .await
+            .map_err(|e| map_session_error(&e))
+    } else if let Some(key_path) = &endpoint.key_path {
         shadow_ssh::SshSession::connect_with_key(host, key_path, &options)
             .await
             .map_err(|e| map_session_error(&e))
@@ -9123,6 +9129,7 @@ mod tests {
             port: 22,
             key_path: None,
             keepalive_interval: None,
+            password: None,
         }
     }
 

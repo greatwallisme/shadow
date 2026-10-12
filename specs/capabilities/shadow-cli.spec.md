@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI]
 ---
 
 ## 意图
@@ -5506,3 +5506,96 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 仓库工作树就绪
   当 结构守卫扫描 crates/shadow-cli/src/main.rs
   那么 入口携带 #[global_allocator] 且分配器为 mimalloc `MiMalloc`
+
+<!-- 来源: REQ-SHADOW-040-CLI -->
+### Rule: vault-cli-face — vault 管理命令组与 run 注入
+
+场景: set 后 get 只出元数据
+  测试:
+    过滤: test_vault_cli_get_prints_metadata_only
+    层级: 单元
+    包: shadow-cli
+  假设 项目库 set 条目值 "s3cret-value"
+  当 执行 vault get <name>
+  Then 输出含存在/scope/名称/长度元数据且值字节零出现（输出：元数据行可读、明文零泄漏）
+
+场景: run 注入子进程且 shadow 零打印
+  测试:
+    过滤: test_vault_run_injects_env_without_echo
+    层级: 单元
+    包: shadow-cli
+  假设 库含条目 k 且执行 `vault run --env k -- <打印环境变量的探针命令>`
+  当 子进程运行
+  Then 子进程读到注入值且 shadow 自身输出不含值（输出：仅子进程侧可见）
+
+场景: run 未知名分类失败
+  测试:
+    过滤: test_vault_run_unknown_name_fails
+    层级: 单元
+    包: shadow-cli
+  假设 库无条目 missing
+  当 执行 `vault run --env missing -- true`
+  Then 非零退出且错误含引用名、探针命令未启动（输出：错误行点名 missing）
+
+场景: --global 选用户库
+  测试:
+    过滤: test_vault_cli_global_scope_selection
+    层级: 单元
+    包: shadow-cli
+  假设 分别对默认库与 --global 库 set 同名不同值条目
+  当 list 全量
+  Then 两 scope 条目分列且互不串库（输出：scope 列正确）
+
+场景: 冻结契约收录 vault 面
+  测试:
+    过滤: test_cli_contract_includes_vault_command
+    层级: 单元
+    包: shadow-cli
+  假设 contract 回归对账
+  当 比较冻结快照与 live 面
+  Then vault 顶层命令在册且嵌套面不进快照（输出：零 drift）
+
+场景: serve token 引用装配解析
+  测试:
+    过滤: test_serve_token_vault_reference_resolved_at_assembly
+    层级: 单元
+    包: shadow-cli
+  假设 serve token 配置为 vault 引用且注入解析器含该条目
+  当 组装 serve 状态
+  Then TokenAuth 持解析值；缺条目时启动被含引用名错误拒绝（输出：装配面两态可观测）
+
+场景: 启动有库提示可跳过
+  测试:
+    过滤: test_vault_startup_prompt_skippable
+    层级: 单元
+    包: shadow-cli
+  假设 存在用户级 vault 库且启动输入选择跳过
+  当 装配会话
+  Then 会话以锁定态继续且零条目数据出现、装配零阻塞（输出：跳过路径可观测）
+
+场景: 非交互自动化写入与读取
+  测试:
+    过滤: test_vault_cli_noninteractive_automation_roundtrip
+    层级: 集成
+    包: shadow-cli
+  假设 非 tty 环境设 SHADOW_VAULT_PASSPHRASE 且条目值经管道进入 stdin
+  当 执行 vault set 后 vault get，再以缺 env 前提重复 get
+  Then set/get 均成功且 get 仅出元数据、值字节零出现；缺 env 臂得点名 env 通道的分类错误而非 ioctl 原文（输出：元数据行与错误行可区分）
+
+场景: 项目库 gitignore 守卫写入
+  测试:
+    过滤: test_vault_set_project_gitignore_guard
+    层级: 单元
+    包: shadow-cli
+  假设 项目 .gitignore 已有其他行时执行项目库 set
+  当 落盘成功
+  Then .gitignore 增补 vault 路径行且既有行保留、重复 set 幂等单行、user 库零触碰、无 .gitignore 新建即含该行（输出：文件行可断言）
+
+场景: 启动检测未 ignore 项目库告警
+  测试:
+    过滤: test_vault_startup_unignored_project_vault_warns
+    层级: 单元
+    包: shadow-cli
+  假设 项目库文件存在于 git 工作树且 .gitignore 无覆盖行
+  当 启动装配检测
+  Then 出点名 .gitignore 的告警；精确行/目录行/glob 行与 .shadow 嵌套 ignore 任一覆盖即静默，非 git 工作树与库缺失亦静默（输出：告警与静默两态可区分）

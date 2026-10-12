@@ -32,11 +32,15 @@ chrono = { workspace = true }
 glob = "0.3"
 flate2 = { workspace = true }
 mlua = { workspace = true }
+zeroize = { workspace = true }
 # The tool-channel blocking discipline (contract 227): `LuaTool::run` runs
 # the whole VM face on the blocking pool via `spawn_blocking`.
 tokio = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
+# The `vault://` reference vocabulary single source: the vault module's
+# opaque secrets and resolver trait build on it (REQ-SHADOW-040).
+shadow-vault = { path = "../shadow-vault" }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group kill for `shadow.process` timeouts (unix only).

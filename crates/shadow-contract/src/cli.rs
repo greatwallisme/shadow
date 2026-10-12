@@ -39,14 +39,16 @@ pub struct CliContract {
 /// + the 2026-10-09 session-flag placement revision, in which the six
 ///   session-mode flags left the clap-global set and ride the
 ///   interactive/run/rpc/serve placements — the non-session subcommands
-///   neither display nor accept them).
+///   neither display nor accept them
+/// + REQ-SHADOW-040 revision `vault`, the encrypted credential store
+///   management command, nested actions like `mcp`).
 ///
 /// Two version counters ride this face and they count DIFFERENT things
-/// (review N-3, batch 4b): `snapshot_version` (10) versions THIS snapshot's
+/// (review N-3, batch 4b): `snapshot_version` (11) versions THIS snapshot's
 /// schema — it bumps whenever the captured flag/command set changes shape;
 /// `Surface::Cli` in the shipped changelog versions the user-facing surface
-/// (v8 = the 2026-10-09 session-flag placement revision). Neither derives
-/// from the other; both are pinned by guards (the live-surface regression
+/// (v9 = the 2026-10-11 `vault` command revision). Neither derives from
+/// the other; both are pinned by guards (the live-surface regression
 /// here, the changelog chain in `tests/contract.rs`).
 ///
 /// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
@@ -55,7 +57,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 10,
+        snapshot_version: 11,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -123,6 +125,16 @@ pub fn cli_surface() -> CliContract {
                 // `--trusted` / `--connect-timeout-secs` / `--global`
                 // only — the nested surface, not frozen here.
                 name: "mcp".to_owned(),
+                flags: Vec::new(),
+            },
+            CliCommand {
+                // The `vault` sub-actions (set/get/list/remove/passwd/run)
+                // are a nested clap subcommand group like `mcp`: the
+                // top-level command carries no flags of its own (the
+                // `--global` scope switch rides each action, the `run`
+                // action's command rides the trailing `-- <argv>`
+                // positional) — the nested surface, not frozen here.
+                name: "vault".to_owned(),
                 flags: Vec::new(),
             },
         ],

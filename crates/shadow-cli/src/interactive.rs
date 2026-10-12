@@ -4965,6 +4965,53 @@ async fn event_loop(
             }
             continue;
         }
+        // The `/vault` panel owns the keyboard exclusively while open
+        // (REQ-SHADOW-040-TUI): Enter submits the masked unlock attempt,
+        // `l` locks an unlocked store, typing feeds the masked buffer, Esc
+        // (or Ctrl-C) closes — the same modal discipline as `/mcp`, so a
+        // passphrase character can never leak into the editor line, the
+        // scrollback or the session log.
+        if model.vault_panel.is_some() {
+            match shadow_tui::render::vault_panel_key(&event) {
+                Some(shadow_tui::render::VaultPanelKey::Close) => {
+                    model.vault_panel = None;
+                }
+                Some(shadow_tui::render::VaultPanelKey::UnlockInput) => {
+                    if let Some(panel) = model.vault_panel.as_mut() {
+                        panel.open_unlock_input();
+                    }
+                }
+                Some(shadow_tui::render::VaultPanelKey::Char(ch)) => {
+                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
+                    {
+                        panel.push_passphrase_char(ch);
+                    }
+                }
+                Some(shadow_tui::render::VaultPanelKey::Backspace) => {
+                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
+                    {
+                        panel.pop_passphrase_char();
+                    }
+                }
+                Some(shadow_tui::render::VaultPanelKey::Unlock) => {
+                    if let Some(panel) = model.vault_panel.as_mut() {
+                        if panel.unlocking {
+                            let passphrase = panel.take_passphrase();
+                            crate::vault_cmd::vault_panel_unlock(panel, &passphrase);
+                        } else if panel.locked {
+                            panel.open_unlock_input();
+                        }
+                    }
+                }
+                Some(shadow_tui::render::VaultPanelKey::Lock) => {
+                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| !panel.locked) {
+                        crate::vault_cmd::vault_panel_lock(panel);
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         // The `/status` panel owns the keyboard exclusively (contract 190):
         // a static snapshot with a close-only vocabulary (Esc/Ctrl-C) — the
         // same modal discipline the `/mcp` panel uses, so every other key is
@@ -6115,6 +6162,16 @@ async fn submit_route(
             }
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
             model.mcp_panel = Some(mcp_panel_from(mcp_reports, mcp_failed, connecting));
+            return RouteOutcome::Handled;
+        }
+        // REQ-SHADOW-040-TUI: the local vault panel — a read-only entry
+        // inventory (scope / name / length; the values NEVER cross here)
+        // plus the in-panel masked unlock input. The panel state rides the
+        // session vault source installed at assembly: locked shows the
+        // unlock face, unlocked lists the entries.
+        SubmitRoute::Vault => {
+            let panel = crate::vault_cmd::vault_panel_snapshot();
+            model.vault_panel = Some(panel);
             return RouteOutcome::Handled;
         }
         // Contract 228: the hot-reload apply face. The route runs the
@@ -8390,6 +8447,11 @@ const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
         visible: true,
         description: "List wired MCP servers",
     },
+    HostSlashEntry {
+        name: "vault",
+        visible: true,
+        description: "List vault entries (scope, name, length) and unlock",
+    },
 ];
 
 /// The outcome of a submitted prompt line (contract 131): `/quit` and
@@ -8644,6 +8706,11 @@ pub enum SubmitRoute {
     /// `status_text`. No model turn, no session event; the dispatcher's
     /// `status` builtin stays the non-interactive fallback.
     Status,
+    /// The vault panel command (REQ-SHADOW-040-TUI): a purely local
+    /// read-only entry inventory plus the in-panel masked unlock input. No
+    /// model turn, no session event; the CLI `shadow vault` face stays the
+    /// management surface.
+    Vault,
     /// The reload command (contract 228): re-scans the hot-reload classes
     /// and swaps the live faces. Host-driven like `/effort` — the
     /// dispatcher's `reload` builtin stays the non-interactive usage
@@ -8940,6 +9007,11 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // "/mcpdocs" / the colon form stay genuinely unknown the way they
         // always were.
         return SubmitRoute::Mcp;
+    }
+    if trimmed == "/vault" {
+        // REQ-SHADOW-040-TUI: the local vault panel — `/vault` alone is
+        // the route (no argument forms).
+        return SubmitRoute::Vault;
     }
     if let Some(rest) = trimmed
         .strip_prefix("/status")

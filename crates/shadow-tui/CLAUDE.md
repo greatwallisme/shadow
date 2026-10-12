@@ -13,7 +13,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   结果卡头行尾耗时段 `· 1.5s`，有值才显），
   diff 预览、`AskUserQuestion` 全屏问题对话框（`render/question.rs`，contract 189：`QuestionView`
   纯视图状态 + `QuestionKey` 单源键处理——含 Other 行空格/数字/粘贴（IME 整段提交）捕获；作答组装在 `shadow-core`
-  的 `build_outcome` 单源，本层只投影 `raw_answers`）。**无业务逻辑**；通过
+  的 `build_outcome` 单源，本层只投影 `raw_answers`），
+  vault 只读卡与遮蔽解锁面板（`draw_vault_panel_overlay` 浮层 + `/vault` 路由：锁定/解锁/
+  条目三面 + `VaultPanelKey` 键盘词汇；口令逐键回显 `*`，字符零入编辑行/回滚缓冲/会话
+  日志）。**无业务逻辑**；通过
   `ratatui::backend::TestBackend` 无真实终端即可全量测试。
   渲染健壮性：渲染异常降级为 notice，不 panic。footer 命中率段只投影 core 快照
   （`UiStats.cache_hit`）：cache break 时 hit 不同步/不归零是 core 侧既定语义

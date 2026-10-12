@@ -6825,6 +6825,7 @@ mod tests {
                     user: "u".to_owned(),
                     key_path: None,
                     keepalive_interval: None,
+                    password: None,
                 }),
         );
         // Headless (no approval gate): the ask denies at once, but the

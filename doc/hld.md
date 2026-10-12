@@ -166,7 +166,7 @@ checkpointing = true         # 文件快照与 /rewind（合约 193）；false �
 
 ## 4. Lua stdlib 模块清单（O3 / Q32）
 
-**确认 14 模块全量保留**（用户定案）：`shadow.fs` / `shadow.path` / `shadow.process` / `shadow.http` / `shadow.json` /
+**确认 14 模块全量保留**（用户定案；REQ-SHADOW-040 修订 2026-10-11：用户批准增 `shadow.vault`，第 15 模块，Global tier 特权——原 14 模块一字未动）：`shadow.fs` / `shadow.path` / `shadow.process` / `shadow.http` / `shadow.json` /
 `shadow.regex` / `shadow.glob` / `shadow.time` / `shadow.env` / `shadow.terminal` / `shadow.hashing` /
 `shadow.strings` / `shadow.compression` / `shadow.os`。
 三平台 CI 跑同一测试集；`shadow.*` 唯一白名单入口（§8.1）。
@@ -228,7 +228,7 @@ blob，rpc 豁免；interactive 的 unclean 提示在清扫后对账——候选
 | §1.3 子模块路径 | 005 / 011 / 019 / 004 / 021 / 028 | `Allowed Changes` 收窄（见 task #15） |
 | §2 会话 schema | 003 / 031 / 034 | 003 已含版本迁移；schema 以本文档为准 |
 | §3 shadow.toml | 008 | schema 以本文档为准 |
-| §4 stdlib 14 | 016 | 已含 14 模块 |
+| §4 stdlib 14 | 016 | 已含 14 模块；REQ-SHADOW-040 修订增 vault 为第 15 |
 | §5 Web UI | 029 | serve 托管内建 Web UI |
 | §6 基准环境 | 001 / 010（冷启动） / 001（内存） | 测量协议入实现 |
 

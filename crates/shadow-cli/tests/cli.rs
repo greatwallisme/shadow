@@ -623,7 +623,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v8, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
+            "contract: cli v9, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -2075,5 +2075,87 @@ fn test_mcp_add_env_missing_equals_warns() {
     assert!(
         !stderr.contains("K2"),
         "the well-formed entry is not flagged: {stderr}"
+    );
+}
+
+#[test]
+fn test_vault_cli_noninteractive_automation_roundtrip() {
+    // The automation face (REQ-SHADOW-040-CLI): on a non-interactive stdin
+    // the passphrase rides SHADOW_VAULT_PASSPHRASE and the `set` value rides
+    // the piped line; a missing passphrase is a classified error, never a
+    // raw ioctl failure. The value bytes never reach any output face.
+    let (dir, _guard) = temp_root();
+    let run = |args: &[&str], value: Option<&str>, pass: Option<&str>| {
+        let mut cmd = Command::new(binary());
+        cmd.args(args)
+            .current_dir(&dir)
+            .env_remove("SHADOW_VAULT_PASSPHRASE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(pass) = pass {
+            cmd.env("SHADOW_VAULT_PASSPHRASE", pass);
+        }
+        if let Some(value) = value {
+            cmd.stdin(Stdio::piped());
+            let mut child = cmd.spawn().expect("shadow vault spawns");
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(value.as_bytes())
+                .expect("writes the value line");
+            child.wait_with_output().expect("waits for the child")
+        } else {
+            cmd.stdin(Stdio::null());
+            cmd.output().expect("shadow vault runs")
+        }
+    };
+
+    let out = run(
+        &["vault", "set", "apikey"],
+        Some("s3cret-value-42\n"),
+        Some("pass-1"),
+    );
+    assert!(
+        out.status.success(),
+        "non-interactive set succeeds: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("s3cret-value-42"),
+        "the value never echoes back: {stdout}"
+    );
+
+    let out = run(&["vault", "get", "apikey"], None, Some("pass-1"));
+    assert!(
+        out.status.success(),
+        "non-interactive get succeeds: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("name: apikey"),
+        "metadata names the entry: {stdout}"
+    );
+    assert!(
+        stdout.contains("length: 15"),
+        "metadata carries the length: {stdout}"
+    );
+    assert!(
+        !stdout.contains("s3cret-value-42"),
+        "the value never surfaces: {stdout}"
+    );
+
+    let out = run(&["vault", "get", "apikey"], None, None);
+    assert!(!out.status.success(), "a missing passphrase fails the run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SHADOW_VAULT_PASSPHRASE"),
+        "the classified error names the env channel: {stderr}"
+    );
+    assert!(
+        !stderr.to_lowercase().contains("ioctl"),
+        "the raw ioctl text never surfaces: {stderr}"
     );
 }

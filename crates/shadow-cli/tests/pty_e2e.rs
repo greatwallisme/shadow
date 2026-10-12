@@ -1175,13 +1175,20 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
     // liveness check. History note: the previous decoy used `exec -a`,
     // which /bin/sh (dash) REJECTS — the decoy died instantly and the old
     // assertions only ever passed because stray orphan shadows from the
-    // P-15 leak carried the path in THEIR cmdlines. The embed now rides in
-    // a plain argument (`sleep 30 <path>`) so the decoy genuinely lives,
+    // P-15 leak carried the path in THEIR cmdlines. The next shape
+    // (`exec sleep 30 <path>`) was ALSO stillborn: GNU coreutils sleep
+    // rejects the extra operand ("invalid time interval"), so the decoy
+    // never lived and the orphan cleanup of 2026-10-12 unmasked it. The
+    // embed now rides as a trailing operand of `tail -f`, which accepts
+    // extra files and blocks indefinitely, so the decoy genuinely lives,
     // and the scoped check roots at a FRESH subtree so concurrent sibling
     // tests cannot pollute it.
     let decoy = Command::new("sh")
         .arg("-c")
-        .arg(format!("exec sleep 30 '{}'", env!("CARGO_BIN_EXE_shadow")))
+        .arg(format!(
+            "exec tail -f /dev/null '{}'",
+            env!("CARGO_BIN_EXE_shadow")
+        ))
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

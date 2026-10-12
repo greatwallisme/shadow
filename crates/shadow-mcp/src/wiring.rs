@@ -175,6 +175,10 @@ pub struct McpWiringServer {
     pub argv: Option<Vec<String>>,
     /// Extra `stdio` child-process environment variables.
     pub env: Vec<(String, String)>,
+    /// Per-server request headers (remote form; REQ-SHADOW-040-MCP),
+    /// already RESOLVED by the entry point — references never cross this
+    /// boundary.
+    pub headers: Vec<(String, String)>,
     /// The remote endpoint URL, when the remote form is declared.
     pub url: Option<String>,
     /// `trusted = true` passes tool output straight through; `false` (the
@@ -198,6 +202,7 @@ impl McpWiringServer {
             name: name.into(),
             argv: Some(argv),
             env,
+            headers: Vec::new(),
             url: None,
             trusted,
             connect_timeout,
@@ -217,10 +222,19 @@ impl McpWiringServer {
             name: name.into(),
             argv: None,
             env: Vec::new(),
+            headers: Vec::new(),
             url: Some(url.into()),
             trusted,
             connect_timeout,
         }
+    }
+
+    /// Attaches the per-server request headers (remote form; the stdio
+    /// constructor defaults them to empty).
+    #[must_use]
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
     }
 
     /// The transport-facing config (contract 012 shape): the declared
@@ -260,7 +274,7 @@ impl McpWiringServer {
             let url = url
                 .replacen("sse+tls://", "https://", 1)
                 .replacen("sse://", "http://", 1);
-            McpServerConfig::http(self.name.clone(), kind, url)
+            McpServerConfig::http(self.name.clone(), kind, url).with_headers(self.headers.clone())
         };
         let config = if self.trusted {
             config

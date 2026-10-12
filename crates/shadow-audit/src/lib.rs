@@ -75,7 +75,7 @@ pub fn sanitize_value(value: &Value) -> Value {
 }
 
 /// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
-fn sensitive_leaf(path: &str) -> bool {
+fn sensitive_leaf(path: &str, _value: &Value) -> bool {
     let leaf = path.rsplit('.').next().unwrap_or(path);
     SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
 }

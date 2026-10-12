@@ -237,6 +237,7 @@ fn test_subagent_context_carries_ssh() {
         port: 22,
         key_path: None,
         keepalive_interval: None,
+        password: None,
     };
     let parent = ToolContext::new(
         std::env::temp_dir().join("shadow-subagent-ssh"),
@@ -259,6 +260,7 @@ fn test_subagent_context_carries_ssh() {
                 port: 22,
                 key_path: None,
                 keepalive_interval: None,
+                password: None,
             }
         )),
         "the child context carries the parent's ssh endpoint"
@@ -2170,6 +2172,7 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
         port: 22,
         key_path: None,
         keepalive_interval: None,
+        password: None,
     };
     let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
     let parent = ToolContext::new(

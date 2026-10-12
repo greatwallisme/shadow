@@ -23,6 +23,9 @@ shadow-skills = { path = "../shadow-skills" }
 shadow-frontmatter = { path = "../shadow-frontmatter" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+# The `vault://` reference vocabulary single source: reference parsing and
+# scope labels live in the vault crate (REQ-SHADOW-040), never copied here.
+shadow-vault = { path = "../shadow-vault" }
 # The hook-event vocabulary single source: `[hooks.<event>]` section names
 # are validated through `HookEvent::from_str` (contract 163), never a copied
 # name list.

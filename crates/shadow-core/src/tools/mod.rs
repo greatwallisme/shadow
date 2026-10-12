@@ -25,6 +25,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use shadow_execpolicy::PermissionVerdict;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Interrupt behavior of a tool call when it overruns its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +530,10 @@ pub struct SshEndpoint {
     pub port: u16,
     /// Path to a private key file; `None` means SSH-agent auth.
     pub key_path: Option<PathBuf>,
+    /// The resolved login password (REQ-SHADOW-040-SSH): `Some` only when
+    /// the config declared a `vault://` reference and the assembly resolved
+    /// it — a plaintext password never parses. Zeroized on drop.
+    pub password: Option<Zeroizing<String>>,
     /// Transport keepalive interval (SS-N8, 2026-10-05 批3c修订; `None` =
     /// the russh default, no keepalives). Plumbs to
     /// `SshConnectOptions.keepalive_interval` at the dial.

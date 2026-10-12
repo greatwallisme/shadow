@@ -55,14 +55,14 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 
 - `sandbox.rs` — `LuaSandbox`：构建 mlua VM，唯一 `shadow.*` 白名单入口；分级 `SandboxTier`（`Project` 只给安全模块，`Global` 额外获得特权模块）；`with_terminal_sink_and_roots` 多根构造
 - `modules.rs` — 受控 `require`（037）
-- `stdlib/`（**在 crate 根、`src/` 之外**，016 允许变更边界特意如此）— 14 个 `shadow.*` 模块：安全面 12 个 + Global tier 特权 2 个（`process` `http`，受沙箱超时约束）；按文件分组 `fs.rs` / `text.rs` / `util.rs` / `process.rs` / `http.rs`（http 走 `shadow-protocol` 单源，081）
+- `stdlib/`（**在 crate 根、`src/` 之外**，016 允许变更边界特意如此）— 15 个 `shadow.*` 模块：安全面 12 个 + Global tier 特权 3 个（`process` `http` `vault`，受沙箱超时约束；REQ-SHADOW-040 修订增 `vault`，HLD §4 的 14 模块定案由用户 2026-10-11 批准扩为 15）；按文件分组 `fs.rs` / `text.rs` / `util.rs` / `process.rs` / `http.rs`（http 走 `shadow-protocol` 单源，081）
 - `register.rs` — 脚本侧 `shadow.register_tool/register_hook/register_command` 注册面；`register_extension` 冲突守卫单源（077，防 Lua 工具撞名劫持内建）
 - `tool.rs` — Lua 脚本作为工具暴露给 agent；`tests.rs` + `stdlib/tests.rs` — 内联测试
 
 ## 边界
 
 - 脚本经白名单 API 访问能力，无任意 io/os；阻塞型原生调用（process/http）受沙箱超时钳位（077：timeout 下限回退沙箱上限）
-- stdlib 14 模块集是 HLD §4 定案，不得随意增删（require 是装载面非模块，不在此列）
+- stdlib 15 模块集是 HLD §4 定案 + REQ-SHADOW-040 修订（2026-10-11 用户批准增 `vault`），不得随意增删（require 是装载面非模块，不在此列）
 - slash 命令扩展由 `shadow-commands`（依赖本 crate）承载，勿在此做命令层逻辑
 
 ## 验证

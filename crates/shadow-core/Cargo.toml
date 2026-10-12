@@ -35,6 +35,8 @@ html2text = { workspace = true }
 globset = { workspace = true }
 libc = "0.2"
 shadow-protocol = { path = "../shadow-protocol" }
+# The ssh login password rides `Zeroizing` memory (REQ-SHADOW-040-SSH).
+zeroize = { workspace = true }
 shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 # The lifecycle-hook runtime (contract 163): dispatched at the emit_event

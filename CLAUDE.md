@@ -28,7 +28,7 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   （712 Rule / 3291 场景 100% 归组）；KLL 需求库 57 条 REQ（父分组+子单挂分层）全部 accepted。
 - 门禁四线全绿且已自动化（M5）：capabilities lint / lint-knowledge --gate / requirements graph --gate /
   plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
-- 27 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 28 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
   验证再提交（跨 crate 一律 `--code .`）；提交前全量门禁（cargo test/clippy/lifecycle）由提交者
   自行先行跑过，pre-commit 只做秒级静态网（2026-10-09 缩面测试退役，见 spec-gate.sh 头注）。
@@ -69,7 +69,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 - 新特性面 = 先按 EARS 落 REQ（跨 crate 特性走「父分组+子单挂」分层，见 knowledge/requirements/req-shadow-002.md 先例）→ capability 增 Rule（场景块式）→ lint/plan/graph 三 gate 对账 → lifecycle --code . → 提交（pre-commit 自动复验）。
 - task 合约层已退役：不再走建约/promote/archive 轮转；specs/ 顶层由结构守卫锁死=1。
 
-# Workspace 架构（27 crate，依赖方向自下而上）
+# Workspace 架构（28 crate，依赖方向自下而上）
 
 ```
 基础层（无内部依赖或最少依赖）
@@ -78,6 +78,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
   shadow-frontmatter  markdown frontmatter 切分单源（agents/skills/instructions/memory 共用）
   shadow-flags      特性开关：build-time cfg + runtime FlagState（024）
   shadow-hooks      23 HookEvent × 4 HookCommand 生命周期钩子（013；229/230/232 扩表）
+  shadow-vault      口令保护加密凭据库：Argon2id + AES-256-GCM 整文件单一密文域 + scope AAD 绑定（040）
 
 领域层
   shadow-core       agent 主循环 + 上下文/缓存纪律 + 工具四层编排（002/005/006）；
@@ -90,7 +91,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
   shadow-config     shadow.toml 6 层合并 + 安全键白名单 + 信任门控（008/019）
   shadow-skills / shadow-agents / shadow-instructions / shadow-memory   SKILL.md / 自定义 agent / AGENTS.md·CLAUDE.md / 跨会话记忆（017/018/023/025）
   shadow-commands   斜杠命令系统（014）
-  shadow-lua        Lua 5.4 沙箱运行时 + stdlib 14 模块（crate 根 stdlib/，mlua vendored，015/016）
+  shadow-lua        Lua 5.4 沙箱运行时 + stdlib 15 模块（crate 根 stdlib/，mlua vendored，015/016；040 修订增 vault 为第 15）
   shadow-mcp        MCP 客户端：stdio / streamable HTTP / SSE 三传输 + 信任分级（012）
   shadow-lsp        内置 LSP 客户端：rust-analyzer 等语言服务器 stdio 接线 + 诊断流（202-204）
   shadow-sandbox    Linux 沙箱：LocalDirect / bwrap / Container，sandbox-as-boundary（032，v1 仅 Linux）

@@ -4,6 +4,9 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::sandbox::{LuaSandbox, SandboxLimits, SandboxTier};
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -26,8 +29,8 @@ impl Drop for TempRootGuard {
     }
 }
 
-/// The 14 stdlib module names, in the contract's order.
-const ALL_MODULES: [&str; 14] = [
+/// The 15 stdlib module names, in the contract's order.
+const ALL_MODULES: [&str; 15] = [
     "fs",
     "path",
     "process",
@@ -42,6 +45,7 @@ const ALL_MODULES: [&str; 14] = [
     "strings",
     "compression",
     "os",
+    "vault",
 ];
 
 fn sandbox(tier: SandboxTier) -> (LuaSandbox, TempRootGuard) {
@@ -1104,5 +1108,133 @@ fn test_process_script_timeout_without_sandbox_deadline() {
         crate::stdlib::process::script_timeout(0.0, deadline),
         deadline,
         "non-positive falls back to the sandbox deadline"
+    );
+}
+
+// ---- REQ-SHADOW-040-LUA: the shadow.vault module and its opaque secrets ----
+
+/// A map-backed `vault://` resolver for hermetic tests.
+#[derive(Debug)]
+struct MapVaultResolver(BTreeMap<String, String>);
+
+impl crate::sandbox::VaultResolver for MapVaultResolver {
+    fn resolve(&self, reference: &shadow_vault::VaultReference) -> Result<String, String> {
+        self.0
+            .get(&reference.to_string())
+            .cloned()
+            .ok_or_else(|| format!("no entry {reference}"))
+    }
+}
+
+/// Builds a Global sandbox with the injected resolver.
+fn sandbox_with_vault(entries: BTreeMap<String, String>) -> (LuaSandbox, TempRootGuard) {
+    let (root, guard) = temp_root();
+    let resolver: Arc<dyn crate::sandbox::VaultResolver> = Arc::new(MapVaultResolver(entries));
+    let sandbox = LuaSandbox::with_vault_resolver(
+        SandboxTier::Global,
+        &root,
+        Vec::new(),
+        SandboxLimits::default(),
+        crate::sandbox::TerminalSink::Stdout,
+        Some(&resolver),
+    )
+    .expect("sandbox builds");
+    (sandbox, guard)
+}
+
+fn vault_entries() -> BTreeMap<String, String> {
+    BTreeMap::from([("vault://user/tok".to_owned(), "tok-secret-value".to_owned())])
+}
+
+#[test]
+fn test_lua_vault_get_opaque_tostring_reference_only() {
+    let (sandbox, _guard) = sandbox_with_vault(vault_entries());
+    let shown = sandbox
+        .eval(r#"tostring(shadow.vault.get("vault://user/tok"))"#)
+        .expect("tostring readable");
+    assert!(
+        matches!(&shown, mlua::Value::String(v) if v.to_string_lossy() == "vault://user/tok"),
+        "tostring surfaces the reference only: {shown:?}"
+    );
+    // The print channel rides the same tostring face asserted above.
+}
+
+#[test]
+fn test_lua_vault_concat_compare_rejected() {
+    let (sandbox, _guard) = sandbox_with_vault(vault_entries());
+    let concatenated = sandbox
+        .eval(r#"tostring(shadow.vault.get("vault://user/tok") .. "-suffix")"#)
+        .expect("concat evaluates");
+    assert!(
+        matches!(&concatenated, mlua::Value::String(v) if v.to_string_lossy() == "vault://user/tok"),
+        "concatenation degrades to the reference name: {concatenated:?}"
+    );
+    let comparison = sandbox
+        .eval(r#"shadow.vault.get("vault://user/tok") == "tok-secret-value""#)
+        .expect("comparison evaluates");
+    assert!(
+        matches!(comparison, mlua::Value::Boolean(false)),
+        "a secret never equals anything by value: {comparison:?}"
+    );
+    let leaked = sandbox
+        .eval(r#"tostring(shadow.vault.get("vault://user/tok")):find("tok-secret-value") ~= nil"#)
+        .expect("leak probe runs");
+    assert!(
+        matches!(leaked, mlua::Value::Boolean(false)),
+        "the stringified face never contains the value: {leaked:?}"
+    );
+}
+
+#[test]
+fn test_lua_vault_unknown_and_invalid_names_rejected() {
+    let (sandbox, _guard) = sandbox_with_vault(vault_entries());
+    let unknown = sandbox
+        .eval(r#"shadow.vault.get("vault://user/missing")"#)
+        .expect_err("unknown entry");
+    let unknown = unknown.to_string();
+    assert!(unknown.contains("vault://user/missing"), "{unknown}");
+    let bare = sandbox
+        .eval(r#"shadow.vault.get("vault://tok")"#)
+        .expect_err("bare name");
+    let bare = bare.to_string();
+    assert!(bare.contains("malformed vault reference"), "{bare}");
+}
+
+#[test]
+fn test_lua_vault_http_header_sink_resolves() {
+    // The whitelisted sink: the http header face extracts the resolved
+    // value at outbound-request construction; the mock asserts the header
+    // while the script face only ever sees the reference.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let port = listener.local_addr().expect("addr").port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accepts");
+        let mut received = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = std::io::Read::read(&mut sock, &mut buf).expect("reads");
+            received.extend_from_slice(&buf[..n]);
+            if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let body = "ok";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+        text
+    });
+    let (sandbox, _guard) = sandbox_with_vault(vault_entries());
+    let script = format!(
+        r#"shadow.http.get("http://127.0.0.1:{port}/", {{Authorization = shadow.vault.get("vault://user/tok")}})"#
+    );
+    sandbox.exec(&script).expect("http sink call succeeds");
+    let captured = server.join().expect("server joins");
+    assert!(
+        captured.contains("Authorization: tok-secret-value"),
+        "the resolved value rides the outbound header: {captured}"
     );
 }

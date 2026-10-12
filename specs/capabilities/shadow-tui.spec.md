@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI]
 ---
 
 ## 意图
@@ -2548,3 +2548,42 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 折叠与展开两态各一张卡
   当 估计器取数与行族长度对账
   Then 两态均恰差一头行（输出：计数一致）
+
+<!-- 来源: REQ-SHADOW-040-TUI -->
+### Rule: vault-tui-face — vault 只读卡与遮蔽解锁
+
+场景: /vault 只读卡两态
+  测试:
+    过滤: test_vault_command_readonly_card_states
+    层级: 单元
+    包: shadow-tui
+  假设 已解锁库含 2 条目与锁定态两种前提
+  当 提交 /vault
+  Then 解锁态列条目（scope/名称），锁定态仅出锁定提示，两态均无值（输出：卡面行可断言）
+
+场景: 遮蔽回显与历史零入
+  测试:
+    过滤: test_masked_passphrase_input_echo_and_history
+    层级: 单元
+    包: shadow-tui
+  假设 会话弹出解锁提示并逐键输入口令
+  当 检查渲染帧与输入历史
+  Then 每字符仅以 `*` 出现且历史与回滚缓冲零口令字节（输出：帧断言仅见星号）
+
+场景: 解锁失败不出数据且可重试
+  测试:
+    过滤: test_vault_unlock_failure_retryable
+    层级: 单元
+    包: shadow-cli
+  假设 以错误口令提交解锁
+  当 解锁判定返回
+  Then 出失败提示、零条目数据出现、提示可再次输入（输出：失败行与重提态）
+
+场景: lock 后回到锁定态
+  测试:
+    过滤: test_vault_tui_lock_clears_session_key
+    层级: 单元
+    包: shadow-cli
+  假设 已解锁会话执行 /vault lock
+  当 再次查看与触发解析
+  Then 锁定态呈现且解析走解锁提示（输出：锁定态两处可观测）

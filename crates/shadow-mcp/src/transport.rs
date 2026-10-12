@@ -163,6 +163,7 @@ pub(crate) enum WriteFace {
         server: String,
         url: Arc<RwLock<String>>,
         timeout: Duration,
+        extra_headers: Vec<(String, String)>,
     },
 }
 
@@ -186,12 +187,15 @@ impl WriteFace {
                 server,
                 url,
                 timeout,
+                extra_headers,
             } => {
                 let Ok(body) = serde_json::to_string(value) else {
                     return None;
                 };
                 let endpoint = url.read().map(|url| url.clone()).unwrap_or_default();
-                post_json(server, &endpoint, &body, *timeout).await.ok()
+                post_json(server, &endpoint, &body, extra_headers, *timeout)
+                    .await
+                    .ok()
             }
         }
     }
@@ -693,6 +697,9 @@ pub struct HttpTransport {
     /// HTTP request itself, not just the outer wait — the configured
     /// `connect_timeout` is the single knob for both.
     timeout: Duration,
+    /// The per-server authentication/header pairs (REQ-SHADOW-040-MCP),
+    /// attached to every outbound POST.
+    extra_headers: Vec<(String, String)>,
     hub: Arc<FrameHub>,
     write: WriteFace,
     next_id: u64,
@@ -702,16 +709,23 @@ impl HttpTransport {
     /// Creates a transport bound to a server `url` with the request budget
     /// `timeout`.
     #[must_use]
-    pub fn new(server: &str, url: String, timeout: Duration) -> Self {
+    pub fn new(
+        server: &str,
+        url: String,
+        timeout: Duration,
+        extra_headers: Vec<(String, String)>,
+    ) -> Self {
         let hub = FrameHub::new(server, ReverseDispatcher::with_roots());
         let shared_url = Arc::new(RwLock::new(url));
         let write = WriteFace::Post {
             server: server.to_owned(),
             url: Arc::clone(&shared_url),
             timeout,
+            extra_headers: extra_headers.clone(),
         };
         Self {
             url: shared_url,
+            extra_headers,
             timeout,
             hub,
             write,
@@ -736,7 +750,14 @@ impl HttpTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let text = post_json(server, &self.endpoint(), &body, self.timeout).await?;
+        let text = post_json(
+            server,
+            &self.endpoint(),
+            &body,
+            &self.extra_headers,
+            self.timeout,
+        )
+        .await?;
         let (sender, mut receiver) = oneshot::channel();
         self.hub.insert(id, sender);
         // Route every event of the response body through the hub (contract
@@ -834,9 +855,15 @@ impl JsonRpcTransport for HttpTransport {
             })?;
             // A notification has no response body to await; the POST itself
             // (and its 2xx status) is the whole exchange.
-            post_json(server, &self.endpoint(), &body, self.timeout)
-                .await
-                .map(|_| ())
+            post_json(
+                server,
+                &self.endpoint(),
+                &body,
+                &self.extra_headers,
+                self.timeout,
+            )
+            .await
+            .map(|_| ())
         })
     }
 }
@@ -943,6 +970,9 @@ pub struct SseTransport {
     /// The per-request budget for the POST face (review finding MC-11):
     /// the same `connect_timeout` the connect used.
     timeout: Duration,
+    /// The per-server authentication/header pairs (REQ-SHADOW-040-MCP),
+    /// attached to the GET stream and every outbound POST.
+    extra_headers: Vec<(String, String)>,
     hub: Arc<FrameHub>,
     write: WriteFace,
     next_id: u64,
@@ -981,8 +1011,9 @@ impl SseTransport {
         server: &str,
         base_url: &str,
         timeout: Duration,
+        extra_headers: Vec<(String, String)>,
     ) -> Result<Self, McpError> {
-        let connect = Self::connect_unbounded(server, base_url, timeout);
+        let connect = Self::connect_unbounded(server, base_url, timeout, extra_headers);
         tokio::time::timeout(timeout, connect)
             .await
             .map_err(|_elapsed| McpError::Transport {
@@ -997,6 +1028,7 @@ impl SseTransport {
         server: &str,
         base_url: &str,
         timeout: Duration,
+        extra_headers: Vec<(String, String)>,
     ) -> Result<Self, McpError> {
         let hub = FrameHub::new(server, ReverseDispatcher::with_roots());
         let message_url = Arc::new(RwLock::new(String::new()));
@@ -1004,9 +1036,10 @@ impl SseTransport {
             server: server.to_owned(),
             url: Arc::clone(&message_url),
             timeout,
+            extra_headers: extra_headers.clone(),
         };
         let (tx, rx) = mpsc::channel(16);
-        let (reader, endpoint) = Self::open(server, base_url).await?;
+        let (reader, endpoint) = Self::open(server, base_url, &extra_headers).await?;
         if let Ok(mut slot) = message_url.write() {
             *slot = endpoint;
         }
@@ -1016,6 +1049,7 @@ impl SseTransport {
             message_url,
             responses: rx,
             timeout,
+            extra_headers,
             hub,
             write,
             next_id: 0,
@@ -1031,7 +1065,11 @@ impl SseTransport {
     /// Returns a transport error when the connection fails, the server
     /// stalls past `timeout` before delivering the endpoint event, the
     /// endpoint event is malformed, or it demands a plaintext downgrade.
-    async fn open(server: &str, base_url: &str) -> Result<(BufReader<SseFace>, String), McpError> {
+    async fn open(
+        server: &str,
+        base_url: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<(BufReader<SseFace>, String), McpError> {
         // URL/authority parsing consumes the shadow-protocol single source
         // (contract 087): no local URL splitting may reappear here.
         let (host, port, path, authority) =
@@ -1062,9 +1100,19 @@ impl SseTransport {
         // IPv6 brackets included (RFC 9110 §7.2, the same discipline as the
         // protocol single source): dropping a non-default port breaks strict
         // virtual-host routing.
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
-        );
+        let mut request =
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: text/event-stream\r\n");
+        // The per-server authentication/header pairs ride the stream GET
+        // too (REQ-SHADOW-040-MCP): a token-gated endpoint event URL is the
+        // common shape, so an unauthenticated GET would fail before any
+        // POST could carry the same pairs.
+        for (name, value) in extra_headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("Connection: close\r\n\r\n");
         face.write_all(request.as_bytes())
             .await
             .map_err(|e| McpError::Transport {
@@ -1149,7 +1197,14 @@ impl SseTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let _ = post_json(server, &self.endpoint(), &body, self.timeout).await?;
+        let _ = post_json(
+            server,
+            &self.endpoint(),
+            &body,
+            &self.extra_headers,
+            self.timeout,
+        )
+        .await?;
         // The POST already went out: the request may have taken effect
         // server-side, so it is NEVER re-POSTed. After a stream drop the
         // reconnected stream is only watched for the matching id (the server
@@ -1201,26 +1256,28 @@ impl SseTransport {
             // new event loop binds to the same hub, write face and message
             // url slot, so reverse responses follow the re-resolved
             // endpoint (contract 226).
-            let (reader, endpoint) = Self::open(server, &self.base_url).await.map_err(|error| {
-                // Strip ONE leading "`{server}`: " prefix the connect
-                // error already carries (batch 4c2, third-party review
-                // MF-7): `replace` rewrote EVERY occurrence — a server
-                // name appearing inside the message body would have been
-                // mangled too. Exactly one layer: `strip_prefix`, and only
-                // when the message actually leads with it.
-                let server_prefix = format!("`{server}`: ");
-                let detail = match &error {
-                    McpError::Transport { message, .. }
-                    | McpError::Protocol { message, .. }
-                    | McpError::Handshake { message, .. } => message
-                        .strip_prefix(&server_prefix)
-                        .map_or_else(|| message.clone(), str::to_owned),
-                };
-                McpError::Transport {
-                    server: server.to_owned(),
-                    message: format!("event stream dropped and reconnect failed: {detail}"),
-                }
-            })?;
+            let (reader, endpoint) = Self::open(server, &self.base_url, &self.extra_headers)
+                .await
+                .map_err(|error| {
+                    // Strip ONE leading "`{server}`: " prefix the connect
+                    // error already carries (batch 4c2, third-party review
+                    // MF-7): `replace` rewrote EVERY occurrence — a server
+                    // name appearing inside the message body would have been
+                    // mangled too. Exactly one layer: `strip_prefix`, and only
+                    // when the message actually leads with it.
+                    let server_prefix = format!("`{server}`: ");
+                    let detail = match &error {
+                        McpError::Transport { message, .. }
+                        | McpError::Protocol { message, .. }
+                        | McpError::Handshake { message, .. } => message
+                            .strip_prefix(&server_prefix)
+                            .map_or_else(|| message.clone(), str::to_owned),
+                    };
+                    McpError::Transport {
+                        server: server.to_owned(),
+                        message: format!("event stream dropped and reconnect failed: {detail}"),
+                    }
+                })?;
             if let Ok(mut slot) = self.message_url.write() {
                 *slot = endpoint;
             }
@@ -1291,9 +1348,15 @@ impl JsonRpcTransport for SseTransport {
             })?;
             // A notification has no response on the event stream; the POST
             // itself (and its 2xx status) is the whole exchange.
-            post_json(server, &self.endpoint(), &body, self.timeout)
-                .await
-                .map(|_| ())
+            post_json(
+                server,
+                &self.endpoint(),
+                &body,
+                &self.extra_headers,
+                self.timeout,
+            )
+            .await
+            .map(|_| ())
         })
     }
 }
@@ -1582,21 +1645,26 @@ async fn post_json(
     server: &str,
     url: &str,
     body: &str,
+    extra_headers: &[(String, String)],
     timeout: Duration,
 ) -> Result<String, McpError> {
     let owned_url = url.to_owned();
     let owned_body = body.to_owned();
+    let owned_extra = extra_headers.to_vec();
     let joined = tokio::task::spawn_blocking(move || {
-        shadow_protocol::http::request(
-            "POST",
-            &owned_url,
-            &[
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json, text/event-stream"),
-            ],
-            Some(&owned_body),
-            timeout,
-        )
+        let mut headers = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            (
+                "Accept".to_owned(),
+                "application/json, text/event-stream".to_owned(),
+            ),
+        ];
+        headers.extend(owned_extra);
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        shadow_protocol::http::request("POST", &owned_url, &header_refs, Some(&owned_body), timeout)
     })
     .await
     .map_err(|e| McpError::Transport {

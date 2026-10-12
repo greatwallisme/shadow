@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-lua"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS, REQ-SHADOW-037-LAYOUT]
+satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS, REQ-SHADOW-037-LAYOUT, REQ-SHADOW-040-LUA]
 ---
 
 ## 意图
@@ -729,3 +729,42 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   Given 全局 lua 根下 gamma/init.lua 存在
   当 global tier 装载
   Then gamma 按同一布局装载并获得 Global 特权模块
+
+<!-- 来源: REQ-SHADOW-040-LUA -->
+### Rule: lua-vault-module — lua 插件 vault 模块与不透明 secret
+
+场景: get 返回不透明对象且 tostring 只显引用名
+  测试:
+    过滤: test_lua_vault_get_opaque_tostring_reference_only
+    层级: 单元
+    包: shadow-lua
+  假设 注入解析器含条目 user/k 且脚本执行 vault.get("vault://user/k")
+  当 对返回对象 tostring 并 print
+  Then 输出仅含引用名、值字节零出现（输出：print 面可断言）
+
+场景: 拼接与比较拒绝泄漏
+  测试:
+    过滤: test_lua_vault_concat_compare_rejected
+    层级: 单元
+    包: shadow-lua
+  假设 脚本对 secret 对象执行 `..` 拼接与 `==` 比较
+  当 执行
+  Then 拼接结果只含引用名、比较不成立且值零出现（输出：两操作面可断言）
+
+场景: http header sink 使用点出值
+  测试:
+    过滤: test_lua_vault_http_header_sink_resolves
+    层级: 单元
+    包: shadow-lua
+  假设 脚本把 secret 对象传给 http 请求 header
+  当 出站构造
+  Then header 持解析值且该值不出现在脚本可见输出（输出：出站面持值、脚本面零值）
+
+场景: 未知名与非法名分类错误
+  测试:
+    过滤: test_lua_vault_unknown_and_invalid_names_rejected
+    层级: 单元
+    包: shadow-lua
+  假设 脚本分别以未知名与缺 scope 的裸名调用 vault.get
+  当 执行
+  Then 两调用均得含名字的分类错误且不产出对象（输出：错误消息可区分两类）

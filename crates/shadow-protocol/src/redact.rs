@@ -17,29 +17,33 @@ pub const REDACTED: &str = "<redacted>";
 /// with [`REDACTED`].
 ///
 /// `sensitive` receives the dotted path of each key (e.g.
-/// `provider.deepseek.api_key`) and returns true when the node must be
-/// redacted. Array elements recurse with the enclosing key's path.
+/// `provider.deepseek.api_key`) plus the node's own value, and returns true
+/// when the node must be redacted. The value argument lets a caller exempt
+/// non-secret value shapes at security-key paths — the config display face
+/// keeps a full `vault://` reference visible while masking every other
+/// value there (REQ-SHADOW-040). Array elements recurse with the enclosing
+/// key's path.
 ///
 /// Inputs are kept in the caller's own tree type: the config crate feeds a
 /// TOML tree converted to JSON, the audit crate feeds its JSON tree directly.
 #[must_use]
 pub fn redact_tree<F>(value: &Value, sensitive: &F) -> Value
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str, &Value) -> bool,
 {
     redact_impl(value, sensitive, &mut Vec::new())
 }
 
 fn redact_impl<'a, F>(value: &'a Value, sensitive: &F, path: &mut Vec<&'a str>) -> Value
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str, &Value) -> bool,
 {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (key, value) in map {
                 path.push(key.as_str());
-                if sensitive(&path.join(".")) {
+                if sensitive(&path.join("."), value) {
                     out.insert(key.clone(), Value::String(REDACTED.to_owned()));
                 } else {
                     out.insert(key.clone(), redact_impl(value, sensitive, path));
@@ -65,7 +69,7 @@ where
 /// [`redact_tree`] for the traversal contract.
 #[must_use]
 pub fn redact_sensitive_leaves(value: &Value) -> Value {
-    redact_tree(value, &|path| {
+    redact_tree(value, &|path, _value| {
         let leaf = path.rsplit('.').next().unwrap_or(path);
         crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
     })
@@ -123,12 +127,13 @@ fn walk_tree<'a>(
 mod tests {
     use std::path::Path;
 
+    use serde_json::Value;
     use serde_json::json;
 
     use super::{REDACTED, redact_tree};
 
     /// The SENSITIVE_KEYS leaf predicate used by the audit surface.
-    fn sensitive_leaf(path: &str) -> bool {
+    fn sensitive_leaf(path: &str, _value: &Value) -> bool {
         let leaf = path.rsplit('.').next().unwrap_or(path);
         crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
     }
@@ -156,7 +161,7 @@ mod tests {
             "provider": { "openai": { "api_key_env": "DEMO_KEY" } },
             "other": { "api_key_env": "KEEP" },
         });
-        let redacted = redact_tree(&value, &|path| {
+        let redacted = redact_tree(&value, &|path, _value| {
             let leaf = path.rsplit('.').next().unwrap_or(path);
             path.starts_with("provider.") && crate::PROVIDER_CREDENTIAL_LEAVES.contains(&leaf)
         });

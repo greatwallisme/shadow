@@ -18,6 +18,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   conformance fixtures 与参考 dispatch 在 `shadow-sdk`；
   中断标记走 `shadow_protocol::interrupt_marker` 单源构造器）
 - `serve.rs` — `shadow serve`：远程服务器（`shadow-server` + `shadow-webui`）
+- `vault_cmd.rs` — `shadow vault` 子命令组（set/get/list/remove/passwd/run）+ `FileVaultSource`
+  生产 `VaultSource`（会话级 `SESSION_SOURCE` 单例：`/reload` 复用同一解锁实例零重提示）
+  + noecho 口令读取（unix libc / windows console）+ 非交互面（口令走 `SHADOW_VAULT_PASSPHRASE`、
+  `set` 值走管道 stdin、缺口令分类报错）+ 项目库 .gitignore 守卫（`set` 自动增补覆盖行、
+  启动装配检测未 ignore 项目库即 stderr 告警——子集匹配：精确行/`.shadow` 目录行/`*.enc`/
+  `.shadow/.gitignore` 嵌套）+ `install_vault_source` 挂 precheck_hooks 单点
+  覆盖 run/rpc/interactive/serve 四入口
 - 另有两个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查 + 034 冻结面版本/上游基线可见面）；
   v1 曾有独立 `reload` 子命令，合约 228 退役（cli ledger v5）——会话内 `/reload` 接管五类热重载；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
 
@@ -39,5 +46,5 @@ CLI 表面（flags/子命令语义）被 `shadow-contract` 冻结快照约束，
 cargo build -p shadow-cli          # 产出主二进制 `shadow`
 cargo test -p shadow-cli
 cargo clippy -p shadow-cli --all-targets
-agent-spec lifecycle --code crates/shadow-cli specs/shadow-009-cli-modes.spec.md
+agent-spec lifecycle --code . specs/capabilities/shadow-cli.spec.md   # 跨 crate 一律 --code .
 ```

@@ -15,6 +15,7 @@ use shadow_provider::credential::{CredentialError, CredentialResolver, Secret};
 use shadow_provider::deepseek::{DeepSeekConfig, DeepSeekProvider};
 use shadow_provider::openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 use shadow_provider::{Provider, ProviderChunk};
+use zeroize::Zeroizing;
 
 use crate::{err_out, out};
 
@@ -304,11 +305,29 @@ pub(crate) fn resolve_provider_key_for_profile(
             // `api_key_env` names the exact variable to use: an unset value is
             // a configuration error, never a silent fallback to the
             // conventional `<PROVIDER>_API_KEY` env var (contract 048).
-            match config.and_then(|c| c.api_key(provider_name)) {
-                Some(key) => Ok(Some(Secret::new(key))),
-                None => Err(format!(
+            match config.map(|c| c.api_key(provider_name)) {
+                Some(Ok(Some(key))) => Ok(Some(Secret::new(key))),
+                Some(Ok(None)) => Err(format!(
                     "provider `{provider_name}` configures api_key_env `{name}` but the variable is unset"
                 )),
+                Some(Err(e)) => Err(format!(
+                    "credential resolution failed for `{provider_name}`: {e}"
+                )),
+                None => Ok(None),
+            }
+        }
+        Some(CredentialSource::Vault(_)) => {
+            // The vault channel resolves through the installed source; the
+            // classified error carries the reference text (REQ-SHADOW-040).
+            let Some(config) = config else {
+                return Ok(None);
+            };
+            let resolved = config
+                .api_key(provider_name)
+                .map_err(|e| format!("credential resolution failed for `{provider_name}`: {e}"))?;
+            match resolved {
+                Some(key) => Ok(Some(Secret::new(key))),
+                None => Ok(None),
             }
         }
         Some(CredentialSource::Inline(key)) => Ok(Some(Secret::new(key))),
@@ -1166,26 +1185,76 @@ pub(crate) fn resolve_mcp_servers(
 ) -> Result<Vec<shadow_mcp::McpWiringServer>, String> {
     let entries = shadow_config::mcp_servers_from_config(config)
         .map_err(|error| format!("shadow: mcp config error — {error}"))?;
-    Ok(entries
-        .into_iter()
-        .map(|entry| {
-            let timeout = std::time::Duration::from_secs(entry.connect_timeout_secs);
-            match entry.declaration {
-                shadow_config::McpServerDeclaration::Stdio { argv, env } => {
-                    shadow_mcp::McpWiringServer::stdio(
-                        entry.name,
-                        argv,
-                        env.into_iter().collect(),
-                        entry.trusted,
-                        timeout,
-                    )
+    // The `vault://` resolver bridges ONCE: env and header references
+    // resolve here, at the config→wiring conversion — references never
+    // cross into shadow-mcp, and a resolution failure rejects THAT server
+    // with a named line while the rest keep wiring (REQ-SHADOW-040-MCP).
+    let vault = config.and_then(shadow_config::Config::vault_source);
+    let mut servers = Vec::new();
+    for entry in entries {
+        // Per-server isolation: the conversion runs to ITS OWN Result
+        // boundary, so a resolution failure rejects THIS server with a
+        // named stderr line while the rest keep wiring (REQ-SHADOW-040).
+        let build =
+            |entry: &shadow_config::McpServerEntry| -> Result<shadow_mcp::McpWiringServer, String> {
+                let timeout = std::time::Duration::from_secs(entry.connect_timeout_secs);
+                let resolved = |value: &str| -> Result<String, String> {
+                    if !shadow_vault::VaultReference::is_reference_text(value) {
+                        return Ok(value.to_owned());
+                    }
+                    let reference = shadow_vault::VaultReference::parse(value.trim())
+                        .ok_or_else(|| format!("malformed vault reference `{value}`"))?;
+                    vault
+                        .ok_or_else(|| {
+                            format!(
+                                "vault reference `{reference}` cannot be resolved: \
+                             no vault source installed"
+                            )
+                        })?
+                        .resolve(&reference)
+                };
+                match &entry.declaration {
+                    shadow_config::McpServerDeclaration::Stdio { argv, env } => {
+                        let mut resolved_env = Vec::with_capacity(env.len());
+                        for (name, value) in env {
+                            let value =
+                                resolved(value).map_err(|error| format!("env {name}: {error}"))?;
+                            resolved_env.push((name.clone(), value));
+                        }
+                        Ok(shadow_mcp::McpWiringServer::stdio(
+                            entry.name.clone(),
+                            argv.clone(),
+                            resolved_env,
+                            entry.trusted,
+                            timeout,
+                        ))
+                    }
+                    shadow_config::McpServerDeclaration::Remote { url, headers } => {
+                        let mut resolved_headers = Vec::with_capacity(headers.len());
+                        for (name, value) in headers {
+                            let value = resolved(value)
+                                .map_err(|error| format!("header {name}: {error}"))?;
+                            resolved_headers.push((name.clone(), value));
+                        }
+                        Ok(shadow_mcp::McpWiringServer::remote(
+                            entry.name.clone(),
+                            url.clone(),
+                            entry.trusted,
+                            timeout,
+                        )
+                        .with_headers(resolved_headers))
+                    }
                 }
-                shadow_config::McpServerDeclaration::Remote { url } => {
-                    shadow_mcp::McpWiringServer::remote(entry.name, url, entry.trusted, timeout)
-                }
-            }
-        })
-        .collect())
+            };
+        match build(&entry) {
+            Ok(server) => servers.push(server),
+            Err(error) => err_out(format!(
+                "shadow: mcp server `{}` skipped — {error}",
+                entry.name
+            )),
+        }
+    }
+    Ok(servers)
 }
 
 /// Connects declared MCP servers and injects their tools into the registry
@@ -1923,6 +1992,14 @@ async fn wire_lua_into_registry_with_global_dir(
     if global_dir.is_none() && project_dir.is_none() {
         return Ok(());
     }
+    // The `vault://` resolver bridges into every lua VM the loader builds
+    // (REQ-SHADOW-040-LUA): the adapter wraps the config-installed source.
+    let lua_vault: Option<std::sync::Arc<dyn shadow_lua::VaultResolver>> = config
+        .and_then(shadow_config::Config::vault_source)
+        .map(|source| {
+            std::sync::Arc::new(LuaVaultAdapter(Arc::clone(source)))
+                as std::sync::Arc<dyn shadow_lua::VaultResolver>
+        });
     // Script loading builds one VM per script and runs each chunk under the
     // sandbox watchdog — blocking work that must not pin a runtime worker
     // (contract 052 discipline; 164 review fix F10). `ToolRegistry` is not
@@ -1954,6 +2031,7 @@ async fn wire_lua_into_registry_with_global_dir(
                 &extra_roots,
                 shadow_lua::SandboxTier::Global,
                 &limits,
+                lua_vault.as_ref(),
             );
             report("global", load, &mut warnings);
         }
@@ -1964,6 +2042,7 @@ async fn wire_lua_into_registry_with_global_dir(
                 &extra_roots,
                 shadow_lua::SandboxTier::Project,
                 &limits,
+                lua_vault.as_ref(),
             );
             report("project", load, &mut warnings);
         }
@@ -2262,7 +2341,10 @@ pub(crate) fn apply_hooks_for_profile(
     if entries.is_empty() {
         return Ok(());
     }
-    let runner = build_hook_runner(&entries, wired_context, startup_profile);
+    let vault = config
+        .and_then(shadow_config::Config::vault_source)
+        .cloned();
+    let runner = build_hook_runner(&entries, wired_context, startup_profile, vault);
     agent.enable_hooks(runner);
     Ok(())
 }
@@ -2277,6 +2359,7 @@ pub(crate) fn build_hook_runner(
     entries: &[shadow_config::HookEntry],
     wired_context: &shadow_core::tools::ToolContext,
     startup_profile: shadow_protocol::StartupProfile,
+    vault: Option<Arc<dyn shadow_config::VaultSource>>,
 ) -> shadow_hooks::HookRunner {
     let mut registry = shadow_hooks::HookRegistry::new();
     for entry in entries {
@@ -2289,7 +2372,34 @@ pub(crate) fn build_hook_runner(
     if let Some(subagent) = wired_context.subagent.clone() {
         runner = runner.with_agent_runner(Arc::new(HookSubagentBridge { subagent }));
     }
+    if let Some(source) = vault {
+        runner = runner.with_vault(Arc::new(HookVaultAdapter(source)));
+    }
     runner
+}
+
+/// Bridges the config-installed vault source into the hook dispatch face.
+/// The hooks crate owns its own resolver trait (the dependency direction
+/// config → hooks forbids sharing one trait), so the production wiring
+/// adapts rather than leaks either type across the boundary.
+#[derive(Debug)]
+struct HookVaultAdapter(Arc<dyn shadow_config::VaultSource>);
+
+impl shadow_hooks::VaultResolver for HookVaultAdapter {
+    fn resolve(&self, reference: &shadow_vault::VaultReference) -> Result<String, String> {
+        self.0.resolve(reference)
+    }
+}
+
+/// Bridges the config-installed vault source into the lua sandbox face
+/// (the lua crate owns its own resolver trait — same isolation as hooks).
+#[derive(Debug)]
+struct LuaVaultAdapter(Arc<dyn shadow_config::VaultSource>);
+
+impl shadow_lua::VaultResolver for LuaVaultAdapter {
+    fn resolve(&self, reference: &shadow_vault::VaultReference) -> Result<String, String> {
+        self.0.resolve(reference)
+    }
 }
 
 /// Bridges the production subagent runtime into the hook runner's
@@ -2384,6 +2494,13 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
         .timeout(std::time::Duration::from_millis(entry.timeout_ms))
         .failure(failure)
         .on_timeout(on_timeout)
+        .with_env_vars(
+            entry
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        )
         .labeled(format!("hooks.{}", entry.event));
     // Contract 013 review fix: the config `mode` key reaches the registry —
     // `async` parks the run in the background task registry (fire-and-
@@ -2502,11 +2619,49 @@ fn ssh_endpoint_from_config(
             });
         }
     };
+    // REQ-SHADOW-040-SSH: `ssh.password` accepts ONLY a `vault://`
+    // reference, resolved here through the config-installed vault source.
+    // A plaintext password (or any non-reference value) is a classified
+    // config error whose text never carries the value.
+    let password = match config.get("ssh.password") {
+        None => None,
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(shadow_core::tools::SshConfigError::Invalid {
+                    key: "password",
+                    expectation: "a vault:// reference (plaintext passwords are refused)",
+                    value: "a non-string value (withheld)".to_owned(),
+                });
+            };
+            let reference = shadow_vault::VaultReference::parse(text.trim()).ok_or(
+                shadow_core::tools::SshConfigError::Invalid {
+                    key: "password",
+                    expectation: "a vault:// reference (plaintext passwords are refused)",
+                    value: "a non-reference value (withheld)".to_owned(),
+                },
+            )?;
+            let resolved = config
+                .vault_source()
+                .ok_or(shadow_core::tools::SshConfigError::Invalid {
+                    key: "password",
+                    expectation: "an unlocked vault (no vault source installed)",
+                    value: format!("vault reference `{reference}`"),
+                })?
+                .resolve(&reference)
+                .map_err(|error| shadow_core::tools::SshConfigError::Invalid {
+                    key: "password",
+                    expectation: "the vault entry to resolve",
+                    value: format!("vault reference `{reference}` — {error}"),
+                })?;
+            Some(Zeroizing::new(resolved))
+        }
+    };
     Ok(shadow_core::tools::SshEndpoint {
         host,
         user,
         port,
         key_path,
+        password,
         keepalive_interval,
     })
 }
@@ -2640,7 +2795,11 @@ pub(crate) fn precheck_hooks() -> Result<shadow_config::Config, String> {
     // (the interactive assembly and serve both did; 77ec1b2 review F-1/F-2).
     let config = load_config().map_err(|e| format!("config error: {e}"))?;
     shadow_config::hooks_from_config(Some(&config))?;
-    Ok(config)
+    // The vault source installs on the ONE shared assembly face, so every
+    // entry mode (run/rpc/interactive/serve) resolves `vault://` references
+    // through the same file-backed source (REQ-SHADOW-040-CLI).
+    let project_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    crate::vault_cmd::install_vault_source(config, &project_root)
 }
 
 /// The config-shaped startup gates every entry face resolves BEFORE the
@@ -10860,6 +11019,7 @@ shadow.register_tool(
             &[],
             shadow_lua::SandboxTier::Global,
             &shadow_lua::SandboxLimits::default(),
+            None,
         );
         let project_load = shadow_lua::register_user_tools_ext(
             &mut registry,
@@ -10867,6 +11027,7 @@ shadow.register_tool(
             &[],
             shadow_lua::SandboxTier::Project,
             &shadow_lua::SandboxLimits::default(),
+            None,
         );
         assert!(global_load.overridden.is_empty(), "{global_load:?}");
         assert_eq!(
@@ -12324,7 +12485,7 @@ shadow.register_tool(
             format!("{entries:?}"),
             "[HookEntry { event: \"pre_tool_use\", matcher: None, command: \
              Shell(\"echo hooked\"), timeout_ms: 5000, failure_policy: Continue, \
-             on_timeout: Pass, mode: Sync }]",
+             on_timeout: Pass, mode: Sync, env: {} }]",
             "the Full hooks registration drifted"
         );
     }
@@ -14356,5 +14517,196 @@ shadow.register_tool(
             reminder_fired,
             "control: the Full assembly fires the reminder at the threshold"
         );
+    }
+
+    // ---- REQ-SHADOW-040-MCP: vault references in mcp env / headers ----
+
+    /// A map-backed vault source for the mcp wiring tests.
+    #[derive(Debug)]
+    struct McpTestVault(BTreeMap<String, String>);
+
+    impl shadow_config::VaultSource for McpTestVault {
+        fn resolve(&self, reference: &shadow_config::VaultReference) -> Result<String, String> {
+            self.0
+                .get(&reference.to_string())
+                .cloned()
+                .ok_or_else(|| format!("no entry {reference}"))
+        }
+    }
+
+    fn mcp_wiring_config(toml_text: &str) -> shadow_config::Config {
+        shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(toml::from_str(toml_text).expect("parses mcp toml"))
+            .load()
+            .expect("loads mcp config")
+    }
+
+    #[test]
+    fn test_mcp_env_vault_reference_resolved_at_wiring() {
+        let config = mcp_wiring_config(
+            "[mcp.servers.probe]\ncommand = \"srv\"\nenv = [\"API_TOKEN=vault://user/tok\", \"PLAIN=raw\"]\n",
+        )
+        .with_vault_source(Arc::new(McpTestVault(BTreeMap::from([(
+            "vault://user/tok".to_owned(),
+            "tok-1".to_owned(),
+        )]))));
+        let servers = crate::run::resolve_mcp_servers(Some(&config)).expect("resolves");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].env,
+            vec![
+                ("API_TOKEN".to_owned(), "tok-1".to_owned()),
+                ("PLAIN".to_owned(), "raw".to_owned()),
+            ],
+            "the reference resolves and the plain value is byte-identical"
+        );
+    }
+
+    #[test]
+    fn test_mcp_unknown_vault_reference_rejects_server() {
+        let config = mcp_wiring_config(
+            "[mcp.servers.good]\ncommand = \"a\"\nenv = [\"K=v\"]\n\n[mcp.servers.bad]\ncommand = \"b\"\nenv = [\"T=vault://user/missing\"]\n",
+        )
+        .with_vault_source(Arc::new(McpTestVault(BTreeMap::new())));
+        let servers = crate::run::resolve_mcp_servers(Some(&config)).expect("batch resolves");
+        assert_eq!(
+            servers.len(),
+            1,
+            "only the server without the failing reference wires: {servers:?}"
+        );
+        assert_eq!(servers[0].name, "good");
+    }
+
+    #[test]
+    fn test_mcp_non_reference_env_unchanged() {
+        let config =
+            mcp_wiring_config("[mcp.servers.plain]\ncommand = \"srv\"\nenv = [\"K=TOKEN=abc\"]\n");
+        // No vault source installed at all: a plain env value is untouched.
+        let servers = crate::run::resolve_mcp_servers(Some(&config)).expect("resolves");
+        assert_eq!(
+            servers[0].env,
+            vec![("K".to_owned(), "TOKEN=abc".to_owned())]
+        );
+    }
+
+    #[test]
+    fn test_ssh_hosts_profile_parses() {
+        // The `[ssh]` profile resolves the three keys; a missing host is
+        // the classified Incomplete error (REQ-SHADOW-040-SSH).
+        let (root, _guard) = temp_dir();
+        std::fs::write(
+            root.join("shadow.toml"),
+            "[ssh]\nhost = \"web.example\"\nuser = \"deploy\"\nport = 2202\n",
+        )
+        .expect("writes ssh toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let endpoint = super::ssh_endpoint_from_config(&config).expect("resolves");
+        assert_eq!(endpoint.host, "web.example");
+        assert_eq!(endpoint.user, "deploy");
+        assert_eq!(endpoint.port, 2202);
+        assert!(endpoint.password.is_none());
+
+        let (root2, _guard2) = temp_dir();
+        std::fs::write(root2.join("shadow.toml"), "[ssh]\nuser = \"deploy\"\n")
+            .expect("writes ssh toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&root2)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let error = super::ssh_endpoint_from_config(&config).expect_err("missing host");
+        assert!(matches!(
+            error,
+            shadow_core::tools::SshConfigError::Incomplete("host")
+        ));
+    }
+
+    #[test]
+    fn test_ssh_password_plaintext_rejected_at_parse() {
+        // A plaintext password NEVER reaches the endpoint. Two faces:
+        // (a) the project layer — the sensitive-leaf strip refuses the key
+        // outright (a violation is recorded, no value loads);
+        // (b) a trusted-adjacent layer (global here) — the resolver face
+        // classifies it, the error text carrying no material.
+        let (root, _guard) = temp_dir();
+        std::fs::write(
+            root.join("shadow.toml"),
+            "[ssh]\nhost = \"h\"\nuser = \"u\"\npassword = \"s3cret-plaintext\"\n",
+        )
+        .expect("writes ssh toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let endpoint = super::ssh_endpoint_from_config(&config).expect("stripped key loads");
+        assert!(
+            endpoint.password.is_none(),
+            "the plaintext never loads from the project layer"
+        );
+        assert!(
+            config
+                .violations()
+                .iter()
+                .any(|violation| violation.key == "ssh.password"),
+            "the strip records the violation: {:?}",
+            config.violations()
+        );
+
+        // Trusted-layer face: the resolver classifies the plaintext.
+        let global = toml::from_str::<toml::Table>(
+            "[ssh]\nhost = \"h\"\nuser = \"u\"\npassword = \"s3cret-plaintext\"\n",
+        )
+        .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("loads");
+        let error = super::ssh_endpoint_from_config(&config).expect_err("plaintext refused");
+        let text = error.to_string();
+        assert!(
+            !text.contains("s3cret-plaintext"),
+            "the error text never carries the plaintext: {text}"
+        );
+        assert!(
+            text.contains("vault") || text.contains("withheld"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_ssh_password_vault_reference_resolves_into_endpoint() {
+        let (root, _guard) = temp_dir();
+        std::fs::write(
+            root.join("shadow.toml"),
+            "[ssh]\nhost = \"h\"\nuser = \"u\"\npassword = \"vault://user/ssh-p\"\n",
+        )
+        .expect("writes ssh toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads")
+            .with_vault_source(Arc::new(ResolverMap));
+        let endpoint = super::ssh_endpoint_from_config(&config).expect("resolves");
+        let password = endpoint.password.as_ref().expect("password resolved");
+        assert_eq!(password.as_str(), "resolved-P");
+    }
+
+    /// A map-backed vault source for the ssh resolution tests.
+    #[derive(Debug)]
+    struct ResolverMap;
+
+    impl shadow_config::VaultSource for ResolverMap {
+        fn resolve(&self, reference: &shadow_config::VaultReference) -> Result<String, String> {
+            match reference.to_string().as_str() {
+                "vault://user/ssh-p" => Ok("resolved-P".to_owned()),
+                other => Err(format!("no entry {other}")),
+            }
+        }
     }
 }

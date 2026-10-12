@@ -93,13 +93,23 @@ fn header_pairs(headers: Option<Value>) -> Result<Vec<(String, String)>, mlua::E
             )));
         };
         let name = name.to_string_lossy();
-        let Value::String(text) = value else {
-            return Err(mlua::Error::RuntimeError(format!(
-                "http header `{name}` must map to a string (got {})",
-                value.type_name()
-            )));
+        // A `shadow.vault` secret is a whitelisted sink value: the header
+        // face extracts the resolved value HERE — the only point outside
+        // the vault module where the plaintext leaves the opaque handle
+        // (REQ-SHADOW-040-LUA).
+        let text: String = match &value {
+            Value::UserData(user_data) => {
+                let secret = user_data.borrow::<super::vault::OpaqueSecret>()?;
+                secret.sink_value().to_owned()
+            }
+            Value::String(text) => text.to_string_lossy(),
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "http header `{name}` must map to a string or a shadow.vault secret (got {})",
+                    other.type_name()
+                )));
+            }
         };
-        let text = text.to_string_lossy();
         if is_forbidden_header(&name) {
             return Err(mlua::Error::RuntimeError(format!(
                 "http header `{name}` is set by shadow itself and cannot be overridden"

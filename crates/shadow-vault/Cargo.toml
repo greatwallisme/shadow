@@ -1,0 +1,28 @@
+[package]
+name = "shadow-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Passphrase-protected encrypted credential vault (Argon2id + AES-256-GCM)."
+keywords = ["agent", "harness", "security"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm = { workspace = true }
+argon2 = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -23,6 +23,10 @@ tokio = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+# The `vault://` reference vocabulary single source: hook env values and
+# HTTP header values resolve at dispatch through this crate's types
+# (REQ-SHADOW-040), never a copied parser.
+shadow-vault = { path = "../shadow-vault" }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group kill for hook timeouts (unix only, contract 079).

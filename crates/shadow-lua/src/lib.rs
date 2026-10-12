@@ -21,7 +21,7 @@ pub use register::{
 };
 pub use sandbox::{
     LuaSandbox, SandboxError, SandboxLimits, SandboxRunErrorKind, SandboxRunReport, SandboxTier,
-    TerminalSink, thread_cpu_time,
+    TerminalSink, VaultResolver, thread_cpu_time,
 };
 pub use tool::{LuaTool, UserToolsLoad, register_user_tools, register_user_tools_ext};
 

@@ -81,8 +81,17 @@ shadow-webui = { path = "../shadow-webui" }
 shadow-contract = { path = "../shadow-contract" }
 shadow-skills = { path = "../shadow-skills" }
 shadow-commands = { path = "../shadow-commands" }
+# The encrypted credential vault: `shadow vault` management face plus the
+# file-backed VaultSource the session assembly installs on the config.
+shadow-vault = { path = "../shadow-vault" }
+# The ssh login password rides `Zeroizing` memory (REQ-SHADOW-040-SSH).
+zeroize = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# The vault passphrase prompt's echo-disabled console read.
+windows-sys = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -189,8 +189,9 @@ fn test_shipped_changelog_registered() {
     // Contract 165 registered the CLI v3 extension (`audit`); contract 193
     // cleanup registered v6 (`gc`, additive with `--dry-run`); contract 232
     // registered v7 (the global `--add-dir` flag); the 2026-10-09 revision
-    // registered v8 (the session flags de-globalized to their placements).
-    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 8);
+    // registered v8 (the session flags de-globalized to their placements);
+    // REQ-SHADOW-040 registered v9 (the `vault` management command).
+    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 9);
     assert!(
         log.steps()
             .iter()

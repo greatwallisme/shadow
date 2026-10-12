@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG]
 ---
 
 ## 意图
@@ -843,3 +843,51 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 skills 树存在不可读候选（IO 失败族）
   当 提交 /reload
   那么 整类拒绝且旧定义保持（与解析失败同通道，不经显示文本判定）
+
+<!-- 来源: REQ-SHADOW-040-CONFIG -->
+### Rule: vault-reference-resolution — vault 引用解析与安全键/redaction 面
+
+场景: 三通道引用判定与优先序
+  测试:
+    过滤: test_credential_source_vault_reference_channel
+    层级: 单元
+    包: shadow-config
+  假设 provider 段分别配置 vault 引用、keyring、api_key_env
+  当 取 credential_source
+  Then 各自判定为 Vault/Keyring/EnvVar 且引用携带 scope 与 name（输出：通道与载荷正确）
+
+场景: 裸名与近似前缀不构成引用
+  测试:
+    过滤: test_vault_reference_requires_explicit_scope
+    层级: 单元
+    包: shadow-config
+  假设 值分别为 `vault://x`、`vault://user/`、`xxvault://user/k`
+  当 解析引用
+  Then 三者均非引用（裸名报含引用名的分类错误，近似前缀按普通字符串）（输出：判定边界可观测）
+
+场景: 引用经注入解析器出值
+  测试:
+    过滤: test_vault_reference_resolves_via_injected_store
+    层级: 单元
+    包: shadow-config
+  假设 注入含条目 `user/k` 的解析器且 api_key 配置为该引用
+  当 取 api_key
+  Then 得解析值；解析器缺条目时得含引用名的分类错误（输出：出值与错误均带上下文）
+
+场景: 项目层引用放行与明文继续拦
+  测试:
+    过滤: test_project_layer_vault_reference_allowed_plaintext_still_blocked
+    层级: 单元
+    包: shadow-config
+  假设 项目层分别写 `provider.deepseek.api_key = "vault://user/k"` 与明文值
+  当 合并配置
+  Then 引用生效、明文按安全键拒绝（输出：violation 仅报明文那次）
+
+场景: redaction 保留引用且明文零出现
+  测试:
+    过滤: test_redaction_preserves_vault_reference_and_hides_resolved
+    层级: 单元
+    包: shadow-config
+  假设 配置含 vault 引用且解析器注入了真实值
+  当 取 Debug/Display/redacted_json 三面
+  Then 引用字符串原样出现且解析值零出现（输出：三面均无明文）

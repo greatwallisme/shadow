@@ -32,7 +32,7 @@ pub use event::{
 pub use registry::{Hook, HookRegistry, HookSpec};
 pub use runner::{
     AgentHookRunner, EnvSource, HookDecision, HookError, HookExecution, HookRunSummary, HookRunner,
-    HookStatus, REWAKE_RECORD_CAP, RewakeRecord, Rewakes, SystemEnv,
+    HookStatus, REWAKE_RECORD_CAP, RewakeRecord, Rewakes, SystemEnv, VaultResolver,
 };
 
 #[cfg(test)]

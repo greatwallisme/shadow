@@ -538,6 +538,7 @@ mod tests {
             port: 22,
             key_path: None,
             keepalive_interval: None,
+            password: None,
         };
         let context =
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir()).with_ssh(endpoint.clone());

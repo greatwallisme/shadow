@@ -26,6 +26,7 @@ use thiserror::Error;
 use toml::{Table, Value};
 
 pub use layers::{Layer, is_security_key};
+pub use shadow_vault::VaultReference;
 
 /// Redaction marker substituted for security-key values in serialized output.
 pub const REDACTED: &str = shadow_protocol::REDACTED;
@@ -95,6 +96,51 @@ pub enum CredentialSource {
     File(String),
     /// A keyring entry name.
     Keyring(String),
+    /// A `vault://` reference — the raw config text (scheme included).
+    /// Reference INTENT with a malformed shape still lands here and fails
+    /// at resolution time with the raw text, never silently degrading to
+    /// an inline literal (REQ-SHADOW-040).
+    Vault(String),
+}
+
+/// A resolver for `vault://` references, injectable for hermetic tests (the
+/// same shape as [`EnvSource`]). The production install wires the vault
+/// crate's file stores; failures surface classified at the accessor.
+pub trait VaultSource: fmt::Debug + Send + Sync {
+    /// Resolves one reference to its secret value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable message when the reference cannot be
+    /// resolved (unknown entry, locked store).
+    fn resolve(&self, reference: &VaultReference) -> Result<String, String>;
+}
+
+/// Why a `vault://` reference could not be resolved. Every variant carries
+/// the canonical reference text so operators can find the offending entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VaultResolutionError {
+    /// The config declares reference intent but the text is not a
+    /// well-formed `vault://<scope>/<name>` reference.
+    #[error("malformed vault reference `{text}`")]
+    Malformed {
+        /// The raw config text that looked like a reference.
+        text: String,
+    },
+    /// A vault reference is configured but no resolver is installed.
+    #[error("vault reference `{reference}` cannot be resolved: no vault source installed")]
+    NoSource {
+        /// The canonical reference text.
+        reference: String,
+    },
+    /// The installed resolver refused the reference.
+    #[error("vault reference `{reference}` failed to resolve: {message}")]
+    Failed {
+        /// The canonical reference text.
+        reference: String,
+        /// The resolver's own message.
+        message: String,
+    },
 }
 
 /// A source of environment variables, injectable for hermetic tests.
@@ -145,6 +191,10 @@ pub struct Config {
     /// configured — the anchor for config-relative paths (contract 125,
     /// the same anchor `include` resolution uses).
     main_config_dir: Option<PathBuf>,
+    /// The injected `vault://` resolver; `None` keeps references
+    /// unresolvable (they fail with [`VaultResolutionError::NoSource`],
+    /// never a silent None).
+    vault: Option<Arc<dyn VaultSource>>,
 }
 
 // Hand-written Debug (contract 080): the merged table contains provider
@@ -290,23 +340,67 @@ impl Config {
             return CredentialSource::EnvVar(env.to_owned());
         }
         if let Some(key) = self.get_str(&format!("{base}.api_key")) {
+            // Reference intent rides the api_key value shape: a full
+            // `vault://` string is the vault channel even when malformed —
+            // malformed shapes fail at resolution with the raw text, never
+            // as an inline literal (REQ-SHADOW-040).
+            if VaultReference::is_reference_text(key) {
+                return CredentialSource::Vault(key.trim().to_owned());
+            }
             return CredentialSource::Inline(key.to_owned());
         }
         CredentialSource::None
     }
 
+    /// Installs the `vault://` resolver (builder-style).
+    #[must_use]
+    pub fn with_vault_source(mut self, source: Arc<dyn VaultSource>) -> Self {
+        self.vault = Some(source);
+        self
+    }
+
+    /// The installed `vault://` resolver, when the assembly installed one.
+    #[must_use]
+    pub fn vault_source(&self) -> Option<&Arc<dyn VaultSource>> {
+        self.vault.as_ref()
+    }
+
     /// The resolved API key for a provider.
     ///
-    /// Only credentials resolved from the environment or an inline literal
-    /// are available at this layer. Keyring and auth-file credentials are
-    /// resolved by the provider crate (contract 021) so that plaintext never
-    /// reaches configuration or session output.
-    #[must_use]
-    pub fn api_key(&self, provider: &str) -> Option<String> {
+    /// Env-var and inline-literal channels resolve here; a vault reference
+    /// resolves through the installed [`VaultSource`]. Keyring and auth-file
+    /// credentials are resolved by the provider crate (contract 021) so
+    /// that plaintext never reaches configuration or session output.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultResolutionError`] when the provider configures a vault
+    /// reference that cannot be resolved — malformed text, a missing
+    /// resolver, or a resolver refusal. A reference never silently
+    /// degrades to "no credential".
+    pub fn api_key(&self, provider: &str) -> Result<Option<String>, VaultResolutionError> {
         match self.credential_source(provider) {
-            CredentialSource::EnvVar(name) => self.env.get(&name),
-            CredentialSource::Inline(value) => Some(value),
-            _ => None,
+            CredentialSource::EnvVar(name) => Ok(self.env.get(&name)),
+            CredentialSource::Inline(value) => Ok(Some(value)),
+            CredentialSource::Vault(text) => {
+                let reference = VaultReference::parse(&text)
+                    .ok_or(VaultResolutionError::Malformed { text: text.clone() })?;
+                let source = self
+                    .vault
+                    .as_ref()
+                    .ok_or_else(|| VaultResolutionError::NoSource {
+                        reference: reference.to_string(),
+                    })?;
+                source.resolve(&reference).map(Some).map_err(|message| {
+                    VaultResolutionError::Failed {
+                        reference: reference.to_string(),
+                        message,
+                    }
+                })
+            }
+            CredentialSource::Keyring(_) | CredentialSource::File(_) | CredentialSource::None => {
+                Ok(None)
+            }
         }
     }
 
@@ -637,6 +731,7 @@ impl ConfigLoader {
             env: self.env,
             violations,
             main_config_dir,
+            vault: None,
         })
     }
 }
@@ -1085,11 +1180,22 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
 fn redact_security(table: &Table) -> Table {
     let json = serde_json::to_value(table)
         .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-    let redacted = shadow_protocol::redact_tree(&json, &|path| {
-        is_security_key(&path.split('.').collect::<Vec<_>>())
+    let redacted = shadow_protocol::redact_tree(&json, &|path, value| {
+        // A full `vault://` reference is a pointer, not a secret: it stays
+        // visible at security-key paths so operators can see WHICH entry is
+        // named; every other value there is masked (REQ-SHADOW-040).
+        is_security_key(&path.split('.').collect::<Vec<_>>()) && !is_vault_reference_json(value)
     });
     let redacted = redact_env_array_credentials(redacted);
     serde_json::from_value(redacted).unwrap_or_default()
+}
+
+/// True when the JSON value is a `vault://` reference string (the same
+/// whole-string shape check the merge-layer strip exception uses).
+fn is_vault_reference_json(value: &serde_json::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(shadow_vault::VaultReference::is_reference_text)
 }
 
 /// Walks the redacted tree and replaces every string element of a
@@ -1105,9 +1211,14 @@ pub(crate) fn redact_env_array_credentials(value: serde_json::Value) -> serde_js
                 .into_iter()
                 .map(|item| match item {
                     serde_json::Value::String(element) => {
-                        let name = element.split('=').next().unwrap_or_default();
+                        let (name, value) =
+                            element.split_once('=').unwrap_or((element.as_str(), ""));
+                        // A `vault://` reference survives display like any
+                        // other reference: the value names an entry, it is
+                        // not itself a secret (REQ-SHADOW-040).
                         if shadow_protocol::SENSITIVE_KEYS
                             .contains(&name.to_ascii_lowercase().as_str())
+                            && !shadow_vault::VaultReference::is_reference_text(value)
                         {
                             serde_json::Value::String(shadow_protocol::REDACTED.to_owned())
                         } else {
@@ -1868,6 +1979,9 @@ pub enum McpServerDeclaration {
     Remote {
         /// The endpoint URL.
         url: String,
+        /// Per-server request headers (REQ-SHADOW-040-MCP): values may be
+        /// `vault://` references resolved at wiring, or plain literals.
+        headers: BTreeMap<String, String>,
     },
 }
 
@@ -1896,6 +2010,8 @@ pub struct McpServerEntry {
     pub trusted: bool,
     /// The handshake timeout in seconds; defaults to 10.
     pub connect_timeout_secs: u64,
+    /// Per-server request headers (remote form; REQ-SHADOW-040-MCP).
+    pub headers: BTreeMap<String, String>,
 }
 
 /// The default handshake timeout for one MCP server (contract 161).
@@ -1931,9 +2047,41 @@ pub fn mcp_servers_from_config(config: Option<&Config>) -> Result<Vec<McpServerE
             declaration: resolve_mcp_declaration(name, value)?,
             trusted: resolve_mcp_trusted(name, value)?,
             connect_timeout_secs: resolve_mcp_connect_timeout(name, value)?,
+            headers: resolve_mcp_headers(name, value.as_table().unwrap_or(&toml::Table::new()))?,
         });
     }
     Ok(entries)
+}
+
+/// Reads the optional `[mcp.servers.<name>.headers]` table (remote form):
+/// every value must be a string (a `vault://` reference or a literal).
+///
+/// # Errors
+///
+/// Names `mcp.servers.<name>.headers` (or the leaf key) for a non-table
+/// section or a non-string value.
+fn resolve_mcp_headers(
+    name: &str,
+    table: &toml::Table,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(value) = table.get("headers") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(headers) = value.as_table() else {
+        return Err(format!(
+            "mcp.servers.{name}.headers must be a table of string values, got `{value}`"
+        ));
+    };
+    let mut resolved = BTreeMap::new();
+    for (key, value) in headers {
+        let Some(text) = value.as_str() else {
+            return Err(format!(
+                "mcp.servers.{name}.headers.{key} must be a string, got `{value}`"
+            ));
+        };
+        resolved.insert(key.clone(), text.to_owned());
+    }
+    Ok(resolved)
 }
 
 /// Resolves one server's transport declaration: exactly one of the two
@@ -1985,8 +2133,10 @@ fn resolve_mcp_declaration(
                     ));
                 }
             }
+            let headers = resolve_mcp_headers(name, table)?;
             Ok(McpServerDeclaration::Remote {
                 url: url.to_owned(),
+                headers,
             })
         }
         (Some(_), Some(_)) => Err(format!(
@@ -2783,6 +2933,9 @@ pub struct HookEntry {
     /// `sync` (default) or `async` — the execution mode (contract 013
     /// review fix).
     pub mode: HookEntryMode,
+    /// The optional `[hooks.<event>.env]` injection table: values may be
+    /// `vault://` references resolved at dispatch (REQ-SHADOW-040).
+    pub env: BTreeMap<String, String>,
 }
 
 /// The four hook command forms a `[hooks.<event>]` section may declare
@@ -3027,7 +3180,37 @@ fn resolve_hook_entry_with_form(
         on_timeout: resolve_hook_on_timeout(event, table)?,
         mode: resolve_hook_mode(event, table)?,
         command,
+        env: resolve_hook_env(event, table)?,
     })
+}
+
+/// Reads the optional `[hooks.<event>.env]` injection table: every value
+/// must be a string (a `vault://` reference or a plain literal); any other
+/// type is a classified error naming the key.
+///
+/// # Errors
+///
+/// Names `hooks.<event>.env` (or the offending leaf key) for a non-table
+/// section or a non-string value.
+fn resolve_hook_env(event: &str, table: &toml::Table) -> Result<BTreeMap<String, String>, String> {
+    let Some(value) = table.get("env") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(env_table) = value.as_table() else {
+        return Err(format!(
+            "hooks.{event}.env must be a table of string values, got `{value}`"
+        ));
+    };
+    let mut env = BTreeMap::new();
+    for (key, value) in env_table {
+        let Some(text) = value.as_str() else {
+            return Err(format!(
+                "hooks.{event}.env.{key} must be a string, got `{value}`"
+            ));
+        };
+        env.insert(key.clone(), text.to_owned());
+    }
+    Ok(env)
 }
 
 /// Reads a shell-string form value (`command` / `prompt`): a non-blank string.
@@ -3182,11 +3365,27 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{ConfigError, ConfigLoader, CredentialSource, Layer};
+    use super::{
+        ConfigError, ConfigLoader, CredentialSource, Layer, VaultReference, VaultResolutionError,
+        VaultSource,
+    };
     use toml::Table;
 
     pub(crate) fn loader_with(env: BTreeMap<String, String>) -> ConfigLoader {
         ConfigLoader::new(Arc::new(env))
+    }
+
+    /// An injectable [`VaultSource`] keyed by canonical reference text.
+    #[derive(Debug)]
+    pub(crate) struct MapVaultSource(BTreeMap<String, String>);
+
+    impl VaultSource for MapVaultSource {
+        fn resolve(&self, reference: &VaultReference) -> Result<String, String> {
+            self.0
+                .get(&reference.to_string())
+                .cloned()
+                .ok_or_else(|| format!("no entry {reference}"))
+        }
     }
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -3344,7 +3543,10 @@ pub(crate) mod tests {
             .with_project_dir(&root)
             .load()
             .expect("loads merged config");
-        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-global"));
+        assert_eq!(
+            config.api_key("deepseek").expect("resolves").as_deref(),
+            Some("sk-global")
+        );
         // Neither the rejected project key nor the global plaintext leaks.
         let rendered = config.to_string();
         assert!(!rendered.contains("sk-project"));
@@ -3821,7 +4023,7 @@ pub(crate) mod tests {
             .load()
             .expect("loads merged config");
         assert_eq!(
-            config.api_key("deepseek"),
+            config.api_key("deepseek").expect("resolves"),
             None,
             "untrusted local key stripped"
         );
@@ -3832,7 +4034,10 @@ pub(crate) mod tests {
             .with_project_trust(true)
             .load()
             .expect("loads merged config");
-        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
+        assert_eq!(
+            config.api_key("deepseek").expect("resolves").as_deref(),
+            Some("sk-local")
+        );
 
         // The trusted local layer also overrides a global security key.
         let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
@@ -3843,7 +4048,10 @@ pub(crate) mod tests {
             .with_project_trust(true)
             .load()
             .expect("loads merged config");
-        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
+        assert_eq!(
+            config.api_key("deepseek").expect("resolves").as_deref(),
+            Some("sk-local")
+        );
     }
 
     #[test]
@@ -4153,7 +4361,7 @@ pub(crate) mod tests {
             CredentialSource::EnvVar("DEMO_PROVIDER_KEY".to_owned())
         );
         assert_eq!(
-            config.api_key("deepseek").as_deref(),
+            config.api_key("deepseek").expect("resolves").as_deref(),
             Some("sk-plaintext-secret")
         );
         // The resolved key never appears in serialized or audited output.
@@ -4170,7 +4378,196 @@ pub(crate) mod tests {
             config.credential_source("other"),
             CredentialSource::Keyring("shadow/other".to_owned())
         );
-        assert_eq!(config.api_key("other"), None);
+        assert_eq!(config.api_key("other").expect("resolves"), None);
+    }
+
+    #[test]
+    fn test_credential_source_vault_reference_channel() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/dsk\"\n",
+        );
+        let global = toml::from_str(
+            "[provider.other]\nkeyring = \"shadow/other\"\n\n[provider.third]\napi_key_env = \"THIRD_KEY\"\n",
+        )
+        .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(
+            config.credential_source("deepseek"),
+            CredentialSource::Vault("vault://user/dsk".to_owned())
+        );
+        assert_eq!(
+            config.credential_source("other"),
+            CredentialSource::Keyring("shadow/other".to_owned())
+        );
+        assert_eq!(
+            config.credential_source("third"),
+            CredentialSource::EnvVar("THIRD_KEY".to_owned())
+        );
+        // The reference carries its scope and name payload.
+        let reference = VaultReference::parse("vault://user/dsk").expect("parses");
+        assert_eq!(reference.scope(), shadow_vault::Scope::User);
+        assert_eq!(reference.name(), "dsk");
+    }
+
+    #[test]
+    fn test_vault_reference_requires_explicit_scope() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.bare]\napi_key = \"vault://x\"\n\
+             [provider.empty]\napi_key = \"vault://user/\"\n",
+        );
+        // A near-miss prefix in a TRUSTED-adjacent layer is an ordinary
+        // inline string: the project layer would hard-strip it as plaintext
+        // at a security key, so the classification check rides the global
+        // layer where security keys are allowed.
+        let global = toml::from_str("[provider.near]\napi_key = \"xxvault://user/k\"\n")
+            .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        // Reference intent with a malformed shape: classified failure, the
+        // raw text in the error, never a silent inline-literal degradation.
+        for name in ["bare", "empty"] {
+            assert!(matches!(
+                config.credential_source(name),
+                CredentialSource::Vault(_)
+            ));
+            let err = config.api_key(name).expect_err("malformed reference");
+            assert!(
+                err.to_string().contains("vault://"),
+                "error names the offending text: {err}"
+            );
+        }
+        // A near-miss prefix is an ordinary inline string, not a reference.
+        assert_eq!(
+            config.credential_source("near"),
+            CredentialSource::Inline("xxvault://user/k".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_vault_reference_resolves_via_injected_store() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/k\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config")
+            .with_vault_source(Arc::new(MapVaultSource(BTreeMap::from([(
+                "vault://user/k".to_owned(),
+                "resolved-secret".to_owned(),
+            )]))));
+        assert_eq!(
+            config.api_key("deepseek").expect("resolves").as_deref(),
+            Some("resolved-secret")
+        );
+
+        // A resolver refusal surfaces the reference name, classified.
+        let (missing_root, _missing_guard) = temp_root();
+        write_toml(
+            &missing_root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/missing\"\n",
+        );
+        let missing = loader_with(BTreeMap::new())
+            .with_project_dir(&missing_root)
+            .load()
+            .expect("loads merged config")
+            .with_vault_source(Arc::new(MapVaultSource(BTreeMap::new())));
+        let err = missing.api_key("deepseek").expect_err("missing entry");
+        assert!(
+            err.to_string().contains("vault://user/missing"),
+            "error carries the reference: {err}"
+        );
+
+        // No resolver installed: classified NoSource, never a silent None.
+        let (bare_root, _bare_guard) = temp_root();
+        write_toml(
+            &bare_root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/k\"\n",
+        );
+        let bare = loader_with(BTreeMap::new())
+            .with_project_dir(&bare_root)
+            .load()
+            .expect("loads merged config");
+        assert!(matches!(
+            bare.api_key("deepseek"),
+            Err(VaultResolutionError::NoSource { .. })
+        ));
+    }
+
+    #[test]
+    fn test_project_layer_vault_reference_allowed_plaintext_still_blocked() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/k\"\n\
+             [provider.openai]\napi_key = \"sk-plaintext\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        // The reference survives the project-layer security strip; the
+        // plaintext is denied with a violation naming the key.
+        assert_eq!(
+            config.credential_source("deepseek"),
+            CredentialSource::Vault("vault://user/k".to_owned())
+        );
+        let denied: Vec<String> = config
+            .violations()
+            .iter()
+            .map(|violation| violation.key.clone())
+            .collect();
+        assert_eq!(denied, vec!["provider.openai.api_key".to_owned()]);
+    }
+
+    #[test]
+    fn test_redaction_preserves_vault_reference_and_hides_resolved() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"vault://user/k\"\n\
+             [provider.openai]\napi_key = \"sk-plaintext\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config")
+            .with_vault_source(Arc::new(MapVaultSource(BTreeMap::from([(
+                "vault://user/k".to_owned(),
+                "resolved-secret".to_owned(),
+            )]))));
+        // All three display faces keep the reference visible (a pointer,
+        // not a secret) and never leak plaintext or resolved values.
+        let debug_text = format!("{config:?}");
+        assert!(debug_text.contains("vault://user/k"));
+        assert!(!debug_text.contains("resolved-secret"));
+        let display_text = config.to_string();
+        assert!(display_text.contains("vault://user/k"));
+        assert!(!display_text.contains("resolved-secret"));
+        let json_text = config.redacted_json().to_string();
+        assert!(json_text.contains("vault://user/k"));
+        assert!(!json_text.contains("resolved-secret"));
+        assert!(!json_text.contains("sk-plaintext"));
     }
 
     #[test]
@@ -4438,7 +4835,7 @@ pub(crate) mod tests {
             .load()
             .expect("loads merged config");
         assert_eq!(
-            config.api_key("deepseek").as_deref(),
+            config.api_key("deepseek").expect("resolves").as_deref(),
             Some("sk-global"),
             "empty env does not override the configured key with a blank"
         );
@@ -5040,7 +5437,8 @@ pub(crate) mod tests {
         assert_eq!(
             servers[0].declaration,
             super::McpServerDeclaration::Remote {
-                url: "http://127.0.0.1:9/sse".to_owned()
+                url: "http://127.0.0.1:9/sse".to_owned(),
+                headers: BTreeMap::new(),
             }
         );
         assert!(servers[0].trusted, "trusted parses");
@@ -5135,6 +5533,7 @@ pub(crate) mod tests {
             },
             super::McpServerDeclaration::Remote {
                 url: "http://h/".to_owned(),
+                headers: BTreeMap::new(),
             },
         ];
         let labels: Vec<&'static str> = forms

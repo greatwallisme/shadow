@@ -238,6 +238,8 @@ const OTHER_KEY_PUBLIC: &str =
 /// (contract 120: test shape ≠ production shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behavior {
+    /// Reject password authentication (REQ-SHADOW-040-SSH failure face).
+    AuthFail,
     /// Echo a fixed string, exit 0 (normal path).
     Normal,
     /// Push more than the 64 KiB cap, exit 0 (capped-collection path).
@@ -296,6 +298,21 @@ impl russh::server::Handler for MockHandler {
         Ok(russh::server::Auth::Accept)
     }
 
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        _password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        if matches!(self.behavior, Behavior::AuthFail) {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        } else {
+            Ok(russh::server::Auth::Accept)
+        }
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: russh::Channel<russh::server::Msg>,
@@ -345,6 +362,10 @@ impl russh::server::Handler for MockHandler {
             return Ok(());
         }
         match self.behavior {
+            Behavior::AuthFail => {
+                // Unreachable: auth_password rejects before any channel opens.
+                session.close(channel)?;
+            }
             Behavior::Normal => {
                 session.data(channel, &b"mock-ok"[..])?;
                 session.eof(channel)?;
@@ -1101,4 +1122,53 @@ fn test_ssh_truncation_twins_pinned_to_protocol_family() {
     // short spelling is wire-visible text, verbatim, so a silent rewording
     // goes red instead of drifting from the documented shape.
     assert_eq!(shadow_ssh::SSH_TRUNCATED_MARKER, "[truncated]");
+}
+
+// ---- REQ-SHADOW-040-SSH: password authentication via the vault face ----
+
+/// Connects to the mock with the RESOLVED password (the vault face
+/// resolves the reference before the dial — REQ-SHADOW-040-SSH).
+async fn connect_mock_password(
+    port: u16,
+    known_hosts: shadow_ssh::KnownHostsPolicy,
+    password: &str,
+) -> Result<SshSession, SshError> {
+    let host = RemoteHost {
+        host: "127.0.0.1".to_owned(),
+        port,
+        user: "test".to_owned(),
+    };
+    shadow_ssh::SshSession::connect_with_password(
+        host,
+        password,
+        &shadow_ssh::SshConnectOptions {
+            known_hosts: Some(known_hosts),
+            ..shadow_ssh::SshConnectOptions::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_ssh_password_auth_via_vault_reference() {
+    let port = spawn_mock(Behavior::Normal).await;
+    let session = connect_mock_password(port, shadow_ssh::KnownHostsPolicy::Disabled, "resolved-P")
+        .await
+        .expect("the resolved password authenticates");
+    let outcome = session.exec("echo probe").await.expect("exec runs");
+    assert_eq!(outcome.exit_code, 0, "the session is usable");
+}
+
+#[tokio::test]
+async fn test_ssh_auth_failure_surfaces_no_material() {
+    let port = spawn_mock(Behavior::AuthFail).await;
+    let secret = "resolved-P-s3cret";
+    let error = connect_mock_password(port, shadow_ssh::KnownHostsPolicy::Disabled, secret)
+        .await
+        .expect_err("rejected password");
+    let text = error.to_string();
+    assert!(
+        !text.contains(secret),
+        "the failure surface never carries the password: {text}"
+    );
 }

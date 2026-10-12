@@ -39,6 +39,9 @@ pub struct McpServerConfig {
     pub env: Vec<(String, String)>,
     /// `http` / `sse` base URL.
     pub url: Option<String>,
+    /// Per-server authentication/header pairs attached to every outbound
+    /// `http` / `sse` request (REQ-SHADOW-040-MCP); stdio ignores them.
+    pub headers: Vec<(String, String)>,
     /// Whether the server is trusted (untrusted content is sanitized).
     pub trusted: bool,
     /// Per-request timeout.
@@ -55,6 +58,7 @@ impl McpServerConfig {
             command,
             env: Vec::new(),
             url: None,
+            headers: Vec::new(),
             trusted: true,
             timeout: Duration::from_secs(30),
         }
@@ -69,6 +73,7 @@ impl McpServerConfig {
             command: Vec::new(),
             env: Vec::new(),
             url: Some(url.into()),
+            headers: Vec::new(),
             trusted: true,
             timeout: Duration::from_secs(30),
         }
@@ -81,6 +86,14 @@ impl McpServerConfig {
     #[must_use]
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Attaches the per-server request headers (remote form; the stdio
+    /// constructor defaults them to empty).
+    #[must_use]
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
         self
     }
 
@@ -153,14 +166,22 @@ impl McpClient {
                     server: name.clone(),
                     message: "streamable HTTP config requires a url".to_owned(),
                 })?;
-                Box::new(HttpTransport::new(&name, url, config.timeout))
+                Box::new(HttpTransport::new(
+                    &name,
+                    url,
+                    config.timeout,
+                    config.headers.clone(),
+                ))
             }
             TransportKind::Sse => {
                 let url = config.url.clone().ok_or_else(|| McpError::Transport {
                     server: name.clone(),
                     message: "SSE config requires a url".to_owned(),
                 })?;
-                Box::new(SseTransport::connect(&name, &url, config.timeout).await?)
+                Box::new(
+                    SseTransport::connect(&name, &url, config.timeout, config.headers.clone())
+                        .await?,
+                )
             }
         };
         Ok(Self {

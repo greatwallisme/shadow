@@ -27,6 +27,7 @@ members = [
     "crates/shadow-skills",
     "crates/shadow-ssh",
     "crates/shadow-tui",
+    "crates/shadow-vault",
     "crates/shadow-webui",
 ]
 
@@ -59,6 +60,14 @@ similar = { version = "3.1.1", default-features = false, features = ["text"] }
 # Content-addressed blob hashing for file checkpointing (contract 193):
 # RustCrypto, pure Rust, identical on all three platforms.
 sha2 = "0.11"
+# Credential vault (REQ-SHADOW-040): RustCrypto, pure Rust — Argon2id KDF +
+# AES-256-GCM AEAD, no system crypto dependency, identical on all platforms.
+# aes-gcm pinned to the 0.10 line on purpose: 0.11 moves to aead 0.6 with the
+# AeadInOut API surface, so an unpinned bump would silently change call shapes.
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = "1"
 thiserror = "1.0.69"
 toml = "1.1.2"
 regex = "1.13.1"
@@ -108,6 +117,7 @@ windows-sys = { version = "0.59.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Foundation",
+    "Win32_System_Console",
 ] }
 
 # Release profile tuned for static-binary distribution (musl targets, see

@@ -6,7 +6,7 @@
 
 - `event.rs` — 23 个 v1 核心 `HookEvent`（合约 229 词汇表扩容：+post_tool_batch/notification/task_created/task_completed/file_changed；合约 230：+cwd_changed（/cd 原语生产）；合约 232：+dir_added（/add-dir 应用面生产）；三分区 21 可达+2 宿主外生产+0 不可达）
 - `registry.rs` — `HookSpec`；钩子只可见 `allowed_env_vars` 白名单环境变量（秘密不泄漏给钩子命令）
-- `runner.rs` / `http.rs` — 执行器（HTTP 走 `shadow-protocol` 单源客户端，081）
+- `runner.rs` / `http.rs` — 执行器（HTTP 走 `shadow-protocol` 单源客户端，081）；`VaultResolver` trait + `with_vault`：hook env 与 HttpHook header 值的 `vault://` 引用在派发前解析（非引用值逐字节不变；解析失败走 `failure_policy`，上浮文案只带引用名）
 
 ## 语义
 

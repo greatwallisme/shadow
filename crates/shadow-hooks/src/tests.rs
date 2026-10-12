@@ -1943,3 +1943,153 @@ async fn test_async_cwd_changed_carries_payload() {
     assert_eq!(payload["old_cwd"], "/from", "old_cwd rides: {payload}");
     assert_eq!(payload["new_cwd"], "/to", "new_cwd rides: {payload}");
 }
+
+// ---- REQ-SHADOW-040-HOOKS: vault references in hook env / HTTP headers ----
+
+/// A map-backed `vault://` resolver for hermetic tests.
+#[derive(Debug)]
+struct MapResolver(BTreeMap<String, String>);
+
+impl crate::VaultResolver for MapResolver {
+    fn resolve(&self, reference: &shadow_vault::VaultReference) -> Result<String, String> {
+        self.0
+            .get(&reference.to_string())
+            .cloned()
+            .ok_or_else(|| format!("no entry {reference}"))
+    }
+}
+
+#[tokio::test]
+async fn test_hook_env_vault_reference_resolved() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("test -n \"$HOOK_TOKEN\" && echo token-present")),
+        )
+        .with_env_vars(vec![(
+            "HOOK_TOKEN".to_owned(),
+            "vault://user/hook-token".to_owned(),
+        )]),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new()).with_vault(Arc::new(MapResolver(
+        BTreeMap::from([("vault://user/hook-token".to_owned(), "tok-1".to_owned())]),
+    )));
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Ran {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn test_http_hook_header_vault_reference_resolved() {
+    // The dispatch loop resolves each header value through the SAME single
+    // source before the request leaves; this mirrors that loop over a
+    // reference-valued header and a plain one.
+    let vault = Arc::new(MapResolver(BTreeMap::from([(
+        "vault://user/tok".to_owned(),
+        "tok-2".to_owned(),
+    )])));
+    let mut headers = vec![
+        ("Authorization".to_owned(), "vault://user/tok".to_owned()),
+        ("X-Plain".to_owned(), "raw-value".to_owned()),
+    ];
+    let resolver: Arc<dyn crate::VaultResolver> = vault;
+    for (_, value) in &mut headers {
+        *value = crate::runner::resolve_secret_value(value, Some(&resolver))
+            .expect("header values resolve");
+    }
+    assert_eq!(
+        headers[0].1, "tok-2",
+        "the reference header carries the resolved value"
+    );
+    assert_eq!(
+        headers[1].1, "raw-value",
+        "a plain header is byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn test_hook_unknown_vault_reference_follows_failure_policy() {
+    // continue policy: the resolution failure rides the normal failed-hook
+    // path — the execution records Failed (naming the REFERENCE, never a
+    // value) and the operation continues.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("echo hi")),
+        )
+        .with_env_vars(vec![(
+            "HOOK_TOKEN".to_owned(),
+            "vault://user/missing".to_owned(),
+        )]),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new())
+        .with_vault(Arc::new(MapResolver(BTreeMap::new())));
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Failed { .. }
+    ));
+    let message = match &summary.executions[0].status {
+        HookStatus::Failed { message } => message.clone(),
+        other => panic!("expected Failed, got {other:?}"),
+    };
+    assert!(message.contains("vault://user/missing"), "{message}");
+    assert!(
+        !message.contains("tok-"),
+        "no resolved value may surface: {message}"
+    );
+
+    // block policy: the same resolution failure vetoes the operation.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("echo hi")),
+        )
+        .failure(FailurePolicy::FailedAbort)
+        .with_env_vars(vec![(
+            "HOOK_TOKEN".to_owned(),
+            "vault://user/missing".to_owned(),
+        )]),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new())
+        .with_vault(Arc::new(MapResolver(BTreeMap::new())));
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Block);
+}
+
+#[test]
+fn test_hook_non_reference_value_unchanged() {
+    // No resolver installed: a plain value is byte-identical; only
+    // reference intent consults (and can fail on) the resolver.
+    assert_eq!(
+        crate::runner::resolve_secret_value("plain-value", None).expect("passes through"),
+        "plain-value"
+    );
+    assert_eq!(
+        crate::runner::resolve_secret_value("TOKEN=abc", None).expect("passes through"),
+        "TOKEN=abc"
+    );
+    // Reference intent without a resolver: classified, reference named.
+    let err = crate::runner::resolve_secret_value("vault://user/k", None)
+        .expect_err("reference intent needs a resolver");
+    assert!(err.contains("vault://user/k"), "{err}");
+}

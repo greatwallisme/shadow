@@ -363,6 +363,36 @@ impl SshSession {
         Self::connect_authenticated(host, auth_key, options).await
     }
 
+    /// Connects and authenticates with a password (REQ-SHADOW-040-SSH):
+    /// the password arrives already resolved from the vault by the caller
+    /// and is forwarded to russh's password authentication. The value is
+    /// never logged — failures surface through [`SshError::Auth`] whose
+    /// message carries only the russh transport text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Connect`] on unreachable hosts,
+    /// [`SshError::Auth`] when the password is rejected or the server key
+    /// fails known_hosts validation, [`SshError::Timeout`] past the
+    /// connect deadline.
+    pub async fn connect_with_password(
+        host: RemoteHost,
+        password: &str,
+        options: &SshConnectOptions,
+    ) -> Result<Self, SshError> {
+        let mut handle = connect_handle(&host, options).await?;
+        let result = handle
+            .authenticate_password(host.user.clone(), password)
+            .await
+            .map_err(|e| SshError::Auth(e.to_string()))?;
+        match result {
+            russh::client::AuthResult::Success => Ok(Self { handle, host }),
+            russh::client::AuthResult::Failure { .. } => {
+                Err(SshError::Auth("password rejected".to_owned()))
+            }
+        }
+    }
+
     /// Connects and authenticates via the SSH agent (`SSH_AUTH_SOCK`).
     ///
     /// The agent holds the private keys and answers the server's signature

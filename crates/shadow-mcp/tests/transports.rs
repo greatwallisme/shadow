@@ -1705,6 +1705,7 @@ async fn test_sse_transport_https_connect_tls() {
         "probe",
         &format!("https://127.0.0.1:{}/sse", addr.port()),
         std::time::Duration::from_secs(10),
+        Vec::new(),
     )
     .await
     {

@@ -1,21 +1,22 @@
 //! Cross-platform `shadow.*` standard library (contract 016).
 //!
-//! The 14 modules (`fs` / `path` / `process` / `http` / `json` / `regex` /
+//! The 15 modules (`fs` / `path` / `process` / `http` / `json` / `regex` /
 //! `glob` / `time` / `env` / `terminal` / `hashing` / `strings` / `compression`
-//! / `os`) are the only system access a sandbox script has. The same script
+//! / `os` / `vault`) are the only system access a sandbox script has. The same script
 //! behaves identically on linux / macOS / windows: platform differences are
 //! confined to the abstractions in `process` (cmd-vs-sh) and `path`
 //! (separators).
 //!
 //! Trust tiering (contract 015): the safe whitelist modules are available at
-//! every tier; the privileged `process` and `http` modules only exist in a
-//! global-tier sandbox.
+//! every tier; the privileged `process` / `http` / `vault` modules only exist
+//! in a global-tier sandbox.
 
 pub(super) mod fs;
 mod http;
 mod process;
 mod text;
 mod util;
+pub(super) mod vault;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ pub(crate) fn install_shadow_modules(
     roots: &[std::path::PathBuf],
     shadow: &Table,
     limits: &SandboxLimits,
+    vault: Option<&Arc<dyn crate::sandbox::VaultResolver>>,
 ) -> Result<(), SandboxError> {
     let roots = Arc::new(roots.to_vec());
     // Every blocking native face carries the sandbox timeout (third-party
@@ -58,6 +60,7 @@ pub(crate) fn install_shadow_modules(
         // blocking subprocess or HTTP call cannot outlive the script deadline
         // (the instruction-hook watchdog cannot interrupt a native call).
         shadow.set("process", process::install(lua, limits.timeout)?)?;
+        shadow.set("vault", vault::install(lua, vault)?)?;
         shadow.set("http", http::install(lua, limits.timeout)?)?;
     }
     Ok(())

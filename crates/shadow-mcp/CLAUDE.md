@@ -22,6 +22,7 @@
 
 - stdio 子进程 `kill_on_drop` + Drop 收尸；重连全程单窗口有界，POST 已发出不重投；握手排队与握手共用**单一** `connect_timeout` deadline（MC-3）
 - HTTP 解析单源 `shadow-protocol::http`（16MB 封顶）；SSE 方言判定单源 `is_sse_dialect`（MC-14）；响应帧按 id 匹配且查 `method` 字段；单帧体解析失败报 `malformed response`（089，MC-1 归真）
+- `headers` 声明头（remote 形 `[mcp.servers.<n>.headers]` 表，非串值分类报错）经三传输线程化（Http/Sse 结构字段 + `WriteFace::Post` post_json 合并 + SSE GET 流附头 + 重连路径）；vault 引用值**不过本 crate**——解析上移 cli 转换面（per-server 隔离：Err→named stderr 行+跳过），本 crate 零 vault 依赖
 - 目录缓存（186）：声明指纹 = SHA-256 截断（稳定哈希，golden 守卫钉定，MC-9）；`store` 后回收同名异指纹孤儿（MC-10，盘上字节一致时跳过写与扫）；reserved 落地做握手后核对，对比基准=落地集合+定义字节（恒不可落地名不参与对比、同名重定义也判变化），变化=卸载 stale 槽按迟到注册重建（注册表 `unregister_extension` 受限面 + `extension_would_land` 只读判定面，MC-2 + 2026-09-28 复审收严）；家目录解析消费 `shadow_protocol::platform::home_dir()` 单源（MC-8）
 
 ## 验证

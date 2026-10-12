@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-hooks"
 tags: [capability]
-satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035]
+satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS]
 ---
 
 ## 意图
@@ -1187,3 +1187,42 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   当 文本守卫扫描归真标记
   那么 protocol.md 记 `workspace_dirs_changed`（v28）；013 含事件集 23 修订注；228 含
     发现/扫描根集扩附加根修订注
+
+<!-- 来源: REQ-SHADOW-040-HOOKS -->
+### Rule: vault-hook-reference — hooks env/header 的 vault 引用
+
+场景: 命令钩子 env 引用派发前解析
+  测试:
+    过滤: test_hook_env_vault_reference_resolved
+    层级: 单元
+    包: shadow-hooks
+  假设 命令钩子 env 值为 vault 引用且解析器含该条目
+  当 派发钩子
+  Then 子进程环境变量持解析值（输出：探针钩子回显注入变量名存在）
+
+场景: HttpHook header 引用解析
+  测试:
+    过滤: test_http_hook_header_vault_reference_resolved
+    层级: 单元
+    包: shadow-hooks
+  假设 HttpHook 某 header 值为 vault 引用且解析器含该条目
+  当 构造出站请求
+  Then header 持解析值且请求观测面仅见头名（输出：头值不出现在任何日志面）
+
+场景: 未知名引用按 failure_policy 上浮
+  测试:
+    过滤: test_hook_unknown_vault_reference_follows_failure_policy
+    层级: 单元
+    包: shadow-hooks
+  假设 钩子 env 引用未知名且 failure_policy 分别为 continue 与 block
+  当 派发钩子
+  Then continue 臂失败行进观测面、block 臂阻塞操作，两臂值零出现（输出：失败行含引用名）
+
+场景: 非引用值逐字节不变
+  测试:
+    过滤: test_hook_non_reference_value_unchanged
+    层级: 单元
+    包: shadow-hooks
+  假设 钩子 env 值为普通字符串
+  当 派发钩子
+  Then 注入值与配置逐字节相等（输出：回归面零扰动）

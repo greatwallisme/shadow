@@ -10,6 +10,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
+use shadow_vault::VaultReference;
+
 use crate::event::{
     FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, TimeoutPolicy, allowed_decisions,
 };
@@ -53,6 +55,44 @@ impl EnvSource for SystemEnv {
 pub trait AgentHookRunner: fmt::Debug + Send + Sync {
     /// Spawns the agent and returns a subagent id.
     fn spawn(&self, name: &str, prompt: &str) -> Result<String, String>;
+}
+
+/// A resolver for `vault://` references at hook dispatch time: env values
+/// and HTTP header values that declare reference intent resolve here,
+/// before any child process spawns or any request leaves (REQ-SHADOW-040).
+pub trait VaultResolver: fmt::Debug + Send + Sync {
+    /// Resolves one reference to its secret value.
+    fn resolve(&self, reference: &VaultReference) -> Result<String, String>;
+}
+
+/// Resolves one configured value at dispatch: a full `vault://` reference
+/// goes through `vault`; anything else returns byte-identical. Reference
+/// intent that fails strict parsing, or a reference with no resolver
+/// installed, is a classified failure carrying the reference text — never
+/// a silent inline-literal degradation.
+pub(crate) fn resolve_secret_value(
+    value: &str,
+    vault: Option<&Arc<dyn VaultResolver>>,
+) -> Result<String, String> {
+    if !VaultReference::is_reference_text(value) {
+        return Ok(value.to_owned());
+    }
+    let reference = VaultReference::parse(value.trim())
+        .ok_or_else(|| format!("malformed vault reference `{value}`"))?;
+    let resolver = vault.ok_or_else(|| {
+        format!("vault reference `{reference}` cannot be resolved: no vault resolver installed")
+    })?;
+    resolver.resolve(&reference)
+}
+
+/// The process-facing environment bundle one dispatch carries: the
+/// whitelist source, the whitelist names, the configured injections and
+/// the `vault://` resolver.
+struct HookIO<'a> {
+    env: &'a dyn EnvSource,
+    allowed_env_vars: &'a [String],
+    spec_env: &'a [(String, String)],
+    vault: Option<&'a Arc<dyn VaultResolver>>,
 }
 
 /// The decision a hook run produces for the operation.
@@ -280,6 +320,8 @@ pub struct HookRunner {
     registry: Arc<HookRegistry>,
     env: Arc<dyn EnvSource>,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
+    /// The `vault://` resolver for hook env / HTTP header references.
+    vault: Option<Arc<dyn VaultResolver>>,
     /// The in-flight background dispatches (contract 184 F4 revision): one
     /// entry per spawned async hook, holding the operator-facing label, the
     /// lifecycle event and a completion slot the exit reaper awaits /
@@ -318,6 +360,7 @@ impl HookRunner {
             registry,
             env: Arc::new(SystemEnv),
             agent_runner: None,
+            vault: None,
             in_flight: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -333,6 +376,15 @@ impl HookRunner {
     #[must_use]
     pub fn with_agent_runner(mut self, runner: Arc<dyn AgentHookRunner>) -> Self {
         self.agent_runner = Some(runner);
+        self
+    }
+
+    /// Installs the `vault://` resolver for hook env / HTTP header
+    /// references (the production adapter bridges the config-installed
+    /// source; tests inject a map).
+    #[must_use]
+    pub fn with_vault(mut self, vault: Arc<dyn VaultResolver>) -> Self {
+        self.vault = Some(vault);
         self
     }
 
@@ -436,8 +488,12 @@ impl HookRunner {
                 &spec.command,
                 event,
                 context,
-                self.env.as_ref(),
-                &spec.allowed_env_vars,
+                HookIO {
+                    env: self.env.as_ref(),
+                    allowed_env_vars: &spec.allowed_env_vars,
+                    spec_env: &spec.env,
+                    vault: self.vault.as_ref(),
+                },
                 spec.timeout,
                 self.agent_runner.as_deref(),
             ),
@@ -484,6 +540,8 @@ impl HookRunner {
             added_dir: context.added_dir.clone(),
             dirs: context.dirs.clone(),
             allowed_env_vars: hook.spec.allowed_env_vars.clone(),
+            env_spec: hook.spec.env.clone(),
+            vault: self.vault.clone(),
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
             agent_runner: self.agent_runner.clone(),
@@ -613,20 +671,27 @@ async fn run_command_kind(
     command: &HookCommand,
     event: HookEvent,
     context: &HookContext,
-    env: &dyn EnvSource,
-    allowed_env_vars: &[String],
+    io: HookIO<'_>,
     timeout: std::time::Duration,
     agent_runner: Option<&dyn AgentHookRunner>,
 ) -> Result<(Option<i32>, String, String), HookError> {
     match command {
         HookCommand::Command(argv) | HookCommand::Prompt(argv) => {
-            run_process(argv, event, context, env, allowed_env_vars).await
+            run_process(argv, event, context, io).await
         }
         HookCommand::Http(request) => {
+            // Reference-valued headers resolve here, before anything leaves
+            // the process; the RESOLVED values never enter diagnostics — a
+            // resolution failure names the reference and rides the same
+            // classified failure path as any other hook failure.
+            let mut headers = request.headers.clone();
+            for (_, value) in &mut headers {
+                *value = resolve_secret_value(value, io.vault).map_err(HookError::CommandSpawn)?;
+            }
             let response = http::request(
                 &request.url,
                 &request.method,
-                &request.headers,
+                &headers,
                 request.body.as_deref(),
                 timeout,
             )
@@ -943,8 +1008,7 @@ async fn run_process(
     argv: &[String],
     event: HookEvent,
     context: &HookContext,
-    env: &dyn EnvSource,
-    allowed_env_vars: &[String],
+    io: HookIO<'_>,
 ) -> Result<(Option<i32>, String, String), HookError> {
     let Some((program, rest)) = argv.split_first() else {
         return Err(HookError::CommandSpawn(
@@ -970,7 +1034,7 @@ async fn run_process(
     // not secrets; seeding them does not widen the whitelist's anti-leak
     // purpose (contract 079).
     for name in operational_env_seeds() {
-        if let Some(value) = env.get(name) {
+        if let Some(value) = io.env.get(name) {
             command.env(name, value);
         }
     }
@@ -1024,10 +1088,21 @@ async fn run_process(
         }
     }
     // The env whitelist: only the listed variables from the parent process.
-    for name in allowed_env_vars {
-        if let Some(value) = env.get(name) {
+    for name in io.allowed_env_vars {
+        if let Some(value) = io.env.get(name) {
             command.env(name, value);
         }
+    }
+    // The configured per-hook injections: `vault://` values resolve here,
+    // before the child spawns; a resolution failure names the reference and
+    // fails the dispatch through the SAME classified path as any other
+    // failure (the failure policy then decides continue vs block). Explicit
+    // operator intent per hook — this face does not weaken the whitelist's
+    // grip on the INHERITED environment.
+    for (name, value) in io.spec_env {
+        let resolved = resolve_secret_value(value, io.vault)
+            .map_err(|e| HookError::CommandSpawn(format!("{name}: {e}")))?;
+        command.env(name, resolved);
     }
     let context_json = serde_json::json!({
         "event": event.as_str(),
@@ -1227,6 +1302,8 @@ struct AsyncTask {
     added_dir: Option<PathBuf>,
     dirs: Vec<String>,
     allowed_env_vars: Vec<String>,
+    env_spec: Vec<(String, String)>,
+    vault: Option<Arc<dyn VaultResolver>>,
     timeout: std::time::Duration,
     command_kind: HookCommand,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
@@ -1256,8 +1333,12 @@ impl AsyncTask {
             &self.command_kind,
             self.hook_event,
             &context,
-            env,
-            &self.allowed_env_vars,
+            HookIO {
+                env,
+                allowed_env_vars: &self.allowed_env_vars,
+                spec_env: &self.env_spec,
+                vault: self.vault.as_ref(),
+            },
             self.timeout,
             self.agent_runner.as_deref(),
         )

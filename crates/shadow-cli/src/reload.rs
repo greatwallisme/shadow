@@ -429,8 +429,18 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     if hooks_changed && let Some(config) = fresh_config.as_ref() {
         match shadow_config::hooks_from_config(Some(config)) {
             Ok(entries) => {
-                let runner =
-                    crate::run::build_hook_runner(&entries, face.tool_context, face.profile);
+                let runner = crate::run::build_hook_runner(
+                    &entries,
+                    face.tool_context,
+                    face.profile,
+                    // The re-armed runner reuses the SESSION's unlocked
+                    // source — a /reload never re-prompts for the
+                    // vault passphrase.
+                    crate::vault_cmd::session_vault_source().map(|source| {
+                        std::sync::Arc::clone(&source)
+                            as std::sync::Arc<dyn shadow_config::VaultSource>
+                    }),
+                );
                 face.agent.swap_hooks(runner);
                 hooks_swapped = true;
             }

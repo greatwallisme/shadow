@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-ssh"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-SSH]
+satisfies: [REQ-SHADOW-016-SSH, REQ-SHADOW-040-SSH]
 ---
 
 ## 意图
@@ -64,3 +64,42 @@ satisfies: [REQ-SHADOW-016-SSH]
   假设 一次 SSH 会话
   当 检查磁盘与会话日志
   那么 不存在口令明文
+
+<!-- 来源: REQ-SHADOW-040-SSH -->
+### Rule: ssh-hosts-profile — 端点段与 password 认证的 vault 引用
+
+场景: 端点段解析三键
+  测试:
+    过滤: test_ssh_hosts_profile_parses
+    层级: 单元
+    包: shadow-cli
+  假设 `[ssh]` 段配置 host/user/port
+  当 解析端点档
+  Then 三键就位且缺 host 以分类错误拒绝（输出：解析面两态可观测）
+
+场景: password 引用认证连接
+  测试:
+    过滤: test_ssh_password_auth_via_vault_reference
+    层级: 单元
+    包: shadow-ssh
+  假设 本地 mock sshd 接受口令 P 且端点 password 为指向存 P 条目的引用
+  当 发起连接
+  Then 认证成功且连接可执行命令（输出：认证成功面可观测）
+
+场景: 明文 password 装载期双面拒绝
+  测试:
+    过滤: test_ssh_password_plaintext_rejected_at_parse
+    层级: 单元
+    包: shadow-cli
+  假设 端点 password 配置为明文字符串
+  当 项目层与受信层分别装载
+  Then 项目层安全键剥除且 violation 记档零值装载、受信层解析面分类错误拒绝，两臂文案均不含该明文（输出：剥除面与错误类两态可观测）
+
+场景: 认证失败观测面零材料
+  测试:
+    过滤: test_ssh_auth_failure_surfaces_no_material
+    层级: 单元
+    包: shadow-ssh
+  假设 mock sshd 拒绝该口令
+  当 连接失败
+  Then 错误消息不含 password 值与引用解析值（输出：错误行可扫描）

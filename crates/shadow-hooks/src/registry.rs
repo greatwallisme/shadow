@@ -28,6 +28,12 @@ pub struct HookSpec {
     pub on_timeout: TimeoutPolicy,
     /// Environment variables (names) the hook process may see.
     pub allowed_env_vars: Vec<String>,
+    /// Extra environment variables injected into this hook's process. A
+    /// value may be a `vault://` reference resolved at dispatch; anything
+    /// else injects byte-identical. This is explicit per-hook operator
+    /// intent — the `allowed_env_vars` whitelist keeps governing the
+    /// INHERITED process environment only (REQ-SHADOW-040-HOOKS).
+    pub env: Vec<(String, String)>,
     /// True when the hook came from a managed/policy source.
     pub managed: bool,
     /// The operator-facing name carried into diagnostics and denial reasons
@@ -51,9 +57,18 @@ impl HookSpec {
             failure: FailurePolicy::FailedContinue,
             on_timeout: TimeoutPolicy::Pass,
             allowed_env_vars: Vec::new(),
+            env: Vec::new(),
             managed: false,
             label: String::new(),
         }
+    }
+
+    /// Injects extra environment variables (values may be `vault://`
+    /// references resolved at dispatch; see the field docs).
+    #[must_use]
+    pub fn with_env_vars(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
     }
 
     /// Names the hook in diagnostics and denial reasons (contract 163).

@@ -285,6 +285,15 @@ impl From<mlua::Error> for SandboxError {
 
 /// A rebuildable Lua sandbox bound to a trust tier and a filesystem root.
 ///
+/// The resolver the `shadow.vault` module consults (REQ-SHADOW-040-LUA):
+/// the production adapter bridges the config-installed source; tests inject
+/// a map. Owned by the `vault` module face — the dependency direction
+/// (config → lua) forbids sharing one trait across both crates.
+pub trait VaultResolver: std::fmt::Debug + Send + Sync {
+    /// Resolves one reference to its secret value.
+    fn resolve(&self, reference: &shadow_vault::VaultReference) -> Result<String, String>;
+}
+
 /// The sandbox is `Send + Sync`: the `Lua` VM is guarded by a mutex so tools
 /// registered from it can be called from the async tool executor.
 #[derive(Debug)]
@@ -389,6 +398,21 @@ impl LuaSandbox {
         limits: SandboxLimits,
         sink: TerminalSink,
     ) -> Result<Self, SandboxError> {
+        Self::with_vault_resolver(tier, root, extra_roots, limits, sink, None)
+    }
+
+    /// [`with_terminal_sink_and_roots`] with the `vault://` resolver the
+    /// `shadow.vault` module consults (REQ-SHADOW-040-LUA). `None` keeps
+    /// the module resolver-less: every `vault.get` call fails with the
+    /// classified no-resolver error.
+    pub fn with_vault_resolver(
+        tier: SandboxTier,
+        root: impl Into<PathBuf>,
+        extra_roots: Vec<PathBuf>,
+        limits: SandboxLimits,
+        sink: TerminalSink,
+        vault: Option<&Arc<dyn VaultResolver>>,
+    ) -> Result<Self, SandboxError> {
         // Contract 227 load-root whitelist: only the safe Lua libraries are
         // linked into the VM. mlua always loads the base `_G` table itself
         // (state/raw.rs), so the hide list in `install_shadow_with_sink`
@@ -410,6 +434,7 @@ impl LuaSandbox {
             &limits,
             sink,
             &terminal_text,
+            vault,
         )?;
         if limits.memory_bytes > 0 {
             lua.set_memory_limit(limits.memory_bytes)?;
@@ -709,6 +734,10 @@ impl LuaSandbox {
 }
 
 /// Installs the `shadow.*` whitelist entry point and the tier-gated modules.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the eight install inputs are the sandbox's own construction vocabulary; a params struct would only rename the constructor"
+)]
 fn install_shadow_with_sink(
     lua: &Lua,
     tier: SandboxTier,
@@ -717,6 +746,7 @@ fn install_shadow_with_sink(
     limits: &SandboxLimits,
     sink: TerminalSink,
     terminal_text: &Arc<Mutex<String>>,
+    vault: Option<&Arc<dyn VaultResolver>>,
 ) -> Result<(), SandboxError> {
     let globals = lua.globals();
     // Hide the system channels: scripts must go through `shadow.*`. `print` is
@@ -730,7 +760,7 @@ fn install_shadow_with_sink(
         globals.set(name, mlua::Nil)?;
     }
     let shadow = lua.create_table()?;
-    crate::stdlib::install_shadow_modules(lua, tier, roots, &shadow, limits)?;
+    crate::stdlib::install_shadow_modules(lua, tier, roots, &shadow, limits, vault)?;
     crate::modules::install_require(lua, &roots[0], limits.timeout)?;
     // Rebind the terminal bridge to the caller-chosen sink AFTER the stdlib
     // install (contract 164 review fix F3): the collected sink keeps the

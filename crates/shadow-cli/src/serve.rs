@@ -42,6 +42,50 @@ use crate::out;
 /// Environment variable carrying a pre-configured serve token.
 const TOKEN_ENV: &str = "SHADOW_SERVE_TOKEN";
 
+/// One `vault://` reference resolver for the serve token face.
+type VaultTokenResolver = dyn Fn(&shadow_config::VaultReference) -> Result<String, String>;
+
+/// Builds the serve auth from the token environment: absent → startup
+/// generated; a literal → configured; a `vault://` reference → resolved
+/// through `resolver` (a missing resolver or a refusal is a classified
+/// startup failure naming the reference, never an empty-token start).
+pub(crate) fn build_serve_auth(
+    token_env: Option<String>,
+    resolver: Option<&VaultTokenResolver>,
+) -> Result<TokenAuth, String> {
+    let Some(configured) = token_env else {
+        return Ok(TokenAuth::generate());
+    };
+    if !shadow_config::VaultReference::is_reference_text(&configured) {
+        return TokenAuth::from_config(configured).map_err(|e| format!("{TOKEN_ENV}: {e}"));
+    }
+    let reference = shadow_config::VaultReference::parse(configured.trim())
+        .ok_or_else(|| format!("{TOKEN_ENV}: malformed vault reference `{configured}`"))?;
+    let token = resolver.ok_or_else(|| {
+        format!(
+            "{TOKEN_ENV}: vault reference `{reference}` cannot be resolved: \
+                 no vault source installed"
+        )
+    })?(&reference)?;
+    TokenAuth::from_config(token).map_err(|e| format!("{TOKEN_ENV}: {e}"))
+}
+
+/// The serve auth from the live token environment: a `vault://` token
+/// resolves through the SAME standalone unlock chain the CLI faces use
+/// (env passphrase, else an interactive prompt); a literal keeps the
+/// configured path; absent → startup-generated.
+fn auth_from_env() -> Result<TokenAuth, String> {
+    let token_env = std::env::var(TOKEN_ENV).ok();
+    let vault_resolver = |reference: &shadow_config::VaultReference| {
+        crate::vault_cmd::resolve_reference_standalone(reference)
+    };
+    let resolver: Option<&VaultTokenResolver> = token_env
+        .as_deref()
+        .is_some_and(shadow_config::VaultReference::is_reference_text)
+        .then_some(&vault_resolver);
+    build_serve_auth(token_env, resolver)
+}
+
 /// The assembled serve faces (contract 231 revision): everything the run
 /// loop needs after assembly, named instead of a growing position tuple.
 /// The transport faces (`questions` / `approvals` / `steer`) are the SAME
@@ -64,15 +108,12 @@ pub async fn run(
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
 ) -> ExitCode {
-    let auth = match std::env::var(TOKEN_ENV) {
-        Ok(configured) => match TokenAuth::from_config(configured) {
-            Ok(auth) => auth,
-            Err(e) => {
-                err_out(format!("shadow: {TOKEN_ENV}: {e}"));
-                return ExitCode::from(2);
-            }
-        },
-        Err(_) => TokenAuth::generate(),
+    let auth = match auth_from_env() {
+        Ok(auth) => auth,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
     };
     // Contract 162: assemble the real execution driver through the SAME
     // single-source helpers the other entries use. A provider-resolution or
@@ -680,10 +721,15 @@ async fn assemble_driver(
     // parse failure here is unreachable in practice — degrade to an empty
     // registry (a no-op fire) rather than a panic at exit.
     let entries = shadow_config::hooks_from_config(config.as_ref()).unwrap_or_default();
+    let vault = config
+        .as_ref()
+        .and_then(shadow_config::Config::vault_source)
+        .cloned();
     let session_end_runner = std::sync::Arc::new(crate::run::build_hook_runner(
         &entries,
         &wired_context,
         startup_profile,
+        vault,
     ));
     Ok(AssembledServe {
         runner: ServeRunner::new(Box::new(serve_harness)),

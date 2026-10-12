@@ -258,7 +258,7 @@ pub fn register_user_tools(
     tier: SandboxTier,
     limits: &SandboxLimits,
 ) -> Vec<String> {
-    register_user_tools_ext(registry, dir, &[], tier, limits).warnings
+    register_user_tools_ext(registry, dir, &[], tier, limits, None).warnings
 }
 
 /// One replacement this loader performed, with BOTH sides named (contract
@@ -352,6 +352,7 @@ pub fn register_user_tools_ext(
     extra_roots: &[std::path::PathBuf],
     tier: SandboxTier,
     limits: &SandboxLimits,
+    vault: Option<&std::sync::Arc<dyn crate::sandbox::VaultResolver>>,
 ) -> UserToolsLoad {
     let registry_tier = registry_tier(tier);
     let mut load = UserToolsLoad::default();
@@ -394,6 +395,7 @@ pub fn register_user_tools_ext(
             extra_roots,
             tier,
             limits,
+            vault,
             &mut load,
         );
     }
@@ -405,6 +407,10 @@ pub fn register_user_tools_ext(
 /// load watchdog, surfaces load diagnostics and bridges the registered tools
 /// into the registry at `registry_tier`. Every refusal is a named per-module
 /// diagnostic; the module — never the session — is the blast radius.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the eight inputs are the per-script load vocabulary (registry, entry, tiering, roots, limits, resolver, diagnostics); bundling them would obscure the call sites"
+)]
 fn load_user_script(
     registry: &mut ToolRegistry,
     script: &std::path::Path,
@@ -412,6 +418,7 @@ fn load_user_script(
     extra_roots: &[std::path::PathBuf],
     tier: SandboxTier,
     limits: &SandboxLimits,
+    vault: Option<&std::sync::Arc<dyn crate::sandbox::VaultResolver>>,
     load: &mut UserToolsLoad,
 ) {
     let warnings = &mut load.warnings;
@@ -419,12 +426,13 @@ fn load_user_script(
         || std::path::PathBuf::from("."),
         std::path::Path::to_path_buf,
     );
-    let sandbox = match LuaSandbox::with_terminal_sink_and_roots(
+    let sandbox = match LuaSandbox::with_vault_resolver(
         tier,
         root,
         extra_roots.to_vec(),
         limits.clone(),
         crate::sandbox::TerminalSink::Collected,
+        vault,
     ) {
         Ok(sandbox) => sandbox,
         Err(error) => {

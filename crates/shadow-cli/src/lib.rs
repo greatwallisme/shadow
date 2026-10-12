@@ -19,6 +19,7 @@ pub(crate) mod reload;
 pub mod rpc;
 pub mod run;
 pub mod serve;
+mod vault_cmd;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -383,6 +384,73 @@ pub enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Manage the encrypted credential vault: entries live in one
+    /// passphrase-protected store per scope (user with `--global`, project
+    /// by default) and every value stays local to this machine.
+    Vault {
+        /// The subcommand: set / get / list / remove / passwd / run.
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+}
+
+/// The `shadow vault` sub-actions: `--global` selects the per-user store,
+/// the default scope is the per-project store. Secrets are entered with
+/// echo disabled and never printed; `run` injects values as child-process
+/// environment variables only.
+#[derive(Debug, Subcommand)]
+pub enum VaultAction {
+    /// Write one entry (the value is read with echo disabled).
+    Set {
+        /// The entry name.
+        name: String,
+        /// Write to the per-user store instead of the project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Show one entry's metadata (name, scope, length) — never the value.
+    Get {
+        /// The entry name.
+        name: String,
+        /// Read from the per-user store instead of the project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// List entry metadata lines (`scope name length`).
+    List {
+        /// List only the per-user store (default: both stores).
+        #[arg(long)]
+        global: bool,
+    },
+    /// Remove one entry.
+    Remove {
+        /// The entry name.
+        name: String,
+        /// Remove from the per-user store instead of the project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Rotate the store passphrase (re-encrypts every entry).
+    Passwd {
+        /// Rotate the per-user store instead of the project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Run a command with vault entries injected as environment variables.
+    /// Each `--env` spec is `NAME` (an entry in the selected scope) or
+    /// `VAR=vault://scope/name` (an aliased explicit-scope reference); the
+    /// command itself rides the trailing `-- <argv>`.
+    Run {
+        /// Entry specs to inject, `NAME` or `VAR=vault://scope/name`.
+        #[arg(long = "env")]
+        env_specs: Vec<String>,
+        /// The command to run, after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
+        /// Resolve bare `NAME` specs against the per-user store.
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 /// The `shadow mcp` sub-actions (contract 186 revision).
@@ -736,6 +804,12 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 return code;
             }
             mcp_cmd(action).await
+        }
+        Some(Command::Vault { action }) => {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "vault", NO_FLAGS) {
+                return code;
+            }
+            vault_cmd::run(action)
         }
     }
 }

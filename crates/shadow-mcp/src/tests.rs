@@ -558,6 +558,7 @@ async fn test_sse_transport_https_round_trip_tls() {
         "probe",
         &format!("https://127.0.0.1:{}/sse", addr.port()),
         std::time::Duration::from_secs(10),
+        Vec::new(),
     )
     .await
     .expect("TLS SSE connect succeeds against the TLS loopback");
@@ -706,6 +707,7 @@ async fn test_sse_absolute_http_endpoint_downgrade_rejected() {
         "downgrade",
         &format!("https://127.0.0.1:{}/sse", addr.port()),
         std::time::Duration::from_secs(10),
+        Vec::new(),
     )
     .await
     .expect_err("the plaintext downgrade endpoint is refused");
@@ -737,6 +739,7 @@ async fn test_sse_absolute_unknown_scheme_endpoint_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
         let (mut sock, _) = listener.accept().await.expect("accepts");
         let mut head = Vec::new();
         let mut buf = [0_u8; 1024];
@@ -758,6 +761,7 @@ async fn test_sse_absolute_unknown_scheme_endpoint_rejected() {
         "unknown-scheme",
         &format!("http://127.0.0.1:{}/sse", addr.port()),
         std::time::Duration::from_secs(10),
+        Vec::new(),
     )
     .await
     .expect_err("the unknown-scheme endpoint is refused");
@@ -777,6 +781,7 @@ async fn test_sse_relative_endpoint_with_embedded_scheme_url_resolves() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
         let (mut sock, _) = listener.accept().await.expect("accepts");
         let mut head = Vec::new();
         let mut buf = [0_u8; 1024];
@@ -798,6 +803,7 @@ async fn test_sse_relative_endpoint_with_embedded_scheme_url_resolves() {
         "relative-with-url",
         &format!("http://127.0.0.1:{}/sse", addr.port()),
         std::time::Duration::from_secs(10),
+        Vec::new(),
     )
     .await
     .expect("the relative endpoint resolves");
@@ -829,4 +835,59 @@ fn test_roots_uri_percent_encodes_special_characters() {
         "file:///C:/Users/dev",
         "the Windows drive shape"
     );
+}
+
+#[tokio::test]
+async fn test_mcp_http_header_vault_reference_sent() {
+    // The wiring face resolves references BEFORE the transport sees them:
+    // the transport receives plain pairs and every outbound POST carries
+    // them (REQ-SHADOW-040-MCP).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut sock, _) = listener.accept().await.expect("accepts");
+        let mut received = Vec::new();
+        let mut buf = vec![0_u8; 4096];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .expect("reads");
+            received.extend_from_slice(&buf[..n]);
+            if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(response.as_bytes()).await;
+        text
+    });
+    let mut transport = crate::transport::HttpTransport::new(
+        "probe",
+        format!("http://127.0.0.1:{port}/mcp"),
+        std::time::Duration::from_secs(5),
+        vec![("Authorization".to_owned(), "Bearer tok-3".to_owned())],
+    );
+    use_trait_request(&mut transport).await;
+    let captured = server.await.expect("server task");
+    assert!(
+        captured.contains("Authorization: Bearer tok-3"),
+        "the resolved header rides every POST: {captured}"
+    );
+}
+
+/// The trait face the client uses, exercised directly.
+async fn use_trait_request(transport: &mut crate::transport::HttpTransport) {
+    use crate::transport::JsonRpcTransport as _;
+    let _ = transport
+        .request("probe", "tools/list", serde_json::json!({}))
+        .await;
 }

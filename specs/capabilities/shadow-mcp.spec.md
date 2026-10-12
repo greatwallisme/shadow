@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-mcp"
 tags: [capability]
-satisfies: [REQ-SHADOW-013]
+satisfies: [REQ-SHADOW-013, REQ-SHADOW-040-MCP]
 ---
 
 ## 意图
@@ -1311,3 +1311,42 @@ MCP 客户端传输与集成的长寿命行为真相库（M2 手工迁移，由 
   假设 一个 prompt 的消息内容含不可见字符
   当 命令展开注入会话
   那么 内容经 sanitize_for_model_context 清洗
+
+<!-- 来源: REQ-SHADOW-040-MCP -->
+### Rule: mcp-env-vault-reference — mcp env/header 的 vault 引用
+
+场景: stdio env 引用装配解析
+  测试:
+    过滤: test_mcp_env_vault_reference_resolved_at_wiring
+    层级: 单元
+    包: shadow-cli
+  假设 服务器 env 值为 vault 引用且解析器含该条目
+  当 wiring 装配 McpServerConfig 并 spawn
+  Then 子进程环境变量持解析值（输出：探针服务器回显变量名存在）
+
+场景: http header 引用出站携带
+  测试:
+    过滤: test_mcp_http_header_vault_reference_sent
+    层级: 单元
+    包: shadow-mcp
+  假设 http 服务器声明 Authorization header 为 vault 引用
+  当 向 mock http 服务器发起 initialize
+  Then 请求携带解析值且 mock 断言头值正确（输出：出站头可断言）
+
+场景: 未知名引用拒绝接入
+  测试:
+    过滤: test_mcp_unknown_vault_reference_rejects_server
+    层级: 单元
+    包: shadow-cli
+  假设 某 header 引用未知名
+  当 wiring 装配
+  Then 该服务器以含引用名错误拒绝接入、其余服务器不受影响（输出：错误行点名引用）
+
+场景: 非引用 env 逐字节不变
+  测试:
+    过滤: test_mcp_non_reference_env_unchanged
+    层级: 单元
+    包: shadow-cli
+  假设 服务器 env 值为普通字符串
+  当 spawn
+  Then 注入值与配置逐字节相等（输出：回归面零扰动）
