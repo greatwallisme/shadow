@@ -1380,8 +1380,9 @@ async fn test_rewake_notice_nonblocking_enqueued() {
 #[tokio::test]
 async fn test_rewake_notices_bounded_drop_oldest() {
     let mut registry = HookRegistry::new();
-    // 260 distinct completions against one cap: the four oldest (m0..m3)
-    // must drop, the FIFO order of the survivors must hold.
+    // 260 distinct completions against one cap: exactly 256 distinct
+    // survivors, drain take-away (the four dropped are whichever arrived
+    // first — the scheduler owns arrival order).
     // Each completion stamps its own marker directory entry: readiness is
     // DERIVED (260 markers exist), never a wall-clock guess — a fixed
     // grace window lost this race under lifecycle's serialized-cargo load.
@@ -1437,16 +1438,62 @@ async fn test_rewake_notices_bounded_drop_oldest() {
         "the queue holds exactly the cap: {}",
         notices.len()
     );
-    let first = notices[0].output_tail.as_deref().unwrap_or_default();
-    assert!(
-        first.contains("m4") && !first.contains("m0"),
-        "the oldest four dropped, FIFO order holds: {first:?}"
-    );
-    let last = notices[255].output_tail.as_deref().unwrap_or_default();
-    assert!(last.contains("m259"), "the newest survives: {last:?}");
+    // The survivors are 256 DISTINCT completions — whichever four ARRIVED
+    // first were the ones dropped (arrival order is the scheduler's, not
+    // the spawn order's; the cap degrades the oldest by arrival). The
+    // insertion-order drop-oldest face is pinned deterministically by
+    // `test_push_rewake_notice_drops_oldest_in_insertion_order` — a
+    // positional m4/m259 assertion here was a scheduling bet that lost its
+    // race under load.
+    let mut markers: Vec<usize> = notices
+        .iter()
+        .filter_map(|notice| {
+            notice.output_tail.as_deref().and_then(|tail| {
+                tail.trim()
+                    .strip_prefix('m')
+                    .and_then(|rest| rest.parse::<usize>().ok())
+            })
+        })
+        .collect();
+    markers.sort_unstable();
+    markers.dedup();
+    assert_eq!(markers.len(), 256, "256 distinct survivors: {markers:?}");
     assert!(
         runner.take_rewake_notices().is_empty(),
         "the drain is take-away"
+    );
+}
+
+/// REQ-SHADOW-041: the drop-oldest discipline is by INSERTION order — the
+/// first arrivals past the cap are the ones dropped, the FIFO survivors
+/// hold. Deterministic here because the pushes are sequenced; the 260-hook
+/// integration test above cannot pin arrival order (the scheduler owns
+/// completion order).
+#[test]
+fn test_push_rewake_notice_drops_oldest_in_insertion_order() {
+    let store = std::sync::Mutex::new(Vec::new());
+    for index in 0..(crate::runner::REWAKE_NOTICE_CAP + 4) {
+        crate::runner::push_rewake_notice(
+            &store,
+            crate::runner::HookRewakeNotice {
+                label: format!("m{index}"),
+                event: HookEvent::PostToolUse,
+                outcome: "ok".to_owned(),
+                blocking: false,
+                output_tail: None,
+            },
+        );
+    }
+    let notices = store
+        .lock()
+        .map(|notices| notices.clone())
+        .unwrap_or_default();
+    assert_eq!(notices.len(), crate::runner::REWAKE_NOTICE_CAP);
+    assert_eq!(notices[0].label, "m4", "the four oldest arrivals dropped");
+    assert_eq!(
+        notices[crate::runner::REWAKE_NOTICE_CAP - 1].label,
+        format!("m{}", crate::runner::REWAKE_NOTICE_CAP + 3),
+        "the newest survives"
     );
 }
 
@@ -1491,6 +1538,20 @@ async fn test_rewake_notice_output_tail_capped_redacted() {
         crate::runner::rewake_output_tail("", "").is_none(),
         "no output means no tail"
     );
+
+    // Wash-before-cap: a value straddling the cut boundary is washed WHOLE
+    // first — a cap-first order would sever the key from its value and the
+    // tail would carry the secret raw with no key prefix left to match.
+    let straddling = format!(
+        "api_key=sk-{}",
+        "x".repeat(crate::runner::REWAKE_OUTPUT_TAIL_CAP_BYTES * 2,)
+    );
+    let tail = crate::runner::rewake_output_tail(&straddling, "").expect("non-empty tail");
+    assert!(
+        !tail.contains("xxxx"),
+        "the straddling value never reaches the tail raw: {tail:?}"
+    );
+    assert!(tail.contains("api_key"), "{tail:?}");
 }
 
 #[tokio::test]

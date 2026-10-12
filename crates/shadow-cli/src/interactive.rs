@@ -4559,6 +4559,12 @@ async fn event_loop(
                         chrono::Utc::now(),
                     );
                     invalidate_history_recall(&mut history_nav, &mut history_entries_session);
+                    // The queue shrank: one Input frame repaints the preview
+                    // count before the next turn occupies the loop (176) —
+                    // the same parity the 223 chain applies to its own pops.
+                    if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                        terminal.draw(|frame| renderer.draw(frame, model))?;
+                    }
                     let outcome = submit_route(
                         &line,
                         agent,
@@ -4644,7 +4650,6 @@ async fn event_loop(
                         }
                     }
                 }
-                invalidate_history_recall(&mut history_nav, &mut history_entries_session);
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -5948,8 +5953,17 @@ async fn submit_route(
             // the in-memory seq face here is just the event's
             // carry-along envelope.
             agent.reap_background_hook_failures();
-            let failures = agent.take_pending_hook_failures();
-            if !failures.is_empty()
+            let mut reaped = agent.take_pending_hook_failures();
+            // REQ-SHADOW-041: the asyncrewake completions join the same
+            // harvest — every completion persists as a hook_rewake event
+            // before the session closes (the run-mode exit harvest parity).
+            reaped.extend(
+                agent
+                    .take_rewake_notices()
+                    .into_iter()
+                    .map(crate::run::rewake_notice_kind),
+            );
+            if !reaped.is_empty()
                 && let Some(sid) = session_id.as_deref()
                 && let Some(store) = store
             {
@@ -5960,7 +5974,7 @@ async fn submit_route(
                 // file tail misattributes the failure. seqs are
                 // positional carry-along only: `append_batch`
                 // renumbers at the write boundary.
-                let batch: Vec<shadow_protocol::Event> = failures
+                let batch: Vec<shadow_protocol::Event> = reaped
                     .into_iter()
                     .enumerate()
                     .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
@@ -7020,18 +7034,10 @@ fn log_rewake_events(
     }
     let events: Vec<shadow_protocol::Event> = notices
         .iter()
+        .cloned()
         .enumerate()
         .map(|(index, notice)| {
-            agent.parent_envelope(
-                index as u64 + 1,
-                shadow_protocol::EventKind::HookRewake {
-                    hook: notice.label.clone(),
-                    event: notice.event.as_str().to_owned(),
-                    outcome: notice.outcome.clone(),
-                    blocking: notice.blocking,
-                    output: notice.output_tail.clone(),
-                },
-            )
+            agent.parent_envelope(index as u64 + 1, crate::run::rewake_notice_kind(notice))
         })
         .collect();
     if let Some(session_id) = session_id
@@ -7040,8 +7046,8 @@ fn log_rewake_events(
     {
         model.warn_notice(format!("persist failed: {e}"));
     }
-    for event in &events {
-        model.apply(event.clone());
+    for event in events {
+        model.apply(event);
     }
     model.flush_text();
 }
@@ -7172,14 +7178,19 @@ async fn drive_turn(
                 // REQ-SHADOW-041: harness reminder bodies FIRST — the
                 // model reads the completion facts before any fresh
                 // steering. Side-effect-free by design (see the slot doc).
-                // Any USER line consumed here resets the chain cap.
-                chain.store(0, std::sync::atomic::Ordering::Relaxed);
+                // Only a USER line resets the chain cap: core consults this
+                // source at EVERY tool boundary, so an unconditional reset
+                // would zero the counter mid-turn and a self-looping hook
+                // could never trip the cap.
                 let mut injected: Vec<String> = bodies
                     .lock()
                     .map(|mut slot| std::mem::take(&mut *slot))
                     .unwrap_or_default();
                 let lines =
                     queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
+                if !lines.is_empty() {
+                    chain.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
                 for line in &lines {
                     // Contract 224 review F-3: an injected line is an accepted
                     // user prompt — BOTH consumption effects fire at this one
@@ -7527,6 +7538,17 @@ async fn drive_turn(
                     // on turn COMPLETION only; the failure face lands idle
                     // with the text intact.
                     restore_queue_into_editor(&model.queued, prompt);
+                    // REQ-SHADOW-041: a FAILED turn still logs the
+                    // completions the busy arm drained — the observability
+                    // events survive the failure face even though the 223
+                    // revision stops the body chain here (the same
+                    // no-auto-submit discipline the user FIFO follows; the
+                    // undelivered bodies drop with the slot, their facts
+                    // ride the events).
+                    if let Ok(mut slot) = rewake_unlogged.lock() {
+                        let drained = std::mem::take(&mut *slot);
+                        log_rewake_events(agent, model, store, session_id, &drained);
+                    }
                     break None;
                 }
                 // Contract 223: a queued line becomes the next submission —
@@ -7578,6 +7600,14 @@ async fn drive_turn(
                         0,
                         model,
                     );
+                }
+                // REQ-SHADOW-041: the hangup still lands the mid-turn
+                // completions' observability events — the same discipline
+                // as the residue flush above (the terminal face must not
+                // eat what already happened).
+                if let Ok(mut slot) = rewake_unlogged.lock() {
+                    let drained = std::mem::take(&mut *slot);
+                    log_rewake_events(agent, model, store, session_id, &drained);
                 }
                 return TurnDrive::Exit;
             }
@@ -13897,6 +13927,18 @@ mod tests {
         assert_eq!(
             resets, 2,
             "exactly two reset faces (submit arm + mid-turn source): {resets}"
+        );
+        // REQ-SHADOW-041 review fix: the mid-turn reset is GATED on a
+        // consumed USER line — core consults the injection source at every
+        // tool boundary, so an unconditional store would zero the counter
+        // mid-turn and the cap could never trip.
+        let gate = production
+            .find("queue.drain_while")
+            .map(|pos| &production[pos..pos + 220])
+            .unwrap_or_default();
+        assert!(
+            gate.contains("if !lines.is_empty()"),
+            "the mid-turn reset fires only on a consumed USER line: {gate}"
         );
     }
 

@@ -860,6 +860,11 @@ pub(crate) fn hook_rewake_reminder_body(
     output: Option<&str>,
 ) -> String {
     let mut body = String::from(shadow_instructions::REMINDER_OPEN);
+    // The sibling reminder faces separate the opener from the payload with
+    // a subject line and blank line (`recalled memory:`, `hook context from
+    // ..:`); the outcome vocabulary itself contains colons (`failed: exit
+    // 2`), so the subject line keeps the wrap grammar unambiguous.
+    body.push_str("background hook completion:\n\n");
     body.push_str("Background hook `");
     body.push_str(hook);
     body.push_str("` (");
@@ -879,6 +884,42 @@ pub(crate) fn hook_rewake_reminder_body(
     }
     body.push_str(shadow_instructions::REMINDER_CLOSE);
     body
+}
+
+/// The single `HookRewakeNotice` -> `EventKind::HookRewake` event-shape
+/// mapping (REQ-SHADOW-041): the run-mode exit harvest and the interactive
+/// drain faces persist the SAME five fields, so the persisted shape cannot
+/// drift between the headless and interactive sessions.
+pub(crate) fn rewake_notice_kind(notice: shadow_hooks::HookRewakeNotice) -> EventKind {
+    EventKind::HookRewake {
+        hook: notice.label,
+        event: notice.event.as_str().to_owned(),
+        outcome: notice.outcome,
+        blocking: notice.blocking,
+        output: notice.output_tail,
+    }
+}
+
+/// The delivered-body set for the HookRewake replay dedup (REQ-SHADOW-041
+/// review fix): a body that already owns a `UserPrompt` record — the idle
+/// wake face submits it through the standard prompt path, the 224 mid-turn
+/// injection face persists one `UserPrompt` per body — must not be
+/// re-injected by the replay face, or the resumed prefix carries it twice.
+/// Empty when the session holds no completions.
+fn rewake_delivered_bodies(events: &[Event]) -> std::collections::HashSet<&str> {
+    if !events
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::HookRewake { .. }))
+    {
+        return std::collections::HashSet::new();
+    }
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::UserPrompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// [`reconstruct_messages`] with the parallel rollout-seq stamps (contract
@@ -904,6 +945,7 @@ pub(crate) fn reconstruct_messages_stamped(
     // entered any provider context — the folds skip them so the rebuilt
     // prefix matches the live message store (the cache-prefix law).
     let abandoned = shadow_protocol::abandoned_stream_indices(events);
+    let rewake_delivered = rewake_delivered_bodies(events);
     for (event_index, event) in events.iter().enumerate() {
         state.current_seq = event.seq;
         if state.fold_streamed(&event.kind, !abandoned.contains(&event_index)) {
@@ -956,20 +998,23 @@ pub(crate) fn reconstruct_messages_stamped(
             // submitted, so a resume that drops one changes bytes the
             // provider already saw. The body is DERIVED here — the event
             // carries structured fields, the formatter is the shared
-            // single source with the live injection faces.
+            // single source with the live injection faces. A body whose
+            // own prompt record exists (see `rewake_delivered`) is NOT
+            // re-injected: the `UserPrompt` arm replays it once, in its
+            // live position.
             EventKind::HookRewake {
                 hook,
                 event,
                 outcome,
                 blocking,
                 output,
-            } => state.push_injected_user_deferred(&hook_rewake_reminder_body(
-                hook,
-                event,
-                outcome,
-                *blocking,
-                output.as_deref(),
-            )),
+            } => {
+                let body =
+                    hook_rewake_reminder_body(hook, event, outcome, *blocking, output.as_deref());
+                if !rewake_delivered.contains(body.as_str()) {
+                    state.push_injected_user_deferred(&body);
+                }
+            }
             EventKind::BashExec {
                 command,
                 output,
@@ -4506,15 +4551,12 @@ pub async fn run(
     // EVERY completion (blocking or not) persists as a `hook_rewake` event;
     // run has no next-turn semantics, so nothing wakes here.
     let mut exit_kinds: Vec<EventKind> = agent.take_pending_hook_failures();
-    exit_kinds.extend(agent.take_rewake_notices().into_iter().map(|notice| {
-        EventKind::HookRewake {
-            hook: notice.label,
-            event: notice.event.as_str().to_owned(),
-            outcome: notice.outcome,
-            blocking: notice.blocking,
-            output: notice.output_tail,
-        }
-    }));
+    exit_kinds.extend(
+        agent
+            .take_rewake_notices()
+            .into_iter()
+            .map(rewake_notice_kind),
+    );
     let mut exit_reap: Vec<shadow_protocol::Event> = exit_kinds
         .into_iter()
         .enumerate()
@@ -5793,6 +5835,62 @@ mod tests {
                 && body.contains("background detail"),
             "the body is the shared formatter's reminder envelope: {body}"
         );
+    }
+
+    // REQ-SHADOW-041 review fix: a DELIVERED reminder body already owns its
+    // `UserPrompt` record (the idle submission face and the 224 mid-turn
+    // injection face each persist one), so the replay face must not add a
+    // second copy — the resumed prefix carries the body exactly ONCE,
+    // whichever order the two events landed in. An event-only completion
+    // (no prompt record — the run-mode harvest shape above) still replays.
+    #[test]
+    fn test_hook_rewake_resume_dedupes_delivered_body() {
+        let body = super::hook_rewake_reminder_body(
+            "hooks.stop",
+            "stop",
+            "ok",
+            true,
+            Some("background detail"),
+        );
+        let build = |rewake_first: bool| {
+            let rewake = event(
+                1,
+                "turn-1",
+                EventKind::HookRewake {
+                    hook: "hooks.stop".to_owned(),
+                    event: "stop".to_owned(),
+                    outcome: "ok".to_owned(),
+                    blocking: true,
+                    output: Some("background detail".to_owned()),
+                },
+            );
+            let prompt = event(
+                2,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: body.clone(),
+                    images: Vec::new(),
+                },
+            );
+            if rewake_first {
+                vec![rewake, prompt]
+            } else {
+                vec![prompt, rewake]
+            }
+        };
+        for (order, events) in [
+            ("rewake first", build(true)),
+            ("prompt first", build(false)),
+        ] {
+            let messages = reconstruct_messages(&events);
+            let copies = messages
+                .iter()
+                .filter(|message| {
+                    message.role == "user" && message.content.as_deref() == Some(body.as_str())
+                })
+                .count();
+            assert_eq!(copies, 1, "{order}: the body replays exactly once");
+        }
     }
 
     #[tokio::test]

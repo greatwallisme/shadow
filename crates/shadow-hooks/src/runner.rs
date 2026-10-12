@@ -225,16 +225,24 @@ pub const REWAKE_RECORD_CAP: usize = 256;
 /// completion anyway.
 pub const IN_FLIGHT_CAP: usize = 256;
 
+/// Appends `item` to the shared bounded queue, dropping the oldest entries
+/// past `cap` — the one degradation discipline the runner's bounded trails
+/// share ([`REWAKE_RECORD_CAP`] / [`REWAKE_NOTICE_CAP`]: oldest first, FIFO
+/// survivors).
+fn push_bounded<T>(store: &Mutex<Vec<T>>, cap: usize, item: T) {
+    if let Ok(mut items) = store.lock() {
+        if items.len() >= cap {
+            let overflow = items.len() + 1 - cap;
+            items.drain(..overflow);
+        }
+        items.push(item);
+    }
+}
+
 /// Appends `record` to the shared store, dropping the oldest entries past
 /// [`REWAKE_RECORD_CAP`].
 pub(crate) fn push_rewake_record(store: &Mutex<Vec<RewakeRecord>>, record: RewakeRecord) {
-    if let Ok(mut records) = store.lock() {
-        if records.len() >= REWAKE_RECORD_CAP {
-            let overflow = records.len() + 1 - REWAKE_RECORD_CAP;
-            records.drain(..overflow);
-        }
-        records.push(record);
-    }
+    push_bounded(store, REWAKE_RECORD_CAP, record);
 }
 
 /// One drained asyncrewake completion notice (REQ-SHADOW-041): the
@@ -284,14 +292,8 @@ pub(crate) fn is_blocking_completion(exit_code: Option<i32>, stdout: &str) -> bo
 
 /// Appends `notice` to the runner-owned queue, dropping the oldest entries
 /// past [`REWAKE_NOTICE_CAP`].
-fn push_rewake_notice(store: &Mutex<Vec<HookRewakeNotice>>, notice: HookRewakeNotice) {
-    if let Ok(mut notices) = store.lock() {
-        if notices.len() >= REWAKE_NOTICE_CAP {
-            let overflow = notices.len() + 1 - REWAKE_NOTICE_CAP;
-            notices.drain(..overflow);
-        }
-        notices.push(notice);
-    }
+pub(crate) fn push_rewake_notice(store: &Mutex<Vec<HookRewakeNotice>>, notice: HookRewakeNotice) {
+    push_bounded(store, REWAKE_NOTICE_CAP, notice);
 }
 
 /// Merges stdout+stderr into the byte-capped redacted notice tail
@@ -310,16 +312,21 @@ pub(crate) fn rewake_output_tail(stdout: &str, stderr: &str) -> Option<String> {
         merged.push('\n');
     }
     merged.push_str(stderr);
-    let tail = if merged.len() > REWAKE_OUTPUT_TAIL_CAP_BYTES {
-        let mut start = merged.len() - REWAKE_OUTPUT_TAIL_CAP_BYTES;
-        while !merged.is_char_boundary(start) {
+    // The wash runs BEFORE the byte cap: a cut landing inside a
+    // `key=value` pair severs the key from its value and the tail would
+    // carry the plaintext secret with no key prefix left to match.
+    // Wash-then-cut can only split the (public) marker text, never a
+    // secret.
+    let washed = shadow_protocol::sanitize_text(&merged);
+    if washed.len() > REWAKE_OUTPUT_TAIL_CAP_BYTES {
+        let mut start = washed.len() - REWAKE_OUTPUT_TAIL_CAP_BYTES;
+        while !washed.is_char_boundary(start) {
             start += 1;
         }
-        merged[start..].to_owned()
+        Some(washed[start..].to_owned())
     } else {
-        merged
-    };
-    Some(shadow_protocol::sanitize_text(&tail))
+        Some(washed)
+    }
 }
 
 impl Rewakes {
@@ -695,14 +702,19 @@ impl HookRunner {
                 match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
                     Ok(Ok((exit_code, stdout, stderr))) => {
                         // The v1 outcome shape is byte-for-byte unchanged:
-                        // `ok` / `failed: <exit_failure_message>` — the
-                        // blocking judgment (REQ-SHADOW-041) is a SEPARATE
-                        // fact computed from the raw triple, never a
-                        // rewording of the outcome.
+                        // `ok` / `failed: failed to spawn hook: <message>`
+                        // (v1 routed the nonzero exit through
+                        // `Err(HookError::CommandSpawn(..))`, whose Display
+                        // adds the middle segment). The blocking judgment
+                        // (REQ-SHADOW-041) is a separate fact off the raw
+                        // triple.
                         let outcome = if exit_code == Some(0) {
                             "ok".to_owned()
                         } else {
-                            format!("failed: {}", exit_failure_message(exit_code, &stderr))
+                            format!(
+                                "failed: {}",
+                                HookError::CommandSpawn(exit_failure_message(exit_code, &stderr))
+                            )
                         };
                         let blocking = is_blocking_completion(exit_code, &stdout);
                         let output_tail = rewake_output_tail(&stdout, &stderr);
