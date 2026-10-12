@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE]
 ---
 
 ## 意图
@@ -9164,3 +9164,15 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 内建注册表与手写 hint 表
   当 对账
   Then 名字集与序一致且每条 hint 非空单行
+
+<!-- 来源: REQ-SHADOW-041-CORE（asyncrewake v2 排水委托面） -->
+### Rule: rewake-drain-delegation — 通告排水委托
+
+场景: AgentLoop 排水委托 runner（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_loop_takes_rewake_notices_from_runner
+    层级: 单元
+  假设 runner 通告队列含 N 条通告
+  当 经 AgentLoop 调用排水
+  Then 取走全部 N 条且再次排水得空

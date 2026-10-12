@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-protocol"
 tags: [capability]
-satisfies: [REQ-SHADOW-017-PROTO]
+satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL]
 ---
 
 ## 意图
@@ -1806,3 +1806,23 @@ satisfies: [REQ-SHADOW-017-PROTO]
   当 序列化/反序列化 memory_saved 与 memory_stale_reminder 事件并查迁移注册
   那么 v24 步注册为 header-identity、两变体 serde roundtrip、审计面含
   MemoryStaleReminder（模型实收内容可追）而 MemorySaved 不进审计
+
+<!-- 来源: REQ-SHADOW-041-PROTOCOL（asyncrewake v2 事件契约面） -->
+### Rule: hook-rewake-event — 完成事件与 wire v30
+
+场景: 事件 wire 往返（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_rewake_event_wire_roundtrip
+    层级: 单元
+  假设 一条含全部字段与一条缺省 output 的 HookRewake 事件
+  当 序列化后反序列化
+  Then 字段逐值相等且 type 词汇为 hook_rewake
+
+场景: 版本门钉 v30
+  测试:
+    过滤: test_hook_rewake_event_version_gate
+    层级: 单元
+  假设 HookRewake 事件与 min_session_version 词汇门
+  当 查询其最低会话版本
+  Then 恒为 30 且 CURRENT_SESSION_VERSION 为 30

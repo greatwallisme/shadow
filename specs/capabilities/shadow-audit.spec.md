@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-audit"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-AUDIT]
+satisfies: [REQ-SHADOW-016-AUDIT, REQ-SHADOW-041-AUDIT]
 ---
 
 ## 意图
@@ -44,3 +44,15 @@ satisfies: [REQ-SHADOW-016-AUDIT]
   假设 审计写入失败
   当 会话继续
   那么 主会话不中断且错误进入事件流
+
+<!-- 来源: REQ-SHADOW-041-AUDIT（asyncrewake v2 审计投影面） -->
+### Rule: hook-rewake-audit — 完成事件投影族
+
+场景: HookRewake 投影族落审计（critical）
+  标签: critical
+  测试:
+    过滤: test_audit_hook_rewake_family_projected
+    层级: 集成
+  假设 会话 JSONL 含 blocking 与非 blocking 两条 HookRewake 事件且 output 含敏感键
+  当 投影为审计记录
+  Then 两事件各得一条记录、output 已脱敏且往返成立

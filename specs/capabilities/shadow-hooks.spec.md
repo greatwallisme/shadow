@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-hooks"
 tags: [capability]
-satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS]
+satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS, REQ-SHADOW-041-HOOKS]
 ---
 
 ## 意图
@@ -1226,3 +1226,47 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   假设 钩子 env 值为普通字符串
   当 派发钩子
   Then 注入值与配置逐字节相等（输出：回归面零扰动）
+
+<!-- 来源: REQ-SHADOW-041-HOOKS（asyncrewake v2 通告面） -->
+### Rule: rewake-notice — blocking 判定与通告队列
+
+场景: 退出码 2 判 blocking（critical）
+  标签: critical
+  测试:
+    过滤: test_rewake_notice_blocking_exit_two
+    层级: 单元
+  假设 一个 asyncrewake 钩子以退出码 2 结束
+  当 后台任务完成收割
+  Then 通告 blocking 为真且 outcome 含失败事实
+
+场景: 公告 decision=blocked 判 blocking
+  测试:
+    过滤: test_rewake_notice_blocking_blocked_announcement
+    层级: 单元
+  假设 一个 asyncrewake 钩子以退出码 0 结束但 stdout 输出 `decision=blocked` 公告
+  当 后台任务完成收割
+  Then 通告 blocking 为真
+
+场景: 正常完成仍通告但不判 blocking
+  测试:
+    过滤: test_rewake_notice_nonblocking_enqueued
+    层级: 单元
+  假设 一个 asyncrewake 钩子以退出码 0 且无 blocking 公告结束
+  当 后台任务完成收割
+  Then 通告入队且 blocking 为假
+
+场景: 通告队列有界丢最旧且排水取走即清
+  测试:
+    过滤: test_rewake_notices_bounded_drop_oldest
+    层级: 单元
+  假设 连续完成超过帽值的 asyncrewake 钩子
+  当 排水 API 取走
+  Then 队列保序丢最旧且排水后队列为空
+
+场景: output_tail 过 redaction 且受字节帽
+  测试:
+    过滤: test_rewake_notice_output_tail_capped_redacted
+    层级: 单元
+  假设 钩子 stdout 含敏感键与超过字节帽的输出
+  当 后台任务完成收割
+  Then 通告 output_tail 已脱敏且不超过字节帽

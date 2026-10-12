@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG]
 ---
 
 ## 意图
@@ -891,3 +891,23 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 配置含 vault 引用且解析器注入了真实值
   当 取 Debug/Display/redacted_json 三面
   Then 引用字符串原样出现且解析值零出现（输出：三面均无明文）
+
+<!-- 来源: REQ-SHADOW-041-CONFIG（asyncrewake v2 配置表达面） -->
+### Rule: hook-asyncrewake-mode — 第三执行态配置表达
+
+场景: asyncrewake 模式表达（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_mode_asyncrewake_expressible
+    层级: 单元
+  假设 某 hook 条目 `mode = "asyncrewake"`
+  当 载入配置
+  Then 该条目 mode 解析为第三执行态
+
+场景: camelCase 拼写拒绝
+  测试:
+    过滤: test_hook_mode_rejects_camelcase_spelling
+    层级: 单元
+  假设 某 hook 条目 `mode = "asyncRewake"`
+  当 载入配置
+  Then 载入报错且报错文本列出 `sync` / `async` / `asyncrewake` 全部合法词汇

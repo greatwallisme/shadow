@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI]
 ---
 
 ## 意图
@@ -2587,3 +2587,15 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 已解锁会话执行 /vault lock
   当 再次查看与触发解析
   Then 锁定态呈现且解析走解锁提示（输出：锁定态两处可观测）
+
+<!-- 来源: REQ-SHADOW-041-TUI（asyncrewake v2 活动行面） -->
+### Rule: hook-rewake-activity-line — 完成活动行
+
+场景: 活动行渲染与 blocking 高亮（critical）
+  标签: critical
+  测试:
+    过滤: test_tui_hook_rewake_activity_line
+    层级: 单元
+  假设 事件流先后到达 blocking 与非 blocking 两条 HookRewake 事件
+  当 渲染活动行
+  Then 两行均含 hook 名与 outcome、blocking 行带唤起标注且几何不遮输入栏

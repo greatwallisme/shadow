@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI]
 ---
 
 ## 意图
@@ -5599,3 +5599,63 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 项目库文件存在于 git 工作树且 .gitignore 无覆盖行
   当 启动装配检测
   Then 出点名 .gitignore 的告警；精确行/目录行/glob 行与 .shadow 嵌套 ignore 任一覆盖即静默，非 git 工作树与库缺失亦静默（输出：告警与静默两态可区分）
+
+<!-- 来源: REQ-SHADOW-041-CLI（asyncrewake v2 唤起投递面） -->
+### Rule: asyncrewake-wakeup — 装配映射、退出收割与条件唤起
+
+场景: 装配映射第三态（critical）
+  标签: critical
+  测试:
+    过滤: test_asyncrewake_mode_assembly_mapping
+    层级: 单元
+  假设 配置 hook 条目 mode 为 asyncrewake
+  当 装配 hook 规格
+  Then 运行时执行态为 AsyncRewake
+
+场景: run 退出收割落事件不唤起
+  测试:
+    过滤: test_run_exit_harvest_persists_rewake_events
+    层级: 集成
+  假设 run 会话派发 asyncrewake 钩子且后台完成于退出前
+  当 退出收割批执行
+  Then 全部通告落 HookRewake 事件且无任何唤起行为
+
+场景: 空闲 blocking 通告自动开新回合
+  测试:
+    过滤: test_idle_rewake_blocking_opens_new_turn
+    层级: 集成
+  假设 interactive 会话空闲且收到 blocking 通告
+  当 排水臂处理
+  Then 以 system-reminder 包络体为输入走用户提交同路径开新回合
+
+场景: 忙碌 blocking 通告回合边界注入
+  测试:
+    过滤: test_busy_rewake_injects_reminder_at_tool_boundary
+    层级: 集成
+  假设 interactive 会话回合进行中收到 blocking 通告
+  当 回合到达下一工具边界
+  Then system-reminder 包络体经排队注入面进入当前回合
+
+场景: 连续帽第 4 跳降级
+  测试:
+    过滤: test_rewake_chain_cap_degrades_fourth_hop
+    层级: 集成
+  假设 连续 3 次纯由 rewake 链式唤起的回合后第 4 条 blocking 通告到达
+  当 排水臂处理
+  Then 仅落事件与诊断行点名、不开新回合
+
+场景: 用户输入重置连续帽
+  测试:
+    过滤: test_user_input_resets_rewake_chain_cap
+    层级: 集成
+  假设 连续计数非零
+  当 用户提交输入
+  Then 计数归零且后续 blocking 通告恢复正常唤起
+
+场景: resume 重放为尾 user message
+  测试:
+    过滤: test_hook_rewake_resume_replays_tail_user_message
+    层级: 单元
+  假设 会话事件含 HookRewake 事件
+  当 reconstruct_messages 重建
+  Then 事件重放为尾 user message 且不劈开 tool 调用相邻对
