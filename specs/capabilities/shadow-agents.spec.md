@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-agents"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-AGENT, REQ-SHADOW-015-DEF]
+satisfies: [REQ-SHADOW-012-AGENT, REQ-SHADOW-015-DEF, REQ-SHADOW-042-AGENTS]
 ---
 
 ## 意图
@@ -133,3 +133,31 @@ satisfies: [REQ-SHADOW-012-AGENT, REQ-SHADOW-015-DEF]
   生成单源 agent_tool_warnings 此前仅 reload 换装面有测试
   （test_reload_agents_swap_reports_tool_warnings），装配/serve/rpc/interactive 四面共用
   的生成器无场景绑定；本场景钉生成器形状，热加载臂语义由既有 reload 测试继续覆盖）
+
+<!-- 来源: REQ-SHADOW-042-AGENTS -->
+### Rule: variable-rendering — 模板变量渲染
+
+场景: 正文三变量替换（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_body_renders_identity_variables
+    层级: 单元
+  假设 一份 agent 正文含 `${SHADOW_PROJECT_DIR}`、`${SHADOW_SESSION_ID}`、`${SHADOW_EFFORT}` 且会话两值齐备
+  当 agent 加载渲染
+  那么 正文含项目 cwd、会话 id、effort 值
+
+场景: skill_dir 无来源保留原文
+  测试:
+    过滤: test_agent_body_skill_dir_placeholder_kept_verbatim
+    层级: 单元
+  假设 agent 正文含 `${SHADOW_SKILL_DIR}`
+  当 agent 加载渲染（无 skill 目录来源）
+  那么 该形参逐字保留
+
+场景: 未定义形参保留原文
+  测试:
+    过滤: test_agent_body_undefined_form_kept_verbatim
+    层级: 单元
+  假设 agent 正文含 `${OTHER_VAR}`
+  当 agent 加载渲染
+  那么 该形参逐字保留

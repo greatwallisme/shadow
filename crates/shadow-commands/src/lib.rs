@@ -4,7 +4,7 @@ mod commands;
 
 pub use commands::{
     Builtin, Command, CommandDispatcher, CommandError, CommandResult, PLUGIN_SEPARATOR,
-    lua_command, mcp_prompt_command_name, parse_command_line, zip_prompt_arguments,
+    RenderCells, lua_command, mcp_prompt_command_name, parse_command_line, zip_prompt_arguments,
 };
 
 #[cfg(test)]

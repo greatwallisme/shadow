@@ -84,6 +84,26 @@ impl SkillLoader {
         }
         self.apply_path_activation(&mut skills, &mut errors);
         dedup_by_name(&mut skills);
+        // REQ-SHADOW-042-SKILLS: body and allowed-tools render through the
+        // protocol single source at discovery. Discovery has no session, so
+        // the session-id / effort forms ride verbatim by contract; the two
+        // directory forms render here. Same-path re-reads are idempotent
+        // (the render is stable on already-rendered text unless the operator
+        // literally writes a directory-shaped path — accepted).
+        for skill in &mut skills {
+            let skill_dir = skill.source_path.parent().map(std::path::Path::to_path_buf);
+            let render = |text: &str| {
+                let variables = shadow_protocol::template_render::TemplateVariables {
+                    skill_dir: skill_dir.as_deref(),
+                    project_dir: &self.cwd,
+                    session_id: None,
+                    effort: None,
+                };
+                shadow_protocol::template_render::render_template_variables(text, &variables)
+            };
+            skill.body = render(&skill.body);
+            skill.allowed_tools = skill.allowed_tools.iter().map(|t| render(t)).collect();
+        }
         (skills, errors)
     }
 

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-hooks"
 tags: [capability]
-satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS, REQ-SHADOW-041-HOOKS]
+satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS, REQ-SHADOW-041-HOOKS, REQ-SHADOW-042-HOOKS]
 ---
 
 ## 意图
@@ -1270,3 +1270,55 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   假设 钩子 stdout 含敏感键与超过字节帽的输出
   当 后台任务完成收割
   Then 通告 output_tail 已脱敏且不超过字节帽
+
+<!-- 来源: REQ-SHADOW-042-HOOKS -->
+### Rule: session-identity-env — 会话身份 env 导出
+
+场景: 会话 id 恒导出（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_env_session_id_exported
+    层级: 单元
+  假设 runner 会话上下文有 session id
+  当 任一 hook 子进程 spawn
+  那么 env 含 SHADOW_SESSION_ID 且值即会话 id
+
+场景: effort 有值导出无值缺键
+  测试:
+    过滤: test_hook_env_effort_conditional
+    层级: 单元
+  假设 两个会话上下文分别有/无 effort
+  当 各 spawn 一个 hook
+  那么 有值面 env 含 SHADOW_EFFORT，无值面 env 无该键
+
+场景: 子代理标记面
+  测试:
+    过滤: test_hook_env_subagent_marker
+    层级: 单元
+  假设 子代理面 spawn 的 hook 与主会话 spawn 的 hook 各一
+  当 比对 env
+  那么 前者 SHADOW_SUBAGENT=1，后者无该键
+
+场景: 收割链文件 opt-in 导出
+  测试:
+    过滤: test_hook_env_file_exported_when_session_env_enabled
+    层级: 单元
+  假设 session_env 开启且 SessionStart 事件
+  当 hook spawn
+  那么 env 含 SHADOW_ENV_FILE 且指向会话 env 目录下事件命名文件
+
+场景: 收割链默认关零导出
+  测试:
+    过滤: test_hook_env_file_absent_by_default
+    层级: 单元
+  假设 session_env 未配置（默认 false）
+  当 hook spawn
+  那么 env 无 SHADOW_ENV_FILE 键
+
+场景: 既有载荷镜像零扰动
+  测试:
+    过滤: test_hook_env_payload_mirrors_untouched
+    层级: 单元
+  假设 CwdChanged 事件携带 old/new cwd
+  当 hook spawn
+  那么 SHADOW_EVENT/SHADOW_OLD_CWD/SHADOW_NEW_CWD 镜像值与既有契约逐字一致

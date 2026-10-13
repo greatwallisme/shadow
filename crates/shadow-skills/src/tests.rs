@@ -5,6 +5,97 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{SkillLoader, parse_skill};
 
+// REQ-SHADOW-042-SKILLS scenario pins: discovery renders body and
+// allowed-tools through the protocol single source; unknown forms and the
+// session-id/effort forms ride verbatim (discovery carries no session).
+
+#[test]
+fn test_skill_body_renders_shadow_variables() {
+    let root = std::env::temp_dir().join("shadow-042-skill-render");
+    let dir = root.join(".shadow").join("skills").join("probe");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: probe\ndescription: probe skill\n---\n\nRun ${SHADOW_SKILL_DIR}/run.sh from ${SHADOW_PROJECT_DIR}.\n",
+    )
+    .expect("skill written");
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let skill = skills.iter().find(|s| s.name == "probe").expect("found");
+    assert!(
+        skill.body.contains(&format!("{}/run.sh", dir.display())),
+        "{}",
+        skill.body
+    );
+    assert!(skill.body.contains(root.to_string_lossy().as_ref()));
+    assert!(!skill.body.contains("${SHADOW_PROJECT_DIR}"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_skill_allowed_tools_renders_variables() {
+    let root = std::env::temp_dir().join("shadow-042-skill-tools");
+    let dir = root.join(".shadow").join("skills").join("probe");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: probe\ndescription: d\nallowed-tools: read,write\n---\nbody\n",
+    )
+    .expect("skill written");
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let skill = skills.iter().find(|s| s.name == "probe").expect("found");
+    assert_eq!(
+        skill.allowed_tools,
+        vec!["read".to_owned(), "write".to_owned()]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_skill_body_undefined_variable_kept_verbatim() {
+    let root = std::env::temp_dir().join("shadow-042-skill-unknown");
+    let dir = root.join(".shadow").join("skills").join("probe");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: probe\ndescription: d\n---\nkeep ${NOT_A_SHADOW_VAR} as-is\n",
+    )
+    .expect("skill written");
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let skill = skills.iter().find(|s| s.name == "probe").expect("found");
+    assert!(skill.body.contains("${NOT_A_SHADOW_VAR}"), "{}", skill.body);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_skill_render_session_forms_ride_verbatim() {
+    // Discovery has no session: the session-id / effort forms are the REQ's
+    // "no source" arm — verbatim, never emptied.
+    let root = std::env::temp_dir().join("shadow-042-skill-session");
+    let dir = root.join(".shadow").join("skills").join("probe");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: probe\ndescription: d\n---\n${SHADOW_SESSION_ID}|${SHADOW_EFFORT}\n",
+    )
+    .expect("skill written");
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let skill = skills.iter().find(|s| s.name == "probe").expect("found");
+    assert!(
+        skill.body.contains("${SHADOW_SESSION_ID}") && skill.body.contains("${SHADOW_EFFORT}"),
+        "{}",
+        skill.body
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Creates a unique temp root with a `.git` marker and returns a guard.
 fn temp_root() -> (PathBuf, TempRootGuard) {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

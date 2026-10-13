@@ -589,6 +589,16 @@ impl AgentLoop {
             new_cwd: None,
             added_dir: None,
             dirs: Vec::new(),
+            // Session identity face (REQ-SHADOW-042-HOOKS): the id rides the
+            // shared session cell, the effort level mirrors the same latch
+            // the /effort command writes, and the main loop is never a
+            // subagent (the subagent hook face fills `true` from its own
+            // loop when that wiring lands). The harvest-chain directory
+            // stays None until the config key lands (REQ-SHADOW-042-CONFIG).
+            session_id: self.session_id_snapshot(),
+            effort: self.latched("effort"),
+            subagent: false,
+            session_env_dir: None,
         };
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),

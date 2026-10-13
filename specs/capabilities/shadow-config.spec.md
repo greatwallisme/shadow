@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG]
 ---
 
 ## 意图
@@ -911,3 +911,31 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 某 hook 条目 `mode = "asyncRewake"`
   当 载入配置
   Then 载入报错且报错文本列出 `sync` / `async` / `asyncrewake` 全部合法词汇
+
+<!-- 来源: REQ-SHADOW-042-CONFIG -->
+### Rule: hooks-session-env-key — session_env 配置键
+
+场景: 默认关闭（critical）
+  标签: critical
+  测试:
+    过滤: test_config_hooks_session_env_absent_default_off
+    层级: 单元
+  假设 shadow.toml 无 session_env 键
+  当 配置解析
+  那么 解析值为 false 且 hooks/core 零行为
+
+场景: 开启生效
+  测试:
+    过滤: test_config_hooks_session_env_optin
+    层级: 单元
+  假设 shadow.toml `[hooks] session_env = true`
+  当 配置解析并接线
+  那么 值为 true 且两面开启
+
+场景: 白名单登记
+  测试:
+    过滤: test_config_hooks_session_env_whitelisted
+    层级: 单元
+  假设 安全键白名单守卫跑扫描
+  当 扫描含 session_env 键
+  那么 无告警（键已登记）

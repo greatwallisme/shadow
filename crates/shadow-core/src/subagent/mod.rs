@@ -567,6 +567,12 @@ impl SubagentRuntime {
         child_context
             .bash_command_prefix
             .clone_from(&self.context.bash_command_prefix);
+        // The identity face (REQ-SHADOW-042-CORE): a child shares the
+        // parent's effort cell (the level is session-wide; the agent
+        // frontmatter effort key was retired 2026-09-22) and carries the
+        // subagent marker the Bash child exports as SHADOW_SUBAGENT=1.
+        child_context.effort.clone_from(&self.context.effort);
+        child_context.subagent_face = true;
         child_context
             .web_search
             .clone_from(&self.context.web_search);
@@ -1111,7 +1117,22 @@ impl SubagentRuntime {
         depth: u32,
     ) -> Result<String, SubagentError> {
         let child_registry = self.child_registry_at_depth(spec, depth);
-        let identity = spec.system_prompt.clone().unwrap_or_default();
+        // REQ-SHADOW-042-AGENTS: the identity body renders through the
+        // protocol single source at spawn. An agent carries no skill
+        // directory (the SKILL_DIR form rides verbatim); cwd / session id /
+        // effort read the LIVE shared cells.
+        let identity = spec.system_prompt.clone().map(|body| {
+            let session_id = self.context.session_id_snapshot();
+            let effort = self.context.effort_snapshot();
+            let variables = shadow_protocol::template_render::TemplateVariables {
+                skill_dir: None,
+                project_dir: &self.context.cwd.get(),
+                session_id: session_id.as_deref(),
+                effort: effort.as_deref(),
+            };
+            shadow_protocol::template_render::render_template_variables(&body, &variables)
+        });
+        let identity = identity.unwrap_or_default();
         let tool_pairs = crate::prompt::registry_tool_pairs(&child_registry);
         // Review fix PR-6/D5β: an empty child registry used to degrade
         // SILENTLY — `unwrap_or(identity)` plus the empty-prefix guard left

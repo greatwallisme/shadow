@@ -1084,6 +1084,51 @@ impl Provider for StalledThenRecoveredProvider {
     }
 }
 
+// REQ-SHADOW-042-AGENTS scenario pins: the identity body renders through the
+// protocol single source at spawn (compose_child_prefix). The agent face
+// carries no skill directory (SKILL_DIR rides verbatim); cwd/session/effort
+// read the live cells of the runtime's context.
+
+fn spec_with_identity(identity: &str) -> SubagentSpec {
+    SubagentSpec {
+        name: "probe".to_owned(),
+        system_prompt: Some(identity.to_owned()),
+        ..SubagentSpec::default()
+    }
+}
+
+#[tokio::test]
+async fn test_agent_body_renders_identity_variables() {
+    let runtime = echo_runtime(vec![spec_with_identity("x")]);
+    let spec =
+        spec_with_identity("p=${SHADOW_PROJECT_DIR} s=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT}");
+    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(
+        prefix.contains(runtime.context.cwd.get().to_string_lossy().as_ref()),
+        "{prefix}"
+    );
+    // The temp context carries no session id / effort: those forms ride
+    // verbatim (the absence arm of the contract).
+    assert!(prefix.contains("${SHADOW_SESSION_ID}"), "{prefix}");
+    assert!(prefix.contains("${SHADOW_EFFORT}"), "{prefix}");
+}
+
+#[tokio::test]
+async fn test_agent_body_skill_dir_placeholder_kept_verbatim() {
+    let runtime = echo_runtime(vec![spec_with_identity("x")]);
+    let spec = spec_with_identity("d=${SHADOW_SKILL_DIR}");
+    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(prefix.contains("${SHADOW_SKILL_DIR}"), "{prefix}");
+}
+
+#[tokio::test]
+async fn test_agent_body_undefined_form_kept_verbatim() {
+    let runtime = echo_runtime(vec![spec_with_identity("x")]);
+    let spec = spec_with_identity("keep ${OTHER_VAR}");
+    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(prefix.contains("${OTHER_VAR}"), "{prefix}");
+}
+
 fn runtime_with_provider(
     provider: Arc<dyn Provider>,
     specs: Vec<SubagentSpec>,

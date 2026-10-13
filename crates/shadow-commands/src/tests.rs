@@ -6,6 +6,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use shadow_lua::{LuaSandbox, SandboxLimits, SandboxTier};
 
+// REQ-SHADOW-042-COMMANDS scenario pins: the Markdown body renders through
+// the protocol single source against the live cells.
+
+fn render_cells_with(
+    dir: &str,
+    session_id: Option<&str>,
+    effort: Option<&str>,
+) -> shadow_commands_render_cells::RenderCells {
+    shadow_commands_render_cells::RenderCells {
+        project_dir: std::sync::Arc::new(std::sync::RwLock::new(std::path::PathBuf::from(dir))),
+        session_id: std::sync::Arc::new(std::sync::RwLock::new(session_id.map(str::to_owned))),
+        effort: std::sync::Arc::new(std::sync::RwLock::new(effort.map(str::to_owned))),
+    }
+}
+
+mod shadow_commands_render_cells {
+    pub use crate::RenderCells;
+}
+
 use crate::{
     Command, CommandDispatcher, CommandError, CommandResult, lua_command, mcp_prompt_command_name,
     parse_command_line, zip_prompt_arguments,
@@ -428,4 +447,57 @@ async fn test_mcp_prompt_outside_interactive_is_an_error_not_output() {
         message.contains("interactive-only"),
         "the error must point at the routing contract: {message}"
     );
+}
+
+#[tokio::test]
+async fn test_command_body_renders_identity_variables() {
+    let mut dispatcher = crate::CommandDispatcher::new().with_render_cells(render_cells_with(
+        "/work/repo",
+        Some("sess-1"),
+        Some("high"),
+    ));
+    dispatcher.register(
+        "probe",
+        crate::Command::Markdown(
+            "p=${SHADOW_PROJECT_DIR} i=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT} s=${SHADOW_SKILL_DIR}"
+                .to_owned(),
+        ),
+    );
+    match dispatcher.dispatch("probe", "").await {
+        crate::CommandResult::Output(text) => assert_eq!(
+            text, "p=/work/repo i=sess-1 e=high s=${SHADOW_SKILL_DIR}",
+            "commands carry no skill dir: that form rides verbatim"
+        ),
+        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_command_body_missing_effort_keeps_form() {
+    let mut dispatcher =
+        crate::CommandDispatcher::new().with_render_cells(render_cells_with("/w", Some("s"), None));
+    dispatcher.register(
+        "probe",
+        crate::Command::Markdown("e=${SHADOW_EFFORT}".to_owned()),
+    );
+    match dispatcher.dispatch("probe", "").await {
+        crate::CommandResult::Output(text) => {
+            assert_eq!(text, "e=${SHADOW_EFFORT}", "absence keeps the form");
+        }
+        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_command_body_undefined_form_kept_verbatim() {
+    let mut dispatcher =
+        crate::CommandDispatcher::new().with_render_cells(render_cells_with("/w", None, None));
+    dispatcher.register(
+        "probe",
+        crate::Command::Markdown("keep ${NOT_A_SHADOW_VAR}".to_owned()),
+    );
+    match dispatcher.dispatch("probe", "").await {
+        crate::CommandResult::Output(text) => assert_eq!(text, "keep ${NOT_A_SHADOW_VAR}"),
+        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
+    }
 }

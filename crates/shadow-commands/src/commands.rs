@@ -175,6 +175,23 @@ impl Builtin {
 #[derive(Debug, Default)]
 pub struct CommandDispatcher {
     commands: BTreeMap<String, Command>,
+    /// The live render cells (REQ-SHADOW-042-COMMANDS). `None` renders
+    /// every form verbatim (the dispatcher still serves as before).
+    render_cells: Option<RenderCells>,
+}
+
+/// The live render cells (REQ-SHADOW-042-COMMANDS): the host hands over the
+/// SAME `Arc`s its `ToolContext` holds, so a mid-session `/cd` or `/effort`
+/// flip reaches the very next dispatch — one cell, no mirroring. An absent
+/// cell set (`with_render_cells` never called) renders every form verbatim.
+#[derive(Debug, Clone)]
+pub struct RenderCells {
+    /// The project working directory (live cell).
+    pub project_dir: std::sync::Arc<std::sync::RwLock<std::path::PathBuf>>,
+    /// The session id cell (`None` = the id form renders verbatim).
+    pub session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// The session effort cell (`None` = the effort form renders verbatim).
+    pub effort: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl CommandDispatcher {
@@ -194,6 +211,15 @@ impl CommandDispatcher {
         dispatcher.register("cd", Command::Builtin(Builtin::Cd));
         dispatcher.register("add-dir", Command::Builtin(Builtin::AddDir));
         dispatcher
+    }
+
+    /// Attaches the live render cells (REQ-SHADOW-042-COMMANDS): the host
+    /// passes the SAME `Arc`s its context holds, so the cells stay live — a
+    /// mid-session `/cd` or `/effort` flip reaches the very next dispatch.
+    #[must_use]
+    pub fn with_render_cells(mut self, cells: RenderCells) -> Self {
+        self.render_cells = Some(cells);
+        self
     }
 
     /// Registers a top-level command.
@@ -291,7 +317,35 @@ impl CommandDispatcher {
                 name: name.to_owned(),
             }),
             Some(Command::Builtin(kind)) => self.run_builtin(*kind, args),
-            Some(Command::Markdown(body)) => CommandResult::Output(body.clone()),
+            Some(Command::Markdown(body)) => {
+                // REQ-SHADOW-042-COMMANDS: the body renders through the
+                // protocol single source. Commands carry no skill directory,
+                // so the SKILL_DIR form rides verbatim by contract; the
+                // other three render from the live cells when attached.
+                let rendered = match &self.render_cells {
+                    Some(cells) => {
+                        let project_dir = cells
+                            .project_dir
+                            .read()
+                            .map(|guard| guard.clone())
+                            .unwrap_or_default();
+                        let session_id =
+                            cells.session_id.read().ok().and_then(|guard| guard.clone());
+                        let effort = cells.effort.read().ok().and_then(|guard| guard.clone());
+                        let variables = shadow_protocol::template_render::TemplateVariables {
+                            skill_dir: None,
+                            project_dir: &project_dir,
+                            session_id: session_id.as_deref(),
+                            effort: effort.as_deref(),
+                        };
+                        shadow_protocol::template_render::render_template_variables(
+                            body, &variables,
+                        )
+                    }
+                    None => body.clone(),
+                };
+                CommandResult::Output(rendered)
+            }
             // Contract 226: `prompts/get` is async network I/O the sync
             // dispatcher cannot run — the interactive loop intercepts the
             // line before dispatch (the host-driven built-in routing

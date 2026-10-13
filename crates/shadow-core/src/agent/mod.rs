@@ -1415,6 +1415,12 @@ impl AgentLoop {
         self.provider.set_effort(effort);
         self.context_manager
             .latch_override("effort", effort.as_str());
+        // The Bash-child export face (REQ-SHADOW-042-CORE): the same write
+        // mirrors into the shared context cell, so the very next command
+        // sees the flipped level. Three faces, ONE write function — the
+        // faces cannot drift because they cannot be written apart.
+        self.context
+            .set_effort_level(Some(effort.as_str().to_owned()));
     }
 
     /// The turn id the next `run_turn` will produce.

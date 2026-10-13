@@ -2413,6 +2413,28 @@ pub(crate) fn apply_hooks_for_profile(
     reload_producer: bool,
 ) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
+    // The harvest-chain assembly (REQ-SHADOW-042-CORE/CONFIG): when the
+    // operator opted in AND the session has an id, the session-env root is
+    // created here so the hook's SHADOW_ENV_FILE target always has a home.
+    // Idempotent across the reload re-apply (same session id, same root).
+    if !shadow_config::hooks_session_env_enabled(config) {
+        wired_context.set_session_env_dir(None);
+    } else if let (Some(session_id), Some(home)) = (
+        wired_context.session_id_snapshot(),
+        shadow_protocol::platform::home_dir(),
+    ) {
+        let dir = home.join(".shadow").join("session-env").join(&session_id);
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            let message = format!(
+                "shadow: warning: hooks.session_env could not create {}: {error}; \
+                 the harvest chain stays off",
+                dir.display()
+            );
+            err_out(&message);
+        } else {
+            wired_context.set_session_env_dir(Some(dir));
+        }
+    }
     // The 228 contract retired the config_change REJECTION globally, but the
     // producer exists only in the session faces that run the reload apply
     // (interactive / rpc). A producer-less face would load the section and

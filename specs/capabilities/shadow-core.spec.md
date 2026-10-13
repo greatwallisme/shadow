@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE]
 ---
 
 ## 意图
@@ -9176,3 +9176,47 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 runner 通告队列含 N 条通告
   当 经 AgentLoop 调用排水
   Then 取走全部 N 条且再次排水得空
+
+<!-- 来源: REQ-SHADOW-042-CORE -->
+### Rule: bash-identity-and-harvest — Bash 身份 env 与收割 source
+
+场景: Bash 面身份三键（critical）
+  标签: critical
+  测试:
+    过滤: test_bash_env_session_identity_exported
+    层级: 单元
+  假设 会话上下文有 id 与 effort
+  当 Bash 工具执行 `env` 探针命令
+  那么 stdout 含 SHADOW_SESSION_ID 与 SHADOW_EFFORT 值
+
+场景: 收割链 source 生效
+  测试:
+    过滤: test_bash_sources_session_env_files
+    层级: 单元
+  假设 session_env 开启且会话 env 目录放有一个导出 `PROBE_VAR=ok` 的 .sh
+  当 Bash 执行 `echo $PROBE_VAR`
+  那么 stdout 为 ok
+
+场景: 收割目录缺失静默
+  测试:
+    过滤: test_bash_sources_missing_session_env_dir_silently
+    层级: 单元
+  假设 session_env 开启但会话 env 目录不存在
+  当 Bash 执行普通命令
+  那么 命令正常执行且无告警
+
+场景: 关闭零 source
+  测试:
+    过滤: test_bash_zero_source_when_session_env_off
+    层级: 单元
+  假设 session_env 关闭且目录放有 `PROBE_VAR=off` 的 .sh
+  当 Bash 执行 `echo ${PROBE_VAR:-unset}`
+  那么 stdout 为 unset（文件未被 source）
+
+场景: 退出码语义零扰动
+  测试:
+    过滤: test_bash_identity_env_keeps_exit_semantics
+    层级: 单元
+  假设 Bash 执行 `exit 3`
+  当 收割链开启
+  那么 工具返回退出码 3 语义与未开启一致

@@ -21,3 +21,4 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 mlua = { workspace = true }
 shadow-lua = { path = "../shadow-lua" }
+shadow-protocol = { path = "../shadow-protocol" }

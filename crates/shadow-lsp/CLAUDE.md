@@ -21,6 +21,19 @@ server 请求应答钩子/EOF-崩溃双判据回收）→ `client.rs`（握手�
   经 `env!("CARGO_BIN_EXE_shadow-lsp-mock")` 取路径；脚本面见 bin 文件头注释
 - 细粒度时序用 `tokio::io::duplex` 内存管道（测试扮演 server），进程级行为用真 mock
 
+## 配置变量展开面（REQ-SHADOW-042-LSP）
+
+server 配置的 `command` 各元素与 `env` 各值在 **`Connection::spawn` 之前**经与 MCP 面同一
+展开器（`shadow-protocol::env_expand` 单源）展开：`${VAR}` / `${VAR:-default}`；缺失且无
+默认 → 连接失败并列出全部缺失名，不静默置空。
+
+```toml
+[lsp.servers.rust-analyzer]
+command = ["${HOME}/.cargo/bin/rust-analyzer"]
+[lsp.servers.rust-analyzer.env]
+RUST_LOG = "${RUST_LOGLEVEL:-info}"
+```
+
 ## 验证
 
 ```bash

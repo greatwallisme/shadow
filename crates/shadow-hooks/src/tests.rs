@@ -189,8 +189,8 @@ fn test_stdout_noise_diagnosis_predicate() {
     // A parseable announcement is fine.
     assert!(!announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "{\"decision\":\"blocked\"}\n",
-        parse_announcement_for_test("{\"decision\":\"blocked\"}\n").as_ref(),
+        "{\"decision\":\"blocked\"}",
+        parse_announcement_for_test("{\"decision\":\"blocked\"}").as_ref(),
     ));
     // Non-decision faces' stdout has its own consumer (the `prompt` form) or
     // none — diagnosing them would be noise.
@@ -2377,4 +2377,182 @@ fn test_hook_non_reference_value_unchanged() {
     let err = crate::runner::resolve_secret_value("vault://user/k", None)
         .expect_err("reference intent needs a resolver");
     assert!(err.contains("vault://user/k"), "{err}");
+}
+// REQ-SHADOW-042-HOOKS scenario pins: the session identity export face. The
+// hook command echoes the variable under test; the `Ran` stdout carries the
+// value, so each scenario asserts the exact export (and the absence arms
+// assert the empty stdout — the key was never set, not set empty).
+
+#[tokio::test]
+async fn test_hook_env_session_id_exported() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::SessionStart,
+        HookCommand::Command(shell_argv("echo $SHADOW_SESSION_ID")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        session_id: Some("sess-42".to_owned()),
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::SessionStart, &context, None)
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(stdout.trim(), "sess-42", "the id rides SHADOW_SESSION_ID");
+}
+
+#[tokio::test]
+async fn test_hook_env_effort_conditional() {
+    for (effort, expected) in [(Some("high".to_owned()), "high"), (None, "")] {
+        let mut registry = HookRegistry::new();
+        registry.add(Hook::new(HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("echo $SHADOW_EFFORT")),
+        )));
+        let runner = runner_with_env(registry, BTreeMap::new());
+        let context = HookContext {
+            cwd: std::env::temp_dir(),
+            effort,
+            ..Default::default()
+        };
+        let summary = runner
+            .run(HookEvent::SessionStart, &context, None)
+            .await
+            .expect("dispatches");
+        let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+            panic!("expected a ran execution");
+        };
+        assert_eq!(stdout.trim(), expected, "effort exports only when present");
+    }
+}
+
+#[tokio::test]
+async fn test_hook_env_subagent_marker() {
+    for (subagent, expected) in [(true, "1"), (false, "")] {
+        let mut registry = HookRegistry::new();
+        registry.add(Hook::new(HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("echo $SHADOW_SUBAGENT")),
+        )));
+        let runner = runner_with_env(registry, BTreeMap::new());
+        let context = HookContext {
+            cwd: std::env::temp_dir(),
+            subagent,
+            ..Default::default()
+        };
+        let summary = runner
+            .run(HookEvent::SessionStart, &context, None)
+            .await
+            .expect("dispatches");
+        let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+            panic!("expected a ran execution");
+        };
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "the subagent marker exports by presence"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_hook_env_file_exported_when_session_env_enabled() {
+    let dir = std::env::temp_dir().join("shadow-042-envfile-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("session env dir created");
+    let mut registry = HookRegistry::new();
+    // Two SessionStart hooks: each gets its OWN file slot (the index pairs
+    // the event) — no shared inode race.
+    for cmd in ["echo $SHADOW_ENV_FILE", "echo ${SHADOW_ENV_FILE##*/}"] {
+        registry.add(Hook::new(HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv(cmd)),
+        )));
+    }
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        session_env_dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::SessionStart, &context, None)
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    let exported = std::path::PathBuf::from(stdout.trim());
+    assert_eq!(
+        exported,
+        dir.join("session_start-hook-0.sh"),
+        "hook 0 points at its own slot"
+    );
+    let HookStatus::Ran { stdout, .. } = &summary.executions[1].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(
+        stdout.trim(),
+        "session_start-hook-1.sh",
+        "hook 1 pairs index 1"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_hook_env_file_absent_by_default() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::SessionStart,
+        HookCommand::Command(shell_argv("echo x${SHADOW_ENV_FILE}x")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::SessionStart, &context, None)
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(stdout.trim(), "xx", "no key when the chain is off");
+}
+
+#[tokio::test]
+async fn test_hook_env_payload_mirrors_untouched() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::CwdChanged,
+        HookCommand::Command(shell_argv(
+            "echo \"$SHADOW_EVENT|$SHADOW_OLD_CWD|$SHADOW_NEW_CWD\"",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        old_cwd: Some(std::path::PathBuf::from("/from")),
+        new_cwd: Some(std::path::PathBuf::from("/to")),
+        session_id: Some("sess-7".to_owned()),
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::CwdChanged, &context, None)
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(
+        stdout.trim(),
+        "cwd_changed|/from|/to",
+        "the 013 payload mirrors stay byte-identical alongside the identity face"
+    );
 }

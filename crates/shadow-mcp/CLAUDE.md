@@ -25,6 +25,25 @@
 - `headers` 声明头（remote 形 `[mcp.servers.<n>.headers]` 表，非串值分类报错）经三传输线程化（Http/Sse 结构字段 + `WriteFace::Post` post_json 合并 + SSE GET 流附头 + 重连路径）；vault 引用值**不过本 crate**——解析上移 cli 转换面（per-server 隔离：Err→named stderr 行+跳过），本 crate 零 vault 依赖
 - 目录缓存（186）：声明指纹 = SHA-256 截断（稳定哈希，golden 守卫钉定，MC-9）；`store` 后回收同名异指纹孤儿（MC-10，盘上字节一致时跳过写与扫）；reserved 落地做握手后核对，对比基准=落地集合+定义字节（恒不可落地名不参与对比、同名重定义也判变化），变化=卸载 stale 槽按迟到注册重建（注册表 `unregister_extension` 受限面 + `extension_would_land` 只读判定面，MC-2 + 2026-09-28 复审收严）；家目录解析消费 `shadow_protocol::platform::home_dir()` 单源（MC-8）
 
+## 配置变量展开面（REQ-SHADOW-042-MCP）
+
+server 配置的 stdio `command`/`args`/`env` 各值与 http/sse/ws `url`/`headers` 各值在
+**连接时**经 `shadow-protocol::env_expand` 单源展开（本 crate 不自写展开器）：
+
+- `${VAR}`——取进程环境变量；`${VAR:-default}`——缺失时取默认值（bash 风格语法）；
+- 被引用变量缺失且无默认 → **连接失败**，错误一次性列出全部缺失名（不静默置空）；
+- 展开值不再二次扫描（env 值无法走私第二次展开）；
+- `vault://` 引用不经过本 crate（040 纪律：cli 上移面先行解析，引用值不过 shadow-mcp）。
+
+```toml
+[mcp.servers.context7]
+command = "npx"
+args = ["-y", "@context7/mcp"]
+[mcp.servers.context7.env]
+API_KEY = "${CONTEXT7_API_KEY}"              # 必填：缺失即连接失败并点名
+RUST_LOG = "${MCP_LOGLEVEL:-info}"           # 可选：缺失取默认
+```
+
 ## 验证
 
 ```bash

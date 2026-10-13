@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-mcp"
 tags: [capability]
-satisfies: [REQ-SHADOW-013, REQ-SHADOW-040-MCP]
+satisfies: [REQ-SHADOW-013, REQ-SHADOW-040-MCP, REQ-SHADOW-042-MCP]
 ---
 
 ## 意图
@@ -1350,3 +1350,55 @@ MCP 客户端传输与集成的长寿命行为真相库（M2 手工迁移，由 
   假设 服务器 env 值为普通字符串
   当 spawn
   Then 注入值与配置逐字节相等（输出：回归面零扰动）
+
+<!-- 来源: REQ-SHADOW-042-MCP -->
+### Rule: config-var-expansion — 配置变量展开
+
+场景: env 值展开（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_config_env_expands_variables
+    层级: 单元
+  假设 进程 env 有 PROBE_TOKEN 且 server env 配 `API_KEY=${PROBE_TOKEN}`
+  当 server 配置解析展开
+  那么 env 值为 PROBE_TOKEN 实值
+
+场景: 默认值语法
+  测试:
+    过滤: test_mcp_config_expand_default_syntax
+    层级: 单元
+  假设 进程 env 无 MISSING_VAR 且配置含 `${MISSING_VAR:-fallback}`
+  当 展开执行
+  那么 产物为 fallback 且不报错
+
+场景: 缺失变量收集报错
+  测试:
+    过滤: test_mcp_config_missing_variable_reported
+    层级: 单元
+  假设 配置含 `${ABSENT_VAR_A}` 与 `${ABSENT_VAR_B}` 且两者均无默认值
+  当 展开执行
+  那么 返回错误且错误信息同时含两个变量名
+
+场景: url 与 headers 展开
+  测试:
+    过滤: test_mcp_config_url_headers_expand
+    层级: 单元
+  假设 http server 配置 url 与 headers 值含 `${PROBE_HOST}` 与 `${PROBE_TOKEN}`
+  当 展开执行
+  那么 url 与各 header 值替换为实值
+
+场景: vault 引用出进程前解析
+  测试:
+    过滤: test_resolve_secret_text_single_classification_point
+    层级: 单元
+  假设 vault 库存有目标键且 server env 配 `SECRET=vault://probe/key`
+  当 server spawn 前的解析面执行
+  那么 子进程收到解析值；该值不出现在任何诊断/日志面
+
+场景: 无变量配置直传回归
+  测试:
+    过滤: test_mcp_plain_config_rides_through_untouched
+    层级: 单元
+  假设 server 配置各值均不含 `${` 形式
+  当 展开执行
+  那么 全部值逐字节不变（040 直传语义零扰动）

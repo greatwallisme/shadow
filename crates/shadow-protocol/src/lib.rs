@@ -11,6 +11,7 @@
 //! (`seq` / `ts` / `turn_id`) plus the variant fields. The `type` discriminator
 //! is produced by [`EventKind`] internal tagging (`rename_all = "snake_case"`).
 
+pub mod env_expand;
 pub mod event;
 pub mod gitprobe;
 pub mod hashing;
@@ -22,6 +23,7 @@ pub mod redact;
 pub mod rpc;
 pub mod session;
 pub mod subagent_log;
+pub mod template_render;
 pub mod text;
 pub mod uri;
 

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-lsp"
 tags: [capability]
-satisfies: [REQ-SHADOW-027]
+satisfies: [REQ-SHADOW-027, REQ-SHADOW-042-LSP]
 ---
 
 ## 意图
@@ -1227,3 +1227,23 @@ satisfies: [REQ-SHADOW-027]
   假设 SAMPLE_CONFIG 已含 [lsp] 注释样例段
   当 对照 shadow.toml.example
   那么 两文件逐字节相同（既有守卫测试继续通过）
+
+<!-- 来源: REQ-SHADOW-042-LSP -->
+### Rule: config-var-expansion — 配置变量展开
+
+场景: command 与 env 展开（critical）
+  标签: critical
+  测试:
+    过滤: test_lsp_config_command_env_expand
+    层级: 单元
+  假设 进程 env 有 PROBE_HOME 且 LSP 配置 command 含 `${PROBE_HOME}/bin/ls`、env 含 `RUST_LOG=${PROBE_LOGLEVEL:-info}`
+  当 配置解析展开
+  那么 command 元素替换为实路径，env 值取 PROBE_LOGLEVEL 实值或默认 info
+
+场景: 缺失变量收集报错
+  测试:
+    过滤: test_lsp_config_missing_variable_reported
+    层级: 单元
+  假设 LSP 配置 env 含 `${ABSENT_LSP_VAR}` 且无默认值
+  当 展开执行
+  那么 返回错误且信息含该变量名

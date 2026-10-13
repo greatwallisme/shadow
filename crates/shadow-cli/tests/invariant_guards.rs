@@ -69,7 +69,14 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
                     continue;
                 };
                 let production = source
-                    .split("\n#[cfg(test)]")
+                    // Only the tests MODULE is stripped: a bare
+                    // `#[cfg(test)]` item (the thread_local! scripted-SSH
+                    // seam at tooling/mod.rs) is a PRODUCTION-file shape —
+                    // cutting on every attribute used to drop ~380 live
+                    // lines behind it and false-flagged pub entries called
+                    // only from that region (the 042 harvest-chain guard
+                    // regression that pinned this fix).
+                    .split("\n#[cfg(test)]\nmod tests")
                     .next()
                     .unwrap_or(&source)
                     .to_owned();

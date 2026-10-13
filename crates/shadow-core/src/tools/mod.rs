@@ -652,6 +652,14 @@ impl CwdSlot {
             Err(poisoned) => *poisoned.into_inner() = dir,
         }
     }
+
+    /// Shares the inner cell (REQ-SHADOW-042-COMMANDS): the command
+    /// dispatcher's render face holds the SAME Arc, so a `/cd` flip is live
+    /// there too — sharing the cell, never a snapshot, is the point.
+    #[must_use]
+    pub fn shared(&self) -> Arc<std::sync::RwLock<PathBuf>> {
+        Arc::clone(&self.0)
+    }
 }
 
 /// The session's additional working directories (contract 232): a shared
@@ -907,6 +915,24 @@ pub struct ToolContext {
     /// caller never wired an identity: the task tools answer with a
     /// classified error and the reminder boundary skips silently.
     pub session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// The session effort slot (REQ-SHADOW-042-CORE): the shared cell the
+    /// `/effort` write path mirrors into, so the Bash child export reads the
+    /// CURRENT level at call time — a mid-session flip reaches the very next
+    /// command without a re-wire. Same cell discipline as `session_id`
+    /// (poison-tolerant reads recover, never propagate).
+    pub effort: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// Whether THIS context belongs to a subagent face
+    /// (REQ-SHADOW-042-CORE): mirrored as `SHADOW_SUBAGENT=1` in the Bash
+    /// child; the main loop exports no key at all (presence is the marker).
+    /// Named `_face` to stay clear of the `subagent` runner slot above.
+    pub subagent_face: bool,
+    /// The session harvest-chain root (REQ-SHADOW-042-CORE):
+    /// `~/.shadow/session-env/<session_id>/` when the `[hooks] session_env`
+    /// key is on and a session id exists; `None` = the chain is off (the
+    /// config default) and the Bash child sources nothing. A shared cell —
+    /// the reload re-apply rewrites it mid-session, same discipline as the
+    /// session-id cell.
+    pub session_env_dir: std::sync::Arc<std::sync::RwLock<Option<PathBuf>>>,
     /// The Lua sandbox run-report slot (contract 227): a script tool drops
     /// its per-run wall/CPU/memory/error report here; the orchestrator
     /// drains the slot around every call (before AND after) and rides the
@@ -1081,6 +1107,9 @@ impl ToolContext {
             skill_gate: std::sync::OnceLock::new(),
             project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            subagent_face: false,
+            session_env_dir: std::sync::Arc::new(std::sync::RwLock::new(None)),
             lua_run_report: LuaRunReportSlot::default(),
             ssh_warnings: SshWarningSlot::default(),
         }
@@ -1094,6 +1123,48 @@ impl ToolContext {
         match self.session_id.write() {
             Ok(mut guard) => *guard = session_id,
             Err(poisoned) => *poisoned.into_inner() = session_id,
+        }
+    }
+
+    /// Mirrors the session effort level into the shared cell
+    /// (REQ-SHADOW-042-CORE): the `/effort` write path calls this in the
+    /// SAME function that writes the provider and the latch, so the three
+    /// faces cannot drift.
+    pub fn set_effort_level(&self, effort: Option<String>) {
+        match self.effort.write() {
+            Ok(mut guard) => *guard = effort,
+            Err(poisoned) => *poisoned.into_inner() = effort,
+        }
+    }
+
+    /// The CURRENT effort snapshot for the Bash child export
+    /// (REQ-SHADOW-042-CORE): poison-tolerant, same discipline as the
+    /// session-id snapshot.
+    #[must_use]
+    pub fn effort_snapshot(&self) -> Option<String> {
+        match self.effort.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The harvest-chain root snapshot for the Bash child prefix
+    /// (REQ-SHADOW-042-CORE): poison-tolerant, same discipline as the
+    /// session-id snapshot.
+    #[must_use]
+    pub fn session_env_dir_snapshot(&self) -> Option<PathBuf> {
+        match self.session_env_dir.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Installs the harvest-chain root (REQ-SHADOW-042-CORE): the assembly
+    /// face calls this once per session and the reload re-apply refreshes it.
+    pub fn set_session_env_dir(&self, dir: Option<PathBuf>) {
+        match self.session_env_dir.write() {
+            Ok(mut guard) => *guard = dir,
+            Err(poisoned) => *poisoned.into_inner() = dir,
         }
     }
 

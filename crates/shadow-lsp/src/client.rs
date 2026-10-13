@@ -208,16 +208,21 @@ impl LspClient {
     ///
     /// # Errors
     ///
-    /// Transport on spawn failure, Handshake on a failed/timed-out
+    /// Transport on spawn failure or on a configuration expansion failure
+    /// (a `${VAR}` reference that is unset without a `:-default` —
+    /// REQ-SHADOW-042-LSP: every missing name collected, never a silent
+    /// empty-string substitution), Handshake on a failed/timed-out
     /// `initialize`.
     pub async fn connect_with(
         config: &LspClientConfig,
         install: impl FnOnce(&LspClient),
     ) -> Result<Self, LspError> {
+        let lookup = |name: &str| std::env::var(name).ok();
+        let config = expand_config_variables_with_lookup(config, &lookup)?;
         let conn = Connection::spawn(&config.name, &config.command, &config.env)?;
-        let client = Self::over_connection(conn, config);
+        let client = Self::over_connection(conn, &config);
         install(&client);
-        if let Err(error) = client.initialize(config).await {
+        if let Err(error) = client.initialize(&config).await {
             client.conn.kill_and_reap().await;
             return Err(error);
         }
@@ -759,9 +764,54 @@ fn default_root_uri() -> String {
     shadow_protocol::uri::file_url(&cwd)
 }
 
+/// Expands `${VAR}` / `${VAR:-default}` forms across the LSP transport-facing
+/// config (REQ-SHADOW-042-LSP): every `command` element and `env` value, via
+/// the protocol crate's single expander (REQ-SHADOW-042 grouping clause — this
+/// crate keeps no private copy). Runs before `Connection::spawn`, so a spawn
+/// never sees an unresolved form. A referenced variable that is unset without
+/// a default fails the connect with every missing name collected. The lookup
+/// is injected so tests pin the scenarios without mutating the real process
+/// environment.
+fn expand_config_variables_with_lookup(
+    config: &LspClientConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<LspClientConfig, LspError> {
+    let mut missing = Vec::new();
+    let mut command = config.command.clone();
+    for part in &mut command {
+        *part = shadow_protocol::env_expand::expand_env_vars(part, lookup, &mut missing);
+    }
+    let mut env = Vec::with_capacity(config.env.len());
+    for (key, value) in &config.env {
+        env.push((
+            key.clone(),
+            shadow_protocol::env_expand::expand_env_vars(value, lookup, &mut missing),
+        ));
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Err(LspError::Transport {
+            server: config.name.clone(),
+            message: format!(
+                "configuration references unset environment variables (no default): {}",
+                missing.join(", ")
+            ),
+        });
+    }
+    Ok(LspClientConfig {
+        command,
+        env,
+        ..config.clone()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ForgottenWatermarks, MAX_FORGOTTEN_URIS};
+    use super::{
+        ForgottenWatermarks, LspClientConfig, LspError, MAX_FORGOTTEN_URIS,
+        expand_config_variables_with_lookup,
+    };
 
     #[test]
     fn test_did_open_consumes_watermark_after_send() {
@@ -786,6 +836,41 @@ mod tests {
             .rfind("lock(&self.forgotten).take(uri)")
             .expect("the success-path watermark consumption");
         assert!(notify_at < take_at, "the take follows the send");
+    }
+
+    #[test]
+    fn test_lsp_config_command_env_expand() {
+        let lookup = |name: &str| match name {
+            "PROBE_HOME" => Some("/opt/probe".to_owned()),
+            "PROBE_LOGLEVEL" => Some("debug".to_owned()),
+            _ => None,
+        };
+        let mut config = LspClientConfig::new("probe", vec!["${PROBE_HOME}/bin/serve".to_owned()]);
+        config.env = vec![("RUST_LOG".to_owned(), "${PROBE_LOGLEVEL}".to_owned())];
+        let out = expand_config_variables_with_lookup(&config, &lookup).expect("expands");
+        assert_eq!(out.command[0], "/opt/probe/bin/serve");
+        assert_eq!(out.env[0].1, "debug");
+    }
+
+    #[test]
+    fn test_lsp_config_expand_default_syntax() {
+        let lookup = |_name: &str| None;
+        let mut config = LspClientConfig::new("probe", vec!["serve".to_owned()]);
+        config.env = vec![("RUST_LOG".to_owned(), "${MISSING_VAR:-info}".to_owned())];
+        let out = expand_config_variables_with_lookup(&config, &lookup).expect("default rides");
+        assert_eq!(out.env[0].1, "info");
+    }
+
+    #[test]
+    fn test_lsp_config_missing_variable_reported() {
+        let lookup = |_name: &str| None;
+        let mut config = LspClientConfig::new("probe", vec!["serve".to_owned()]);
+        config.env = vec![("X".to_owned(), "${ABSENT_LSP_VAR}".to_owned())];
+        let error = expand_config_variables_with_lookup(&config, &lookup).expect_err("missing");
+        let LspError::Transport { message, .. } = error else {
+            panic!("expected a transport-class config failure");
+        };
+        assert!(message.contains("ABSENT_LSP_VAR"), "{message}");
     }
 
     #[test]

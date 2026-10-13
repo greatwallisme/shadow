@@ -61,6 +61,16 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 **待定夺**：是否给 footer 提供 break 即时反馈（hit 段变色 / alert 标记）——候选显示增强，
 触及 131/020/176，尚未立项；动手前先走机制对比 + 用户定夺。
 
+## 会话身份与收割链（REQ-SHADOW-042-CORE）
+
+Bash 工具子进程（直连 `sh -c` 面）注入会话身份三键：`SHADOW_SESSION_ID` / `SHADOW_EFFORT`
+（有值时，读共享 cell——`/effort` 翻转即时可见）/ `SHADOW_SUBAGENT=1`（子代理面 Bash，主
+会话不导出该键）。`[hooks] session_env = true` 时每次执行**先按文件名排序 source**
+`~/.shadow/session-env/<会话id>/` 下全部 `.sh`（目录经 `SHADOW_ENV_DIR` 传给子进程，前缀
+内嵌零路径零引号风险；目录/文件缺失静默跳过），关闭时零 source；退出码语义零扰动。
+`!` 直连面（`run_shell_direct`，141）不是工具面，不注入身份。沙箱执行面 v1 不注入
+（边界面隔离，如实行档）。
+
 ## 边界（合约硬约束）
 
 - 不 import TUI/CLI/server 任何类型；对外只暴露类型化事件流与控制命令

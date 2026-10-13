@@ -36,6 +36,26 @@
 - 清单是稳定前缀的一部分——快照纪律 171：会话中期磁盘变更不回灌，下会话生效
 - 不做语义匹配 / 向量检索；激活只由 `paths` 与显式调用决定
 
+## 模板变量面（REQ-SHADOW-042-SKILLS）
+
+SKILL.md 的**正文**与 **allowed-tools 字段**在发现时经 `shadow-protocol::template_render`
+单源渲染（REQ-SHADOW-042 分组条款，本 crate 不自写替换逻辑）：
+
+| 变量 | 渲染为 | 本面行为 |
+| --- | --- | --- |
+| `${SHADOW_SKILL_DIR}` | SKILL.md 所在目录绝对路径 | 渲染（引用捆绑脚本用它，勿再猜 cwd） |
+| `${SHADOW_PROJECT_DIR}` | 项目 cwd | 渲染 |
+| `${SHADOW_SESSION_ID}` | 会话 id | 发现期无会话，**恒保留原文** |
+| `${SHADOW_EFFORT}` | effort 档 | 同上 |
+
+语义：有来源才替换，缺失形式逐字保留（永不置空、不报错）；替换值不再二次扫描。
+未定义的 `${...}` 形式（非上表四名）一律不动。
+
+```markdown
+<!-- SKILL.md 正文示例 -->
+运行 `${SHADOW_SKILL_DIR}/scripts/validate.sh` 校验 `${SHADOW_PROJECT_DIR}/config`。
+```
+
 ## 验证
 
 ```bash

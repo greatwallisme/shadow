@@ -3019,9 +3019,34 @@ pub fn hooks_from_config(config: Option<&Config>) -> Result<Vec<HookEntry>, Stri
     };
     let mut entries = Vec::with_capacity(hooks.len());
     for (event, value) in hooks {
+        // The harvest-chain switch (REQ-SHADOW-042-CONFIG) shares the
+        // `[hooks]` table with the event entries; it is NOT an event and
+        // would fail the event-name validation below — read by
+        // `hooks_session_env_enabled` and skipped here.
+        if event == "session_env" {
+            continue;
+        }
         entries.push(resolve_hook_entry(event, value)?);
     }
     Ok(entries)
+}
+
+/// Whether the hook→Bash harvest chain is on (REQ-SHADOW-042-CONFIG):
+/// `[hooks] session_env = true`. Defaults to false — the chain is an
+/// injection surface (a hook can shape every later Bash child), so the
+/// explicit opt-in is the contract, not a convenience default.
+#[must_use]
+pub fn hooks_session_env_enabled(config: Option<&Config>) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    let Some(hooks) = config.get_table("hooks") else {
+        return false;
+    };
+    match hooks.get("session_env") {
+        Some(toml::Value::Boolean(flag)) => *flag,
+        _ => false,
+    }
 }
 
 /// The v1 hook events with NO producer ANYWHERE (contract 163; the
@@ -3663,6 +3688,56 @@ pub(crate) mod tests {
                 "the legacy pool sits under the home dot-directory: {dir:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_config_hooks_session_env_absent_default_off() {
+        // REQ-SHADOW-042-CONFIG: the harvest chain is an injection surface —
+        // the absent key reads false and the event table keeps parsing.
+        let global = toml::from_str::<Table>(
+            "[hooks]\nsession_env = false\nuser_prompt_submit = { command = \"echo hi\" }\n",
+        )
+        .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads");
+        assert!(!super::hooks_session_env_enabled(Some(&config)));
+        let entries = super::hooks_from_config(Some(&config)).expect("event entries resolve");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn test_config_hooks_session_env_optin() {
+        let global = toml::from_str::<Table>(
+            "[hooks]\nsession_env = true\nuser_prompt_submit = { command = \"echo hi\" }\n",
+        )
+        .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads");
+        assert!(super::hooks_session_env_enabled(Some(&config)));
+        // The switch is NOT an event entry.
+        let entries = super::hooks_from_config(Some(&config)).expect("skips the switch");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn test_config_hooks_session_env_whitelisted() {
+        // The safety-key gate (contract 019) accepts the new key: the same
+        // loader scan every shipped key rides reports no violation for it.
+        let global = toml::from_str::<Table>("[hooks]\nsession_env = true\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads");
+        assert!(super::hooks_session_env_enabled(Some(&config)));
+        assert!(
+            config.violations().is_empty(),
+            "session_env must not name a violation: {:?}",
+            config.violations()
+        );
     }
 
     #[test]

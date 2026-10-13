@@ -95,6 +95,27 @@ struct HookIO<'a> {
     allowed_env_vars: &'a [String],
     spec_env: &'a [(String, String)],
     vault: Option<&'a Arc<dyn VaultResolver>>,
+    /// The hook's own session-env file (REQ-SHADOW-042-HOOKS harvest chain):
+    /// pre-computed at dispatch so the export face stays a mirror. `None`
+    /// when the chain is off or the event is not env-file-eligible.
+    env_file: Option<std::path::PathBuf>,
+}
+
+/// The harvest-chain eligibility (REQ-SHADOW-042-HOOKS): exactly the events
+/// whose hooks legitimately seed the later Bash environment. The per-hook
+/// file name pairs the event with the hook's index among the event's runs —
+/// two SessionStart hooks write distinct files, never race one inode.
+fn session_env_file(
+    context: &HookContext,
+    event: HookEvent,
+    hook_index: usize,
+) -> Option<std::path::PathBuf> {
+    match event {
+        HookEvent::SessionStart | HookEvent::CwdChanged | HookEvent::FileChanged => {}
+        _ => return None,
+    }
+    let dir = context.session_env_dir.as_ref()?;
+    Some(dir.join(format!("{}-hook-{}.sh", event.as_str(), hook_index)))
 }
 
 /// The decision a hook run produces for the operation.
@@ -541,10 +562,10 @@ impl HookRunner {
             decision: HookDecision::Continue,
             rewakes: Rewakes::new(),
         };
-        for hook in hooks {
+        for (hook_index, hook) in hooks.into_iter().enumerate() {
             let execution = match hook.spec.mode {
                 HookMode::Async => {
-                    self.dispatch_async(hook, event, context, None);
+                    self.dispatch_async(hook, event, context, None, hook_index);
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::AsyncRewake => {
@@ -560,10 +581,11 @@ impl HookRunner {
                         event,
                         context,
                         Some(Arc::clone(&summary.rewakes.records)),
+                        hook_index,
                     );
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
-                HookMode::Sync => match self.run_sync(hook, event, context).await {
+                HookMode::Sync => match self.run_sync(hook, event, context, hook_index).await {
                     Ok(execution) => {
                         // Contract 229 review fix (multi-hook aggregation):
                         // decide THIS hook into a neutral carrier, then merge
@@ -605,6 +627,7 @@ impl HookRunner {
         hook: &Hook,
         event: HookEvent,
         context: &HookContext,
+        hook_index: usize,
     ) -> Result<HookExecution, HookError> {
         hook.mark_run();
         let spec = &hook.spec;
@@ -620,6 +643,7 @@ impl HookRunner {
                     allowed_env_vars: &spec.allowed_env_vars,
                     spec_env: &spec.env,
                     vault: self.vault.as_ref(),
+                    env_file: session_env_file(context, event, hook_index),
                 },
                 spec.timeout,
                 self.agent_runner.as_deref(),
@@ -649,7 +673,13 @@ impl HookRunner {
     /// not block by contract 013.
     /// Snapshots the dispatch inputs into the background task's owned
     /// envelope: the spawn moves the task, the dispatcher keeps none of it.
-    fn background_task(&self, hook: &Hook, event: HookEvent, context: &HookContext) -> AsyncTask {
+    fn background_task(
+        &self,
+        hook: &Hook,
+        event: HookEvent,
+        context: &HookContext,
+        hook_index: usize,
+    ) -> AsyncTask {
         AsyncTask {
             hook_event: event,
             tool_name: context.tool_name.clone(),
@@ -667,6 +697,10 @@ impl HookRunner {
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
             agent_runner: self.agent_runner.clone(),
+            session_id: context.session_id.clone(),
+            effort: context.effort.clone(),
+            subagent: context.subagent,
+            env_file: session_env_file(context, event, hook_index),
         }
     }
 
@@ -676,9 +710,10 @@ impl HookRunner {
         event: HookEvent,
         context: &HookContext,
         rewake_sink: Option<Arc<Mutex<Vec<RewakeRecord>>>>,
+        hook_index: usize,
     ) {
         hook.mark_run();
-        let task = self.background_task(hook, event, context);
+        let task = self.background_task(hook, event, context, hook_index);
         let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
         let in_flight = Arc::clone(&self.in_flight);
@@ -1291,6 +1326,11 @@ async fn run_process(
             }
         }
     }
+    // The session identity face (REQ-SHADOW-042-HOOKS): the constant marker
+    // set that lets a hook tie its work to this session. `SHADOW_SUBAGENT`
+    // and `SHADOW_ENV_FILE` export by PRESENCE — the main session and the
+    // harvest-off chain export no key at all, never an empty one.
+    export_identity_face(&mut command, context, &io);
     // The env whitelist: only the listed variables from the parent process.
     for name in io.allowed_env_vars {
         if let Some(value) = io.env.get(name) {
@@ -1447,6 +1487,25 @@ const fn operational_env_seeds() -> &'static [&'static str; 3] {
     &OPERATIONAL_ENV_SEEDS
 }
 
+/// Exports the session identity face (REQ-SHADOW-042-HOOKS): the constant
+/// marker set that lets a hook tie its work to this session. `SHADOW_SUBAGENT`
+/// and `SHADOW_ENV_FILE` export by PRESENCE — the main session and the
+/// harvest-off chain export no key at all, never an empty one.
+fn export_identity_face(command: &mut Command, context: &HookContext, io: &HookIO<'_>) {
+    if let Some(session_id) = &context.session_id {
+        command.env("SHADOW_SESSION_ID", session_id);
+    }
+    if let Some(effort) = &context.effort {
+        command.env("SHADOW_EFFORT", effort);
+    }
+    if context.subagent {
+        command.env("SHADOW_SUBAGENT", "1");
+    }
+    if let Some(env_file) = &io.env_file {
+        command.env("SHADOW_ENV_FILE", env_file);
+    }
+}
+
 /// Kills the process tree rooted at `pgid` (group kill on unix, taskkill /T
 /// on windows). Shared by the timeout guard and any manual tree kill.
 fn kill_process_tree(pgid: u32) {
@@ -1511,6 +1570,10 @@ struct AsyncTask {
     timeout: std::time::Duration,
     command_kind: HookCommand,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
+    session_id: Option<String>,
+    effort: Option<String>,
+    subagent: bool,
+    env_file: Option<PathBuf>,
 }
 
 impl AsyncTask {
@@ -1536,6 +1599,10 @@ impl AsyncTask {
             new_cwd: self.new_cwd.clone(),
             added_dir: self.added_dir.clone(),
             dirs: self.dirs.clone(),
+            session_id: self.session_id.clone(),
+            effort: self.effort.clone(),
+            subagent: self.subagent,
+            session_env_dir: None,
         };
         let (exit_code, stdout, stderr) = run_command_kind(
             &self.command_kind,
@@ -1546,6 +1613,7 @@ impl AsyncTask {
                 allowed_env_vars: &self.allowed_env_vars,
                 spec_env: &self.env_spec,
                 vault: self.vault.as_ref(),
+                env_file: self.env_file.clone(),
             },
             self.timeout,
             self.agent_runner.as_deref(),

@@ -4067,6 +4067,16 @@ async fn event_loop(
     // functional gate, remains the boot one.
     let command_profile = model.startup_profile;
     let mut dispatcher = dispatcher_for_profile(command_profile);
+    // REQ-SHADOW-042-COMMANDS: the dispatcher renders markdown bodies
+    // through the protocol single source against the LIVE shared cells —
+    // the same Arcs the tool context holds, so a mid-session `/cd` or
+    // `/effort` flip reaches the very next dispatch without a re-wire.
+    let host = agent.tool_context();
+    dispatcher = dispatcher.with_render_cells(shadow_commands::RenderCells {
+        project_dir: host.cwd.shared(),
+        session_id: std::sync::Arc::clone(&host.session_id),
+        effort: std::sync::Arc::clone(&host.effort),
+    });
     let mut sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(

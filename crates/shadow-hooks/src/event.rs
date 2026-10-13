@@ -320,6 +320,23 @@ pub struct HookContext {
     /// The full additional-directory set after the join (contract 232
     /// `dir_added` payload; empty on every other event).
     pub dirs: Vec<String>,
+    /// The session identity (REQ-SHADOW-042-HOOKS): mirrored to the hook
+    /// child as `SHADOW_SESSION_ID` — the constant face that lets a hook
+    /// tie its work to this session (session-scoped files, log correlation).
+    /// `None` on hosts that run without a session id.
+    pub session_id: Option<String>,
+    /// The session effort level (REQ-SHADOW-042-HOOKS): mirrored as
+    /// `SHADOW_EFFORT` only when present (a session without an effort level
+    /// exports no key, not an empty one).
+    pub effort: Option<String>,
+    /// Whether THIS hook dispatch belongs to a subagent face
+    /// (REQ-SHADOW-042-HOOKS): `true` mirrors `SHADOW_SUBAGENT=1`; the main
+    /// session exports no key at all (presence is the marker).
+    pub subagent: bool,
+    /// The session env directory root (REQ-SHADOW-042-HOOKS harvest chain):
+    /// when set, eligible events export `SHADOW_ENV_FILE` pointing at this
+    /// hook's own file under it. `None` = the chain is off (config default).
+    pub session_env_dir: Option<std::path::PathBuf>,
 }
 
 /// Which decision levers an event offers to its hooks (contract 079

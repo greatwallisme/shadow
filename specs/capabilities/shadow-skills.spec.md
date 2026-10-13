@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-skills"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-SKILL]
+satisfies: [REQ-SHADOW-012-SKILL, REQ-SHADOW-042-SKILLS]
 ---
 
 ## 意图
@@ -144,3 +144,39 @@ SKILL.md 发现与门控的长寿命行为真相库（M2 手工迁移，由 001-
   当 检查模型面
   那么 `model_invocable` 为假且 `user_invocable` 保持真（仅 `/skill-name`
   显式调用可触发）
+
+<!-- 来源: REQ-SHADOW-042-SKILLS -->
+### Rule: variable-rendering — 模板变量渲染
+
+场景: 正文两变量替换（critical）
+  标签: critical
+  测试:
+    过滤: test_skill_body_renders_shadow_variables
+    层级: 单元
+  假设 一份 SKILL.md 正文含 `${SHADOW_SKILL_DIR}` 与 `${SHADOW_PROJECT_DIR}`
+  当 skill 加载渲染
+  那么 正文含 SKILL.md 所在目录与项目 cwd 的绝对路径
+
+场景: allowed-tools 字段渲染
+  测试:
+    过滤: test_skill_allowed_tools_renders_variables
+    层级: 单元
+  假设 一份 SKILL.md 的 allowed-tools 值含 `${SHADOW_PROJECT_DIR}`
+  当 skill 加载渲染
+  那么 allowed-tools 解析值含项目 cwd
+
+场景: 未定义形参保留原文
+  测试:
+    过滤: test_skill_body_undefined_variable_kept_verbatim
+    层级: 单元
+  假设 一份 SKILL.md 正文含 `${UNDEFINED_VAR_X}`
+  当 skill 加载渲染
+  那么 正文中 `${UNDEFINED_VAR_X}` 逐字保留
+
+场景: 变量缺失于无 skill 目录通道不替换
+  测试:
+    过滤: test_skill_render_session_forms_ride_verbatim
+    层级: 单元
+  假设 渲染上下文未提供 skill 目录来源（非 SKILL.md 加载路径）
+  当 正文含 `${SHADOW_SKILL_DIR}`
+  那么 该形参保留原文

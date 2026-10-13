@@ -3214,7 +3214,14 @@ impl Tool for BashTool {
                     })?;
                 (outcome.output, outcome.success)
             } else {
-                let collected = Box::pin(local_shell(&input, &spawn_cwd, per_call_timeout)).await?;
+                let identity = BashIdentity {
+                    session_id: ctx.session_id_snapshot(),
+                    effort: ctx.effort_snapshot(),
+                    subagent: ctx.subagent_face,
+                    env_dir: ctx.session_env_dir_snapshot(),
+                };
+                let collected =
+                    Box::pin(local_shell(&input, &spawn_cwd, per_call_timeout, &identity)).await?;
                 (collected.output, collected.success)
             };
             // REQ-SHADOW-036: strip the sentinel and read the shell's final
@@ -3259,11 +3266,39 @@ impl Tool for BashTool {
 /// tool's run deadline as its bound (contract 127): a natural end keeps its
 /// real exit code and `success` even when the cap latched; a deadline abort
 /// returns the bounded partial output with `success=false`.
+/// The Bash child identity bundle (REQ-SHADOW-042-CORE): read at call time
+/// from the shared [`crate::tools::ToolContext`] cells, so a mid-session
+/// effort flip reaches the very next command. `env_dir` is the harvest-chain
+/// root (`None` = the chain is off and the child sources nothing).
+#[derive(Debug, Default, Clone)]
+struct BashIdentity {
+    session_id: Option<String>,
+    effort: Option<String>,
+    subagent: bool,
+    env_dir: Option<PathBuf>,
+}
+
+/// The harvest-chain prefix (REQ-SHADOW-042-CORE): sourced ONCE per command
+/// before the user command, glob-sorted (`$SHADOW_ENV_DIR`/*.sh in shell
+/// glob order), each file skipped when absent — a missing directory or a
+/// stale entry is silence, never an error. The directory rides the
+/// `SHADOW_ENV_DIR` env value, so the prefix embeds no path and no quoting
+/// hazard exists. The `; ` tail keeps the user command's exit code
+/// authoritative.
+fn harvest_prefix(enabled: bool) -> String {
+    if enabled {
+        "if [ -n \"${SHADOW_ENV_DIR:-}\" ]; then for f in \"$SHADOW_ENV_DIR\"/*.sh; do [ -f \"$f\" ] && . \"$f\"; done; fi; ".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 async fn local_shell(
     command: &str,
     cwd: &Path,
     run_timeout: std::time::Duration,
+    identity: &BashIdentity,
 ) -> Result<ChildOutput, ToolError> {
     // The drain deadline is anchored BEFORE the spawn (contract 133): the
     // reap reserve must also cover spawn latency, or an outer wrapper with
@@ -3271,7 +3306,24 @@ async fn local_shell(
     // the graceful path — the spawn-latency race the 133 regression pins.
     let deadline = drain_deadline(run_timeout);
     let mut command_builder = tokio::process::Command::new("sh");
-    command_builder.arg("-c").arg(command).current_dir(cwd);
+    // The identity export face (REQ-SHADOW-042-CORE): the constant marker
+    // set rides the child env. `SHADOW_SUBAGENT` exports by PRESENCE — the
+    // main loop exports no key at all, never an empty one.
+    if let Some(session_id) = &identity.session_id {
+        command_builder.env("SHADOW_SESSION_ID", session_id);
+    }
+    if let Some(effort) = &identity.effort {
+        command_builder.env("SHADOW_EFFORT", effort);
+    }
+    if identity.subagent {
+        command_builder.env("SHADOW_SUBAGENT", "1");
+    }
+    let mut full_command = harvest_prefix(identity.env_dir.is_some());
+    full_command.push_str(command);
+    if let Some(dir) = &identity.env_dir {
+        command_builder.env("SHADOW_ENV_DIR", dir);
+    }
+    command_builder.arg("-c").arg(full_command).current_dir(cwd);
     // Contract 205: the strip is a free function so the sandbox executors
     // (shadow-sandbox `run_with_timeout`) route through the SAME single
     // strip — a per-face env_remove leaks through the face it missed.
@@ -3353,6 +3405,7 @@ async fn local_shell(
     _command: &str,
     _cwd: &Path,
     _run_timeout: std::time::Duration,
+    _identity: &BashIdentity,
 ) -> Result<ChildOutput, ToolError> {
     Err(ToolError::Execution {
         tool: "bash".to_owned(),
@@ -3378,7 +3431,10 @@ pub async fn run_shell_direct(
     cwd: &Path,
     run_timeout: std::time::Duration,
 ) -> Result<ChildOutput, ToolError> {
-    local_shell(command, cwd, run_timeout).await
+    // The `!` direct-exec face is NOT the bash tool (contract 141): user
+    // explicit input is the authorization, and the identity export belongs
+    // to the tool face — a blank bundle here keeps the two faces distinct.
+    local_shell(command, cwd, run_timeout, &BashIdentity::default()).await
 }
 
 /// The unsupported-shell diagnostic, when the running platform has no POSIX
@@ -4153,6 +4209,117 @@ pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn 
 
 #[cfg(test)]
 mod tests {
+    // REQ-SHADOW-042-CORE scenario pins: the Bash child identity export and
+    // the harvest chain. Direct `local_shell` calls (the same face the tool
+    // dispatches through) with the identity bundle hand-built.
+
+    fn bash_identity(
+        session_id: Option<&str>,
+        effort: Option<&str>,
+        env_dir: Option<PathBuf>,
+    ) -> BashIdentity {
+        BashIdentity {
+            session_id: session_id.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            subagent: false,
+            env_dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bash_env_session_identity_exported() {
+        let identity = bash_identity(Some("sess-9"), Some("high"), None);
+        let out = local_shell(
+            "echo \"$SHADOW_SESSION_ID:$SHADOW_EFFORT\"",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(5),
+            &identity,
+        )
+        .await
+        .expect("runs");
+        assert!(out.output.contains("sess-9:high"), "{}", out.output);
+        assert!(out.success);
+    }
+
+    #[tokio::test]
+    async fn test_bash_sources_session_env_files() {
+        let dir = std::env::temp_dir().join("shadow-042-core-harvest");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("harvest root");
+        std::fs::write(dir.join("10-first.sh"), "export PROBE_VAR=ok\n").expect("seed");
+        let identity = bash_identity(Some("s"), None, Some(dir.clone()));
+        let out = local_shell(
+            "echo $PROBE_VAR",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(5),
+            &identity,
+        )
+        .await
+        .expect("runs");
+        assert!(out.output.contains("ok"), "{}", out.output);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_bash_sources_missing_session_env_dir_silently() {
+        let identity = bash_identity(
+            None,
+            None,
+            Some(std::env::temp_dir().join("shadow-042-absent-root")),
+        );
+        let out = local_shell(
+            "echo plain",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(5),
+            &identity,
+        )
+        .await
+        .expect("runs");
+        assert!(out.output.contains("plain"), "{}", out.output);
+        assert!(
+            out.success,
+            "a missing harvest root is silence, not failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_zero_source_when_session_env_off() {
+        let dir = std::env::temp_dir().join("shadow-042-core-off");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("root exists but chain off");
+        std::fs::write(dir.join("10-off.sh"), "export PROBE_VAR=leaked\n").expect("seed");
+        let identity = bash_identity(None, None, None);
+        let out = local_shell(
+            "echo ${PROBE_VAR:-unset}",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(5),
+            &identity,
+        )
+        .await
+        .expect("runs");
+        assert!(out.output.contains("unset"), "{}", out.output);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_bash_identity_env_keeps_exit_semantics() {
+        let identity = bash_identity(Some("s"), Some("low"), None);
+        let out = local_shell(
+            "exit 3",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(5),
+            &identity,
+        )
+        .await
+        .expect("runs");
+        assert_eq!(
+            out.exit_code,
+            Some(3),
+            "the user command's code is authoritative"
+        );
+        assert!(!out.success);
+    }
+
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -4268,7 +4435,6 @@ mod tests {
         );
     }
 
-    use super::BashTool;
     use super::RemoteExecSession;
     use super::RemoteToolOutcome;
     use super::SCRIPTED_DIAL_COUNT;
@@ -4281,6 +4447,7 @@ mod tests {
     use super::local_shell;
     use super::map_exec_outcome;
     use super::map_session_error;
+    use super::{BashIdentity, BashTool};
     use crate::tools::Tool as _;
     use futures::FutureExt as _;
 
@@ -4424,6 +4591,7 @@ mod tests {
             "yes 122stream-tk",
             &dir,
             std::time::Duration::from_millis(500),
+            &BashIdentity::default(),
         )
         .await
         .expect("local shell runs");
@@ -4482,6 +4650,7 @@ mod tests {
             "awk 'BEGIN{for(i=0;i<100000;i++)print \"line \" i}'",
             &dir,
             std::time::Duration::from_secs(10),
+            &BashIdentity::default(),
         )
         .await
         .expect("local shell runs");
@@ -4515,6 +4684,7 @@ mod tests {
             "yes 127stream-tk",
             &dir,
             std::time::Duration::from_millis(500),
+            &BashIdentity::default(),
         )
         .await
         .expect("local shell runs");

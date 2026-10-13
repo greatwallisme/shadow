@@ -12,6 +12,14 @@
 - 序列化输出中安全键值替换 `<redacted>`（清单单源 `shadow-protocol`）
 - 配置 schema 受 shadow-034 契约冻结：v1 后只能走版本化变更
 
+## 会话收割链键（REQ-SHADOW-042-CONFIG）
+
+`[hooks]` 表新增 `session_env`（布尔，**默认 false**）：开启后 hooks 面导出
+`SHADOW_ENV_FILE`、Bash 面开启 session-env 收割（shadow-core/CLAUDE.md 的收割链节）。
+该键是**显式 opt-in**——收割链是注入面（钩子可塑形后续全部 Bash 子进程环境），默认关是
+合约不是便利默认；键进入既有安全键白名单扫描。`hooks_from_config` 解析时跳过该键
+（它不是事件名），读取面 = `hooks_session_env_enabled`。
+
 ## 验证
 
 ```bash

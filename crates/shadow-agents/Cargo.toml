@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 shadow-frontmatter = { path = "../shadow-frontmatter" }
+shadow-protocol = { path = "../shadow-protocol" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

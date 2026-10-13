@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-commands"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-CMD]
+satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS]
 ---
 
 ## 意图
@@ -172,3 +172,31 @@ satisfies: [REQ-SHADOW-012-CMD]
   假设 shadow-cli 生产源码的字面读点全集（`is_enabled` 家族，测试段剔除）
   当 与 `WIRED_FLAGS` 台账对比
   那么 双向集合相等：漏登记的读者与无读者的台账都变红
+
+<!-- 来源: REQ-SHADOW-042-COMMANDS -->
+### Rule: variable-rendering — 模板变量渲染
+
+场景: 正文四变量替换（critical）
+  标签: critical
+  测试:
+    过滤: test_command_body_renders_identity_variables
+    层级: 单元
+  假设 一份 command 正文含全部四个 SHADOW_ 变量且会话有 id 与 effort
+  当 command 加载渲染
+  那么 正文含项目 cwd、会话 id、effort 档值（skill 目录形式保留原文）
+
+场景: effort 无值留原文
+  测试:
+    过滤: test_command_body_missing_effort_keeps_form
+    层级: 单元
+  假设 会话 effort 未设置
+  当 command 正文含 `${SHADOW_EFFORT}`
+  那么 该形参保留原文
+
+场景: 正文未定义形参保留原文
+  测试:
+    过滤: test_command_body_undefined_form_kept_verbatim
+    层级: 单元
+  假设 command 正文含 `${NOT_A_SHADOW_VAR}`
+  当 command 加载渲染
+  那么 该形参逐字保留

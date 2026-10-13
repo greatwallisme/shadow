@@ -196,3 +196,34 @@ timeout_ms = 8000
   `specs/shadow-079-m2-hooks-decision-semantics.spec.md`（决策）、
   `specs/shadow-184-hooks-robustness-observability.spec.md`（可观测）、
   `specs/shadow-229-hooks-event-faces-continuation.spec.md`（事件面与续跑）
+
+## 会话身份与收割链 env（REQ-SHADOW-042-HOOKS）
+
+`command` / `prompt` 钩子子进程在既有 `SHADOW_*` 事件载荷镜像之外，额外导出**会话身份三键**：
+
+| 环境变量 | 条件 | 值 |
+| --- | --- | --- |
+| `SHADOW_SESSION_ID` | 恒定 | 当前会话 id（钩子落会话专属文件/日志关联） |
+| `SHADOW_EFFORT` | effort 有值时 | 当前 effort 档（`/effort` 翻转后即时可见） |
+| `SHADOW_SUBAGENT` | 子代理面 spawn 的钩子 | 恒为 `1`；主会话**不导出该键**（按存在性判断） |
+
+### 收割链（`[hooks] session_env = true` 时）
+
+`shadow.toml` 开启 `session_env` 后，`session_start` / `cwd_changed` / `file_changed` 三类
+事件的钩子额外拿到 `SHADOW_ENV_FILE`——指向该钩子专属的环境文件
+`~/.shadow/session-env/<会话id>/<事件>-hook-<序号>.sh`（目录已建好，多钩子各拿各文件不竞争）。
+钩子往该文件写 `export KEY=value`，**之后每次 Bash 工具执行会先按文件名排序 source 全部
+这些文件**（目录缺失静默跳过）——这就是「钩子设置后续 shell 环境」的官方通道。
+
+```bash
+# [hooks] 段示例
+[hooks]
+session_env = true          # 默认 false；显式开启收割链
+
+[hooks.session_start]
+command = 'echo "export SHADOW_PROXY=http://127.0.0.1:7890" >> "$SHADOW_ENV_FILE"'
+```
+
+安全语义：`SHADOW_ENV_FILE` 导出本身**按存在性**——`session_env` 关闭（默认）时钩子拿不到
+该键；身份三键与既有载荷镜像同属钩子载荷面（有意不脱敏，与 stdin JSON 同内容）。
+
