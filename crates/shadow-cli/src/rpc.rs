@@ -397,13 +397,27 @@ pub async fn run(
     // Agents audit AG-3: the final registry is known here (see
     // report_agent_tool_warnings; interactive defers to its landing arm).
     crate::run::report_agent_tool_warnings(&custom_specs, &registry);
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass — the params bundle carries them into the loop
+    // atomically with the face (this entry previously staged on silent
+    // defaults; batch-6 #6).
+    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
-        Arc::clone(&provider),
-        Arc::clone(&registry),
-        &Arc::new(context),
-        boundary,
-        custom_specs,
-        agents,
+        shadow_core::subagent::TunedAssemblyParams {
+            provider: Arc::clone(&provider),
+            registry: Arc::clone(&registry),
+            context: &Arc::new(context),
+            boundary,
+            custom_specs,
+            agents,
+            collapse,
+        },
     );
     // The minimum-window gate rides the shared funnel (shadow-144 revision
     // 2026-09-26 review fix F1): rpc previously assembled with no floor

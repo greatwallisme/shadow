@@ -700,13 +700,20 @@ async fn build_agent(
     } else {
         mcp_background.agent_specs.clone_from(&custom_specs);
     }
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly) — the
+    // params bundle carries them into the loop atomically with the face.
+    let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
-        Arc::clone(&provider),
-        Arc::clone(&registry),
-        &context,
-        boundary,
-        custom_specs,
-        agents,
+        shadow_core::subagent::TunedAssemblyParams {
+            provider: Arc::clone(&provider),
+            registry: Arc::clone(&registry),
+            context: &context,
+            boundary,
+            custom_specs,
+            agents,
+            collapse,
+        },
     );
     // The minimum-window gate rides the shared funnel (shadow-144 revision
     // 2026-09-26 review fix F1): below the floor the auto-compaction
@@ -739,10 +746,6 @@ async fn build_agent(
             config.as_ref(),
             effective_profile,
         )?;
-    // Contract 200: the resolved `[compaction]` collapse settings ride the
-    // SAME assembly pass (invalid keys fail the session build loudly).
-    let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
-    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
     // Contract 186: the wiring arm's prompt rebuild composes over THIS
     // snapshot (the exact strings the freeze just used) — only the tool
     // listing moves when the background MCP lands.

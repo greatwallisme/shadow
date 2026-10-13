@@ -113,9 +113,12 @@ impl AgentHarness {
     /// resizes BOTH the context manager and the installed auto-compaction
     /// driver, the output ceiling rides every outgoing request, the opt-in
     /// whole-turn timeout arms when present, AND the boundary set travels
-    /// into the subagent runtime so every child loop inherits it. Without
-    /// this constructor a session runs on the capability defaults — exactly
-    /// like the CLI without config.
+    /// into the subagent runtime so every child loop inherits it. The
+    /// resolved `[compaction]` collapse settings ride the SAME constructor
+    /// (`collapse`, resolved via [`shadow_config::collapse_settings_from_config`])
+    /// — there is no post-assembly setter left to forget (SDK surface v5,
+    /// 2026-10-13 batch-6 #6). Without this constructor a session runs on
+    /// the capability defaults — exactly like the CLI without config.
     /// # Panics
     ///
     /// Panics when the resolved limits sit at or below the minimum supported
@@ -132,6 +135,7 @@ impl AgentHarness {
         registry: Arc<ToolRegistry>,
         context: &Arc<ToolContext>,
         limits: shadow_config::SessionLimits,
+        collapse: shadow_config::CollapseSettings,
     ) -> Self {
         // Minimum supported window (shadow-144 revision 2026-09-26): the
         // same floor the CLI funnel (`apply_session_limits`) enforces — an
@@ -143,23 +147,26 @@ impl AgentHarness {
         )
         .expect("session limits at or below the supported minimum window: every turn would auto-compact");
         let (agent, context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
-            provider,
-            registry,
-            context,
-            shadow_core::subagent::ChildBoundary {
-                context_window: Some(limits.context_window),
-                max_output_tokens: limits.max_output_tokens,
-                // Contract 208: the child's whole-run clock comes from the
-                // dedicated `[agent] subagent_turn_timeout_secs` key, not
-                // the parent turn's budget.
-                turn_timeout: limits.subagent_turn_timeout,
+            shadow_core::subagent::TunedAssemblyParams {
+                provider,
+                registry,
+                context,
+                boundary: shadow_core::subagent::ChildBoundary {
+                    context_window: Some(limits.context_window),
+                    max_output_tokens: limits.max_output_tokens,
+                    // Contract 208: the child's whole-run clock comes from the
+                    // dedicated `[agent] subagent_turn_timeout_secs` key, not
+                    // the parent turn's budget.
+                    turn_timeout: limits.subagent_turn_timeout,
+                },
+                custom_specs: Vec::new(),
+                // The SDK harness builds with no config layers: the default
+                // settings face IS the documented default — the same constants
+                // the resolver's None-config path returns, single-sourced as
+                // the struct's `Default` (review fix 188-F7).
+                agents: shadow_config::AgentSettings::default(),
+                collapse,
             },
-            Vec::new(),
-            // The SDK harness builds with no config layers: the default
-            // settings face IS the documented default — the same constants
-            // the resolver's None-config path returns, single-sourced as
-            // the struct's `Default` (review fix 188-F7).
-            shadow_config::AgentSettings::default(),
         );
         // Parent-side parity with the CLI assembly (shadow-147): the same
         // application glue runs AFTER wiring so the resolved window reaches
@@ -611,6 +618,7 @@ mod tests {
                 subagent_turn_timeout: None,
                 accepts_images: false,
             },
+            shadow_config::CollapseSettings::default(),
         );
         assert_eq!(harness.agent.context_window(), 500_000);
         assert_eq!(harness.agent.compaction_window(), Some(500_000));
@@ -618,6 +626,43 @@ mod tests {
         assert_eq!(
             harness.agent.turn_timeout(),
             Some(std::time::Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn test_sdk_harness_carries_collapse() {
+        // SDK v5 (batch-6 #6): the resolved `[compaction]` collapse settings
+        // ride the constructor alongside the session limits — a pre-fix
+        // harness staged collapse on silent defaults because configuration
+        // was a separate post-assembly setter the SDK never exposed.
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let harness = AgentHarness::new_with_limits(
+            provider,
+            registry,
+            &context,
+            shadow_config::SessionLimits {
+                context_window: 128_000,
+                max_output_tokens: None,
+                turn_timeout: None,
+                subagent_turn_timeout: None,
+                accepts_images: false,
+            },
+            shadow_config::CollapseSettings {
+                collapse_model: Some("collapse-model-sdk".to_owned()),
+                collapse_stage_tokens: Some(123_456),
+            },
+        );
+        assert_eq!(
+            harness.agent.collapse_settings(),
+            (Some("collapse-model-sdk"), Some(123_456)),
+            "the resolved collapse settings reach the loop through the constructor"
         );
     }
 
@@ -669,6 +714,7 @@ mod tests {
                 subagent_turn_timeout: None,
                 accepts_images: false,
             },
+            shadow_config::CollapseSettings::default(),
         );
         let prompt = harness.system_prompt().expect("baseline composed");
         assert!(prompt.contains("# Shadow"), "baseline survives the rebuild");

@@ -584,6 +584,14 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 运行 `shadow doctor`
   那么 输出反映 `mode="never"`（与 run 一致）
 
+场景: collapse 配置入口装配一致
+  测试:
+    过滤: test_collapse_settings_ride_every_entry_assembly
+    层级: 守卫
+  假设 run/interactive/rpc/serve 四入口共用 tuned 装配单源
+  当 扫描各入口装配路径
+  那么 每面均经 collapse_settings_from_config 解析入束且退役 setter 零残留
+
 <!-- 来源: shadow-048-m1r4-cli-modes -->
 ### Rule: rpc-cancel-interrupts — rpc cancel 可打断
 

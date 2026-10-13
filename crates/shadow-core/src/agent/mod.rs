@@ -831,26 +831,32 @@ impl AgentLoop {
         self
     }
 
-    /// Installs the context-collapse face (contract 200): turn-boundary
-    /// staging, the request-view projection and the overflow drain. Only
-    /// the main loop's assembly calls this — a subagent child loop never
-    /// stages (the scope rule is contract-pinned).
+    /// Installs the context-collapse face (contract 200) WITH its resolved
+    /// configuration as one atomic face: turn-boundary staging, the
+    /// request-view projection and the overflow drain, plus the
+    /// `[compaction]` `collapse_model` / `collapse_stage_tokens` overrides
+    /// (`None` fields keep the in-core derived defaults). Only the main
+    /// loop's assembly calls this — a subagent child loop never stages (the
+    /// scope rule is contract-pinned). Enable and configure are ONE call:
+    /// the former split pair (`with_collapse_enabled` here,
+    /// `set_collapse_config` per entry) is what let the rpc/serve/SDK
+    /// entries stage on silent defaults (2026-10-13 batch-6 #6).
     #[must_use]
-    pub fn with_collapse_enabled(mut self) -> Self {
+    pub fn with_collapse(mut self, settings: shadow_config::CollapseSettings) -> Self {
         self.collapse_enabled = true;
+        self.collapse_model = settings.collapse_model;
+        self.collapse_stage_tokens = settings.collapse_stage_tokens;
         self
     }
 
-    /// Applies the resolved `[compaction]` settings (contract 200): the
-    /// CLI assembly calls this once with the config-resolved values; `None`
-    /// fields keep the in-core defaults.
-    pub fn set_collapse_config(
-        &mut self,
-        collapse_model: Option<String>,
-        collapse_stage_tokens: Option<u64>,
-    ) {
-        self.collapse_model = collapse_model;
-        self.collapse_stage_tokens = collapse_stage_tokens;
+    /// The collapse settings this loop stages with, as
+    /// `(model override, staging threshold)` — `None` entries ride the
+    /// derived defaults. The assembly-level tests read this face to prove
+    /// the resolved `[compaction]` settings reached the loop (the CLI
+    /// entry-point guards pin the source text instead).
+    #[must_use]
+    pub fn collapse_settings(&self) -> (Option<&str>, Option<u64>) {
+        (self.collapse_model.as_deref(), self.collapse_stage_tokens)
     }
 
     /// Installs a clock (deterministic tests).
@@ -17793,14 +17799,16 @@ mod tests {
         let provider = Arc::new(StagingProbeProvider::new());
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let mut loop_ = AgentLoop::new(
+        let loop_ = AgentLoop::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
             registry,
             context,
         )
         .with_clock(clock)
-        .with_collapse_enabled();
-        loop_.set_collapse_config(None, Some(1));
+        .with_collapse(shadow_config::CollapseSettings {
+            collapse_model: None,
+            collapse_stage_tokens: Some(1),
+        });
         (loop_, provider)
     }
 
@@ -18271,7 +18279,9 @@ mod tests {
             context,
         )
         .with_clock(Arc::new(SystemClock));
-        loop_.set_collapse_config(None, Some(1));
+        // No `with_collapse` at all: the configured-but-disabled half-state
+        // is unrepresentable since the atomic face landed (batch-6 #6), so
+        // the disabled-face assertion needs no configuration step.
         stage_seed_conversation(&mut loop_);
         loop_.collapse_stage_at_boundary().await;
         assert_eq!(provider.calls(), 0, "no staging behind a disabled face");
@@ -18291,7 +18301,11 @@ mod tests {
             vec!["deepseek-v4-flash"],
             "the default is the main model"
         );
-        loop_.set_collapse_config(Some("collapse-model-x".to_owned()), Some(1));
+        // The mid-test override writes the fields directly: assembly-time
+        // configuration goes through the atomic `with_collapse` face, and
+        // reconfiguring a live loop is not a production operation.
+        loop_.collapse_model = Some("collapse-model-x".to_owned());
+        loop_.collapse_stage_tokens = Some(1);
         // 2026-09-25 review revision AG-4: a repeated boundary no longer
         // re-stages the already-staged span, so the override assertion
         // stages a FRESH span — the store is cleared to present the same
@@ -18357,7 +18371,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, registry, context)
             .with_clock(Arc::new(SystemClock))
-            .with_collapse_enabled();
+            .with_collapse(shadow_config::CollapseSettings::default());
         loop_
             .messages
             .push(ChatMessage::text("assistant", "old work ".repeat(400)));

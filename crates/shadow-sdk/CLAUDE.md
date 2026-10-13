@@ -49,7 +49,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   沙箱路由由嵌入方经 `ToolContext::with_sandbox` 附加（默认 `local_direct` 等价于不挂）
 - SDK pub 类型表面受 shadow-034 冻结且已落地：`Surface::Sdk` v1 基线 + v2
   （`handle_rpc`/套件签名，SD-2/SD-4）+ v3（client 面：批按元素出料/Drop/string id
-  关联，2026-09-28 复审）入 `shipped_changelog`；结构守卫=本 crate
+  关联，2026-09-28 复审）+ v4（`exit_background_harvest`/`harvest_background_faces`
+  收割面）+ v5（`new_with_limits` 增 collapse 配置参，2026-10-13）入
+  `shipped_changelog`；结构守卫=本 crate
   `tests/sdk_surface.rs`（pub 项改名/移除/签名改即红——签名经 fn 指针与
   签名包装断言，2026-09-28 复审 F-5），wire 守卫=conformance 套件；
   任何 pub 面变更必须同改 `tests/sdk_surface.rs` 并登记 034 台账

@@ -4,7 +4,7 @@
 //! their full `type_name` path, functions by path references AND signatures
 //! — so a rename, removal, module move or SIGNATURE change breaks this guard,
 //! and the `Surface::Sdk` ledger must carry the v1 frozen baseline plus the
-//! v2/v3 registered changes. A pub-surface change without a matching ledger
+//! v2/v3/v4/v5 registered changes. A pub-surface change without a matching ledger
 //! entry is a silent contract violation by construction (the honest scope:
 //! renames, removals, moves and signature changes are caught mechanically;
 //! additions are covered by the review discipline that pairs every surface
@@ -102,7 +102,17 @@ mod signature_pins {
             Arc<ToolRegistry>,
             &Arc<ToolContext>,
         ) -> AgentHarness;
+        // The v5-registered face: `new_with_limits` carries the resolved
+        // `[compaction]` collapse settings as its fifth parameter.
+        type NewWithLimitsFace = fn(
+            Arc<dyn shadow_provider::Provider>,
+            Arc<ToolRegistry>,
+            &Arc<ToolContext>,
+            shadow_config::SessionLimits,
+            shadow_config::CollapseSettings,
+        ) -> AgentHarness;
         let _: NewFace = AgentHarness::new;
+        let _: NewWithLimitsFace = AgentHarness::new_with_limits;
         let _: fn(AgentLoop) -> AgentHarness = AgentHarness::from_assembled;
         let _: fn(&mut AgentHarness) -> Vec<shadow_protocol::Event> =
             AgentHarness::harvest_background_faces;
@@ -238,9 +248,9 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         ledger.latest_version(shadow_contract::Surface::Sdk),
-        4,
-        "the ledger carries v2 (handle_rpc/conformance), v3 (client faces) and v4 (exit background harvest): \
-         {sdk_versions:?}"
+        5,
+        "the ledger carries v2 (handle_rpc/conformance), v3 (client faces), v4 (exit background harvest) \
+         and v5 (new_with_limits collapse parameter): {sdk_versions:?}"
     );
 }
 

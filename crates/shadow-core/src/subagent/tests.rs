@@ -2238,14 +2238,15 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
     .with_lsp_edit_hook(hook)
     .with_approval(Arc::new(EdgeProbeGate));
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let (_agent, wired) = super::wire_runtime_capabilities_tuned(
+    let (_agent, wired) = super::wire_runtime_capabilities_tuned(super::TunedAssemblyParams {
         provider,
-        Arc::new(ToolRegistry::new()),
-        &Arc::new(parent),
-        ChildBoundary::default(),
-        Vec::new(),
-        shadow_config::AgentSettings::default(),
-    );
+        registry: Arc::new(ToolRegistry::new()),
+        context: &Arc::new(parent),
+        boundary: ChildBoundary::default(),
+        custom_specs: Vec::new(),
+        agents: shadow_config::AgentSettings::default(),
+        collapse: shadow_config::CollapseSettings::default(),
+    });
     let runner = wired
         .subagent
         .as_ref()
@@ -7428,5 +7429,35 @@ async fn test_child_prefix_carries_additional_layer() {
     assert!(
         context.project_context() == "FROZEN-MAIN",
         "the frozen snapshot is never rewritten"
+    );
+}
+
+/// Batch-6 #6: the resolved `[compaction]` collapse settings reach the
+/// assembled loop through the ONE assembly point — before the params
+/// bundle, configuration was a separate post-assembly setter that the
+/// rpc/serve/SDK entries never called (silent defaults there).
+#[test]
+fn test_tuned_assembly_carries_collapse_settings() {
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let context = Arc::new(ToolContext::new(
+        std::env::temp_dir().join("shadow-tuned-collapse"),
+        std::env::temp_dir(),
+    ));
+    let (agent, _wired) = super::wire_runtime_capabilities_tuned(super::TunedAssemblyParams {
+        provider,
+        registry: Arc::new(ToolRegistry::new()),
+        context: &context,
+        boundary: ChildBoundary::default(),
+        custom_specs: Vec::new(),
+        agents: shadow_config::AgentSettings::default(),
+        collapse: shadow_config::CollapseSettings {
+            collapse_model: Some("collapse-model-tuned".to_owned()),
+            collapse_stage_tokens: Some(123_456),
+        },
+    });
+    assert_eq!(
+        agent.collapse_settings(),
+        (Some("collapse-model-tuned"), Some(123_456)),
+        "the bundled collapse settings reach the loop atomically with the face"
     );
 }

@@ -6964,6 +6964,14 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 构造 span 摘要请求
   那么 模型分别取配置值与主模型单源注入，且全库无硬编码模型名字面量
 
+场景: 装配束原子携带 collapse 配置
+  测试:
+    过滤: test_tuned_assembly_carries_collapse_settings
+    层级: 单元
+  假设 tuned 装配束的 collapse 字段为非默认 CollapseSettings
+  当 经 wire_runtime_capabilities_tuned 装配主 loop
+  那么 loop 的 collapse 配置与束一致（enable 与 config 原子安装，无事后 setter）
+
 场景: span 摘要连败局部熔断
   测试:
     过滤: test_span_summary_failure_local_breaker

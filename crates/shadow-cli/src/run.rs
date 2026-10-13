@@ -4315,13 +4315,23 @@ pub async fn run(
     // entry defers this check to its MCP landing arm (see
     // report_agent_tool_warnings).
     report_agent_tool_warnings(&custom_specs, &registry);
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly) — the
+    // params bundle carries them into the loop atomically with the face.
+    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => return fail(json, &e, 2),
+    };
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
-        Arc::clone(&provider),
-        registry,
-        &Arc::new(context),
-        child_boundary_from(&limits),
-        custom_specs,
-        agents,
+        shadow_core::subagent::TunedAssemblyParams {
+            provider: Arc::clone(&provider),
+            registry,
+            context: &Arc::new(context),
+            boundary: child_boundary_from(&limits),
+            custom_specs,
+            agents,
+            collapse,
+        },
     );
     if let Some((slot, _)) = &debug_pair {
         crate::fill_debug_slot(slot, agent.debug_trace_tx());
@@ -4356,13 +4366,6 @@ pub async fn run(
             Ok(triple) => triple,
             Err(e) => return fail(json, &e, 2),
         };
-    // Contract 200: the resolved `[compaction]` collapse settings ride the
-    // SAME assembly pass (invalid keys fail the session build loudly).
-    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
-        Ok(settings) => settings,
-        Err(e) => return fail(json, &e, 2),
-    };
-    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
     // The recaller forks the assembled session (provider, registry, prompt
     // prefix); `None` when memory is disabled — no store, no observer. The
     // settings ride the SAME resolution the assembly made (one pass, no

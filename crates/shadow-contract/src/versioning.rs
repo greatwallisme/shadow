@@ -282,6 +282,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "sdk: additive face only — no data migration",
     )
     .expect("shipped sdk v4 migration registers");
+    // The v4→v5 SDK surface change (2026-10-13 batch-6 #6):
+    // `AgentHarness::new_with_limits` takes the resolved `[compaction]`
+    // collapse settings as a fifth parameter — they ride the constructor
+    // the way the session limits already did, so no SDK session can stage
+    // collapse on silent defaults. Signature-shape only — no data
+    // migration.
+    log.register(
+        BreakingChange {
+            version: 5,
+            surface: Surface::Sdk,
+            description: "new_with_limits gains a collapse-settings parameter: the resolved compaction collapse configuration rides the constructor alongside the session limits".to_owned(),
+        },
+        "sdk: signature change only — embedders pass the resolved collapse settings (or defaults); no data migration",
+    )
+    .expect("shipped sdk v5 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

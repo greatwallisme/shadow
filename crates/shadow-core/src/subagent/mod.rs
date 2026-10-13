@@ -2398,14 +2398,63 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
     boundary: ChildBoundary,
     custom_specs: Vec<SubagentSpec>,
 ) -> (AgentLoop, Arc<ToolContext>) {
-    wire_runtime_capabilities_tuned(
-        provider,
-        registry,
-        context,
-        boundary,
-        custom_specs,
-        shadow_config::AgentSettings::default(),
-    )
+    let mut params = TunedAssemblyParams::new(provider, registry, context);
+    params.boundary = boundary;
+    params.custom_specs = custom_specs;
+    wire_runtime_capabilities_tuned(params)
+}
+
+/// The assembly inputs of [`wire_runtime_capabilities_tuned`] bundled as
+/// one struct (2026-10-13 batch-6 #6): every later-arriving assembly face
+/// lands as a FIELD here — the five production entries (run / interactive /
+/// rpc / serve / SDK) then pick it up by recompiling, never by remembering
+/// another post-assembly setter. The collapse settings ride this bundle
+/// atomically with the face install: the former split (enable inside the
+/// assembly, configure at each entry) is what left the rpc/serve/SDK faces
+/// staging on silent defaults.
+#[derive(Debug)]
+pub struct TunedAssemblyParams<'a> {
+    /// The provider the loop streams on.
+    pub provider: Arc<dyn Provider>,
+    /// The FINAL tool registry, post extension wiring.
+    pub registry: Arc<ToolRegistry>,
+    /// The shared tool context (borrowed; the assembly clones the Arc).
+    pub context: &'a Arc<ToolContext>,
+    /// The resource ceilings every child loop inherits (shadow-148).
+    pub boundary: ChildBoundary,
+    /// Custom agent specs appended after the built-in default (contract
+    /// 164); the caller pre-filters through [`merge_agent_specs`] (the
+    /// single collision point), so these carry no built-in name.
+    pub custom_specs: Vec<SubagentSpec>,
+    /// The resolved `[agent]` settings (contract 188): the concurrency gate
+    /// and depth ceiling.
+    pub agents: shadow_config::AgentSettings,
+    /// The resolved `[compaction]` collapse settings (contract 200):
+    /// installed atomically with the collapse face — see
+    /// [`AgentLoop::with_collapse`].
+    pub collapse: shadow_config::CollapseSettings,
+}
+
+impl<'a> TunedAssemblyParams<'a> {
+    /// Bundles the three required handles; every configuration face starts
+    /// at its resolver default and the caller overrides the fields its
+    /// assembly resolved.
+    #[must_use]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        context: &'a Arc<ToolContext>,
+    ) -> Self {
+        Self {
+            provider,
+            registry,
+            context,
+            boundary: ChildBoundary::default(),
+            custom_specs: Vec::new(),
+            agents: shadow_config::AgentSettings::default(),
+            collapse: shadow_config::CollapseSettings::default(),
+        }
+    }
 }
 
 /// [`wire_runtime_capabilities_with_boundary_and_specs`] with the resolved
@@ -2416,13 +2465,17 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
 /// `OnceLock` is still empty — wiring runs once, before any spawn).
 #[must_use]
 pub fn wire_runtime_capabilities_tuned(
-    provider: Arc<dyn Provider>,
-    registry: Arc<ToolRegistry>,
-    context: &Arc<ToolContext>,
-    boundary: ChildBoundary,
-    custom_specs: Vec<SubagentSpec>,
-    agents: shadow_config::AgentSettings,
+    params: TunedAssemblyParams<'_>,
 ) -> (AgentLoop, Arc<ToolContext>) {
+    let TunedAssemblyParams {
+        provider,
+        registry,
+        context,
+        boundary,
+        custom_specs,
+        agents,
+        collapse,
+    } = params;
     // 2026-09-25 review revision AG-1: the runner's base context is a FULL
     // COPY of the parent context, not a hand-picked whitelist. The former
     // six-field whitelist silently stranded every later-inherited face —
@@ -2470,11 +2523,12 @@ pub fn wire_runtime_capabilities_tuned(
             None,
         )
         // The MAIN loop's assembly installs the reactive overflow-recovery
-        // arm (contract 198) and the context-collapse face (contract 200);
-        // the child spawn site builds bare loops without either — the scope
-        // rule is assembly-expressed, not a runtime check.
+        // arm (contract 198) and the context-collapse face (contract 200)
+        // WITH its resolved settings in one atomic call; the child spawn
+        // site builds bare loops without either — the scope rule is
+        // assembly-expressed, not a runtime check.
         .with_reactive_recovery()
-        .with_collapse_enabled();
+        .with_collapse(collapse);
     // Cancel propagation (contract 188): the loop's flag now exists in the
     // wired context; hand the SAME flag to the runtime so an interrupt
     // flips it for both the tool layer (contract 153) and the in-flight /

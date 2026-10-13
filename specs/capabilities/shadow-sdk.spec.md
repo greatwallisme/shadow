@@ -30,6 +30,14 @@ satisfies: [REQ-SHADOW-017-SDK]
   当 发出 `cancel`
   那么 回合停止且事件流含中断标记
 
+场景: new_with_limits 装配携带 collapse 配置
+  测试:
+    过滤: test_sdk_harness_carries_collapse
+    层级: 单元
+  假设 embedder 传入解析后的 SessionLimits 与 CollapseSettings
+  当 经 new_with_limits 构造 harness
+  那么 内层 loop 的 collapse 配置与传入值一致（构造参单源，无事后 setter）
+
 <!-- 来源: shadow-022-sdk -->
 ### Rule: out-of-process — 进程外
 

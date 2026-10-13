@@ -995,6 +995,10 @@ fn guard_runtime_capabilities_single_shared_point() {
         helper.contains("with_compactor("),
         "the assembly attaches the compaction driver"
     );
+    assert!(
+        helper.contains("with_collapse(collapse)"),
+        "the assembly installs the collapse face WITH the bundled settings (batch-6 #6)"
+    );
     let run = cli_source("run.rs");
     assert!(
         !run.contains("pub(crate) fn wire_runtime_capabilities"),
@@ -1079,6 +1083,25 @@ fn test_build_agent_wires_compactor() {
             && rpc.contains("shadow_core::subagent::wire_runtime_capabilities"),
         "the compactor reaches all three modes via the core assembly"
     );
+}
+
+/// Batch-6 #6 guard: every production entry resolves `[compaction]`
+/// collapse settings into the ONE assembly bundle — before the params
+/// struct, rpc/serve never called the per-entry setter and staged on
+/// silent defaults.
+#[test]
+fn test_collapse_settings_ride_every_entry_assembly() {
+    for face in ["run.rs", "interactive.rs", "rpc.rs", "serve.rs"] {
+        let source = cli_source(face);
+        assert!(
+            source.contains("collapse_settings_from_config"),
+            "{face} must resolve `[compaction]` collapse settings into the assembly bundle"
+        );
+        assert!(
+            !source.contains("set_collapse_config"),
+            "{face} must not resurrect the retired post-assembly setter"
+        );
+    }
 }
 
 /// Contract 110 selector: the resumed-session path derives the summary path
