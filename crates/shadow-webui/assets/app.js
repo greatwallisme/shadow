@@ -28,6 +28,15 @@
   var turnRunning = false;
   var stopPending = false;
   var pendingApproval = null;
+  // Running tool cards keyed by call_id (webui WU-1, HLD §5): the
+  // tool_call frame opens a card, the matching tool_result frame settles
+  // it in place. Entries whose card node already left the transcript (the
+  // MAX_NODES trim) are dropped at the next settle attempt through the
+  // isConnected guard — the map never outlives the visible history it
+  // points into. The call_id comes from an untrusted wire frame (the
+  // WU-5 discipline), so the map is prototype-free: a "__proto__" key
+  // must never reach the prototype chain.
+  var toolCards = Object.create(null);
 
   // The send/stop button is ONE element with four states —
   // idle (Send), running (Stop), stopping (Stop… disabled), disconnected
@@ -74,6 +83,14 @@
     }
     var dialog = document.createElement("div");
     dialog.className = "qdialog";
+    // Dialog semantics (webui NU-2/NU-7): announced as a modal dialog,
+    // focus enters the first option on open and Tab cycles inside it,
+    // and Escape is Decline — the same frame the Decline button sends,
+    // so the parked question resolves immediately instead of hovering
+    // until the turn ends.
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "Assistant question");
     questions.forEach(function (q, qIndex) {
       var block = document.createElement("div");
       block.className = "qquestion";
@@ -189,6 +206,33 @@
       }
       appendEvent("user", "declined the questions");
       closeQuestionDialog();
+    });
+
+    // Focus management and the keyboard faces (webui NU-2): the dialog
+    // opens with focus on its first option, Tab / Shift+Tab cycle inside
+    // it, and Escape routes to the Decline button — one code path, so the
+    // disconnected-notice behavior matches the click exactly.
+    var focusables = dialog.querySelectorAll("input, button");
+    if (focusables.length) {
+      focusables[0].focus();
+    }
+    dialog.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        decline.click();
+      } else if (ev.key === "Tab") {
+        var at = Array.prototype.indexOf.call(focusables, document.activeElement);
+        if (at < 0) {
+          focusables[0].focus();
+        } else if (!ev.shiftKey && at === focusables.length - 1) {
+          focusables[0].focus();
+        } else if (ev.shiftKey && at === 0) {
+          focusables[focusables.length - 1].focus();
+        } else {
+          return;
+        }
+        ev.preventDefault();
+      }
     });
   }
 
@@ -373,6 +417,174 @@
     currentAssistant = null;
   }
 
+  // Inline result text shows this many lines; the rest folds into a
+  // details block so a long tool output cannot flood the transcript.
+  var TOOL_RESULT_PREVIEW_LINES = 10;
+  // Argument payloads get the same flood discipline as results — capped
+  // in the DATA, not just CSS: a Write-style call can carry a whole file
+  // body, and only the first chunk is worth DOM bytes.
+  var TOOL_ARGS_PREVIEW_CHARS = 2000;
+
+  // The tool card face (webui WU-1, HLD §5): one card per tool
+  // invocation. tool_call opens it — tool name, the arguments summary,
+  // a running badge — and the matching tool_result settles it in place:
+  // the ok / failed badge with the execution duration when the wire
+  // carried one, plus the result body (inline text previewed with the
+  // overflow folded, a spilled result as its file:// path, an image
+  // result as its media-type line). AskUserQuestion keeps the dedicated
+  // dialog arm; the dialog IS that tool's card.
+  function openToolCard(callId, toolName, toolArguments) {
+    // One card per call_id: a duplicate tool_call frame (a protocol
+    // violation, but a wire-observable one) must not orphan the first
+    // card as an eternal "running" badge — the live card stays the
+    // settle target.
+    if (hasLiveToolCard(callId)) {
+      return;
+    }
+    closeAssistantBlock();
+    var card = document.createElement("div");
+    card.className = "tool-card running";
+    var head = document.createElement("div");
+    head.className = "tool-card-head";
+    var name = document.createElement("span");
+    name.className = "tool-card-name";
+    name.textContent = toolName;
+    var status = document.createElement("span");
+    status.className = "tool-card-status";
+    status.textContent = "running";
+    head.appendChild(name);
+    head.appendChild(status);
+    card.appendChild(head);
+    if (toolArguments !== undefined && toolArguments !== null) {
+      var argsText = JSON.stringify(toolArguments, null, 2);
+      if (argsText.length > TOOL_ARGS_PREVIEW_CHARS) {
+        argsText = argsText.slice(0, TOOL_ARGS_PREVIEW_CHARS) +
+          "\n... (arguments truncated)";
+      }
+      var pre = document.createElement("pre");
+      pre.className = "tool-card-args";
+      pre.textContent = argsText;
+      card.appendChild(pre);
+    }
+    var result = document.createElement("div");
+    result.className = "tool-card-result";
+    card.appendChild(result);
+    transcript.appendChild(card);
+    trimTranscript();
+    transcript.scrollTop = transcript.scrollHeight;
+    if (callId) {
+      toolCards[callId] = { root: card, status: status, result: result };
+    }
+    // A card without a call_id can never be settled by one: it stays
+    // honestly "running" until the turn-end sweep — a protocol violation
+    // made visible, never a silently dropped frame.
+  }
+
+  // True when callId maps to a card still sitting in the transcript —
+  // the one liveness notion shared by the result arm, the started arm
+  // and the duplicate-frame guard.
+  function hasLiveToolCard(callId) {
+    var entry = callId ? toolCards[callId] : null;
+    return Boolean(entry && entry.root.isConnected);
+  }
+
+  // The turn-end sweep: every card still "running" settles to
+  // "interrupted" — the outcome is unknown (its result frame never
+  // arrived and history is not replayed on reconnect), but the badge
+  // must not outlive the turn it belonged to. Deliberately NOT fired on
+  // disconnect: the turn may still be live server-side, and a reconnect
+  // keeps receiving the real result frames into the surviving cards.
+  function sweepRunningToolCards() {
+    Object.keys(toolCards).forEach(function (callId) {
+      var entry = toolCards[callId];
+      delete toolCards[callId];
+      if (entry.root.isConnected) {
+        entry.status.textContent = "interrupted";
+        entry.status.className = "tool-card-status interrupted";
+        entry.root.className = "tool-card";
+      }
+    });
+  }
+
+  // The ok / failed badge text with the wall-clock duration (wire
+  // contract 219). 850 → "850ms"; 1200 → "1.2s" (one decimal at most).
+  function formatToolDuration(ms) {
+    if (ms < 1000) {
+      return ms + "ms";
+    }
+    return (Math.round(ms / 100) / 10) + "s";
+  }
+
+  function appendToolResultLine(holder, text) {
+    var line = document.createElement("div");
+    line.className = "tool-card-line";
+    line.textContent = text;
+    holder.appendChild(line);
+  }
+
+  // The result body's three wire forms (EventKind::ToolResult.reference):
+  // an inline string previews head-only with the overflow folded, the
+  // spilled object shows its file:// path (the bytes live on the server
+  // host — the browser cannot read them), and the image object shows its
+  // media type. No reference: no rows.
+  function renderToolResult(holder, reference) {
+    if (typeof reference === "string") {
+      var lines = reference.split("\n");
+      // A trailing newline is the common shape of command output, not an
+      // extra line: drop one trailing empty before counting, or the fold
+      // would advertise a line that does not exist.
+      if (lines.length > 1 && lines[lines.length - 1] === "") {
+        lines.pop();
+      }
+      var pre = document.createElement("pre");
+      pre.className = "tool-card-output";
+      pre.textContent = lines.slice(0, TOOL_RESULT_PREVIEW_LINES).join("\n");
+      holder.appendChild(pre);
+      if (lines.length > TOOL_RESULT_PREVIEW_LINES) {
+        var more = document.createElement("details");
+        var summary = document.createElement("summary");
+        summary.textContent = "... " + (lines.length - TOOL_RESULT_PREVIEW_LINES) + " more lines";
+        var rest = document.createElement("pre");
+        rest.className = "tool-card-output";
+        rest.textContent = lines.slice(TOOL_RESULT_PREVIEW_LINES).join("\n");
+        more.appendChild(summary);
+        more.appendChild(rest);
+        holder.appendChild(more);
+      }
+    } else if (reference && reference.type === "image") {
+      appendToolResultLine(holder, "[image " + (reference.media_type || "image") + "]");
+    } else if (reference && reference.path) {
+      appendToolResultLine(holder, "result spilled to " + reference.path);
+    }
+  }
+
+  // Settles the card one call_id maps to. False means "no live card":
+  // the frame's caller falls back to the plain transcript line — either
+  // the call never opened a card (reconnect into a running turn replays
+  // no history) or the card was already trimmed away with the transcript
+  // cap, in which case the stale map entry dies here too.
+  function settleToolCard(callId, kind) {
+    if (!hasLiveToolCard(callId)) {
+      // A stale entry (trimmed card) still dies here — the map must not
+      // outlive the transcript it points into.
+      if (callId) {
+        delete toolCards[callId];
+      }
+      return false;
+    }
+    var entry = toolCards[callId];
+    delete toolCards[callId];
+    var ok = kind.ok !== false;
+    var duration = typeof kind.duration_ms === "number"
+      ? " · " + formatToolDuration(kind.duration_ms)
+      : "";
+    entry.status.textContent = (ok ? "ok" : "failed") + duration;
+    entry.status.className = "tool-card-status " + (ok ? "ok" : "failed");
+    entry.root.className = "tool-card";
+    renderToolResult(entry.result, kind.reference);
+    return true;
+  }
+
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
   loadProfileMarker();
@@ -434,6 +646,10 @@
         stopPending = false;
         renderSendButton();
         expireApprovalCards();
+        // The tool-card counterpart of the approval sweep: a card still
+        // "running" at the turn boundary missed its result frame — settle
+        // it to the honest interrupted state instead of an eternal badge.
+        sweepRunningToolCards();
         // The turn boundary closes the current assistant block: the next
         // turn's text_delta opens a fresh node instead of merging into this
         // turn's text (third-party review 2026-10-07, webui NU-1 —
@@ -458,6 +674,19 @@
         // zero dedicated downstream frames.
         openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
         appendEvent("info", "the assistant is asking you a question");
+      } else if (event.type === "tool_call") {
+        // Every other tool opens its card (webui WU-1): name, arguments
+        // summary, running badge — the result frame settles it in place.
+        openToolCard(kind.call_id || "", kind.tool_name || "tool", kind.arguments);
+      } else if (event.type === "tool_call_started") {
+        // The execution-start face (wire contract 219). A live card
+        // already shows the running state, so the frame is consumed by
+        // it; without a card (a reconnect into a running turn replays no
+        // history) it keeps the unlisted-type fallback line.
+        if (!hasLiveToolCard(kind.call_id)) {
+          appendEvent("info", "[" + event.seq + "] " + event.type);
+          closeAssistantBlock();
+        }
       } else if (event.type === "tool_result" && questionDialog &&
                  kind.call_id === questionDialog.callId) {
         // The question this dialog serves has its result (another tab may
@@ -465,13 +694,17 @@
         // (revision, 2026-09-11 review fix).
         closeQuestionDialog();
       } else if (event.type === "tool_result") {
-        // The tool result face. One line for the tool and
-        // its ok state; a structured notice (the bash cwd-reset face, wire
-        // v29) renders as its own line INSIDE the notice guard — no
-        // notice, no row, never a silent raw-frame fallback.
-        appendEvent(kind.ok === false ? "error" : "info",
-                    "[" + event.seq + "] " + (kind.tool_name || "tool") +
-                    (kind.ok === false ? " failed" : " ok"));
+        // The tool result face. A live card for the call_id settles in
+        // place (webui WU-1); with no card the frame reports as before —
+        // one line for the tool and its ok state. A structured notice
+        // (the bash cwd-reset face, wire v29) renders as its own line
+        // INSIDE the notice guard — no notice, no row, never a silent
+        // raw-frame fallback.
+        if (!settleToolCard(kind.call_id, kind)) {
+          appendEvent(kind.ok === false ? "error" : "info",
+                      "[" + event.seq + "] " + (kind.tool_name || "tool") +
+                      (kind.ok === false ? " failed" : " ok"));
+        }
         if (kind.notice && kind.notice.kind === "cwd_reset") {
           appendEvent("info", "Shell cwd was reset to " + (kind.notice.dir || ""));
         }
@@ -510,6 +743,16 @@
       // disconnect fallback denied the parked ask, and a stale entry must
       // never block a live ask's card after the reconnect.
       expireApprovalCards();
+      // The question dialog rides the same face (webui NU-2): its answer
+      // needs a live socket, so a dialog left open across a disconnect
+      // can only submit into a dead one. The authoritative pending state
+      // re-renders from the reconnect's session_state — a still-parked
+      // ask re-opens; one the turn-death fallback already declined does
+      // not.
+      if (questionDialog) {
+        closeQuestionDialog();
+        appendEvent("notice", "question dialog closed (connection lost)");
+      }
       renderSendButton();
       setTimeout(connect, reconnectDelayMs);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);

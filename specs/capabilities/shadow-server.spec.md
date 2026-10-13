@@ -373,6 +373,25 @@ serve/WS/WebUI/审计的长寿命行为真相库（M2 手工迁移，由 001-034
   当 检查发送按钮两态实现
   那么 turn_started 后按钮呈停止态且点击发送 cancel 帧、turn_completed 后归位发送态
 
+<!-- [修订 2026-10-14 批6-NU-8] 静态资源响应透传资产自带 Cache-Control（策略单源在
+     shadow-webui）：index no-cache、版本化子资源 immutable 长缓存；实机冒烟实证
+     响应头与 ?v= 引用（2026-10-14）。 -->
+场景: 静态资源响应携带资产缓存策略
+  测试:
+    过滤: test_asset_response_carries_cache_control_from_the_asset
+    层级: 单元
+  假设 装配内嵌资产集
+  当 构造 index 与 app.js 的资产响应
+  那么 响应头 Cache-Control 分别为 no-cache 与 immutable 长 缓存且 Content-Type 面不变
+
+场景: 版本化子资源 URL 按裸路径解析
+  测试:
+    过滤: test_webui_versioned_asset_url_resolves_by_bare_path
+    层级: 集成
+  假设 serve 已启动且 index 引用带 v 查询参数的子资源
+  当 请求该版本化 URL
+  那么 以 200 与脚本内容类型返回且缓存策略为 immutable 长 缓存（查询参数不参与解析）
+
 场景: WebUI 审批对话框资产守卫
   测试:
     过滤: test_app_js_permission_dialog_sends_approval_frame

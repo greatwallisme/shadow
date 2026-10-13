@@ -10,13 +10,13 @@
   <header>
     <h1>shadow</h1>
     <span id="profile-marker" class="profile minimal" hidden>minimal</span>
-    <span id="conn-state" class="state disconnected">disconnected</span>
+    <span id="conn-state" class="state disconnected" role="status">disconnected</span>
   </header>
   <main>
     <section id="transcript" aria-live="polite"></section>
     <form id="composer">
       <div id="attachments" aria-label="pending image attachments"></div>
-      <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus>
+      <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus aria-label="Message">
       <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
       <button type="button" id="attach">Attach</button>
       <button type="submit">Send</button>

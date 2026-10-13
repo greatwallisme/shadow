@@ -6,6 +6,7 @@
 //! artifact serves the UI. [`WebAssets`] serves each file with its MIME
 //! type and reports missing files as errors instead of crashing.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// One embedded asset file.
@@ -15,10 +16,30 @@ use std::collections::BTreeMap;
 /// anywhere in the workspace (third-party review 2026-10-07, webui WU-4).
 #[derive(Debug, Clone)]
 pub struct Asset {
-    /// File contents.
-    pub body: &'static str,
+    /// File contents. The index document is rebuilt at load time with the
+    /// versioned subresource URLs (see [`WebAssets::embedded`]), so the
+    /// body is owned there and borrowed for the verbatim assets.
+    pub body: Cow<'static, str>,
     /// MIME type served in `Content-Type`.
     pub mime: &'static str,
+    /// The `Cache-Control` value served with this asset (webui NU-8).
+    /// The index is `no-cache` — every page load must carry the CURRENT
+    /// `?v=` URLs, or a stale page would pin old hashes; the versioned
+    /// subresources are content-addressed and cache `immutable`.
+    pub cache_control: &'static str,
+}
+
+/// The long-lived cache policy for the versioned subresources (webui
+/// NU-8) — one constant so the two versioned assets cannot drift into
+/// divergent postures.
+pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// The lowercase-hex content version of one asset body — the fingerprint
+/// is the protocol FNV-1a single source (contract 041; the workspace
+/// structural guard rejects any crate carrying its own constants), so the
+/// version is deterministic across builds with zero drift risk.
+fn content_version(body: &str) -> String {
+    format!("{:016x}", shadow_protocol::fnv1a(body.as_bytes()))
 }
 
 /// All embedded Web UI assets, keyed by URL path.
@@ -34,26 +55,53 @@ impl WebAssets {
     /// `-> Self` signature can never produce).
     #[must_use]
     pub fn embedded() -> Self {
+        // The index is rewritten once per load: the subresource URLs gain
+        // a content-hash query (`?v=`, webui NU-8), which is what lets
+        // them cache `immutable` — a new binary ships new hashes, so the
+        // long-lived cache entries can never serve stale code to a fresh
+        // page. The rewrite is anchored to the exact attribute forms: an
+        // unanchored path replace would also rewrite any future prose,
+        // comment or source-map reference mentioning the path. The
+        // lookup key stays the bare path; the server strips the query
+        // before resolving (`uri.path()`).
+        let index = include_str!("../assets/index.html")
+            .replace(
+                "src=\"/app.js\"",
+                &format!(
+                    "src=\"/app.js?v={}\"",
+                    content_version(include_str!("../assets/app.js"))
+                ),
+            )
+            .replace(
+                "href=\"/style.css\"",
+                &format!(
+                    "href=\"/style.css?v={}\"",
+                    content_version(include_str!("../assets/style.css"))
+                ),
+            );
         let files = [
             (
                 "/",
                 Asset {
-                    body: include_str!("../assets/index.html"),
+                    body: Cow::Owned(index),
                     mime: "text/html; charset=utf-8",
+                    cache_control: "no-cache",
                 },
             ),
             (
                 "/app.js",
                 Asset {
-                    body: include_str!("../assets/app.js"),
+                    body: Cow::Borrowed(include_str!("../assets/app.js")),
                     mime: "application/javascript; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
             ),
             (
                 "/style.css",
                 Asset {
-                    body: include_str!("../assets/style.css"),
+                    body: Cow::Borrowed(include_str!("../assets/style.css")),
                     mime: "text/css; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
             ),
         ];
@@ -557,6 +605,273 @@ mod control_face_tests {
                     .expect("body")
                     .contains("appendEvent(\"info\""),
             "the re-sent request frame's notice is gated on a free slot (NU-6)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch6_wu1_face_tests {
+    //! Batch 6 WU-1 (the tool card face) plus the four deferred review
+    //! items riding the same batch (WU-7 surface variables, NU-2 dialog
+    //! keyboard/disconnect faces, NU-7 semantic labels, NU-8 versioned
+    //! caching). Same discipline as the contract 231 pins: structural
+    //! refactor-breakers over the embedded assets, scoped to markers whose
+    //! silent removal would regress the face.
+
+    use super::{IMMUTABLE_CACHE_CONTROL, WebAssets, content_version};
+
+    #[test]
+    fn test_content_version_hashes_through_the_protocol_single_source() {
+        // The version is the protocol FNV-1a single source's output in
+        // lowercase hex — pinned to the PUBLISHED vectors (externally
+        // verified), so both the wiring and the format anchor to truth
+        // outside this function's own body.
+        assert_eq!(content_version("a"), "af63dc4c8601ec8c");
+        assert_eq!(content_version(""), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn test_embedded_index_references_versioned_subresources() {
+        let assets = WebAssets::embedded();
+        let index = assets.get("/").expect("index asset");
+        // EVERY non-index asset must appear in the index with its
+        // content-hash query: adding a fourth asset without versioning it
+        // would silently ship a year-long immutable cache entry keyed by
+        // a never-changing URL (webui NU-8). The iteration makes the
+        // guard structural, not a two-name checklist.
+        for (path, asset) in &assets.files {
+            if *path == "/" {
+                continue;
+            }
+            let version = content_version(&asset.body);
+            assert!(
+                index.body.contains(&format!("{path}?v={version}")),
+                "every subresource is referenced with its content version: {path}"
+            );
+        }
+        // The lookup key stays the bare path: the server strips the query
+        // (`uri.path()`) before resolving, so a versioned URL is not a
+        // table entry of its own.
+        assert!(
+            assets.get("/app.js?v=whatever").is_err(),
+            "the table resolves by path; the version query is not part of the key"
+        );
+    }
+
+    #[test]
+    fn test_cache_control_policy_is_single_sourced_per_asset() {
+        let assets = WebAssets::embedded();
+        assert_eq!(
+            assets.get("/").expect("index").cache_control,
+            "no-cache",
+            "the index must revalidate so every page load carries current hashes"
+        );
+        assert_eq!(
+            assets.get("/app.js").expect("app.js").cache_control,
+            IMMUTABLE_CACHE_CONTROL,
+            "the versioned script caches long"
+        );
+        assert_eq!(
+            assets.get("/style.css").expect("style.css").cache_control,
+            IMMUTABLE_CACHE_CONTROL,
+            "the versioned stylesheet caches long"
+        );
+    }
+
+    #[test]
+    fn test_app_js_tool_card_opens_and_settles_by_call_id() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("var toolCards = Object.create(null);"),
+            "the call_id-keyed card map is prototype-free — an untrusted \
+             call_id must never reach the prototype chain"
+        );
+        assert!(
+            app_js.contains("} else if (event.type === \"tool_call\") {"),
+            "every non-AskUserQuestion tool_call opens a card"
+        );
+        assert!(
+            app_js.contains(
+                "openToolCard(kind.call_id || \"\", kind.tool_name || \"tool\", kind.arguments)"
+            ),
+            "the card opens from the wire payload with the tool fallback"
+        );
+        assert!(
+            app_js.contains("if (hasLiveToolCard(callId)) {"),
+            "a duplicate tool_call frame cannot orphan the live card"
+        );
+        assert!(
+            app_js.contains("if (!settleToolCard(kind.call_id, kind)) {"),
+            "the tool_result arm settles by call_id, with the line fallback"
+        );
+        assert!(
+            app_js.contains("(kind.ok === false ? \"error\" : \"info\","),
+            "the fallback line keys its severity on the ok state"
+        );
+        // The turn-end sweep: a card whose result frame never arrived
+        // settles to "interrupted" instead of an eternal badge.
+        let completed = app_js
+            .split("event.type === \"turn_completed\"")
+            .nth(1)
+            .expect("turn_completed arm")
+            .split("} else if")
+            .next()
+            .expect("arm scope");
+        assert!(
+            completed.contains("sweepRunningToolCards()"),
+            "the turn boundary sweeps unresolved cards to interrupted"
+        );
+        assert!(
+            app_js.contains("entry.status.textContent = \"interrupted\""),
+            "the sweep settles to the honest interrupted state"
+        );
+    }
+
+    #[test]
+    fn test_app_js_tool_card_renders_all_three_reference_forms() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("typeof reference === \"string\""),
+            "inline text renders as the previewed output block"
+        );
+        assert!(
+            app_js.contains("TOOL_RESULT_PREVIEW_LINES = 10"),
+            "the inline preview is head-only, ten lines"
+        );
+        assert!(
+            app_js.contains("lines[lines.length - 1] === \"\""),
+            "a trailing newline is not counted as an extra fold line"
+        );
+        assert!(
+            app_js.contains("\" more lines\""),
+            "the overflow folds into a details block"
+        );
+        assert!(
+            app_js.contains("reference.type === \"image\""),
+            "an image result renders its media-type line"
+        );
+        assert!(
+            app_js.contains("result spilled to "),
+            "a spilled result renders its file path line"
+        );
+        // Argument payloads carry the same flood discipline as results:
+        // capped in the data, not just visually.
+        assert!(
+            app_js.contains("TOOL_ARGS_PREVIEW_CHARS = 2000")
+                && app_js.contains("\"\\n... (arguments truncated)\""),
+            "oversized arguments are truncated with a visible marker"
+        );
+    }
+
+    #[test]
+    fn test_app_js_tool_call_started_consumed_by_live_card() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"tool_call_started\""),
+            "the execution-start face has its own arm"
+        );
+        let started = app_js
+            .split("event.type === \"tool_call_started\"")
+            .nth(1)
+            .expect("started arm")
+            .split("} else if")
+            .next()
+            .expect("arm scope");
+        assert!(
+            started.contains("hasLiveToolCard(kind.call_id)"),
+            "a live card consumes the started frame (it already shows running)"
+        );
+        assert!(
+            started.contains("appendEvent(\"info\", \"[\" + event.seq + \"] \" + event.type)"),
+            "without a card the frame keeps the unlisted-type fallback line"
+        );
+    }
+
+    #[test]
+    fn test_app_js_question_dialog_escape_focus_and_disconnect() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("dialog.setAttribute(\"role\", \"dialog\")")
+                && app_js.contains("dialog.setAttribute(\"aria-modal\", \"true\")"),
+            "the dialog announces itself as modal (webui NU-2/NU-7)"
+        );
+        let escape = app_js
+            .split("ev.key === \"Escape\"")
+            .nth(1)
+            .expect("escape arm")
+            .split("} else if")
+            .next()
+            .expect("arm scope");
+        assert!(
+            escape.contains("decline.click()"),
+            "Escape is Decline — the same frame the button sends"
+        );
+        assert!(
+            app_js.contains("ev.key === \"Tab\"") && app_js.contains("focusables[0].focus()"),
+            "focus enters the dialog and Tab cycles inside it"
+        );
+        let onclose = app_js
+            .split("ws.onclose = function ()")
+            .nth(1)
+            .expect("onclose body");
+        assert!(
+            onclose.contains("closeQuestionDialog()")
+                && onclose.contains("question dialog closed (connection lost)"),
+            "a disconnect closes the dialog: its answer needs a live socket"
+        );
+    }
+
+    #[test]
+    fn test_index_html_labels_and_live_region() {
+        let index = include_str!("../assets/index.html");
+        assert!(
+            index.contains("aria-label=\"Message\""),
+            "the message input carries an accessible name (webui NU-7)"
+        );
+        let conn_line = index
+            .split("id=\"conn-state\"")
+            .nth(1)
+            .expect("conn-state element")
+            .split('\n')
+            .next()
+            .expect("element line");
+        assert!(
+            conn_line.contains("role=\"status\""),
+            "the connection state is a live region (webui NU-7)"
+        );
+    }
+
+    #[test]
+    fn test_style_css_surface_variable_and_tool_card_face() {
+        let style = include_str!("../assets/style.css");
+        // Progressive enhancement: the legacy dark default comes first
+        // (an unsupported light-dark() would compute to transparent — a
+        // var() fallback cannot rescue that), and @supports upgrades the
+        // variable to the scheme-tracking pair (webui WU-7).
+        assert!(
+            style.contains("--bg: #1e1e2e;")
+                && style.contains("@supports (color: light-dark(#ffffff, #1e1e2e))")
+                && style.contains("--bg: light-dark(#ffffff, #1e1e2e);"),
+            "the surface variable degrades safely and upgrades where supported"
+        );
+        assert!(
+            style.contains("background: var(--bg);"),
+            "the dialog consumes the variable with no inline color fallback"
+        );
+        assert!(
+            style.contains("#attachments:not(:empty)") && style.contains("flex-basis: 100%;"),
+            "a non-empty attachment tray takes its own full row (webui WU-7)"
+        );
+        assert!(
+            style.contains(".tool-card.running"),
+            "the tool card carries the pending highlight like the approval card"
+        );
+        // One card system: both cards consume the shared palette
+        // variables, so a retouch cannot leave them visually divergent.
+        assert!(
+            style.matches("var(--card-pending-border);").count() == 2
+                && style.matches("var(--status-ok);").count() == 2,
+            "the approval card and the tool card share one palette"
         );
     }
 }

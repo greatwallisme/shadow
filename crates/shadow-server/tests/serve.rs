@@ -603,6 +603,61 @@ async fn test_webui_asset_load_failure() {
 }
 
 #[tokio::test]
+async fn test_webui_versioned_asset_url_resolves_by_bare_path() {
+    // webui NU-8: the versioned subresource URL (`/app.js?v=<hex>`) must
+    // resolve through the same route — the handler strips the query — so
+    // a stale or foreign version never 404s the page's script. The
+    // index's own URLs are the live source of a real versioned path.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let index = http()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect("index answered");
+    assert_eq!(
+        index
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .expect("index cache header"),
+        "no-cache"
+    );
+    let html = index.text().await.expect("index body");
+    let versioned = html
+        .split("src=\"")
+        .nth(1)
+        .expect("script tag")
+        .split('"')
+        .next()
+        .expect("script URL")
+        .to_owned();
+    assert!(
+        versioned.starts_with("/app.js?v="),
+        "the index references a versioned script URL: {versioned}"
+    );
+    let script = http()
+        .get(format!("http://{addr}{versioned}"))
+        .send()
+        .await
+        .expect("versioned script answered");
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .expect("script content type"),
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        script
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .expect("script cache header"),
+        "public, max-age=31536000, immutable"
+    );
+}
+
+#[tokio::test]
 async fn test_webui_remote_drive() {
     // Contract 029 Rule: webui — the browser face and the drive face over
     // one origin. There is no headless browser in v1, so the browser face
@@ -1310,7 +1365,8 @@ fn test_webui_question_dialog_assets() {
         .get("/app.js")
         .expect("app.js embedded")
         .body
-        .to_owned();
+        .clone()
+        .into_owned();
     assert!(
         app.contains("AskUserQuestion"),
         "the tool name is recognized: {app}"

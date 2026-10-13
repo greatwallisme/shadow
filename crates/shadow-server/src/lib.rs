@@ -253,12 +253,22 @@ async fn asset_handler(State(state): State<ServeState>, uri: axum::http::Uri) ->
 
 fn asset_response(assets: &WebAssets, path: &str) -> axum::response::Response {
     match assets.get(path) {
-        Ok(asset) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, asset.mime)],
-            asset.body,
-        )
-            .into_response(),
+        Ok(asset) => {
+            // The body is a Cow (the index is rebuilt with versioned URLs):
+            // cloning is O(1) on the borrowed assets while the index — the
+            // one owned case — copies its ~1 KB per page load, and the
+            // Cache-Control value rides the asset so the caching policy
+            // stays single-sourced in shadow-webui (webui NU-8).
+            (
+                StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, asset.mime),
+                    (axum::http::header::CACHE_CONTROL, asset.cache_control),
+                ],
+                asset.body.clone(),
+            )
+                .into_response()
+        }
         Err(e) => {
             // Missing asset: explicit error response, server keeps running
             // (contract 029 `webui asset load failure`).
@@ -1260,5 +1270,46 @@ impl From<Event> for ServerFrame {
     fn from(event: Event) -> Self {
         let type_name = event.kind.type_name().to_owned();
         Self { event, type_name }
+    }
+}
+
+#[cfg(test)]
+mod asset_response_tests {
+    //! The response-level face of the embedded assets (webui NU-8): the
+    //! Cache-Control value rides the asset itself, so the caching policy
+    //! stays single-sourced in shadow-webui and the server only copies it
+    //! through.
+
+    use super::*;
+
+    #[test]
+    fn test_asset_response_carries_cache_control_from_the_asset() {
+        let assets = WebAssets::embedded();
+        let index = asset_response(&assets, "/");
+        assert_eq!(
+            index
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .expect("index cache header"),
+            "no-cache",
+            "the index must revalidate so page loads carry current hashes"
+        );
+        let script = asset_response(&assets, "/app.js");
+        assert_eq!(
+            script
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .expect("script cache header"),
+            "public, max-age=31536000, immutable",
+            "the versioned script caches long"
+        );
+        assert_eq!(
+            script
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .expect("content type"),
+            "application/javascript; charset=utf-8",
+            "the content-type face is unchanged"
+        );
     }
 }

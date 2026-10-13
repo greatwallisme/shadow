@@ -13,10 +13,8 @@ keywords = ["agent", "harness", "webui"]
 categories = ["development-tools"]
 
 [dependencies]
-thiserror = { workspace = true }
-
-[dev-dependencies]
 shadow-protocol = { path = "../shadow-protocol" }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true
