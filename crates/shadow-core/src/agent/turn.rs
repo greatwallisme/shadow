@@ -440,8 +440,7 @@ impl AgentLoop {
             if self.take_pending_prompt_expansion() && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     message: Some(prompt.clone()),
-                    cwd: self.context.cwd.get(),
-                    ..shadow_hooks::HookContext::default()
+                    ..self.hook_identity_context(self.context.cwd.get())
                 };
                 // AWAITED, not background: the expansion face is ordered
                 // before the submit face deterministically (the spec pins
@@ -1074,10 +1073,7 @@ impl AgentLoop {
                 // re-enters the provider loop (claude-code loop semantics),
                 // bounded by `STOP_CONTINUATION_CAP` per turn.
                 let continuation = if self.hooks_installed() {
-                    let context = shadow_hooks::HookContext {
-                        cwd: self.context.cwd.get(),
-                        ..shadow_hooks::HookContext::default()
-                    };
+                    let context = self.hook_identity_context(self.context.cwd.get());
                     match self
                         .fire_face_awaited(super::hooks::HookFace::Stop, context, events, turn_id)
                         .await
@@ -2013,8 +2009,7 @@ impl AgentLoop {
             if builtin_mutation && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     tool_name: Some(call.tool_name.clone()),
-                    cwd: self.context.cwd.get(),
-                    ..shadow_hooks::HookContext::default()
+                    ..self.hook_identity_context(self.context.cwd.get())
                 };
                 match call.tool_name.as_str() {
                     "TaskCreate" => {
@@ -2058,8 +2053,7 @@ impl AgentLoop {
                 .join(", ");
             let context = shadow_hooks::HookContext {
                 message: Some(names),
-                cwd: self.context.cwd.get(),
-                ..shadow_hooks::HookContext::default()
+                ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
         }
@@ -2883,8 +2877,7 @@ impl AgentLoop {
             if self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     message: Some(file.path.display().to_string()),
-                    cwd: self.context.cwd.get(),
-                    ..shadow_hooks::HookContext::default()
+                    ..self.hook_identity_context(self.context.cwd.get())
                 };
                 self.fire_face_background(super::hooks::HookFace::FileChanged, context);
             }
@@ -3104,8 +3097,7 @@ impl AgentLoop {
             let context = shadow_hooks::HookContext {
                 message: Some(text.clone()),
                 command: Some(text.clone()),
-                cwd: self.context.cwd.get(),
-                ..shadow_hooks::HookContext::default()
+                ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_background(super::hooks::HookFace::Notification, context);
         }

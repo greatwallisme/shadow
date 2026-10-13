@@ -38,13 +38,6 @@ Scenario: effort 无值留原文
     层级: 单元
   假设 会话 effort 未设置
   当 command 正文含 `${SHADOW_EFFORT}`
-
-Scenario: effort 无值留原文
-  测试:
-    过滤: test_command_body_missing_effort_keeps_form
-    层级: 单元
-  假设 会话 effort 未设置
-  当 command 正文含 `${SHADOW_EFFORT}`
   Then 该形参保留原文
 
 Scenario: 正文未定义形参保留原文

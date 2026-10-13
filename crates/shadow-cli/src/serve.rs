@@ -90,6 +90,10 @@ struct AssembledServe {
     steer: shadow_core::tools::QueuedPrompts,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     session_id: String,
+    /// The session effort level for the session-end hook's identity export
+    /// (REQ-SHADOW-042-HOOKS): the agent handle is gone by the time the
+    /// face fires, so the value rides the assembly.
+    effort: Option<String>,
     cwd: std::path::PathBuf,
     session_end_runner: std::sync::Arc<shadow_hooks::HookRunner>,
 }
@@ -125,6 +129,7 @@ pub async fn run(
         steer,
         recaller,
         session_id: serve_session_id,
+        effort: serve_effort,
         cwd: serve_cwd,
         session_end_runner,
     } = assembled;
@@ -227,7 +232,8 @@ pub async fn run(
             // SAME session_end funnel as the signal arm — the session exists
             // (the assembly created it) even when the listener dies (bind /
             // accept failure), and the pre-fix shape exited without the fire.
-            fire_serve_session_end(&session_end_runner, &serve_cwd).await;
+            fire_serve_session_end(&session_end_runner, &serve_cwd, &serve_session_id, serve_effort.as_deref())
+                .await;
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -244,7 +250,8 @@ pub async fn run(
             // reload, so boot config IS the live hooks; the agent handle
             // is gone with the server future). A failure is a warning
             // line, never a blocked exit.
-            fire_serve_session_end(&session_end_runner, &serve_cwd).await;
+            fire_serve_session_end(&session_end_runner, &serve_cwd, &serve_session_id, serve_effort.as_deref())
+                .await;
             ExitCode::SUCCESS
         }
     };
@@ -337,9 +344,15 @@ async fn shutdown_drain(
 async fn fire_serve_session_end(
     runner: &std::sync::Arc<shadow_hooks::HookRunner>,
     cwd: &std::path::Path,
+    session_id: &str,
+    effort: Option<&str>,
 ) {
+    // The session identity keys ride the exit face too (REQ-SHADOW-042-HOOKS):
+    // the agent handle is gone, so the values come off the assembly.
     let context = shadow_hooks::HookContext {
         cwd: cwd.to_path_buf(),
+        session_id: Some(session_id.to_owned()),
+        effort: effort.map(str::to_owned),
         ..shadow_hooks::HookContext::default()
     };
     let fire = tokio::time::timeout(
@@ -605,6 +618,9 @@ async fn assemble_driver(
     // rides the same assembly point run/interactive use — serve parity, so
     // a disabled reminder stays silent on this face too.
     crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
+    // The startup-configured effort reaches the identity faces (REQ-SHADOW-042-CORE):
+    // provider, latch and the shared cell fill together.
+    crate::run::apply_startup_effort(&agent, config.as_ref())?;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     // Contract 207: under Minimal the assembled registry is hard-disabled —
@@ -730,6 +746,7 @@ async fn assemble_driver(
         steer,
         recaller,
         session_id: serve_session_id,
+        effort: crate::run::resolve_effort(config.as_ref())?.map(|level| level.as_str().to_owned()),
         cwd,
         session_end_runner,
     })

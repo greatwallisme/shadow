@@ -418,6 +418,12 @@ pub async fn run(
     };
     let rpc_session_id =
         wire_task_identity(&wired_context, &mut agent, config.as_ref(), &cwd).await;
+    // The startup-configured effort reaches the identity faces (REQ-SHADOW-042-CORE):
+    // provider, latch and the shared cell fill together.
+    if let Err(e) = crate::run::apply_startup_effort(&agent, config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return ExitCode::from(2);
+    }
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref(), true) {

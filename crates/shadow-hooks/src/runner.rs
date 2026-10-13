@@ -1326,11 +1326,6 @@ async fn run_process(
             }
         }
     }
-    // The session identity face (REQ-SHADOW-042-HOOKS): the constant marker
-    // set that lets a hook tie its work to this session. `SHADOW_SUBAGENT`
-    // and `SHADOW_ENV_FILE` export by PRESENCE — the main session and the
-    // harvest-off chain export no key at all, never an empty one.
-    export_identity_face(&mut command, context, &io);
     // The env whitelist: only the listed variables from the parent process.
     for name in io.allowed_env_vars {
         if let Some(value) = io.env.get(name) {
@@ -1348,6 +1343,16 @@ async fn run_process(
             .map_err(|e| HookError::CommandSpawn(format!("{name}: {e}")))?;
         command.env(name, resolved);
     }
+    // The session identity face (REQ-SHADOW-042-HOOKS): the constant marker
+    // set that lets a hook tie its work to this session. It writes LAST so
+    // the session's own values win — the same precedence the Bash face has
+    // (identity applied after the inherited environment): a whitelisted
+    // parent-process name (a nested shadow session) or a colliding spec-env
+    // entry can never displace the session marker or redirect the harvest
+    // file. `SHADOW_SUBAGENT` and `SHADOW_ENV_FILE` export by PRESENCE — the
+    // main session and the harvest-off chain export no key at all, never an
+    // empty one.
+    export_identity_face(&mut command, context, &io);
     let context_json = serde_json::json!({
         "event": event.as_str(),
         "tool_name": context.tool_name,

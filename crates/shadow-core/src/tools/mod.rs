@@ -926,13 +926,19 @@ pub struct ToolContext {
     /// child; the main loop exports no key at all (presence is the marker).
     /// Named `_face` to stay clear of the `subagent` runner slot above.
     pub subagent_face: bool,
-    /// The session harvest-chain root (REQ-SHADOW-042-CORE):
-    /// `~/.shadow/session-env/<session_id>/` when the `[hooks] session_env`
-    /// key is on and a session id exists; `None` = the chain is off (the
-    /// config default) and the Bash child sources nothing. A shared cell —
-    /// the reload re-apply rewrites it mid-session, same discipline as the
-    /// session-id cell.
+    /// The session harvest-chain root (REQ-SHADOW-042-CORE): a CACHE of the
+    /// resolved `~/.shadow/session-env/<session_id>/` directory — never the
+    /// authority. `None` = off, not yet resolved, or the cache predates the
+    /// current session id.
     pub session_env_dir: std::sync::Arc<std::sync::RwLock<Option<PathBuf>>>,
+    /// Whether the operator opted into the harvest chain
+    /// (REQ-SHADOW-042-CONFIG): the hooks-apply face mirrors
+    /// `[hooks] session_env` here. Resolution is LAZY (see
+    /// [`ToolContext::session_env_dir_snapshot`]) so an apply that ran
+    /// before the session id existed still lands and a fork that re-points
+    /// the id never sources the previous session's files. `Arc` keeps
+    /// `ToolContext: Clone` sharing one switch.
+    pub session_env_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Lua sandbox run-report slot (contract 227): a script tool drops
     /// its per-run wall/CPU/memory/error report here; the orchestrator
     /// drains the slot around every call (before AND after) and rides the
@@ -1110,6 +1116,7 @@ impl ToolContext {
             effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
             subagent_face: false,
             session_env_dir: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            session_env_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lua_run_report: LuaRunReportSlot::default(),
             ssh_warnings: SshWarningSlot::default(),
         }
@@ -1148,23 +1155,63 @@ impl ToolContext {
         }
     }
 
-    /// The harvest-chain root snapshot for the Bash child prefix
-    /// (REQ-SHADOW-042-CORE): poison-tolerant, same discipline as the
-    /// session-id snapshot.
+    /// The harvest-chain root snapshot for the Bash child prefix and the
+    /// hook `SHADOW_ENV_FILE` export (REQ-SHADOW-042-CORE/HOOKS). The
+    /// resolution is LAZY against the CURRENT session id, and the laziness
+    /// is the wiring contract, not a convenience: the hooks-apply face runs
+    /// BEFORE the session id exists on the run/interactive/serve faces, and
+    /// the fork sites (`/clear` / `/rewind` / `/resume`) re-point the id
+    /// later — an eagerly-installed directory would either never appear or
+    /// keep sourcing the previous session's harvested exports into the
+    /// fork. The cached root therefore only counts while it still names the
+    /// current session. Creation is best-effort: the harvest prefix
+    /// tolerates a missing directory (the glob matches nothing), so a
+    /// failed create degrades to silence, never an error.
     #[must_use]
     pub fn session_env_dir_snapshot(&self) -> Option<PathBuf> {
-        match self.session_env_dir.read() {
+        if !self
+            .session_env_requested
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let session_id = self.session_id_snapshot()?;
+        let cached = match self.session_env_dir.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(dir) = cached
+            && dir
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy() == session_id)
+        {
+            return Some(dir);
         }
+        let dir = shadow_protocol::platform::home_dir()?
+            .join(".shadow")
+            .join("session-env")
+            .join(&session_id);
+        let _ = std::fs::create_dir_all(&dir);
+        match self.session_env_dir.write() {
+            Ok(mut guard) => *guard = Some(dir.clone()),
+            Err(poisoned) => *poisoned.into_inner() = Some(dir.clone()),
+        }
+        Some(dir)
     }
 
-    /// Installs the harvest-chain root (REQ-SHADOW-042-CORE): the assembly
-    /// face calls this once per session and the reload re-apply refreshes it.
-    pub fn set_session_env_dir(&self, dir: Option<PathBuf>) {
-        match self.session_env_dir.write() {
-            Ok(mut guard) => *guard = dir,
-            Err(poisoned) => *poisoned.into_inner() = dir,
+    /// Arms or disarms the harvest chain (REQ-SHADOW-042-CONFIG): the
+    /// hooks-apply face mirrors `[hooks] session_env` here. The OFF arm
+    /// also clears the cached root so a mid-session opt-out stops sourcing
+    /// immediately; the ON arm only arms the switch — the directory itself
+    /// is derived lazily (see [`ToolContext::session_env_dir_snapshot`]).
+    pub fn set_session_env_enabled(&self, enabled: bool) {
+        self.session_env_requested
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        if !enabled {
+            match self.session_env_dir.write() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
         }
     }
 

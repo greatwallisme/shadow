@@ -324,11 +324,14 @@ impl CommandDispatcher {
                 // other three render from the live cells when attached.
                 let rendered = match &self.render_cells {
                     Some(cells) => {
-                        let project_dir = cells
-                            .project_dir
-                            .read()
-                            .map(|guard| guard.clone())
-                            .unwrap_or_default();
+                        // Poison-tolerant like the sibling cells: a poisoned
+                        // lock still yields the CURRENT value (recovered via
+                        // the guard), never an empty path rendered in place
+                        // of the operator's text.
+                        let project_dir = match cells.project_dir.read() {
+                            Ok(guard) => guard.clone(),
+                            Err(poisoned) => poisoned.into_inner().clone(),
+                        };
                         let session_id =
                             cells.session_id.read().ok().and_then(|guard| guard.clone());
                         let effort = cells.effort.read().ok().and_then(|guard| guard.clone());

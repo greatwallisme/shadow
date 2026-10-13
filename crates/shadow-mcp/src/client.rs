@@ -535,15 +535,10 @@ fn expand_config_variables_with_lookup(
         .url
         .as_ref()
         .map(|value| shadow_protocol::env_expand::expand_env_vars(value, lookup, &mut missing));
-    if !missing.is_empty() {
-        missing.sort();
-        missing.dedup();
+    if let Some(message) = shadow_protocol::env_expand::format_missing_variables(&mut missing) {
         return Err(McpError::Transport {
             server: config.name.clone(),
-            message: format!(
-                "configuration references unset environment variables (no default): {}",
-                missing.join(", ")
-            ),
+            message,
         });
     }
     Ok(McpServerConfig {

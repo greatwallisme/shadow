@@ -713,6 +713,10 @@ async fn build_agent(
     // threshold lands at zero — startup fails loud, never a silently
     // degenerate session.
     agent = crate::run::apply_session_limits(agent, &limits).map_err(|e| e.to_string())?;
+    // The startup-configured effort reaches the identity faces (REQ-SHADOW-042-CORE):
+    // provider, latch and the shared cell fill together, so Bash and hook
+    // children export the level the session actually runs.
+    crate::run::apply_startup_effort(&agent, config.as_ref())?;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks_for_profile(

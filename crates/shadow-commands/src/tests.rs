@@ -13,16 +13,12 @@ fn render_cells_with(
     dir: &str,
     session_id: Option<&str>,
     effort: Option<&str>,
-) -> shadow_commands_render_cells::RenderCells {
-    shadow_commands_render_cells::RenderCells {
+) -> crate::RenderCells {
+    crate::RenderCells {
         project_dir: std::sync::Arc::new(std::sync::RwLock::new(std::path::PathBuf::from(dir))),
         session_id: std::sync::Arc::new(std::sync::RwLock::new(session_id.map(str::to_owned))),
         effort: std::sync::Arc::new(std::sync::RwLock::new(effort.map(str::to_owned))),
     }
-}
-
-mod shadow_commands_render_cells {
-    pub use crate::RenderCells;
 }
 
 use crate::{
@@ -198,10 +194,9 @@ async fn test_prompts_register_as_mcp_commands() {
         result.output().is_none(),
         "not-executed is not output: {result:?}"
     );
-    let CommandResult::Error(CommandError::Execution { message, .. }) = &result else {
-        unreachable!("the matches! assert above guarantees the error arm")
-    };
-    assert!(message.contains("interactive-only"), "{message}");
+    if let CommandResult::Error(CommandError::Execution { message, .. }) = &result {
+        assert!(message.contains("interactive-only"), "{message}");
+    }
 }
 
 #[tokio::test]
@@ -408,14 +403,13 @@ async fn test_empty_command_name_names_the_problem() {
         matches!(result, CommandResult::Error(CommandError::Execution { .. })),
         "expected an execution error for the empty name, got {result:?}"
     );
-    let CommandResult::Error(CommandError::Execution { name, message }) = &result else {
-        unreachable!("the matches! assert above guarantees the error arm")
-    };
-    assert_eq!(name, "");
-    assert!(
-        message.contains("empty command name"),
-        "the error must name the empty-command-name problem: {message}"
-    );
+    if let CommandResult::Error(CommandError::Execution { name, message }) = &result {
+        assert_eq!(name, "");
+        assert!(
+            message.contains("empty command name"),
+            "the error must name the empty-command-name problem: {message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -440,13 +434,12 @@ async fn test_mcp_prompt_outside_interactive_is_an_error_not_output() {
         result.output().is_none(),
         "a not-executed expansion must not carry the success shape: {result:?}"
     );
-    let CommandResult::Error(CommandError::Execution { message, .. }) = &result else {
-        unreachable!("the matches! assert above guarantees the error arm")
-    };
-    assert!(
-        message.contains("interactive-only"),
-        "the error must point at the routing contract: {message}"
-    );
+    if let CommandResult::Error(CommandError::Execution { message, .. }) = &result {
+        assert!(
+            message.contains("interactive-only"),
+            "the error must point at the routing contract: {message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -463,13 +456,12 @@ async fn test_command_body_renders_identity_variables() {
                 .to_owned(),
         ),
     );
-    match dispatcher.dispatch("probe", "").await {
-        crate::CommandResult::Output(text) => assert_eq!(
-            text, "p=/work/repo i=sess-1 e=high s=${SHADOW_SKILL_DIR}",
-            "commands carry no skill dir: that form rides verbatim"
-        ),
-        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
-    }
+    let result = dispatcher.dispatch("probe", "").await;
+    assert_eq!(
+        result.output(),
+        Some("p=/work/repo i=sess-1 e=high s=${SHADOW_SKILL_DIR}"),
+        "commands carry no skill dir: that form rides verbatim"
+    );
 }
 
 #[tokio::test]
@@ -480,12 +472,12 @@ async fn test_command_body_missing_effort_keeps_form() {
         "probe",
         crate::Command::Markdown("e=${SHADOW_EFFORT}".to_owned()),
     );
-    match dispatcher.dispatch("probe", "").await {
-        crate::CommandResult::Output(text) => {
-            assert_eq!(text, "e=${SHADOW_EFFORT}", "absence keeps the form");
-        }
-        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
-    }
+    let result = dispatcher.dispatch("probe", "").await;
+    assert_eq!(
+        result.output(),
+        Some("e=${SHADOW_EFFORT}"),
+        "absence keeps the form"
+    );
 }
 
 #[tokio::test]
@@ -496,8 +488,10 @@ async fn test_command_body_undefined_form_kept_verbatim() {
         "probe",
         crate::Command::Markdown("keep ${NOT_A_SHADOW_VAR}".to_owned()),
     );
-    match dispatcher.dispatch("probe", "").await {
-        crate::CommandResult::Output(text) => assert_eq!(text, "keep ${NOT_A_SHADOW_VAR}"),
-        crate::CommandResult::Error(error) => panic!("unexpected error: {error:?}"),
-    }
+    let result = dispatcher.dispatch("probe", "").await;
+    assert_eq!(
+        result.output(),
+        Some("keep ${NOT_A_SHADOW_VAR}"),
+        "an unknown form rides verbatim"
+    );
 }

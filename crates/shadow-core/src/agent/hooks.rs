@@ -528,6 +528,25 @@ impl AgentLoop {
         std::mem::take(&mut self.pending_prompt_expansion)
     }
 
+    /// The base hook context every dispatch face starts from
+    /// (REQ-SHADOW-042-HOOKS): cwd plus the session identity keys, ONE
+    /// builder so the faces cannot drift. `SHADOW_SESSION_ID` is constant,
+    /// `SHADOW_EFFORT` rides the effort latch, and the harvest root
+    /// resolves lazily against the current session id. The subagent marker
+    /// stays off on this face: subagent loops dispatch no hooks today —
+    /// the key exports from the shadow-hooks face when a subagent-side
+    /// dispatch lands.
+    #[must_use]
+    pub fn hook_identity_context(&self, cwd: std::path::PathBuf) -> shadow_hooks::HookContext {
+        shadow_hooks::HookContext {
+            cwd,
+            session_id: self.session_id_snapshot(),
+            effort: self.latched("effort"),
+            session_env_dir: self.context.session_env_dir_snapshot(),
+            ..shadow_hooks::HookContext::default()
+        }
+    }
+
     /// The hook dispatch arm of the emit anchor (contract 163): maps the
     /// event through [`hook_face_for`] and runs the configured hooks.
     ///
@@ -579,27 +598,9 @@ impl AgentLoop {
         }
         let hook_event = face.event();
         let matcher = face.tool(kind);
-        let mut context = shadow_hooks::HookContext {
-            tool_name: matcher.clone(),
-            tool_input: kind.tool_call_arguments().cloned(),
-            message: None,
-            command: None,
-            cwd: self.context.cwd.get(),
-            old_cwd: None,
-            new_cwd: None,
-            added_dir: None,
-            dirs: Vec::new(),
-            // Session identity face (REQ-SHADOW-042-HOOKS): the id rides the
-            // shared session cell, the effort level mirrors the same latch
-            // the /effort command writes, and the main loop is never a
-            // subagent (the subagent hook face fills `true` from its own
-            // loop when that wiring lands). The harvest-chain directory
-            // stays None until the config key lands (REQ-SHADOW-042-CONFIG).
-            session_id: self.session_id_snapshot(),
-            effort: self.latched("effort"),
-            subagent: false,
-            session_env_dir: None,
-        };
+        let mut context = self.hook_identity_context(self.context.cwd.get());
+        context.tool_name = matcher.clone();
+        context.tool_input = kind.tool_call_arguments().cloned();
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
             EventKind::PermissionRequest { text, .. } => context.command = Some(text.clone()),

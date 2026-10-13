@@ -69,14 +69,19 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
                     continue;
                 };
                 let production = source
-                    // Only the tests MODULE is stripped: a bare
-                    // `#[cfg(test)]` item (the thread_local! scripted-SSH
-                    // seam at tooling/mod.rs) is a PRODUCTION-file shape —
-                    // cutting on every attribute used to drop ~380 live
-                    // lines behind it and false-flagged pub entries called
-                    // only from that region (the 042 harvest-chain guard
-                    // regression that pinned this fix).
-                    .split("\n#[cfg(test)]\nmod tests")
+                    // Every `#[cfg(test)]` MODULE is stripped, whatever it is
+                    // named (the workspace also carries `mod effort_tests`,
+                    // `mod vault_panel_tests`, `mod forwarder_tests`, ... —
+                    // keying on `mod tests` alone let ~26 test modules count
+                    // as production callers and silently weakened the
+                    // zero-caller guard). A bare `#[cfg(test)]` ITEM (the
+                    // thread_local! scripted-SSH seam at tooling/mod.rs) is
+                    // kept: it is a PRODUCTION-file shape — cutting on every
+                    // attribute used to drop ~380 live lines behind it and
+                    // false-flagged pub entries called only from that region
+                    // (the 042 harvest-chain guard regression that pinned
+                    // this fix).
+                    .split("\n#[cfg(test)]\nmod ")
                     .next()
                     .unwrap_or(&source)
                     .to_owned();

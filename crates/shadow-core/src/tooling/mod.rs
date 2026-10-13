@@ -3284,13 +3284,13 @@ struct BashIdentity {
 /// stale entry is silence, never an error. The directory rides the
 /// `SHADOW_ENV_DIR` env value, so the prefix embeds no path and no quoting
 /// hazard exists. The `; ` tail keeps the user command's exit code
-/// authoritative.
-fn harvest_prefix(enabled: bool) -> String {
-    if enabled {
-        "if [ -n \"${SHADOW_ENV_DIR:-}\" ]; then for f in \"$SHADOW_ENV_DIR\"/*.sh; do [ -f \"$f\" ] && . \"$f\"; done; fi; ".to_owned()
-    } else {
-        String::new()
-    }
+/// authoritative. A compile-time constant — every Bash call reads it, none
+/// allocates it.
+const HARVEST_PREFIX: &str = "if [ -n \"${SHADOW_ENV_DIR:-}\" ]; then for f in \"$SHADOW_ENV_DIR\"/*.sh; do [ -f \"$f\" ] && . \"$f\"; done; fi; ";
+
+#[must_use]
+fn harvest_prefix(enabled: bool) -> &'static str {
+    if enabled { HARVEST_PREFIX } else { "" }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3318,12 +3318,18 @@ async fn local_shell(
     if identity.subagent {
         command_builder.env("SHADOW_SUBAGENT", "1");
     }
-    let mut full_command = harvest_prefix(identity.env_dir.is_some());
-    full_command.push_str(command);
+    let harvest = harvest_prefix(identity.env_dir.is_some());
     if let Some(dir) = &identity.env_dir {
         command_builder.env("SHADOW_ENV_DIR", dir);
     }
-    command_builder.arg("-c").arg(full_command).current_dir(cwd);
+    // The chain-off path (the default) passes the command bytes through
+    // unborrowed and uncopied; the chain-on path splices the constant prefix.
+    if harvest.is_empty() {
+        command_builder.arg("-c").arg(command);
+    } else {
+        command_builder.arg("-c").arg(format!("{harvest}{command}"));
+    }
+    command_builder.current_dir(cwd);
     // Contract 205: the strip is a free function so the sandbox executors
     // (shadow-sandbox `run_with_timeout`) route through the SAME single
     // strip — a per-face env_remove leaks through the face it missed.

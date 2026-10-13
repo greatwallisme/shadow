@@ -72,6 +72,23 @@ pub fn expand_env_vars(
     out
 }
 
+/// Sorts, dedups and formats the collected missing-variable names into the
+/// ONE diagnostic both config faces surface (REQ-SHADOW-042-MCP/LSP — the
+/// wording lives here so the MCP and LSP errors cannot drift). `None` when
+/// nothing is missing.
+#[must_use]
+pub fn format_missing_variables(missing: &mut Vec<String>) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort();
+    missing.dedup();
+    Some(format!(
+        "configuration references unset environment variables (no default): {}",
+        missing.join(", ")
+    ))
+}
+
 /// Whether `name` is a valid environment-variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
 fn valid_var_name(name: &str) -> bool {
     let mut chars = name.chars();

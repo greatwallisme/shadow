@@ -1101,10 +1101,9 @@ impl AgentLoop {
             .write()
             .expect("environment memo lock") = Some(context);
         let hook_context = shadow_hooks::HookContext {
-            cwd: dir.clone(),
             old_cwd: Some(old.clone()),
-            new_cwd: Some(dir),
-            ..shadow_hooks::HookContext::default()
+            new_cwd: Some(dir.clone()),
+            ..self.hook_identity_context(dir)
         };
         self.fire_host_event(shadow_hooks::HookEvent::CwdChanged, hook_context)
             .await?;
@@ -1125,13 +1124,12 @@ impl AgentLoop {
     ) -> Result<Vec<std::path::PathBuf>, String> {
         let dirs = self.context.additional_dirs.insert(dir.clone());
         let hook_context = shadow_hooks::HookContext {
-            cwd: self.context.cwd.get(),
             added_dir: Some(dir),
             dirs: dirs
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
-            ..shadow_hooks::HookContext::default()
+            ..self.hook_identity_context(self.context.cwd.get())
         };
         self.fire_host_event(shadow_hooks::HookEvent::DirAdded, hook_context)
             .await?;

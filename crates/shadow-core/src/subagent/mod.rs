@@ -1120,19 +1120,23 @@ impl SubagentRuntime {
         // REQ-SHADOW-042-AGENTS: the identity body renders through the
         // protocol single source at spawn. An agent carries no skill
         // directory (the SKILL_DIR form rides verbatim); cwd / session id /
-        // effort read the LIVE shared cells.
-        let identity = spec.system_prompt.clone().map(|body| {
-            let session_id = self.context.session_id_snapshot();
-            let effort = self.context.effort_snapshot();
-            let variables = shadow_protocol::template_render::TemplateVariables {
-                skill_dir: None,
-                project_dir: &self.context.cwd.get(),
-                session_id: session_id.as_deref(),
-                effort: effort.as_deref(),
-            };
-            shadow_protocol::template_render::render_template_variables(&body, &variables)
-        });
-        let identity = identity.unwrap_or_default();
+        // effort read the LIVE shared cells. No system prompt renders to the
+        // empty default.
+        let identity = spec
+            .system_prompt
+            .as_deref()
+            .map(|body| {
+                let session_id = self.context.session_id_snapshot();
+                let effort = self.context.effort_snapshot();
+                let variables = shadow_protocol::template_render::TemplateVariables {
+                    skill_dir: None,
+                    project_dir: &self.context.cwd.get(),
+                    session_id: session_id.as_deref(),
+                    effort: effort.as_deref(),
+                };
+                shadow_protocol::template_render::render_template_variables(body, &variables)
+            })
+            .unwrap_or_default();
         let tool_pairs = crate::prompt::registry_tool_pairs(&child_registry);
         // Review fix PR-6/D5β: an empty child registry used to degrade
         // SILENTLY — `unwrap_or(identity)` plus the empty-prefix guard left

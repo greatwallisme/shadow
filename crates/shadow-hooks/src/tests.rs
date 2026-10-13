@@ -186,11 +186,12 @@ fn test_stdout_noise_diagnosis_predicate() {
         "   \n",
         parse_announcement_for_test("   \n").as_ref(),
     ));
-    // A parseable announcement is fine.
+    // A parseable announcement is fine — including the trailing newline the
+    // real `echo` shape carries (the parser trims).
     assert!(!announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "{\"decision\":\"blocked\"}",
-        parse_announcement_for_test("{\"decision\":\"blocked\"}").as_ref(),
+        "{\"decision\":\"blocked\"}\n",
+        parse_announcement_for_test("{\"decision\":\"blocked\"}\n").as_ref(),
     ));
     // Non-decision faces' stdout has its own consumer (the `prompt` form) or
     // none — diagnosing them would be noise.
@@ -2217,13 +2218,19 @@ async fn test_async_cwd_changed_carries_payload() {
         .run(HookEvent::CwdChanged, &context, None)
         .await
         .expect("dispatches");
-    for _ in 0..200 {
-        if marker.exists() {
+    // Wait for the DOCUMENT, not the file: `cat > marker` opens (creates)
+    // the file before the stdin write lands, so under load the existence
+    // poll used to read an empty document and fail the parse.
+    let mut recorded = String::new();
+    for _ in 0..500 {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && !text.trim().is_empty()
+        {
+            recorded = text;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let recorded = std::fs::read_to_string(&marker).expect("the async hook wrote the payload");
     let payload: serde_json::Value = serde_json::from_str(recorded.trim()).expect("one document");
     assert_eq!(payload["old_cwd"], "/from", "old_cwd rides: {payload}");
     assert_eq!(payload["new_cwd"], "/to", "new_cwd rides: {payload}");

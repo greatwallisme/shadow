@@ -2413,28 +2413,14 @@ pub(crate) fn apply_hooks_for_profile(
     reload_producer: bool,
 ) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
-    // The harvest-chain assembly (REQ-SHADOW-042-CORE/CONFIG): when the
-    // operator opted in AND the session has an id, the session-env root is
-    // created here so the hook's SHADOW_ENV_FILE target always has a home.
-    // Idempotent across the reload re-apply (same session id, same root).
-    if !shadow_config::hooks_session_env_enabled(config) {
-        wired_context.set_session_env_dir(None);
-    } else if let (Some(session_id), Some(home)) = (
-        wired_context.session_id_snapshot(),
-        shadow_protocol::platform::home_dir(),
-    ) {
-        let dir = home.join(".shadow").join("session-env").join(&session_id);
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            let message = format!(
-                "shadow: warning: hooks.session_env could not create {}: {error}; \
-                 the harvest chain stays off",
-                dir.display()
-            );
-            err_out(&message);
-        } else {
-            wired_context.set_session_env_dir(Some(dir));
-        }
-    }
+    // The harvest-chain gate (REQ-SHADOW-042-CORE/CONFIG): the apply face
+    // only ARMS the switch. The session-env root itself is derived lazily
+    // from the CURRENT session id at first Bash/hook dispatch (see
+    // `ToolContext::session_env_dir_snapshot`) — the id does not exist yet
+    // at this point on the run/interactive/serve faces, and the fork sites
+    // (`/clear` / `/rewind` / `/resume`) re-point it later, so an eagerly
+    // created directory would either never appear or outlive its session.
+    wired_context.set_session_env_enabled(shadow_config::hooks_session_env_enabled(config));
     // The 228 contract retired the config_change REJECTION globally, but the
     // producer exists only in the session faces that run the reload apply
     // (interactive / rpc). A producer-less face would load the section and
@@ -2461,6 +2447,24 @@ pub(crate) fn apply_hooks_for_profile(
         .cloned();
     let runner = build_hook_runner(&entries, wired_context, startup_profile, vault);
     agent.enable_hooks(runner);
+    Ok(())
+}
+
+/// Mirrors the startup-configured effort into the session identity faces
+/// (REQ-SHADOW-042-CORE/HOOKS): [`resolve_effort`] already reaches the
+/// provider constructor, but that path alone left the effort latch and the
+/// shared cell empty — Bash and hook children exported no `SHADOW_EFFORT`
+/// even though the session ran at the configured level, until the first
+/// `/effort` flip. This drives the SAME value through `set_effort`, the one
+/// write that fills provider, latch and cell together. The default tier
+/// resolves to `None` (unset ≡ medium by contract 135) and exports no key.
+pub(crate) fn apply_startup_effort(
+    agent: &shadow_core::agent::AgentLoop,
+    config: Option<&shadow_config::Config>,
+) -> Result<(), String> {
+    if let Some(effort) = resolve_effort(config)? {
+        agent.set_effort(effort);
+    }
     Ok(())
 }
 
@@ -3513,10 +3517,7 @@ pub(crate) async fn fire_session_end_hook(agent: &AgentLoop) {
     if let Err(reason) = agent
         .fire_host_event(
             shadow_hooks::HookEvent::SessionEnd,
-            shadow_hooks::HookContext {
-                cwd: agent.tool_context().cwd.get(),
-                ..shadow_hooks::HookContext::default()
-            },
+            agent.hook_identity_context(agent.tool_context().cwd.get()),
         )
         .await
     {
@@ -4333,6 +4334,9 @@ pub async fn run(
     // shared assembly (a misconfigured hook fails the startup here, the
     // same contract-048 discipline the provider credentials apply). The
     // wired context feeds the agent-hook bridge (163 review fix F2).
+    if let Err(e) = apply_startup_effort(&agent, config.as_ref()) {
+        return fail(json, &e, 2);
+    }
     if let Err(e) = apply_hooks_for_profile(
         &mut agent,
         &wired_context,

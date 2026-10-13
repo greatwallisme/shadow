@@ -392,8 +392,7 @@ impl AgentLoop {
         self.pending_compaction_turn = Some(pre_turn.clone());
         let context = shadow_hooks::HookContext {
             message: Some("manual".to_owned()),
-            cwd: self.context.cwd.get(),
-            ..shadow_hooks::HookContext::default()
+            ..self.hook_identity_context(self.context.cwd.get())
         };
         self.fire_face_awaited(
             super::hooks::HookFace::PreCompact,
@@ -595,8 +594,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 message: Some("auto threshold".to_owned()),
-                cwd: self.context.cwd.get(),
-                ..shadow_hooks::HookContext::default()
+                ..self.hook_identity_context(self.context.cwd.get())
             };
             let turn = self.compaction_turn_id();
             // Contract 229 review fix: the SAME id rides the round's
@@ -1064,8 +1062,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 message: Some("auto recovery".to_owned()),
-                cwd: self.context.cwd.get(),
-                ..shadow_hooks::HookContext::default()
+                ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_awaited(
                 super::hooks::HookFace::PreCompact,
