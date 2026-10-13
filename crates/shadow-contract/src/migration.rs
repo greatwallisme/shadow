@@ -8,11 +8,17 @@
 //! truncated, and a PRESENT non-integer version is a malformed header). Every
 //! shipped step is a header-identity: event lines ride verbatim, and blank
 //! lines — which are not events — are not preserved.
-//! The production read paths (`shadow-rollout`'s `read_session` AND its
-//! `read_list_facts` scan — every consumer that parses session event lines)
-//! route ALL lines through [`migrate_session`], so there is no direct-read
-//! bypass: a [`StepKind::EventRewrite`] step may only ship together with its
-//! event transform in `apply_step`, which those read paths then apply by
+//! The production read paths (`shadow-rollout`'s `read_session` and its
+//! `read_list_facts` scan) route every line through [`migrate_session`],
+//! and the checkpoint-hash scan routes normal-size files through it too —
+//! its oversize branch hashes RAW lines above the migration bound (a
+//! memory limit), so an [`StepKind::EventRewrite`] transform must keep
+//! hash-bearing bytes stable or reconcile that branch when it ships. With
+//! that surface honored there is no direct-read bypass: an
+//! [`StepKind::EventRewrite`] step carries its event transform on the step
+//! itself ([`event_step`] is the only constructor that can produce one),
+//! and [`migrate_session`] folds every event line through the transforms
+//! of the steps that apply — the transform reaches every read path by
 //! construction.
 
 use std::borrow::Cow;
@@ -20,7 +26,7 @@ use std::borrow::Cow;
 use serde_json::Value;
 use shadow_protocol::CURRENT_SESSION_VERSION;
 
-use crate::versioning::{BreakingChange, MigrationStep, Surface};
+use crate::versioning::{BreakingChange, EventTransform, MigrationStep, Surface};
 
 /// What kind of transform one migration step performs — the
 /// machine-checkable marker the read-path wiring discipline keys on
@@ -32,18 +38,20 @@ pub enum StepKind {
     /// The step reshapes the header only (or nothing at all); event lines
     /// ride verbatim and the read path may continue to copy them through.
     HeaderIdentity,
-    /// The step rewrites event lines. Shipping one requires the matching
-    /// event transform in `apply_step`; the rollout read paths route every
-    /// line through [`migrate_session`], so the transform takes effect on
-    /// load by construction.
+    /// The step rewrites event lines. Its transform rides the step —
+    /// [`event_step`] is the only constructor that can produce one, so a
+    /// transform-less event step cannot be expressed — and
+    /// [`migrate_session`] folds every event line through the transforms of
+    /// the steps that apply, so the transform takes effect on load by
+    /// construction.
     EventRewrite,
 }
 
-/// Builds one migration step (the session step table's single constructor:
-/// every step transforms one header version into the next with the same
-/// identity-on-header shape, so the table stays scannable per line). A
-/// future event-level step must be constructed explicitly with
-/// [`StepKind::EventRewrite`] and carry its transform in `apply_step`.
+/// Builds one migration step (the session step table's header-step
+/// constructor: every header step transforms one header version into the
+/// next with the same identity-on-header shape, so the table stays
+/// scannable per line). An event-level step must be constructed explicitly
+/// with [`event_step`], which requires its transform.
 fn step(version: u32, description: &str, automatic: &str) -> MigrationStep {
     MigrationStep {
         change: BreakingChange {
@@ -53,7 +61,35 @@ fn step(version: u32, description: &str, automatic: &str) -> MigrationStep {
         },
         automatic: automatic.to_owned(),
         kind: StepKind::HeaderIdentity,
+        event_transform: None,
     }
+}
+
+/// Builds one event-level migration step — the ONLY way to construct a
+/// [`StepKind::EventRewrite`] step, and the transform is a required
+/// argument: the marker cannot exist without its implementation.
+///
+/// The transform contract — what the mechanism hands the author and what
+/// it demands back:
+/// - Input is every event line of every file whose header version is older
+///   than the step, as RAW JSON text (not a parsed value). A transform must
+///   not rewrite bytes inside user-controlled string payloads.
+/// - Lines written in the step's own (or newer) vocabulary legally ride
+///   under old headers (mixed-version session files are a documented fact),
+///   so a transform must be idempotent on already-new lines.
+/// - Returning `None` keeps the caller's borrowed bytes (the zero-copy
+///   fast path).
+#[must_use]
+pub fn event_step(
+    version: u32,
+    description: &str,
+    automatic: &str,
+    transform: EventTransform,
+) -> MigrationStep {
+    let mut step = step(version, description, automatic);
+    step.kind = StepKind::EventRewrite;
+    step.event_transform = Some(transform);
+    step
 }
 
 /// Migration steps for the session surface, oldest first.
@@ -385,6 +421,17 @@ pub struct HeaderMigration {
 /// when the line is not a JSON object or its `version` is present but not
 /// a non-negative integer.
 pub fn migrate_header(line: &str) -> Result<HeaderMigration, MigrationError> {
+    migrate_header_with_steps(line, &session_migrations())
+}
+
+/// The header half of [`migrate_header`] against a caller-supplied step
+/// table — the single place the header loop and the version bump live
+/// (the synthetic-table tests drive the session-level seam, which calls
+/// through to this).
+fn migrate_header_with_steps(
+    line: &str,
+    steps: &[MigrationStep],
+) -> Result<HeaderMigration, MigrationError> {
     let mut header: Value =
         serde_json::from_str(line).map_err(|e| MigrationError::BadHeader(e.to_string()))?;
     if !header.is_object() {
@@ -419,12 +466,12 @@ pub fn migrate_header(line: &str) -> Result<HeaderMigration, MigrationError> {
         });
     }
     let mut applied = Vec::new();
-    for step in session_migrations() {
+    for step in steps {
         let v = step.change.version;
         // Apply every step whose version is newer than the file's version,
         // in order: each step produces the next schema.
         if v > from && v <= CURRENT_SESSION_VERSION {
-            apply_step(&mut header, &step);
+            apply_step(&mut header, step);
             applied.push(v);
         }
     }
@@ -439,10 +486,11 @@ pub fn migrate_header(line: &str) -> Result<HeaderMigration, MigrationError> {
 
 /// Applies one migration step to a header in place.
 fn apply_step(header: &mut Value, step: &MigrationStep) {
-    // Exhaustive on [`StepKind`]: a new kind (or an `EventRewrite` step)
-    // must land here with its concrete transform — the read path routes
-    // every line through this table by construction, so an unhandled kind
-    // is a compile error, not a silent skip.
+    // Exhaustive on [`StepKind`]: a new kind must land here with its
+    // header-side semantics. An `EventRewrite` step is a header-side no-op
+    // BY DESIGN — its event transform rides the step (`event_step`) and
+    // `migrate_session` folds event lines through it; the step's version
+    // bump happens in `migrate_header_with_steps` regardless of the kind.
     match step.kind {
         StepKind::HeaderIdentity => {
             let Some(obj) = header.as_object_mut() else {
@@ -461,10 +509,9 @@ fn apply_step(header: &mut Value, step: &MigrationStep) {
                 }
             }
         }
-        // No shipped step rewrites event lines yet. The first one ships its
-        // event transform HERE (keyed on `step.change.version`); the rollout
-        // read paths pass event lines through `migrate_session`, so the
-        // transform reaches every load and list path without further wiring.
+        // Header side of an event-level step: nothing to transform here.
+        // The event-side work is the step's own transform, folded by
+        // `migrate_session_with_steps` over every event line.
         StepKind::EventRewrite => {}
     }
 }
@@ -486,29 +533,78 @@ pub struct SessionMigration<'a> {
 /// version — the single transform every read path routes session lines
 /// through (contract 034).
 ///
-/// Every non-empty event line is preserved verbatim today (events are
-/// append-only facts; all shipped steps are header-identities), so no
-/// events are lost; blank lines are not events and are not preserved.
+/// Every non-empty event line rides verbatim unless a shipped
+/// [`StepKind::EventRewrite`] step applies to the file's version range —
+/// an event transform rides its step ([`event_step`]), and the fold below
+/// applies it on load by construction. Today all shipped steps are
+/// header-identities, so event lines are borrowed verbatim (zero-copy fast
+/// path); blank lines are not events and are not preserved.
 ///
 /// # Errors
 ///
 /// Returns [`MigrationError::UnknownVersion`] / [`MigrationError::BadHeader`]
 /// from the header migration.
 pub fn migrate_session<'a>(lines: &[&'a str]) -> Result<SessionMigration<'a>, MigrationError> {
+    migrate_session_with_steps(lines, &session_migrations())
+}
+
+/// The full-file half of [`migrate_session`] against a caller-supplied step
+/// table — the seam the synthetic-table tests drive to prove the event
+/// fold end to end (the production table carries no `EventRewrite` step
+/// today, so only a synthetic one can exercise the transform path).
+fn migrate_session_with_steps<'a>(
+    lines: &[&'a str],
+    steps: &[MigrationStep],
+) -> Result<SessionMigration<'a>, MigrationError> {
     let header_line = lines.first().ok_or_else(|| {
         MigrationError::BadHeader("empty session file: no header line".to_owned())
     })?;
-    let migrated = migrate_header(header_line)?;
+    let migrated = migrate_header_with_steps(header_line, steps)?;
+    // The event transforms that apply to THIS file, oldest first. `applied`
+    // is exactly the ordered subsequence of in-range steps (the header loop
+    // above built it from this same table), so one cursor walk pairs each
+    // applied version with its step — no second applicability predicate to
+    // keep in agreement. The transform rides the step (`event_step`), so
+    // presence here IS the implementation — no version dispatch to forget.
+    // Empty today (no shipped event step), which keeps the loop on the
+    // borrowed verbatim fast path.
+    let mut next_applied = 0usize;
+    let transforms: Vec<EventTransform> = steps
+        .iter()
+        .filter_map(|step| {
+            if next_applied < migrated.applied.len()
+                && migrated.applied[next_applied] == step.change.version
+            {
+                next_applied += 1;
+                step.event_transform
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut out = Vec::with_capacity(lines.len());
     out.push(Cow::Owned(
         serde_json::to_string(&migrated.header)
             .map_err(|e| MigrationError::BadHeader(e.to_string()))?,
     ));
-    // Events ride borrowed and verbatim: append-only, never dropped, never
-    // copied unless a step rewrites them.
+    // Events ride borrowed and verbatim unless an applicable step's
+    // transform rewrites them: append-only facts, never dropped, never
+    // copied without a rewrite (a `None` from the transform keeps the
+    // borrowed bytes even inside a rewriting file).
     for line in lines.iter().skip(1) {
-        if !line.trim().is_empty() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if transforms.is_empty() {
             out.push(Cow::Borrowed(*line));
+        } else {
+            let mut current = Cow::Borrowed(*line);
+            for transform in &transforms {
+                if let Some(rewritten) = transform(&current) {
+                    current = Cow::Owned(rewritten);
+                }
+            }
+            out.push(current);
         }
     }
     Ok(SessionMigration {
@@ -544,4 +640,95 @@ pub enum MigrationError {
         /// Maximum version this build understands.
         current: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The synthetic event steps chain migration vocabulary forward: the
+    // first rewrites the legacy kind into the v2 spelling, the second
+    // renames that into the v3 spelling — transform N+1 receives
+    // transform N's OUTPUT, which is exactly the chained semantics (each
+    // step reads the schema the previous one produced).
+    fn rewrite_legacy_kind(line: &str) -> Option<String> {
+        line.contains("\"legacy_tool_result\"")
+            .then(|| line.replace("\"legacy_tool_result\"", "\"tool_result\""))
+    }
+
+    fn rename_tool_result(line: &str) -> Option<String> {
+        line.contains("\"kind\":{\"type\":\"tool_result\"")
+            .then(|| line.replace("\"tool_result\"", "\"tool_result_v2\""))
+    }
+
+    fn synthetic_table() -> Vec<MigrationStep> {
+        vec![
+            step(1, "synthetic initial schema", "synthetic header default"),
+            event_step(
+                2,
+                "synthetic event rewrite",
+                "synthetic event lines rewrite the legacy kind",
+                rewrite_legacy_kind,
+            ),
+            event_step(
+                3,
+                "synthetic event rename",
+                "synthetic event lines rename the rewritten kind",
+                rename_tool_result,
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_event_rewrite_step_transform_folds_every_event_line() {
+        let header = "{\"format\":\"shadow-session\",\"version\":1,\"session_id\":\"s\"}";
+        let touched = r#"{"seq":1,"kind":{"type":"legacy_tool_result"}}"#;
+        let untouched = r#"{"seq":2,"kind":{"type":"user_prompt","text":"hi"}}"#;
+        let lines = [header, touched, untouched];
+
+        let migrated = migrate_session_with_steps(&lines, &synthetic_table())
+            .expect("the synthetic table migrates the file");
+        assert_eq!(migrated.applied, vec![2, 3]);
+        // The touched line is the CHAIN's output — step v2 rewrites the
+        // legacy kind, step v3 renames that rewrite. This is the assertion
+        // the pre-wiring read path cannot satisfy, and it pins the fold
+        // order (later steps see earlier steps' output).
+        assert_eq!(
+            migrated.lines[1],
+            r#"{"seq":1,"kind":{"type":"tool_result_v2"}}"#
+        );
+        assert!(matches!(migrated.lines[1], Cow::Owned(_)));
+        // The untouched line rides borrowed — zero copy even inside a
+        // rewriting file.
+        assert_eq!(migrated.lines[2], untouched);
+        assert!(matches!(migrated.lines[2], Cow::Borrowed(_)));
+
+        // A file already at the current version is outside the step's
+        // range: every line rides borrowed verbatim.
+        let current_header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":{CURRENT_SESSION_VERSION},\"session_id\":\"s\"}}"
+        );
+        let current_lines = [current_header.as_str(), touched, untouched];
+        let already = migrate_session_with_steps(&current_lines, &synthetic_table())
+            .expect("a current-version file needs no steps");
+        assert!(already.applied.is_empty());
+        assert_eq!(already.lines[1], touched);
+        assert!(matches!(already.lines[1], Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_event_rewrite_kind_implies_transform_invariant() {
+        // The production table pins the constructor invariant: an
+        // `EventRewrite` marker never ships without its transform, and a
+        // transform never rides a header-identity step. Vacuous today (no
+        // shipped event step) and load-bearing the moment one lands.
+        for step in session_migrations() {
+            assert_eq!(
+                step.kind == StepKind::EventRewrite,
+                step.event_transform.is_some(),
+                "step v{} breaks the EventRewrite/transform pairing",
+                step.change.version
+            );
+        }
+    }
 }

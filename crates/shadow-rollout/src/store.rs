@@ -5315,16 +5315,19 @@ mod tests {
         }
         // Tripwire pin: the migration table carries no `EventRewrite` step
         // today, so verbatim rides are the correct current behavior. The
-        // first one MUST ship its event transform in `apply_step` (the
-        // exhaustive arm) and re-verify BOTH reader tripwires — this test
-        // and `test_list_face_routes_lines_through_contract_migration` —
-        // the load and list read paths already route every line through
-        // the transform, and they are the only two event-line consumers.
+        // first one carries its event transform ON the step (`event_step`)
+        // and folds on load by construction — shipping one still demands a
+        // conscious re-verify of ALL THREE line consumers: this load test,
+        // `test_list_face_routes_lines_through_contract_migration`, AND the
+        // checkpoint-hash scan (`collect_own_checkpoint_hashes`), whose
+        // oversize branch hashes RAW lines above the migration bound — an
+        // event transform that rewrites hash-bearing bytes must reconcile
+        // that branch or the gc sweep diverges across file sizes.
         assert!(
             !shadow_contract::migration::session_migrations()
                 .iter()
                 .any(|step| step.kind == shadow_contract::StepKind::EventRewrite),
-            "an EventRewrite step shipped: verify its apply_step transform lands on load AND list"
+            "an EventRewrite step shipped: its transform folds on load by construction — re-verify the load, list, AND checkpoint-hash consumers"
         );
     }
 

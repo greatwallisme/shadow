@@ -6,7 +6,7 @@ v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默�
 
 - `cli.rs` — 冻结 CLI 表面快照 + `contract_regression` 比对（活表面漂移即失败，按名字集合比对）；`shadow-cli` 改 flags/子命令必须同步这里
 - `versioning.rs` — 破坏性变更登记：每个变更带版本号与迁移路径；版本号=该面目标 schema 版本（v1=冻结基线，各面一致）；会话双台账 `(version, kind)` 集合相等由守卫测试强制（首个 `EventRewrite` 步须同步扩登记面）
-- `migration.rs` — session JSONL 加载时迁移（`migrate_session` 单变换，头行+事件行全过；事件行借入零拷贝；事件级步由 `StepKind::EventRewrite` 标记，`apply_step` 穷尽臂强制落变换；越界版本号不截断直接拒绝、存在的非整数 version 报 `BadHeader` 不折叠 v0）；`shadow-rollout` `read_session` 与列表事实扫描 `read_list_facts` 双面已接线
+- `migration.rs` — session JSONL 加载时迁移（`migrate_session` 单变换，头行+事件行全过；事件行借入零拷贝；事件级步由 `StepKind::EventRewrite` 标记，变换随步携带——`event_step` 唯一构造口，`migrate_session` 按适用版本区间折叠应用，无事件级步时保持逐字零拷贝快路径；越界版本号不截断直接拒绝、存在的非整数 version 报 `BadHeader` 不折叠 v0）；`shadow-rollout` `read_session` 与列表事实扫描 `read_list_facts` 双面已接线
 - `upstream.rs` — provider 上游兼容基线：钉住的 API 版本 → owner 模块映射，`excluded` 排除区变更报有意忽略，漂移即回归失败；`shadow-provider` 适配器改动必须同步
 
 ## 验证

@@ -65,8 +65,14 @@ pub struct BreakingChange {
     pub description: String,
 }
 
+/// One event line's migration transform, carried by its
+/// [`StepKind::EventRewrite`](crate::migration::StepKind::EventRewrite) step.
+/// Returns the rewritten line, or `None` when the line is untouched (the
+/// caller keeps the borrowed bytes — the zero-copy fast path).
+pub(crate) type EventTransform = fn(&str) -> Option<String>;
+
 /// The automatic migration attached to a breaking change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct MigrationStep {
     /// The breaking change this migration handles.
     pub change: BreakingChange,
@@ -77,7 +83,27 @@ pub struct MigrationStep {
     /// machine-checkable marker the read-path wiring discipline keys on
     /// (contract 034).
     pub kind: crate::migration::StepKind,
+    /// The event transform, present exactly when `kind` is
+    /// [`StepKind::EventRewrite`](crate::migration::StepKind::EventRewrite).
+    /// The transform rides the step — `event_step` is the only constructor
+    /// that sets this, so a transform-less event step cannot be expressed —
+    /// and `migrate_session` folds every event line through it on load.
+    pub(crate) event_transform: Option<EventTransform>,
 }
+
+impl PartialEq for MigrationStep {
+    fn eq(&self, other: &Self) -> bool {
+        // Ledger-data equality: the transform is deliberately excluded.
+        // Two steps are the same step by their registered data, not by
+        // function-pointer address — addresses are not meaningful identity
+        // (the same fn can land at different addresses across codegen
+        // units), and comparing them is exactly what
+        // `unpredictable_function_pointer_comparisons` warns about.
+        self.change == other.change && self.automatic == other.automatic && self.kind == other.kind
+    }
+}
+
+impl Eq for MigrationStep {}
 
 /// Registry of all breaking changes with their migrations (contract 034).
 #[derive(Debug, Clone, Default)]
@@ -138,6 +164,7 @@ impl ChangeLog {
             // first `StepKind::EventRewrite` step in the migration table
             // turns that test red until registration grows the kind too.
             kind: crate::migration::StepKind::HeaderIdentity,
+            event_transform: None,
         });
         Ok(())
     }

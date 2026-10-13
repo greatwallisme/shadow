@@ -84,6 +84,16 @@ satisfies: [REQ-SHADOW-023]
   并且 事件行逐字保留
   并且 迁移表当前无 `StepKind::EventRewrite` 步（绊线钉）
 
+场景: 事件级迁移步按构造成效
+  测试:
+    过滤: test_event_rewrite_step_transform_folds_every_event_line
+    层级: 单元
+  假设 合成迁移表含携带变换的 `StepKind::EventRewrite` 步
+  当 迁移链按合成表迁移该步版本区间内的会话文件
+  那么 事件行按步序叠加变换输出且头行版本照常推进
+  并且 变换未触及的事件行保持零拷贝借用
+  并且 已在当前版本的文件事件行逐字借用（变换不适用）
+
 场景: 列表事实同走单变换
   测试:
     过滤: test_list_face_routes_lines_through_contract_migration

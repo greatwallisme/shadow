@@ -167,3 +167,5 @@
 | 配置热加载 | 034 排除范围（:239） | 归合约 019，非差距 |
 | OAuth 订阅类 provider、自定义 provider 扩展、网络代理 | PRD §7.9（prd.md:624-627）、prd-non-v1-inventory 第 9a/9b/9c 项 | roadmap 零实现；非 034 差距 |
 | `shadow-219` 等既有词汇迁移步 | 034 已定决策（:19-21） | 已登记（`HeaderIdentity`），非差距 |
+
+<!-- 清偿批注 2026-10-13（第三方复审修复战役批6-#3）：N-1/S-1 已修复——`StepKind::EventRewrite` 事件级迁移机制接线：变换随步携带（`MigrationStep.event_transform` 字段 + `event_step` 唯一构造口，无变换的事件步不可表达，手写 PartialEq 排除 fn 地址比较），`migrate_session` 按适用版本区间折叠应用每条事件行（合成双步表判别测试红验实弹：剥折叠分支即转红），`apply_step` 的 `EventRewrite` 臂归真为头行侧有意 no-op；顺带归真三处假命题=「only two event-line consumers」（实为三，checkpoint-hash 扫描超限分支哈希 raw 行，store.rs 绊线钉已点名对账义务）+「every consumer routes all lines」+「synthetic-table tests drive 本缝」。本报告 :16/:44-56/:117/:147/:151 的「apply_step 空实现/机制无法兑现」表述及 :158「首个 EventRewrite 步须同步扩登记面无落地路径」自此失效（落地路径=双台账守卫红→扩 register），行号以批6-#3 提交为准。 -->
