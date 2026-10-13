@@ -2281,34 +2281,52 @@ impl SessionStore {
     }
 
     /// Exports the audit projection of a session with sensitive fields redacted
-    /// (HLD §2.4).
+    /// (HLD §2.4). The projection rides a `resume` (chain-scoped) read; the
+    /// serialization itself is [`export_projection`], shared with the CLI
+    /// export face so the byte SHAPE cannot drift (the read scopes differ by
+    /// design and legitimately diverge on a forked session).
     ///
     /// # Errors
     ///
     /// Returns an error when the session cannot be loaded.
     pub fn export(&self, session_id: &str, format: ExportFormat) -> Result<String, SessionError> {
         let loaded = self.resume(session_id)?;
-        let projected = loaded
-            .events
-            .iter()
-            .filter(|e| is_audit_event(&e.kind))
-            .map(redact_event)
-            .collect::<Vec<_>>();
-        Ok(match format {
-            ExportFormat::Jsonl => projected
+        Ok(export_projection(&loaded.events, format))
+    }
+}
+
+/// Serializes the audit projection of `events` in `format` (HLD §2.4).
+/// Free-standing so every reader emits the SAME byte shape: the store face
+/// reads `resume`-scoped while the CLI export face reads `load`-scoped (one
+/// session file), and on a forked session the two scopes legitimately differ
+/// — only the serialization is single-sourced here. The redaction wash rides
+/// the Jsonl arm, where event payloads serialize; the Csv arm emits three
+/// system-minted scalars (`seq`, the event-type word, `turn_id` — minted
+/// "turn-N" or a UUIDv7, never delimiter-bearing) so it streams the filter
+/// without cloning or washing payloads.
+#[must_use]
+pub fn export_projection(events: &[Event], format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Jsonl => {
+            let projected = events
+                .iter()
+                .filter(|e| is_audit_event(&e.kind))
+                .map(redact_event)
+                .collect::<Vec<_>>();
+            projected
                 .iter()
                 .map(|e| serde_json::to_string(e).expect("audit event serializes"))
                 .collect::<Vec<_>>()
-                .join("\n"),
-            ExportFormat::Csv => {
-                let mut out = String::from("seq,type,turn_id\n");
-                for e in &projected {
-                    writeln!(out, "{},{},{}", e.seq, e.kind.type_name(), e.turn_id)
-                        .expect("string writes");
-                }
-                out
+                .join("\n")
+        }
+        ExportFormat::Csv => {
+            let mut out = String::from("seq,type,turn_id\n");
+            for e in events.iter().filter(|e| is_audit_event(&e.kind)) {
+                writeln!(out, "{},{},{}", e.seq, e.kind.type_name(), e.turn_id)
+                    .expect("string writes");
             }
-        })
+            out
+        }
     }
 }
 
@@ -3485,6 +3503,7 @@ mod tests {
     };
 
     use crate::SessionError;
+    use crate::export_projection;
 
     use super::{
         ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
@@ -5547,6 +5566,88 @@ mod tests {
         let csv = store.export(&id, ExportFormat::Csv).expect("exports csv");
         assert!(csv.starts_with("seq,type,turn_id\n"));
         assert!(csv.contains("tool_call"));
+    }
+
+    #[test]
+    fn test_export_projection_serializer_shape_and_read_scopes() {
+        // The store face serializes a `resume` (chain-scoped) read while the
+        // CLI export face feeds a `load` (single-file-scoped) read into the
+        // SAME serializer (HLD §2.4). On a FORKED session the two scopes
+        // legitimately differ — resume carries the inherited prefix, load
+        // does not — so the pin is the serializer's byte shape on each scope
+        // (review: asserting byte equality between the two faces is
+        // tautological, they are the same function), plus the non-audit
+        // exclusion and the wash riding the jsonl arm only.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append(
+                &parent,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::UserPrompt {
+                        text: "parent prompt".to_owned(),
+                        images: Vec::new(),
+                    },
+                    origin: None,
+                },
+            )
+            .expect("appends parent prompt");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        store
+            .append(&child, &event(2, "streamed chunk"))
+            .expect("appends streamed chunk");
+        store
+            .append(
+                &child,
+                &Event {
+                    seq: 3,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::UserPrompt {
+                        text: "api_key = sk-branch-secret".to_owned(),
+                        images: Vec::new(),
+                    },
+                    origin: None,
+                },
+            )
+            .expect("appends child prompt");
+
+        let child_loaded = store.load(&child).expect("loads child");
+        let load_scoped_csv = export_projection(&child_loaded.events, ExportFormat::Csv);
+        assert_eq!(
+            load_scoped_csv, "seq,type,turn_id\n3,user_prompt,t\n",
+            "the load scope sees only the child file's audited events: {load_scoped_csv}"
+        );
+        let resume_scoped_csv = store.export(&child, ExportFormat::Csv).expect("exports");
+        assert_eq!(
+            resume_scoped_csv, "seq,type,turn_id\n1,user_prompt,t\n3,user_prompt,t\n",
+            "the resume scope also carries the inherited parent prefix: {resume_scoped_csv}"
+        );
+        assert!(
+            !load_scoped_csv.contains("streamed chunk"),
+            "the non-audit TextDelta never rides the summary"
+        );
+
+        let load_scoped_jsonl = export_projection(&child_loaded.events, ExportFormat::Jsonl);
+        assert!(
+            !load_scoped_jsonl.contains("sk-branch-secret")
+                && load_scoped_jsonl.contains("<redacted>"),
+            "the wash rides the jsonl arm: {load_scoped_jsonl}"
+        );
+        let resume_scoped_jsonl = store.export(&child, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            resume_scoped_jsonl.contains("parent prompt")
+                && resume_scoped_jsonl.contains("<redacted>"),
+            "the resume scope washes the inherited prefix too: {resume_scoped_jsonl}"
+        );
     }
 
     #[test]

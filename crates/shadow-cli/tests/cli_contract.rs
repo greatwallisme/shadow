@@ -39,9 +39,9 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v11 (2026-10-11): the `vault` command joins the set; kept in
-        // lockstep with `shadow_contract::cli_surface`.
-        snapshot_version: 11,
+        // v12 (2026-10-13): the `audit` export gains `--format jsonl|csv`;
+        // kept in lockstep with `shadow_contract::cli_surface`.
+        snapshot_version: 12,
         global_flags,
         commands,
     }
@@ -71,15 +71,16 @@ fn test_cli_contract_stable() {
 #[test]
 fn test_cli_contract_snapshot_places_session_flags() {
     // Contract 232 + the 2026-10-09 placement revision: the frozen CLI
-    // surface is at snapshot v11 (the 2026-10-11 `vault` command joined),
-    // where the session-mode flags (including `--add-dir`) are NO longer
-    // clap globals — they ride the interactive/run/rpc/serve placements,
-    // so `shadow gc --help` no longer advertises switches gc refuses at
-    // dispatch (user report 2026-10-09). The regression face
-    // (test_cli_contract_stable) compares the LIVE clap surface against
-    // this snapshot, so the placement cannot drift back unnoticed.
+    // surface is at snapshot v12 (the 2026-10-13 `audit --format` flag
+    // joined, after the 2026-10-11 `vault` command), where the session-mode
+    // flags (including `--add-dir`) are NO longer clap globals — they ride
+    // the interactive/run/rpc/serve placements, so `shadow gc --help` no
+    // longer advertises switches gc refuses at dispatch (user report
+    // 2026-10-09). The regression face (test_cli_contract_stable) compares
+    // the LIVE clap surface against this snapshot, so the placement cannot
+    // drift back unnoticed.
     let snapshot = shadow_contract::cli_surface();
-    assert_eq!(snapshot.snapshot_version, 11);
+    assert_eq!(snapshot.snapshot_version, 12);
     assert!(
         snapshot.global_flags.is_empty(),
         "no clap globals remain: {:?}",

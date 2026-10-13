@@ -41,13 +41,17 @@ pub struct CliContract {
 ///   interactive/run/rpc/serve placements — the non-session subcommands
 ///   neither display nor accept them
 /// + REQ-SHADOW-040 revision `vault`, the encrypted credential store
-///   management command, nested actions like `mcp`).
+///   management command, nested actions like `mcp`
+/// + the 2026-10-13 revision `audit --format` (HLD §2.4): the audit
+///   export gains the `jsonl|csv` format selector — the csv arm is the
+///   rollout summary, the jsonl arm the unchanged contract 165 record
+///   projection).
 ///
 /// Two version counters ride this face and they count DIFFERENT things
-/// (review N-3, batch 4b): `snapshot_version` (11) versions THIS snapshot's
+/// (review N-3, batch 4b): `snapshot_version` (12) versions THIS snapshot's
 /// schema — it bumps whenever the captured flag/command set changes shape;
 /// `Surface::Cli` in the shipped changelog versions the user-facing surface
-/// (v9 = the 2026-10-11 `vault` command revision). Neither derives from
+/// (v10 = the 2026-10-13 `audit --format` revision). Neither derives from
 /// the other; both are pinned by guards (the live-surface regression
 /// here, the changelog chain in `tests/contract.rs`).
 ///
@@ -57,7 +61,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 11,
+        snapshot_version: 12,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -113,7 +117,7 @@ pub fn cli_surface() -> CliContract {
             },
             CliCommand {
                 name: "audit".to_owned(),
-                flags: vec!["--out".to_owned()],
+                flags: vec!["--format".to_owned(), "--out".to_owned()],
             },
             CliCommand {
                 // The `mcp` sub-actions (add/refresh/list/remove) are a

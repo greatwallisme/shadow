@@ -113,7 +113,7 @@
 - 审计 = JSONL 的投影视图：保留 `tool_call` / `permission_request` / `permission_denied` / `user_prompt` / `error` / `subagent_*`，
   丢弃纯流式块（`text_delta` / `turn_started`）可留摘要。
 - 导出前**敏感字段脱敏**：`tool_call.arguments` 中的 key / 口令字段替换为 `"<redacted>"`；`error.message` 同。
-- 审计导出格式：JSONL（原样投影）或 CSV 摘要，`--audit-export <session_id> [--format jsonl|csv]`。
+- 审计导出格式：JSONL 记录投影（缺省）或 CSV 摘要，`shadow audit <session_id> [--format jsonl|csv] [--out <path>]`（CSV=`seq,type,turn_id` 摘要，出自 rollout 事件投影；JSONL=shadow-audit 记录投影，contract 165 面）。
 
 ### 2.5 版本迁移
 

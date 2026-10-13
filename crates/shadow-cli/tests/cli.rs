@@ -691,7 +691,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v9, config v2, session v{CURRENT_SESSION_VERSION}, sdk v5"
+            "contract: cli v10, config v2, session v{CURRENT_SESSION_VERSION}, sdk v5"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -1494,6 +1494,19 @@ fn seed_session(dir: &Path, session_id: &str) {
         .expect("session file writes");
 }
 
+/// The contract 165 / AU-3 privacy pin shared by the audit export tests:
+/// every export artifact is owner-only no matter the process umask.
+#[cfg(unix)]
+fn assert_owner_only_export(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path)
+        .expect("export metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "the export is owner-only: {mode:o}");
+}
+
 #[test]
 fn test_audit_export_command_writes_file() {
     let (dir, _guard) = temp_root();
@@ -1539,15 +1552,7 @@ fn test_audit_export_command_writes_file() {
     // serve face's privacy word — the FILE is 0600 (never group/world
     // readable), no matter the process umask.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&out_path)
-            .expect("export metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "the export file is owner-only: {mode:o}");
-    }
+    assert_owner_only_export(&out_path);
 }
 
 #[test]
@@ -1644,6 +1649,112 @@ fn test_audit_export_refuses_overwrite() {
     );
     let content = std::fs::read_to_string(&out_path).expect("file survives");
     assert_eq!(content, "precious bytes", "the existing file is untouched");
+}
+
+#[test]
+fn test_audit_export_csv_format_writes_summary() {
+    // HLD §2.4 / 批6 设计差距 #4: `--format csv` exports the rollout
+    // seq,type,turn_id summary (one row per audited event, payload-free)
+    // while the default jsonl face keeps the shadow-audit record projection.
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "csv-session");
+    let out_path = dir.join("exported-audit.csv");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "csv-session", "--format", "csv", "--out"])
+        .arg(&out_path)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        output.status.success(),
+        "csv export succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = std::fs::read_to_string(&out_path).expect("csv file written");
+    let mut lines = content.lines();
+    assert_eq!(
+        lines.next(),
+        Some("seq,type,turn_id"),
+        "the csv opens with the summary header"
+    );
+    let rows: Vec<&str> = lines.collect();
+    assert_eq!(
+        rows,
+        vec!["1,user_prompt,turn-1", "2,tool_call,turn-1"],
+        "one row per audited event, in event order: {rows:?}"
+    );
+    assert!(
+        !content.contains("sk-seed-secret"),
+        "the csv summary carries no payload, only seq/type/turn_id: {content}"
+    );
+    // The CSV face rides the same private-file discipline as the JSONL
+    // face (contract 165 / AU-3): the export is owner-only regardless of
+    // the process umask.
+    #[cfg(unix)]
+    assert_owner_only_export(&out_path);
+}
+
+#[test]
+fn test_audit_export_csv_default_path_extension() {
+    // Without --out the export lands in the default audit directory with
+    // the format's own extension, and the csv face carries no shadow-audit
+    // header line (the summary header row replaces it).
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "csv-default");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "csv-default", "--format", "csv"])
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        output.status.success(),
+        "default csv export succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let default_path = dir.join(".shadow/audit/csv-default.csv");
+    assert!(
+        default_path.is_file(),
+        "the default csv export rides the csv extension at {}",
+        default_path.display()
+    );
+    let content = std::fs::read_to_string(&default_path).expect("default csv readable");
+    assert!(
+        content.starts_with("seq,type,turn_id\n"),
+        "the summary header row replaces the shadow-audit header line: {content}"
+    );
+}
+
+#[test]
+fn test_audit_export_unknown_format_rejected() {
+    // A spelling outside the jsonl|csv vocabulary is a loud per-face error
+    // that names the offending value and the valid ones, and never touches
+    // the filesystem.
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "fmt-guard");
+    let out_path = dir.join("should-not-exist.csv");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "fmt-guard", "--format", "yaml", "--out"])
+        .arg(&out_path)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        !output.status.success(),
+        "an unknown format is a loud error"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("yaml"),
+        "the error names the offending spelling: {stderr}"
+    );
+    assert!(
+        stderr.contains("jsonl") && stderr.contains("csv"),
+        "the error lists the valid values: {stderr}"
+    );
+    assert!(
+        !out_path.exists(),
+        "no file is left behind by the rejected format"
+    );
 }
 
 // --- Contract 205: the minimal startup profile ---

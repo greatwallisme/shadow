@@ -820,6 +820,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive command only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v9 registration registers");
+    // The v9→v10 CLI surface extension really shipped (HLD §2.4 audit
+    // export format, 2026-10-13): the `audit` export gains `--format
+    // jsonl|csv` — `csv` is the rollout seq,type,turn_id summary, `jsonl`
+    // the unchanged contract 165 record projection. Additive flag only —
+    // no data migration.
+    log.register(
+        BreakingChange {
+            version: 10,
+            surface: Surface::Cli,
+            description:
+                "`audit` gains `--format jsonl|csv` (JSONL record projection or CSV summary; default jsonl)"
+                    .to_owned(),
+        },
+        "cli: additive flag only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v10 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

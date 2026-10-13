@@ -190,8 +190,10 @@ fn test_shipped_changelog_registered() {
     // cleanup registered v6 (`gc`, additive with `--dry-run`); contract 232
     // registered v7 (the global `--add-dir` flag); the 2026-10-09 revision
     // registered v8 (the session flags de-globalized to their placements);
-    // REQ-SHADOW-040 registered v9 (the `vault` management command).
-    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 9);
+    // REQ-SHADOW-040 registered v9 (the `vault` management command); the
+    // 2026-10-13 HLD §2.4 revision registered v10 (`audit --format
+    // jsonl|csv`).
+    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 10);
     assert!(
         log.steps()
             .iter()

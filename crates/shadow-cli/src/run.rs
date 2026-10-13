@@ -414,14 +414,61 @@ pub(crate) fn resolve_serve_audit_enabled(
     shadow_config::serve_audit_enabled_from_config(config)
 }
 
+/// The audit export format selector (HLD §2.4): the `jsonl` record
+/// projection (the contract 165 face, the default) or the `csv` summary.
+///
+/// NOT [`shadow_rollout::ExportFormat`]: the two share variant names, but
+/// the `Jsonl` payloads differ — this face serializes shadow-audit records
+/// under a header line, rollout's serializes redacted raw events. Only the
+/// `Csv` arm delegates to rollout's serializer; never map the enums
+/// wholesale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuditExportFormat {
+    /// One shadow-audit record per line under the single-source header line.
+    Jsonl,
+    /// The rollout event-projection summary: `seq,type,turn_id` per audited
+    /// event, payload-free.
+    Csv,
+}
+
+impl AuditExportFormat {
+    /// Parses the `--format` spelling. The flag's absence is the `jsonl`
+    /// default; anything outside the `jsonl|csv` vocabulary is a loud
+    /// per-face error naming the valid values.
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("jsonl") => Ok(Self::Jsonl),
+            Some("csv") => Ok(Self::Csv),
+            Some(other) => Err(format!(
+                "unknown audit export format `{other}`; expected jsonl or csv"
+            )),
+        }
+    }
+
+    /// The default export file extension for this format.
+    #[must_use]
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Csv => "csv",
+        }
+    }
+}
+
 /// Builds one audit export for a stored session (contract 165, export
-/// entry point): the bytes come from `shadow_audit::AuditLog::export_bytes`
-/// with the single-source header line first (review fix: one line-assembly
-/// face in the audit crate, every line newline-terminated — the same byte
-/// shape the serve entry's `writeln!` produces). Returns `Err` when the
-/// session does not exist (the message lists the available sessions so a
-/// typo is diagnosable, and the caller writes no file).
-pub(crate) fn audit_export_bytes(session_id: &str) -> Result<Vec<u8>, String> {
+/// entry point). Both formats ride the SAME `load`-scoped read (one session
+/// file, not the resumed chain) so a typo'd id and the file scope behave
+/// identically across formats; only the projection differs — `jsonl` keeps
+/// the shadow-audit record projection with the single-source header line
+/// first (review fix: one line-assembly face in the audit crate, every line
+/// newline-terminated — the same byte shape the serve entry's `writeln!`
+/// produces), `csv` rides the rollout `export_projection` summary. Returns
+/// `Err` when the session does not exist (the message lists the available
+/// sessions so a typo is diagnosable, and the caller writes no file).
+pub(crate) fn audit_export_bytes(
+    session_id: &str,
+    format: AuditExportFormat,
+) -> Result<Vec<u8>, String> {
     let store = session_store();
     let loaded = store.load(session_id).map_err(|e| match e {
         shadow_rollout::SessionError::NotFound { .. } => {
@@ -432,20 +479,28 @@ pub(crate) fn audit_export_bytes(session_id: &str) -> Result<Vec<u8>, String> {
         }
         other => other.to_string(),
     })?;
-    let mut bytes =
-        shadow_audit::AuditLog::header_line(session_id, chrono::Utc::now()).into_bytes();
-    bytes.push(b'\n');
-    bytes.extend(
-        shadow_audit::AuditLog::export_bytes(&loaded.events)
-            .map_err(|e| format!("audit record serialize failed: {e}"))?,
-    );
-    Ok(bytes)
+    Ok(match format {
+        AuditExportFormat::Jsonl => {
+            let mut bytes =
+                shadow_audit::AuditLog::header_line(session_id, chrono::Utc::now()).into_bytes();
+            bytes.push(b'\n');
+            bytes.extend(
+                shadow_audit::AuditLog::export_bytes(&loaded.events)
+                    .map_err(|e| format!("audit record serialize failed: {e}"))?,
+            );
+            bytes
+        }
+        AuditExportFormat::Csv => {
+            shadow_rollout::export_projection(&loaded.events, shadow_rollout::ExportFormat::Csv)
+                .into_bytes()
+        }
+    })
 }
 
 /// The default audit export file for a stored session (contract 165 review
 /// fix): `<cwd>/.shadow/audit/` next to the session store — derived from
 /// the SAME store root resolution `session_store` owns, never re-derived.
-/// The caller appends `<session_id>.jsonl`.
+/// The caller appends `<session_id>.<format extension>`.
 pub(crate) fn default_audit_export_dir() -> std::path::PathBuf {
     session_store().root().join("audit")
 }

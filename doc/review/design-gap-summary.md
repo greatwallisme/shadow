@@ -83,3 +83,5 @@
 
 - 各模块报告 §8 另含「明确 deferred / excluded（非差距）」小表，避免把 roadmap 与排除项误判为缺陷。
 - 本汇总与 §8 均为静态复审结论，未跑 cargo；并发存在的 `specs/shadow-233-resource-profile.spec.md`、`crates/shadow-cli/tests/profile/`、`run.rs`/`prd.md`/`hld.md`/`CLAUDE.md` 改动**不是本次审计产生**（另一 agent 在做 233 resource profile），本审计未触碰。
+
+<!-- 清偿批注 2026-10-13（批6-#4 审计导出设计差距收口）：CSV 与 --format 已接线——`shadow audit <session_id> [--format jsonl|csv] [--out <path>]`（定夺=保持 165 子命令式，HLD §2.4 命令形态归真）；csv=rollout 事件投影 seq,type,turn_id 摘要经 store.rs export_projection 单源序列化（rollout 层早有实现+测试，真差距是 CLI 零接线——原「CSV 零实现」盘点假命题已归真 findings.md §6）；jsonl=shadow-audit 记录投影缺省不变；值级脱敏已于批 1 修复（AU-1）。契约=cli snapshot v12+Surface::Cli v10 additive。 -->

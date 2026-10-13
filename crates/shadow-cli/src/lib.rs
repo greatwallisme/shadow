@@ -374,6 +374,10 @@ pub enum Command {
         /// Write the audit file here instead of the default directory.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// Audit export format: `jsonl` (the record projection, the
+        /// default) or `csv` (the seq,type,turn_id summary).
+        #[arg(long)]
+        format: Option<String>,
     },
     /// Manage MCP servers (contract 186 revision): configure, catalog and
     /// inspect without starting a session — a server added here is
@@ -793,11 +797,15 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             gc_cmd(dry_run)
         }
-        Some(Command::Audit { session_id, out }) => {
+        Some(Command::Audit {
+            session_id,
+            out,
+            format,
+        }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "audit", NO_FLAGS) {
                 return code;
             }
-            audit_cmd(&session_id, out)
+            audit_cmd(&session_id, out, format.as_deref())
         }
         Some(Command::Mcp { action }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "mcp", NO_FLAGS) {
@@ -1584,9 +1592,22 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     }
 }
 
-fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode {
+fn audit_cmd(
+    session_id: &str,
+    out_path: Option<std::path::PathBuf>,
+    format: Option<&str>,
+) -> ExitCode {
+    // The format parses BEFORE anything touches the filesystem: a spelling
+    // outside the vocabulary is a loud usage error that leaves no file.
+    let format = match crate::run::AuditExportFormat::parse(format) {
+        Ok(format) => format,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let target = out_path.unwrap_or_else(|| {
-        crate::run::default_audit_export_dir().join(format!("{session_id}.jsonl"))
+        crate::run::default_audit_export_dir().join(format!("{session_id}.{}", format.extension()))
     });
     if std::fs::symlink_metadata(&target).is_ok() {
         err_out(format!(
@@ -1595,7 +1616,7 @@ fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode
         ));
         return ExitCode::from(2);
     }
-    let bytes = match crate::run::audit_export_bytes(session_id) {
+    let bytes = match crate::run::audit_export_bytes(session_id, format) {
         Ok(bytes) => bytes,
         Err(e) => {
             err_out(format!("shadow: audit export failed: {e}"));
