@@ -106,6 +106,7 @@ pub const DREAM_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/dream.md"
 const MARKER_N: &str = "{{N}}";
 const MARKER_MEMORY_DIR: &str = "{{MEMORY_DIR}}";
 const MARKER_MANIFEST: &str = "{{MANIFEST}}";
+const MARKER_INSTRUCTIONS: &str = "{{INSTRUCTIONS}}";
 
 // The `<memory>` layer directory header now lives in the prompt texts
 // single source (contract 160).
@@ -270,9 +271,15 @@ fn file_stem(path: &Path) -> String {
 
 /// Assembles the extraction prompt from the compiled template: the analysis
 /// window is the fork's own message count, the directory and manifest ride
-/// the store.
+/// the store, and `instructions` is the session's FROZEN `<project-context>`
+/// layer (contract 186 assembly snapshot — never re-read mid-session). The
+/// instruction layer rides the prompt as the dedup checklist (2026-10-14):
+/// the fork already carries the same bytes in its inherited system prompt,
+/// but the "last ~N messages" framing steers attention away from it, so the
+/// extraction prompt repeats the layer at the tail with an explicit
+/// do-not-re-extract rule.
 #[must_use]
-pub fn extraction_prompt(message_count: usize, store: &MemoryStore) -> String {
+pub fn extraction_prompt(message_count: usize, store: &MemoryStore, instructions: &str) -> String {
     EXTRACT_PROMPT_TEMPLATE
         .replace(MARKER_N, &message_count.to_string())
         // MEM-N5 review round 2: this face stays RAW. The template uses
@@ -286,6 +293,36 @@ pub fn extraction_prompt(message_count: usize, store: &MemoryStore) -> String {
         // The DISPLAY face (the `<memory>` layer head) keeps the hygiene.
         .replace(MARKER_MEMORY_DIR, &store.dir().display().to_string())
         .replace(MARKER_MANIFEST, &manifest(store))
+        .replace(MARKER_INSTRUCTIONS, &instructions_slot(instructions))
+}
+
+/// The byte cap for the instruction-layer excerpt in the extraction prompt:
+/// the slot is a dedup checklist, not full context (the fork's inherited
+/// system prompt already carries the same bytes). 12 KiB covers real
+/// instruction chains; a longer chain is cut at a character boundary with a
+/// truncation note.
+const EXTRACTION_INSTRUCTIONS_MAX_BYTES: usize = 12 * 1024;
+
+/// Renders the `{{INSTRUCTIONS}}` slot. The layer bytes are reused VERBATIM:
+/// they are the same trust-gated (159), delimiter-escaped (033
+/// `prefix_inject`) bytes the parent system prompt already carries, so a
+/// second hygiene pass would only diverge the excerpt from the context it
+/// summarizes. An empty layer (no instruction files, untrusted project)
+/// renders an explicit none-loaded line so the section never reads as a
+/// template bug.
+fn instructions_slot(instructions: &str) -> String {
+    let trimmed = instructions.trim();
+    if trimmed.is_empty() {
+        return "(no instruction files loaded)".to_owned();
+    }
+    if trimmed.len() <= EXTRACTION_INSTRUCTIONS_MAX_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = EXTRACTION_INSTRUCTIONS_MAX_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[instruction layer truncated]", &trimmed[..end])
 }
 
 /// The extraction agent's tool table: the write/edit family plus the free
@@ -725,13 +762,17 @@ pub fn extraction_settle(
 /// the surviving entries (`shadow_memory::index_line` — the cross-crate
 /// single source) under the write-time caps.
 ///
-/// Refusal is KEEP-AND-DIAGNOSE: a file that fails to parse, carries an
-/// unsafe topic name, or mismatches its file name stays on disk untouched
-/// and merely gets NO index line (one diagnostic per refusal). The former
-/// remove-on-refusal behavior silently destroyed user-written memories over
-/// a one-line typo (review MEM-3/MEM-4). Refusal drops the file from the
-/// index layer only — recall and the manifest scan the directory — so it
-/// is a byte-preservation decision, never a safety claim. The
+/// Refusal is KEEP-AND-DIAGNOSE: a file that fails to parse stays on disk
+/// untouched and merely gets NO index line (one diagnostic per refusal). The
+/// former remove-on-refusal behavior silently destroyed user-written memories
+/// over a one-line typo (review MEM-3/MEM-4). An unusable FRONTMATTER name no
+/// longer refuses the file: when the file stem validates unchanged it becomes
+/// the index coordinate with a correction diagnostic (2026-10-14 revision —
+/// the stem is a real in-store name, so the fallback can never escape the
+/// store); only a file whose stem is itself unusable keeps the refusal. The
+/// refusal drops the file from the index layer only — recall and the
+/// manifest scan the directory — so it is a byte-preservation decision,
+/// never a safety claim. The
 /// duplicate-name arm is defense-in-depth kept from the pre-revision
 /// shape: while the name == file-stem check is enforced it is unreachable
 /// through the public surface (two distinct files cannot both carry the
@@ -775,27 +816,60 @@ fn settle_core(
         // stays the name-mismatch comparison operand — sanitizing there
         // could manufacture a false match (review MEM-2, diagnostics face).
         let label = sanitize_memory_text(&file);
-        let Ok(parsed) = shadow_memory::MemoryEntry::from_markdown(content) else {
+        let Ok(mut parsed) = shadow_memory::MemoryEntry::from_markdown(content) else {
             report.diagnostics.push(format!(
                 "{label}: unparsable frontmatter (kept on disk, not indexed)"
             ));
             continue;
         };
-        // The name is validated EXACTLY ONCE and the validated value rides
-        // the entry (review MEM-8: no second sanitization pass, no
-        // silent-empty fallback).
-        let Some(name) = shadow_memory::safe_topic_name(&parsed.name) else {
-            report.diagnostics.push(format!(
-                "{label}: topic name is not a safe path component (kept on disk, not indexed)"
-            ));
-            continue;
+        // The frontmatter `name` is model-filled text, so the file STEM is
+        // the index coordinate of last resort (2026-10-14 revision): when
+        // the frontmatter name is unusable (unsafe characters, or simply
+        // not the file name) but the stem validates UNCHANGED, the entry is
+        // indexed under the stem instead of being dropped from the index —
+        // the file already sits inside the store, so its own name can never
+        // escape it, and a one-field typo no longer makes a memory
+        // index-invisible. The stem must validate to itself: a trim-altered
+        // stem would point the `- [name](name.md)` index link at a
+        // nonexistent file. With no usable stem the historical
+        // keep-and-diagnose refusal stands. Either way the rejected
+        // frontmatter value rides the diagnostic through the same hygiene
+        // face as the label, and each name is validated EXACTLY ONCE with
+        // the validated value riding the entry (review MEM-8: no second
+        // sanitization pass, no silent-empty fallback).
+        let front = shadow_memory::safe_topic_name(&parsed.name);
+        let stem = shadow_memory::safe_topic_name(&file).filter(|stem| stem == &file);
+        let name = match (&front, &stem) {
+            (Some(front), _) if front == &file => file.clone(),
+            (_, Some(stem)) => {
+                let rejected = sanitize_memory_text(&parsed.name);
+                let cause = if front.is_none() {
+                    format!("frontmatter name `{rejected}` is not a safe path component")
+                } else {
+                    format!("frontmatter name `{rejected}` does not match the file name")
+                };
+                report
+                    .diagnostics
+                    .push(format!("{label}: {cause}; indexed under the file stem"));
+                stem.clone()
+            }
+            (_, None) => {
+                let rejected = sanitize_memory_text(&parsed.name);
+                let cause = if front.is_none() {
+                    format!("topic name `{rejected}` is not a safe path component")
+                } else {
+                    format!("frontmatter name `{rejected}` does not match the file name")
+                };
+                report.diagnostics.push(format!(
+                    "{label}: {cause} and the file stem is unusable as a fallback (kept on disk, not indexed)"
+                ));
+                continue;
+            }
         };
-        if name != file {
-            report
-                .diagnostics
-                .push(format!("{label}: frontmatter name `{name}` does not match the file name (kept on disk, not indexed)"));
-            continue;
-        }
+        // The corrected name rides the entry: the dream face's normalization
+        // rewrite then repairs the file's frontmatter to match, while the
+        // extraction face (no rewrite) only derives the index from it.
+        parsed.name.clone_from(&name);
         if !seen.insert(name.clone()) {
             report.diagnostics.push(format!(
                 "{label}: duplicate topic name `{name}` (the other file keeps the index line)"
@@ -1757,6 +1831,12 @@ struct ExtractionFacts {
     /// extraction/dream child reads images under the same capability gate
     /// as the parent loop (the `child_context_for` inheritance discipline).
     accepts_images: bool,
+    /// The session's frozen `<project-context>` layer (contract 186
+    /// assembly-time snapshot): injected into the extraction prompt as the
+    /// do-not-re-extract checklist (2026-10-14). Frozen, never re-read
+    /// mid-session — the dedup reference is what the session's system
+    /// prompt carries, not what the disk says at extraction time.
+    instructions_context: String,
 }
 
 impl MemoryRecaller {
@@ -1789,6 +1869,7 @@ impl MemoryRecaller {
         agent: &AgentLoop,
         registry: Arc<ToolRegistry>,
         boundary: ChildBoundary,
+        instructions_context: String,
     ) -> Self {
         let tool_context = agent.tool_context();
         Self {
@@ -1800,6 +1881,7 @@ impl MemoryRecaller {
                 sandbox: tool_context.sandbox.clone(),
                 store_dir: store.dir().to_path_buf(),
                 accepts_images: tool_context.accepts_images,
+                instructions_context,
             },
             store,
             settings,
@@ -3027,7 +3109,7 @@ async fn run_extraction(
     let child_registry = restricted_child_registry(&registry);
     base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
     let context = base;
-    let prompt = extraction_prompt(fork.messages.len(), store);
+    let prompt = extraction_prompt(fork.messages.len(), store, &facts.instructions_context);
     // The SINGLE child-loop construction path (shadow-148): the 2026-09-26
     // context-face review consolidated this assembly off the hand-rolled
     // copy.

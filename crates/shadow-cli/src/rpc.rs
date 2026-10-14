@@ -488,7 +488,15 @@ pub async fn run(
         };
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         Arc::new(shadow_core::memory::MemoryRecaller::new(
-            store, settings, provider, &agent, registry, boundary,
+            store,
+            settings,
+            provider,
+            &agent,
+            registry,
+            boundary,
+            // The frozen `<project-context>` layer doubles as the extraction
+            // prompt's do-not-re-extract checklist (2026-10-14).
+            session_layers.project_context.clone(),
         ))
     });
 
@@ -1547,6 +1555,7 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         ));
         let cancel = agent.cancel_handle();
         let fixture = Fixture {
@@ -1627,6 +1636,7 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         ));
         let fixture = Fixture {
             shared: RpcShared {

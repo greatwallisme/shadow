@@ -169,6 +169,11 @@ their work.
   `description`, `type`), then add ONE index line to `MEMORY.md`
   (`- [Title](file.md) — one-line hook`, under ~150 characters). Never write
   memory content directly into `MEMORY.md` — lines after 200 are truncated.
+- The frontmatter `name` is a machine coordinate, not a title: lowercase
+  ASCII letters, digits, `-` and `_` only (no spaces), exactly equal to the
+  file name without `.md` (`feedback_authoritative_docs.md` →
+  `name: feedback_authoritative_docs`). A name with spaces or one that
+  differs from the file name drops the memory from the index.
 - These exclusions apply even when the user explicitly asks you to save:
   anything derivable from the repo, fix recipes, ephemeral task state. Save
   only what was surprising or non-obvious.

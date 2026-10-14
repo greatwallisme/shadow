@@ -4760,6 +4760,9 @@ pub async fn run(
             &agent,
             Arc::clone(agent.registry()),
             boundary,
+            // The frozen `<project-context>` layer doubles as the extraction
+            // prompt's do-not-re-extract checklist (2026-10-14).
+            prompt_layers.project_context.clone(),
         )
     });
     // The session identity resolves AFTER the assembly: a classified
@@ -6335,6 +6338,7 @@ mod tests {
             &agent,
             Arc::clone(&registry),
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         );
         let (session_dir, _session_guard) = temp_dir();
         let store = shadow_rollout::SessionStore::new(session_dir);

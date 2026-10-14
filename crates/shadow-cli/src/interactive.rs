@@ -769,6 +769,10 @@ async fn build_agent(
             config.as_ref(),
             effective_profile,
         )?;
+    // The frozen `<project-context>` layer also rides the extraction prompt
+    // as the do-not-re-extract checklist (2026-10-14) — cloned BEFORE the
+    // layers snapshot moves into the wiring arm below.
+    let instructions_context = prompt_layers.project_context.clone();
     // Contract 186: the wiring arm's prompt rebuild composes over THIS
     // snapshot (the exact strings the freeze just used) — only the tool
     // listing moves when the background MCP lands.
@@ -780,7 +784,13 @@ async fn build_agent(
         // already hold).
         std::sync::Arc::new(
             shadow_core::memory::MemoryRecaller::new(
-                store, settings, provider, &agent, registry, boundary,
+                store,
+                settings,
+                provider,
+                &agent,
+                registry,
+                boundary,
+                instructions_context,
             )
             // Contract 160 (2026-09-23 revision): the interactive face runs
             // both automatic arms by default — run / rpc / serve need
@@ -18998,6 +19008,7 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         );
         (recaller, guard)
     }
@@ -23594,6 +23605,7 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         );
         crate::wire_memory_session(&recaller, &store, Some(s1.clone()), None);
         let wired = format!("{recaller:?}");

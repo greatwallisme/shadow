@@ -249,6 +249,7 @@ fn recaller_over(
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     (recaller, agent, guard)
@@ -368,6 +369,7 @@ async fn test_auto_extract_disabled_zero_writes() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     for seq in [1u64, 3, 5] {
@@ -507,6 +509,7 @@ async fn test_inflight_coalesce_and_exit_drain() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     // Turn 1 spawns the busy extraction.
@@ -619,8 +622,9 @@ async fn test_index_lines_point_to_readable_files() {
 
 #[tokio::test]
 async fn test_extraction_prompt_contains_all_markers_filled() {
-    // The assembled extraction prompt fills all three markers and carries
-    // the manifest header for an existing topic.
+    // The assembled extraction prompt fills all four markers and carries
+    // the manifest header for an existing topic plus the instruction-layer
+    // dedup checklist (2026-10-14).
     let (store, _guard) = guarded_store("prompt");
     store
         .append(&shadow_memory::MemoryEntry {
@@ -630,13 +634,21 @@ async fn test_extraction_prompt_contains_all_markers_filled() {
             body: "Uses uv.".to_owned(),
         })
         .expect("append");
-    let prompt = extraction_prompt(12, &store);
+    let prompt = extraction_prompt(12, &store, "PROJECT RULE: never mock the database");
     assert!(!prompt.contains("{{N}}"), "N filled: {prompt}");
     assert!(!prompt.contains("{{MEMORY_DIR}}"));
     assert!(!prompt.contains("{{MANIFEST}}"));
+    assert!(
+        !prompt.contains("{{INSTRUCTIONS}}"),
+        "instructions slot filled: {prompt}"
+    );
     assert!(prompt.contains("~12 messages"), "message count filled");
     assert!(prompt.contains(&store.dir().display().to_string()));
     assert!(manifest(&store).contains("name: user-role"));
+    assert!(
+        prompt.contains("PROJECT RULE: never mock the database"),
+        "the instruction layer rides the prompt verbatim: {prompt}"
+    );
 }
 
 #[tokio::test]
@@ -716,9 +728,10 @@ async fn test_memory_index_injected_into_system_prompt() {
 fn test_extract_prompt_asset_matches_compiled_structural() {
     // Asset guard (the 158 two-copy discipline): the reviewed finalization
     // asset in specs/assets and the crate-internal compiled copy are
-    // byte-identical, and the asset carries all three template markers
-    // (assembly fills N / MEMORY_DIR / MANIFEST — a drifted asset would
-    // silently ship unfilled or missing slots). The comparison is routed
+    // byte-identical, and the asset carries all four template markers
+    // (assembly fills N / MEMORY_DIR / MANIFEST / INSTRUCTIONS — a drifted
+    // asset would silently ship unfilled or missing slots). The comparison
+    // is routed
     // through the compiled constant — comparing the spec asset against the
     // crate file directly would re-read the very file include_str! compiled
     // in and degenerate into a tautology.
@@ -733,9 +746,47 @@ fn test_extract_prompt_asset_matches_compiled_structural() {
         super::EXTRACT_PROMPT_TEMPLATE,
         "specs/assets and the compiled copy are byte-identical"
     );
-    for marker in ["{{N}}", "{{MEMORY_DIR}}", "{{MANIFEST}}"] {
+    for marker in [
+        "{{N}}",
+        "{{MEMORY_DIR}}",
+        "{{MANIFEST}}",
+        "{{INSTRUCTIONS}}",
+    ] {
         assert!(asset.contains(marker), "asset carries {marker}");
     }
+}
+
+#[test]
+fn test_extraction_prompt_instructions_slot_faces() {
+    // The 2026-10-14 dedup-checklist slot: empty layer renders an explicit
+    // none-loaded line (never a blank hole), under-cap content rides
+    // verbatim (the same bytes the parent system prompt carries), over-cap
+    // content is cut at a character boundary with the truncation note.
+    let (store, _guard) = guarded_store("prompt-instructions");
+    let prompt = extraction_prompt(3, &store, "");
+    assert!(
+        prompt.contains("(no instruction files loaded)"),
+        "empty layer renders the explicit marker: {prompt}"
+    );
+    let prompt = extraction_prompt(3, &store, "  \n  ");
+    assert!(
+        prompt.contains("(no instruction files loaded)"),
+        "whitespace-only counts as empty"
+    );
+    let layer = "line one\nline two with <project-context> tag bytes";
+    let prompt = extraction_prompt(3, &store, layer);
+    assert!(
+        prompt.contains(layer),
+        "under-cap layer rides verbatim: {prompt}"
+    );
+    let big = "x".repeat(super::EXTRACTION_INSTRUCTIONS_MAX_BYTES + 512);
+    let prompt = extraction_prompt(3, &store, &big);
+    assert!(prompt.contains("[instruction layer truncated]"));
+    assert!(!prompt.contains(&big), "the full over-cap text is cut");
+    // Multibyte face: the cap cut never splits a character.
+    let wide = "汉".repeat(super::EXTRACTION_INSTRUCTIONS_MAX_BYTES);
+    let prompt = extraction_prompt(3, &store, &wide);
+    assert!(prompt.contains("[instruction layer truncated]"));
 }
 
 #[test]
@@ -1116,6 +1167,7 @@ async fn test_drain_surfaces_accumulated_denials() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     recaller
@@ -1969,6 +2021,7 @@ fn test_recall_selector_context_inherits_parent_sandbox() {
         sandbox: Some(Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>),
         store_dir: store.dir().to_path_buf(),
         accepts_images: false,
+        instructions_context: String::new(),
     };
     let wrapper = super::child_sandbox_for(&facts).expect("facts carry the sandbox");
     // Inside the store: exempt (the parent gate is never consulted).
@@ -2053,7 +2106,7 @@ fn test_memory_prompt_dir_paths_sanitized() {
     // the RAW resolvable path — a sanitized spelling would point every
     // child operation at a nonexistent path. Assert resolvability, not
     // hygiene.
-    let extraction = super::extraction_prompt(3, &store);
+    let extraction = super::extraction_prompt(3, &store, "");
     assert!(
         extraction.contains(&base.display().to_string()),
         "extraction prompt carries the real resolvable path: {extraction}"
@@ -2184,6 +2237,7 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         &agent,
         registry,
         boundary,
+        String::new(),
     );
     recaller
         .store()
@@ -2246,11 +2300,13 @@ fn test_dream_settle_refused_file_kept_and_diagnosed_180() {
 
 #[test]
 fn test_dream_settle_refused_file_kept_and_diagnosed() {
-    // Contract 180 keep-and-diagnose revision (review MEM-3/MEM-4): a
-    // refused file STAYS on disk — inert (no index line, so recall never
-    // reaches it), one diagnostic line — deletion is the user's call. The
-    // legal topic still settles byte-identical, the rebuilt index carries
-    // only the legal topic, and nothing escapes the store.
+    // Contract 180 keep-and-diagnose + the 2026-10-14 stem fallback: a file
+    // whose FRONTMATTER name is unusable is indexed under its own (safe) file
+    // stem instead of dropping out of the index — the stem is a real in-store
+    // name, so the fallback can never escape the store. The dream face's
+    // normalization then repairs the file's frontmatter to match. The
+    // diagnostic names the rejected value so the operator sees what the model
+    // wrote without opening the file.
     let (store, _guard) = guarded_store("settle-illegal");
     store
         .append(&MemoryEntry {
@@ -2276,19 +2332,36 @@ fn test_dream_settle_refused_file_kept_and_diagnosed() {
     assert_eq!(good_before, good_after, "the legal file is byte-identical");
     assert!(
         store.dir().join("planted.md").exists(),
-        "the refused file is KEPT on disk"
+        "the file is KEPT on disk"
     );
-    assert_eq!(settle.diagnostics.len(), 1, "one diagnostic per refusal");
+    assert_eq!(settle.diagnostics.len(), 1, "one diagnostic per correction");
     assert!(
-        settle.diagnostics[0].contains("planted"),
-        "the diagnostic names the file: {:?}",
+        settle.diagnostics[0].contains("planted")
+            && settle.diagnostics[0].contains("../escape")
+            && settle.diagnostics[0].contains("indexed under the file stem"),
+        "the diagnostic names the file AND the rejected value: {:?}",
         settle.diagnostics
     );
+    // The dream face's normalization repaired the planted file's frontmatter
+    // to the stem coordinate.
+    let repaired = shadow_memory::MemoryEntry::from_markdown(
+        &std::fs::read_to_string(store.dir().join("planted.md")).expect("read planted"),
+    )
+    .expect("the repaired file parses");
+    assert_eq!(repaired.name, "planted", "the dream face repairs the name");
     let index = store.read_index();
-    assert_eq!(index.len(), 1, "only the legal topic is indexed");
+    assert_eq!(index.len(), 2, "both topics are indexed");
     assert!(
-        index[0].contains("(good-topic.md)"),
+        index.iter().any(|line| line.contains("(good-topic.md)")),
         "the index line points at the legal topic: {index:?}"
+    );
+    assert!(
+        index.iter().any(|line| line.contains("(planted.md)")),
+        "the corrected topic is indexed under its file stem: {index:?}"
+    );
+    assert!(
+        index.iter().all(|line| !line.contains("escape")),
+        "the traversal name never reaches the index: {index:?}"
     );
     assert!(
         !store
@@ -2296,6 +2369,74 @@ fn test_dream_settle_refused_file_kept_and_diagnosed() {
             .parent()
             .is_some_and(|p| p.join("escape.md").exists()),
         "nothing escaped the store"
+    );
+}
+
+#[test]
+fn test_settle_unusable_stem_still_refused() {
+    // The stem fallback has a hard floor (2026-10-14): when the FILE STEM
+    // itself is not an exactly-safe coordinate (here: a space), there is no
+    // honest index target — the index link `- [name](name.md)` must resolve
+    // to the real file, and a trim/rewrite of the stem would point at a
+    // nonexistent one. Keep-and-diagnose stands.
+    let (store, _guard) = guarded_store("settle-bad-stem");
+    std::fs::write(
+        store.dir().join("my notes.md"),
+        "---\nname: my-notes\ndescription: spaced file\ntype: user\n---\nbody\n",
+    )
+    .expect("plant spaced-name file");
+    let settle = super::dream_settle(&store, &[]).expect("settle succeeds");
+    assert!(
+        store.dir().join("my notes.md").exists(),
+        "the refused file is kept on disk"
+    );
+    assert_eq!(settle.diagnostics.len(), 1, "one diagnostic");
+    assert!(
+        settle.diagnostics[0].contains("my-notes")
+            && settle.diagnostics[0].contains("file stem is unusable")
+            && settle.diagnostics[0].contains("not indexed"),
+        "the diagnostic names the rejected name and the refusal: {:?}",
+        settle.diagnostics
+    );
+    assert!(
+        store.read_index().is_empty(),
+        "no usable coordinate means no index line"
+    );
+}
+
+#[tokio::test]
+async fn test_extraction_settle_indexes_under_stem_without_rewriting() {
+    // The 2026-10-14 incident shape, end to end through the extraction face:
+    // the fork writes a SAFE file name (`feedback_authoritative_docs.md`) but
+    // fills the frontmatter `name` with a free-text sentence. The extraction
+    // settle indexes the topic under the file stem — the memory stays
+    // discoverable instead of dropping out of MEMORY.md — while the file
+    // bytes stay untouched (the extraction face never rewrites) and the
+    // diagnostic names the rejected value.
+    let (store, _guard) = guarded_store("extract-stem-fallback");
+    let raw = "---\nname: Feedback about authoritative\ndescription: docs are the contract\ntype: feedback\n---\nBody text.\n";
+    std::fs::write(store.dir().join("feedback_authoritative_docs.md"), raw)
+        .expect("plant incident-shaped topic");
+    let settle = super::extraction_settle(&store).expect("settle succeeds");
+    let after = std::fs::read_to_string(store.dir().join("feedback_authoritative_docs.md"))
+        .expect("the file survives");
+    assert_eq!(
+        after, raw,
+        "the extraction face never rewrites the file bytes"
+    );
+    let index = store.read_index();
+    assert!(
+        index
+            .iter()
+            .any(|line| line.contains("(feedback_authoritative_docs.md)")),
+        "indexed under the file stem: {index:?}"
+    );
+    assert_eq!(settle.diagnostics.len(), 1, "one correction diagnostic");
+    assert!(
+        settle.diagnostics[0].contains("Feedback about authoritative")
+            && settle.diagnostics[0].contains("indexed under the file stem"),
+        "the diagnostic names the rejected frontmatter value: {:?}",
+        settle.diagnostics
     );
 }
 
@@ -2720,6 +2861,7 @@ async fn test_noninteractive_auto_extract_off_by_default() {
             &agent,
             registry,
             ChildBoundary::default(),
+            String::new(),
         );
         (recaller, agent, guard)
     };
@@ -2878,6 +3020,7 @@ fn dream_arm_over(
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true)
     .with_session_sources(Some(sessions_dir.to_path_buf()), Some("current".to_owned()));
@@ -3014,6 +3157,7 @@ async fn test_turn_end_dream_skip_under_lock() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     );
     let outcome = super::run_dream(
         &recaller,
@@ -3126,6 +3270,7 @@ fn stalled_dream_arm(
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true)
     .with_session_sources(Some(sessions_dir.to_path_buf()), Some("current".to_owned()));
@@ -3535,6 +3680,7 @@ async fn test_stale_notice_topics_sanitized() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     super::park_stale_notice(
@@ -3590,6 +3736,7 @@ async fn test_stale_notice_injected_at_next_turn_head() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     // Simulate the dream task's park: observe hands it to the agent queue.
@@ -3658,6 +3805,7 @@ async fn test_turn_started_ts_not_earlier_than_stale_notice() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     let notice = super::MemoryStaleNotice {
@@ -3760,6 +3908,7 @@ async fn test_stale_notices_queue_not_slot() {
         &agent,
         registry,
         ChildBoundary::default(),
+        String::new(),
     )
     .with_interactive(true);
     super::park_stale_notice(&recaller.pending_stale, &["topic-a".to_owned()]);

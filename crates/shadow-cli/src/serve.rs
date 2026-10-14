@@ -663,16 +663,19 @@ async fn assemble_driver(
     // Contract 207: under Minimal the whole pipeline is the `(None, _)`
     // disabled semantics — no store, no resolver, no recaller, zero
     // extraction / dream / recall events.
-    let (memory_store, memory_settings, _) = crate::run::apply_memory_instructions_for_profile(
-        &mut agent,
-        config.as_ref(),
-        startup_profile,
-    )?;
+    let (memory_store, memory_settings, prompt_layers) =
+        crate::run::apply_memory_instructions_for_profile(
+            &mut agent,
+            config.as_ref(),
+            startup_profile,
+        )?;
     // The turn-end recaller (contract 160): serve sessions observe completed
     // turns exactly like `shadow run` does. The recaller is returned beside
     // the runner so the shutdown arm (contract 162 graceful shutdown, the
     // 2026-09-24 decision replacing the former excluded-scope note) can
-    // drain the in-flight arms on SIGINT / SIGTERM.
+    // drain the in-flight arms on SIGINT / SIGTERM. The frozen
+    // `<project-context>` layer rides along as the extraction prompt's
+    // do-not-re-extract checklist (2026-10-14).
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         Arc::new(shadow_core::memory::MemoryRecaller::new(
             store,
@@ -681,6 +684,7 @@ async fn assemble_driver(
             &agent,
             Arc::clone(&registry),
             boundary,
+            prompt_layers.project_context.clone(),
         ))
     });
     // Contract 231 revision (F-14): fill the steer closure's set-once slot
@@ -938,6 +942,7 @@ mod tests {
             &agent,
             std::sync::Arc::clone(&registry),
             shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
         );
         // The production wiring point (97afaf5 review F6): the sink appends
         // the arms' lifecycle events into THIS session file.

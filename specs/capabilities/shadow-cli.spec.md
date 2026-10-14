@@ -2355,6 +2355,16 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   那么 文件逐字节不变（不规范化重写）
   并且 解析成功的主题仍获得重建索引行且无 settle 诊断
 
+场景: 提取 settle 非法名以 stem 收编且不改文件（critical，2026-10-14 新增）
+  标签: critical
+  测试:
+    过滤: test_extraction_settle_indexes_under_stem_without_rewriting
+    层级: 单元
+  假设 fork 写出安全文件名但 frontmatter name 为含空格自由句
+  当 提取 settle 执行
+  那么 主题以文件 stem 收编进索引（记忆不索引隐形）、文件字节逐字不动
+  （提取面永不重写）、恰好一条诊断指名被拒 name 原值
+
 <!-- 来源: shadow-160-m4-memory-recall-wiring -->
 ### Rule: config-keys — 配置族与守卫
 场景: 提示词资产与编译副本一致守卫
@@ -2362,7 +2372,8 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     过滤: test_extract_prompt_asset_matches_compiled_structural
     层级: 守卫
   当 对比 specs/assets 与 crate 内两份抽取提示词字节
-  那么 完全一致且含三类占位符标记（防资产漂移）
+  那么 完全一致且含四类占位符标记（N/MEMORY_DIR/MANIFEST/INSTRUCTIONS，
+  防资产漂移）
 
 <!-- 来源: shadow-160-m4-memory-recall-wiring -->
 ### Rule: index-recall — 索引常驻与消费
@@ -2444,7 +2455,17 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 集成
   当 装配受信项目会话
   那么 系统提示词含记忆素养段（两步保存、explicit-save gate、drift caveat、
-  plan/task/memory 分工）
+  plan/task/memory 分工；2026-10-14 增钉 frontmatter name slug 规则：
+  小写 ASCII 字母数字+`-`/`_` 无空格、逐字等于文件名 stem）
+
+场景: 提取提示词指令层去重槽（2026-10-14 新增）
+  测试:
+    过滤: test_extraction_prompt_instructions_slot_faces
+    层级: 单元
+  当 装配提取提示词（{{INSTRUCTIONS}} 槽填充会话冻结 <project-context> 层）
+  那么 空层渲染显式 none-loaded 行、帽内逐字节原样、超帽按字符界截断带
+  截断注记（12KiB 帽，多字节字符不劈裂）——指令文档内容显式进提取
+  prompt，fork 据此不再重复提取 AGENTS.md 已覆盖内容
 
 场景: 提取提示词空手契约行（2026-09-23 修订新增，CC 3713.js 同句）
   测试:
@@ -3610,15 +3631,27 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
 
 <!-- 来源: shadow-180-m5-memory-quality-overhaul -->
 ### Rule: dream-reflect — LLM 反思 dream
-场景: settle 拒绝保留式——非法名文件留盘不索引（critical，2026-09-23 修订改钉）
+场景: settle 非法名以文件 stem 兜底收编（critical，2026-10-14 修订）
   标签: critical
   测试:
     过滤: test_dream_settle_refused_file_kept_and_diagnosed
     层级: 单元
-  假设 store 含一合法主题与一植名的非法 frontmatter 名文件
+  假设 store 含一合法主题与一非法 frontmatter 名文件（文件 stem 本身安全）
   当 settle 执行
-  那么 合法文件逐字节不变、非法文件保留在磁盘、恰好一条指名诊断、
-  索引重建只含合法主题、零越界路径
+  那么 合法文件逐字节不变、该文件保留在磁盘、恰好一条诊断同时指名文件与
+  被拒 name 原值、dream 面规范化把文件 frontmatter 修复为 stem、索引以
+  stem 收编该主题（非法名不进索引）、零越界路径——非法 frontmatter 名
+  不再使记忆索引隐形
+
+场景: settle stem 不可用仍拒收（critical，2026-10-14 新增）
+  标签: critical
+  测试:
+    过滤: test_settle_unusable_stem_still_refused
+    层级: 单元
+  假设 一主题文件 stem 本身不安全（含空格），frontmatter 名安全但不等于 stem
+  当 settle 执行
+  那么 文件保留在磁盘、恰好一条诊断指名被拒 name 与 stem 不可用原因、
+  索引重建不含它（无诚实索引目标即不索引；删除权交还用户）
 
 场景: settle 解析失败文件保留+诊断（2026-09-23 修订新增，MEM-3/4）
   测试:

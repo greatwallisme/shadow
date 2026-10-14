@@ -104,13 +104,27 @@ system:
 - Code patterns, conventions, architecture, file paths, or project structure — these can be derived by reading the current project state.
 - Git history, recent changes, or who-changed-what — `git log` / `git blame` are authoritative.
 - Debugging solutions or fix recipes — the fix is in the code; the commit message has the context.
-- Anything already documented in AGENTS.md / CLAUDE.md files.
+- Anything already documented in AGENTS.md / CLAUDE.md files — the loaded instruction content is listed below under "Already documented in instruction files"; check every candidate against it before writing.
 - Ephemeral task details: in-progress work, temporary state, current conversation context.
 - Secrets, credentials, tokens, or anything credential-shaped.
 
 These exclusions apply even when the user explicitly asks you to save. If they ask
 you to save a PR list or activity summary, save only what was *surprising* or
 *non-obvious* about it — that is the part worth keeping.
+
+## Already documented in instruction files — do not re-extract
+
+Your system prompt already carries the project instruction layer
+(`<project-context>`: the AGENTS.md / CLAUDE.md chain). Anything those files
+document is already authoritative context, so never spend a memory slot
+re-recording it. The loaded instruction content is repeated here for checking:
+
+{{INSTRUCTIONS}}
+
+Before writing any memory, compare the candidate against this material. If an
+instruction file already covers it — a rule, a workflow preference, a project
+constraint — skip the memory entirely. Save only what the instruction files do
+NOT already say.
 
 ## How to save memories
 
@@ -128,6 +142,17 @@ type: {{user, feedback, project, reference}}
 
 {{memory content — for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}
 ```
+
+The `name` field is a machine coordinate, not a title. It MUST:
+
+- use only lowercase ASCII letters, digits, `-` and `_` — no spaces, no
+  punctuation, no other characters;
+- exactly equal the topic file's name without the `.md` extension
+  (file `feedback_authoritative_docs.md` → `name: feedback_authoritative_docs`).
+
+Good: file `feedback_authoritative_docs.md` with `name: feedback_authoritative_docs`.
+Bad: `name: Feedback about authoritative` (spaces — rejected) or any name that
+differs from the file name. A rejected name drops the memory from the index.
 
 **Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index,
 not a memory — each entry should be one line, under ~150 characters:
