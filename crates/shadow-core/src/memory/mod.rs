@@ -280,20 +280,62 @@ fn file_stem(path: &Path) -> String {
 /// do-not-re-extract rule.
 #[must_use]
 pub fn extraction_prompt(message_count: usize, store: &MemoryStore, instructions: &str) -> String {
-    EXTRACT_PROMPT_TEMPLATE
-        .replace(MARKER_N, &message_count.to_string())
-        // MEM-N5 review round 2: this face stays RAW. The template uses
-        // {{MEMORY_DIR}} as the directory the child must WRITE to — a
-        // sanitized spelling (fullwidth brackets, stripped invisibles) no
-        // longer resolves on disk and the extraction gate exempts only the
-        // REAL store dir, so every write would target a nonexistent path.
-        // The injection risk is bounded here: the child's tool table is
-        // gate-confined to the real store regardless of what the prompt
-        // says, and the template carries no marker vocabulary to forge.
-        // The DISPLAY face (the `<memory>` layer head) keeps the hygiene.
-        .replace(MARKER_MEMORY_DIR, &store.dir().display().to_string())
-        .replace(MARKER_MANIFEST, &manifest(store))
-        .replace(MARKER_INSTRUCTIONS, &instructions_slot(instructions))
+    // MEM-N5 review round 2: {{MEMORY_DIR}} stays RAW — the template uses it
+    // as the directory the child must WRITE to — a sanitized spelling
+    // (fullwidth brackets, stripped invisibles) no longer resolves on disk
+    // and the extraction gate exempts only the REAL store dir, so every
+    // write would target a nonexistent path. The injection risk is bounded
+    // here: the child's tool table is gate-confined to the real store
+    // regardless of what the prompt says. The DISPLAY face (the `<memory>`
+    // layer head) keeps the hygiene.
+    let n = message_count.to_string();
+    let memory_dir = store.dir().display().to_string();
+    let manifest = manifest(store);
+    let instructions = instructions_slot(instructions);
+    fill_markers(
+        EXTRACT_PROMPT_TEMPLATE,
+        &[
+            (MARKER_N, n.as_str()),
+            (MARKER_MEMORY_DIR, memory_dir.as_str()),
+            (MARKER_MANIFEST, manifest.as_str()),
+            (MARKER_INSTRUCTIONS, instructions.as_str()),
+        ],
+    )
+}
+
+/// Fills every template marker in ONE left-to-right pass: at each step only
+/// the EARLIEST-occurring marker expands and an inserted value is never
+/// re-scanned. The chained `.replace` form this replaces rescans the whole
+/// accumulated string per step, so a value inserted by an early step could
+/// expand at a later one — store-derived manifest text (model-written
+/// frontmatter) carrying the literal `{{INSTRUCTIONS}}`, or a marker-shaped
+/// store path, would pull another slot's content into the wrong position
+/// (2026-10-14 review). Both prompt faces share this single fill.
+fn fill_markers(template: &str, slots: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let mut best: Option<(usize, usize)> = None;
+        for (index, (marker, _)) in slots.iter().enumerate() {
+            if let Some(pos) = rest.find(marker) {
+                let better = match best {
+                    None => true,
+                    Some((_, best_pos)) => pos < best_pos,
+                };
+                if better {
+                    best = Some((index, pos));
+                }
+            }
+        }
+        let Some((index, pos)) = best else {
+            out.push_str(rest);
+            return out;
+        };
+        let (marker, value) = slots[index];
+        out.push_str(&rest[..pos]);
+        out.push_str(value);
+        rest = &rest[pos + marker.len()..];
+    }
 }
 
 /// The byte cap for the instruction-layer excerpt in the extraction prompt:
@@ -528,17 +570,21 @@ struct Fork {
 /// names the same caps the read-time truncation enforces).
 #[must_use]
 pub fn dream_prompt(store: &MemoryStore, transcript_dir: &Path) -> String {
-    super::memory::DREAM_PROMPT_TEMPLATE
-        // MEM-N5 review round 2: both paths stay RAW — {{TRANSCRIPT_DIR}}
-        // is the grep root and {{MEMORY_DIR}} the write root, so a
-        // sanitized spelling would break both operations (see
-        // extraction_prompt). Display-face-only hygiene.
-        .replace("{{MEMORY_DIR}}", &store.dir().display().to_string())
-        .replace("{{TRANSCRIPT_DIR}}", &transcript_dir.display().to_string())
-        .replace(
-            "{{INDEX_MAX_LINES}}",
-            &shadow_memory::INDEX_MAX_LINES.to_string(),
-        )
+    // MEM-N5 review round 2: both paths stay RAW — {{TRANSCRIPT_DIR}}
+    // is the grep root and {{MEMORY_DIR}} the write root, so a
+    // sanitized spelling would break both operations (see
+    // extraction_prompt). Display-face-only hygiene.
+    let memory_dir = store.dir().display().to_string();
+    let transcript_dir = transcript_dir.display().to_string();
+    let index_max_lines = shadow_memory::INDEX_MAX_LINES.to_string();
+    fill_markers(
+        super::memory::DREAM_PROMPT_TEMPLATE,
+        &[
+            ("{{MEMORY_DIR}}", memory_dir.as_str()),
+            ("{{TRANSCRIPT_DIR}}", transcript_dir.as_str()),
+            ("{{INDEX_MAX_LINES}}", index_max_lines.as_str()),
+        ],
+    )
 }
 
 /// Which entry point started a dream pass (the wire value of the
@@ -1813,7 +1859,12 @@ struct RecallState {
 
 /// The immutable extraction inputs: everything a spawned run needs to build
 /// its restricted child loop, owned.
-#[derive(Debug, Clone)]
+///
+/// Manual `Debug` (2026-10-14 review): the frozen instruction layer is
+/// unbounded — a derived shape would print the whole `<project-context>`
+/// chain into every `{recaller:?}` face — so that one field prints as a
+/// byte count while every bounded field keeps its derived shape.
+#[derive(Clone)]
 struct ExtractionFacts {
     cwd: PathBuf,
     spill_dir: PathBuf,
@@ -1837,6 +1888,24 @@ struct ExtractionFacts {
     /// mid-session — the dedup reference is what the session's system
     /// prompt carries, not what the disk says at extraction time.
     instructions_context: String,
+}
+
+impl std::fmt::Debug for ExtractionFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractionFacts")
+            .field("cwd", &self.cwd)
+            .field("spill_dir", &self.spill_dir)
+            .field("timeout", &self.timeout)
+            .field("boundary", &self.boundary)
+            .field("sandbox", &self.sandbox)
+            .field("store_dir", &self.store_dir)
+            .field("accepts_images", &self.accepts_images)
+            .field(
+                "instructions_context",
+                &format_args!("<{} bytes>", self.instructions_context.len()),
+            )
+            .finish()
+    }
 }
 
 impl MemoryRecaller {

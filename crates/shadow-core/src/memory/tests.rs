@@ -790,6 +790,60 @@ fn test_extraction_prompt_instructions_slot_faces() {
 }
 
 #[test]
+fn test_extraction_prompt_marker_fill_is_single_pass() {
+    // The chained-replace regression (2026-10-14 review): store content and
+    // the instruction layer legitimately carry marker-shaped text — the
+    // marker vocabulary IS documented prompt shape — so a value inserted by
+    // one fill step must never expand at a later step. A topic frontmatter
+    // carrying the literal `{{INSTRUCTIONS}}` stays inert inside the
+    // manifest region instead of pulling the whole checklist in, and the
+    // layer's own `{{MANIFEST}}` rides verbatim instead of nesting a second
+    // manifest.
+    let (store, _guard) = guarded_store("prompt-marker-inert");
+    store
+        .append(&shadow_memory::MemoryEntry {
+            name: "marker-topic".to_owned(),
+            description: "documents the x {{INSTRUCTIONS}} y shape".to_owned(),
+            kind: shadow_memory::MemoryType::Project,
+            body: "body".to_owned(),
+        })
+        .expect("append");
+    let prompt = extraction_prompt(3, &store, "LAYER {{MANIFEST}} tail");
+    assert_eq!(
+        prompt.matches("{{INSTRUCTIONS}}").count(),
+        1,
+        "the manifest-carried marker stays a literal, never a second slot: {prompt}"
+    );
+    assert!(
+        prompt.contains("LAYER {{MANIFEST}} tail"),
+        "the slot value rides verbatim, its own marker inert: {prompt}"
+    );
+}
+
+#[test]
+fn test_dream_prompt_marker_fill_is_single_pass() {
+    // The same single-pass invariant on the dream face: a marker-shaped
+    // transcript path rides verbatim (its own marker inert inside the
+    // filled slot) while the real cap slot fills everywhere. The path uses
+    // {{N}} — absent from the dream template — so no count is load-bearing.
+    let (store, _guard) = guarded_store("dream-marker-inert");
+    let transcript = std::path::Path::new("/tmp/{{N}}");
+    let prompt = super::dream_prompt(&store, transcript);
+    assert!(
+        prompt.contains("/tmp/{{N}}/ --include"),
+        "the path rides verbatim, its own marker inert: {prompt}"
+    );
+    assert!(
+        !prompt.contains("{{INDEX_MAX_LINES}}"),
+        "the real cap slot fills everywhere: {prompt}"
+    );
+    assert!(
+        prompt.contains("under 200 lines"),
+        "the cap value lands in the line-budget sentence: {prompt}"
+    );
+}
+
+#[test]
 fn test_dream_prompt_asset_matches_compiled_structural() {
     // The 180 dream-prompt asset rides the same two-copy discipline: the
     // reviewed finalization asset and the crate-internal compiled copy are

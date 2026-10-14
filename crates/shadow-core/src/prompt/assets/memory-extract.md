@@ -152,7 +152,9 @@ The `name` field is a machine coordinate, not a title. It MUST:
 
 Good: file `feedback_authoritative_docs.md` with `name: feedback_authoritative_docs`.
 Bad: `name: Feedback about authoritative` (spaces — rejected) or any name that
-differs from the file name. A rejected name drops the memory from the index.
+differs from the file name. A rejected name is corrected to the file's own
+name (the topic stays indexed, with a warning) — keep them equal so the index
+stays predictable.
 
 **Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index,
 not a memory — each entry should be one line, under ~150 characters:
