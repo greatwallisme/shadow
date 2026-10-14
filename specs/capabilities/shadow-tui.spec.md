@@ -94,6 +94,20 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   那么 每帧输入编辑器行、上下分隔线、运行状态行与 footer 状态栏行完整可见，
     卡片不遮盖其中任何一行
 
+场景: peek 类四卡泊位化不遮内容时间线（critical，2026-10-14 用户定夺）
+  标签: critical
+  测试:
+    过滤: test_card_overlay_leaves_input_footer_and_activity_visible
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 tasks、/mcp、/status、/vault 四张 peek 卡逐一打开（审批框与全屏
+    替换家族不属此列——前者模态交互、后者整帧替换）
+  当 逐一渲染一帧
+  那么 各卡经 measure_peek_dock 泊入内容区下方专属带、内容窗按带收缩
+    不与卡重叠（旧覆盖式浮卡遮挡时间线，用户实测撤销）、
+    带区总高不超过内容行数-1（至少一行内容存活）、
+    卡底边框行仍恰为运行状态行上一行
+
 场景: 卡片闭合盒底边贴运行状态行上沿
   测试:
     过滤: test_card_pane_bottom_border_above_activity_row

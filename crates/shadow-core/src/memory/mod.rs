@@ -1026,20 +1026,66 @@ pub async fn run_dream(
     trigger: DreamTrigger,
     limits: DreamLimits,
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
-    let inputs = recaller.dream_inputs();
-    let fork = agent.map(MemoryRecaller::fork_of);
+    run_dream_owned(
+        recaller.dream_inputs(),
+        agent.map(MemoryRecaller::fork_of),
+        trigger,
+        limits,
+        Arc::clone(&recaller.pending_stale),
+    )
+    .await
+}
+
+/// The owned dream body every driver shares: everything the pass reads is
+/// owned, so the future is `'static` and spawnable. The stale-notice park
+/// (97afaf5 review F13) rides the cloned queue handle, not the recaller —
+/// the manual pass runs detached and must not borrow the session.
+async fn run_dream_owned(
+    inputs: DreamInputs,
+    fork: Option<Fork>,
+    trigger: DreamTrigger,
+    limits: DreamLimits,
+    pending_stale: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
+) -> Result<DreamOutcome, shadow_memory::MemoryError> {
     let outcome = dream_with_lock(inputs, fork, trigger, limits).await;
-    // The model face covers the manual and exit arms too (97afaf5 review
-    // F13): a pass that rewrote topic files mid-session leaves the model's
-    // loaded copies stale exactly like the turn-end arm does — park the
-    // notice so the next turn head carries it. The exit arm's park is
-    // harmless: the process leaves before any drain reads the queue.
     if let Ok(report) = &outcome
         && !report.topics.is_empty()
     {
-        park_stale_notice(&recaller.pending_stale, &report.topics);
+        park_stale_notice(&pending_stale, &report.topics);
     }
     outcome
+}
+
+/// Spawns the manual dream pass DETACHED (contract 160, the 2026-10-14
+/// revision): the interactive `/dream` no longer awaits the pass inline —
+/// the idle event loop stays live, so the operator keeps typing, submits new
+/// turns and interrupts the pass with Esc while it runs. The inputs and the
+/// agent fork are captured ON this side of the spawn (the same discipline as
+/// the turn-end arm); the returned handle is the completion face the host
+/// polls for the typed outcome. The stop marker ends the pass at its next
+/// round boundary with a full settle.
+#[must_use]
+pub fn spawn_manual_dream(
+    recaller: &MemoryRecaller,
+    agent: Option<&AgentLoop>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Result<DreamOutcome, shadow_memory::MemoryError>> {
+    let inputs = recaller.dream_inputs();
+    let fork = agent.map(MemoryRecaller::fork_of);
+    let pending_stale = Arc::clone(&recaller.pending_stale);
+    tokio::spawn(async move {
+        run_dream_owned(
+            inputs,
+            fork,
+            DreamTrigger::Manual,
+            DreamLimits {
+                deadline: None,
+                stop: Some(stop),
+            },
+            pending_stale,
+        )
+        .await
+    })
 }
 
 /// Owned inputs for one dream pass (contract 180 2026-09-23 revision): the

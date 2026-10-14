@@ -1376,7 +1376,15 @@ impl AgentLoop {
     /// footer reads ONLY that channel, so skipping it would hide the
     /// restored rate until the first new turn settled.
     pub fn restore_cache_diagnostics(&mut self, events: &[shadow_protocol::Event]) {
-        self.cache_diagnostics = crate::diagnostics::restore_cache_diagnostics(events);
+        let mut restored = crate::diagnostics::restore_cache_diagnostics(events);
+        // The persisted rows replay the FULL pre-fold history, but the live
+        // session had already folded every detected break onto its post-break
+        // tail (the 2026-10-14 display ruling). Re-applying the fold keeps
+        // the restored window byte-shape identical to what the live session
+        // held, so the footer resumes the same collapsed rate instead of
+        // re-diluting a break the operator already watched.
+        restored.fold_breaks();
+        self.cache_diagnostics = restored;
         self.publish_hit_rate_snapshot();
     }
 
@@ -4265,9 +4273,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_sustained_break_emits_per_turn() {
-        // A break that persists re-alerts on EVERY turn's usage record
-        // (contract 190): the baseline walks back to the pre-break peak, so
-        // an evicted entry never goes quiet after the first alert.
+        // The 2026-10-14 fold revision (the 2026-10-14 operator ruling
+        // reversed the 09-21 display verdict): a break alerts EXACTLY ONCE —
+        // the window folds onto the post-break tail right after the alert is
+        // captured, so a sustained eviction stays quiet in the alert face
+        // while the collapsed steady rate carries the live signal the whole
+        // time.
         let (mut loop_, _guard) = usage_loop(&[
             (2_000, 20),
             (2_000, 20),
@@ -4288,8 +4299,60 @@ mod tests {
         }
         assert_eq!(
             alert_counts,
-            vec![0, 0, 0, 1, 1],
-            "the first miss turn and the sustained miss turn each alert once"
+            vec![0, 0, 0, 1, 0],
+            "the break alerts once; the sustained miss stays quiet (the \
+             collapsed footer rate carries the signal)"
+        );
+        // The window folded onto the break row: the steady rate reads the
+        // post-break reality (0%), not the diluted history average.
+        let rate = loop_
+            .cache_diagnostics()
+            .steady_state_hit_rate()
+            .expect("the window holds steady rows");
+        assert!(rate < 0.01, "the rate collapsed with the cache: {rate}");
+    }
+
+    #[tokio::test]
+    async fn test_cancel_interrupts_provider_connect() {
+        // Contract 197, the 2026-10-14 revision (operator field report: the
+        // footer read `running` and Esc stayed dead until the connect itself
+        // errored): the CONNECT await races the cancel flag, so a hung
+        // endpoint — unreachable host, stalled TLS — interrupts within the
+        // poll interval instead of waiting for the OS-level connect error.
+        // The 60s provider delay IS the connect phase (`stream_chat` sleeps
+        // before its first byte); without the race the cancel flag would sit
+        // unobserved until that sleep expired.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(
+            super::ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![
+                    text_chunk("ok"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 1,
+                        prompt_cache_miss_tokens: 1,
+                        completion_tokens: 0,
+                    },
+                ]],
+            )
+            .with_delay(std::time::Duration::from_mins(1)),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("one").expect("injects");
+        let handle = loop_.cancel_handle();
+        let turn = tokio::spawn(async move { loop_.run_turn().await });
+        // Let the turn reach the hanging connect before cancelling.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        handle.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+            .await
+            .expect("the turn ends promptly once cancelled")
+            .expect("the turn task joins");
+        assert!(
+            matches!(result, Err(LoopError::Cancelled)),
+            "the hung connect interrupts on cancel: {result:?}"
         );
     }
 
@@ -4343,8 +4406,12 @@ mod tests {
             "the break turn alerts once; the excluded re-warm turn stays quiet"
         );
         let records = loop_.cache_diagnostics().records();
+        // The window folded onto the break row at turn three, so the
+        // re-warm row is the second record — the exclusion itself still
+        // lands on the recorded row.
+        assert_eq!(records.len(), 2, "the fold keeps the post-break tail");
         assert!(
-            records[3].is_post_compact,
+            records[1].is_post_compact,
             "the exclusion itself still lands on the recorded row"
         );
     }
@@ -4366,7 +4433,9 @@ mod tests {
         loop_.inject("three").expect("injects");
         let events = loop_.run_turn().await.expect("post-flip turn");
 
-        let latched_after = loop_.cache_diagnostics().records()[2].prefix.latches;
+        // The break turn's row folded to the window head: the fingerprint
+        // comparison reads the fold survivor (the break row itself).
+        let latched_after = loop_.cache_diagnostics().records()[0].prefix.latches;
         assert_ne!(
             latched_before, latched_after,
             "the effort flip changes the fingerprint's latches section"

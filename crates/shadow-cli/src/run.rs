@@ -12225,9 +12225,15 @@ shadow.register_tool(
 
     #[test]
     fn test_resume_preserves_attribution() {
-        // Contract 190: the rebuilt window keeps the full five-section
-        // prefix fingerprints, so a model-switch cache break attributes to
-        // `model changed` — never to the server-side fallback.
+        // Contract 190, the 2026-10-14 fold revision: the rebuilt window
+        // keeps the full five-section prefix fingerprints AND re-applies the
+        // break fold the live session had already applied — the restored
+        // window holds the post-break tail only, the steady rate resumes the
+        // collapsed post-break reality, and the already-reported break does
+        // not re-alert (the alert itself persisted as a `CacheBreakAlert`
+        // event; the timeline replay shows it again). The raw attribution
+        // faces (`model changed` over the server-side fallback) stay covered
+        // by the core diagnostics unit tests over the same fingerprints.
         let (dir, _guard) = temp_dir();
         let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
         let id = store
@@ -12245,20 +12251,25 @@ shadow.register_tool(
 
         let mut agent = bare_agent(&dir);
         super::seed_from_store(&mut agent, &id, &store).expect("seeds");
-        let alert = agent
-            .cache_diagnostics()
-            .detect_cache_break()
-            .expect("the persisted break re-detects after resume");
+        let diagnostics = agent.cache_diagnostics();
         assert_eq!(
-            alert.cause.label(),
-            "model changed",
-            "attribution survives the rebuild"
+            diagnostics.records().len(),
+            1,
+            "the restored window folded onto the break row"
         );
-        assert_eq!(alert.drop_tokens, 2_000);
+        assert_eq!(
+            diagnostics.records()[0].turn_id,
+            "turn-3",
+            "the fold keeps the break row itself"
+        );
+        assert_eq!(
+            diagnostics.steady_state_hit_rate(),
+            Some(0.0),
+            "the steady rate resumes the collapsed post-break reality"
+        );
         assert!(
-            alert.to_hit_rate.abs() < f64::EPSILON,
-            "the break turn's rate bottoms out: {}",
-            alert.to_hit_rate
+            diagnostics.detect_cache_break().is_none(),
+            "the already-reported break does not re-alert on resume"
         );
     }
 

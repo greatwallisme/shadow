@@ -37,29 +37,26 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   文件（重写即清用户字节，钉死）；召回注入体块头 stem 与正文同过卫生
 - `prompt/` — 系统提示基线与 `compose_system_prompt` 单源拼装（158）：所有入口必经，输出字节稳定
 
-## 已知设计语义：cache break 时 footer 命中率不同步（2026-09-21 定性：有意设计，非 bug）
+## 已知设计语义：cache break 时 footer 命中率塌落为真实值（2026-10-14 定谳，推翻 09-21「不同步=有意设计」判决）
 
-现象：缓存断裂发生后，TUI 状态栏 hit% 不随之变化/归零。三层原因，各有合约依据，勿当缺陷「修」：
+2026-10-14 用户明确推翻 09-21 的「footer hit 不随 break 刷新=有意设计」定性（原判的三层论证
+被评为人机功效上不可接受：数字必须实事求是）。现行语义：
 
-1. **信息滞后一个 API 调用（物理不可观测）**：断裂发生在服务端，shadow 只能从下一次请求的
-   usage 帧感知（SSE usage 帧仅流末一次；150 禁文本估算填充）。故断裂后正在生成的那个回合，
-   footer 仍显示上一回合的命中率是唯一诚实的显示。usage 一落地，`publish_hit_rate_snapshot`
-   （`crates/shadow-core/src/agent/events.rs:310`）即在 ≤100ms ticker 内换数，显示层无迟滞。
-2. **footer 显示稳态累计窗比率，非最近一次调用比率（刻意）**：`steady_state_hit_rate`
-   （`crates/shadow-core/src/diagnostics/mod.rs:196`）对全窗做 `hit/(hit+miss)` 累计，并排除
-   `is_first` 与 `is_post_compact`。一次全 miss 断裂只稀释累计值不归零；压缩后 cold re-warm
-   回合被 `mark_post_compact`（同文件 :177）整体排除，footer 数字完全不动
-   （`crates/shadow-core/src/compaction/mod.rs:952` 注释：re-warm 的合法 hit 下降
-   never reported as a break）。footer 是会话级健康度指标（硬门禁 ≥99%，020），不是
-   最近一次调用指示灯。
-3. **break 有独立通报面**：`detect_cache_break`（同文件 :221，双门槛：跌幅 >5 个百分点
-   且 ≥2000 hit tokens）产出带归因的 `CacheBreakAlert`，呈现在 `/status` 面板
-   （cause: server TTL / idle gap / model changed 等），不通过 footer 数字表达。
+1. **信息滞后一个 API 调用（物理不可观测，维持）**：断裂发生在服务端，shadow 只能从下一次
+   请求的 usage 帧感知（150 禁文本估算填充）。该回合生成中 footer 仍显上一回合值是唯一诚实
+   显示；usage 一落地 ≤100ms 内换数（`publish_hit_rate_snapshot`，`agent/events.rs`）。
+2. **破坏即折叠稳态窗（本修订核心）**：`CacheDiagnostics::record`
+   （`crates/shadow-core/src/diagnostics/mod.rs`）在新回合触发 `detect_cache_break`
+   （双门槛：跌幅 >5 个百分点且 ≥2000 hit tokens）时，**先捕获告警（保归因基线）再把窗口
+   折叠到破坏行起的尾段**——发布的稳态率随即塌落为破缓存后的真实值，并随 re-warm 逐轮回升，
+   不再被全历史累计稀释。每次破坏恰好告警一次（折叠后持续 miss 静默，塌落率承载实时信号）；
+   `is_first`/`is_post_compact` 排除面不变（re-warm 轮照旧不告警）。
+3. **resume 重放折叠形状**：`restore_cache_diagnostics`（`agent/mod.rs`）逐字重建后执行
+   `fold_breaks`，恢复窗与实时会话折叠后形状一致——塌落率跨 resume 存续，已报告的破坏
+   不重发（告警本体是持久化的 `CacheBreakAlert` 事件，时间线重放仍可见）。
 
-补充：resume 路径 `restore_cache_diagnostics`（`crates/shadow-core/src/agent/mod.rs:1074`）
-重建窗口后强制重发布，footer 只读快照通道，跨 resume 无陈旧态。
-**待定夺**：是否给 footer 提供 break 即时反馈（hit 段变色 / alert 标记）——候选显示增强，
-触及 131/020/176，尚未立项；动手前先走机制对比 + 用户定夺。
+09-21 旧判的「footer=会话级健康度指标（020 硬门禁 ≥99%）」语义由折叠窗继承：稳态下窗口
+只含健康回合，读数仍 ≥99%；破坏即时可见即该健康度指标的诚实形态。
 
 ## 会话身份与收割链（REQ-SHADOW-042-CORE）
 

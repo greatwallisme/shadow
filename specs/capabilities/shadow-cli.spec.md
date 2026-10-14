@@ -385,16 +385,17 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   那么 ok 从类型化 DreamOutcome 直传、文案仅作展示（starts_with 前缀
   反推退役）
 
-场景: TUI /dream shutdown 臂置停标记回渲染循环（critical）
+场景: TUI /dream 后台 spawn 不冻结输入（critical，2026-10-14 修订）
   标签: critical
   测试:
     过滤: test_dream_shutdown_arm_sets_stop_and_redraws_structural
     层级: 守卫
-  当 扫描 interactive 生产区 /dream 路由段
-  那么 shutdown 臂置 stop 标记后即回渲染 select（段内无裸
-  `(&mut dream_fut).await`、无立即 break 弃跑构造报告形态）、draw 臂在场
-  持续绘制、DreamFinished 只由 future 自身的报告驱动上屏（复审 finding
-  3/8：屏面冻结与硬编码 ok:false 形态退役）
+  当 扫描 interactive 生产区 /dream 路由段与 detached 完成臂
+  那么 路由段经 spawn_manual_dream 后台化并立即回 idle 循环（段内无内联
+  dream future，输入栏在 pass 运行期间保持可输入）、Esc//quit/hangup 三停
+  止面各置协作 stop 标记、完成臂经共享 dream_report_from 映射落
+  DreamFinished(report.ok) 且成对持久化 started+finished（复审 finding
+  3/8 形态退役：内联 await 冻结与硬编码 ok:false 均不存在）
 
 场景: interactive 手动臂 dream 两事件落盘
   测试:

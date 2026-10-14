@@ -2355,6 +2355,31 @@ const ACTIVITY_WARN_SECS: u64 = 30;
 /// only.
 const TASK_COMPLETED_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// One docked peek card in the stack order the dock paints (tasks first,
+/// nearest the activity row). The 2026-10-14 ruling: the four peek cards
+/// render docked — the content pane shrinks by their bands and nothing
+/// covers the timeline; the approval dialog and the full-screen mode
+/// replacements keep their overlay/modal semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockedCard {
+    /// The task panel (Ctrl-T).
+    Tasks,
+    /// The `/mcp` panel.
+    Mcp,
+    /// The `/status` panel.
+    Status,
+    /// The `/vault` panel.
+    Vault,
+}
+
+/// The dock layout's measure face: every open peek card's band height, in
+/// paint order, plus the total the content pane shrinks by.
+#[derive(Debug, Default)]
+struct PeekDock {
+    height: u16,
+    cards: Vec<(DockedCard, u16)>,
+}
+
 /// Whether a task still belongs to the panel's visible set (contract 174
 /// revision): open rows always do; a completed row does until its linger
 /// window runs out. Shared by the row filter and the header count so the
@@ -5089,11 +5114,23 @@ impl Renderer {
         // header + sep + activity + input top rule + input + input bottom
         // rule + queued preview + help + footer
         let content_height = area.height.saturating_sub(chrome).max(1);
+        // The peek-card dock (2026-10-14 operator ruling): the four peek
+        // cards (tasks, /mcp, /status, /vault) render DOCKED — the content
+        // pane shrinks by the open cards' height and each card paints into
+        // its own band, so no peek card ever covers the timeline. Heights
+        // are measured BEFORE the Layout from the same row builders the
+        // paint half uses, so the layout verdict and the paint cannot
+        // disagree. The approval dialog and the full-screen mode
+        // replacements keep their overlay semantics (the modal family).
+        let dock = self.measure_peek_dock(model, area, content_height);
+        let chrome = chrome.saturating_add(dock.height);
+        let content_height = area.height.saturating_sub(chrome).max(1);
 
         let [
             header,
             sep,
             content,
+            dock_area,
             activity,
             input_top_rule,
             input,
@@ -5105,6 +5142,7 @@ impl Renderer {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(content_height),
+            Constraint::Length(dock.height),
             Constraint::Length(activity_height),
             Constraint::Length(input_rule),
             Constraint::Length(input_height),
@@ -5160,6 +5198,10 @@ impl Renderer {
         // Paragraph takes its wrap width from the render rect. One area, one
         // width, both sides.
         frame.render_widget(paragraph, content_area);
+        // The dock paints right after the content: the peek cards own their
+        // bands, and the modal overlays drawn later (approval, the
+        // full-screen family) legitimately stack over them.
+        self.draw_peek_dock(frame, model, area, dock_area, &dock);
         // The activity row sits between the timeline and the input band's top
         // rule (contract 131 2026-09-21 migration): the run state renders at
         // the operator's fixation point, right above the editor.
@@ -5229,21 +5271,136 @@ impl Renderer {
         self.draw_modal_overlays(frame, model, area, card_zone);
     }
 
+    /// Measures the peek-card dock (2026-10-14 operator ruling): open peek
+    /// cards render DOCKED — the content pane shrinks by their height and
+    /// each card paints into its own band, so a peek card never covers the
+    /// timeline. Stack order: tasks, `/mcp`, `/status`, `/vault`. The total
+    /// is capped at `content_rows - 1` (one content row always survives);
+    /// a card that no longer fits whole is CLIPPED to the remaining rows
+    /// (the card's scroll window keeps its pinned row visible), never
+    /// dropped, so an open panel stays closable. The tasks band is measured
+    /// through `task_panel_rows` itself — the same generation-cached call
+    /// the paint half makes, so measure and paint cannot disagree.
+    fn measure_peek_dock(&self, model: &mut Model, area: Rect, content_rows: u16) -> PeekDock {
+        let mut dock = PeekDock::default();
+        let mut remaining = usize::from(content_rows).saturating_sub(1);
+        if remaining < 2 {
+            // Below two reservable rows no closed box fits — the dock yields
+            // wholesale and the content pane keeps every row (the
+            // degenerate-frame rule: a borders-only card reads as garbage).
+            return dock;
+        }
+        if model.tasks_panel_open {
+            let rows = self.task_panel_rows(model, area.height, u16::MAX);
+            if !rows.is_empty() {
+                let height =
+                    usize::from(u16::try_from(rows.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+                if height >= 2 {
+                    dock.cards
+                        .push((DockedCard::Tasks, u16::try_from(height).unwrap_or(u16::MAX)));
+                    remaining -= height;
+                }
+            }
+        }
+        if let Some(panel) = &model.mcp_panel {
+            let (rows, _) = self.mcp_panel_rows(panel);
+            let height =
+                usize::from(u16::try_from(rows.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+            if height >= 2 {
+                dock.cards
+                    .push((DockedCard::Mcp, u16::try_from(height).unwrap_or(u16::MAX)));
+                remaining -= height;
+            }
+        }
+        if let Some(panel) = &model.status_panel {
+            let rows = self.status_panel_rows(panel);
+            let height =
+                usize::from(u16::try_from(rows.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+            if height >= 2 {
+                dock.cards.push((
+                    DockedCard::Status,
+                    u16::try_from(height).unwrap_or(u16::MAX),
+                ));
+                remaining -= height;
+            }
+        }
+        if let Some(panel) = &model.vault_panel {
+            let rows = self.vault_panel_rows(panel);
+            let height =
+                usize::from(u16::try_from(rows.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+            if height >= 2 {
+                dock.cards
+                    .push((DockedCard::Vault, u16::try_from(height).unwrap_or(u16::MAX)));
+            }
+        }
+        dock.height = u16::try_from(
+            dock.cards
+                .iter()
+                .map(|(_, height)| usize::from(*height))
+                .sum::<usize>(),
+        )
+        .unwrap_or(u16::MAX);
+        dock
+    }
+
+    /// Paints the docked peek cards into the bands `measure_peek_dock`
+    /// reserved. Bands stack top-down in the measure order; each draw call
+    /// receives its exact band as the anchor rect, so a card paints nowhere
+    /// outside the dock.
+    fn draw_peek_dock(
+        &self,
+        frame: &mut Frame,
+        model: &mut Model,
+        area: Rect,
+        dock_area: Rect,
+        dock: &PeekDock,
+    ) {
+        let mut y = dock_area.y;
+        for (card, height) in &dock.cards {
+            let zone = Rect {
+                x: dock_area.x,
+                y,
+                width: dock_area.width,
+                height: *height,
+            };
+            y = y.saturating_add(*height);
+            match card {
+                DockedCard::Tasks => self.draw_tasks_panel_overlay(frame, model, area, zone),
+                DockedCard::Mcp => {
+                    if let Some(panel) = &model.mcp_panel {
+                        self.draw_mcp_panel_overlay(frame, panel, zone);
+                    }
+                }
+                DockedCard::Status => {
+                    if let Some(panel) = &model.status_panel {
+                        self.draw_status_panel_overlay(frame, panel, zone);
+                    }
+                }
+                DockedCard::Vault => {
+                    if let Some(panel) = &model.vault_panel {
+                        self.draw_vault_panel_overlay(frame, panel, zone);
+                    }
+                }
+            }
+        }
+    }
+
     /// The modal overlay dispatch (contracts 153/169/183/189/190/213):
-    /// the subagent live view, the approval dialog, `/mcp` panel,
-    /// `/status` panel and the AskUserQuestion dialog, each drawn over the
-    /// full frame area when open. One modal owns the focus at a time; the
-    /// draw order is the visual stacking order. The live view sits at the
-    /// BOTTOM of the stack (review fix): a parked ask or dialog can open
-    /// over a delegation the operator is watching, and the keyboard
-    /// dispatch already routes dialog keys ahead of the view — paint must
-    /// agree, or the dialog is invisible and its keys fire blind (an Esc
-    /// meant for the view would deny the child's ask). `&mut Model`
+    /// the subagent live view, the approval dialog and the AskUserQuestion
+    /// dialog, each drawn over the full frame area when open. One modal owns
+    /// the focus at a time; the draw order is the visual stacking order. The
+    /// live view sits at the BOTTOM of the stack (review fix): a parked ask
+    /// or dialog can open over a delegation the operator is watching, and
+    /// the keyboard dispatch already routes dialog keys ahead of the view —
+    /// paint must agree, or the dialog is invisible and its keys fire blind
+    /// (an Esc meant for the view would deny the child's ask). `&mut Model`
     /// because the live view's follow resolution is draw-seeded (the
-    /// measured-height precedent). The floating cards (approval, `/mcp`,
-    /// `/status`, tasks) anchor inside `card_zone` instead — the 010
-    /// card-zone rule keeps them off the input band and the stats footer;
-    /// the full-screen mode replacements keep the whole frame.
+    /// measured-height precedent). The four peek cards (tasks, `/mcp`,
+    /// `/status`, `/vault`) are NOT here: since the 2026-10-14 dock ruling
+    /// they paint into their own reserved bands (see `measure_peek_dock`)
+    /// and never cover the timeline; the approval dialog keeps the 010
+    /// card-zone anchor and the full-screen mode replacements keep the whole
+    /// frame.
     fn draw_modal_overlays(
         &self,
         frame: &mut Frame,
@@ -5256,18 +5413,6 @@ impl Renderer {
         }
         if let Some(dialog) = &model.approval {
             self.draw_approval_overlay(frame, dialog, model.approval_selected, card_zone);
-        }
-        if let Some(panel) = &model.mcp_panel {
-            self.draw_mcp_panel_overlay(frame, panel, card_zone);
-        }
-        if let Some(panel) = &model.vault_panel {
-            self.draw_vault_panel_overlay(frame, panel, card_zone);
-        }
-        if let Some(panel) = &model.status_panel {
-            self.draw_status_panel_overlay(frame, panel, card_zone);
-        }
-        if model.tasks_panel_open {
-            self.draw_tasks_panel_overlay(frame, model, area, card_zone);
         }
         if let Some(picker) = &model.resume_picker {
             self.draw_resume_picker_overlay(frame, picker, area);
@@ -5524,12 +5669,12 @@ impl Renderer {
         );
     }
 
-    /// Draws the `/vault` panel overlay (REQ-SHADOW-040-TUI) on the shared
-    /// floating-card face: the locked face (prompt + masked input row when
-    /// unlocking, the failure line in red) or the entry inventory with the
-    /// status/hint rows (a partial-unlock notice included). Tail-anchored
-    /// like `/status` so the close hint survives clipping.
-    fn draw_vault_panel_overlay(&self, frame: &mut Frame, panel: &VaultPanel, card_zone: Rect) {
+    /// Builds the `/vault` panel rows (REQ-SHADOW-040-TUI): the locked face
+    /// (prompt + masked input row when unlocking, the failure line in red)
+    /// or the entry inventory with the status/hint rows (a partial-unlock
+    /// notice included). Split from the draw half so the dock layout can
+    /// measure the band before the frame's Layout runs.
+    fn vault_panel_rows(&self, panel: &VaultPanel) -> Vec<Line<'static>> {
         let mut rows: Vec<Line> = Vec::new();
         if panel.locked {
             rows.push(Line::from(
@@ -5577,24 +5722,27 @@ impl Renderer {
                 rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
             }
         }
-        let last = rows.len().saturating_sub(1);
-        self.draw_floating_card(
-            frame,
-            card_zone,
-            rows,
-            " vault ".to_owned(),
-            Some((last, 1)),
-        );
+        rows
     }
 
-    /// The `/mcp` panel view (contract 183 revision): the same floating-card
-    /// mode replacement the approval view uses (the 010 card-zone shape — a
-    /// closed rounded box anchored above the activity row) — every
-    /// wired server as a `name · transport · trust · N tools` row, the
-    /// expanded server's tools indented beneath, failed and connecting
-    /// servers surfaced, the cursor row highlighted. Navigation state comes
-    /// from [`McpPanel::rows`] — the single row model navigation walks.
-    fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, card_zone: Rect) {
+    /// Draws the `/vault` panel (REQ-SHADOW-040-TUI) on the shared
+    /// floating-card face inside the rect the dock layout assigned it.
+    fn draw_vault_panel_overlay(&self, frame: &mut Frame, panel: &VaultPanel, zone: Rect) {
+        let rows = self.vault_panel_rows(panel);
+        let last = rows.len().saturating_sub(1);
+        self.draw_floating_card(frame, zone, rows, " vault ".to_owned(), Some((last, 1)));
+    }
+
+    /// Builds the `/mcp` panel rows (contract 183 revision): every wired
+    /// server as a `name · transport · trust · N tools` row, the expanded
+    /// server's tools indented beneath, failed and connecting servers
+    /// surfaced, the cursor row highlighted. Returns the rows plus the
+    /// cursor row's rendered-line window — a tool row renders up to TWO
+    /// lines (name + description), so the follow window is recorded in
+    /// rendered lines, not navigable rows; this is what keeps the cursor's
+    /// description on screen when the pane overflows. Split from the draw
+    /// half so the dock layout can measure the band first.
+    fn mcp_panel_rows(&self, panel: &McpPanel) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
         let mut rows: Vec<Line> = Vec::new();
         if panel.servers.is_empty() && panel.failed.is_empty() {
             let label = if panel.connecting > 0 {
@@ -5605,11 +5753,6 @@ impl Renderer {
             rows.push(Line::from(self.span(label, Some(self.palette.dim))));
         }
         let navigable = panel.rows();
-        // The cursor row's rendered-line window (contract 183 revision): a
-        // tool row renders up to TWO lines (name + description), so the
-        // follow window is recorded in rendered lines, not navigable rows —
-        // this is what keeps the cursor's description on screen when the
-        // pane overflows.
         let mut cursor_window: Option<(usize, usize)> = None;
         for (row_index, row) in navigable.iter().enumerate() {
             let line_start = rows.len();
@@ -5692,23 +5835,28 @@ impl Renderer {
             "enter expand · up/down select · esc close",
             Some(self.palette.dim),
         )));
+        (rows, cursor_window)
+    }
 
+    /// Draws the `/mcp` panel (contract 183 revision) inside the rect the
+    /// dock layout assigned it.
+    fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, zone: Rect) {
+        let (rows, cursor_window) = self.mcp_panel_rows(panel);
         self.draw_floating_card(
             frame,
-            card_zone,
+            zone,
             rows,
             format!(" MCP servers ({}) ", panel.servers.len()),
             cursor_window,
         );
     }
 
-    /// The `/status` panel (contract 190): the same floating-card mode
-    /// replacement the approval view and `/mcp` panel use (the 010 card-zone
-    /// shape) — core's `status_text` rows verbatim plus the key hint. A
-    /// static snapshot: no cursor, no expansion, Esc/Ctrl-C closes. An empty
-    /// line set still renders the `n/a` placeholder so the card never reads
-    /// as a blank frame (the live path always feeds core's own `n/a` line).
-    fn draw_status_panel_overlay(&self, frame: &mut Frame, panel: &StatusPanel, card_zone: Rect) {
+    /// Builds the `/status` panel rows (contract 190): core's `status_text`
+    /// rows verbatim plus the key hint. An empty line set still renders the
+    /// `n/a` placeholder so the card never reads as a blank frame (the live
+    /// path always feeds core's own `n/a` line). Split from the draw half so
+    /// the dock layout can measure the band first.
+    fn status_panel_rows(&self, panel: &StatusPanel) -> Vec<Line<'static>> {
         let mut rows: Vec<Line> = if panel.lines.is_empty() {
             vec![Line::from(
                 self.span("n/a".to_owned(), Some(self.palette.dim)),
@@ -5721,29 +5869,30 @@ impl Renderer {
                 .collect()
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
-        // Tail-anchored window (contract 190 2026-09-29b revision): when the
-        // card cannot show every row, the key hint is the one row that must
-        // survive — the window pins the last row so the operator keeps the
-        // close affordance and only head status lines clip.
+        rows
+    }
+
+    /// Draws the `/status` panel (contract 190) inside the rect the dock
+    /// layout assigned it. Tail-anchored window (contract 190 2026-09-29b
+    /// revision): when the card cannot show every row, the key hint is the
+    /// one row that must survive — the window pins the last row so the
+    /// operator keeps the close affordance and only head status lines clip.
+    fn draw_status_panel_overlay(&self, frame: &mut Frame, panel: &StatusPanel, zone: Rect) {
+        let rows = self.status_panel_rows(panel);
         let last = rows.len().saturating_sub(1);
-        self.draw_floating_card(
-            frame,
-            card_zone,
-            rows,
-            " status ".to_owned(),
-            Some((last, 1)),
-        );
+        self.draw_floating_card(frame, zone, rows, " status ".to_owned(), Some((last, 1)));
     }
 
     /// Builds (or serves from cache) the panel rows under the
-    /// terminal-height budget (contract 174 revision): `terminal height
-    /// <= 10` rows means no panel, else `min(max(3, height - 14), 5,
-    /// budget_cap)` task rows, the visible set ordered recently-completed →
-    /// in-progress → pending (each band id-ascending), and the overflow
-    /// folded into a `… +N pending, N in progress` tail note. `budget_cap`
-    /// is the card interior minus the tail-note row (2026-09-29b revision):
-    /// the producer never emits more rows than the anchored card can show,
-    /// so the title count and the visible rows plus the note always agree.
+    /// terminal-height budget (contract 174 revision; row set per the
+    /// 2026-10-14 ruling): `terminal height <= 10` rows means no panel, else
+    /// `min(max(3, height - 14), 5, budget_cap)` task rows, the visible set
+    /// ordered recently-completed → in-progress → pending (each band
+    /// id-ascending), then a count-only `… +N more` overflow note when rows
+    /// were hidden, then the truthful progress line
+    /// `N completed · N in progress · N pending` over the retained snapshot
+    /// (the old tail note counted only HIDDEN rows, so a visibly-running
+    /// task read as `0 in progress`, and completed totals appeared nowhere).
     /// An empty result means the panel draws nothing. Completed rows leave
     /// the panel once their recently-completed linger window
     /// ([`TASK_COMPLETED_LINGER`]) runs out (the CC
@@ -5830,7 +5979,11 @@ impl Renderer {
                 )
             } else if task.is_in_progress() {
                 (
-                    "▮",
+                    // The solid square (2026-10-14 operator report): the old
+                    // U+25AE BLACK VERTICAL RECTANGLE rendered as a bare
+                    // thick bar on common terminal fonts and read as a
+                    // broken glyph, not a status mark.
+                    "■",
                     ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD),
                 )
             } else {
@@ -5841,36 +5994,54 @@ impl Renderer {
                 style,
             )));
         }
-        let hidden_pending = pending.len() - visible.iter().filter(|t| t.is_pending()).count();
-        let hidden_active =
-            in_progress.len() - visible.iter().filter(|t| t.is_in_progress()).count();
-        if hidden_pending > 0 || hidden_active > 0 {
-            rows.push(Line::from(self.span(
-                format!("… +{hidden_pending} pending, {hidden_active} in progress"),
-                Some(self.palette.dim),
-            )));
+        let hidden_rows = completed.len() + in_progress.len() + pending.len() - visible.len();
+        if hidden_rows > 0 {
+            // The overflow note names only a COUNT, never a status word: the
+            // 2026-10-14 operator report caught the old
+            // `… +N pending, 0 in progress` shape lying on its face — it
+            // counted only the budget-hidden rows, so a visibly-running task
+            // still read as `0 in progress`.
+            rows.push(Line::from(
+                self.span(format!("… +{hidden_rows} more"), Some(self.palette.dim)),
+            ));
         }
+        // The truthful progress line (2026-10-14 operator ruling): the
+        // counts always cover the SAME retained snapshot the title counts —
+        // visible and hidden rows alike — so the panel states the real
+        // completed / in-progress / pending numbers even when every row is
+        // on screen and the note above is absent.
+        let completed_total = completed.len();
+        let active_total = in_progress.len();
+        let pending_total = pending.len();
+        rows.push(Line::from(self.span(
+            format!(
+                "{completed_total} completed · {active_total} in progress · {pending_total} pending"
+            ),
+            Some(self.palette.dim),
+        )));
         model.tasks_rows_cache = Some((generation, budget, now, rows));
         &model.tasks_rows_cache.as_ref().expect("just cached").3
     }
 
-    /// The task panel (contract 174 revision, 2026-09-24): the same
-    /// floating-card mode replacement (the 010 card-zone shape) — the
-    /// session task snapshot as styled rows (completed struck out + dim,
-    /// in-progress bold, pending plain), the row budget from the terminal
-    /// height capped at the card interior, and the overflow tail note. No
-    /// navigation state (the StatusPanel shape).
+    /// The task panel (contract 174 revision, 2026-09-24; docked since the
+    /// 2026-10-14 ruling): the session task snapshot as styled rows
+    /// (completed struck out + dim, in-progress bold, pending plain), the
+    /// row budget from the terminal height, the overflow note and the
+    /// truthful progress line. Paints into the dock band
+    /// `measure_peek_dock` reserved — the band was measured through the
+    /// SAME cached rows call with the same uncapped budget, so measure and
+    /// paint cannot disagree. No navigation state (the StatusPanel shape).
     fn draw_tasks_panel_overlay(
         &self,
         frame: &mut Frame,
         model: &mut Model,
         area: Rect,
-        card_zone: Rect,
+        zone: Rect,
     ) {
         // The header counts the tasks the panel currently represents —
-        // visible rows plus the budget-hidden ones the tail note explains —
-        // so the count and the row area never disagree (evicted completed
-        // rows are out of both; contract 174 revision).
+        // visible rows plus the budget-hidden ones the overflow note
+        // explains — so the count and the row area never disagree (evicted
+        // completed rows are out of both; contract 174 revision).
         let retained = {
             let now = std::time::Instant::now();
             model
@@ -5880,20 +6051,13 @@ impl Renderer {
                 .count()
         };
         let title = format!(" tasks ({retained}) ");
-        // The 174 budget keeps the FULL frame height as its formula input;
-        // since the 2026-09-29 zone anchoring the card interior is the real
-        // display bound, the budget is capped at what the card can show —
-        // one row reserved for the overflow tail note (the silent tail clip
-        // the 2026-09-29b review pinned on the anchor move).
-        let capacity = usize::from(card_zone.height.saturating_sub(2));
-        let budget_cap = u16::try_from(capacity.saturating_sub(1)).unwrap_or(u16::MAX);
-        let rows = self.task_panel_rows(model, area.height, budget_cap);
+        let rows = self.task_panel_rows(model, area.height, u16::MAX);
         if rows.is_empty() {
             return;
         }
         // The cached slice clones into the card (the rows themselves stay
         // cached — the sort/format work does not rerun per frame).
-        self.draw_floating_card(frame, card_zone, rows.to_vec(), title, None);
+        self.draw_floating_card(frame, zone, rows.to_vec(), title, None);
     }
 
     /// The `/resume` picker (contract 192): a full-screen mode replacement
@@ -9428,8 +9592,8 @@ mod tests {
         let draw_body = &prod[start..=end];
         assert_eq!(
             draw_body.matches("Constraint::Length").count(),
-            10,
-            "ten-area layout in draw (contract 223 added the queued-preview row to the nine-area band stack)"
+            11,
+            "eleven-area layout in draw (the 2026-10-14 dock ruling added the peek-card band to the ten-area stack)"
         );
     }
 
@@ -10629,7 +10793,7 @@ mod tests {
             },
         ];
         let rows = renderer.task_panel_rows(&mut model, 40, u16::MAX);
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
         let mods: Vec<_> = rows
             .iter()
             .map(|line| {
@@ -10647,11 +10811,18 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
         // The state glyph rides the row head (contract 174 audit
-        // conformance): check / runner bar / hollow square — plain text
-        // symbols, never emoji codepoints.
+        // conformance; the 2026-10-14 ruling replaced the U+25AE bar with
+        // the solid square): check / solid square / hollow square — plain
+        // text symbols, never emoji codepoints.
         assert_eq!(text[0], "✓ done", "{text:?}");
-        assert_eq!(text[1], "▮ doing", "{text:?}");
+        assert_eq!(text[1], "■ doing", "{text:?}");
         assert_eq!(text[2], "▢ queued", "{text:?}");
+        // The truthful progress line closes the panel (2026-10-14 ruling):
+        // counts over the retained snapshot, completed included.
+        assert_eq!(
+            text[3], "1 completed · 1 in progress · 1 pending",
+            "{text:?}"
+        );
         assert!(
             text.iter()
                 .all(|t| !t.contains('\u{2705}') && !t.contains('\u{1F532}')),
@@ -10710,15 +10881,25 @@ mod tests {
             },
         ];
         let rows = renderer.task_panel_rows(&mut model, 17, u16::MAX);
-        // height 17 → budget = clamp(17-14, 3, 5) = 3 visible rows + tail.
-        assert_eq!(rows.len(), 4, "{rows:?}");
+        // height 17 → budget = clamp(17-14, 3, 5) = 3 visible rows + the
+        // overflow note + the progress line (2026-10-14 ruling).
+        assert_eq!(rows.len(), 5, "{rows:?}");
         let texts: Vec<String> = rows
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
         assert_eq!(texts[0], "✓ done-new", "newest completion first");
         assert_eq!(texts[1], "✓ done-old", "then the in-progress band");
-        assert_eq!(texts[3], "… +3 pending, 0 in progress", "{}", texts[3]);
+        assert_eq!(
+            texts[3], "… +3 more",
+            "the note names only a count: {}",
+            texts[3]
+        );
+        assert_eq!(
+            texts[4], "2 completed · 1 in progress · 3 pending",
+            "the progress line counts the retained snapshot: {}",
+            texts[4]
+        );
     }
 
     #[test]
@@ -10783,8 +10964,8 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
-        assert_eq!(texts[0], "▮ active-two", "the numeric-lowest active leads");
-        assert_eq!(texts[1], "▮ active-ten");
+        assert_eq!(texts[0], "■ active-two", "the numeric-lowest active leads");
+        assert_eq!(texts[1], "■ active-ten");
         assert_eq!(texts[2], "▢ pending-one", "pending band is numeric too");
         assert_eq!(model.task_active_form(), Some("active-two"));
     }
@@ -10803,7 +10984,7 @@ mod tests {
             active_form: None,
         }]);
         let rows = renderer.task_panel_rows(&mut model, 40, u16::MAX);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2, "one task row plus the progress line");
         model.apply_task_snapshot(&[
             TaskSnapshot {
                 id: "1".into(),
@@ -10819,7 +11000,11 @@ mod tests {
             },
         ]);
         let rows = renderer.task_panel_rows(&mut model, 40, u16::MAX);
-        assert_eq!(rows.len(), 2, "the fold invalidates the cached rows");
+        assert_eq!(
+            rows.len(),
+            3,
+            "the fold invalidates the cached rows (two rows + progress)"
+        );
         let texts: Vec<String> = rows
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
@@ -12700,10 +12885,11 @@ mod tests {
 
     #[test]
     fn test_card_overlay_short_terminal_falls_back_to_screen_bottom() {
-        // Contract 010 card-zone rule, ultra-short terminal: below the 131
-        // input-band floor the activity row and the input band are dropped,
-        // so the zone ends at the footer — the card's bottom border is the
-        // row directly above the footer and the footer keeps its rows.
+        // The dock ruling (2026-10-14), ultra-short terminal: the dock band
+        // keeps the card a CLOSED box whose bottom border is the row directly
+        // above the footer, and the footer keeps its rows — the same anchor
+        // the overlay era guaranteed, now without covering the content rows
+        // above the band.
         let (width, height) = (80u16, 6u16);
         let mut model = Model::new();
         model.status_panel = Some(super::StatusPanel::from_status_text(
@@ -12799,11 +12985,12 @@ mod tests {
 
     #[test]
     fn test_tasks_panel_budget_yields_to_card_capacity() {
-        // Contract 174 2026-09-29b revision: the budget keeps its formula
-        // but yields to the card interior — the tail note survives and the
-        // title count agrees with the visible rows plus the note (the
-        // retired shape clipped rows and the note silently on ~12-row
-        // terminals).
+        // Contract 174, the 2026-10-14 dock revision: the budget keeps its
+        // formula and the dock reserves the band, so on a cramped frame the
+        // band clips (title + head rows visible, tail clipped) while the
+        // title still counts every retained task; on a full frame the
+        // progress line rides under the rows (the truthful totals the old
+        // hidden-only tail note never carried).
         let mut model = Model::new();
         model.tasks_panel_open = true;
         model.tasks = (1..=4)
@@ -12825,12 +13012,18 @@ mod tests {
             "the first pending row renders within the capacity"
         );
         assert!(
-            content.contains("… +") && content.contains("pending, "),
-            "the tail note survives the capacity cap"
+            !content.contains("task 4"),
+            "rows beyond the capacity yield to it"
+        );
+        // Full frame: every row fits and the progress line closes the panel.
+        let content = text_content(&render_lines(&mut model, 80, 20));
+        assert!(
+            content.contains("task 4"),
+            "all rows fit the dock band: {content:?}"
         );
         assert!(
-            !content.contains("task 4"),
-            "rows beyond the card capacity yield to it"
+            content.contains("0 completed · 0 in progress · 4 pending"),
+            "the progress line states the real totals: {content:?}"
         );
     }
 

@@ -65,6 +65,14 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   当 控制面发出 `cancel` 或超时触发
   那么 回合中止且事件流包含中断标记
 
+场景: 连接挂起时 cancel 即断（2026-10-14 修订：connect await 入 cancel 竞速）
+  测试:
+    过滤: test_cancel_interrupts_provider_connect
+    层级: 单元
+  假设 provider 连接相位无限挂起（不可达端点形状）
+  当 回合已进入连接 await 且控制面发出 `cancel`
+  那么 回合在秒级内以 Cancelled 终止，而非等连接自身报错
+
 场景: 无效注入被拒绝
   测试:
     过滤: test_invalid_inject_rejected
@@ -1838,7 +1846,7 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
     层级: 单元
   假设 窗口内含稳态轮与一次命中率下降
   当 计算 steady_state_hit_rate 与 detect_cache_break
-  那么 稳态命中率按窗口内非首轮/非压缩后轮计算，破坏检测在窗口内仍能定位并归因
+  那么 稳态命中率按窗口内非首轮/非压缩后轮计算，破坏检测在窗口内仍能定位并归因（告警经 record 结果预捕获，窗口随即折叠到破坏行）
 
 <!-- 来源: shadow-072-m1r7-invariant-guards -->
 ### Rule: guard-zero-production-caller — 零生产调用者守卫
@@ -4752,13 +4760,16 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 按 Ctrl+T 展开、再按收起、随后重展开并收到空任务快照
   那么 面板先展开后收起，空快照到达时自动收起（展开态位复位；Esc 亦可收起）
 
-场景: 面板行三态样式
+场景: 面板行三态样式（2026-10-14 修订：进行中字形为实心方格 ■）
   测试:
     过滤: test_task_panel_row_styles
     层级: 单元
   假设 快照含三态任务
   当 渲染面板行
-  那么 completed 删除线+暗、in_progress 加粗、pending 常规，均无 emoji
+  那么 completed 删除线+暗、in_progress 加粗实心方格（■，U+25AE 竖矩形
+    退役）、pending 常规，均无 emoji
+  并且 面板尾行恒为真值进度行 `N completed · N in progress · N pending`
+    （对保留快照全量计数，completed 总数首次有显示面）
 
 场景: 行预算与超预算折叠
   测试:
@@ -4766,7 +4777,10 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
     层级: 单元
   假设 六条任务、面板预算 3 行
   当 渲染
-  那么 仅 3 行可见并以 `… +N pending, N in progress` 尾注折叠溢出计数
+  那么 仅 3 行可见并以 count-only `… +N more` 注记折叠溢出
+    （旧 `… +N pending, N in progress` 只数隐藏行——可见的进行中任务读作
+    `0 in progress`，为用户实锤的说谎形态，退役）、
+    真值进度行收尾且对保留快照全量计数
 
 场景: [2026-09-29 修订] 面板闭合盒锚定运行状态行上方
   测试:
@@ -4779,16 +4793,17 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
     输入栏（面板不挂起编辑器）与 footer 状态栏完整可见；
     行预算公式不变（2026-09-29b 评审修订：另向卡片内高让位，见下场景）
 
-场景: [2026-09-29b 评审修订] 预算向卡片内高让位
+场景: [2026-10-14 修订] 面板泊位化不遮内容且全帧进度行可见
   测试:
     过滤: test_tasks_panel_budget_yields_to_card_capacity
     层级: 单元
   替身: TestBackend 渲染缓冲
   假设 12 行终端、四个 pending 任务、任务面板打开
-  当 TestBackend 渲染
-  那么 可见任务行数不超过卡片内高（尾注保一行）、
-    `… +N pending` 尾注完整可见、
-    标题计数与可见行+尾注恒一致（行不再被静默裁剪）
+  当 TestBackend 渲染（同帧另验 20 行终端全帧面）
+  那么 拥挤帧下面板泊在内容区下方的专属带内（内容行不被遮盖、
+    底边框恰为运行状态行上一行）、标题计数覆盖保留快照全量；
+  并且 20 行帧下全部任务行可见且真值进度行收尾
+    （`0 completed · 0 in progress · 4 pending`）
 
 场景: [2026-09-25 第三战役清偿] 可见集全逐出自动收起且标题计数一致
   测试:
@@ -6205,13 +6220,31 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   那么 事件流出现 CacheBreakAlert 且 cause 为归因 label 字符串
   并且 该事件作为父事件持久化进会话 JSONL
 
-场景: 持续破缓存逐回合再告警
+场景: 破缓存单次告警且稳态窗折叠塌落（2026-10-14 修订：推翻 09-21「footer 不动」显示定谳）
   测试:
     过滤: test_sustained_break_emits_per_turn
     层级: 单元
   假设 连续多个回合命中持续低于基线
-  当 每回合 usage 记录完成
-  那么 每回合各发射一条 CacheBreakAlert 而非只发一次
+  当 破坏回合 usage 记录完成
+  那么 恰好发射一条 CacheBreakAlert（先于窗口折叠捕获，归因基线保全）
+  并且 稳态窗折叠到破缓存行起的尾段——footer 命中率塌落为破缓存后真实值
+  并且 后续持续 miss 回合不再重复告警（塌落率承载实时信号）
+
+场景: 破缓存折叠窗内命中率追踪真实缓存状态
+  测试:
+    过滤: test_break_folds_window_and_rate_tracks_reality
+    层级: 单元
+  假设 稳态窗已有高命中回合且随后一回合触发破缓存
+  当 record 检出破坏并折叠窗口后随缓存 re-warm
+  那么 发布的稳态命中率塌落为破缓存后真实值并随 re-warm 逐轮回升
+
+场景: resume 重建窗重放折叠形状
+  测试:
+    过滤: test_restore_replays_fold_shape
+    层级: 单元
+  假设 会话文件逐字重放含破坏在内的全量历史
+  当 resume 重建窗口并执行 fold_breaks
+  那么 恢复窗与实时会话折叠后形状一致（塌落率跨 resume 存续，已报告的破坏不再重发）
 
 场景: 正常波动不告警
   测试:

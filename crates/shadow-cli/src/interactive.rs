@@ -1311,40 +1311,34 @@ pub(crate) struct DreamReport {
     pub ok: bool,
 }
 
-/// Runs the `/dream` path for the interactive session (contract 160; 180
-/// revision): the LLM reflection pass under the consolidate lock, the
-/// outcome rendered as the timeline report. Cause-typed reporting — a held
-/// lock is busy, a rejected prompt is a failure, never one folded message
-/// (contract 180 revision). `stop` is the route's cooperative stop marker
-/// (contract 180 second revision): the shutdown arm sets it and returns to
-/// its render select — the pass observes the marker at its next round
-/// boundary, self-terminates, runs the settle and releases the lock; the
-/// report then carries the canceled face with the INNER settle outcome as
-/// the ok face (a hardcoded `ok: false` for a cancellation that actually
-/// settled is retired, review finding 8). A missing store (memory
-/// disabled) reports the same. Unit-testable so the terminal-bound event
-/// loop is not the only driver.
-pub(crate) async fn run_dream_command(
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    agent: Option<&shadow_core::agent::AgentLoop>,
-    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+/// The detached manual dream pass (contract 160, the 2026-10-14 revision):
+/// the interactive `/dream` no longer awaits the pass inline — the idle
+/// event loop stays live, so the operator keeps typing, submits new turns
+/// and stops the pass with Esc while it runs. The loop polls the handle in
+/// its select; the stop marker ends the pass at its next round boundary
+/// with a full settle.
+struct DreamBackground {
+    /// The cooperative stop marker the Esc arm sets.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The spawned pass; the idle select's completion arm polls it.
+    task: tokio::task::JoinHandle<
+        Result<shadow_core::memory::DreamOutcome, shadow_memory::MemoryError>,
+    >,
+    /// The started half of the lifecycle pair — persisted together with the
+    /// finished half when the pass settles, so the session file never holds
+    /// an unpaired half from a process that left mid-pass.
+    started: shadow_protocol::Event,
+}
+
+/// Maps a settled dream outcome to the typed report faces (contract 180
+/// revision): the single wording source shared by the synchronous driver
+/// and the detached pass's completion arm. A `TimedOut` skip under a
+/// deadline-less manual pass can only mean the operator's stop fired, so
+/// the canceled face rides the INNER settle outcome as the ok face (review
+/// finding 8's typed fix).
+fn dream_report_from(
+    outcome: Result<shadow_core::memory::DreamOutcome, shadow_memory::MemoryError>,
 ) -> DreamReport {
-    let Some(recaller) = recaller else {
-        return DreamReport {
-            text: "dream: memory is disabled ([memory] enabled = false)".to_owned(),
-            ok: false,
-        };
-    };
-    let outcome = shadow_core::memory::run_dream(
-        recaller,
-        agent,
-        shadow_core::memory::DreamTrigger::Manual,
-        shadow_core::memory::DreamLimits {
-            deadline: None,
-            stop,
-        },
-    )
-    .await;
     // Whether the operator's stop actually ended the pass (an internal
     // abandonment that ran the settle): only then does the report carry the
     // canceled face — a pass that won the race against the marker is a
@@ -3936,6 +3930,10 @@ async fn event_loop(
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
+    // The detached manual dream (the 2026-10-14 revision): `Some` while a
+    // pass runs. The submit route spawns into it, the idle select polls it
+    // and Esc sets its stop marker — the loop never awaits the pass inline.
+    let mut dream: Option<DreamBackground> = None;
     // Contract 226: the wiring's capability face — the connected client map
     // (prompt expansion runs through it) and the prompt commands. Filled by
     // the landing arm; empty until then.
@@ -4207,6 +4205,12 @@ async fn event_loop(
             () = async {
                 let _ = shutdown_rx.changed().await;
             } => {
+                // The 2026-10-14 detached-dream discipline: the hangup asks a
+                // running pass to stop before the session closes — the exit
+                // drain's lock slack covers the remainder of the settle.
+                if let Some(bg) = dream.as_ref() {
+                    bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Ok(());
             }
             // Contract 152's quiet-period refresh needs a WAKE SOURCE: with
@@ -4264,6 +4268,57 @@ async fn event_loop(
                     // The sink sender lives in the recaller wiring, which
                     // outlives the loop; a None means teardown already won.
                     None => return Ok(()),
+                }
+                IdleWake::Memory
+            }
+            // The detached manual dream's completion arm (the 2026-10-14
+            // revision): the pass settles (or the operator's Esc stop fired
+            // and it settled) — land the finished half, the report notice
+            // and the persisted pair, then free the slot. The arm future
+            // borrows the handle through `&mut` and NEVER takes the slot:
+            // taking on first poll would read `dream = None` for the whole
+            // await and blind the idle Esc arm (the field bug the tmux
+            // smoke caught — the stop marker sat unreachable mid-pass).
+            joined = async {
+                match dream.as_mut() {
+                    Some(bg) => Some((&mut bg.task).await),
+                    None => None,
+                }
+            }, if dream.is_some() => {
+                let report = match joined {
+                    Some(Ok(inner)) => dream_report_from(inner),
+                    // A panicked pass degrades to the failed face — the
+                    // lifecycle pair still closes (the started half is on
+                    // hand), never an open dreaming... segment.
+                    Some(Err(join)) => DreamReport {
+                        text: format!("dream: failed ({join})"),
+                        ok: false,
+                    },
+                    // Unreachable: the precondition armed only with a slot.
+                    None => DreamReport {
+                        text: "dream: failed (the pass vanished)".to_owned(),
+                        ok: false,
+                    },
+                };
+                let finished = shadow_core::memory::dream_finished_event(report.ok, &report.text);
+                model.apply(finished.clone());
+                model.flush_text();
+                // Taking here is safe: the arm future that borrowed the slot
+                // was dropped when the select resolved, and the Esc arm only
+                // reads the slot between polls.
+                let started = dream.take().map_or_else(
+                    || {
+                        shadow_core::memory::dream_started_event(
+                            shadow_core::agent::session_clock().now(),
+                            "manual",
+                        )
+                    },
+                    |bg| bg.started,
+                );
+                if let (Some(store), Some(session_id)) = (store.as_ref(), session_id.as_deref())
+                    && let Err(error) = store.append_batch(session_id, &[started, finished])
+                {
+                    model.error_notice(format!("Error persisting dream events: {error}"));
                 }
                 IdleWake::Memory
             }
@@ -4671,6 +4726,7 @@ async fn event_loop(
                         shutdown_rx.clone(),
                         tool_context,
                         recaller,
+                        &mut dream,
                         memory_tx.as_ref(),
                         &dispatcher,
                         flags,
@@ -5406,6 +5462,22 @@ async fn event_loop(
         if dispatch_task_panel_key(model, &event, true) {
             continue;
         }
+        // Esc stops the detached manual dream BEFORE the pure router (the
+        // 2026-10-14 revision): the pass is background, so the idle router
+        // would read the key as inert — the same pre-router dispatch shape
+        // the task panel and the bang cancel use. The marker ends the pass
+        // at its next round boundary with a full settle; the completion arm
+        // lands the canceled face.
+        if dream.is_some() && is_bang_cancel_key(&event) {
+            if let Some(bg) = dream.as_ref() {
+                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            model.info_notice("dream: stopping (the pass will settle)".to_owned());
+            if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                terminal.draw(|frame| renderer.draw(frame, model))?;
+            }
+            continue;
+        }
         // All key routing goes through the pure reducer (contract 131): the
         // loop is a thin shell that executes the returned action.
         let action = key_router(&event, &mut router, false, prompt.text(), prompt.cursor());
@@ -5567,6 +5639,7 @@ async fn event_loop(
                     shutdown_rx.clone(),
                     tool_context,
                     recaller,
+                    &mut dream,
                     memory_tx.as_ref(),
                     &dispatcher,
                     flags,
@@ -5718,6 +5791,7 @@ async fn event_loop(
                                             shutdown_rx.clone(),
                                             tool_context,
                                             recaller,
+                                            &mut dream,
                                             memory_tx.as_ref(),
                                             &dispatcher,
                                             flags,
@@ -6100,6 +6174,10 @@ async fn submit_route(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    // The detached manual dream slot (the 2026-10-14 revision): the route
+    // spawns into it and the idle loop polls it; the Quit arm stops a
+    // running pass before the session closes.
+    dream: &mut Option<DreamBackground>,
     memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
     dispatcher: &shadow_commands::CommandDispatcher,
     flags: Option<&shadow_flags::FlagState>,
@@ -6130,6 +6208,13 @@ async fn submit_route(
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
+            // The 2026-10-14 detached-dream discipline: a running pass is
+            // asked to stop BEFORE the session closes — the marker ends it
+            // at its next round boundary with a full settle, and the exit
+            // drain's lock slack covers the remainder.
+            if let Some(bg) = dream.as_ref() {
+                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // Contract 184 F4 revision (exit reap): reap
             // completed / cancelled background hook dispatches
             // and persist the failure batch before the session
@@ -6301,21 +6386,20 @@ async fn submit_route(
             }
             return RouteOutcome::Handled;
         }
-        // Contract 160 (180 revision): `/dream` runs the LLM
-        // reflection pass under the consolidate lock; the
-        // DreamStarted / DreamFinished events arm and clear the
-        // yellow `dreaming...` status segment (event-projected —
-        // the TUI never infers dream state itself), and the
-        // report lands as the timeline notice. The pair ALSO
-        // lands in the session store (contract 180 second
-        // revision, three-surface decision) so the audit export
-        // sees the manual dream lifecycle. Ctrl-C / hangup
-        // during the pass sets the cooperative stop marker and
-        // returns to THIS render select — the screen keeps
-        // drawing while the pass self-terminates at its next
-        // round boundary, settles and releases the lock through
-        // its RAII guard (no bare await on the future, no frozen
-        // screen, no hardcoded canceled ok).
+        // Contract 160 (180 revision; DETACHED since the 2026-10-14
+        // revision): `/dream` spawns the LLM reflection pass under the
+        // consolidate lock as a background task and returns to the idle
+        // loop immediately — the operator keeps typing, submits new turns
+        // and stops the pass with Esc while it runs. The DreamStarted /
+        // DreamFinished events arm and clear the yellow `dreaming...`
+        // status segment (event-projected — the TUI never infers dream
+        // state itself); the pair lands in the session store (contract 180
+        // second revision, three-surface decision) when the pass settles —
+        // TOGETHER, so a process that leaves mid-pass never writes an
+        // unpaired half. The idle select's completion arm applies the
+        // finished event and the report; Esc sets the cooperative stop
+        // marker and the pass self-terminates at its next round boundary,
+        // settles and releases the lock through its RAII guard.
         SubmitRoute::Dream => {
             // Contract 207 review fix: the gate consumes the FROZEN command
             // face (`command_profile`, the value that built `dispatcher`),
@@ -6342,64 +6426,51 @@ async fn submit_route(
             );
             model.apply(started.clone());
             model.flush_text();
-            // The pass runs under the compact arm's local
-            // spinner-select (the shadow-145 lesson): the future
-            // borrows `agent` for the arm's scope only, and the
-            // tick keeps drawing — the yellow `dreaming...`
-            // segment the DreamStarted event just armed is
-            // actually painted while the reflection runs.
+            let Some(recaller) = recaller else {
+                // Memory disabled: the paired finished half carries the same
+                // face the synchronous driver reports, then the loop moves
+                // on — nothing to spawn.
+                let finished = shadow_core::memory::dream_finished_event(
+                    false,
+                    "dream: memory is disabled ([memory] enabled = false)",
+                );
+                model.apply(finished.clone());
+                model.flush_text();
+                if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
+                    && let Err(error) = store.append_batch(session_id, &[started, finished])
+                {
+                    model.error_notice(format!("Error persisting dream events: {error}"));
+                }
+                return RouteOutcome::Handled;
+            };
+            if dream.is_some() {
+                // Single-flight: a second `/dream` while one runs refuses
+                // immediately with the lock-busy face the pass itself would
+                // have reported, instead of queueing a duplicate attempt.
+                let finished = shadow_core::memory::dream_finished_event(
+                    false,
+                    "dream: busy (another consolidation holds the lock)",
+                );
+                model.apply(finished.clone());
+                model.flush_text();
+                if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
+                    && let Err(error) = store.append_batch(session_id, &[started, finished])
+                {
+                    model.error_notice(format!("Error persisting dream events: {error}"));
+                }
+                return RouteOutcome::Handled;
+            }
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut dream_fut = Box::pin(run_dream_command(
+            let task = shadow_core::memory::spawn_manual_dream(
                 recaller,
                 Some(agent),
-                Some(std::sync::Arc::clone(&stop)),
-            ));
-            let report;
-            loop {
-                tokio::select! {
-                    biased;
-                    result_candidate = &mut dream_fut => {
-                        report = result_candidate;
-                        break;
-                    }
-                    _ = shutdown_rx.changed() => {
-                        let _ = shutdown_rx.borrow();
-                        // Cooperative stop (contract 180 second
-                        // revision): mark the pass and go back to
-                        // the render select — NEVER await the
-                        // future in this arm (the screen would
-                        // freeze and the process could not close;
-                        // review finding 3). The pass observes the
-                        // marker at its next round boundary,
-                        // runs the settle, releases the lock and
-                        // completes on its own.
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    () = tokio::time::sleep(
-                        std::time::Duration::from_millis(100),
-                    ) => {
-                        let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                    }
-                }
-            }
-            let finished = shadow_core::memory::dream_finished_event(
-                // The ok face comes from the TYPED outcome, never a
-                // string-prefix guess over the human report (contract 180
-                // revision, typed-ok fix) — the canceled face inherits the
-                // inner settle truth through `run_dream_command` (hardcoded
-                // false retired, review finding 8).
-                report.ok,
-                &report.text,
+                std::sync::Arc::clone(&stop),
             );
-            model.apply(finished.clone());
-            model.flush_text();
-            // Both events ride the session file, seq renumbered
-            // by the append (contract 180 second revision).
-            if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
-                && let Err(error) = store.append_batch(session_id, &[started, finished])
-            {
-                model.error_notice(format!("Error persisting dream events: {error}"));
-            }
+            *dream = Some(DreamBackground {
+                stop,
+                task,
+                started,
+            });
             return RouteOutcome::Handled;
         }
         // Contract 160: `/remember <text>` appends one manual
@@ -10359,6 +10430,37 @@ mod tests {
         StartupFace, completion_slash_entries, host_args_notice, mcp_pending_count,
         reconcile_unclean_notice, toolset_changed_notices,
     };
+
+    /// The synchronous `/dream` driver (contract 160; 180 revision): the
+    /// real pass under the consolidate lock mapped through the production
+    /// `dream_report_from` wording. The interactive route spawns the
+    /// DETACHED face; this composition keeps the pass faces exercised
+    /// against a real lock and store. Lives in the test module only — a
+    /// `#[cfg(test)]` item in the production body would truncate every
+    /// `split("#[cfg(test)]")` structural guard at this file position.
+    pub(crate) async fn run_dream_command(
+        recaller: Option<&shadow_core::memory::MemoryRecaller>,
+        agent: Option<&shadow_core::agent::AgentLoop>,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> DreamReport {
+        let Some(recaller) = recaller else {
+            return DreamReport {
+                text: "dream: memory is disabled ([memory] enabled = false)".to_owned(),
+                ok: false,
+            };
+        };
+        let outcome = shadow_core::memory::run_dream(
+            recaller,
+            agent,
+            shadow_core::memory::DreamTrigger::Manual,
+            shadow_core::memory::DreamLimits {
+                deadline: None,
+                stop,
+            },
+        )
+        .await;
+        dream_report_from(outcome)
+    }
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -10366,14 +10468,14 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, QuestionKey, QuestionSignal,
-        RouterState, SubmitOutcome, SubmitRoute, UiAction, WakeKind, apply_approval_key,
-        apply_question_key, approval_confirmed, approval_step, approval_view_key,
-        bang_busy_rejection, bash_exec_event, classify_submit, cli_effort_to_display,
-        cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c, key_router,
-        mcp_panel_from, open_compact_pivot_picker, question_gate_with, question_view_key,
-        render_policy, route_question_key, route_submit, run_bang_command,
-        run_partial_compact_command, skill_line_override, start_bang_guard,
+        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, DreamReport, QuestionKey,
+        QuestionSignal, RouterState, SubmitOutcome, SubmitRoute, UiAction, WakeKind,
+        apply_approval_key, apply_question_key, approval_confirmed, approval_step,
+        approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
+        cli_effort_to_display, cycle_runtime_mode, display_mode, dream_report_from,
+        is_bang_cancel_key, is_ctrl_c, key_router, mcp_panel_from, open_compact_pivot_picker,
+        question_gate_with, question_view_key, render_policy, route_question_key, route_submit,
+        run_bang_command, run_partial_compact_command, skill_line_override, start_bang_guard,
     };
 
     /// The question payload the interactive tests park with (one
@@ -19030,7 +19132,7 @@ mod tests {
                 })
                 .expect("append");
         }
-        let report = super::run_dream_command(Some(&recaller), None, None).await;
+        let report = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.text.contains("dream: consolidated") && report.ok,
             "the report names the consolidation and carries the typed ok: {report:?}"
@@ -19065,7 +19167,7 @@ mod tests {
             chrono::Utc::now().to_rfc3339(),
         )
         .expect("lock writes");
-        let busy = super::run_dream_command(Some(&recaller), None, None).await;
+        let busy = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             busy.text.contains("busy") && !busy.ok,
             "the held lock yields the busy notice and ok=false: {busy:?}"
@@ -19076,7 +19178,7 @@ mod tests {
             "the store is untouched under the busy return"
         );
         std::fs::remove_file(recaller.store().lock_path()).expect("lock releases");
-        let ok = super::run_dream_command(Some(&recaller), None, None).await;
+        let ok = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             ok.text.contains("dream: consolidated") && ok.ok,
             "after release the pass runs: {ok:?}"
@@ -19836,7 +19938,7 @@ mod tests {
                 body: "alpha body".to_owned(),
             })
             .expect("append");
-        let report = super::run_dream_command(Some(&recaller), None, None).await;
+        let report = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.text.contains("dream: consolidated") && report.ok,
             "the report names the consolidation and carries the typed ok: {report:?}"
@@ -19948,7 +20050,7 @@ mod tests {
             "a fresh foreign lock yields the exact Locked cause: {locked:?}"
         );
         assert!(!locked.ok, "the locked pass never touches the store");
-        let busy = super::run_dream_command(Some(&recaller), None, None).await;
+        let busy = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             busy.text.contains("busy") && !busy.ok,
             "the held lock renders busy on the command surface: {busy:?}"
@@ -20085,7 +20187,7 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append");
-        let report = super::run_dream_command(Some(&recaller), None, None).await;
+        let report = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.ok && report.text.contains("dream: consolidated"),
             "a real success carries ok=true beside the text: {report:?}"
@@ -20097,7 +20199,7 @@ mod tests {
             chrono::Utc::now().to_rfc3339(),
         )
         .expect("lock writes");
-        let busy = super::run_dream_command(Some(&recaller), None, None).await;
+        let busy = run_dream_command(Some(&recaller), None, None).await;
         assert!(
             !busy.ok && busy.text.contains("busy"),
             "a real busy lock carries ok=false: {busy:?}"
@@ -20188,12 +20290,15 @@ mod tests {
 
     #[test]
     fn test_dream_shutdown_arm_sets_stop_and_redraws_structural() {
-        // Contract 180 second revision (review finding 3/8): the interactive
-        // /dream route's shutdown arm sets the cooperative stop marker and
-        // returns to the render select — it never bare-awaits the dream
-        // future inside the shutdown arm (frozen screen / unclosable
-        // process) and never breaks out constructing a fabricated report
-        // with a hardcoded ok.
+        // Contract 180 second revision, the 2026-10-14 DETACHED revision
+        // (operator field report: the inline await froze the input bar for
+        // the whole pass): the route SPAWNS the pass and returns to the idle
+        // loop — it never awaits the pass inline (the frozen-input shape),
+        // never fabricates an ok face, and the disabled / busy faces persist
+        // the full pair. The stop faces live beside the loop: the idle Esc
+        // arm, the Quit arm and the hangup arm each set the cooperative
+        // marker; the idle completion arm lands the typed report, the
+        // finished half and the pair.
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("source readable");
@@ -20206,29 +20311,50 @@ mod tests {
             .expect("the dream route is bounded by the remember route");
         let arm = &source[arm_start..arm_end];
         assert!(
-            arm.contains("stop.store(true"),
-            "the shutdown arm sets the cooperative stop marker"
+            arm.contains("spawn_manual_dream("),
+            "the route spawns the pass detached (the background shape)"
         );
         assert!(
-            !arm.contains("(&mut dream_fut).await"),
-            "no bare await of the dream future (the frozen-screen shape)"
+            !arm.contains("dream_fut"),
+            "no inline dream future remains in the route (the frozen-input shape)"
         );
         assert!(
             !arm.contains("ok: false"),
             "no hardcoded canceled ok: false in the route"
         );
         assert!(
-            arm.contains("result_candidate = &mut dream_fut"),
-            "the completion arm still polls the future to its own report"
-        );
-        assert!(
             arm.contains("append_batch(session_id, &[started, finished])"),
             "the manual event pair lands in the session store"
         );
+        // The completion arm: the typed report flows through the shared
+        // mapping and the typed-ok face rides the core single-source
+        // constructor (the L-4 retire of the hand-built Event).
+        let completion_start = source
+            .find("joined = async {")
+            .expect("the detached completion arm exists");
+        let completion_end = source[completion_start..]
+            .find("IdleWake::Memory")
+            .map(|pos| completion_start + pos)
+            .expect("the completion arm is bounded by its wake");
+        let completion = &source[completion_start..completion_end];
         assert!(
-            arm.contains("dream_finished_event(") && arm.contains("report.ok,"),
+            completion.contains("dream_report_from("),
+            "the completion arm maps the outcome through the shared wording"
+        );
+        assert!(
+            completion.contains("dream_finished_event(report.ok,"),
             "the DreamFinished ok face rides the typed report through the core \
-             single-source constructor (the L-4 retire of the hand-built Event)"
+             single-source constructor"
+        );
+        assert!(
+            completion.contains("append_batch(session_id, &[started, finished])"),
+            "the completion arm persists the pair when the pass settles"
+        );
+        // The stop faces: Esc, /quit and the hangup each set the marker.
+        let stop_faces = source.matches("bg.stop.store(true").count();
+        assert!(
+            stop_faces >= 3,
+            "Esc, Quit and hangup each stop the detached pass: {stop_faces}"
         );
     }
 
@@ -20249,7 +20375,7 @@ mod tests {
             })
             .expect("append");
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let report = super::run_dream_command(Some(&recaller), None, Some(stop)).await;
+        let report = run_dream_command(Some(&recaller), None, Some(stop)).await;
         assert!(
             report.ok,
             "the settle ran before the abandonment reported: {report:?}"
@@ -20293,7 +20419,7 @@ mod tests {
         let sid = store
             .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
             .expect("session creates");
-        let report = super::run_dream_command(Some(&recaller), None, None).await;
+        let report = run_dream_command(Some(&recaller), None, None).await;
         assert!(report.ok, "the pass settles before persistence: {report:?}");
         // The production route's two event builders, byte-for-byte.
         let started = shadow_protocol::Event {
@@ -21446,6 +21572,7 @@ mod tests {
             shutdown_rx,
             &tool_context,
             None,
+            &mut None,
             None,
             &dispatcher,
             None,
@@ -21737,6 +21864,7 @@ mod tests {
             shutdown_rx,
             &tool_context,
             None,
+            &mut None,
             None,
             &dispatcher,
             None,
@@ -22498,6 +22626,7 @@ mod tests {
             shutdown_rx,
             &tool_context,
             None,
+            &mut None,
             None,
             &dispatcher,
             None,

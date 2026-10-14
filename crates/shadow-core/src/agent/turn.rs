@@ -1185,7 +1185,22 @@ impl AgentLoop {
     ) -> Result<ProviderPhase, LoopError> {
         let schema_bytes = self.schema_bytes();
         let request = self.build_request(&schema_bytes);
-        let stream = self.provider.stream_chat(request).await?;
+        // Contract 197 2026-10-14 revision (operator field report): the
+        // CONNECT await must race the cancel flag too. The chunk loop below
+        // already races it per chunk, but `stream_chat` covers DNS, TCP, TLS,
+        // request upload and response headers — when the provider endpoint is
+        // unreachable, that await is the ONLY pending future, the flag sat
+        // unobserved until the OS-level connect error surfaced, and the
+        // operator's Esc read as dead. The race makes the interrupt land
+        // while the connection attempt is still in flight.
+        let cancel_flag = self.cancel.flag();
+        let mut stream = Box::pin(tokio::select! {
+            biased;
+            () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                return Err(LoopError::Cancelled);
+            }
+            stream = self.provider.stream_chat(request) => stream?,
+        });
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();
@@ -1194,8 +1209,6 @@ impl AgentLoop {
         // so the assistant message it becomes must join the anchor's covered
         // face instead of being estimated a second time in the tail.
         let mut phase_covers_reply = false;
-        let mut stream = Box::pin(stream);
-        let cancel_flag = self.cancel.flag();
         loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
@@ -1303,14 +1316,16 @@ impl AgentLoop {
                         at: self.clock.now(),
                         prefix: prefix.clone(),
                     };
-                    // `record` returns whether THIS record was flagged
-                    // post-compaction: a pending exclusion flips the flag on
-                    // this very record before it lands, and the event reads
-                    // the returned flag so the wire carries exactly what the
-                    // in-memory window holds (contract 190). Every other
-                    // field lands verbatim — the anchor reads its own
+                    // `record` returns the settled post-compaction flag and
+                    // the break alert THIS record raised (captured against
+                    // the pre-fold window): a pending exclusion flips the
+                    // flag on this very record before it lands, and the
+                    // event reads the outcome so the wire carries exactly
+                    // what the in-memory window holds (contract 190). Every
+                    // other field lands verbatim — the anchor reads its own
                     // locals (the DIAG-6 whole-record clone is gone).
-                    let settled_post_compact = self.cache_diagnostics.record(usage);
+                    let outcome = self.cache_diagnostics.record(usage);
+                    let settled_post_compact = outcome.settled_post_compact;
                     // The new steady-state rate reaches the ticker within
                     // one tick of the usage chunk (2026-09-10 revision of
                     // contract 176): the footer no longer freezes the hit
@@ -1346,19 +1361,15 @@ impl AgentLoop {
                     // timeline, rpc, serve — instead of dying inside the
                     // diagnostics accumulator. `cause` carries the rendered
                     // attribution label (the single string source in core);
-                    // the wire never mirrors the enum. A sustained break
-                    // re-alerts every turn: the baseline walks back to the
-                    // pre-break peak, so an evicted entry stays loud. Only a
-                    // record that PARTICIPATES in detection may raise the
-                    // alert (190 review fix): an excluded row (the first
-                    // turn, or the post-compaction re-warm) never enters the
-                    // steady window, so `detect_cache_break` would re-return
-                    // the previous steady turn's alert and re-fire it
-                    // verbatim under this turn's id.
-                    if !is_first
-                        && !settled_post_compact
-                        && let Some(alert) = self.cache_diagnostics.detect_cache_break()
-                    {
+                    // the wire never mirrors the enum. The alert arrives
+                    // pre-captured from `record` (computed BEFORE the window
+                    // folded onto the post-break tail, so the attribution
+                    // baseline survives the fold); only a record that
+                    // PARTICIPATES in detection can raise one (190 review
+                    // fix): an excluded row (the first turn, or the
+                    // post-compaction re-warm) never enters the steady
+                    // window, so it can never re-fire a stale alert.
+                    if let Some(alert) = outcome.break_alert {
                         self.emit_event(
                             events,
                             Event {

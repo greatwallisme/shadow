@@ -112,6 +112,20 @@ pub struct CacheBreakAlert {
     pub cause: CacheBreakCause,
 }
 
+/// The outcome of one [`CacheDiagnostics::record`]: the settled
+/// post-compaction flag the wire anchor reads, plus the break alert the new
+/// record raised (computed against the pre-reset window, so the attribution
+/// keeps its baseline — the window folds only after the alert is captured).
+#[derive(Debug, Clone, Default)]
+pub struct RecordOutcome {
+    /// Whether THIS record was flagged post-compaction (the settled flip
+    /// contract 190 pins).
+    pub settled_post_compact: bool,
+    /// The break alert this record raised, when it participates in detection
+    /// and the pre-fold window met both alert thresholds.
+    pub break_alert: Option<CacheBreakAlert>,
+}
+
 /// Per-session cache diagnostics (contract 020).
 #[derive(Debug, Clone, Default)]
 pub struct CacheDiagnostics {
@@ -137,16 +151,24 @@ impl CacheDiagnostics {
     /// by [`CACHE_WINDOW_MAX`]: the oldest records are evicted so a long
     /// session does not grow memory without limit (contract 068).
     ///
-    /// Returns whether THIS record was flagged post-compaction (the settled
-    /// flip): a pending exclusion may consume itself on this very record
-    /// before it lands, and the wire emission anchor reads the flag so the
-    /// event carries exactly what the in-memory window holds (contract
-    /// 190). The former full-record return forced a whole-`TurnUsage`
-    /// clone per turn — two Strings and a fingerprint copied for one bool
-    /// (batch 4c2, third-party review DIAG-6); the anchor now reads its
-    /// own construction-site values for everything else, because `record`
-    /// changes nothing but the flag.
-    pub fn record(&mut self, mut usage: TurnUsage) -> bool {
+    /// When the new record raises a break alert, the window FOLDS to the
+    /// post-break tail (2026-10-14 operator ruling reversing the 2026-09-21
+    /// display verdict): the steady rate the footer publishes must track the
+    /// cache's REAL state, so a detected break restarts the steady window on
+    /// the break record — the published rate collapses to the post-break
+    /// reality and recovers as the provider cache re-warms, instead of the
+    /// full-history accumulation diluting one break toward zero effect. The
+    /// alert is captured BEFORE the fold so its attribution baseline survives.
+    /// One alert per break is the new steady-state semantics: after the fold
+    /// the window holds only post-break rows, so a sustained eviction stays
+    /// quiet in the alert face while the collapsed footer rate carries the
+    /// live signal.
+    ///
+    /// Returns the settled post-compaction flag (a pending exclusion may
+    /// consume itself on this very record before it lands — the wire
+    /// emission anchor reads it so the event carries exactly what the
+    /// in-memory window holds, contract 190) and the raised break alert.
+    pub fn record(&mut self, mut usage: TurnUsage) -> RecordOutcome {
         let mut settled_post_compact = false;
         if let Some(expected) = self.post_compact_pending.take() {
             // Consume the exclusion only when the fingerprint matches the
@@ -159,12 +181,53 @@ impl CacheDiagnostics {
                 self.post_compact_pending = Some(expected);
             }
         }
+        // An excluded row never participates in detection (the 190 review
+        // fix): letting it drive the baseline walk would re-raise the
+        // previous steady turn's alert under this turn's id.
+        let participates = !usage.is_first && !settled_post_compact;
         self.records.push(usage);
         let overflow = self.records.len().saturating_sub(CACHE_WINDOW_MAX);
         if overflow > 0 {
             self.records.drain(..overflow);
         }
-        settled_post_compact
+        let break_alert = if participates {
+            self.detect_cache_break()
+        } else {
+            None
+        };
+        if break_alert.is_some() {
+            self.fold_break_window();
+        }
+        RecordOutcome {
+            settled_post_compact,
+            break_alert,
+        }
+    }
+
+    /// Folds the window onto the post-break tail: drops every record before
+    /// the LAST steady row (the break record itself), so the steady rate
+    /// restarts from the break. A no-op when no steady record exists.
+    fn fold_break_window(&mut self) {
+        let Some(last_steady) = self
+            .records
+            .iter()
+            .rposition(|record| !record.is_first && !record.is_post_compact)
+        else {
+            return;
+        };
+        self.records.drain(..last_steady);
+    }
+
+    /// Re-applies the break fold to a rebuilt window (the resume path): the
+    /// persisted rows replay verbatim, so the restored window would hold the
+    /// full pre-fold history the live session had already discarded — the
+    /// footer would re-dilute a break the operator already watched collapse.
+    /// Each fold strictly shrinks the window toward its last steady row, so
+    /// the loop terminates at the same shape the live session held.
+    pub fn fold_breaks(&mut self) {
+        while self.detect_cache_break().is_some() {
+            self.fold_break_window();
+        }
     }
 
     /// The recorded turns in append order.
@@ -617,8 +680,11 @@ mod tests {
     fn test_cache_break_detection() {
         let mut diagnostics = CacheDiagnostics::new();
         diagnostics.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
-        diagnostics.record(steady_turn("turn-2", 80_000, 30_000, fixed_at(1)));
-        let alert = diagnostics.detect_cache_break().expect("alert fires");
+        let outcome = diagnostics.record(steady_turn("turn-2", 80_000, 30_000, fixed_at(1)));
+        // The alert arrives pre-captured from `record` (computed against the
+        // pre-fold window): after the fold the window holds only the break
+        // row, so a post-hoc `detect_cache_break` legitimately finds nothing.
+        let alert = outcome.break_alert.expect("alert fires");
         // Drop > 5 points and >= 2000 tokens, prefix unchanged, short gap.
         assert_eq!(alert.cause, CacheBreakCause::ServerSide);
         assert!(alert.from_hit_rate - alert.to_hit_rate > 0.05);
@@ -626,27 +692,79 @@ mod tests {
         // A small drop produces no alert.
         let mut quiet = CacheDiagnostics::new();
         quiet.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
-        quiet.record(steady_turn("turn-2", 99_000, 1_000, fixed_at(1)));
-        assert!(quiet.detect_cache_break().is_none());
+        let quiet_outcome = quiet.record(steady_turn("turn-2", 99_000, 1_000, fixed_at(1)));
+        assert!(quiet_outcome.break_alert.is_none());
     }
 
     #[test]
-    fn test_sustained_cache_break_keeps_alerting() {
-        // A break that persists (two or more consecutive misses) must keep
-        // reporting, not fire once and go quiet while the entry stays evicted.
+    fn test_break_folds_window_and_rate_tracks_reality() {
+        // The 2026-10-14 operator ruling: the published steady rate must
+        // track the cache's REAL state. A detected break folds the window
+        // onto the post-break tail, so the footer rate collapses to the
+        // post-break reality instead of the full-history accumulation
+        // diluting the break away; the alert fires exactly once (captured
+        // pre-fold) and the rate recovers as the provider cache re-warms.
         let mut diagnostics = CacheDiagnostics::new();
         diagnostics.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
         diagnostics.record(steady_turn("turn-2", 100_000, 0, fixed_at(1)));
-        diagnostics.record(steady_turn("turn-3", 0, 100_000, fixed_at(2)));
-        let first = diagnostics.detect_cache_break().expect("first miss alerts");
-        assert!(first.drop_tokens >= 2_000);
-        diagnostics.record(steady_turn("turn-4", 0, 100_000, fixed_at(3)));
-        let second = diagnostics
-            .detect_cache_break()
-            .expect("sustained miss still alerts");
+        let outcome = diagnostics.record(steady_turn("turn-3", 0, 100_000, fixed_at(2)));
+        let alert = outcome
+            .break_alert
+            .expect("the break record raises the alert");
+        assert!(alert.drop_tokens >= 2_000);
+        // The window folded onto the break row: the published rate is the
+        // post-break reality (0%), not the diluted history average.
+        assert_eq!(diagnostics.len(), 1, "the fold keeps only the break row");
+        let collapsed = diagnostics.steady_state_hit_rate().expect("rate computed");
         assert!(
-            second.from_hit_rate - second.to_hit_rate > 0.05,
-            "baseline stays at the pre-break peak: {second:?}"
+            collapsed < 0.01,
+            "the rate collapsed with the cache: {collapsed}"
+        );
+        // A sustained miss stays quiet in the alert face (one alert per
+        // break) while the collapsed rate keeps carrying the live signal.
+        let sustained = diagnostics.record(steady_turn("turn-4", 0, 100_000, fixed_at(3)));
+        assert!(sustained.break_alert.is_none(), "one alert per break");
+        // Re-warm: the rate climbs back with the real cache — gradual, the
+        // way a re-warming window honestly dilutes its misses.
+        diagnostics.record(steady_turn("turn-5", 100_000, 0, fixed_at(4)));
+        let warming = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(
+            warming > collapsed,
+            "the rate climbs with the re-warm: {warming}"
+        );
+        diagnostics.record(steady_turn("turn-6", 100_000, 0, fixed_at(5)));
+        let recovered = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(recovered > warming, "the climb continues: {recovered}");
+    }
+
+    #[test]
+    fn test_restore_replays_fold_shape() {
+        // The resume path replays the full persisted history VERBATIM (the
+        // free `restore_cache_diagnostics` builder never folds on its own);
+        // `fold_breaks` then re-applies the live session's folds so the
+        // restored window matches the shape the operator left (the collapsed
+        // rate survives resume).
+        let mut live = CacheDiagnostics::new();
+        live.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
+        live.record(steady_turn("turn-2", 0, 100_000, fixed_at(1)));
+        assert_eq!(live.len(), 1, "live window folded onto the break row");
+        let replay = vec![
+            usage_event(1, "turn-1", 100_000, 0, false, false),
+            usage_event(2, "turn-2", 0, 100_000, false, false),
+        ];
+        let mut restored = restore_cache_diagnostics(&replay);
+        assert_eq!(restored.len(), 2, "the raw replay holds both rows");
+        restored.fold_breaks();
+        assert_eq!(
+            restored.len(),
+            live.len(),
+            "the fold reproduces the live window shape"
+        );
+        let live_rate = live.steady_state_hit_rate();
+        assert_eq!(
+            restored.steady_state_hit_rate(),
+            live_rate,
+            "restored rate equals the live collapsed rate"
         );
     }
 
@@ -1028,7 +1146,9 @@ mod tests {
     fn test_diagnostics_window_rate_and_break_correct() {
         // Within the window the steady-state rate and break attribution are
         // unchanged by bounding: steady turns rate high, a big miss still
-        // alerts and attributes server-side (contract 068).
+        // alerts and attributes server-side (contract 068). The alert rides
+        // the record outcome pre-fold; the window then holds the post-break
+        // tail only (the 2026-10-14 display ruling).
         let mut diagnostics = CacheDiagnostics::new();
         for i in 0..8 {
             diagnostics.record(steady_turn(&format!("s{i}"), 99_000, 1_000, fixed_at(i)));
@@ -1038,15 +1158,14 @@ mod tests {
             rate >= STEADY_STATE_THRESHOLD,
             "window rate correct: {rate}"
         );
-        diagnostics.record(steady_turn("miss", 0, 100_000, fixed_at(3_600)));
-        let alert = diagnostics
-            .detect_cache_break()
-            .expect("break detected in window");
+        let outcome = diagnostics.record(steady_turn("miss", 0, 100_000, fixed_at(3_600)));
+        let alert = outcome.break_alert.expect("break detected in window");
         assert_eq!(
             alert.cause,
             CacheBreakCause::IdleGap,
             "gap attribution still works"
         );
+        assert_eq!(diagnostics.len(), 1, "the window folded onto the break row");
     }
 
     /// Builds a persisted-shape event carrying a `TurnUsage` row, the way the
@@ -1205,7 +1324,7 @@ mod tests {
             compaction_event(3),
         ];
         let mut diagnostics = restore_cache_diagnostics(&events);
-        let settled_post_compact = diagnostics.record(TurnUsage {
+        let outcome = diagnostics.record(TurnUsage {
             turn_id: "turn-3".to_owned(),
             hit_tokens: 0,
             miss_tokens: 100_000,
@@ -1215,7 +1334,7 @@ mod tests {
             prefix: fingerprint(1, 1, "model", 0),
         });
         assert!(
-            settled_post_compact,
+            outcome.settled_post_compact,
             "the reinstated pending excludes the cold re-warm turn"
         );
         assert!(
@@ -1250,7 +1369,10 @@ mod tests {
             at: fixed_at(4),
             prefix: fingerprint(1, 1, "other-model", 0),
         });
-        assert!(!switched, "a model switch keeps the exclusion pending");
+        assert!(
+            !switched.settled_post_compact,
+            "a model switch keeps the exclusion pending"
+        );
         let back = diagnostics.record(TurnUsage {
             turn_id: "turn-4".to_owned(),
             hit_tokens: 0,
@@ -1261,7 +1383,7 @@ mod tests {
             prefix: fingerprint(1, 1, "model", 0),
         });
         assert!(
-            back,
+            back.settled_post_compact,
             "switching back to the compacted model consumes the exclusion"
         );
     }
