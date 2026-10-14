@@ -1,5 +1,6 @@
 //! Hook event vocabulary and command kinds (contract 013).
 
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -188,8 +189,38 @@ impl std::str::FromStr for HookEvent {
     }
 }
 
-/// The four hook command kinds (contract 013).
+/// The outcome of one host-provided callable invocation
+/// (REQ-SHADOW-043-HOOKS): the SAME byte shape a command hook produces — an
+/// exit code plus stdout — so the shared decision parser consumes both
+/// without a second interpretation path. Exit code 2 and the stdout JSON
+/// decision contract (`{"decision": ...}`) carry the identical meaning they
+/// carry for a command hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookCallableOutcome {
+    /// The exit-code face of the invocation (2 = blocking intent).
+    pub exit_code: i32,
+    /// The stdout face (a plain text report, or the JSON announcement).
+    pub stdout: String,
+}
+
+/// A process-in-process callable the host injects (the Lua hook bridge,
+/// REQ-SHADOW-043-LUA). This crate defines only the trait and consumes it
+/// through the [`HookCommand::Lua`] variant — the adapter implementing it
+/// lives in the extension crate (shadow-lua), so the dependency direction
+/// stays clean: the hooks layer never depends on the extension runtime.
+pub trait HookCallable: Send + Sync {
+    /// Invokes the callable with the same context JSON document a command
+    /// hook receives on stdin.
+    ///
+    /// # Errors
+    ///
+    /// A failed invocation (a script error, a sandbox failure) returns the
+    /// failure message; the runner projects it as a classified hook failure.
+    fn call(&self, context_json: &str) -> Result<HookCallableOutcome, String>;
+}
+
+/// The five hook command kinds (contract 013; the `lua` kind joins with
+/// REQ-SHADOW-043-HOOKS).
 pub enum HookCommand {
     /// Run a command (`argv`). The hook context (event / tool name / tool
     /// input / message / command / cwd) is written to the child's stdin as one
@@ -202,10 +233,73 @@ pub enum HookCommand {
     Http(HttpHook),
     /// Spawn a named subagent with a prompt.
     Agent { name: String, prompt: String },
+    /// Invoke a host-injected callable in process (the Lua hook bridge). The
+    /// callable receives the same context JSON document on its one argument;
+    /// sync mode only (a background dispatch has no completion face for a
+    /// VM call — a non-sync Lua hook fails loudly instead).
+    Lua(std::sync::Arc<dyn HookCallable>),
 }
 
+impl fmt::Debug for HookCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(argv) => f.debug_tuple("Command").field(argv).finish(),
+            Self::Prompt(argv) => f.debug_tuple("Prompt").field(argv).finish(),
+            Self::Http(request) => f.debug_tuple("Http").field(request).finish(),
+            Self::Agent { name, prompt } => f
+                .debug_struct("Agent")
+                .field("name", name)
+                .field("prompt", prompt)
+                .finish(),
+            // The callable is opaque by design; its identity never prints.
+            Self::Lua(_) => f.debug_tuple("Lua").field(&"<dyn hook callable>").finish(),
+        }
+    }
+}
+
+impl Clone for HookCommand {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Command(argv) => Self::Command(argv.clone()),
+            Self::Prompt(argv) => Self::Prompt(argv.clone()),
+            Self::Http(request) => Self::Http(request.clone()),
+            Self::Agent { name, prompt } => Self::Agent {
+                name: name.clone(),
+                prompt: prompt.clone(),
+            },
+            Self::Lua(callable) => Self::Lua(std::sync::Arc::clone(callable)),
+        }
+    }
+}
+
+// The `Lua` variant compares as never-equal: an injected callable is opaque,
+// so there is no data to compare and an address comparison would be fragile
+// (the MigrationStep precedent, contract #3). Every other pair compares by
+// its data.
+impl PartialEq for HookCommand {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Command(a), Self::Command(b)) | (Self::Prompt(a), Self::Prompt(b)) => a == b,
+            (
+                Self::Agent {
+                    name: name_a,
+                    prompt: prompt_a,
+                },
+                Self::Agent {
+                    name: name_b,
+                    prompt: prompt_b,
+                },
+            ) => name_a == name_b && prompt_a == prompt_b,
+            (Self::Http(a), Self::Http(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HookCommand {}
+
 impl HookCommand {
-    /// The kind label (`command` / `prompt` / `http` / `agent`).
+    /// The kind label (`command` / `prompt` / `http` / `agent` / `lua`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -213,6 +307,7 @@ impl HookCommand {
             Self::Prompt(_) => "prompt",
             Self::Http(_) => "http",
             Self::Agent { .. } => "agent",
+            Self::Lua(_) => "lua",
         }
     }
 

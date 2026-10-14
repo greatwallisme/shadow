@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::event::{
-    FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, HttpHook, TimeoutPolicy,
+    FailurePolicy, HookCallable, HookCallableOutcome, HookCommand, HookContext, HookEvent,
+    HookMode, HttpHook, TimeoutPolicy,
 };
 use crate::registry::{Hook, HookRegistry, HookSpec};
 use crate::runner::{
@@ -2562,4 +2563,157 @@ async fn test_hook_env_payload_mirrors_untouched() {
         "cwd_changed|/from|/to",
         "the 013 payload mirrors stay byte-identical alongside the identity face"
     );
+}
+
+// --- REQ-SHADOW-043-HOOKS: the `Lua` fifth command variant ---
+
+/// A counting callable the tests inject: it records how many times it ran
+/// and answers with a canned outcome or failure.
+struct MockCallable {
+    outcome: Result<HookCallableOutcome, String>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl MockCallable {
+    fn blocked() -> Self {
+        Self {
+            outcome: Ok(HookCallableOutcome {
+                exit_code: 2,
+                stdout: r#"{"decision":"blocked","reason":"guarded by lua"}"#.to_owned(),
+            }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn plain() -> Self {
+        Self {
+            outcome: Ok(HookCallableOutcome {
+                exit_code: 0,
+                stdout: "ran in lua".to_owned(),
+            }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            outcome: Err("script exploded".to_owned()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HookCallable for MockCallable {
+    fn call(&self, context_json: &str) -> Result<HookCallableOutcome, String> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            context_json.contains("\"event\""),
+            "the callable receives the same context document: {context_json}"
+        );
+        self.outcome.clone()
+    }
+}
+
+fn lua_runner(callable: MockCallable, mode: HookMode) -> (HookRunner, Arc<MockCallable>) {
+    let callable = Arc::new(callable);
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Lua(Arc::clone(&callable) as Arc<dyn HookCallable>),
+        )
+        .mode(mode),
+    ));
+    (HookRunner::new(Arc::new(registry)), callable)
+}
+
+#[tokio::test]
+async fn test_lua_hook_command_runs_callable_with_decision_parity() {
+    // REQ-SHADOW-043-HOOKS: exit code 2 + the blocked announcement block by
+    // the SAME rules a command hook follows (one decision parser, no second
+    // interpretation path for the in-process kind).
+    let (runner, _callable) = lua_runner(MockCallable::blocked(), HookMode::Sync);
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Block);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Blocked { .. }
+    ));
+    match &summary.executions[0].status {
+        HookStatus::Blocked { reason } => {
+            assert_eq!(
+                reason.as_deref(),
+                Some("guarded by lua"),
+                "the announcement reason rides the block"
+            );
+        }
+        other => panic!("expected a blocked record: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_lua_hook_execution_kind_label() {
+    // The kind label is the lowercase `lua` vocabulary member — the audit
+    // projection and diagnostics read this string.
+    let (runner, _callable) = lua_runner(MockCallable::plain(), HookMode::Sync);
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.executions[0].kind, "lua");
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Ran { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_lua_hook_non_sync_mode_fails_loudly() {
+    // A background dispatch has no completion face for a VM call: the
+    // non-sync forms fail loudly and the callable is never invoked.
+    let (runner, callable) = lua_runner(MockCallable::plain(), HookMode::Async);
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    match &summary.executions[0].status {
+        HookStatus::Failed { message } => {
+            assert!(
+                message.contains("sync mode only"),
+                "the failure names the constraint: {message}"
+            );
+        }
+        other => panic!("expected a loud failure record: {other:?}"),
+    }
+    assert_eq!(
+        callable.calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the callable never runs on a background dispatch"
+    );
+}
+
+#[tokio::test]
+async fn test_lua_hook_callable_failure_record() {
+    // A callable failure projects as the classified failure record and the
+    // failure policy rides unchanged (FailedContinue keeps the decision).
+    let (runner, _callable) = lua_runner(MockCallable::failing(), HookMode::Sync);
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    match &summary.executions[0].status {
+        HookStatus::Failed { message } => {
+            assert!(
+                message.contains("script exploded"),
+                "the failure carries the callable's message: {message}"
+            );
+        }
+        other => panic!("expected a failure record: {other:?}"),
+    }
+    assert_eq!(summary.decision, HookDecision::Continue);
 }

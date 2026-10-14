@@ -563,6 +563,22 @@ impl HookRunner {
             rewakes: Rewakes::new(),
         };
         for (hook_index, hook) in hooks.into_iter().enumerate() {
+            // REQ-SHADOW-043-HOOKS: a `Lua` hook is sync-mode only — a
+            // background dispatch has no completion face for a VM call, so
+            // the non-sync forms fail loudly here and the callable is never
+            // invoked (no silent skip, no fire-and-forget VM call).
+            if !matches!(hook.spec.mode, HookMode::Sync)
+                && matches!(hook.spec.command, HookCommand::Lua(_))
+            {
+                summary.executions.push(HookExecution::new(
+                    hook,
+                    event,
+                    HookStatus::Failed {
+                        message: "lua hook supports sync mode only".to_owned(),
+                    },
+                ));
+                continue;
+            }
             let execution = match hook.spec.mode {
                 HookMode::Async => {
                     self.dispatch_async(hook, event, context, None, hook_index);
@@ -964,6 +980,26 @@ async fn run_command_kind(
                 .map(|_| (Some(0), String::new(), String::new()))
                 .map_err(HookError::AgentSpawn)
         }
+        HookCommand::Lua(callable) => {
+            // The callable runs on the blocking pool (the 227 discipline the
+            // Lua tool channel already follows — a VM call must not pin the
+            // async worker) under the SAME timeout wrapper the process arms
+            // ride (run_sync applies spec.timeout around this future). The
+            // outcome keeps the command-hook byte shape so `interpret`
+            // consumes it unchanged.
+            let context_json = context_document(event, context).to_string();
+            let callable = std::sync::Arc::clone(callable);
+            let joined = tokio::task::spawn_blocking(move || callable.call(&context_json)).await;
+            match joined {
+                Ok(Ok(outcome)) => Ok((Some(outcome.exit_code), outcome.stdout, String::new())),
+                Ok(Err(message)) => Err(HookError::CommandSpawn(format!(
+                    "lua hook callable failed: {message}"
+                ))),
+                Err(join) => Err(HookError::CommandSpawn(format!(
+                    "lua hook task failed: {join}"
+                ))),
+            }
+        }
     }
 }
 
@@ -1243,6 +1279,24 @@ fn parse_rewrite(stdout: &str) -> Option<serde_json::Value> {
 /// written to the child's stdin as JSON (then closed) and mirrored as
 /// `SHADOW_*` environment variables. Stdout and stderr are returned separately
 /// so a JSON announcement on stdout is never corrupted by stderr traffic.
+/// The context document every hook face receives: the stdin JSON of a
+/// command hook and the one argument of a `Lua` callable (REQ-SHADOW-043-HOOKS
+/// — one document, no second serialization drifting between the faces).
+fn context_document(event: HookEvent, context: &HookContext) -> serde_json::Value {
+    serde_json::json!({
+        "event": event.as_str(),
+        "tool_name": context.tool_name,
+        "tool_input": context.tool_input,
+        "message": context.message,
+        "command": context.command,
+        "cwd": context.cwd,
+        "old_cwd": context.old_cwd,
+        "new_cwd": context.new_cwd,
+        "added_dir": context.added_dir,
+        "dirs": context.dirs,
+    })
+}
+
 async fn run_process(
     argv: &[String],
     event: HookEvent,
@@ -1353,18 +1407,7 @@ async fn run_process(
     // main session and the harvest-off chain export no key at all, never an
     // empty one.
     export_identity_face(&mut command, context, &io);
-    let context_json = serde_json::json!({
-        "event": event.as_str(),
-        "tool_name": context.tool_name,
-        "tool_input": context.tool_input,
-        "message": context.message,
-        "command": context.command,
-        "cwd": context.cwd,
-        "old_cwd": context.old_cwd,
-        "new_cwd": context.new_cwd,
-        "added_dir": context.added_dir,
-        "dirs": context.dirs,
-    });
+    let context_json = context_document(event, context);
     let mut child = command
         .spawn()
         .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;

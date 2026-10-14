@@ -366,12 +366,26 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
-    if let Err(e) =
-        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
+    // REQ-SHADOW-043-CLI: the hooks bridge below; rpc has no command face,
+    // so unconsumed commands warn through the shared narrowing diagnostic.
+    let lua_load = match crate::run::wire_lua_into_registry(
+        &mut registry,
+        &flags,
+        config.as_ref(),
+        &cwd,
+    )
+    .await
     {
-        crate::err_out(format!("shadow: {e}"));
-        return ExitCode::from(2);
-    }
+        Ok(load) => load,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    // The load warnings print inside the wire (one sink); the rpc face has
+    // no command dispatcher, so the script-registered commands are the
+    // unconsumed channel — reported once per script.
+    crate::run::warn_unconsumed_lua_commands(&lua_load);
     let registry = Arc::new(registry);
     let limits = match shadow_config::resolve_session_limits(
         provider.capability().context_window,
@@ -440,7 +454,19 @@ pub async fn run(
     }
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
-    if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref(), true) {
+    // REQ-SHADOW-043-CLI: the Lua hooks ride the registry (rpc consumes the
+    // hook channel).
+    let (lua_hook_specs, lua_hook_warnings) = crate::run::lua_hook_specs(&lua_load);
+    for warning in &lua_hook_warnings {
+        crate::err_out(format!("shadow: warning: lua hook: {warning}"));
+    }
+    if let Err(e) = crate::run::apply_hooks(
+        &mut agent,
+        &wired_context,
+        config.as_ref(),
+        true,
+        &lua_hook_specs,
+    ) {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }
@@ -561,6 +587,12 @@ pub async fn run(
                 no_approve: false,
                 global_skills_dir: crate::completion::global_skills_dir(),
                 global_agents_dir: crate::run::global_agents_dir(),
+                // Commands are a manual-only class (the 228 security gate):
+                // the rpc auto face carries the empty seam.
+                global_commands_dir: None,
+                reserved_command_names: Vec::new(),
+                lua_hooks: Vec::new(),
+                commands_baseline: Vec::new(),
                 auto: true,
             };
             let outcome = crate::reload::apply_session_reload(face).await;

@@ -61,7 +61,7 @@ async fn test_builtin_command_dispatch() {
         "status must report the live registered count {stock_count}: {output}"
     );
     let mut grown = CommandDispatcher::new();
-    grown.register("extra", Command::Markdown("body".to_owned()));
+    grown.register("extra", Command::markdown("body"));
     let grown_result = grown.dispatch_line("/status").await;
     let grown_output = grown_result.output().expect("status succeeds");
     assert!(
@@ -72,13 +72,20 @@ async fn test_builtin_command_dispatch() {
 
 #[tokio::test]
 async fn test_custom_markdown_command() {
+    // REQ-SHADOW-043-COMMANDS: a custom markdown command expands — the
+    // body (rendered; without live cells every form rides verbatim) is the
+    // prompt expansion the host drives a turn with, never a local notice.
     let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register("note", Command::Markdown("Remember to hydrate".to_owned()));
+    dispatcher.register("note", Command::markdown("Remember to hydrate"));
     let result = dispatcher.dispatch_line("/note").await;
     assert_eq!(
-        result.output(),
+        result.expansion(),
         Some("Remember to hydrate"),
-        "markdown body executed"
+        "markdown body executes as the expansion"
+    );
+    assert!(
+        result.output().is_none(),
+        "custom commands never produce the builtin output face"
     );
 }
 
@@ -102,9 +109,9 @@ async fn test_lua_command_execution() {
     dispatcher.register("greet", lua_command(Arc::new(sandbox), command));
     let result = dispatcher.dispatch_line("/greet world").await;
     assert_eq!(
-        result.output(),
+        result.expansion(),
         Some("hello world"),
-        "lua command output matches"
+        "lua command output matches (the expansion shape)"
     );
 }
 
@@ -131,14 +138,20 @@ async fn test_unknown_command_rejected() {
 #[tokio::test]
 async fn test_plugin_namespace_isolation() {
     let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register_plugin("alpha", "cmd", Command::Markdown("alpha".to_owned()));
-    dispatcher.register_plugin("beta", "cmd", Command::Markdown("beta".to_owned()));
+    dispatcher.register_plugin("alpha", "cmd", Command::markdown("alpha"));
+    dispatcher.register_plugin("beta", "cmd", Command::markdown("beta"));
     assert_eq!(
-        dispatcher.dispatch_line("/plugin:alpha:cmd").await.output(),
+        dispatcher
+            .dispatch_line("/plugin:alpha:cmd")
+            .await
+            .expansion(),
         Some("alpha")
     );
     assert_eq!(
-        dispatcher.dispatch_line("/plugin:beta:cmd").await.output(),
+        dispatcher
+            .dispatch_line("/plugin:beta:cmd")
+            .await
+            .expansion(),
         Some("beta")
     );
     // Neither leaks a top-level `cmd`.
@@ -387,9 +400,9 @@ async fn test_stock_builtin_table_is_collision_free() {
     // Duplicate registration is observable last-write-wins: the new body
     // takes over the name.
     let mut dup = CommandDispatcher::new();
-    dup.register("help", Command::Markdown("overridden".to_owned()));
+    dup.register("help", Command::markdown("overridden"));
     let help_result = dup.dispatch_line("/help").await;
-    assert_eq!(help_result.output(), Some("overridden"));
+    assert_eq!(help_result.expansion(), Some("overridden"));
 }
 
 #[tokio::test]
@@ -451,14 +464,15 @@ async fn test_command_body_renders_identity_variables() {
     ));
     dispatcher.register(
         "probe",
-        crate::Command::Markdown(
-            "p=${SHADOW_PROJECT_DIR} i=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT} s=${SHADOW_SKILL_DIR}"
+        crate::Command::Markdown {
+            body: "p=${SHADOW_PROJECT_DIR} i=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT} s=${SHADOW_SKILL_DIR}"
                 .to_owned(),
-        ),
+            description: String::new(),
+        },
     );
     let result = dispatcher.dispatch("probe", "").await;
     assert_eq!(
-        result.output(),
+        result.expansion(),
         Some("p=/work/repo i=sess-1 e=high s=${SHADOW_SKILL_DIR}"),
         "commands carry no skill dir: that form rides verbatim"
     );
@@ -468,13 +482,10 @@ async fn test_command_body_renders_identity_variables() {
 async fn test_command_body_missing_effort_keeps_form() {
     let mut dispatcher =
         crate::CommandDispatcher::new().with_render_cells(render_cells_with("/w", Some("s"), None));
-    dispatcher.register(
-        "probe",
-        crate::Command::Markdown("e=${SHADOW_EFFORT}".to_owned()),
-    );
+    dispatcher.register("probe", crate::Command::markdown("e=${SHADOW_EFFORT}"));
     let result = dispatcher.dispatch("probe", "").await;
     assert_eq!(
-        result.output(),
+        result.expansion(),
         Some("e=${SHADOW_EFFORT}"),
         "absence keeps the form"
     );
@@ -486,12 +497,68 @@ async fn test_command_body_undefined_form_kept_verbatim() {
         crate::CommandDispatcher::new().with_render_cells(render_cells_with("/w", None, None));
     dispatcher.register(
         "probe",
-        crate::Command::Markdown("keep ${NOT_A_SHADOW_VAR}".to_owned()),
+        crate::Command::markdown("keep ${NOT_A_SHADOW_VAR}"),
     );
     let result = dispatcher.dispatch("probe", "").await;
     assert_eq!(
-        result.output(),
+        result.expansion(),
         Some("keep ${NOT_A_SHADOW_VAR}"),
         "an unknown form rides verbatim"
     );
+}
+
+#[tokio::test]
+async fn test_markdown_command_dispatch_expands_arguments() {
+    // REQ-SHADOW-043-COMMANDS: the submitted arguments ride the
+    // `${SHADOW_ARGUMENTS}` slot through the render single source (the
+    // cells arm is the production shape — the host always attaches).
+    let mut dispatcher =
+        CommandDispatcher::new().with_render_cells(render_cells_with("/work/repo", None, None));
+    dispatcher.register(
+        "fix",
+        Command::Markdown {
+            body: "please ${SHADOW_ARGUMENTS}".to_owned(),
+            description: String::new(),
+        },
+    );
+    let result = dispatcher.dispatch("fix", "repair the flaky test").await;
+    assert_eq!(
+        result.expansion(),
+        Some("please repair the flaky test"),
+        "the arguments substitute into the body"
+    );
+    // A bare command keeps the form verbatim (the absent-source rule).
+    let bare = dispatcher.dispatch("fix", "").await;
+    assert_eq!(
+        bare.expansion(),
+        Some("please ${SHADOW_ARGUMENTS}"),
+        "no arguments keeps the form"
+    );
+}
+
+#[tokio::test]
+async fn test_lua_command_dispatch_expands_output() {
+    // REQ-SHADOW-043-COMMANDS: a Lua command's return text is the prompt
+    // expansion — the same shape the markdown body produces.
+    let (root, _guard) = temp_root();
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    sandbox
+        .exec(r#"shadow.register_command("topic", function() return "the topic text" end)"#)
+        .expect("lua command registers");
+    let command = sandbox
+        .take_registrations()
+        .commands
+        .into_iter()
+        .next()
+        .expect("one lua command");
+    let mut dispatcher = CommandDispatcher::new();
+    dispatcher.register("topic", lua_command(Arc::new(sandbox), command));
+    let result = dispatcher.dispatch_line("/topic").await;
+    assert_eq!(
+        result.expansion(),
+        Some("the topic text"),
+        "the Lua return text is the expansion"
+    );
+    assert!(result.output().is_none(), "never the builtin output face");
 }

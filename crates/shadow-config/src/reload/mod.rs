@@ -14,7 +14,7 @@ pub use diff::settings_diff_summary;
 pub use report::{
     ChangeOp, ReloadChange, ReloadKind, ReloadReport, ReloadScope, classify_config_key,
     classify_scope, compute_changes, config_changes, diff_named, fingerprint, fingerprint_skill,
-    reload_agents, reload_skills,
+    reload_agents, reload_commands, reload_skills,
 };
 pub use watcher::DebouncedWatcher;
 

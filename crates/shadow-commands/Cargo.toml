@@ -20,5 +20,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 mlua = { workspace = true }
+shadow-frontmatter = { path = "../shadow-frontmatter" }
 shadow-lua = { path = "../shadow-lua" }
 shadow-protocol = { path = "../shadow-protocol" }

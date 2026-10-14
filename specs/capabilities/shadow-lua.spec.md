@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-lua"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS, REQ-SHADOW-037-LAYOUT, REQ-SHADOW-040-LUA]
+satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032, REQ-SHADOW-037-LIMITS, REQ-SHADOW-037-MODULES, REQ-SHADOW-037-FSROOTS, REQ-SHADOW-037-LAYOUT, REQ-SHADOW-040-LUA, REQ-SHADOW-043-LUA]
 ---
 
 ## 意图
@@ -768,3 +768,54 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   假设 脚本分别以未知名与缺 scope 的裸名调用 vault.get
   当 执行
   Then 两调用均得含名字的分类错误且不产出对象（输出：错误消息可区分两类）
+
+<!-- 来源: REQ-SHADOW-043-LUA（Lua 命令/hook 注册载荷与宿主适配器面） -->
+### Rule: extension-payload-consumption — 扩展注册载荷消费
+
+场景: loader 产出命令载荷
+  测试:
+    过滤: test_user_tools_load_surfaces_command_bindings
+    层级: 集成
+  假设 脚本经 `shadow.register_command` 注册一条命令
+  当 loader 装载该目录
+  Then 结果含该命令载荷且名字一致、可调用（输出：载荷名集合）
+
+场景: loader 产出 hook 载荷
+  测试:
+    过滤: test_user_tools_load_surfaces_hook_bindings
+    层级: 集成
+  假设 脚本经 `shadow.register_hook` 注册一条 hook
+  当 loader 装载该目录
+  Then 结果含该 hook 载荷且事件名一致（输出：载荷事件名集合）
+
+场景: 诊断收窄为未消费通道
+  测试:
+    过滤: test_stored_registration_warning_narrowed_to_unconsumed
+    层级: 单元
+  假设 脚本同时注册命令与 hook 且宿主仅消费命令通道
+  当 产诊断
+  Then 警告仅点名 hook 通道、不再声称命令被忽略（输出：警告行文本）
+
+场景: 适配器字符串返回投影
+  测试:
+    过滤: test_lua_hook_callable_returns_text_shape
+    层级: 单元
+  假设 Lua 函数返回字符串
+  当 适配器调用
+  Then 结果为退出码 0 且 stdout 即该文本（输出：退出码与 stdout）
+
+场景: 适配器 block 表投影
+  测试:
+    过滤: test_lua_hook_callable_block_table
+    层级: 单元
+  假设 Lua 函数返回 `decision = "block"` 的表
+  当 适配器调用
+  Then 结果为退出码 2 且 stdout 为该表 JSON（输出：退出码与 stdout）
+
+场景: 适配器脚本错误投影为失败
+  测试:
+    过滤: test_lua_hook_callable_error_fails
+    层级: 单元
+  假设 Lua 函数抛错
+  当 适配器调用
+  Then 结果为失败且消息含错误事实（输出：失败消息）

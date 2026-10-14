@@ -2,9 +2,9 @@
 //!
 //! The skills, commands and agents faces render their markdown bodies
 //! through THIS one function; none of them may keep a private copy (the
-//! REQ-SHADOW-042 grouping clause). Data-contract face: the four variable
-//! names and the substitution semantics are the shared vocabulary, in the
-//! same sense as the redaction word list. Exactly four variables exist:
+//! REQ-SHADOW-042 grouping clause). Data-contract face: the variable names
+//! and the substitution semantics are the shared vocabulary, in the same
+//! sense as the redaction word list. Exactly five variables exist:
 //!
 //! | variable | resolves to |
 //! | --- | --- |
@@ -12,18 +12,21 @@
 //! | `${SHADOW_PROJECT_DIR}` | the project working directory |
 //! | `${SHADOW_SESSION_ID}` | the session id (when the host has one) |
 //! | `${SHADOW_EFFORT}` | the session effort level (when set) |
+//! | `${SHADOW_ARGUMENTS}` | the submitted command arguments (command faces only, REQ-SHADOW-043-PROTOCOL) |
 //!
-//! An absent source (no skill directory, an unset session id or effort)
-//! leaves its substitution form VERBATIM — presence renders, absence keeps
-//! the operator's text, and an unknown `${...}` form is never touched (the
-//! markdown face is prose, not a config). Values substitute literally and
-//! are never re-scanned.
+//! An absent source (no skill directory, an unset session id or effort, a
+//! command submitted without arguments) leaves its substitution form
+//! VERBATIM — presence renders, absence keeps the operator's text, and an
+//! unknown `${...}` form is never touched (the markdown face is prose, not
+//! a config). Values substitute literally and are never re-scanned.
 
 use std::path::Path;
 
 /// The render-time variable bundle. Built by each consumer face from its own
 /// context; `skill_dir` stays `None` on faces without a skill directory
-/// (agents) and those forms then render verbatim.
+/// (agents) and those forms then render verbatim. `arguments` stays `None`
+/// outside the command faces (skills / agents) — CC's `$ARGUMENTS` maps to
+/// this slot (REQ-SHADOW-043-PROTOCOL); positional forms are out of scope.
 #[derive(Debug, Clone, Copy)]
 pub struct TemplateVariables<'a> {
     /// The SKILL.md directory (the skill / command faces).
@@ -34,14 +37,16 @@ pub struct TemplateVariables<'a> {
     pub session_id: Option<&'a str>,
     /// The session effort level, when set.
     pub effort: Option<&'a str>,
+    /// The submitted command arguments (the command faces only).
+    pub arguments: Option<&'a str>,
 }
 
-/// Renders the four `SHADOW_` template variables in `input`. ONE pass: a
+/// Renders the five `SHADOW_` template variables in `input`. ONE pass: a
 /// substituted value is never re-scanned, so a path containing another
 /// variable's form cannot compound.
 #[must_use]
 pub fn render_template_variables(input: &str, variables: &TemplateVariables) -> String {
-    let candidates: [(&str, Option<String>); 4] = [
+    let candidates: [(&str, Option<String>); 5] = [
         (
             "${SHADOW_SKILL_DIR}",
             variables
@@ -57,6 +62,10 @@ pub fn render_template_variables(input: &str, variables: &TemplateVariables) -> 
             variables.session_id.map(str::to_owned),
         ),
         ("${SHADOW_EFFORT}", variables.effort.map(str::to_owned)),
+        (
+            "${SHADOW_ARGUMENTS}",
+            variables.arguments.map(str::to_owned),
+        ),
     ];
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -101,7 +110,76 @@ mod tests {
             project_dir,
             session_id,
             effort,
+            arguments: None,
         }
+    }
+
+    #[test]
+    fn test_template_renders_shadow_arguments() {
+        let variables = TemplateVariables {
+            skill_dir: None,
+            project_dir: Path::new("/w"),
+            session_id: None,
+            effort: None,
+            arguments: Some("fix the flaky test"),
+        };
+        let out = render_template_variables("do: ${SHADOW_ARGUMENTS}", &variables);
+        assert_eq!(out, "do: fix the flaky test");
+    }
+
+    #[test]
+    fn test_template_arguments_absent_preserves_literal() {
+        let variables = TemplateVariables {
+            skill_dir: None,
+            project_dir: Path::new("/w"),
+            session_id: None,
+            effort: None,
+            arguments: None,
+        };
+        let out = render_template_variables("do: ${SHADOW_ARGUMENTS}", &variables);
+        assert_eq!(out, "do: ${SHADOW_ARGUMENTS}");
+    }
+
+    #[test]
+    fn test_template_arguments_single_pass() {
+        let variables = TemplateVariables {
+            skill_dir: None,
+            project_dir: Path::new("/w"),
+            session_id: None,
+            effort: None,
+            arguments: Some("${SHADOW_PROJECT_DIR} and ${SHADOW_ARGUMENTS}"),
+        };
+        let out = render_template_variables("args=${SHADOW_ARGUMENTS}", &variables);
+        assert_eq!(
+            out, "args=${SHADOW_PROJECT_DIR} and ${SHADOW_ARGUMENTS}",
+            "the substituted value is never re-scanned"
+        );
+    }
+
+    #[test]
+    fn test_template_four_variables_unchanged_by_arguments_slot() {
+        // The four pre-existing forms render byte-identically when the
+        // arguments slot rides `None` (the REQ-SHADOW-043-PROTOCOL
+        // zero-disturbance clause).
+        let variables = TemplateVariables {
+            skill_dir: Some(Path::new("/d")),
+            project_dir: Path::new("/w"),
+            session_id: Some("s"),
+            effort: Some("low"),
+            arguments: None,
+        };
+        let out = render_template_variables(
+            "dir=${SHADOW_SKILL_DIR} proj=${SHADOW_PROJECT_DIR} id=${SHADOW_SESSION_ID} effort=${SHADOW_EFFORT}",
+            &variables,
+        );
+        assert_eq!(
+            out, "dir=/d proj=/w id=s effort=low",
+            "the pre-existing faces render unchanged"
+        );
+        assert!(
+            !out.contains("${SHADOW_ARGUMENTS} is"),
+            "an unrelated arguments mention in prose stays verbatim"
+        );
     }
 
     #[test]

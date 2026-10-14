@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-protocol"
 tags: [capability]
-satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL]
+satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOCOL]
 ---
 
 ## 意图
@@ -1826,3 +1826,38 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL]
   假设 HookRewake 事件与 min_session_version 词汇门
   当 查询其最低会话版本
   Then 恒为 30 且 CURRENT_SESSION_VERSION 为 30
+
+<!-- 来源: REQ-SHADOW-043-PROTOCOL（${SHADOW_ARGUMENTS} 模板变量面） -->
+### Rule: arguments-variable — 参数模板变量
+
+场景: 有值整串替换
+  测试:
+    过滤: test_template_renders_shadow_arguments
+    层级: 单元
+  假设 正文含 `${SHADOW_ARGUMENTS}` 且变量槽带参数串
+  当 渲染
+  Then 该占位被参数串整串替换（输出：渲染后文本）
+
+场景: 无值保留原文
+  测试:
+    过滤: test_template_arguments_absent_preserves_literal
+    层级: 单元
+  假设 正文含 `${SHADOW_ARGUMENTS}` 且变量槽为空
+  当 渲染
+  Then 占位保留原文（输出：渲染后文本）
+
+场景: 单趟不复合
+  测试:
+    过滤: test_template_arguments_single_pass
+    层级: 单元
+  假设 参数串自身含另一变量形态
+  当 渲染
+  Then 替换值不再被二次扫描（输出：渲染后文本）
+
+场景: 既有四变量消费面零扰动
+  测试:
+    过滤: test_template_four_variables_unchanged_by_arguments_slot
+    层级: 单元
+  假设 既有四变量渲染调用不传参数槽
+  当 渲染
+  Then 输出与既有行为逐字节一致（输出：四变量渲染回归面）

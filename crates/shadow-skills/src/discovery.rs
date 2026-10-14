@@ -98,6 +98,7 @@ impl SkillLoader {
                     project_dir: &self.cwd,
                     session_id: None,
                     effort: None,
+                    arguments: None,
                 };
                 shadow_protocol::template_render::render_template_variables(text, &variables)
             };

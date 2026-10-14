@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI]
 ---
 
 ## 意图
@@ -5667,3 +5667,71 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 会话事件含 HookRewake 事件
   当 reconstruct_messages 重建
   Then 事件重放为尾 user message 且不劈开 tool 调用相邻对
+
+<!-- 来源: REQ-SHADOW-043-CLI（命令装配、宿主扩展臂与 reload 换表面） -->
+### Rule: custom-command-assembly — 自定义命令装配与宿主臂
+
+场景: 全局命令目录推导
+  测试:
+    过滤: test_global_commands_dir_derivation
+    层级: 单元
+  假设 宿主推导全局目录
+  当 读推导结果
+  Then 路径与既有全局 skills/lua 目录同族（输出：目录路径）
+
+场景: 自定义命令撞内建受保护
+  测试:
+    过滤: test_custom_commands_builtin_conflict_protected
+    层级: 单元
+  假设 命令文件名与内建命令同名
+  当 装配注册
+  Then 内建保留、自定义不覆盖且警告点名冲突（输出：警告行文本）
+
+场景: project 覆盖 global 并警告
+  测试:
+    过滤: test_project_commands_override_global_with_warning
+    层级: 单元
+  假设 global 与 project 各有一同名命令文件
+  当 装配注册
+  Then project 正文胜出且警告点名覆盖（输出：胜出正文与警告行）
+
+场景: Lua 命令最后注册可覆盖并警告
+  测试:
+    过滤: test_lua_commands_register_after_markdown
+    层级: 单元
+  假设 markdown 与 Lua 脚本注册同名命令
+  当 装配注册
+  Then Lua 载荷胜出且警告点名覆盖（输出：胜出来源与警告行）
+
+场景: 宿主扩展臂驱动回合（critical）
+  标签: critical
+  测试:
+    过滤: test_custom_command_expansion_drives_turn
+    层级: 集成
+  假设 会话注册一个自定义命令且用户提交该命令行带参数
+  当 宿主路由
+  Then 展开文本驱动回合且与 skill 行扩展同一条提交路径（输出：回合输入文本）
+
+场景: Lua hook 桥入注册表
+  测试:
+    过滤: test_lua_hooks_bridged_into_registry
+    层级: 集成
+  假设 脚本注册一个合法事件名的 hook
+  当 装配桥接
+  Then hook 注册表含该 hook 且事件映射正确（输出：注册表计数与事件）
+
+场景: 未知事件名响亮警告不入表
+  测试:
+    过滤: test_lua_hook_unknown_event_warns_loudly
+    层级: 单元
+  假设 脚本注册一个不存在的事件名
+  当 装配桥接
+  Then 警告点名脚本与事件名且注册表不含该 hook（输出：警告行文本）
+
+场景: reload 重扫换装命令表
+  测试:
+    过滤: test_reload_rescans_custom_commands
+    层级: 集成
+  假设 会话运行中命令目录新增一个文件且删除另一个
+  当 执行 /reload
+  Then 会话命令表反映新命令集且报告行点名命令类变更（输出：命令表与报告行）

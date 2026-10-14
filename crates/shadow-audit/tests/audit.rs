@@ -1151,6 +1151,21 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
             "sk-hr000",
             WitnessExpect::Redacted,
         ),
+        // REQ-SHADOW-043-AUDIT: the lua-kind hook witness — the label
+        // carries the `lua:` prefix the CLI assembly stamps, and the
+        // projection must treat it with the command kind's field rules.
+        (
+            "HookRewake",
+            EventKind::HookRewake {
+                hook: "lua:notify".to_owned(),
+                event: "session_start".to_owned(),
+                outcome: "failed: exit 2 api_key=sk-hr002".to_owned(),
+                blocking: false,
+                output: None,
+            },
+            "sk-hr002",
+            WitnessExpect::Redacted,
+        ),
         (
             "HookContextInjected",
             EventKind::HookContextInjected {
@@ -1473,6 +1488,80 @@ fn test_audit_hook_rewake_family_projected() {
         "the silent arm names no wake fact and no output: {}",
         silent.summary
     );
+}
+
+// REQ-SHADOW-043-AUDIT: a lua-kind hook execution (the CLI assembly stamps
+// the label `lua:<script>`) projects through the SAME hook family arms
+// with the SAME field rules as a command-kind hook — the family record
+// kind, the label round-trip, and the outcome sanitize all match.
+#[test]
+fn test_audit_hooks_lua_kind_projected() {
+    let record = project(&event(
+        1,
+        EventKind::HookRewake {
+            hook: "lua:init".to_owned(),
+            event: "session_start".to_owned(),
+            outcome: "failed: exit 2 api_key=sk-lu100".to_owned(),
+            blocking: false,
+            output: None,
+        },
+    ))
+    .unwrap_or_else(|| panic!("the lua hook must project to a record"));
+    assert_eq!(
+        record.kind, "hook_rewake",
+        "the lua hook lands in the hook family, not a catch-all"
+    );
+    assert!(
+        record.summary.contains("lua:init"),
+        "the lua label round-trips: {}",
+        record.summary
+    );
+    assert!(
+        !record.summary.contains("sk-lu100"),
+        "the lua outcome sanitizes like the command kind: {}",
+        record.summary
+    );
+    let lua = project(&event(
+        2,
+        EventKind::HookFailed {
+            hook: "lua:init".to_owned(),
+            event: "stop".to_owned(),
+            reason: "exit 1 api_key=sk-lu101".to_owned(),
+        },
+    ))
+    .unwrap_or_else(|| panic!("the lua failure must project to a record"));
+    let command = project(&event(
+        3,
+        EventKind::HookFailed {
+            hook: "hooks.stop".to_owned(),
+            event: "stop".to_owned(),
+            reason: "exit 1 api_key=sk-lu101".to_owned(),
+        },
+    ))
+    .unwrap_or_else(|| panic!("the command failure must project to a record"));
+    assert_eq!(lua.kind, command.kind, "same family record kind");
+    assert_eq!(
+        lua.summary.replacen("lua:init", "hooks.stop", 1),
+        command.summary,
+        "the field face is identical once the label aligns"
+    );
+}
+
+// REQ-SHADOW-043-AUDIT: the family witness table carries a lua-kind hook
+// entry, so the per-family coverage guard keeps the lua shape under
+// projection evidence (a regression removing it goes red here).
+#[test]
+fn test_audit_hook_families_witness_lua_kind() {
+    let witnessed = audit_family_cases().iter().any(|(_, kind, ..)| {
+        matches!(
+            kind,
+            EventKind::HookFailed { hook, .. }
+                | EventKind::HookRewake { hook, .. }
+                | EventKind::HookContextInjected { hook, .. }
+            if hook.starts_with("lua:")
+        )
+    });
+    assert!(witnessed, "the family table must witness a lua-kind hook");
 }
 
 #[test]

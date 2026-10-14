@@ -576,9 +576,22 @@ async fn assemble_driver(
     // Contract 207: Minimal treats the experimental channel as off — the
     // flag state is an input of that channel alone, so under Minimal it is
     // neither computed nor validated (the same off face as the wiring).
+    // REQ-SHADOW-043-CLI: the hooks bridge below (serve consumes the hook
+    // channel); the command channel is interactive-only, so unconsumed
+    // commands warn through the shared narrowing diagnostic.
+    let mut lua_load = shadow_lua::UserToolsLoad::default();
     if !startup_profile.is_minimal() {
         let flags = crate::run::flag_state_from(config.as_ref())?;
-        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+        lua_load = crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)
+            .await?;
+    }
+    // The load warnings print inside the wire (one sink); the serve face
+    // has no command dispatcher, so the script-registered commands are the
+    // unconsumed channel — reported once per script.
+    crate::run::warn_unconsumed_lua_commands(&lua_load);
+    let (lua_hook_specs, lua_hook_warnings) = crate::run::lua_hook_specs(&lua_load);
+    for warning in &lua_hook_warnings {
+        crate::err_out(format!("shadow: warning: lua hook: {warning}"));
     }
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
@@ -639,6 +652,7 @@ async fn assemble_driver(
         config.as_ref(),
         startup_profile,
         false,
+        &lua_hook_specs,
     )?;
     // The ONE memory-aware assembly (contract 160, the same call the CLI
     // entries make): renders the AGENTS.md chain, `[project] instructions`,
@@ -746,6 +760,7 @@ async fn assemble_driver(
         &wired_context,
         startup_profile,
         vault,
+        &lua_hook_specs,
     ));
     Ok(AssembledServe {
         runner: ServeRunner::new(Box::new(serve_harness)),

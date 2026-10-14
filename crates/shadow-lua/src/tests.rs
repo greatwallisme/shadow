@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use shadow_core::tools::{Tool, ToolContext, ToolRegistry};
+use shadow_hooks::HookCallable as _;
 
 use crate::{LUA_VENDORED, LUA_VERSION, LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
 
@@ -589,8 +590,8 @@ shadow.terminal.write("load banner")
     assert_eq!(registry.len(), before + 1, "the tool registers");
     let joined = warnings.join("\n");
     assert!(
-        joined.contains("1 hook(s) and 1 command(s) registered but ignored"),
-        "the ignored registrations are named: {warnings:?}"
+        !joined.contains("ignored"),
+        "nothing a script declares is ignored anymore (REQ-SHADOW-043-LUA): {warnings:?}"
     );
     assert!(
         joined.contains("load banner"),
@@ -1844,5 +1845,139 @@ async fn test_take_run_report_none_drains_terminal() {
     assert!(
         sandbox.take_terminal_text().is_empty(),
         "the buffer is fully drained: no residue rides forward"
+    );
+}
+
+// --- REQ-SHADOW-043-LUA: command/hook payload consumption + adapter ---
+
+fn load_module_with_script(script: &str) -> crate::UserToolsLoad {
+    let (root, _guard) = temp_root();
+    let module = root.join("payload");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(module.join("init.lua"), script).expect("script writes");
+    let mut registry = ToolRegistry::new();
+    crate::register_user_tools_ext(
+        &mut registry,
+        &root,
+        &[],
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    )
+}
+
+#[test]
+fn test_user_tools_load_surfaces_command_bindings() {
+    let load = load_module_with_script(
+        r#"shadow.register_command("greet", function(args) return "hi " .. args.args end)"#,
+    );
+    assert!(
+        load.warnings.is_empty(),
+        "a pure-command module loads clean: {:?}",
+        load.warnings
+    );
+    assert_eq!(load.commands.len(), 1, "the command payload lands");
+    let binding = &load.commands[0];
+    assert_eq!(binding.name, "greet");
+    // The callable is live through the binding's sandbox (the arc kept the
+    // VM alive past the loader's scope).
+    let args = binding
+        .sandbox
+        .json_to_lua(&serde_json::json!({ "args": "tests" }))
+        .expect("arguments convert");
+    let value = binding
+        .sandbox
+        .call(&binding.function, args)
+        .expect("the bound callable invokes");
+    let text = binding.sandbox.value_to_json(value).expect("text");
+    assert_eq!(text, "hi tests");
+}
+
+#[test]
+fn test_user_tools_load_surfaces_hook_bindings() {
+    let load = load_module_with_script(
+        r#"shadow.register_hook("user_prompt_submit", function() return "h" end)"#,
+    );
+    assert!(
+        load.warnings.is_empty(),
+        "a pure-hook module loads clean: {:?}",
+        load.warnings
+    );
+    assert_eq!(load.hooks.len(), 1, "the hook payload lands");
+    assert_eq!(load.hooks[0].event, "user_prompt_submit");
+}
+
+#[test]
+fn test_stored_registration_warning_narrowed_to_unconsumed() {
+    // REQ-SHADOW-043-LUA: the diagnostic names ONLY the channel the host
+    // did not consume — a host without a command channel never claims the
+    // commands were "ignored", and a full-consumption call stays silent.
+    let script = std::path::Path::new("/m/init.lua");
+    let partial = crate::unconsumed_registration_warnings(script, 2, 2, 3, 0);
+    assert_eq!(partial.len(), 1, "only the unconsumed channel: {partial:?}");
+    assert!(
+        partial[0].contains("3 hook(s)") && partial[0].contains("no hook channel"),
+        "the hook channel is named: {:?}",
+        partial[0]
+    );
+    assert!(
+        !partial[0].contains("command"),
+        "the consumed command channel is never claimed ignored: {:?}",
+        partial[0]
+    );
+    assert!(
+        crate::unconsumed_registration_warnings(script, 1, 1, 1, 1).is_empty(),
+        "full consumption is silent"
+    );
+}
+
+fn callable_outcome(lua_return: &str) -> Result<shadow_hooks::HookCallableOutcome, String> {
+    let (root, _guard) = temp_root();
+    let module = root.join("probe");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(
+        module.join("init.lua"),
+        format!("shadow.register_hook(\"user_prompt_submit\", function() return {lua_return} end)"),
+    )
+    .expect("script writes");
+    let binding = crate::register_user_tools_ext(
+        &mut ToolRegistry::new(),
+        &root,
+        &[],
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    )
+    .hooks
+    .into_iter()
+    .next()
+    .expect("one hook binding");
+    let callable = crate::LuaHookCallable::new(binding.sandbox, binding.function);
+    callable.call(r#"{"event":"user_prompt_submit"}"#)
+}
+
+#[test]
+fn test_lua_hook_callable_returns_text_shape() {
+    let outcome = callable_outcome(r#""the hook ran""#).expect("string return");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stdout, "the hook ran");
+}
+
+#[test]
+fn test_lua_hook_callable_block_table() {
+    let outcome =
+        callable_outcome(r#"{ decision = "block", reason = "guarded" }"#).expect("table return");
+    assert_eq!(outcome.exit_code, 2, "the block decision projects exit 2");
+    let parsed: serde_json::Value = serde_json::from_str(&outcome.stdout).expect("json stdout");
+    assert_eq!(parsed["decision"], "block");
+    assert_eq!(parsed["reason"], "guarded");
+}
+
+#[test]
+fn test_lua_hook_callable_error_fails() {
+    let error = callable_outcome(r#"error("exploded")"#).expect_err("script error fails");
+    assert!(
+        error.contains("exploded"),
+        "the failure carries the script error: {error}"
     );
 }

@@ -32,6 +32,7 @@ chrono = { workspace = true }
 glob = "0.3"
 flate2 = { workspace = true }
 mlua = { workspace = true }
+shadow-hooks = { path = "../shadow-hooks" }
 zeroize = { workspace = true }
 # The tool-channel blocking discipline (contract 227): `LuaTool::run` runs
 # the whole VM face on the blocking pool via `spawn_blocking`.

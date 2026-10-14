@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-commands"
 tags: [capability]
-satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS]
+satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS, REQ-SHADOW-043-COMMANDS]
 ---
 
 ## 意图
@@ -31,7 +31,10 @@ satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS]
     层级: 集成
   假设 用户配置了一个 markdown 命令
   当 执行该 `/command`
-  那么 命令体被执行
+  那么 命令体以扩展（Expansion）形状返回并驱动回合，永不落内建 Output 面
+    （[014 修订 2026-10-14 批6-#2，REQ-SHADOW-043-COMMANDS] 原「命令体被执行」
+    归真为扩展语义：markdown 命令体渲染后作为用户消息驱动回合，与 skill 行扩展
+    （142）同一语义；内建命令保持 Output 面不变）
 
 场景: Lua 命令执行
   测试:
@@ -39,7 +42,9 @@ satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS]
     层级: 集成
   假设 一个以 Lua 实现的命令
   当 执行
-  那么 输出与 Lua 脚本返回一致
+  那么 Lua 脚本返回值以扩展（Expansion）形状返回，与脚本返回逐字一致
+    （[014 修订 2026-10-14 批6-#2，REQ-SHADOW-043-COMMANDS] 原「输出与 Lua 脚本
+    返回一致」归真为扩展语义：成功文本走 Expansion 驱动回合，非 Output 面）
 
 <!-- 来源: shadow-014-slash-commands -->
 ### Rule: command-safety — 安全
@@ -200,3 +205,46 @@ satisfies: [REQ-SHADOW-012-CMD, REQ-SHADOW-042-COMMANDS]
   假设 command 正文含 `${NOT_A_SHADOW_VAR}`
   当 command 加载渲染
   那么 该形参逐字保留
+
+<!-- 来源: REQ-SHADOW-043-COMMANDS（markdown 命令扫描单源与扩展结果形状） -->
+### Rule: custom-command-loading — 生产加载与扩展形状
+
+场景: 目录扫描产载荷
+  测试:
+    过滤: test_scan_markdown_commands_loads_dir
+    层级: 单元
+  假设 目录含两个合法 `.md` 命令文件
+  当 扫描
+  Then 产两条载荷且 stem、description、正文逐字段正确（输出：载荷表）
+
+场景: 非法 stem 跳过并警告
+  测试:
+    过滤: test_scan_markdown_commands_skips_invalid_names
+    层级: 单元
+  假设 目录含 stem 带空白的 `.md` 文件与合法文件各一
+  当 扫描
+  Then 非法文件跳过、警告点名文件名、合法文件照常入载荷（输出：警告行文本）
+
+场景: frontmatter 切分与 description
+  测试:
+    过滤: test_scan_markdown_command_frontmatter_description
+    层级: 单元
+  假设 命令文件带 frontmatter 且含 `description` 键
+  当 扫描
+  Then 载荷 description 取该键、正文为剥 frontmatter 后内容（输出：两字段值）
+
+场景: markdown 命令分发产扩展形状
+  测试:
+    过滤: test_markdown_command_dispatch_expands_arguments
+    层级: 单元
+  假设 注册一个正文含 `${SHADOW_ARGUMENTS}` 的 markdown 命令
+  当 带 args 分发
+  Then 结果为扩展形状且参数已替换（输出：扩展文本）
+
+场景: Lua 命令分发产扩展形状
+  测试:
+    过滤: test_lua_command_dispatch_expands_output
+    层级: 单元
+  假设 注册一个返回文本的 Lua 命令
+  当 分发
+  Then 结果为扩展形状且文本即脚本返回（输出：扩展文本）

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::reload::{
     ChangeOp, DebouncedWatcher, ReloadKind, ReloadReport, ReloadScope, classify_scope,
-    compute_changes, config_changes, fingerprint, reload_agents, reload_skills,
+    compute_changes, config_changes, fingerprint, reload_agents, reload_commands, reload_skills,
 };
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -279,21 +279,45 @@ fn test_config_changes_added_removed_and_torn_file() {
 }
 
 #[test]
-fn test_command_kind_reserved_as_primitive() {
-    // Contract 228 (2026-10-01 forensics revision): shadow v1 has NO
-    // file-based custom command face (`Command::Markdown` has zero
-    // production constructors), so the Command kind stays a reserved
-    // primitive classification — the rescan wiring lands with the
-    // plugin/MCP contract. The classification and the summary face are
-    // pinned so the reserved kind cannot rot.
-    let changes = compute_changes(
-        ReloadKind::Command,
-        &[],
-        &[("deploy".to_owned(), fingerprint(b"v1"))],
+fn test_command_kind_rescan_reports_changes() {
+    // REQ-SHADOW-043-CONFIG: the Command kind is a LIVE rescan scope —
+    // an added and a removed command file each report through the same
+    // change rows the skills and agents classes use (the reserved-primitive
+    // forensics note retired with the production loader, REQ-SHADOW-043).
+    let old = vec![
+        ("deploy".to_owned(), fingerprint(b"deploy|old body")),
+        ("gone".to_owned(), fingerprint(b"gone|body")),
+    ];
+    let candidates = vec![("deploy".to_owned(), "deploy|new body".to_owned())];
+    let (entries, report) = reload_commands(&old, &candidates);
+    assert_eq!(entries.len(), 1);
+    let mut ops = report
+        .changes
+        .iter()
+        .map(|change| (change.name.as_str(), change.op))
+        .collect::<Vec<_>>();
+    ops.sort_by(|a, b| a.0.cmp(b.0));
+    assert_eq!(
+        ops,
+        vec![("deploy", ChangeOp::Modified), ("gone", ChangeOp::Deleted)],
+        "the edit and the removal both report: {report:?}"
     );
-    assert_eq!(changes.len(), 1, "{changes:?}");
-    assert_eq!(changes[0].scope, ReloadScope::HotReload);
-    let report = ReloadReport { changes };
+    assert_eq!(report.changes[0].kind, ReloadKind::Command);
+    let added = reload_commands(&[], &[("fresh".to_owned(), "fresh|body".to_owned())]).1;
+    assert!(
+        added
+            .changes
+            .iter()
+            .any(|change| change.name == "fresh" && change.op == ChangeOp::Added),
+        "an added file reports Added: {added:?}"
+    );
+}
+
+#[test]
+fn test_reload_summary_lists_commands() {
+    // The summary face carries the commands detail row like every other
+    // live class (the reserved-pinning assert rewritten as live behavior).
+    let (_, report) = reload_commands(&[], &[("deploy".to_owned(), "deploy|body".to_owned())]);
     assert!(
         report.summary_text().contains("commands 1+0-0"),
         "{}",
@@ -301,8 +325,26 @@ fn test_command_kind_reserved_as_primitive() {
     );
     assert!(
         !report.prefix_rebuild(),
-        "commands never enter the system prompt"
+        "commands never enter the system prompt (the dispatcher face swaps in place)"
     );
+}
+
+#[test]
+fn test_command_changes_classify_scope() {
+    // Command changes hot-reload (the dispatcher swap is in-process) — the
+    // scope the caller's swap face consumes.
+    let (_, report) = reload_commands(
+        &[("old".to_owned(), 1)],
+        &[("new".to_owned(), "body".to_owned())],
+    );
+    assert_eq!(report.changes.len(), 2, "{report:?}");
+    for change in &report.changes {
+        assert_eq!(
+            change.scope,
+            ReloadScope::HotReload,
+            "command changes hot-reload: {change:?}"
+        );
+    }
 }
 
 #[test]

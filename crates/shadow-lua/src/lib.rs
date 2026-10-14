@@ -23,7 +23,10 @@ pub use sandbox::{
     LuaSandbox, SandboxError, SandboxLimits, SandboxRunErrorKind, SandboxRunReport, SandboxTier,
     TerminalSink, VaultResolver, thread_cpu_time,
 };
-pub use tool::{LuaTool, UserToolsLoad, register_user_tools, register_user_tools_ext};
+pub use tool::{
+    LuaCommandBinding, LuaHookBinding, LuaHookCallable, LuaTool, UserToolsLoad,
+    register_user_tools, register_user_tools_ext, unconsumed_registration_warnings,
+};
 
 /// True when this build links the vendored Lua 5.4 sources (contract 015).
 ///

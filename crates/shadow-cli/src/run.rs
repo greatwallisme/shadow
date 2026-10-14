@@ -2082,7 +2082,7 @@ pub(crate) async fn wire_lua_into_registry(
     flags: &shadow_flags::FlagState,
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<shadow_lua::UserToolsLoad, String> {
     wire_lua_into_registry_with_global_dir(registry, flags, config, cwd, global_lua_dir()).await
 }
 
@@ -2096,10 +2096,11 @@ async fn wire_lua_into_registry_with_global_dir(
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
-) -> Result<(), String> {
+) -> Result<shadow_lua::UserToolsLoad, String> {
+    let disabled_load = || Ok(shadow_lua::UserToolsLoad::default());
     let enabled = shadow_config::lua_enabled_from_config(config)?;
     if !enabled || !flags.is_enabled("experimental_lua") {
-        return Ok(());
+        return disabled_load();
     }
     // REQ-SHADOW-037-LIMITS: the configured resource limits reach every VM
     // both tiers load (the assembly no longer hard-codes the defaults), and
@@ -2138,7 +2139,7 @@ async fn wire_lua_into_registry_with_global_dir(
         );
     }
     if global_dir.is_none() && project_dir.is_none() {
-        return Ok(());
+        return disabled_load();
     }
     // The `vault://` resolver bridges into every lua VM the loader builds
     // (REQ-SHADOW-040-LUA): the adapter wraps the config-installed source.
@@ -2155,9 +2156,13 @@ async fn wire_lua_into_registry_with_global_dir(
     // with the warnings; the move is the borrow checker's proof of exclusive
     // access.
     let owned_registry = std::mem::take(registry);
-    let (owned_registry, warnings) = tokio::task::spawn_blocking(move || {
+    let (owned_registry, warnings, commands, hooks) = tokio::task::spawn_blocking(move || {
         let mut registry = owned_registry;
         let mut warnings = Vec::new();
+        // REQ-SHADOW-043-LUA: the command/hook payloads ride the combined
+        // load back to the host (tools keep their own registrations).
+        let mut commands = Vec::new();
+        let mut hooks = Vec::new();
         // Each pass is labeled so an override diagnostic names the layer the
         // REPLACED tool came from (164 fourth-revision fix: a bare name made
         // intra-pass collisions masquerade as cross-layer ones).
@@ -2173,7 +2178,7 @@ async fn wire_lua_into_registry_with_global_dir(
             }
         };
         if let Some(dir) = global_dir {
-            let load = shadow_lua::register_user_tools_ext(
+            let mut load = shadow_lua::register_user_tools_ext(
                 &mut registry,
                 &dir,
                 &extra_roots,
@@ -2181,10 +2186,12 @@ async fn wire_lua_into_registry_with_global_dir(
                 &limits,
                 lua_vault.as_ref(),
             );
+            commands.append(&mut load.commands);
+            hooks.append(&mut load.hooks);
             report("global", load, &mut warnings);
         }
         if let Some(dir) = project_dir {
-            let load = shadow_lua::register_user_tools_ext(
+            let mut load = shadow_lua::register_user_tools_ext(
                 &mut registry,
                 &dir,
                 &extra_roots,
@@ -2192,9 +2199,11 @@ async fn wire_lua_into_registry_with_global_dir(
                 &limits,
                 lua_vault.as_ref(),
             );
+            commands.append(&mut load.commands);
+            hooks.append(&mut load.hooks);
             report("project", load, &mut warnings);
         }
-        (registry, warnings)
+        (registry, warnings, commands, hooks)
     })
     .await
     .map_err(|e| format!("lua tool loading task failed: {e}"))?;
@@ -2202,7 +2211,12 @@ async fn wire_lua_into_registry_with_global_dir(
     for warning in warnings {
         crate::err_out(format!("shadow: warning: lua tool script: {warning}"));
     }
-    Ok(())
+    Ok(shadow_lua::UserToolsLoad {
+        warnings: Vec::new(),
+        overridden: Vec::new(),
+        commands,
+        hooks,
+    })
 }
 
 /// Converts the config-side lua sandbox settings into the runtime limits
@@ -2272,6 +2286,289 @@ fn global_shadow_subdir(name: &str) -> Option<std::path::PathBuf> {
 /// `%USERPROFILE%\.shadow\lua` (windows).
 fn global_lua_dir() -> Option<std::path::PathBuf> {
     global_shadow_subdir("lua")
+}
+
+/// The global custom commands directory (REQ-SHADOW-043-CLI):
+/// `~/.shadow/commands` (unix) / `%USERPROFILE%\.shadow\commands` (windows).
+pub(crate) fn global_commands_dir() -> Option<std::path::PathBuf> {
+    global_shadow_subdir("commands")
+}
+
+/// Registers the custom commands into the dispatcher (REQ-SHADOW-043-CLI):
+/// global markdown, then the trust-gated project markdown, then the startup
+/// Lua bindings — built-ins are PROTECTED (a custom name colliding with a
+/// built-in is refused with a warning, never a clobber), custom-vs-custom
+/// is last-registration-wins with a warning. Returns the Lua bindings the
+/// caller keeps for the `/reload` swap face (the table rebuilds from them
+/// without moving a registry key) plus the per-conflict warnings.
+pub(crate) fn wire_custom_commands_into_dispatcher(
+    dispatcher: &mut shadow_commands::CommandDispatcher,
+    cwd: &std::path::Path,
+    trusted: bool,
+    lua_commands: &[shadow_lua::LuaCommandBinding],
+) -> (Vec<(String, u64)>, Vec<String>) {
+    wire_custom_commands_with_global_dir(
+        dispatcher,
+        cwd,
+        trusted,
+        lua_commands,
+        global_commands_dir().as_deref(),
+    )
+}
+
+/// The fingerprint payload for one markdown command (REQ-SHADOW-043-CONFIG):
+/// the description LENGTH prefixes the separator, so a `|` inside the
+/// description can never alias a different (description, body) pair. The
+/// wire baseline, the `/reload` diff candidates and the `/cd` re-baseline
+/// all hash these bytes — one payload shape, three readers.
+pub(crate) fn command_fingerprint_payload(description: &str, body: &str) -> String {
+    format!("{}|{description}|{body}", description.len())
+}
+
+/// Fingerprint entries (`name`, hash) for scanned payloads — the baseline
+/// shape the `/reload` diff consumes. Sorted by name for a deterministic
+/// comparison order.
+pub(crate) fn command_fingerprints(
+    payloads: &[shadow_commands::MarkdownCommand],
+) -> Vec<(String, u64)> {
+    let mut entries: Vec<(String, u64)> = payloads
+        .iter()
+        .map(|command| {
+            let input = command_fingerprint_payload(&command.description, &command.body);
+            (
+                command.name.clone(),
+                shadow_protocol::fnv1a(input.as_bytes()),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Scans the markdown command tiers into NAME-UNIQUE payloads with the live
+/// table's own discipline (REQ-SHADOW-043-CLI / REQ-SHADOW-043-CONFIG):
+/// a stock-builtin name is refused with a warning (the refusal set is the
+/// FULL stock table, never the profile-filtered dispatcher — under Minimal
+/// the filtered built-ins stay reserved so a custom file can never smuggle
+/// a filtered name past the 207 unknown-command contract), the same name in
+/// a later tier (project over global) wins with a warning, and an untrusted
+/// project tier is skipped with a warning. The boot wire, the `/reload`
+/// diff, the swap and the `/cd` re-baseline all read this ONE scan, so the
+/// report can never drift from the table the registration path builds.
+pub(crate) fn scan_command_markdown_payloads(
+    global_dir: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    trusted: bool,
+) -> (Vec<shadow_commands::MarkdownCommand>, Vec<String>) {
+    let stock = shadow_commands::CommandDispatcher::new();
+    let mut warnings = Vec::new();
+    let mut payloads: Vec<shadow_commands::MarkdownCommand> = Vec::new();
+    let fold = |scan: shadow_commands::MarkdownScan,
+                source: String,
+                warnings: &mut Vec<String>,
+                payloads: &mut Vec<shadow_commands::MarkdownCommand>| {
+        warnings.extend(
+            scan.warnings
+                .into_iter()
+                .map(|warning| format!("{source}: {warning}")),
+        );
+        for command in scan.commands {
+            if matches!(
+                stock.get(&command.name),
+                Some(shadow_commands::Command::Builtin(_))
+            ) {
+                warnings.push(format!(
+                    "custom command `/{}` from {source} not registered (a built-in owns that name)",
+                    command.name
+                ));
+                continue;
+            }
+            if let Some(existing) = payloads.iter().position(|c| c.name == command.name) {
+                warnings.push(format!(
+                    "custom command `/{}` from {source} replaced an earlier custom command",
+                    command.name
+                ));
+                payloads.remove(existing);
+            }
+            payloads.push(command);
+        }
+    };
+    if let Some(dir) = global_dir.filter(|dir| dir.is_dir()) {
+        let scan = shadow_commands::scan_markdown_commands(dir);
+        fold(
+            scan,
+            dir.display().to_string(),
+            &mut warnings,
+            &mut payloads,
+        );
+    }
+    let project_dir = cwd.join(".shadow").join("commands");
+    if project_dir.is_dir() {
+        if trusted {
+            let scan = shadow_commands::scan_markdown_commands(&project_dir);
+            fold(
+                scan,
+                project_dir.display().to_string(),
+                &mut warnings,
+                &mut payloads,
+            );
+        } else {
+            warnings.push(
+                "project commands skipped — this project is untrusted; \
+                 set SHADOW_TRUST_PROJECT=1 to load .shadow/commands/"
+                    .to_owned(),
+            );
+        }
+    }
+    (payloads, warnings)
+}
+
+/// [`wire_custom_commands_into_dispatcher`] with the global directory
+/// injected — the hermetic core the entry points wrap (tests pin behavior
+/// against fixture directories instead of the process HOME, the same
+/// discipline as the lua wire).
+pub(crate) fn wire_custom_commands_with_global_dir(
+    dispatcher: &mut shadow_commands::CommandDispatcher,
+    cwd: &std::path::Path,
+    trusted: bool,
+    lua_commands: &[shadow_lua::LuaCommandBinding],
+    global_dir: Option<&std::path::Path>,
+) -> (Vec<(String, u64)>, Vec<String>) {
+    let (payloads, mut warnings) = scan_command_markdown_payloads(global_dir, cwd, trusted);
+    // The fingerprint baseline counts the LIVE table, not the attempted
+    // files (REQ-SHADOW-043-CONFIG): a refused name never fingerprints, so
+    // the `/reload` diff against the same scan shape can never phantom.
+    let mut registered: Vec<shadow_commands::MarkdownCommand> = Vec::new();
+    for command in payloads {
+        // A live MCP prompt route is refused at the table (the one name
+        // class only the dispatcher can see): the prompt keeps its network
+        // expansion route, the file stays out of the table AND the
+        // baseline. At boot no prompt has landed yet; the landing side's
+        // skip-first-wins guard covers that ordering instead.
+        if matches!(
+            dispatcher.get(&command.name),
+            Some(shadow_commands::Command::McpPrompt { .. })
+        ) {
+            warnings.push(format!(
+                "custom command `/{}` not registered (an MCP prompt route owns that name)",
+                command.name
+            ));
+            continue;
+        }
+        dispatcher.register(
+            &command.name,
+            shadow_commands::Command::Markdown {
+                body: command.body.clone(),
+                description: command.description.clone(),
+            },
+        );
+        registered.push(command);
+    }
+    let fingerprints = command_fingerprints(&registered);
+    // The Lua bindings register LAST (the script's explicit registration
+    // wins over file-derived commands).
+    for binding in lua_commands {
+        if let Some(reason) = shadow_commands::invalid_command_name_reason(&binding.name) {
+            warnings.push(format!(
+                "lua command `/{}` from {} not registered ({reason})",
+                binding.name,
+                binding.script.display()
+            ));
+            continue;
+        }
+        if matches!(
+            dispatcher.get(&binding.name),
+            Some(shadow_commands::Command::Builtin(_))
+        ) {
+            warnings.push(format!(
+                "lua command `/{}` from {} not registered (a built-in owns that name)",
+                binding.name,
+                binding.script.display()
+            ));
+            continue;
+        }
+        if matches!(
+            dispatcher.get(&binding.name),
+            Some(shadow_commands::Command::McpPrompt { .. })
+        ) {
+            warnings.push(format!(
+                "lua command `/{}` from {} not registered (an MCP prompt route owns that name)",
+                binding.name,
+                binding.script.display()
+            ));
+            continue;
+        }
+        if dispatcher.get(&binding.name).is_some() {
+            warnings.push(format!(
+                "lua command `/{}` from {} replaced an earlier custom command",
+                binding.name,
+                binding.script.display()
+            ));
+        }
+        dispatcher.register(&binding.name, shadow_commands::Command::lua(binding));
+    }
+    (fingerprints, warnings)
+}
+
+/// The unconsumed-command diagnostic for the faces without a command
+/// dispatcher (run/rpc/serve): one line per SCRIPT carrying the real
+/// registered count — never one line per binding with a hard-coded 1
+/// (a script registering three commands reports "3", once).
+pub(crate) fn unconsumed_lua_command_warnings(load: &shadow_lua::UserToolsLoad) -> Vec<String> {
+    let mut per_script: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for binding in &load.commands {
+        *per_script.entry(binding.script.as_path()).or_insert(0) += 1;
+    }
+    per_script
+        .into_iter()
+        .flat_map(|(script, total)| {
+            shadow_lua::unconsumed_registration_warnings(script, total, 0, 0, 0)
+        })
+        .collect()
+}
+
+/// Prints the unconsumed-command diagnostics (the stderr sink the headless
+/// faces share).
+pub(crate) fn warn_unconsumed_lua_commands(load: &shadow_lua::UserToolsLoad) {
+    for warning in unconsumed_lua_command_warnings(load) {
+        crate::err_out(format!("shadow: warning: {warning}"));
+    }
+}
+
+/// Resolves the Lua hook bindings into registry-ready hook specs
+/// (REQ-SHADOW-043-CLI): the event name resolves through the shared hook
+/// vocabulary; an unknown name is a loud warning naming the script and the
+/// event, and that hook never enters the registry.
+pub(crate) fn lua_hook_specs(
+    load: &shadow_lua::UserToolsLoad,
+) -> (Vec<shadow_hooks::HookSpec>, Vec<String>) {
+    let mut specs = Vec::new();
+    let mut warnings = Vec::new();
+    for binding in &load.hooks {
+        match shadow_hooks::HookEvent::from_str(&binding.event) {
+            Ok(event) => {
+                let callable = shadow_lua::LuaHookCallable::new(
+                    Arc::clone(&binding.sandbox),
+                    Arc::clone(&binding.function),
+                );
+                specs.push(
+                    shadow_hooks::HookSpec::new(
+                        event,
+                        shadow_hooks::HookCommand::Lua(Arc::new(callable)),
+                    )
+                    .labeled(format!("lua:{}", binding.script.display())),
+                );
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "{}: hook not registered ({error})",
+                    binding.script.display()
+                ));
+            }
+        }
+    }
+    (specs, warnings)
 }
 
 /// Discovers custom agent definitions (contract 164 review fixes F2+F4) and
@@ -2443,6 +2740,7 @@ pub(crate) fn apply_hooks(
     wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
     config: Option<&shadow_config::Config>,
     reload_producer: bool,
+    lua_hooks: &[shadow_hooks::HookSpec],
 ) -> Result<(), String> {
     apply_hooks_for_profile(
         agent,
@@ -2450,6 +2748,7 @@ pub(crate) fn apply_hooks(
         config,
         shadow_protocol::StartupProfile::Full,
         reload_producer,
+        lua_hooks,
     )
 }
 
@@ -2466,6 +2765,7 @@ pub(crate) fn apply_hooks_for_profile(
     config: Option<&shadow_config::Config>,
     startup_profile: shadow_protocol::StartupProfile,
     reload_producer: bool,
+    lua_hooks: &[shadow_hooks::HookSpec],
 ) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
     // The harvest-chain gate (REQ-SHADOW-042-CORE/CONFIG): the apply face
@@ -2500,7 +2800,7 @@ pub(crate) fn apply_hooks_for_profile(
     let vault = config
         .and_then(shadow_config::Config::vault_source)
         .cloned();
-    let runner = build_hook_runner(&entries, wired_context, startup_profile, vault);
+    let runner = build_hook_runner(&entries, wired_context, startup_profile, vault, lua_hooks);
     agent.enable_hooks(runner);
     Ok(())
 }
@@ -2534,10 +2834,18 @@ pub(crate) fn build_hook_runner(
     wired_context: &shadow_core::tools::ToolContext,
     startup_profile: shadow_protocol::StartupProfile,
     vault: Option<Arc<dyn shadow_config::VaultSource>>,
+    lua_hooks: &[shadow_hooks::HookSpec],
 ) -> shadow_hooks::HookRunner {
     let mut registry = shadow_hooks::HookRegistry::new();
     for entry in entries {
         registry.add(shadow_hooks::Hook::new(hook_from_entry(entry)));
+    }
+    // REQ-SHADOW-043-CLI: the Lua hook bridge rides the SAME registry — one
+    // queue, registration order, exactly the 同序 semantics the Lua channel
+    // always claimed. The specs arrive pre-resolved (unknown event names
+    // were refused at the bridge with a named warning).
+    for spec in lua_hooks {
+        registry.add(shadow_hooks::Hook::new(spec.clone()));
     }
     if startup_profile.is_minimal() {
         registry.disable_all(true);
@@ -4339,14 +4647,25 @@ pub async fn run(
     // flag state is an input of that channel alone, so under Minimal it is
     // neither computed nor validated (no `[flags]` parse failure and no
     // expired-flag warning can exist where the channel itself never opens).
+    // REQ-SHADOW-043-CLI: the hooks bridge below; a headless run has no
+    // command face, so unconsumed commands warn through the shared
+    // narrowing diagnostic instead of a blanket "ignored" line. Under
+    // Minimal the channel never opens and the default (empty) load rides.
+    let mut lua_load = shadow_lua::UserToolsLoad::default();
     if !effective_profile.is_minimal() {
         let flags = match flag_state_from(config.as_ref()) {
             Ok(flags) => flags,
             Err(e) => return fail(json, &e, 2),
         };
-        if let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await {
-            return fail(json, &e, 2);
-        }
+        lua_load = match wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
+        {
+            Ok(load) => load,
+            Err(e) => return fail(json, &e, 2),
+        };
+        // The load warnings print inside the wire (one sink); this face has
+        // no command dispatcher, so the script-registered commands are the
+        // unconsumed channel — reported once per script.
+        warn_unconsumed_lua_commands(&lua_load);
     }
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
@@ -4402,12 +4721,19 @@ pub async fn run(
     if let Err(e) = apply_startup_effort(&agent, config.as_ref()) {
         return fail(json, &e, 2);
     }
+    // REQ-SHADOW-043-CLI: the Lua hooks resolved from the same load ride
+    // the registry (headless faces consume the hook channel).
+    let (lua_hook_specs, lua_hook_warnings) = lua_hook_specs(&lua_load);
+    for warning in &lua_hook_warnings {
+        crate::err_out(format!("shadow: warning: lua hook: {warning}"));
+    }
     if let Err(e) = apply_hooks_for_profile(
         &mut agent,
         &wired_context,
         config.as_ref(),
         effective_profile,
         false,
+        &lua_hook_specs,
     ) {
         return fail(json, &e, 2);
     }
@@ -13688,6 +14014,7 @@ shadow.register_tool(
             Some(&config),
             shadow_protocol::StartupProfile::Minimal,
             false,
+            &[],
         )
         .expect("hooks assemble");
         minimal.inject("run the tool").expect("injects");
@@ -13710,6 +14037,7 @@ shadow.register_tool(
             Some(&config),
             shadow_protocol::StartupProfile::Full,
             false,
+            &[],
         )
         .expect("hooks assemble");
         full.inject("run the tool").expect("injects");
@@ -14646,6 +14974,7 @@ shadow.register_tool(
             Some(&config),
             shadow_protocol::StartupProfile::Full,
             false,
+            &[],
         )
         .expect("hooks assemble");
         agent.inject("run the tool").expect("injects");
@@ -15040,5 +15369,408 @@ shadow.register_tool(
                 other => Err(format!("no entry {other}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod custom_command_tests {
+    use super::{global_commands_dir, lua_hook_specs, wire_custom_commands_with_global_dir};
+    use std::sync::Arc;
+
+    fn temp_root(tag: &str) -> (std::path::PathBuf, TempGuard) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("shadow-cli-cmd-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        (dir.clone(), TempGuard { path: dir })
+    }
+
+    struct TempGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_global_commands_dir_derivation() {
+        // REQ-SHADOW-043-CLI: the global commands directory rides the SAME
+        // `~/.shadow` family as skills/lua — the suffix pins the shape
+        // without depending on a resolvable HOME.
+        match (
+            global_commands_dir(),
+            crate::completion::global_skills_dir(),
+        ) {
+            (Some(commands), Some(skills)) => {
+                let expected = skills.parent().map(|p| p.join("commands"));
+                assert_eq!(
+                    Some(commands),
+                    expected,
+                    "same .shadow parent, commands child"
+                );
+            }
+            (None, None) => {}
+            (other, base) => {
+                panic!("derivation diverged from the skills family: {other:?} vs {base:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_custom_commands_builtin_conflict_protected() {
+        // REQ-SHADOW-043-CLI: a custom command naming a built-in is refused
+        // with a warning — never a clobber of the host-routed surface.
+        let (global, _guard) = temp_root("builtin");
+        std::fs::write(global.join("status.md"), "usurper body").expect("writes");
+        std::fs::write(global.join("note.md"), "note body").expect("writes");
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        let (baseline, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            std::path::Path::new("/nonexistent-project"),
+            false,
+            &[],
+            Some(global.as_path()),
+        );
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("/status") && joined.contains("built-in owns that name"),
+            "the conflict warning names the command and the reason: {joined}"
+        );
+        let status = dispatcher.dispatch_line("/status").await;
+        assert!(
+            status
+                .output()
+                .is_some_and(|text| text.contains("shadow status")),
+            "the built-in keeps its arm: {status:?}"
+        );
+        let note = dispatcher.dispatch_line("/note").await;
+        assert_eq!(
+            note.expansion(),
+            Some("note body"),
+            "the non-conflicting command registers"
+        );
+        // Only the registered markdown command is in the baseline.
+        assert_eq!(baseline.len(), 1, "the refused file never fingerprints");
+    }
+
+    #[tokio::test]
+    async fn test_project_commands_override_global_with_warning() {
+        // REQ-SHADOW-043-CLI: project beats global for the same name — with
+        // a warning naming the replacement.
+        let (global, _global_guard) = temp_root("proj-global");
+        std::fs::write(global.join("note.md"), "global body").expect("writes");
+        let (project, _project_guard) = temp_root("proj-local");
+        let commands = project.join(".shadow").join("commands");
+        std::fs::create_dir_all(&commands).expect("dir creates");
+        std::fs::write(commands.join("note.md"), "project body").expect("writes");
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        let (_, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            &project,
+            true,
+            &[],
+            Some(global.as_path()),
+        );
+        let note = dispatcher.dispatch_line("/note").await;
+        assert_eq!(
+            note.expansion(),
+            Some("project body"),
+            "the project payload wins"
+        );
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("replaced an earlier custom command"),
+            "the override warns: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lua_commands_register_after_markdown() {
+        // REQ-SHADOW-043-CLI: the script's explicit registration is the
+        // last word — with a warning over the file-derived command.
+        let (global, _global_guard) = temp_root("lua-md");
+        std::fs::write(global.join("greet.md"), "markdown greet").expect("writes");
+        let (root, _lua_guard) = temp_root("lua-mod");
+        let module = root.join("greeter");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_command("greet", function() return "lua greet" end)"#,
+        )
+        .expect("writes");
+        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert_eq!(load.commands.len(), 1, "the binding loads");
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        let (_, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            std::path::Path::new("/nonexistent-project"),
+            false,
+            &load.commands,
+            Some(global.as_path()),
+        );
+        let greet = dispatcher.dispatch_line("/greet").await;
+        assert_eq!(greet.expansion(), Some("lua greet"), "the Lua payload wins");
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("replaced an earlier custom command"),
+            "the override warns: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lua_hooks_bridged_into_registry() {
+        // REQ-SHADOW-043-CLI: the binding resolves against the hook
+        // vocabulary and a runner built through the SAME add path executes
+        // it — the registry membership is proven by execution.
+        let (root, _guard) = temp_root("hook-bridge");
+        let module = root.join("hooker");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_hook("user_prompt_submit", function() return "bridged" end)"#,
+        )
+        .expect("writes");
+        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        let (specs, warnings) = lua_hook_specs(&load);
+        assert!(warnings.is_empty(), "clean resolution: {warnings:?}");
+        assert_eq!(specs.len(), 1);
+        let context = Arc::new(shadow_core::ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        let runner = super::build_hook_runner(
+            &[],
+            &context,
+            shadow_protocol::StartupProfile::Full,
+            None,
+            &specs,
+        );
+        let summary = runner
+            .run(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                &shadow_hooks::HookContext::default(),
+                None,
+            )
+            .await
+            .expect("runs");
+        assert_eq!(summary.executions.len(), 1, "the bridged hook runs");
+        assert_eq!(summary.executions[0].kind, "lua");
+    }
+
+    #[test]
+    fn test_wire_refuses_mcp_prompt_collision() {
+        // 批6-#2 review #3: a markdown file naming a live MCP prompt route
+        // is refused — the prompt keeps its network expansion face, the
+        // file never fingerprints, and the warning names the real owner
+        // (never "replaced an earlier custom command").
+        let (global, _guard) = temp_root("mcp-collision");
+        let name = shadow_commands::mcp_prompt_command_name("srv", "deploy");
+        std::fs::write(global.join(format!("{name}.md")), "usurper body").expect("writes");
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        dispatcher.register(
+            &name,
+            shadow_commands::Command::McpPrompt {
+                server: "srv".to_owned(),
+                prompt: "deploy".to_owned(),
+                description: "deploys".to_owned(),
+                arg_names: Vec::new(),
+                required_names: Vec::new(),
+            },
+        );
+        let (baseline, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            std::path::Path::new("/nonexistent-project"),
+            false,
+            &[],
+            Some(global.as_path()),
+        );
+        assert!(
+            matches!(
+                dispatcher.get(&name),
+                Some(shadow_commands::Command::McpPrompt { .. })
+            ),
+            "the prompt route survives the collision"
+        );
+        assert!(baseline.is_empty(), "the refused file never fingerprints");
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("MCP prompt route owns that name"),
+            "the refusal names the real owner: {joined}"
+        );
+        assert!(
+            !joined.contains("replaced an earlier custom command"),
+            "never misattributed: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_filtered_builtin_names_stay_reserved_under_minimal() {
+        // 批6-#2 review #4: the refusal set is the STOCK built-in table,
+        // not the profile-filtered dispatcher — a `dream.md` must not
+        // smuggle a Minimal-filtered name back (the 207 unknown-command
+        // contract). The empty dispatcher stands in for the filtered table:
+        // it holds no built-in of that name at all.
+        let (global, _guard) = temp_root("minimal-filter");
+        std::fs::write(global.join("dream.md"), "dream body").expect("writes");
+        let mut dispatcher = shadow_commands::CommandDispatcher::default();
+        let (baseline, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            std::path::Path::new("/nonexistent-project"),
+            false,
+            &[],
+            Some(global.as_path()),
+        );
+        assert!(
+            dispatcher.get("dream").is_none(),
+            "the filtered name never registers"
+        );
+        assert!(baseline.is_empty(), "the refused file never fingerprints");
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("/dream") && joined.contains("built-in owns that name"),
+            "the stock-table refusal warns: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lua_command_name_shape_validated() {
+        // 批6-#2 review #11: a Lua register_command name rides the SAME
+        // token-shape rule as a markdown stem — a whitespace name would
+        // otherwise sit in the menu uninvocable forever.
+        let (root, _lua_guard) = temp_root("lua-bad-name");
+        let module = root.join("badname");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_command("bad name", function() return "x" end)"#,
+        )
+        .expect("writes");
+        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert_eq!(load.commands.len(), 1, "the binding loads");
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        let (_, warnings) = wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            std::path::Path::new("/nonexistent-project"),
+            false,
+            &load.commands,
+            None,
+        );
+        assert!(
+            dispatcher.get("bad name").is_none(),
+            "the invalid name never registers"
+        );
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("bad name") && joined.contains("whitespace"),
+            "the refusal names the reason: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unconsumed_lua_command_warnings_aggregate_per_script() {
+        // 批6-#2 review #7: one line per script carrying the REAL count —
+        // a module registering two commands reports "2" exactly once.
+        let (root, _lua_guard) = temp_root("lua-two-commands");
+        let module = root.join("multi");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            "shadow.register_command(\"one\", function() return \"1\" end)\n\
+             shadow.register_command(\"two\", function() return \"2\" end)",
+        )
+        .expect("writes");
+        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert_eq!(load.commands.len(), 2, "both bindings load");
+        let warnings = super::unconsumed_lua_command_warnings(&load);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one aggregated line per script: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("2 command(s)"),
+            "the real count rides the line: {}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn test_command_fingerprint_payload_separator_unambiguous() {
+        // 批6-#2 review #13: the description length prefixes the separator,
+        // so a `|` inside the description can never alias a different
+        // (description, body) pair into the same fingerprint bytes.
+        assert_ne!(
+            super::command_fingerprint_payload("desc", "a|b"),
+            super::command_fingerprint_payload("desc|a", "b"),
+            "the boundary is length-prefixed, not separator-ambiguous"
+        );
+    }
+
+    #[test]
+    fn test_lua_hook_unknown_event_warns_loudly() {
+        // REQ-SHADOW-043-CLI: an unknown event name never enters the
+        // registry — the warning names the script and the event, resolved
+        // through the REAL loading path (a module registering the hook).
+        let (root, _guard) = temp_root("unknown-event");
+        let module = root.join("hooker");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_hook("not_an_event", function() return "x" end)"#,
+        )
+        .expect("writes");
+        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert_eq!(load.hooks.len(), 1, "the binding loads");
+        let (specs, warnings) = lua_hook_specs(&load);
+        assert!(specs.is_empty(), "the unknown event never registers");
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("hooker/init.lua") && joined.contains("not_an_event"),
+            "the warning names the script and the event: {joined}"
+        );
     }
 }

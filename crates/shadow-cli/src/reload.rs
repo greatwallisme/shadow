@@ -98,6 +98,23 @@ pub(crate) struct ReloadFace<'a> {
     pub global_skills_dir: Option<std::path::PathBuf>,
     /// The global agents directory, same seam as `global_skills_dir`.
     pub global_agents_dir: Option<std::path::PathBuf>,
+    /// The global commands directory (REQ-SHADOW-043-CONFIG), same hermetic
+    /// seam — `None` skips the tier so hermetic tests never read the
+    /// operator's real globals.
+    pub global_commands_dir: Option<std::path::PathBuf>,
+    /// The live MCP prompt route names (REQ-SHADOW-043-CONFIG): the swap
+    /// face refuses a markdown file colliding with one, so the diff must
+    /// exclude them too — otherwise every manual `/reload` would report a
+    /// phantom Added for a name that can never register. The interactive
+    /// caller computes them from the live dispatcher; non-interactive faces
+    /// (no command face at all) pass empty.
+    pub reserved_command_names: Vec<String>,
+    /// The startup Lua hook specs (REQ-SHADOW-043-CLI): the hook runner
+    /// rebuild rides the SAME resolved specs.
+    pub lua_hooks: Vec<shadow_hooks::HookSpec>,
+    /// The command fingerprint baseline (REQ-SHADOW-043-CONFIG): the diff
+    /// input; the caller adopts the new baseline on a clean apply round.
+    pub commands_baseline: Vec<(String, u64)>,
     /// The restricted watcher face (contract 228): `true` applies the
     /// NON-PRIVILEGED classes only — the config-class diff is not computed
     /// and the permission / settings / hooks / hooks-fire arms never run
@@ -440,6 +457,9 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                         std::sync::Arc::clone(&source)
                             as std::sync::Arc<dyn shadow_config::VaultSource>
                     }),
+                    // REQ-SHADOW-043-CLI: the startup Lua hook specs ride
+                    // the rebuild (the same queue, same order).
+                    &face.lua_hooks,
                 );
                 face.agent.swap_hooks(runner);
                 hooks_swapped = true;
@@ -501,10 +521,45 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         outcome.warnings.extend(warnings);
     }
 
+    // ---- rescan: custom commands (REQ-SHADOW-043-CONFIG) ----------------
+    // The markdown command files are a LIVE rescan class — MANUAL face only
+    // (the 228 security gate: an external file edit can never silently
+    // widen the session's command surface). The candidates ride the SAME
+    // scan single source the wire/swap use (stock-builtin refusal +
+    // last-tier-wins dedupe + length-prefixed fingerprint payload), minus
+    // the live MCP prompt route names the swap would refuse — the diff
+    // therefore compares what would actually REGISTER, and an unchanged
+    // tree reports zero rows. The scan's warnings are NOT re-emitted here:
+    // the paired swap (same gesture, same scan) owns the warning channel,
+    // so the operator never sees a doubled line. Lua commands never rescan
+    // in-session (a script change needs a session restart).
+    let (command_changes, _command_entries) = if face.auto {
+        (Vec::new(), face.commands_baseline.clone())
+    } else {
+        let (payloads, _scan_warnings) = crate::run::scan_command_markdown_payloads(
+            face.global_commands_dir.as_deref(),
+            &cwd,
+            face.project_trusted,
+        );
+        let candidates: Vec<(String, String)> = payloads
+            .into_iter()
+            .filter(|command| !face.reserved_command_names.contains(&command.name))
+            .map(|command| {
+                let payload =
+                    crate::run::command_fingerprint_payload(&command.description, &command.body);
+                (command.name, payload)
+            })
+            .collect();
+        let (entries, report) =
+            shadow_config::reload::reload_commands(&face.commands_baseline, &candidates);
+        (report.changes, entries)
+    };
+
     // ---- summary (built before the fire: the hook payload carries it) ---
     let mut changes = skill_changes;
     changes.extend(agent_changes);
     changes.extend(config_changes);
+    changes.extend(command_changes);
     let report = shadow_config::reload::ReloadReport { changes };
 
     // ---- config_change hook (the 228 producer) --------------------------
@@ -937,6 +992,10 @@ mod tests {
             project_trusted: true,
             global_skills_dir: None,
             global_agents_dir: None,
+            global_commands_dir: None,
+            reserved_command_names: Vec::new(),
+            lua_hooks: Vec::new(),
+            commands_baseline: Vec::new(),
             auto: false,
         };
         let outcome = apply_session_reload(face).await;
@@ -970,6 +1029,10 @@ mod tests {
             no_approve: false,
             global_skills_dir: None,
             global_agents_dir: None,
+            global_commands_dir: None,
+            reserved_command_names: Vec::new(),
+            lua_hooks: Vec::new(),
+            commands_baseline: Vec::new(),
             auto,
         }
     }
@@ -1011,6 +1074,111 @@ mod tests {
         assert!(
             prompt.contains("digs through archives"),
             "the rebuilt prompt carries the new agent listing: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_reports_command_changes() {
+        // REQ-SHADOW-043-CONFIG: the manual face rescans the command tiers
+        // and the summary carries the `commands A+M-D` detail row; the
+        // auto face never scans commands (the 228 security gate keeps the
+        // class manual-only, so an external file edit can never widen the
+        // session's command surface).
+        let (cwd, _guard) = temp_root();
+        let (agent, context) = build_session(&cwd);
+        let commands = tempfile::tempdir().expect("commands fixture");
+        write(
+            &commands.path().join("alpha.md"),
+            "---\ndescription: first\n---\nalpha body\n",
+        );
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        let mut manual = face(&agent, &context, &baseline, None, None, false);
+        manual.global_commands_dir = Some(commands.path().to_path_buf());
+        let outcome = apply_session_reload(manual).await;
+        let summary = &outcome.infos[0];
+        assert!(
+            summary.contains("commands 1+0-0"),
+            "the added command rides the summary detail row: {summary}"
+        );
+
+        let mut automatic = face(&agent, &context, &baseline, None, None, true);
+        automatic.global_commands_dir = Some(commands.path().to_path_buf());
+        let outcome = apply_session_reload(automatic).await;
+        let summary = &outcome.infos[0];
+        assert!(
+            !summary.contains("commands"),
+            "the auto face never reports a command row: {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_command_diff_reports_no_phantoms() {
+        // 批6-#2 review #1+#8: the diff candidates ride the SAME scan
+        // discipline as the wire (stock-builtin refusal + last-tier-wins
+        // dedupe), so an UNCHANGED tree reports zero command rows — a
+        // builtin-colliding file never phantoms an Added, a two-tier
+        // duplicate never phantoms a Modified — and the report face emits
+        // no command scan warnings (the paired swap owns that channel).
+        let (project, _guard) = temp_root();
+        let commands = project.join(".shadow").join("commands");
+        write(&commands.join("note.md"), "project body");
+        let global = tempfile::tempdir().expect("global commands fixture");
+        write(&global.path().join("status.md"), "usurper body");
+        write(&global.path().join("note.md"), "global body");
+        let (agent, context) = build_session(&project);
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // The boot wire over the same tree produces the refusal-aware,
+        // name-unique baseline.
+        let mut dispatcher = shadow_commands::CommandDispatcher::new();
+        let (command_baseline, wire_warnings) = crate::run::wire_custom_commands_with_global_dir(
+            &mut dispatcher,
+            &project,
+            true,
+            &[],
+            Some(global.path()),
+        );
+        assert!(
+            wire_warnings
+                .iter()
+                .any(|warning| warning.contains("/status")),
+            "the builtin collision is refused at the wire: {wire_warnings:?}"
+        );
+        assert_eq!(
+            command_baseline.len(),
+            1,
+            "name-unique: the refused file and the shadowed duplicate never fingerprint"
+        );
+
+        let mut manual = face(&agent, &context, &baseline, None, None, false);
+        manual.global_commands_dir = Some(global.path().to_path_buf());
+        manual.commands_baseline = command_baseline.clone();
+        let outcome = apply_session_reload(manual).await;
+        let summary = &outcome.infos[0];
+        assert!(
+            !summary.contains("commands"),
+            "an unchanged tree reports no command rows: {summary}"
+        );
+        assert!(
+            !outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("command")),
+            "the report face stays silent (the swap owns the channel): {:?}",
+            outcome.warnings
+        );
+
+        // The positive control: a real body edit still diffs.
+        write(&commands.join("note.md"), "project body v2");
+        let mut manual = face(&agent, &context, &baseline, None, None, false);
+        manual.global_commands_dir = Some(global.path().to_path_buf());
+        manual.commands_baseline = command_baseline;
+        let outcome = apply_session_reload(manual).await;
+        let summary = &outcome.infos[0];
+        assert!(
+            summary.contains("commands 0+1-0"),
+            "a real edit still lands the row: {summary}"
         );
     }
 

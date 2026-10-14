@@ -275,14 +275,71 @@ pub struct OverriddenTool {
     pub replaced_by: String,
 }
 
+/// A command a script registered via `shadow.register_command`
+/// (REQ-SHADOW-043-LUA): the sandbox arc and the shared registry-key arc
+/// ride the binding — the key dies with the VM, so a dropped sandbox would
+/// strand it. `Clone` because both handles are arcs: the host assembly may
+/// keep a binding for the reload swap face while a [`Command`] arm holds
+/// the same key.
+#[derive(Clone)]
+pub struct LuaCommandBinding {
+    /// The command name the script chose.
+    pub name: String,
+    /// The module script that registered it (diagnostics attribution).
+    pub script: std::path::PathBuf,
+    /// The VM the callable lives in.
+    pub sandbox: std::sync::Arc<LuaSandbox>,
+    /// Registry handle to the Lua callable (one shared arc per key).
+    pub function: std::sync::Arc<mlua::RegistryKey>,
+}
+
+impl std::fmt::Debug for LuaCommandBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuaCommandBinding")
+            .field("name", &self.name)
+            .field("script", &self.script)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A hook a script registered via `shadow.register_hook`
+/// (REQ-SHADOW-043-LUA): same lifetime discipline as the command binding.
+#[derive(Clone)]
+pub struct LuaHookBinding {
+    /// The event name the script declared (host-resolved against the hook
+    /// vocabulary — an unknown name is a loud assembly diagnostic).
+    pub event: String,
+    /// The module script that registered it.
+    pub script: std::path::PathBuf,
+    /// The VM the callable lives in.
+    pub sandbox: std::sync::Arc<LuaSandbox>,
+    /// Registry handle to the Lua callable (one shared arc per key).
+    pub function: std::sync::Arc<mlua::RegistryKey>,
+}
+
+impl std::fmt::Debug for LuaHookBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuaHookBinding")
+            .field("event", &self.event)
+            .field("script", &self.script)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The extended loader result: diagnostics plus every replacement this
-/// directory's scripts performed, fully attributed.
+/// directory's scripts performed, fully attributed, plus the command and
+/// hook registrations drained into host-consumable payloads
+/// (REQ-SHADOW-043-LUA — nothing a script declares is ignored anymore).
 #[derive(Debug, Default)]
 pub struct UserToolsLoad {
     /// Per-script diagnostics (empty when every script loaded cleanly).
     pub warnings: Vec<String>,
     /// Replacements performed by this directory's scripts.
     pub overridden: Vec<OverriddenTool>,
+    /// Commands the loaded scripts registered, declaration order.
+    pub commands: Vec<LuaCommandBinding>,
+    /// Hooks the loaded scripts registered, declaration order.
+    pub hooks: Vec<LuaHookBinding>,
 }
 
 /// The registry tier matching a sandbox tier: the project directory speaks
@@ -294,27 +351,36 @@ fn registry_tier(tier: SandboxTier) -> shadow_core::tools::ExtensionTier {
     }
 }
 
-/// Names the stored-but-unconsumed hook/command registrations (review fix
-/// F9): they are recorded by the sandbox yet have no consumer in the tools
-/// channel, so their presence is surfaced, never silently dropped.
-///
-/// (Review LU-5, batch 4b: this slot previously carried
-/// [`register_user_tools_ext`]'s whole doc glued in front of the F9
-/// paragraph — the ext entry now carries its own doc.)
-fn report_stored_registrations(
-    registrations: &crate::register::Registrations,
+/// The unconsumed-channel diagnostic (REQ-SHADOW-043-LUA; the successor of
+/// review fix F9's "registered but ignored"): names ONLY the channels the
+/// calling host did not consume. The loader drains both channels into
+/// payloads, so nothing is ignored at load time; a host without a consumer
+/// for one channel (e.g. no command face in a headless mode) reports just
+/// that channel — never a blanket "everything was dropped" line.
+#[must_use]
+pub fn unconsumed_registration_warnings(
     script: &std::path::Path,
-    warnings: &mut Vec<String>,
-) {
-    if !registrations.hooks.is_empty() || !registrations.commands.is_empty() {
+    commands_total: usize,
+    commands_consumed: usize,
+    hooks_total: usize,
+    hooks_consumed: usize,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if commands_consumed < commands_total {
         warnings.push(format!(
-            "{}: {} hook(s) and {} command(s) registered but ignored — the tools channel \
-             consumes shadow.register_tool only",
+            "{}: {} command(s) registered but not consumed — this face has no command channel",
             script.display(),
-            registrations.hooks.len(),
-            registrations.commands.len()
+            commands_total - commands_consumed
         ));
     }
+    if hooks_consumed < hooks_total {
+        warnings.push(format!(
+            "{}: {} hook(s) registered but not consumed — this face has no hook channel",
+            script.display(),
+            hooks_total - hooks_consumed
+        ));
+    }
+    warnings
 }
 
 /// Consumes the load exec's throwaway report and returns the terminal text
@@ -411,6 +477,10 @@ pub fn register_user_tools_ext(
     clippy::too_many_arguments,
     reason = "the eight inputs are the per-script load vocabulary (registry, entry, tiering, roots, limits, resolver, diagnostics); bundling them would obscure the call sites"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one module load reads as one pipeline (sandbox build, exec, payload drain, tool bridge); splitting it would scatter the per-module blast-radius commentary"
+)]
 fn load_user_script(
     registry: &mut ToolRegistry,
     script: &std::path::Path,
@@ -466,16 +536,41 @@ fn load_user_script(
         ));
     }
     let registrations = sandbox.take_registrations();
-    report_stored_registrations(&registrations, script, warnings);
+    let sandbox = Arc::new(sandbox);
+    // REQ-SHADOW-043-LUA: commands and hooks drain into host-consumable
+    // payloads. The sandbox arc rides every binding — the registry keys die
+    // with the VM, so a dropped sandbox would strand them.
+    let commands_loaded = registrations.commands.len();
+    for command in registrations.commands {
+        load.commands.push(LuaCommandBinding {
+            name: command.name,
+            script: script.to_path_buf(),
+            sandbox: Arc::clone(&sandbox),
+            function: std::sync::Arc::new(command.function),
+        });
+    }
+    let hooks_loaded = registrations.hooks.len();
+    for hook in registrations.hooks {
+        load.hooks.push(LuaHookBinding {
+            event: hook.event,
+            script: script.to_path_buf(),
+            sandbox: Arc::clone(&sandbox),
+            function: std::sync::Arc::new(hook.function),
+        });
+    }
     let tools = registrations.tools;
     if tools.is_empty() {
-        warnings.push(format!(
-            "{}: no tool registered (scripts must call shadow.register_tool)",
-            script.display()
-        ));
+        // A module producing only commands and/or hooks has extension
+        // surface — the "no tool registered" diagnostic is for a module
+        // that registered nothing at all.
+        if commands_loaded == 0 && hooks_loaded == 0 {
+            warnings.push(format!(
+                "{}: no tool registered (scripts must call shadow.register_tool)",
+                script.display()
+            ));
+        }
         return;
     }
-    let sandbox = Arc::new(sandbox);
     for tool in tools {
         let name = tool.name.clone();
         // Name-shape gate (contract 012 revision single source, review
@@ -525,5 +620,81 @@ fn load_user_script(
                 ));
             }
         }
+    }
+}
+
+/// The hooks-host adapter (REQ-SHADOW-043-LUA): wraps one hook binding's
+/// sandbox and registry key as a [`shadow_hooks::HookCallable`]. The
+/// projection rule: a string (or nil) return is exit 0 with that stdout; a
+/// table return serializes to JSON as the stdout, with exit 2 when its
+/// `decision` field reads `block` or `blocked` (both spellings the hooks
+/// decision parser already treats as one); any other return is a named
+/// failure. The VM call runs under the sandbox deadline (`call` arms the
+/// watchdog); the runner owns the blocking pool and the hook timeout.
+pub struct LuaHookCallable {
+    sandbox: std::sync::Arc<LuaSandbox>,
+    function: std::sync::Arc<mlua::RegistryKey>,
+}
+
+// A registry key has no Debug face (the bindings carry the same
+// hand-written shape) — the struct prints its name only.
+impl std::fmt::Debug for LuaHookCallable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuaHookCallable").finish_non_exhaustive()
+    }
+}
+
+impl LuaHookCallable {
+    /// Builds the adapter from a loaded hook binding's handles.
+    #[must_use]
+    pub fn new(
+        sandbox: std::sync::Arc<LuaSandbox>,
+        function: std::sync::Arc<mlua::RegistryKey>,
+    ) -> Self {
+        Self { sandbox, function }
+    }
+}
+
+impl shadow_hooks::HookCallable for LuaHookCallable {
+    fn call(&self, context_json: &str) -> Result<shadow_hooks::HookCallableOutcome, String> {
+        // The context document rides one table argument; the callable reads
+        // `args.context` (JSON text) — the same document a command hook
+        // receives on stdin.
+        let args = serde_json::json!({ "context": context_json });
+        let lua_args = self
+            .sandbox
+            .json_to_lua(&args)
+            .map_err(|error| format!("lua hook arguments: {error}"))?;
+        let returned = self
+            .sandbox
+            .call(&self.function, lua_args)
+            .map_err(|error| error.to_string())?;
+        if returned.is_nil() {
+            return Ok(shadow_hooks::HookCallableOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+            });
+        }
+        if let Ok(text) = self.sandbox.value_to_json(returned) {
+            if text.is_string() {
+                return Ok(shadow_hooks::HookCallableOutcome {
+                    exit_code: 0,
+                    stdout: text.as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            if text.is_object() {
+                let blocking = text
+                    .get("decision")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|decision| decision == "block" || decision == "blocked");
+                let stdout = serde_json::to_string(&text)
+                    .map_err(|error| format!("lua hook return serialization: {error}"))?;
+                return Ok(shadow_hooks::HookCallableOutcome {
+                    exit_code: if blocking { 2 } else { 0 },
+                    stdout,
+                });
+            }
+        }
+        Err("lua hook must return a string, nil or a decision table (got another type)".to_owned())
     }
 }

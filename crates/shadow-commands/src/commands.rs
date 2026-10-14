@@ -31,6 +31,12 @@ pub enum CommandError {
 pub enum CommandResult {
     /// The command produced output.
     Output(String),
+    /// The command produced a prompt expansion (REQ-SHADOW-043-COMMANDS):
+    /// the rendered body is the user message a turn is driven with — the
+    /// same semantics the skill-line expansion and MCP prompt expansion
+    /// ride (contracts 142/226/229). Built-ins never produce this shape;
+    /// custom commands (markdown / Lua) always do.
+    Expansion(String),
     /// The command failed.
     Error(CommandError),
 }
@@ -41,7 +47,16 @@ impl CommandResult {
     pub fn output(&self) -> Option<&str> {
         match self {
             Self::Output(text) => Some(text),
-            Self::Error(_) => None,
+            Self::Expansion(_) | Self::Error(_) => None,
+        }
+    }
+
+    /// The expansion text, if the command produced a prompt expansion.
+    #[must_use]
+    pub fn expansion(&self) -> Option<&str> {
+        match self {
+            Self::Expansion(text) => Some(text),
+            _ => None,
         }
     }
 }
@@ -51,8 +66,16 @@ impl CommandResult {
 pub enum Command {
     /// A built-in handler.
     Builtin(Builtin),
-    /// A markdown body echoed verbatim.
-    Markdown(String),
+    /// A markdown command body (REQ-SHADOW-043-COMMANDS): the body renders
+    /// through the protocol template single source and dispatches as an
+    /// [`CommandResult::Expansion`].
+    Markdown {
+        /// The rendered command body (the prompt template).
+        body: String,
+        /// The menu description (the frontmatter `description` key; empty
+        /// when the file declared none — the menu renders the label alone).
+        description: String,
+    },
     /// A Lua script function executed in a shared sandbox.
     Lua {
         sandbox: Arc<LuaSandbox>,
@@ -79,6 +102,29 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// A markdown command with no menu description — the compact spelling
+    /// for hosts that carry the description on the loader payload only.
+    #[must_use]
+    pub fn markdown(body: impl Into<String>) -> Self {
+        Self::Markdown {
+            body: body.into(),
+            description: String::new(),
+        }
+    }
+
+    /// A Lua command from a loader binding (REQ-SHADOW-043-CLI): the
+    /// sandbox arc and the shared registry-key arc clone, so the SAME
+    /// binding can re-register after a reload table swap.
+    #[must_use]
+    pub fn lua(binding: &shadow_lua::LuaCommandBinding) -> Self {
+        Self::Lua {
+            sandbox: Arc::clone(&binding.sandbox),
+            function: Arc::clone(&binding.function),
+        }
+    }
+}
+
 /// The exhaustive set of built-in commands: adding one is a compile error
 /// until it is handled, instead of a runtime "unhandled built-in" error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,8 +132,10 @@ pub enum Builtin {
     /// `/status`: the cache-diagnostics panel (contract 190). Host-driven
     /// like `/effort` — the interactive loop intercepts the line at
     /// `route_submit` and renders core's `status_text` in a floating card
-    /// above the activity row (contract 010 card-zone rule); this builtin
-    /// only serves non-interactive dispatchers with the readiness summary.
+    /// above the activity row (contract 010 card-zone rule); this arm is
+    /// the dispatcher's own fallback face — v1's only production consumer is
+    /// the interactive host routing, no non-interactive consumer exists
+    /// (commands CM-2), and unit tests pin the readiness summary shape.
     Status,
     /// `/help`: list the registered command names.
     Help,
@@ -105,42 +153,56 @@ pub enum Builtin {
     Remember,
     /// `/effort [level]`: runtime reasoning-effort adjust (contract 182).
     /// Host-driven like `/compact` — the interactive loop intercepts the
-    /// line at `route_submit` and applies the runtime state; this builtin
-    /// only serves non-interactive dispatchers with the usage summary.
+    /// line at `route_submit` and applies the runtime state; this arm is
+    /// the dispatcher's own fallback face — v1's only production consumer is
+    /// the interactive host routing, no non-interactive consumer exists
+    /// (commands CM-2), and unit tests pin the usage summary shape.
     Effort,
     /// `/rewind`: open the checkpoint rewind picker (contract 193).
     /// Host-driven like `/compact` — the interactive loop intercepts the
     /// line at `route_submit`, opens the picker and resolves the
-    /// three-choice restore; this builtin only serves non-interactive
-    /// dispatchers with the usage summary.
+    /// three-choice restore; this arm is the dispatcher's own fallback
+    /// face — v1's only production consumer is the interactive host
+    /// routing, no non-interactive consumer exists (commands CM-2), and
+    /// unit tests pin the usage summary shape.
     Rewind,
     /// `/experimental [name] [on|off]`: browse and toggle the runtime
     /// feature flags (contract 221). Host-driven like `/effort` — the
     /// interactive loop intercepts the line at `route_submit` and applies
     /// the session's flag state through `shadow-flags`' command logic;
-    /// this builtin only serves non-interactive dispatchers with the
-    /// usage summary.
+    /// this arm is the dispatcher's own fallback face — v1's only
+    /// production consumer is the interactive host routing, no
+    /// non-interactive consumer exists (commands CM-2), and unit tests
+    /// pin the usage summary shape.
     Experimental,
-    /// `/reload`: rescan and apply hot-reload scopes (contract 228).
-    /// Host-driven like `/effort` — the interactive loop intercepts the
-    /// line at `route_submit` and runs the reload apply face (skills /
-    /// agents / permissions / hooks; the Command class stays a reserved
-    /// primitive with no production rescan); this builtin only serves
-    /// non-interactive dispatchers with the usage summary.
+    /// `/reload`: rescan and apply hot-reload scopes (contract 228,
+    /// REQ-SHADOW-043-CONFIG: the Command class is a live rescan scope
+    /// now). Host-driven like `/effort` — the interactive loop
+    /// intercepts the line at `route_submit` and runs the reload apply
+    /// face (skills / agents / permissions / hooks / commands); this
+    /// arm is the dispatcher's own fallback face — v1's only production
+    /// consumer is the interactive host routing, no non-interactive
+    /// consumer exists (commands CM-2), and unit tests pin the usage
+    /// summary shape.
     Reload,
     /// `/cd <path>`: change the session working directory (contract 230,
     /// claude-code parity). Host-driven like `/effort` — the interactive
     /// loop intercepts the line at `route_submit`, validates and applies
     /// the move through the shared cwd slot and fires `cwd_changed`; this
-    /// builtin only serves non-interactive dispatchers with the usage
-    /// summary.
+    /// arm is the dispatcher's own fallback face — v1's only production
+    /// consumer is the interactive host routing, no non-interactive
+    /// consumer exists (commands CM-2), and unit tests pin the usage
+    /// summary shape.
     Cd,
     /// `/add-dir <path>`: join a directory to the session's additional
     /// working-directory set (contract 232, claude-code parity).
     /// Host-driven like `/cd` — the interactive loop intercepts the line
     /// at `route_submit`, validates and applies the join through the
-    /// shared additional-dirs slot and fires `dir_added`; this builtin
-    /// only serves non-interactive dispatchers with the usage summary.
+    /// shared additional-dirs slot and fires `dir_added`; this arm is
+    /// the dispatcher's own fallback face — v1's only production
+    /// consumer is the interactive host routing, no non-interactive
+    /// consumer exists (commands CM-2), and unit tests pin the usage
+    /// summary shape.
     AddDir,
 }
 
@@ -222,6 +284,17 @@ impl CommandDispatcher {
         self
     }
 
+    /// Removes every custom command (markdown / Lua), keeping built-ins and
+    /// MCP prompt nodes (REQ-SHADOW-043-CLI): the `/reload` swap face
+    /// clears exactly the entries the custom-command re-registration owns,
+    /// so a rescan rebuilds the table without touching host-routed arms or
+    /// live MCP prompt routing.
+    pub fn remove_custom_commands(&mut self) {
+        self.commands.retain(|_, command| {
+            !matches!(command, Command::Markdown { .. } | Command::Lua { .. })
+        });
+    }
+
     /// Registers a top-level command.
     ///
     /// A duplicate name REPLACES the previous registration (last write
@@ -266,14 +339,17 @@ impl CommandDispatcher {
     }
 
     /// The registered commands with their menu descriptions (contract 142
-    /// revision): built-ins carry their static line, custom commands an
-    /// empty description (the menu renders the label alone).
+    /// revision): built-ins carry their static line, markdown commands their
+    /// frontmatter description, Lua commands an empty description (the menu
+    /// renders the label alone).
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         self.commands.iter().map(|(name, command)| {
             let description = match command {
                 Command::Builtin(kind) => kind.description(),
-                Command::Markdown(_) | Command::Lua { .. } => "",
-                Command::McpPrompt { description, .. } => description.as_str(),
+                Command::Markdown { description, .. } | Command::McpPrompt { description, .. } => {
+                    description.as_str()
+                }
+                Command::Lua { .. } => "",
             };
             (name.as_str(), description)
         })
@@ -317,11 +393,17 @@ impl CommandDispatcher {
                 name: name.to_owned(),
             }),
             Some(Command::Builtin(kind)) => self.run_builtin(*kind, args),
-            Some(Command::Markdown(body)) => {
+            Some(Command::Markdown { body, .. }) => {
                 // REQ-SHADOW-042-COMMANDS: the body renders through the
                 // protocol single source. Commands carry no skill directory,
                 // so the SKILL_DIR form rides verbatim by contract; the
-                // other three render from the live cells when attached.
+                // other variables render from the live cells when attached.
+                // REQ-SHADOW-043-COMMANDS: the submitted arguments ride the
+                // `${SHADOW_ARGUMENTS}` slot — present only when the line
+                // carried arguments (a bare `/cmd` keeps the form verbatim,
+                // the absent-source rule).
+                let submitted = args.trim();
+                let arguments = (!submitted.is_empty()).then_some(submitted);
                 let rendered = match &self.render_cells {
                     Some(cells) => {
                         // Poison-tolerant like the sibling cells: a poisoned
@@ -340,14 +422,19 @@ impl CommandDispatcher {
                             project_dir: &project_dir,
                             session_id: session_id.as_deref(),
                             effort: effort.as_deref(),
+                            arguments,
                         };
                         shadow_protocol::template_render::render_template_variables(
                             body, &variables,
                         )
                     }
+                    // Without live cells every form renders verbatim — the
+                    // render_cells contract (the arguments slot included:
+                    // the cells arm is the production shape, the host always
+                    // attaches).
                     None => body.clone(),
                 };
-                CommandResult::Output(rendered)
+                CommandResult::Expansion(rendered)
             }
             // Contract 226: `prompts/get` is async network I/O the sync
             // dispatcher cannot run — the interactive loop intercepts the
@@ -385,7 +472,10 @@ impl CommandDispatcher {
                     .await
                 };
                 match executed {
-                    Ok(Ok(text)) => CommandResult::Output(text),
+                    // REQ-SHADOW-043-COMMANDS: a custom command's return text
+                    // is the prompt expansion — the same shape the markdown
+                    // body produces (the host drives the turn with it).
+                    Ok(Ok(text)) => CommandResult::Expansion(text),
                     // A blocking-pool panic and a sandbox error share the
                     // command's execution-error face (the join failure
                     // stringifies the panic).
@@ -427,26 +517,29 @@ impl CommandDispatcher {
             Builtin::Remember => CommandResult::Output(
                 "remember: manual memory append triggered".to_owned(),
             ),
-            // Contract 182: in a non-interactive dispatcher there is no
-            // runtime effort state to adjust, so the builtin reports the
-            // usage contract instead. The interactive loop routes `/effort`
-            // lines before dispatch and never reaches this arm.
+            // Contract 182: the dispatcher holds no runtime effort state,
+            // so the builtin reports the usage contract. The interactive
+            // loop routes `/effort` lines before dispatch and never reaches
+            // this arm — it is the fallback face (commands CM-2: no
+            // non-interactive consumer exists in v1).
             Builtin::Effort => CommandResult::Output(
                 "effort: usage `/effort <low|medium|high|max>` (session only); `/effort` alone shows the current level"
                     .to_owned(),
             ),
-            // Contract 193: in a non-interactive dispatcher there is no
-            // picker to open; the builtin reports the usage contract. The
-            // interactive loop routes `/rewind` lines before dispatch and
-            // never reaches this arm.
+            // Contract 193: the dispatcher holds no picker; the builtin
+            // reports the usage contract. The interactive loop routes
+            // `/rewind` lines before dispatch and never reaches this arm —
+            // it is the fallback face (commands CM-2: no non-interactive
+            // consumer exists in v1).
             Builtin::Rewind => CommandResult::Output(
                 "rewind: interactive only — open /rewind in the TUI to pick a checkpoint"
                     .to_owned(),
             ),
-            // Contract 221: in a non-interactive dispatcher there is no flag
-            // state to toggle, so the builtin reports the usage contract. The
-            // interactive loop routes `/experimental` lines before dispatch
-            // and never reaches this arm.
+            // Contract 221: the dispatcher holds no flag state to toggle,
+            // so the builtin reports the usage contract. The interactive
+            // loop routes `/experimental` lines before dispatch and never
+            // reaches this arm — it is the fallback face (commands CM-2: no
+            // non-interactive consumer exists in v1).
             Builtin::Experimental => CommandResult::Output(
                 // The usage string is the command's one canonical grammar
                 // spelling (contract 221 revision) — the same bytes the
@@ -456,22 +549,26 @@ impl CommandDispatcher {
             ),
             Builtin::Reload => CommandResult::Output(
                 // Contract 228: the reload apply face lives in the
-                // interactive loop (it holds the session handles); a
-                // non-interactive dispatcher has nothing to reload into.
-                "reload: interactive only — run /reload in the session to rescan skills, agents, permissions and hooks"
+                // interactive loop (it holds the session handles); the
+                // dispatcher has nothing to reload into — this is the
+                // fallback face (commands CM-2: no non-interactive consumer
+                // exists in v1).
+                "reload: interactive only — run /reload in the session to rescan skills, agents, permissions, hooks and commands"
                     .to_owned(),
             ),
             Builtin::Cd => CommandResult::Output(
                 // Contract 230: the cwd slot lives on the interactive
-                // session's tool context; a non-interactive dispatcher has
-                // no session directory to move.
+                // session's tool context; the dispatcher has no session
+                // directory to move — this is the fallback face (commands
+                // CM-2: no non-interactive consumer exists in v1).
                 "cd: interactive only — run /cd <path> in the session to change the working directory; /cd alone shows the current one"
                     .to_owned(),
             ),
             Builtin::AddDir => CommandResult::Output(
                 // Contract 232: the additional-dirs slot lives on the
-                // interactive session's tool context; a non-interactive
-                // dispatcher has no session set to extend.
+                // interactive session's tool context; the dispatcher has no
+                // session set to extend — this is the fallback face
+                // (commands CM-2: no non-interactive consumer exists in v1).
                 "add-dir: interactive only — run /add-dir <path> in the session to add a working directory; /add-dir alone shows the current list"
                     .to_owned(),
             ),
@@ -644,7 +741,7 @@ mod add_dir_tests {
                     "{text}"
                 );
             }
-            other @ CommandResult::Error(_) => {
+            other @ (CommandResult::Error(_) | CommandResult::Expansion(_)) => {
                 panic!("the usage contract renders as output: {other:?}")
             }
         }

@@ -3375,6 +3375,7 @@ version = "0.1.0"
 dependencies = [
  "mlua",
  "serde_json",
+ "shadow-frontmatter",
  "shadow-lua",
  "shadow-protocol",
  "thiserror 1.0.69",
@@ -3535,6 +3536,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-core",
+ "shadow-hooks",
  "shadow-protocol",
  "shadow-vault",
  "thiserror 1.0.69",

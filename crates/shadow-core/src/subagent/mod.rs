@@ -1133,6 +1133,7 @@ impl SubagentRuntime {
                     project_dir: &self.context.cwd.get(),
                     session_id: session_id.as_deref(),
                     effort: effort.as_deref(),
+                    arguments: None,
                 };
                 shadow_protocol::template_render::render_template_variables(body, &variables)
             })

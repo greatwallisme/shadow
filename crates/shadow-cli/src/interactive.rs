@@ -475,6 +475,13 @@ struct TuiAssembly {
     /// launch profile for a fresh session, the session HEADER's profile when
     /// resuming. The TUI marker and the command-surface filter read this.
     startup_profile: shadow_protocol::StartupProfile,
+    /// REQ-SHADOW-043-CLI: the startup Lua command bindings — the
+    /// dispatcher registers them at session start and the `/reload` swap
+    /// face re-registers the SAME bindings (the arcs clone).
+    lua_commands: Vec<shadow_lua::LuaCommandBinding>,
+    /// REQ-SHADOW-043-CLI: the resolved startup Lua hook specs — the
+    /// `/reload` hook-runner rebuild rides the SAME specs.
+    lua_hooks: Vec<shadow_hooks::HookSpec>,
     /// Contract 221: the session's runtime feature flags (`None` under the
     /// Minimal profile, contract 207) — carried to the loop for the
     /// `/experimental` arm.
@@ -655,9 +662,17 @@ async fn build_agent(
     } else {
         Some(crate::run::flag_state_from(config.as_ref())?)
     };
-    if let Some(flags) = flags.as_ref() {
-        crate::run::wire_lua_into_registry(&mut registry, flags, config.as_ref(), &cwd).await?;
-    }
+    // REQ-SHADOW-043-CLI: the load carries the command/hook payloads — the
+    // hooks bridge into the registry below, the commands ride the assembly
+    // to the dispatcher (and stay for the reload swap face).
+    let lua_load = if let Some(flags) = flags.as_ref() {
+        crate::run::wire_lua_into_registry(&mut registry, flags, config.as_ref(), &cwd).await?
+    } else {
+        shadow_lua::UserToolsLoad::default()
+    };
+    // The load warnings print inside the wire (one sink); this face
+    // consumes BOTH channels (commands wire into the dispatcher, hooks
+    // bridge into the runner), so nothing is unconsumed here.
     let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).
@@ -726,12 +741,20 @@ async fn build_agent(
     crate::run::apply_startup_effort(&agent, config.as_ref())?;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
+    // REQ-SHADOW-043-CLI: the Lua hook bindings resolve into registry specs
+    // here (unknown event names warn loudly and never enter the registry);
+    // the commands ride the assembly out to the dispatcher face.
+    let (lua_hook_specs, lua_hook_warnings) = crate::run::lua_hook_specs(&lua_load);
+    for warning in &lua_hook_warnings {
+        crate::err_out(format!("shadow: warning: lua hook: {warning}"));
+    }
     crate::run::apply_hooks_for_profile(
         &mut agent,
         &wired_context,
         config.as_ref(),
         effective_profile,
         true,
+        &lua_hook_specs,
     )?;
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
@@ -820,6 +843,8 @@ async fn build_agent(
             startup_profile: effective_profile,
             flags,
             project_trusted,
+            lua_commands: lua_load.commands.clone(),
+            lua_hooks: lua_hook_specs.clone(),
         })
     } else {
         let store = crate::run::session_store();
@@ -855,6 +880,8 @@ async fn build_agent(
             startup_profile,
             flags,
             project_trusted,
+            lua_commands: lua_load.commands.clone(),
+            lua_hooks: lua_hook_specs.clone(),
         })
     }
 }
@@ -923,6 +950,8 @@ async fn run_tui(
         startup_profile,
         flags,
         project_trusted,
+        lua_commands,
+        lua_hooks,
     } = assembled;
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
@@ -1132,6 +1161,8 @@ async fn run_tui(
             local_config_text,
             no_approve,
             project_trusted,
+            lua_commands: lua_commands.clone(),
+            lua_hooks: lua_hooks.clone(),
             reload_signal_rx,
             reload_watcher_stop,
             additional_signal_tx,
@@ -3752,6 +3783,13 @@ struct TuiLoop<'a> {
     local_config_text: Option<String>,
     no_approve: bool,
     project_trusted: bool,
+    /// REQ-SHADOW-043-CLI: the startup Lua command bindings — the
+    /// dispatcher registers them and the `/reload` swap face re-registers
+    /// the SAME bindings (the arcs clone).
+    lua_commands: Vec<shadow_lua::LuaCommandBinding>,
+    /// REQ-SHADOW-043-CLI: the resolved startup Lua hook specs — the
+    /// `/reload` hook-runner rebuild rides the SAME specs.
+    lua_hooks: Vec<shadow_hooks::HookSpec>,
     /// Contract 228: the extension watcher's detection signal (the thread
     /// only DETECTS; the idle arm applies — the loop decides). `None`
     /// under Minimal (never armed) or after the detection thread died
@@ -3861,6 +3899,8 @@ async fn event_loop(
         mut local_config_text,
         no_approve,
         project_trusted,
+        lua_commands,
+        lua_hooks,
         mut reload_signal_rx,
         mut reload_watcher_stop,
         additional_signal_tx,
@@ -4084,8 +4124,25 @@ async fn event_loop(
         session_id: std::sync::Arc::clone(&host.session_id),
         effort: std::sync::Arc::clone(&host.effort),
     });
-    let mut sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // REQ-SHADOW-043-CLI: the custom commands register here — global
+    // markdown, trust-gated project markdown, then the startup Lua
+    // bindings (built-ins protected, conflicts warned). The fingerprint
+    // baseline seeds the `/reload` command diff.
+    let (mut commands_baseline, command_warnings) =
+        crate::run::wire_custom_commands_into_dispatcher(
+            &mut dispatcher,
+            &cwd,
+            project_trusted,
+            &lua_commands,
+        );
+    // The boot warnings ride the notice channel — a raw stderr write inside
+    // the alternate screen would be painted over by the first frame (the
+    // skill-error discipline beside the boot assembly).
+    for warning in &command_warnings {
+        model.warn_notice(warning.clone());
+    }
+    let mut sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
         Vec<crate::completion::ItemKind>,
@@ -4356,6 +4413,12 @@ async fn event_loop(
                     project_trusted,
                     global_skills_dir: crate::completion::global_skills_dir(),
                     global_agents_dir: crate::run::global_agents_dir(),
+                    // Commands are a manual-only class (the 228 security
+                    // gate): the auto face carries the empty seam.
+                    global_commands_dir: None,
+                    reserved_command_names: Vec::new(),
+                    lua_hooks: lua_hooks.clone(),
+                    commands_baseline: Vec::new(),
                     auto: true,
                 };
                 let outcome = crate::reload::apply_session_reload(face).await;
@@ -4616,6 +4679,8 @@ async fn event_loop(
                         &mut hinted_config_text,
                         no_approve,
                         project_trusted,
+                        &lua_hooks,
+                        &mut commands_baseline,
                         runtime_mode,
                         &mut reload_signal_rx,
                         &mut reload_watcher_stop,
@@ -4627,6 +4692,19 @@ async fn event_loop(
                     .await;
                     match outcome {
                         RouteOutcome::Exit => return Ok(()),
+                        RouteOutcome::Reloaded => {
+                            commands_baseline = swap_command_table(
+                                &mut dispatcher,
+                                &agent.tool_context().cwd.get(),
+                                project_trusted,
+                                &lua_commands,
+                                &skills,
+                                command_profile,
+                                model,
+                                &mut sources,
+                                crate::run::global_commands_dir().as_deref(),
+                            );
+                        }
                         RouteOutcome::Handled => match model.queued.pop_first() {
                             Some(next) => pending = Some(next),
                             None => break 'rewake,
@@ -5497,6 +5575,8 @@ async fn event_loop(
                     &mut hinted_config_text,
                     no_approve,
                     project_trusted,
+                    &lua_hooks,
+                    &mut commands_baseline,
                     runtime_mode,
                     &mut reload_signal_rx,
                     &mut reload_watcher_stop,
@@ -5520,6 +5600,19 @@ async fn event_loop(
                     // command's own text was re-submitted through
                     // `drive_turn` — the shape is pinned by
                     // test_handled_route_never_reaches_drive_turn.
+                    RouteOutcome::Reloaded => {
+                        commands_baseline = swap_command_table(
+                            &mut dispatcher,
+                            &agent.tool_context().cwd.get(),
+                            project_trusted,
+                            &lua_commands,
+                            &skills,
+                            command_profile,
+                            model,
+                            &mut sources,
+                            crate::run::global_commands_dir().as_deref(),
+                        );
+                    }
                     RouteOutcome::Handled => {}
                     // Only a genuine Prompt route drives a turn: submission,
                     // live broadcast consumption and terminal persistence
@@ -5633,6 +5726,8 @@ async fn event_loop(
                                             &mut hinted_config_text,
                                             no_approve,
                                             project_trusted,
+                                            &lua_hooks,
+                                            &mut commands_baseline,
                                             runtime_mode,
                                             &mut reload_signal_rx,
                                             &mut reload_watcher_stop,
@@ -5644,6 +5739,19 @@ async fn event_loop(
                                         .await
                                         {
                                             RouteOutcome::Exit => return Ok(()),
+                                            RouteOutcome::Reloaded => {
+                                                commands_baseline = swap_command_table(
+                                                    &mut dispatcher,
+                                                    &agent.tool_context().cwd.get(),
+                                                    project_trusted,
+                                                    &lua_commands,
+                                                    &skills,
+                                                    command_profile,
+                                                    model,
+                                                    &mut sources,
+                                                    crate::run::global_commands_dir().as_deref(),
+                                                );
+                                            }
                                             RouteOutcome::Handled => {
                                                 // Contract 223 2026-09-29b
                                                 // revision (review F-1): a
@@ -5708,6 +5816,7 @@ async fn event_loop(
 }
 
 /// The idle loop's disposition of one routed submit line.
+#[derive(Debug)]
 enum RouteOutcome {
     /// The line drives a turn with this effective prompt text: a plain
     /// prompt unchanged; a skill line already expanded (contract 142
@@ -5716,6 +5825,10 @@ enum RouteOutcome {
     Turn(String),
     /// The line was fully handled; the caller `continue`s its loop.
     Handled,
+    /// A manual `/reload` applied (REQ-SHADOW-043-CLI): the caller swaps
+    /// the command table (the dispatcher, the Lua bindings and the diff
+    /// baseline live in the caller's scope) and rebuilds the menu sources.
+    Reloaded,
     /// The session exits here; the caller returns `Ok(())`.
     Exit,
 }
@@ -5893,6 +6006,43 @@ fn register_mcp_prompt_commands(
 /// the host table and the session skills — the single ritual both the boot
 /// assembly and the wiring landing consume (2026-10-01 review fix), so the
 /// two sites cannot drift apart over a profile filter or an entry shape.
+/// The command-table swap after a manual `/reload` (REQ-SHADOW-043-CLI):
+/// remove the custom entries, re-register fresh markdown plus the SAME Lua
+/// bindings through the ONE assembly registration path, and rebuild the
+/// menu sources. Returns the fresh fingerprint baseline.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the swap touches the loop's command-table state one-to-one (dispatcher, cwd, trust, lua bindings, skills, profile, model, menu sources, global dir); a bundle struct would just rename the same state"
+)]
+fn swap_command_table(
+    dispatcher: &mut shadow_commands::CommandDispatcher,
+    cwd: &std::path::Path,
+    trusted: bool,
+    lua_commands: &[shadow_lua::LuaCommandBinding],
+    skills: &[shadow_skills::Skill],
+    command_profile: shadow_protocol::StartupProfile,
+    model: &mut Model,
+    sources: &mut crate::completion::CompletionSources,
+    global_dir: Option<&std::path::Path>,
+) -> Vec<(String, u64)> {
+    dispatcher.remove_custom_commands();
+    // The same seam the startup wiring rides, with the global dir injected
+    // (the production callers resolve it from HOME; tests inject a fixture
+    // root — hermetic cores, the run.rs wiring discipline).
+    let (baseline, warnings) = crate::run::wire_custom_commands_with_global_dir(
+        dispatcher,
+        cwd,
+        trusted,
+        lua_commands,
+        global_dir,
+    );
+    for warning in &warnings {
+        model.warn_notice(format!("reload: {warning}"));
+    }
+    *sources = rebuild_completion_sources(dispatcher, command_profile, skills);
+    baseline
+}
+
 fn rebuild_completion_sources(
     dispatcher: &shadow_commands::CommandDispatcher,
     startup_profile: shadow_protocol::StartupProfile,
@@ -5958,6 +6108,8 @@ async fn submit_route(
     hinted_config_text: &mut Option<String>,
     no_approve: bool,
     project_trusted: bool,
+    lua_hooks: &[shadow_hooks::HookSpec],
+    commands_baseline: &mut Vec<(String, u64)>,
     runtime_mode: &shadow_tui::render::PermissionMode,
     reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
@@ -6329,6 +6481,15 @@ async fn submit_route(
                 shadow_commands::CommandResult::Output(text) => {
                     model.info_notice(text);
                 }
+                // REQ-SHADOW-043-CLI: a custom command's expansion drives a
+                // turn — the rendered body is the user message, the same
+                // submission path the skill-line and MCP prompt expansions
+                // ride (contracts 142/226/229). No activation event rides a
+                // command (that face belongs to skills, contract 217).
+                shadow_commands::CommandResult::Expansion(text) => {
+                    model.pending_expanded_submission = true;
+                    return RouteOutcome::Turn(text);
+                }
                 shadow_commands::CommandResult::Error(e) => {
                     model.apply(transient_error_event("command", &e.to_string()));
                 }
@@ -6379,6 +6540,20 @@ async fn submit_route(
                 render_filtered_dispatch(dispatcher, "reload", model).await;
                 return RouteOutcome::Handled;
             }
+            // The diff refuses the same names the swap would: stock
+            // built-ins (the scan single source) plus the live MCP prompt
+            // routes (only the dispatcher knows them) — an unregistrable
+            // file never becomes a phantom Added row.
+            let reserved_command_names: Vec<String> = dispatcher
+                .names()
+                .filter(|name| {
+                    matches!(
+                        dispatcher.get(name),
+                        Some(shadow_commands::Command::McpPrompt { .. })
+                    )
+                })
+                .map(str::to_owned)
+                .collect();
             let face = crate::reload::ReloadFace {
                 agent,
                 tool_context,
@@ -6397,6 +6572,10 @@ async fn submit_route(
                 project_trusted,
                 global_skills_dir: crate::completion::global_skills_dir(),
                 global_agents_dir: crate::run::global_agents_dir(),
+                global_commands_dir: crate::run::global_commands_dir(),
+                reserved_command_names,
+                lua_hooks: lua_hooks.to_vec(),
+                commands_baseline: commands_baseline.clone(),
                 auto: false,
             };
             let outcome = crate::reload::apply_session_reload(face).await;
@@ -6434,7 +6613,10 @@ async fn submit_route(
                 // for the next edit.
                 *hinted_config_text = None;
             }
-            return RouteOutcome::Handled;
+            // REQ-SHADOW-043-CLI: the command table swap belongs to the
+            // caller (it owns the mutable dispatcher, the Lua bindings and
+            // the diff baseline) — the variant carries the signal.
+            return RouteOutcome::Reloaded;
         }
         // Contract 230: the /cd apply face. Validation and the move run
         // inline (a stat and an in-process slot swap; the awaited hook fire
@@ -6499,6 +6681,22 @@ async fn submit_route(
                             )
                             .ok();
                             *hinted_config_text = None;
+                            // REQ-SHADOW-043-CLI: the command fingerprint
+                            // baseline re-roots with the same discovery-only
+                            // discipline — the next /reload diffs against the
+                            // NEW tree, never a mass phantom of the old one's
+                            // deletions. The table swap itself stays the
+                            // /reload domain (the notice below says so).
+                            let (payloads, command_warnings) =
+                                crate::run::scan_command_markdown_payloads(
+                                    crate::run::global_commands_dir().as_deref(),
+                                    &outcome.dir,
+                                    project_trusted,
+                                );
+                            for warning in command_warnings {
+                                model.warn_notice(warning);
+                            }
+                            *commands_baseline = crate::run::command_fingerprints(&payloads);
                         }
                         for line in outcome.notices {
                             model.info_notice(line);
@@ -6508,7 +6706,7 @@ async fn submit_route(
                         }
                         if !command_profile.is_minimal() {
                             model.info_notice(
-                                "run /reload to rescan skills, agents, permissions and hooks for the new directory"
+                                "run /reload to rescan skills, agents, permissions, hooks and commands for the new directory"
                                     .to_owned(),
                             );
                         }
@@ -9169,7 +9367,13 @@ async fn render_filtered_dispatch(
     model: &mut Model,
 ) {
     match dispatcher.dispatch(name, "").await {
-        shadow_commands::CommandResult::Output(text) => model.info_notice(text),
+        // The filtered route arms only ever hand BUILT-IN names back (the
+        // Minimal filter domain); a custom expansion would mean a custom
+        // command claimed a filtered host name, which the assembly's
+        // built-in protection forbids. The notice face covers both payload
+        // shapes without inventing a second route.
+        shadow_commands::CommandResult::Output(text)
+        | shadow_commands::CommandResult::Expansion(text) => model.info_notice(text),
         shadow_commands::CommandResult::Error(e) => {
             model.apply(transient_error_event("command", &e.to_string()));
         }
@@ -20721,8 +20925,9 @@ mod tests {
                     "the builtin stays reachable: {text}"
                 );
             }
-            shadow_commands::CommandResult::Error(e) => {
-                panic!("the dream builtin stays reachable: {e:?}")
+            other @ (shadow_commands::CommandResult::Error(_)
+            | shadow_commands::CommandResult::Expansion(_)) => {
+                panic!("the dream builtin stays reachable: {other:?}")
             }
         }
         match full.dispatch("remember", "").await {
@@ -20732,8 +20937,9 @@ mod tests {
                     "the builtin stays reachable: {text}"
                 );
             }
-            shadow_commands::CommandResult::Error(e) => {
-                panic!("the remember builtin stays reachable: {e:?}")
+            other @ (shadow_commands::CommandResult::Error(_)
+            | shadow_commands::CommandResult::Expansion(_)) => {
+                panic!("the remember builtin stays reachable: {other:?}")
             }
         }
         assert_eq!(route_submit("/mcp"), SubmitRoute::Mcp);
@@ -21247,6 +21453,8 @@ mod tests {
             &mut None,
             false,
             false,
+            &[],
+            &mut Vec::new(),
             &shadow_tui::render::PermissionMode::Ask,
             &mut None,
             &mut None,
@@ -21443,6 +21651,216 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>()
+    }
+    /// REQ-SHADOW-043-CLI: a custom command's expansion drives a turn — the
+    /// same Turn outcome the skill-line expansion produces. Returns the
+    /// outcome plus the model's `pending_expanded_submission` flag.
+    async fn submit_custom_command(
+        line: &str,
+        command_face: shadow_protocol::StartupProfile,
+    ) -> (super::RouteOutcome, bool) {
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut session_id: Option<String> = None;
+        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
+        let mut prompt = crate::editing::LineEdit::new();
+        let mut router = RouterState {
+            exit_pending: false,
+        };
+        let mut exec_counter = 0u64;
+        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut dispatcher = super::dispatcher_for_profile(command_face);
+        dispatcher.register(
+            "mynote",
+            shadow_commands::Command::Markdown {
+                body: "remember this: ${SHADOW_ARGUMENTS}".to_owned(),
+                description: String::new(),
+            },
+        );
+        // The production loop attaches the live cells after building the
+        // dispatcher (the expansion renders through them); without them
+        // the markdown arm keeps every form verbatim by contract.
+        let host = agent.tool_context();
+        dispatcher = dispatcher.with_render_cells(shadow_commands::RenderCells {
+            project_dir: host.cwd.shared(),
+            session_id: std::sync::Arc::clone(&host.session_id),
+            effort: std::sync::Arc::clone(&host.effort),
+        });
+        let sources = crate::completion::build_sources(&[], &[]);
+        let mut mcp_background = crate::run::McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+            agent_specs: Vec::new(),
+            t0_hub: None,
+        };
+        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+        let mcp_failed: Vec<String> = Vec::new();
+        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+        let mut rename_target: Option<String> = None;
+        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let mut branch = String::from("proj");
+        let outcome = super::submit_route(
+            line,
+            &mut agent,
+            &mut model,
+            &mut terminal,
+            &renderer,
+            None,
+            &mut session_id,
+            &mut runtime_effort,
+            &mut prompt,
+            &mut router,
+            &mut exec_counter,
+            &mut rx,
+            shutdown_rx,
+            &tool_context,
+            None,
+            None,
+            &dispatcher,
+            None,
+            command_face,
+            &sources,
+            &mut mcp_background,
+            &mcp_reports,
+            &mcp_failed,
+            &shadow_mcp::McpCapabilityFace::default(),
+            &mut resume_all,
+            &mut rename_target,
+            &mut rewind_checkpoints,
+            &mut Vec::new(),
+            &mut None,
+            &mut None,
+            &mut None,
+            false,
+            false,
+            &[],
+            &mut Vec::new(),
+            &shadow_tui::render::PermissionMode::Ask,
+            &mut None,
+            &mut None,
+            None,
+            &mut Vec::new(),
+            false,
+            &mut branch,
+        )
+        .await;
+        (outcome, model.pending_expanded_submission)
+    }
+
+    #[tokio::test]
+    async fn test_custom_command_expansion_drives_turn() {
+        // The expansion (never the command line) is the effective prompt —
+        // the arguments substituted — and the Expansion arm arms
+        // `pending_expanded_submission` so the turn head fires the
+        // expansion-face event, the same shape a skill line rides.
+        let (outcome, pending_expanded) = submit_custom_command(
+            "/mynote ship the release",
+            shadow_protocol::StartupProfile::Full,
+        )
+        .await;
+        assert!(
+            pending_expanded,
+            "the expansion arm arms the expansion-face event"
+        );
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert_eq!(
+                    text, "remember this: ship the release",
+                    "the expanded body is the user message"
+                );
+            }
+            other => panic!("the expansion drives a turn: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_reload_rescans_custom_commands() {
+        // REQ-SHADOW-043-CLI: `/reload` swaps the command table from a
+        // fresh scan — a deleted markdown command leaves the dispatcher, a
+        // newly added one registers, the returned fingerprint baseline
+        // tracks the NEW table (the next diff reads against it), and the
+        // stock built-ins survive every swap (the protected class is never
+        // touched by remove_custom_commands).
+        let global = tempfile::tempdir().expect("global commands fixture");
+        std::fs::write(
+            global.path().join("alpha.md"),
+            "---\ndescription: first\n---\nalpha body\n",
+        )
+        .expect("alpha writes");
+        let mut dispatcher = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let mut model = Model::new();
+        let mut sources = crate::completion::build_sources(&[], &[]);
+        // An untrusted project tier is skipped wholesale, so a nonexistent
+        // cwd keeps the fixture hermetic (the global tier only).
+        let cwd = std::path::Path::new("/nonexistent-shadow-project");
+        let baseline = super::swap_command_table(
+            &mut dispatcher,
+            cwd,
+            false,
+            &[],
+            &[],
+            shadow_protocol::StartupProfile::Full,
+            &mut model,
+            &mut sources,
+            Some(global.path()),
+        );
+        assert!(
+            dispatcher.get("alpha").is_some(),
+            "the startup scan registers alpha"
+        );
+        assert_eq!(
+            baseline
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha"],
+            "the baseline tracks the registered set"
+        );
+
+        std::fs::remove_file(global.path().join("alpha.md")).expect("alpha deletes");
+        std::fs::write(global.path().join("beta.md"), "beta body\n").expect("beta writes");
+        let baseline = super::swap_command_table(
+            &mut dispatcher,
+            cwd,
+            false,
+            &[],
+            &[],
+            shadow_protocol::StartupProfile::Full,
+            &mut model,
+            &mut sources,
+            Some(global.path()),
+        );
+        assert!(
+            dispatcher.get("alpha").is_none(),
+            "the deleted command leaves the table"
+        );
+        assert!(
+            dispatcher.get("beta").is_some(),
+            "the new command registers on the rescan"
+        );
+        assert_eq!(
+            baseline
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta"],
+            "the baseline advances to the new table"
+        );
+        assert!(
+            dispatcher.get("help").is_some(),
+            "built-ins are protected across swaps"
+        );
     }
 
     #[tokio::test]
@@ -22087,6 +22505,8 @@ mod tests {
             &mut hinted_config_text,
             false,
             true,
+            &[],
+            &mut Vec::new(),
             &shadow_tui::render::PermissionMode::Ask,
             &mut reload_signal_rx,
             &mut reload_watcher_stop,

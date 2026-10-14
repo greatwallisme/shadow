@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-audit"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-AUDIT, REQ-SHADOW-041-AUDIT]
+satisfies: [REQ-SHADOW-016-AUDIT, REQ-SHADOW-041-AUDIT, REQ-SHADOW-043-AUDIT]
 ---
 
 ## 意图
@@ -80,3 +80,22 @@ satisfies: [REQ-SHADOW-016-AUDIT, REQ-SHADOW-041-AUDIT]
   假设 会话 JSONL 含 blocking 与非 blocking 两条 HookRewake 事件且 output 含敏感键
   当 投影为审计记录
   Then 两事件各得一条记录、output 已脱敏且往返成立
+
+<!-- 来源: REQ-SHADOW-043-AUDIT（Lua hook 执行的审计投影族面） -->
+### Rule: lua-hook-audit-family — lua kind 投影族
+
+场景: lua kind 投影入 hook 族
+  测试:
+    过滤: test_audit_hooks_lua_kind_projected
+    层级: 单元
+  假设 一条 hook 执行记录 kind 为 `lua`
+  当 投影
+  Then 落 hook 族且字段面与 command kind 同规则（输出：投影记录）
+
+场景: 族表行为见证收录 lua
+  测试:
+    过滤: test_audit_hook_families_witness_lua_kind
+    层级: 单元
+  假设 族表行为见证全集
+  当 对账
+  Then 见证含 `lua` 形态条目（输出：族表清单）

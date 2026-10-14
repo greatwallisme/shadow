@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-hooks"
 tags: [capability]
-satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS, REQ-SHADOW-041-HOOKS, REQ-SHADOW-042-HOOKS]
+satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035, REQ-SHADOW-040-HOOKS, REQ-SHADOW-041-HOOKS, REQ-SHADOW-042-HOOKS, REQ-SHADOW-043-HOOKS]
 ---
 
 ## 意图
@@ -1322,3 +1322,39 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   假设 CwdChanged 事件携带 old/new cwd
   当 hook spawn
   那么 SHADOW_EVENT/SHADOW_OLD_CWD/SHADOW_NEW_CWD 镜像值与既有契约逐字一致
+
+<!-- 来源: REQ-SHADOW-043-HOOKS（Lua hook 第五命令变体与执行臂） -->
+### Rule: lua-hook-variant — Lua 第五命令变体
+
+场景: Lua 变体执行与决策解析同构（critical）
+  标签: critical
+  测试:
+    过滤: test_lua_hook_command_runs_callable_with_decision_parity
+    层级: 单元
+  假设 一个 `Lua` 变体 hook 的 callable 产出退出码 2 与 block JSON
+  当 runner 派发
+  Then 决策为 Block 且理由与 `command` 形态同规则（输出：决策与理由）
+
+场景: 执行记录 kind 标签为 lua
+  测试:
+    过滤: test_lua_hook_execution_kind_label
+    层级: 单元
+  假设 一个 `Lua` 变体 hook 执行完成
+  当 读执行记录
+  Then kind 标签为小写 `lua`（输出：kind 字符串）
+
+场景: 非同步模式响亮失败
+  测试:
+    过滤: test_lua_hook_non_sync_mode_fails_loudly
+    层级: 单元
+  假设 一个 `Lua` 变体 hook 配置为后台模式
+  当 runner 派发
+  Then 产出失败记录且消息点名仅同步模式、callable 未被调用（输出：失败消息）
+
+场景: callable 失败投影失败记录
+  测试:
+    过滤: test_lua_hook_callable_failure_record
+    层级: 单元
+  假设 callable 返回失败
+  当 runner 派发
+  Then 执行记录为失败且沿用失败策略语义（输出：记录状态）

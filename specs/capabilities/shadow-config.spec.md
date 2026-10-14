@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG]
 ---
 
 ## 意图
@@ -544,15 +544,6 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   当 提交 /reload
   那么 重载后触发的生命周期事件按新 hooks 配置派发
 
-场景: Command 类保留为原语面（2026-10-01 取证修订）
-  测试:
-    过滤: test_command_kind_reserved_as_primitive
-    层级: 单元
-  假设 reload 原语层
-  当 一条 Command 类变更进入 ReloadReport
-  那么 其分类为 HotReload 且摘要行可载
-    并且 本轮不接线文件重扫（见排除范围）
-
 场景: /reload 零变更出零摘要
   测试:
     过滤: test_reload_no_changes_reports_zero
@@ -939,3 +930,33 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 安全键白名单守卫跑扫描
   当 扫描含 session_env 键
   那么 无告警（键已登记）
+
+<!-- 来源: REQ-SHADOW-043-CONFIG（ReloadKind::Command 转 live 与命令重扫报告面）；
+     2026-10-14 批6-#2：原「Command 类保留为原语面（2026-10-01 取证修订）」场景随转 live
+     退役（其 selector test_command_kind_reserved_as_primitive 已退役），HotReload 分类与
+     摘要行断言由本 Rule「汇总面列出 commands 行」「命令变更作用域分类」两场景承继 -->
+### Rule: command-reload-live — 命令重扫 live
+
+场景: 命令重扫指纹 diff 产变更行
+  测试:
+    过滤: test_command_kind_rescan_reports_changes
+    层级: 单元
+  假设 新旧两份命令目录指纹分别含新增与删除条目
+  当 计算 diff
+  Then 变更行 kind 为 Command 且操作分别为 Added / Deleted（输出：变更行集合）
+
+场景: 汇总面列出 commands 行
+  测试:
+    过滤: test_reload_summary_lists_commands
+    层级: 单元
+  假设 变更集合含 Command 类变更
+  当 渲染汇总
+  Then 汇总含 commands 行且计数正确（输出：汇总文本）
+
+场景: 命令变更作用域分类
+  测试:
+    过滤: test_command_changes_classify_scope
+    层级: 单元
+  假设 一条 Command 类变更
+  当 分类作用域
+  Then 作用域语义与相邻 kind 一致且可被宿主换表消费（输出：作用域枚举）

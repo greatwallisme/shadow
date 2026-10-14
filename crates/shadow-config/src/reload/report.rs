@@ -312,6 +312,27 @@ pub fn reload_agents(
     Ok((new_entries, ReloadReport { changes }))
 }
 
+/// Diffs the custom-command directory state into a Command-class report
+/// (REQ-SHADOW-043-CONFIG): the Command kind is a LIVE rescan scope — an
+/// added, removed or edited command file reports through the same change
+/// rows the skills and agents classes use. Candidates arrive as
+/// `(name, fingerprint-input)` pairs; the CLI builds the fingerprint input
+/// as `description|body` so an edit to either half is detected. Never
+/// fails: the file scan already happened at the caller, and an unreadable
+/// file never became a candidate.
+#[must_use]
+pub fn reload_commands(
+    old: &[(String, u64)],
+    candidates: &[(String, String)],
+) -> (Vec<(String, u64)>, ReloadReport) {
+    let new_entries: Vec<(String, u64)> = candidates
+        .iter()
+        .map(|(name, content)| (name.clone(), fingerprint(content.as_bytes())))
+        .collect();
+    let changes = compute_changes(ReloadKind::Command, old, &new_entries);
+    (new_entries, ReloadReport { changes })
+}
+
 /// Classifies a dotted `shadow.toml` key into its reload kind (contract
 /// 228): keys under `permissions.` are permission keys (the Immediate
 /// scope); everything else is a settings key whose scope `classify_scope`
