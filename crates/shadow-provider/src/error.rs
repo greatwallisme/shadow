@@ -17,6 +17,15 @@ pub enum ProviderError {
     /// A non-retryable upstream HTTP error.
     #[error("upstream error (HTTP {status}): {message}")]
     Upstream { status: u16, message: String },
+    /// The endpoint rejected one of the optional params shadow injects into
+    /// the request body (HTTP 400 with the parameter named in the error
+    /// text). The adapter has already recorded the (endpoint, model)
+    /// capability and stripped the param from the wire shape — the caller
+    /// retries the SAME request immediately, without spending the retry
+    /// budget or the circuit breaker (a one-shot self-correction, not a
+    /// capacity failure).
+    #[error("endpoint rejected optional param {param} (HTTP 400)")]
+    ParamRejected { param: String },
     /// The upstream rejected the request as prompt-too-long (HTTP 400 with a
     /// provider-specific message shape, contract 004 修订 2026-09-02):
     /// `used` / `limit` are parsed from the error body when the vendor shape

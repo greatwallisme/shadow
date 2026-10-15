@@ -296,6 +296,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // turn boundary (wake / persist), and it must never re-enter hook
         // dispatch — a completion record dispatching hooks would recurse.
         | EventKind::HookRewake { .. }
+        // A provider-adaptation record (2026-10-15 zero-config endpoint
+        // tolerance) is an OUTCOME of the dispatch layer's own
+        // self-correction — not a lifecycle boundary, never a face that
+        // dispatches hooks.
+        | EventKind::ProviderAdapted { .. }
         // Subagent observability records (contract 187) are summary/warning
         // bookkeeping, not lifecycle boundaries: the subagent_start /
         // subagent_stop faces already cover the delegation lifecycle.

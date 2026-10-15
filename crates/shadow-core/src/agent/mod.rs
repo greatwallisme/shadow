@@ -57,6 +57,35 @@ pub fn session_clock() -> Arc<dyn Clock> {
     Arc::new(SystemClock)
 }
 
+/// Retries a provider stream past parameter-adaptation discoveries
+/// (zero-config endpoint tolerance, 2026-10-15): the openai adapter has
+/// already recorded the (endpoint, model) capability when it surfaces the
+/// typed discovery, so the NEXT `stream_chat` call builds its request body
+/// without the rejected param. Every discovery fires `on_adapted` exactly
+/// once — the turn path emits the operator-facing `provider_adapted`
+/// record, the internal summary/title paths pass a no-op. Corrections are
+/// bounded by the optional-param count (two): a further discovery means a
+/// diverging endpoint and surfaces as-is. The retry itself spends NO
+/// retry budget and NO backoff — it is a one-shot wire-shape
+/// self-correction, not a capacity failure.
+pub(super) async fn stream_with_param_tolerance(
+    provider: &Arc<dyn Provider>,
+    request: &ChatRequest,
+    mut on_adapted: impl FnMut(&str),
+) -> Result<shadow_provider::Streaming, ProviderError> {
+    let mut corrections = 0u32;
+    loop {
+        match provider.stream_chat(request.clone()).await {
+            Ok(stream) => return Ok(stream),
+            Err(ProviderError::ParamRejected { param }) if corrections < 2 => {
+                corrections += 1;
+                on_adapted(&param);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The system clock.
 #[derive(Debug, Default)]
 pub struct SystemClock;
@@ -2286,6 +2315,254 @@ mod tests {
             loop_.usage_anchor.is_none(),
             "the repair drops the stale anchor"
         );
+    }
+
+    #[tokio::test]
+    async fn test_alternation_head_shift_counts_only_fillers_below_head() {
+        // Production 400 root cause (2026-10-15, BytePlus session): the
+        // repair used to shift the recorded head boundary by the WHOLE-STORE
+        // net growth, so fillers inserted ABOVE the boundary dragged the
+        // head into appended territory and the next micro-compaction sliced
+        // a tool run mid-results (a dangling tool_calls announcer → sticky
+        // provider 400). The shift must count ONLY fillers that land below
+        // the recorded boundary.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]);
+        loop_.messages = crate::context::MessageStore::new();
+        for text in ["u1", "a1", "u2", "u3", "u4", "u5"] {
+            let role = if text.starts_with('u') {
+                "user"
+            } else {
+                "assistant"
+            };
+            loop_
+                .messages
+                .push(shadow_provider::ChatMessage::text(role, text));
+        }
+        loop_.messages.mark_prefix_sent(6);
+        loop_.rebuild_head_len = Some(3); // head block = [u1 a1 u2]
+        loop_.ensure_role_alternation();
+        // Fillers: after u2 (original index 2 < head 3 → counts), after u3
+        // and u4 (indexes 3, 4 ≥ head → must NOT count). The old whole-store
+        // arithmetic shifted by 3; the correct shift is exactly 1.
+        assert_eq!(
+            loop_.rebuild_head_len,
+            Some(4),
+            "head shifts ONLY by the below-boundary filler: {:?}",
+            loop_.rebuild_head_len
+        );
+        let head = loop_.rebuild_head_len.expect("head recorded");
+        let roles: Vec<&str> = loop_.messages.get()[..head]
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "user", "assistant"],
+            "head block = the original head content plus the one interleaved filler: {roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_round_records_head_segment_not_full_output() {
+        // Production 400 root cause (2026-10-15): apply_compaction_outcome
+        // used to record the WHOLE micro output (head block + tail window)
+        // as the head-protected length — a length with no head semantics
+        // that the alternation shift then dragged into appended territory.
+        // The recorded boundary must be the outcome's head SEGMENT, so the
+        // next round's `store[..head]` still means the same protected block.
+        let (cwd, _guard) = temp_cwd();
+        let compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
+            1,
+            crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        ));
+        let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        loop_.messages = crate::context::MessageStore::new();
+        for text in ["h1", "h2", "h3", "m1", "m2", "t1", "t2"] {
+            loop_
+                .messages
+                .push(shadow_provider::ChatMessage::text("user", text));
+        }
+        loop_.messages.mark_prefix_sent(7);
+        loop_.rebuild_head_len = Some(3);
+        loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
+        let mut events = Vec::new();
+        loop_.compact_for_turn(&mut events).await;
+        let contents: Vec<String> = loop_
+            .messages
+            .get()
+            .iter()
+            .filter_map(|m| m.content.clone())
+            .collect();
+        assert_eq!(
+            contents,
+            ["h1", "h2", "h3", "t1", "t2"],
+            "micro round kept the head block + the tail window: {contents:?}"
+        );
+        assert_eq!(
+            loop_.rebuild_head_len,
+            Some(3),
+            "the recorded boundary is the head SEGMENT, not the whole output: {:?}",
+            loop_.rebuild_head_len
+        );
+    }
+
+    /// Builds a multi-call announcer's `tool_calls` array (read, `{}` args).
+    fn exchange_calls(ids: &[&str]) -> Vec<shadow_provider::ToolCall> {
+        ids.iter()
+            .map(|id| shadow_provider::ToolCall {
+                id: (*id).to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            })
+            .collect()
+    }
+
+    /// Appends one exchange: a prompt, a multi-call announcer, one result
+    /// per call.
+    fn append_exchange(loop_: &mut AgentLoop, prompt: &str, ids: &[&str]) {
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", prompt));
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::assistant_tool_calls(
+                None,
+                exchange_calls(ids),
+            ));
+        for id in ids {
+            loop_
+                .messages
+                .push(shadow_provider::ChatMessage::tool_result(*id, "body"));
+        }
+    }
+
+    /// Appends an injected-reminder cluster: back-to-back user messages —
+    /// the drain shape that arms the alternation repair.
+    fn append_notice_cluster(loop_: &mut AgentLoop, first: &str, second: &str) {
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", first));
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", second));
+    }
+
+    /// Asserts every announcer's full call-id set is answered by the tool
+    /// messages immediately following it.
+    fn assert_every_announcer_answered(loop_: &AgentLoop) {
+        let messages = loop_.messages.get();
+        let mut index = 0usize;
+        while index < messages.len() {
+            let Some(calls) = messages[index]
+                .tool_calls
+                .as_ref()
+                .filter(|_| messages[index].role == "assistant")
+            else {
+                index += 1;
+                continue;
+            };
+            let mut cursor = index + 1;
+            let mut answered: Vec<&str> = Vec::new();
+            while cursor < messages.len() && messages[cursor].role == "tool" {
+                if let Some(id) = messages[cursor].tool_call_id.as_deref() {
+                    answered.push(id);
+                }
+                cursor += 1;
+            }
+            for call in calls {
+                assert!(
+                    answered.contains(&call.id.as_str()),
+                    "dangling call id {} after repair + micro rounds: store = {messages:?}",
+                    call.id
+                );
+            }
+            index = cursor;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
+        // End-to-end chain guard for the 2026-10-15 production 400 family
+        // (BytePlus session): a resumed store whose head block protects a
+        // multi-call tool run, appended turns carrying injected-reminder
+        // user clusters (the drain shape) and multi-call exchanges, driven
+        // through repeated alternation repairs and idle micro rounds. Each
+        // individual defect has its own pinned red test (the whole-store
+        // head shift, the full-output head record, the seam snap); this
+        // chain guards the COMBINATION: after every repair and every round
+        // the wire shape stays well-formed and the head boundary keeps its
+        // segment semantics.
+        let (cwd, _guard) = temp_cwd();
+        let compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
+            1,
+            crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        ));
+        let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        // Seeded resume state: the head block protects a complete 4-call run.
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::assistant_tool_calls(
+                None,
+                exchange_calls(&["call-a", "call-b", "call-c", "call-d"]),
+            ));
+        for id in ["call-a", "call-b", "call-c", "call-d"] {
+            loop_
+                .messages
+                .push(shadow_provider::ChatMessage::tool_result(id, "body"));
+        }
+        loop_.messages.mark_prefix_sent(5);
+        loop_.rebuild_head_len = Some(5);
+
+        let mut events = Vec::new();
+        for turn in 0..2 {
+            let label = ["one", "two"][turn];
+            append_exchange(
+                &mut loop_,
+                &format!("turn {label}"),
+                if turn == 0 {
+                    &["call-e", "call-f"]
+                } else {
+                    &["call-g"]
+                },
+            );
+            append_notice_cluster(
+                &mut loop_,
+                &format!("[injected] notice {}a", turn + 1),
+                &format!("[injected] notice {}b", turn + 1),
+            );
+            loop_.messages.mark_prefix_sent(loop_.messages.get().len());
+            loop_.ensure_role_alternation();
+            let before = loop_.messages.get().len();
+            loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
+            loop_.compact_for_turn(&mut events).await;
+            let after = loop_.messages.get().len();
+            assert!(
+                after < before,
+                "round {} culled the stale middle: {before} -> {after}",
+                turn + 1
+            );
+        }
+        // The head boundary keeps its segment semantics across the whole
+        // chain: it still names the preserved head block, never the whole
+        // store, and never a position inside an appended tool run.
+        let head = loop_.rebuild_head_len.expect("head recorded after round 2");
+        assert!(
+            head < loop_.messages.get().len(),
+            "the boundary protects a prefix, not the whole store: {head}"
+        );
+        assert_every_announcer_answered(&loop_);
     }
 
     #[tokio::test]
@@ -13669,7 +13946,7 @@ mod tests {
         // workspace_dirs_changed kind at v28 / contract 232, and the
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 30);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 31);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -13843,7 +14120,7 @@ mod tests {
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 30);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 31);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

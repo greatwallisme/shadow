@@ -749,6 +749,16 @@ impl AgentLoop {
         };
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
+        // Head-shift accounting counts ONLY fillers that land below the
+        // recorded boundary. The former whole-store net growth
+        // (`rebuilt.len() - original.len()`) let fillers inserted ABOVE the
+        // boundary drag `rebuild_head_len` into appended territory, and the
+        // next micro-compaction then sliced a tool run mid-results at the
+        // head seam — a dangling tool_calls announcer, a sticky provider 400
+        // (production 2026-10-15, BytePlus session). Culls never move the
+        // boundary: they only remove members at or beyond the sent edge,
+        // which is never below the head.
+        let mut head_shift = 0usize;
         let mut index = 0usize;
         while index < original.len() {
             let is_same_role_pair = index + 1 < original.len()
@@ -772,6 +782,9 @@ impl AgentLoop {
                 rebuilt.push(ChatMessage::text("assistant", Self::ALTERNATION_GAP_FILLER));
                 if index < sent {
                     new_sent += 1;
+                }
+                if prior_head.is_some_and(|head| index < head) {
+                    head_shift += 1;
                 }
                 index += 1;
                 continue;
@@ -816,7 +829,6 @@ impl AgentLoop {
             self.collapse_store.remap_after_rebuild(&orig_to_new);
         }
         self.messages = MessageStore::new();
-        let head_shift = rebuilt.len().saturating_sub(original.len());
         for message in rebuilt {
             self.messages.push(message);
         }
@@ -830,8 +842,8 @@ impl AgentLoop {
         // compaction rebuild points).
         self.usage_anchor = None;
         self.anchor_savings_baseline = 0;
-        // Insertions moved the rebuild boundary: shift the recorded length by
-        // the net growth (the repair only inserts, never removes).
+        // Insertions below the recorded boundary moved it: shift by exactly
+        // the below-boundary filler count (see the accounting note above).
         if let Some(head) = prior_head {
             self.rebuild_head_len = Some(head + head_shift);
         }
@@ -1205,13 +1217,40 @@ impl AgentLoop {
         // operator's Esc read as dead. The race makes the interrupt land
         // while the connection attempt is still in flight.
         let cancel_flag = self.cancel.flag();
+        // Zero-config endpoint tolerance (2026-10-15): a strict gateway's
+        // param-rejection discovery is retried immediately inside the helper
+        // (no retry budget spent); every discovery is COLLECTED here and the
+        // operator-facing `provider_adapted` record emits below, before the
+        // regenerated stream's first delta reaches the timeline.
+        let mut adapted: Vec<(String, String)> = Vec::new();
         let mut stream = Box::pin(tokio::select! {
             biased;
             () = wait_cancelled(Arc::clone(&cancel_flag)) => {
                 return Err(LoopError::Cancelled);
             }
-            stream = self.provider.stream_chat(request) => stream?,
+            stream = super::stream_with_param_tolerance(&self.provider, &request, |param| {
+                adapted.push((param.to_owned(), request.model.clone()));
+            }) => match stream {
+                Ok(stream) => stream,
+                Err(error) => return Err(error.into()),
+            },
         });
+        for (param, model) in &adapted {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ProviderAdapted {
+                        param: param.clone(),
+                        model: model.clone(),
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+        }
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();

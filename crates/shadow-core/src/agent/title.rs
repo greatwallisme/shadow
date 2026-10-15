@@ -82,10 +82,12 @@ pub async fn generate_session_title(
         // conversation's cache namespace.
         skip_cache_write: true,
     };
-    let mut streaming = provider.stream_chat(request).await.map_err(|e| match e {
-        ProviderError::Upstream { status, message } => format!("provider {status}: {message}"),
-        other => other.to_string(),
-    })?;
+    let mut streaming = super::stream_with_param_tolerance(&provider, &request, |_| {})
+        .await
+        .map_err(|e| match e {
+            ProviderError::Upstream { status, message } => format!("provider {status}: {message}"),
+            other => other.to_string(),
+        })?;
     let mut raw = String::new();
     while let Some(chunk) = streaming.as_mut().next().await {
         match chunk {

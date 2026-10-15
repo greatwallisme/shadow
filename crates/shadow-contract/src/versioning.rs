@@ -726,6 +726,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v30 migration registers");
+    // 2026-10-15 zero-config endpoint tolerance: the `provider_adapted`
+    // event kind joins the vocabulary — the record a strict gateway's
+    // param-rejection discovery leaves behind (which (endpoint, model) pair
+    // rejected which injected optional param, when shadow stripped it and
+    // re-sent). NEW vocabulary on EVENT lines only, header identity, no
+    // data migration (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 31,
+            surface: Surface::Session,
+            description: "provider adaptation: provider_adapted kind".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v31 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

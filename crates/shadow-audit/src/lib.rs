@@ -365,6 +365,13 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
                 sanitize_text(outcome)
             )
         }
+        EventKind::ProviderAdapted { param, model } => {
+            // 2026-10-15 zero-config endpoint tolerance: the auditable fact
+            // is WHICH injected optional param the endpoint-model pair
+            // rejected and when shadow adapted. Both fields are identifier
+            // data — nothing to sanitize.
+            format!("provider_adapted {param} stripped for model {model}")
+        }
         EventKind::Error { kind, message } => {
             // AU-2 (2026-10-05 review of this batch): the Error family IS
             // audit-admitted (`is_audit_event`) but had no summary arm —

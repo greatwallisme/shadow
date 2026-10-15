@@ -264,7 +264,7 @@ pub use uri::{file_path, file_url};
 /// chain (header identity), so an older reader refuses a v30 file as
 /// version-too-new — a classified rejection, never a mid-stream deserialize
 /// failure.
-pub const CURRENT_SESSION_VERSION: u32 = 30;
+pub const CURRENT_SESSION_VERSION: u32 = 31;
 
 /// The wire version that introduced the workspace-dirs snapshot kind
 /// (contract 232): `workspace_dirs_changed`. NEW vocabulary, not an

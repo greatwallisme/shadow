@@ -3,10 +3,11 @@
 //! Talks the OpenAI Chat Completions streaming API (`/chat/completions`); the
 //! vendor `responses` transport is deliberately excluded (REQ-SHADOW-007).
 //! Cache is controlled explicitly via `prompt_cache_key` (clamped to 64
-//! characters) and `prompt_cache_retention` — the `24h` value is sent
-//! unconditionally (review 2026-09-25 PR-7: no model-capability gate exists,
-//! spec 021 revised to match); cache hits are read from
-//! `usage.prompt_tokens_details.cached_tokens`.
+//! characters) and `prompt_cache_retention` — sent to every endpoint the
+//! operator points shadow at, and dropped per (endpoint, model) pair the
+//! moment that pair rejects one by name (zero-config endpoint tolerance,
+//! 2026-10-15; the 09-25 PR-7 unconditional-send decision superseded);
+//! cache hits are read from `usage.prompt_tokens_details.cached_tokens`.
 //!
 //! Inference control maps shadow's Effort levels (`low`/`medium`/`high`/`max`),
 //! `fast` mode and `thinking` to the provider's reasoning parameters. These are
@@ -314,10 +315,19 @@ impl OpenAIProvider {
         }
         // Explicit cache control: exact full-auto cache prefix with a stable
         // key (clamped to 64 chars) and 24h retention, sent unconditionally
-        // (review 2026-09-25 PR-7: no model-capability gate exists; spec 021
-        // revised to match).
-        body["prompt_cache_key"] = json!(cache_key(&request.model));
-        body["prompt_cache_retention"] = json!("24h");
+        // (review 2026-09-25 PR-7) — UNLESS this (endpoint, model) pair has
+        // rejected the param by name: strict gateways (production 2026-10-15,
+        // BytePlus GLM) answer every such request with a 400, so the learned
+        // capability drops the param and the request bytes stay stable for
+        // the cache-prefix law. No configuration knob: the capability is
+        // discovered at runtime and remembered for the process lifetime.
+        let rejected = rejected_params(&self.config.base_url, &request.model);
+        if !rejected.contains("prompt_cache_key") {
+            body["prompt_cache_key"] = json!(cache_key(&request.model));
+        }
+        if !rejected.contains("prompt_cache_retention") {
+            body["prompt_cache_retention"] = json!("24h");
+        }
         // Reasoning control (session-latched; flipping it changes request bytes
         // so the cache-break diagnostics can attribute the flip). The default
         // level is omitted so endpoints without a `reasoning_effort` parameter
@@ -413,6 +423,24 @@ impl OpenAIProvider {
             }
             status => {
                 let message = response.text().await.unwrap_or_default();
+                // Zero-config endpoint tolerance: a 400 naming one of our
+                // injected optional params is a capability discovery, not a
+                // request defect. Record the (endpoint, model) capability
+                // and hand back the typed signal — the dispatch loop strips
+                // the param and retries immediately. The model key reads
+                // the SAME source build_body keys on: the request's model
+                // (the body's `model` field), never the config default —
+                // a per-request model override must learn and reuse the
+                // capability under ITS OWN name.
+                if status == 400
+                    && let Some(param) = named_rejected_param(&message, body)
+                {
+                    let request_model = body["model"].as_str().unwrap_or_default();
+                    record_rejected_param(&self.config.base_url, request_model, param);
+                    return Err(ProviderError::ParamRejected {
+                        param: param.to_owned(),
+                    });
+                }
                 Err(crate::reduce::reduce_upstream_error(status, &message))
             }
         }
@@ -486,6 +514,23 @@ impl Provider for OpenAIProvider {
                         );
                         return Ok(streaming);
                     }
+                    // Zero-config endpoint tolerance: the capability was just
+                    // recorded, so the NEXT stream_chat call builds its body
+                    // without the rejected param. The typed error hands the
+                    // discovery to the dispatch layer — it retries the same
+                    // request immediately (no retry budget spent) and emits
+                    // the operator-facing provider_adapted record.
+                    Err(ProviderError::ParamRejected { param }) => {
+                        crate::debug::report(&self.debug_sink, || {
+                            let message =
+                                format!("endpoint rejected optional param {param}; stripped");
+                            crate::debug::DebugTraceReport {
+                                category: "param_adapted",
+                                message,
+                            }
+                        });
+                        return Err(ProviderError::ParamRejected { param });
+                    }
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
@@ -533,6 +578,66 @@ pub fn cache_key(model: &str) -> String {
         Some((byte_index, _)) => key[..byte_index].to_owned(),
         None => key,
     }
+}
+
+/// The (endpoint, model) → rejected-param ledger's inner type.
+type ParamCapabilityLedger = std::sync::Mutex<
+    std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
+>;
+
+/// The optional cache params shadow injects into every `/chat/completions`
+/// body. The names double as the 400-body markers: they are highly specific
+/// tokens, so a rejection text containing one is unambiguous evidence the
+/// ENDPOINT rejected that param — a genuine request defect never mentions
+/// them.
+const OPTIONAL_CACHE_PARAMS: [&str; 2] = ["prompt_cache_retention", "prompt_cache_key"];
+
+/// The process-level (endpoint, model) → rejected-params ledger. Process
+/// level because the pair survives adapter re-instantiation: a model swap
+/// rebuilds the provider, and the learned capability must not be forgotten
+/// (every forgetting is another 400 round trip). The pair key keeps one
+/// model's rejection from stripping another model's params on the same
+/// gateway (production topology: the endpoint served deepseek fine and
+/// rejected glm), and isolates every test's random-port endpoint.
+fn capability_ledger() -> &'static ParamCapabilityLedger {
+    static LEDGER: std::sync::OnceLock<ParamCapabilityLedger> = std::sync::OnceLock::new();
+    LEDGER.get_or_init(std::sync::Mutex::default)
+}
+
+/// Reads the params the (endpoint, model) pair has rejected by name.
+fn rejected_params(endpoint: &str, model: &str) -> std::collections::BTreeSet<String> {
+    // Poisoned locks recover, never silently drop (the `PolicyGate`
+    // convention): the panic that poisoned it already recorded the fact.
+    let guard = match capability_ledger().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .get(&(endpoint.to_owned(), model.to_owned()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Records that the (endpoint, model) pair rejected `param` by name.
+fn record_rejected_param(endpoint: &str, model: &str, param: &str) {
+    let mut guard = match capability_ledger().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .entry((endpoint.to_owned(), model.to_owned()))
+        .or_default()
+        .insert(param.to_owned());
+}
+
+/// Returns the injected param the 400 error text names, when that param is
+/// actually present in the request body that was rejected. `None` for any
+/// other 400 — a genuine request defect surfaces as the plain upstream
+/// error and never triggers a strip-and-retry.
+fn named_rejected_param(message: &str, body: &Value) -> Option<&'static str> {
+    OPTIONAL_CACHE_PARAMS
+        .into_iter()
+        .find(|param| message.contains(param) && body.get(*param).is_some())
 }
 
 /// Projects the core messages onto the Chat Completions wire (contract 181).
@@ -646,6 +751,7 @@ mod tests {
 
     use super::{EffortLevel, OpenAIProvider, OpenAIProviderConfig, cache_key};
     use crate::credential::{CredentialResolver, Secret};
+    use crate::error::ProviderError;
     use crate::provider::{ChatMessage, ChatRequest, Provider, ProviderChunk};
 
     /// Reads a client request until the header terminator or EOF.
@@ -784,6 +890,36 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+        }
+    }
+
+    /// Drives one `stream_chat` call and asserts its outcome shape: either
+    /// it streams to completion (`expect_param = None`), or it surfaces the
+    /// typed `ParamRejected` discovery naming exactly `expect_param` — the
+    /// caller retries, the adapter has recorded the capability.
+    async fn drive_stream(
+        provider: &OpenAIProvider,
+        request: ChatRequest,
+        expect_param: Option<&str>,
+    ) {
+        match provider.stream_chat(request).await {
+            Ok(mut stream) => {
+                assert!(
+                    expect_param.is_none(),
+                    "expected a ParamRejected signal for {expect_param:?}"
+                );
+                while let Some(item) = stream.next().await {
+                    item.expect("chunk ok");
+                }
+            }
+            Err(ProviderError::ParamRejected { param }) => {
+                assert_eq!(
+                    Some(param.as_str()),
+                    expect_param,
+                    "the discovery names the rejected param"
+                );
+            }
+            Err(error) => panic!("unexpected provider error: {error}"),
         }
     }
 
@@ -1086,6 +1222,210 @@ mod tests {
             }
         }
         assert_eq!(text, "ok", "third attempt succeeds");
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_rejected_param_strips_retries_and_sticks() {
+        // Zero-config endpoint tolerance (production 2026-10-15, BytePlus
+        // GLM): a strict endpoint 400s on `prompt_cache_retention` with the
+        // parameter named in the error body. The adapter strips the named
+        // parameter and retries immediately (no backoff, no retry budget),
+        // and the capability sticks: later requests on the same
+        // endpoint-model pair never send it again, so the request bytes stay
+        // stable for the cache-prefix law.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            // Attempt 1: both cache params ride the body; the endpoint
+            // rejects retention by name.
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let first = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(
+                first.contains("\"prompt_cache_retention\""),
+                "the first request sends the retention param"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "{\"error\":{\"message\":\"[code=invalid_request_error] prompt_cache_retention is unsupported; omit it\",\"type\":\"invalid_request_error\"}}",
+            );
+            // Attempt 2 (the self-correction): retention gone, key kept.
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let second = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(
+                !second.contains("\"prompt_cache_retention\""),
+                "the retry strips the rejected param: {second}"
+            );
+            assert!(
+                second.contains("\"prompt_cache_key\""),
+                "the retry keeps the accepted param"
+            );
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                body,
+            );
+            // A later request never re-sends the stripped param.
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let third = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(
+                !third.contains("\"prompt_cache_retention\""),
+                "the capability sticks across requests: {third}"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                body,
+            );
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        drive_stream(&provider, mock_request(), Some("prompt_cache_retention")).await;
+        drive_stream(&provider, mock_request(), None).await;
+        // The third server segment: a later call on the same pair never
+        // re-sends the stripped param (the learned capability sticks).
+        drive_stream(&provider, mock_request(), None).await;
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_stripped_param_capability_is_model_scoped() {
+        // The capability key is the (endpoint, model) pair, not the endpoint
+        // alone: one model's rejection must not strip the parameter for a
+        // different model on the SAME endpoint (production topology — the
+        // gateway served deepseek fine and rejected glm).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            // Model A is rejected by name → strip → retry succeeds.
+            let (mut stream, _) = listener.accept().expect("accepts");
+            assert!(String::from_utf8_lossy(&read_request(&mut stream)).contains("model_a"));
+            respond(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "{\"error\":{\"message\":\"prompt_cache_key is unsupported\",\"type\":\"invalid_request_error\"}}",
+            );
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let retry = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(!retry.contains("\"prompt_cache_key\""), "stripped: {retry}");
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                body,
+            );
+            // Model B on the SAME endpoint keeps the param (fresh capability).
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let other = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(
+                other.contains("\"prompt_cache_key\""),
+                "a different model starts clean: {other}"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                body,
+            );
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let rejected = ChatRequest {
+            model: "model_a".to_owned(),
+            ..mock_request()
+        };
+        drive_stream(&provider, rejected, Some("prompt_cache_key")).await;
+        let retried = ChatRequest {
+            model: "model_a".to_owned(),
+            ..mock_request()
+        };
+        drive_stream(&provider, retried, None).await;
+        let other = ChatRequest {
+            model: "model_b".to_owned(),
+            ..mock_request()
+        };
+        drive_stream(&provider, other, None).await;
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_unnamed_400_stays_upstream_error() {
+        // A 400 whose body names NONE of our optional params is a genuine
+        // request defect: it must surface as the plain upstream error, never
+        // trigger a strip-and-retry (no blind parameter amputation).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let _ = read_request(&mut stream);
+            respond(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "{\"error\":{\"message\":\"messages is malformed\",\"type\":\"invalid_request_error\"}}",
+            );
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let error = match provider.stream_chat(mock_request()).await {
+            Ok(_) => panic!("genuine 400 must surface as an error"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("upstream error (HTTP 400)"),
+            "unnamed 400 stays an upstream error: {error}"
+        );
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_double_rejection_converges_without_loop() {
+        // A gateway that rejects BOTH optional params by name: the adapter
+        // strips one per rejection and retries immediately — after at most
+        // two corrections the request is bare and any further 400 surfaces
+        // as the plain upstream error (the loop is bounded by the param
+        // count, never spins).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let _ = read_request(&mut stream);
+            respond(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "{\"error\":{\"message\":\"prompt_cache_retention is unsupported\",\"type\":\"invalid_request_error\"}}",
+            );
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let second = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(!second.contains("\"prompt_cache_retention\""));
+            respond(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "{\"error\":{\"message\":\"prompt_cache_key is unsupported\",\"type\":\"invalid_request_error\"}}",
+            );
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let third = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
+            assert!(!third.contains("\"prompt_cache_key\""), "stripped: {third}");
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                body,
+            );
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        drive_stream(&provider, mock_request(), Some("prompt_cache_retention")).await;
+        drive_stream(&provider, mock_request(), Some("prompt_cache_key")).await;
+        drive_stream(&provider, mock_request(), None).await;
         handle.join().expect("server thread joins");
     }
 

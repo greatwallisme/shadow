@@ -193,6 +193,13 @@ pub struct CompactionOutcome {
     pub tokens_after: u64,
     /// The rebuilt message list (summary + preserved file state).
     pub messages: Vec<ChatMessage>,
+    /// The length of the output's head-protected prefix segment: the whole
+    /// output for a rebuild round ([file state] + summary + keeps ARE the
+    /// head), the preserved head block for a micro round (its tail window is
+    /// ordinary conversation, not head). The loop records exactly this as
+    /// `rebuild_head_len` — recording the full micro output used to leave
+    /// the boundary without head semantics (production 400, 2026-10-15).
+    pub head_len: usize,
     /// The preserved file state.
     pub file_state: FileState,
 }
@@ -522,6 +529,10 @@ impl Compactor {
         let head_end = rebuild_head_len
             .filter(|len| *len <= messages.len())
             .unwrap_or_else(|| rebuild_head_end(messages));
+        // The recorded boundary may have drifted (or may be arbitrary provenance
+        // from a resumed store): whatever its origin, a kept head that ends
+        // inside a tool run would leave unanswered call ids on the wire.
+        let head_end = snap_head_to_run_boundary(messages, head_end);
         let tail_start = tail_start(messages, head_end);
         if tail_start <= head_end {
             return None;
@@ -541,6 +552,7 @@ impl Compactor {
             strategy: CompactionStrategy::Micro,
             tokens_before,
             tokens_after,
+            head_len: head_end,
             messages: kept,
             // The micro round carries no file records of its own: the caller
             // keeps the loop's current state when the outcome is empty
@@ -1106,6 +1118,9 @@ impl Compactor {
             strategy,
             tokens_before,
             tokens_after,
+            // The whole rebuild output IS the head ([file state] + summary +
+            // keeps): the boundary covers every message of the output.
+            head_len: messages.len(),
             messages,
             file_state: file_state.clone(),
         }
@@ -1255,6 +1270,63 @@ fn tail_start(messages: &[ChatMessage], head_end: usize) -> usize {
         return head_end;
     }
     start
+}
+
+/// Snaps a head boundary back off a split tool run. A kept head may never
+/// end inside a run: an announcer whose results were culled — or a run whose
+/// results only partly fit under the boundary — leaves unanswered call ids
+/// on the wire, and the provider rejects the request with a 400 (production
+/// 2026-10-15: a drifted `rebuild_head_len` sliced a 4-call announcer after
+/// two of its results). The boundary moves BACK only — the head protects
+/// less, never invents coverage the culled middle no longer holds — and
+/// re-checks its new edge, because the run below may be split as well.
+fn snap_head_to_run_boundary(messages: &[ChatMessage], mut head: usize) -> usize {
+    let floor = system_end(messages);
+    loop {
+        if head > messages.len() {
+            head = messages.len();
+        }
+        if head <= floor {
+            return head;
+        }
+        let last = &messages[head - 1];
+        match last.role.as_str() {
+            "assistant" => {
+                if last.tool_calls.is_some() {
+                    // The head ends on an announcer: every one of its results
+                    // sits beyond the boundary — drop the announcer whole.
+                    head -= 1;
+                    continue;
+                }
+                return head;
+            }
+            // The head ends on a tool result: verify the run is complete
+            // inside the head block before accepting the boundary.
+            "tool" => {}
+            _ => return head,
+        }
+        let mut run_start = head - 1;
+        while run_start > floor && messages[run_start - 1].role == "tool" {
+            run_start -= 1;
+        }
+        let Some(announcer_idx) = run_start.checked_sub(1) else {
+            return head;
+        };
+        let Some(announcer) = messages.get(announcer_idx) else {
+            return head;
+        };
+        let Some(calls) = announcer.tool_calls.as_ref() else {
+            return head;
+        };
+        let answered: std::collections::BTreeSet<&str> = messages[run_start..head]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        if calls.iter().all(|call| answered.contains(call.id.as_str())) {
+            return head;
+        }
+        head = announcer_idx;
+    }
 }
 
 /// Estimates the token count of a string, weighted by character script

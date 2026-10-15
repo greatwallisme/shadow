@@ -501,6 +501,15 @@ pub enum EventKind {
     /// delta so render faces open a fresh block instead of appending into
     /// the stalled attempt's partial text.
     StreamRetried { attempt: u32, max_retries: u32 },
+    /// The endpoint rejected one of the optional params shadow injects into
+    /// the request body (HTTP 400 naming the parameter), the adapter
+    /// recorded the (endpoint, model) capability and stripped the param,
+    /// and the same request was re-sent without it. Recorded once per
+    /// discovery: later requests reuse the learned capability silently, so
+    /// this line marks the exact moment the wire shape stabilized without
+    /// the param. `param` is one of shadow's own optional cache params;
+    /// `model` is the request's model name.
+    ProviderAdapted { param: String, model: String },
     /// A lazily collected module-level instruction file entered the
     /// conversation as a tail `<system-reminder>` user message (contract
     /// 172). Recorded at injection so a resumed session can reconstruct the
@@ -1003,6 +1012,7 @@ impl EventKind {
             Self::SubagentStop { .. } => "subagent_stop",
             Self::Error { .. } => "error",
             Self::StreamRetried { .. } => "stream_retried",
+            Self::ProviderAdapted { .. } => "provider_adapted",
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
             Self::TodoReminderInjected { .. } => "todo_reminder_injected",
@@ -1193,6 +1203,17 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::StreamRetried { .. } => 21,
+            // A provider-adaptation record is v31 vocabulary (2026-10-15
+            // zero-config endpoint tolerance): the line appears only when a
+            // strict gateway rejected an injected optional param and shadow
+            // stripped it. (The EventRewrite real-event step, formerly
+            // pencilled for v31, rides the next number when it lands — the
+            // migration ledger requires strictly contiguous versions, so
+            // no number is ever skipped.) Writing into a pre-v31 header file OMITS
+            // the line (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::ProviderAdapted { .. } => 31,
             // A tool-start record is v22 vocabulary (contract 219): the
             // kind appears only when an orchestrated call actually began
             // running. Writing into a pre-v22 header file OMITS the line
@@ -1429,6 +1450,13 @@ impl EventKind {
                 // output tail is redacted at the export edge, never
                 // dropped here.
                 | Self::HookRewake { .. }
+                // A provider-adaptation record is the same class of
+                // operator-facing execution fact (2026-10-15 zero-config
+                // endpoint tolerance): which endpoint-model pair rejected
+                // which injected optional param, and when shadow adapted,
+                // is audit-relevant. Both fields are identifiers — nothing
+                // to redact at the export edge.
+                | Self::ProviderAdapted { .. }
                 // Hook-provided additional context is harness-injected
                 // conversation content the model actually receives: the same
                 // audit face as the lazy/todo/recall injection channel
@@ -3248,7 +3276,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 30);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 31);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
@@ -3521,7 +3549,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 30);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 31);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the

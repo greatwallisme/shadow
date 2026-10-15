@@ -399,6 +399,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "asyncrewake completion: hook_rewake kind",
             "header unchanged; event lines gain the additive hook_rewake kind",
         ),
+        // v30 -> v31 is NEW event vocabulary (2026-10-15 zero-config
+        // endpoint tolerance): the `provider_adapted` EVENT kind joins the
+        // vocabulary — the record a strict gateway's param-rejection
+        // discovery leaves behind (which (endpoint, model) pair rejected
+        // which injected optional param, when shadow stripped it and
+        // re-sent). The HEADER shape is unchanged, and older files never
+        // contain the kind — the step is an identity on the header.
+        step(
+            31,
+            "provider adaptation: provider_adapted kind",
+            "header unchanged; event lines gain the additive provider_adapted kind",
+        ),
     ]
 }
 

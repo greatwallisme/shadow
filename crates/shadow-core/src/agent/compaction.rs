@@ -917,7 +917,15 @@ impl AgentLoop {
             () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
                 return None;
             }
-            streamed = self.provider.stream_chat(request) => streamed.ok()?,
+            // Zero-config endpoint tolerance (2026-10-15): a staging
+            // summary request self-heals past a param discovery silently —
+            // no operator face, the adapted wire shape is the outcome.
+            streamed = super::stream_with_param_tolerance(&self.provider, &request, |_| {}) => {
+                match streamed {
+                    Ok(streaming) => streaming,
+                    Err(_) => return None,
+                }
+            }
         };
         let mut text = String::new();
         while let Some(chunk) = streaming.as_mut().next().await {
@@ -1317,19 +1325,25 @@ impl AgentLoop {
         // rebuilt. Restored bodies pass the canonical sanitize pipeline
         // inside `restore_messages` (contract 033); each message is an
         // ordinary user message of the rebuilt conversation.
+        let mut restored = 0usize;
         if outcome.strategy != crate::compaction::CompactionStrategy::Micro {
             let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
                 Arc::new(crate::compaction::restore::FsRestoreReader);
             for message in crate::compaction::restore::restore_messages(&self.file_state, &reader) {
                 self.messages.push(message);
+                restored += 1;
             }
         }
         self.publish_ctx_snapshot();
-        // Record the exact head-protected length (contract 173 review fix):
-        // the whole rebuild output IS the head ([file state] + summary +
-        // keeps) — later turns append beyond it and the micro-compaction
-        // boundary reads this instead of re-guessing it lexically.
-        let head_len = self.messages.get().len();
+        // Record the head boundary the outcome itself carries: the head
+        // SEGMENT of the output (contract 173 review fix). The whole output
+        // is the head only for rebuild rounds — a micro round's output is
+        // head block + tail window, and recording its full length used to
+        // strip the boundary of head semantics so the alternation shift
+        // could drag it into appended territory (production 400,
+        // 2026-10-15). Post-compact file restore messages extend the
+        // protected head the same rule as before.
+        let head_len = outcome.head_len + restored;
         // The rebuild REPLACES the conversation the anchor priced (contract
         // 181 revision): the shared finalization tail drops the anchor, the
         // request memo and the staged-span coordinates together. The memo

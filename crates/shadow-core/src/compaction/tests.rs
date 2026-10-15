@@ -609,6 +609,94 @@ async fn test_micro_compaction_keeps_trailing_tool_run() {
 }
 
 #[tokio::test]
+async fn test_micro_compaction_snaps_head_off_split_tool_run() {
+    // Production 400 (2026-10-15, BytePlus session): a drifted head boundary
+    // sliced a 4-call announcer mid-results at the head seam — the kept head
+    // carried two unanswered call ids and the provider rejected the request.
+    // Whatever drift produces a boundary, the reshape must snap it back
+    // before the announcer so a kept head NEVER ends inside a tool run.
+    let compactor = compactor();
+    let calls: Vec<shadow_provider::ToolCall> = ["call-1", "call-2", "call-3", "call-4"]
+        .iter()
+        .map(|id| shadow_provider::ToolCall {
+            id: (*id).to_owned(),
+            r#type: "function".to_owned(),
+            function: shadow_provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        })
+        .collect();
+    let messages = vec![
+        ChatMessage::text("system", "You are shadow."),
+        ChatMessage::assistant_tool_calls(None, calls), // idx1: the 4-call announcer
+        ChatMessage::tool_result("call-1", "r1"),       // idx2
+        ChatMessage::tool_result("call-2", "r2"),       // idx3: the drifted boundary lands here
+        ChatMessage::text("user", "mid"),               // idx4: culled middle
+        ChatMessage::text("assistant", "interim"),      // idx5: culled middle
+        ChatMessage::text("user", "latest"),            // idx6: tail window (len-2)
+        ChatMessage::text("assistant", "final"),        // idx7
+    ];
+    let stale = Some(Utc::now() - Duration::hours(2));
+    // Shape 1: the boundary lands INSIDE the run (announcer + 2 of 4
+    // results kept). The guard snaps the head back to the announcer's own
+    // index, dropping the split run whole from the head block.
+    let outcome = compactor
+        .micro_compact(&messages, stale, Some(4))
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    let split_run_kept = outcome
+        .messages
+        .iter()
+        .any(|m| m.role == "assistant" && m.tool_calls.is_some());
+    assert!(
+        !split_run_kept,
+        "the split announcer must leave the kept head whole: {:?}",
+        outcome.messages
+    );
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("latest")),
+        "the tail window survives: {:?}",
+        outcome.messages
+    );
+    // Shape 2: the boundary lands ON the announcer itself (all results
+    // culled) — the same drop-whole rule applies.
+    let outcome2 = compactor
+        .micro_compact(&messages, stale, Some(2))
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    let announcer_kept = outcome2
+        .messages
+        .iter()
+        .any(|m| m.role == "assistant" && m.tool_calls.is_some());
+    assert!(
+        !announcer_kept,
+        "an announcer whose results were culled must leave the head: {:?}",
+        outcome2.messages
+    );
+    // Both shapes keep the conversation well-formed for the wire.
+    for outcome in [&outcome, &outcome2] {
+        let mut saw_announce = false;
+        for message in &outcome.messages {
+            match message.role.as_str() {
+                "tool" => assert!(
+                    saw_announce,
+                    "orphaned tool result survived: {:?}",
+                    outcome.messages
+                ),
+                "assistant" if message.tool_calls.is_some() => saw_announce = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_compaction_failure_fallback() {
     // Session memory below the preservation minimum falls back to full
     // compaction without an error.

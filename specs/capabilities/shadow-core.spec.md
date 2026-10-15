@@ -861,6 +861,22 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   当 处理
   那么 回退全量压缩且无异常中断
 
+场景: 微压缩产物只记头段为重建边界
+  测试:
+    过滤: test_micro_round_records_head_segment_not_full_output
+    层级: 单元
+  假设 微压缩产物为头块加尾窗
+  当 应用压缩结果
+  那么 重建头边界记录头段长度而非整个产物（尾窗不是头保护语义）
+
+场景: 头接缝劈开工具组时回退边界
+  测试:
+    过滤: test_micro_compaction_snaps_head_off_split_tool_run
+    层级: 单元
+  假设 头边界落点多call announcer 与其结果之间（任何来源的漂移）
+  当 组装保留区
+  那么 边界回退到 announcer 之前整组剔除，kept 头块绝不以不完整工具组结尾
+
 <!-- 来源: shadow-035-m1r3-permission-security -->
 ### Rule: git-pattern-anchoring — git 白名单锚定
 
@@ -2487,6 +2503,22 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
     层级: 集成
   当 时间基微压缩在工具交换边界触发
   那么 不产生孤儿 tool_result（027 既有守卫在生产驱动下同样成立）
+
+场景: 角色修复只按头下插入平移重建边界
+  测试:
+    过滤: test_alternation_head_shift_counts_only_fillers_below_head
+    层级: 单元
+  假设 头界之上有 `[user, user]` 相邻对被插 filler 修复
+  当 修复应用
+  那么 重建头边界只按头边界之下的插入数平移（全店净增计账已废除）
+
+场景: 修复与微压缩多轮组合后 wire 良构
+  测试:
+    过滤: test_alternation_filler_drift_never_dangles_across_micro_rounds
+    层级: 单元
+  假设 头块保护多call工具组且追加轮含注入提醒 user 簇
+  当 反复角色修复与两轮空闲微压缩
+  那么 每个 announcer 的全部 call id 均被紧随 tool 消息应答且头边界保持头段语义
 
 <!-- 来源: shadow-102-m3-compaction-production-trigger -->
 ### Rule: ordering-and-reuse — 驱动顺序与装配单点

@@ -169,9 +169,40 @@ Provider 适配（DeepSeek/OpenAI/Anthropic）的长寿命行为真相库（M2 �
   测试:
     过滤: test_prompt_cache_key_routing
     层级: 单元
-  假设 任一模型与端点（`prompt_cache_retention` 无条件发送，无能力位门控）
+  假设 宽容端点（未拒绝过注入参数）
   当 发起请求
   那么 请求携带 `prompt_cache_key`（clamp 到 64 字符）与 `prompt_cache_retention: "24h"`，且前缀为精确全自动缓存（最小可缓存 `1024` tok）
+
+场景: 严格端点参数拒绝自适应剥离
+  测试:
+    过滤: test_openai_rejected_param_strips_retries_and_sticks
+    层级: 单元
+  假设 端点以 400 拒绝且错误体点名注入的可选参数
+  当 适配器识别点名
+  那么 记录（端点，模型）能力并上抛类型化信号；重试请求不含被拒参数且保留其余参数
+
+场景: 参数能力按端点与模型二元组隔离
+  测试:
+    过滤: test_openai_stripped_param_capability_is_model_scoped
+    层级: 单元
+  假设 模型 A 在某端点被点名拒绝
+  当 同端点的模型 B 发起请求
+  那么 模型 B 仍携带全部注入参数（能力不跨模型连坐）
+
+场景: 双参数连续拒绝有界收敛
+  测试:
+    过滤: test_openai_double_rejection_converges_without_loop
+    层级: 单元
+  当 两个可选参数先后被点名拒绝
+  那么 每次发现剥离一个参数，至多两次修正后请求为裸形且成功（循环受参数数约束）
+
+场景: 非点名 400 不触发剥离
+  测试:
+    过滤: test_openai_unnamed_400_stays_upstream_error
+    层级: 单元
+  假设 400 错误体未点名任何注入参数
+  当 适配器处理
+  那么 按普通上游错误上浮，绝不盲剥参数重试
 
 场景: usage 度量映射
   测试:

@@ -3804,6 +3804,20 @@ impl Model {
                     "Transient stream failure — reconnecting (attempt {attempt}/{max_retries})"
                 )));
             }
+            // Zero-config endpoint tolerance (2026-10-15): the strict
+            // gateway rejected an injected optional param by name and the
+            // dispatch layer stripped it and re-sent. Fires once per
+            // discovery — later requests reuse the learned capability
+            // silently, so this line marks the wire shape stabilizing
+            // without the param.
+            EventKind::ProviderAdapted {
+                ref param,
+                ref model,
+            } => {
+                self.push_notice(Notice::info(format!(
+                    "Endpoint does not support {param} (model {model}) — disabled automatically and retried"
+                )));
+            }
             EventKind::LazyInstructionInjected { ref path, .. }
             | EventKind::LazyInstructionSkipped { ref path, .. } => {
                 self.apply_lazy_instruction_notice(&event.kind, path);
@@ -11619,6 +11633,31 @@ mod tests {
             blank_rows_between(&lines, "Sentence one", "Sentence two"),
             1,
             "one \\n\\n gap renders one blank row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_provider_adapted_notice_names_param_and_model() {
+        // Zero-config endpoint tolerance (2026-10-15): the discovery notice
+        // names the rejected param and the model, so the operator sees
+        // WHICH capability was auto-disabled on WHICH endpoint-model pair.
+        // Fires once per discovery — later requests reuse the learned
+        // capability silently.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(
+            9,
+            r#"{"type":"provider_adapted","param":"prompt_cache_retention","model":"glm-5.3-flash"}"#,
+        ));
+        let lines = render_lines(&mut model, 120, 30);
+        let text = text_content(&lines);
+        assert!(
+            text.contains("prompt_cache_retention"),
+            "the notice names the stripped param: {text:?}"
+        );
+        assert!(
+            text.contains("glm-5.3-flash"),
+            "the notice names the model: {text:?}"
         );
     }
 

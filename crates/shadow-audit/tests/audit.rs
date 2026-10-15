@@ -1166,6 +1166,19 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
             "sk-hr002",
             WitnessExpect::Redacted,
         ),
+        // 2026-10-15 zero-config endpoint tolerance: both fields are
+        // identifier data — the param is one of shadow's own optional cache
+        // params, the model a config-supplied name — so the summary line
+        // round-trips them verbatim.
+        (
+            "ProviderAdapted",
+            EventKind::ProviderAdapted {
+                param: "prompt_cache_retention".to_owned(),
+                model: "glm-5.3-flash".to_owned(),
+            },
+            "prompt_cache_retention",
+            WitnessExpect::RoundTrip,
+        ),
         (
             "HookContextInjected",
             EventKind::HookContextInjected {
