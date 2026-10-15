@@ -5625,10 +5625,12 @@ mod tests {
         let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let mut loop_ =
-            AgentLoop::new(provider, registry, context).with_stream_retry_budget(0);
+        let mut loop_ = AgentLoop::new(provider, registry, context).with_stream_retry_budget(0);
         loop_.inject("go").expect("injects");
-        let _ = loop_.run_turn().await.expect_err("the single attempt fails");
+        let _ = loop_
+            .run_turn()
+            .await
+            .expect_err("the single attempt fails");
         assert!(
             !loop_
                 .last_events()

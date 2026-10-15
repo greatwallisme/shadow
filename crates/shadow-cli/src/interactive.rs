@@ -4833,6 +4833,7 @@ async fn event_loop(
                                 &cancel,
                                 &mut router,
                                 &mut prompt,
+                                &mut history_nav,
                                 debug_tx.as_ref(),
                                 &mut title_pending,
                                 &rewake_chain,
@@ -5806,6 +5807,7 @@ async fn event_loop(
                                 &cancel,
                                 &mut router,
                                 &mut prompt,
+                                &mut history_nav,
                                 debug_tx.as_ref(),
                                 &mut title_pending,
                                 &rewake_chain,
@@ -7595,6 +7597,7 @@ async fn drive_turn(
     cancel: &std::sync::atomic::AtomicBool,
     router: &mut RouterState,
     prompt: &mut crate::editing::LineEdit,
+    history_nav: &mut crate::history::HistoryNav,
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
     title_pending: &mut bool,
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -7619,6 +7622,13 @@ async fn drive_turn(
     // turn attribution) is free again — never inside the select.
     let rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The 196 recall face MID-TURN (2026-10-15 用户报告修复): a per-turn
+    // entries snapshot (the log holds at most 100 lines) refreshed when the
+    // session id moves; the NAV is shared with the idle loop, so a walk
+    // continues across the turn boundary instead of restarting per turn.
+    let mut turn_history_entries: Vec<shadow_rollout::HistoryEntry> =
+        history.map_or(Vec::new(), |log| log.recent(session_id.unwrap_or("")));
+    let mut turn_history_entries_session: Option<String> = session_id.map(str::to_owned);
     // Contract 224: install the mid-turn injection source for THIS turn.
     // The closure drains the Model's shared queue (the single source — no
     // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
@@ -8699,13 +8709,40 @@ async fn drive_turn(
                     UiAction::HelpToggle => model.help = !model.help,
                     // Contract 223 revision of the old NOT-an-editing-surface
                     // shape: the editor is a live surface MID-TURN (the CC
-                    // editor is always active). The 141-review-fix bang-loop
-                    // shape: every edit action buffers into the prompt
-                    // instead of dropping. Up/Down keep the 131
-                    // timeline-scroll semantics — no vertical caret dispatch
-                    // and no history walk mid-turn.
-                    UiAction::CaretUp | UiAction::HistoryPrevious => model.scroll_by(-1),
-                    UiAction::CaretDown | UiAction::HistoryNext => model.scroll_by(1),
+                    // editor is always active) — every edit action buffers
+                    // into the prompt instead of dropping. 2026-10-15 用户
+                    // 报告修复: Up/Down run the SAME semantics as idle
+                    // (contract 195/196) — vertical caret dispatch on a
+                    // multi-line buffer, prompt-history recall at the
+                    // first/last line. The former scroll mapping fought the
+                    // shipped help text (`↑/↓ 历史/光标`) and the 196 face;
+                    // timeline scrolling keeps its dedicated keys
+                    // (PageUp/PageDown, the wheel — the 195 contract).
+                    UiAction::CaretUp => {
+                        prompt.caret_up();
+                    }
+                    UiAction::CaretDown => {
+                        prompt.caret_down();
+                    }
+                    UiAction::HistoryPrevious | UiAction::HistoryNext => {
+                        // The same walk the idle arm runs (contract 196):
+                        // recall replaces the whole buffer with the caret
+                        // at the tail. No log (no session store) is a no-op.
+                        if let Some(log) = history {
+                            if turn_history_entries_session.as_deref() != session_id {
+                                turn_history_entries = log.recent(session_id.unwrap_or(""));
+                                turn_history_entries_session = session_id.map(str::to_owned);
+                            }
+                            let installed = if matches!(action, UiAction::HistoryPrevious) {
+                                history_nav.previous(&turn_history_entries, prompt.text())
+                            } else {
+                                history_nav.next(&turn_history_entries)
+                            };
+                            if let Some(text) = installed {
+                                prompt.replace_text(&text);
+                            }
+                        }
+                    }
                     UiAction::CaretLeft => prompt.left(),
                     UiAction::CaretRight => prompt.right(),
                     UiAction::CaretHome => prompt.line_home(),

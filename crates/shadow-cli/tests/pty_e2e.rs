@@ -1984,6 +1984,74 @@ async fn test_mid_turn_typing_buffers_into_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mid_turn_up_recalls_history() {
+    // 2026-10-15 用户报告修复: Up/Down MID-TURN run the 195/196 semantics
+    // (prompt-history recall at the edge lines) instead of the former
+    // scroll mapping. With the turn parked at the gateway, Up walks the
+    // seeded history into the input bar — the operator can pull a previous
+    // prompt while the current one streams. The submitted "hello" records
+    // into the log session-first, so the walk is hello → water → plant.
+    let (root, _root_guard) = temp_project_dir("shadow-pty-history-midturn");
+    std::fs::create_dir_all(root.join(".shadow")).expect("history dir creates");
+    std::fs::write(
+        root.join(".shadow/history.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-09-29T00:00:01Z\",\"display\":\"plant a tree\",\"session\":\"seeded\"}\n",
+            "{\"ts\":\"2026-09-29T00:00:02Z\",\"display\":\"water the tree\",\"session\":\"seeded\"}\n",
+        ),
+    )
+    .expect("history seed writes");
+    let gateway = live_stream_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &root);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"hello\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    wait_for_async(&reader, "LIVE-DELTA-0", Duration::from_secs(10)).await;
+
+    // MID-TURN: the first Up recalls this session's "hello"; the second
+    // and third reach the seeded entries, newest first.
+    for _ in 0..2 {
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"\x1b[A")
+            .expect("up written");
+        child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    }
+    let screen = wait_for(&reader, "water", Duration::from_secs(5));
+    assert!(
+        screen.contains("water") && screen.contains("tree"),
+        "Up mid-turn walks the seeded history into the input bar (word-level: \
+         the diff renderer patches positioned runs, never the joined line): \
+         {screen:?}"
+    );
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b[A")
+        .expect("up written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let screen = wait_for(&reader, "plant", Duration::from_secs(5));
+    assert!(
+        screen.contains("plant") && screen.contains("tree"),
+        "the mid-turn walk continues to the older entry: {screen:?}"
+    );
+
+    release_gateway(gateway.port).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_mid_turn_enter_enqueues_without_interrupt() {
     // Contract 223: Enter during a running turn joins the FIFO — never an
     // interrupt, never a swallow. The gateway hit count stays at 1 until

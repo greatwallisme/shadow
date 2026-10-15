@@ -456,6 +456,10 @@ pub struct ToolCard {
     cached_arg_lines: std::sync::OnceLock<Vec<String>>,
     /// The cached one-line summary (contract 131), seeded on first read.
     summary_cache: std::sync::OnceLock<String>,
+    /// The synthesized edit/write diff preview (2026-10-15 用户批准呈现面),
+    /// seeded on first read. Arguments never mutate after the card is
+    /// created, so the cache cannot go stale.
+    preview_cache: std::sync::OnceLock<Option<Vec<DiffLine>>>,
     /// Lazy-instruction load facts attached after the card's own results
     /// (contract 172 TUI face, 2026-09-01 revision): one indented
     /// `⎿ Loaded <path>` row per module AGENTS.md the read triggered.
@@ -567,6 +571,7 @@ impl ToolCard {
             started: false,
             cached_arg_lines: std::sync::OnceLock::new(),
             summary_cache: std::sync::OnceLock::new(),
+            preview_cache: std::sync::OnceLock::new(),
             attached_notices: Vec::new(),
             subagent_rows: None,
         }
@@ -600,6 +605,62 @@ impl ToolCard {
         self.summary_cache
             .get_or_init(|| tool_arg_summary(&self.tool_name, &self.arguments))
     }
+
+    /// The CC-style edit/write diff preview, synthesized from the call
+    /// arguments (2026-10-15 用户批准呈现面): an `edit` renders the
+    /// old_string→new_string replacement as a minimal line diff (common
+    /// prefix/suffix lines trimmed, removed lines before added lines) and a
+    /// `write` renders the whole content as added lines. Presentation-only
+    /// projection — the model-visible result text is untouched. `None` for
+    /// other tools, missing or non-string arguments, or an empty diff (a
+    /// no-op replacement), which falls the card back to its generic faces.
+    #[must_use]
+    pub fn edit_write_preview(&self) -> Option<Vec<DiffLine>> {
+        self.preview_cache
+            .get_or_init(|| edit_write_diff(&self.tool_name, &self.arguments))
+            .clone()
+    }
+}
+
+/// The synthesized edit/write diff behind [`ToolCard::edit_write_preview`]
+/// (the cache's initializer): only the actually-changed block renders, so
+/// an edit inside a mostly-shared old/new pair shows one hunk instead of a
+/// full-block plus/minus wall.
+fn edit_write_diff(tool_name: &str, arguments: &serde_json::Value) -> Option<Vec<DiffLine>> {
+    let str_arg = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+    let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = match tool_name {
+        "edit" => {
+            let old = str_arg("old_string")?;
+            let new = str_arg("new_string")?;
+            (old.lines().collect(), new.lines().collect())
+        }
+        "write" => (Vec::new(), str_arg("content")?.lines().collect()),
+        _ => return None,
+    };
+    let mut start = 0;
+    while start < old_lines.len() && start < new_lines.len() && old_lines[start] == new_lines[start]
+    {
+        start += 1;
+    }
+    let (mut end_old, mut end_new) = (old_lines.len(), new_lines.len());
+    while end_old > start && end_new > start && old_lines[end_old - 1] == new_lines[end_new - 1] {
+        end_old -= 1;
+        end_new -= 1;
+    }
+    let mut diff: Vec<DiffLine> = Vec::new();
+    for line in &old_lines[start..end_old] {
+        diff.push(DiffLine {
+            kind: DiffLineKind::Remove,
+            text: (*line).to_owned(),
+        });
+    }
+    for line in &new_lines[start..end_new] {
+        diff.push(DiffLine {
+            kind: DiffLineKind::Add,
+            text: (*line).to_owned(),
+        });
+    }
+    (!diff.is_empty()).then_some(diff)
 }
 
 /// Result projection shown inside a [`ToolCard`].
@@ -691,6 +752,16 @@ impl ToolResultView {
         self.notice
             .as_ref()
             .map(shadow_protocol::ToolResultNotice::display_text)
+    }
+
+    /// The diff kinds when the result carries a parsed unified diff,
+    /// aligned with the leading tier rows (contract 151: the diff preview
+    /// wins the tier ladder, so tier row `i` for `i < len` is diff line
+    /// `i`; a trailing notice row — if any — falls outside the window).
+    fn diff_kinds(&self) -> Option<Vec<DiffLineKind>> {
+        self.diff
+            .as_ref()
+            .map(|diff| diff.iter().map(|line| line.kind).collect())
     }
 
     /// The collapsed-tier result rows (contract 151): diff preview wins,
@@ -2917,9 +2988,61 @@ fn report_findings_expanded_rows(card: &ToolCard) -> Vec<String> {
     rows
 }
 
+/// The visual class of one tool card row (2026-10-15 user-approved
+/// presentation face): the row-family single source tags every row so the
+/// styled draw separates the call preview (dim) from the executed result
+/// (terminal default foreground) and the diff rows (add/remove colors),
+/// replacing the former diff-offset arithmetic (which duplicated the row
+/// accounting the wrap measure already owns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CardRowClass {
+    /// The head row: split into three spans at draw time (state marker /
+    /// tool-family name / state-colored tail) and substituted by the live
+    /// blink glyph on a running card.
+    Head,
+    /// Call-preview and bookkeeping rows: the argument wall, attached
+    /// notices, subagent rows, and elision rows — dim.
+    Dim,
+    /// Executed-result content rows: terminal default foreground — the
+    /// "call preview dim, result bright" layering the `!` bash block
+    /// already had.
+    Result,
+    /// A diff row: drawn `{marker} {text}` in the diff palette. Carries
+    /// the classified line because the collapsed tier gutter is a
+    /// plain-row prefix the draw drops (the 151 diff face).
+    Diff(DiffLineKind, String),
+}
+
+/// The plain-text face of the row family — the wrap estimator's and most
+/// tests' view. The styled draw consumes [`tool_card_rows`] (texts paired
+/// with classes) so the brightness layering cannot drift from the measured
+/// heights (contract 140/177 single source).
 #[must_use]
-fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
+fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], width: usize) -> Vec<String> {
+    tool_card_rows(card, task_tails, width).0
+}
+
+/// Splits the paired row family into its (texts, classes) consumers.
+fn unzip_rows(rows: Vec<(String, CardRowClass)>) -> (Vec<String>, Vec<CardRowClass>) {
+    rows.into_iter().unzip()
+}
+
+/// The row-family single source (contract 140/177): one assembly returns
+/// the row texts AND their draw-time classes. Every push carries both — a
+/// class-less row is unrepresentable by construction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the single-source row family: one ordered assembly per state/tool face keeps \
+              every row's text and class side by side; splitting arms would scatter the \
+              family the 140/177 discipline holds together"
+)]
+#[must_use]
+fn tool_card_rows(
+    card: &ToolCard,
+    task_tails: &[Vec<String>],
+    _width: usize,
+) -> (Vec<String>, Vec<CardRowClass>) {
+    let mut rows: Vec<(String, CardRowClass)> = Vec::new();
     let marker = match &card.result {
         None => "\u{25cf}",
         Some(result) if result.ok => "\u{2713}",
@@ -2938,77 +3061,149 @@ fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], _width: usiz
         .and_then(|result| result.duration_ms)
         .map(|ms| format!(" \u{b7} {}", format_duration_ms(ms)))
         .unwrap_or_default();
-    rows.push(format!(
-        "{marker} {}({}){duration_tail}",
-        tool_display_name(&card.tool_name),
-        card.summary()
+    rows.push((
+        format!(
+            "{marker} {}({}){duration_tail}",
+            tool_display_name(&card.tool_name),
+            card.summary()
+        ),
+        CardRowClass::Head,
     ));
+    let preview = card.edit_write_preview();
     if !card.expanded {
         if card.tool_name == "report_findings" {
-            rows.extend(report_findings_collapsed_rows(card));
+            rows.extend(
+                report_findings_collapsed_rows(card)
+                    .into_iter()
+                    .map(|row| (row, CardRowClass::Dim)),
+            );
         }
         if let Some(result) = &card.result {
-            for row in result.tier_rows() {
-                rows.push(format!("  \u{23bf} {row}"));
+            let kinds = result.diff_kinds();
+            for (index, row) in result.tier_rows().into_iter().enumerate() {
+                let class = kinds
+                    .as_ref()
+                    .and_then(|diff_kinds| diff_kinds.get(index))
+                    .map_or(CardRowClass::Result, |kind| {
+                        CardRowClass::Diff(*kind, row.clone())
+                    });
+                rows.push((format!("  \u{23bf} {row}"), class));
             }
         }
-        for notice in &card.attached_notices {
-            rows.push(format!("  \u{23bf} {notice}"));
+        // The args-side preview rides below the result face (CC order: the
+        // count line, then the diff block). No cap — the operator opted
+        // into the full block (2026-10-15 定夺).
+        if let Some(diff) = &preview {
+            rows.extend(diff.iter().map(|line| {
+                (
+                    line.text.clone(),
+                    CardRowClass::Diff(line.kind, line.text.clone()),
+                )
+            }));
         }
-        push_subagent_row_texts(&mut rows, card);
-        return rows;
+        for notice in &card.attached_notices {
+            rows.push((format!("  \u{23bf} {notice}"), CardRowClass::Dim));
+        }
+        let mut subagent = Vec::new();
+        push_subagent_row_texts(&mut subagent, card);
+        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
+        return unzip_rows(rows);
     }
     if card.tool_name == "task" {
         // The expanded task face is the delegations' live activity (the
         // caller gathered the tails), never the prompt's argument wall.
-        push_subagent_row_texts_with_tails(&mut rows, card, task_tails);
+        let mut subagent = Vec::new();
+        push_subagent_row_texts_with_tails(&mut subagent, card, task_tails);
+        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
     } else if card.tool_name == "bash"
         && let Some(command) = card
             .arguments
             .get("command")
             .and_then(serde_json::Value::as_str)
     {
-        rows.extend(command_row_family(command).unwrap_or_default());
+        rows.extend(
+            command_row_family(command)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|text| (text, CardRowClass::Dim)),
+        );
     } else if card.tool_name == "report_findings" {
         // The expanded findings face is the typed finding groups, never the
         // JSON argument wall (the task-card precedent: the payload is
         // content, and the parse already succeeded or the family is empty
         // with the generic JSON face retired for this tool).
-        rows.extend(report_findings_expanded_rows(card));
+        rows.extend(
+            report_findings_expanded_rows(card)
+                .into_iter()
+                .map(|text| (text, CardRowClass::Dim)),
+        );
+    } else if let Some(diff) = &preview {
+        // The edit/write preview replaces the JSON argument wall (CC
+        // parity): the old/new strings ARE the content, and their escaped
+        // JSON form carried nothing the diff doesn't.
+        rows.extend(diff.iter().map(|line| {
+            (
+                line.text.clone(),
+                CardRowClass::Diff(line.kind, line.text.clone()),
+            )
+        }));
     } else {
         for arg in card.arg_lines() {
-            rows.push(format!("  {arg}"));
+            rows.push((format!("  {arg}"), CardRowClass::Dim));
         }
     }
     if let Some(result) = &card.result {
-        if result.diff.is_some() {
-            for row in result.tier_rows() {
-                rows.push(row);
+        if let Some(kinds) = result.diff_kinds() {
+            for (index, row) in result.tier_rows().into_iter().enumerate() {
+                let class = kinds.get(index).map_or(CardRowClass::Dim, |kind| {
+                    CardRowClass::Diff(*kind, row.clone())
+                });
+                rows.push((row, class));
+            }
+        } else if preview.is_some() {
+            // The args-side preview already shows WHAT changed; the count
+            // summary row is the result face (the raw "edited path (+N -M)"
+            // model text adds nothing beyond it).
+            if let Some(counts) = edit_write_count_summary(&result.full_text) {
+                rows.push((format!("  \u{23bf} {counts}"), CardRowClass::Result));
             }
         } else {
             let lines: Vec<&str> = result.full_text.lines().collect();
             match capped_row_family(lines.len(), EXPANDED_RESULT_ROWS_CAP) {
-                None => rows.extend(lines.iter().map(|line| format!("  {line}"))),
+                None => rows.extend(
+                    lines
+                        .iter()
+                        .map(|line| (format!("  {line}"), CardRowClass::Result)),
+                ),
                 Some((head, tail)) => {
-                    rows.extend(lines[..head].iter().map(|line| format!("  {line}")));
+                    rows.extend(
+                        lines[..head]
+                            .iter()
+                            .map(|line| (format!("  {line}"), CardRowClass::Result)),
+                    );
                     let hidden = lines.len() - head - tail;
-                    rows.push(format!("  \u{2026} (+{hidden} \u{884c})"));
+                    rows.push((
+                        format!("  \u{2026} (+{hidden} \u{884c})"),
+                        CardRowClass::Dim,
+                    ));
                     rows.extend(
                         lines[lines.len() - tail..]
                             .iter()
-                            .map(|line| format!("  {line}")),
+                            .map(|line| (format!("  {line}"), CardRowClass::Result)),
                     );
                 }
             }
         }
     }
     for notice in &card.attached_notices {
-        rows.push(format!("  \u{23bf} {notice}"));
+        rows.push((format!("  \u{23bf} {notice}"), CardRowClass::Dim));
     }
     if card.tool_name != "task" {
-        push_subagent_row_texts(&mut rows, card);
+        let mut subagent = Vec::new();
+        push_subagent_row_texts(&mut subagent, card);
+        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
     }
-    rows
+    unzip_rows(rows)
 }
 
 /// Appends one card's delegation rows with their live activity tails
@@ -3033,35 +3228,6 @@ fn push_subagent_row_texts_with_tails(
             }
         }
     }
-}
-
-/// The number of argument rows an expanded card contributes (contract 177):
-/// the bash command family for bash cards, the JSON pretty lines otherwise —
-/// and for a `task` card (REQ-SHADOW-038-TUI) the delegation rows plus their
-/// activity tails, which is exactly what sits between the head and the
-/// result family. The diff-offset computation and any row accounting share
-/// this so the diff alignment cannot drift from the row family shape.
-#[must_use]
-fn tool_card_argument_row_count(card: &ToolCard, task_tails: &[Vec<String>]) -> usize {
-    if card.tool_name == "task" {
-        return card.subagent_rows().len() + task_tails.iter().map(Vec::len).sum::<usize>();
-    }
-    if card.tool_name == "report_findings" {
-        return if card.expanded {
-            report_findings_expanded_rows(card).len()
-        } else {
-            report_findings_collapsed_rows(card).len()
-        };
-    }
-    if card.tool_name == "bash"
-        && let Some(command) = card
-            .arguments
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-    {
-        return command_row_family(command).map_or_else(|| 0, |family| family.len());
-    }
-    card.arg_lines().len()
 }
 
 /// Formats a token count compactly (`1234 → 1.2k`), pi footer style.
@@ -7209,22 +7375,26 @@ impl Renderer {
         width: usize,
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
-        let plain = tool_card_row_texts(card, task_tails, width);
-        self.styled_card_rows(card, plain, task_tails, running_marker)
+        let (plain, classes) = tool_card_rows(card, task_tails, width);
+        self.styled_card_rows(card, plain, classes, running_marker)
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
-    /// head colored by state, body dim. A LIVE pending card substitutes the
-    /// frame's blink glyph for the head marker at draw time (2026-09-14
-    /// revision) — the plain row text keeps the width-1 `●` so the wrap
-    /// measure stays the single source (contract 140/177), while the
-    /// visible marker rides the header's blink clock; an orphaned pending
-    /// card (live marker retired) stays static.
+    /// head colored by state; the body follows the row classes — result
+    /// content in the terminal default foreground, call-preview and
+    /// bookkeeping rows dim, diff rows in the add/remove palette (the
+    /// 2026-10-15 user-approved "call preview dim, result bright"
+    /// layering). A LIVE pending card substitutes the frame's blink glyph
+    /// for the head marker at draw time (2026-09-14 revision) — the plain
+    /// row text keeps the width-1 `●` so the wrap measure stays the single
+    /// source (contract 140/177), while the visible marker rides the
+    /// header's blink clock; an orphaned pending card (live marker
+    /// retired) stays static.
     fn styled_card_rows<'a>(
         &self,
         card: &ToolCard,
         plain: Vec<String>,
-        task_tails: &[Vec<String>],
+        classes: Vec<CardRowClass>,
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
         let color = match &card.result {
@@ -7232,85 +7402,72 @@ impl Renderer {
             Some(result) if result.ok => Some(self.palette.ok),
             Some(_) => Some(self.palette.error),
         };
-        // Diff rows keep their +/- markers and colors (contract 151 keeps
-        // the 131 diff styling); plain rows dim.
-        let diff_rows: Option<&[DiffLine]> = card
-            .result
-            .as_ref()
-            .and_then(|result| result.diff.as_deref());
-        let mut diff_offset = None;
-        if diff_rows.is_some() {
-            // rows after head + args (expanded) or head (collapsed); the
-            // expanded card's command row family occupies the arg slots
-            // (contract 177) — and a task card's delegation rows plus their
-            // activity tails occupy them instead (REQ-SHADOW-038-TUI) — so
-            // count the rows the same way the family builds them.
-            let arg_rows = if card.expanded {
-                tool_card_argument_row_count(card, task_tails)
-            } else {
-                0
-            };
-            let prefix = 1 + arg_rows;
-            diff_offset = Some(prefix);
-        }
         let mut out = Vec::new();
-        for (index, row) in plain.into_iter().enumerate() {
-            if let (Some(offset), Some(diff)) = (diff_offset, diff_rows)
-                && index >= offset
-                && let Some(line) = diff.get(index - offset)
-            {
-                out.push(Line::from(self.diff_span(line)));
-                continue;
-            }
-            // The head row (index 0) splits into THREE spans: the state
-            // marker keeps its state color (131: ✓ green / ✗ red / ● dim),
-            // the display name takes the tool-family color, and the
-            // `(target)` tail returns to the state color (2026-09-01
-            // user-selected CC parity). The TEXT is untouched — the wrap
-            // estimator still mirrors the styled render through the same
-            // single-source row texts (contract 140/177); only the color
-            // attribution changes.
-            if index == 0 {
-                let marker_end = row.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
-                if marker_end > 0 {
-                    let (marker, rest) = row.split_at(marker_end);
-                    let name_end = rest.find('(').map_or(rest.len(), |end| end);
-                    // The LIVE pending card's marker is the one place a
-                    // card animates: the blink glyph and its blink color
-                    // (warn override included) come from the header's
-                    // single source. A QUEUED card (announced, never
-                    // started — contract 219) stays static on the hollow
-                    // glyph: the queued face is precisely "not blinking",
-                    // state color included. A finished card keeps its
-                    // static state glyph and state color, and an ORPHANED
-                    // pending card (interrupted turn, live marker retired)
-                    // stays static — it must not blink like live work on a
-                    // later turn (2026-09-14 review fix).
-                    let (marker, marker_color) =
-                        match (&card.result, card.live, card.started, running_marker) {
-                            (None, true, false, _) => ("\u{25cc}".to_string(), color),
-                            (None, true, true, Some((glyph, glyph_color))) => {
-                                (glyph.to_string(), Some(glyph_color))
-                            }
-                            _ => (marker.to_owned(), color),
-                        };
-                    out.push(Line::from(vec![
-                        self.span(marker, marker_color),
-                        self.span(
-                            rest[..name_end].to_owned(),
-                            Some(self.tool_family_color(&card.tool_name)),
-                        ),
-                        self.span(rest[name_end..].to_owned(), color),
-                    ]));
-                    continue;
+        for (row, class) in plain.into_iter().zip(classes) {
+            match class {
+                CardRowClass::Diff(kind, text) => {
+                    out.push(Line::from(self.diff_span(kind, &text)));
+                }
+                CardRowClass::Result => {
+                    // The collapsed tier gutter (`⎿ `) stays dim while the
+                    // content reads at full strength.
+                    if let Some(content) = row.strip_prefix("  \u{23bf} ") {
+                        out.push(Line::from(vec![
+                            self.span("  \u{23bf} ".to_owned(), Some(self.palette.dim)),
+                            self.span(content.to_owned(), None),
+                        ]));
+                    } else {
+                        out.push(Line::from(self.span(row, None)));
+                    }
+                }
+                CardRowClass::Dim => {
+                    out.push(Line::from(self.span(row, Some(self.palette.dim))));
+                }
+                // The head row splits into THREE spans: the state marker
+                // keeps its state color (131: ✓ green / ✗ red / ● dim),
+                // the display name takes the tool-family color, and the
+                // `(target)` tail returns to the state color (2026-09-01
+                // user-selected CC parity). The TEXT is untouched — the wrap
+                // estimator still mirrors the styled render through the same
+                // single-source row texts (contract 140/177); only the color
+                // attribution changes.
+                CardRowClass::Head => {
+                    let marker_end = row.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
+                    if marker_end > 0 {
+                        let (marker, rest) = row.split_at(marker_end);
+                        let name_end = rest.find('(').map_or(rest.len(), |end| end);
+                        // The LIVE pending card's marker is the one place a
+                        // card animates: the blink glyph and its blink color
+                        // (warn override included) come from the header's
+                        // single source. A QUEUED card (announced, never
+                        // started — contract 219) stays static on the hollow
+                        // glyph: the queued face is precisely "not blinking",
+                        // state color included. A finished card keeps its
+                        // static state glyph and state color, and an ORPHANED
+                        // pending card (interrupted turn, live marker retired)
+                        // stays static — it must not blink like live work on a
+                        // later turn (2026-09-14 review fix).
+                        let (marker, marker_color) =
+                            match (&card.result, card.live, card.started, running_marker) {
+                                (None, true, false, _) => ("\u{25cc}".to_string(), color),
+                                (None, true, true, Some((glyph, glyph_color))) => {
+                                    (glyph.to_string(), Some(glyph_color))
+                                }
+                                _ => (marker.to_owned(), color),
+                            };
+                        out.push(Line::from(vec![
+                            self.span(marker, marker_color),
+                            self.span(
+                                rest[..name_end].to_owned(),
+                                Some(self.tool_family_color(&card.tool_name)),
+                            ),
+                            self.span(rest[name_end..].to_owned(), color),
+                        ]));
+                    } else {
+                        out.push(Line::from(self.span(row, color)));
+                    }
                 }
             }
-            let line_color = if index == 0 {
-                color
-            } else {
-                Some(self.palette.dim)
-            };
-            out.push(Line::from(self.span(row, line_color)));
         }
         out
     }
@@ -7576,14 +7733,13 @@ impl Renderer {
         segments
     }
 
-    fn diff_span<'a>(&self, line: &DiffLine) -> Span<'a> {
-        let (marker, color) = match line.kind {
+    fn diff_span<'a>(&self, kind: DiffLineKind, text: &str) -> Span<'a> {
+        let (marker, color) = match kind {
             DiffLineKind::Add => ("+", Some(self.palette.add)),
             DiffLineKind::Remove => ("-", Some(self.palette.remove)),
             DiffLineKind::HunkHeader => ("@@", Some(self.palette.accent)),
             DiffLineKind::Context | DiffLineKind::Other => (" ", None),
         };
-        let text = &line.text;
         self.span(format!("{marker} {text}"), color)
     }
 
@@ -13350,8 +13506,9 @@ mod tests {
 
     #[test]
     fn test_report_findings_row_count_matches_family() {
-        // The wrap estimator and the row family share one source; the count
-        // face is pinned here so a future fork goes red (140 discipline).
+        // The wrap estimator and the row family share one source; the
+        // texts-classes parity face is pinned here so a future fork goes
+        // red (140 discipline — a class-less row is unrepresentable).
         let findings: Vec<_> = (1..=3)
             .map(|n| one_finding(&format!("bug {n}"), n))
             .collect();
@@ -13362,14 +13519,19 @@ mod tests {
         );
         let mut expanded = collapsed.clone();
         expanded.expanded = true;
+        let (collapsed_texts, collapsed_classes) = super::tool_card_rows(&collapsed, &[], 100);
         assert_eq!(
-            super::tool_card_argument_row_count(&collapsed, &[]),
-            super::tool_card_row_texts(&collapsed, &[], 100).len() - 1
+            collapsed_texts.len(),
+            collapsed_classes.len(),
+            "every collapsed row carries a class"
         );
+        let (expanded_texts, expanded_classes) = super::tool_card_rows(&expanded, &[], 100);
         assert_eq!(
-            super::tool_card_argument_row_count(&expanded, &[]),
-            super::tool_card_row_texts(&expanded, &[], 100).len() - 1
+            expanded_texts.len(),
+            expanded_classes.len(),
+            "every expanded row carries a class"
         );
+        assert_eq!(collapsed_classes[0], super::CardRowClass::Head);
     }
 
     #[test]
@@ -16188,8 +16350,13 @@ mod command_text_render_177 {
         model.toggle_tool("call_1");
         let card = tool_cards_of(&model)[0];
         assert!(card.result.as_ref().expect("result present").diff.is_some());
-        let rows = super::tool_card_row_texts(card, &[], 100);
-        let rendered = &rows[1 + tool_card_argument_rows(card)..];
+        let (texts, classes) = super::tool_card_rows(card, &[], 100);
+        let rendered: Vec<&str> = texts
+            .iter()
+            .zip(&classes)
+            .filter(|(_, class)| matches!(class, super::CardRowClass::Diff(..)))
+            .map(|(text, _)| text.as_str())
+            .collect();
         assert_eq!(rendered.len(), 250, "all diff rows present, none withheld");
         assert!(
             rendered.iter().all(|r| !r.contains("(+")),
@@ -16197,8 +16364,194 @@ mod command_text_render_177 {
         );
     }
 
-    fn tool_card_argument_rows(card: &ToolCard) -> usize {
-        super::tool_card_argument_row_count(card, &[])
+    /// An edit card carrying the model-facing count text (the production
+    /// result shape), for the preview-face tests.
+    fn edit_card_with_result() -> super::ToolCard {
+        let mut card = super::ToolCard::new(
+            "c-edit",
+            "edit",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "old_string": "A\nB\nC",
+                "new_string": "A\nX\nC"
+            }),
+        );
+        card.result = Some(super::ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("edited src/lib.rs (+1 -1)".to_owned()),
+            None,
+            None,
+        ));
+        card
+    }
+
+    #[test]
+    fn test_edit_preview_trims_common_edges() {
+        // The preview is a MINIMAL line diff: the shared surrounding lines
+        // never render as +/- noise (2026-10-15 user-approved face).
+        let card = super::ToolCard::new(
+            "c1",
+            "edit",
+            serde_json::json!({
+                "path": "f.rs",
+                "old_string": "A\nB\nC",
+                "new_string": "A\nX\nC"
+            }),
+        );
+        let preview = card.edit_write_preview().expect("a diff");
+        let faces: Vec<(super::DiffLineKind, &str)> = preview
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            faces,
+            vec![
+                (super::DiffLineKind::Remove, "B"),
+                (super::DiffLineKind::Add, "X")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_write_preview_all_added() {
+        let card = super::ToolCard::new(
+            "c2",
+            "write",
+            serde_json::json!({ "path": "f.rs", "content": "a\nb" }),
+        );
+        let preview = card.edit_write_preview().expect("a diff");
+        assert!(
+            preview
+                .iter()
+                .all(|line| line.kind == super::DiffLineKind::Add)
+        );
+        let texts: Vec<&str> = preview.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_edit_preview_none_faces() {
+        // A no-op replacement, missing arguments and other tools have no
+        // preview — the card falls back to its generic faces.
+        let noop = super::ToolCard::new(
+            "c3",
+            "edit",
+            serde_json::json!({ "path": "f", "old_string": "x", "new_string": "x" }),
+        );
+        assert!(noop.edit_write_preview().is_none());
+        let missing = super::ToolCard::new("c4", "edit", serde_json::json!({ "path": "f" }));
+        assert!(missing.edit_write_preview().is_none());
+        let other = super::ToolCard::new(
+            "c5",
+            "read",
+            serde_json::json!({ "path": "f", "old_string": "a", "new_string": "b" }),
+        );
+        assert!(other.edit_write_preview().is_none());
+    }
+
+    #[test]
+    fn test_edit_card_collapsed_rows_count_then_diff() {
+        // 2026-10-15 user-approved face: the count row first, then the full
+        // diff block (no cap) — and never the JSON argument wall.
+        let card = edit_card_with_result();
+        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
+        assert_eq!(texts[1], "  \u{23bf} Added 1 line, removed 1 line");
+        assert_eq!(classes[1], super::CardRowClass::Result);
+        assert_eq!(texts[2], "B");
+        assert_eq!(
+            classes[2],
+            super::CardRowClass::Diff(super::DiffLineKind::Remove, "B".to_owned())
+        );
+        assert_eq!(texts[3], "X");
+        assert_eq!(
+            classes[3],
+            super::CardRowClass::Diff(super::DiffLineKind::Add, "X".to_owned())
+        );
+        assert_eq!(
+            texts.len(),
+            4,
+            "no JSON argument wall in the collapsed card"
+        );
+    }
+
+    #[test]
+    fn test_edit_card_pending_shows_diff_immediately() {
+        // 调用即显: the preview renders from the call arguments before any
+        // ToolResult arrives.
+        let card = super::ToolCard::new(
+            "c6",
+            "edit",
+            serde_json::json!({ "path": "f.rs", "old_string": "a", "new_string": "b" }),
+        );
+        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
+        assert_eq!(texts.len(), 3, "head + the two diff rows");
+        assert_eq!(texts[1], "a");
+        assert_eq!(
+            classes[1],
+            super::CardRowClass::Diff(super::DiffLineKind::Remove, "a".to_owned())
+        );
+        assert_eq!(texts[2], "b");
+    }
+
+    #[test]
+    fn test_edit_card_expanded_replaces_argument_wall() {
+        let mut card = edit_card_with_result();
+        card.expanded = true;
+        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
+        assert!(
+            !texts.iter().any(|t| t.contains("old_string")),
+            "the escaped JSON wall is gone"
+        );
+        assert_eq!(texts[1], "B");
+        assert_eq!(texts[2], "X");
+        assert_eq!(
+            texts[3], "  \u{23bf} Added 1 line, removed 1 line",
+            "the count summary is the result face"
+        );
+        assert_eq!(classes[3], super::CardRowClass::Result);
+    }
+
+    #[test]
+    fn test_styled_card_result_rows_default_foreground() {
+        // 2026-10-15 user-approved layering: executed-result rows read at
+        // full strength (terminal default), call-preview rows stay dim, and
+        // the diff rows keep the add/remove palette.
+        let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::Sixteen);
+        let card = edit_card_with_result();
+        let (plain, classes) = super::tool_card_rows(&card, &[], 100);
+        let lines = renderer.styled_card_rows(&card, plain, classes, None);
+        let result_line = &lines[1];
+        assert_eq!(
+            result_line.spans[0].style.fg,
+            Some(ratatui::style::Color::DarkGray),
+            "the tier gutter stays dim"
+        );
+        assert_eq!(result_line.spans[1].style.fg, None, "content: default fg");
+        assert_eq!(
+            result_line.spans[1].content.as_ref(),
+            "Added 1 line, removed 1 line"
+        );
+        let remove_line = &lines[2];
+        assert_eq!(
+            remove_line.spans[0].style.fg,
+            Some(ratatui::style::Color::Red)
+        );
+        assert_eq!(remove_line.spans[0].content.as_ref(), "- B");
+        let add_line = &lines[3];
+        assert_eq!(
+            add_line.spans[0].style.fg,
+            Some(ratatui::style::Color::Green)
+        );
+        // The dim face still exists: an expanded read card's argument row
+        // is dim (call preview, never brightened).
+        let mut read_card = super::ToolCard::new("c7", "read", serde_json::json!({ "path": "f" }));
+        read_card.expanded = true;
+        let (plain, classes) = super::tool_card_rows(&read_card, &[], 100);
+        let lines = renderer.styled_card_rows(&read_card, plain, classes, None);
+        assert_eq!(
+            lines[1].spans[0].style.fg,
+            Some(ratatui::style::Color::DarkGray)
+        );
     }
 
     #[test]

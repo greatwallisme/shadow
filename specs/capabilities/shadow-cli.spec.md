@@ -4805,6 +4805,15 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 回合完成收束后按 Up
   那么 输入栏召回该注入行
 
+场景: 回合中 Up 召回历史（2026-10-15 用户报告修复）
+  测试:
+    过滤: test_mid_turn_up_recalls_history
+    层级: 集成
+  假设 一回合正在运行（挂起网关保持运行态）且 history.jsonl 已有种子条目
+  当 连按 Up
+  那么 输入栏按最新优先逐条回填历史条目（本会话条目先行），
+  不再映射为时间线滚动（PageUp/PageDown 与滚轮保持滚动，195）
+
 <!-- 来源: shadow-205-minimal-startup-profile -->
 ### Rule: shadow-205-minimal-startup-profile — 无归组场景收编（M3 全量搬定夺）
 

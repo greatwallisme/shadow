@@ -45,7 +45,7 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   测试:
     过滤: test_diff_preview
     层级: 单元
-  假设 一个 `edit` 工具结果含 diff
+  假设 一个工具结果文本含 unified diff
   当 渲染 diff 预览区
   那么 正确显示增删行
 
@@ -1508,6 +1508,54 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 折叠卡渲染
   那么 头行为 `✓ Update(<path>)` 且结果行为 `Added 1 line`，
   原始 `edited ...` 模型文本不出现在操作者面
+
+场景: 结果正文默认前景、调用预览保持暗（2026-10-15 用户批准呈现面）
+  测试:
+    过滤: test_styled_card_result_rows_default_foreground
+    层级: 单元
+  假设 工具卡含结果行与参数行
+  当 styled 渲染
+  那么 结果行内容为终端默认前景（⎿ 槽线保持暗），参数行保持暗色
+
+场景: edit/write 参数侧 diff 预览去公共前后缀（2026-10-15 用户批准呈现面）
+  测试:
+    过滤: test_edit_preview_trims_common_edges
+    层级: 单元
+  假设 edit 调用参数 old_string/new_string 共享首尾行（write 为 content 全 +）
+  当 合成参数侧预览
+  那么 仅变更块渲染为 -旧 +新，共享行不出现在 +/- 中
+
+场景: 无预览回退通用面
+  测试:
+    过滤: test_edit_preview_none_faces
+    层级: 单元
+  假设 edit 的 old_string==new_string（或参数缺失 / 非 edit、write 工具）
+  当 合成参数侧预览
+  那么 返回 None，卡片回落通用面
+
+场景: 折叠卡计数行后随全量 diff（2026-10-15 定夺：不截断）
+  测试:
+    过滤: test_edit_card_collapsed_rows_count_then_diff
+    层级: 单元
+  假设 edit 卡有结果与参数侧预览
+  当 折叠渲染
+  那么 计数行后按序渲染全部 +/- 行（无截断帽），且无 JSON 参数墙
+
+场景: 调用即显（结果未回也渲染预览）
+  测试:
+    过滤: test_edit_card_pending_shows_diff_immediately
+    层级: 单元
+  假设 edit 卡处于 pending（ToolResult 未到）
+  当 折叠渲染
+  那么 头行后即为参数侧 diff 行
+
+场景: 展开态 diff 替换参数墙
+  测试:
+    过滤: test_edit_card_expanded_replaces_argument_wall
+    层级: 单元
+  假设 edit 卡展开且含参数侧预览
+  当 渲染展开卡
+  那么 diff 行替换 JSON 参数墙，计数行作为结果面
 
 场景: 运行中卡头随活动时钟闪烁（2026-09-14 修订，critical）
   测试:
