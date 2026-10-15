@@ -104,16 +104,21 @@ impl MemoryType {
 
     /// Parses a topic-file `type` value.
     ///
+    /// ASCII case-insensitive: an LLM writer producing `Project` for
+    /// `project` must not make an eye-correct file unparsable. The
+    /// vocabulary itself stays closed — case folding never admits an
+    /// unknown word, and the error carries the ORIGINAL value.
+    ///
     /// # Errors
     ///
     /// Returns [`MemoryError::InvalidType`] for unknown values.
     pub fn parse(value: &str) -> Result<Self, MemoryError> {
-        match value {
+        match value.to_ascii_lowercase().as_str() {
             "user" => Ok(Self::User),
             "feedback" => Ok(Self::Feedback),
             "project" => Ok(Self::Project),
             "reference" => Ok(Self::Reference),
-            other => Err(MemoryError::InvalidType(other.to_owned())),
+            _ => Err(MemoryError::InvalidType(value.to_owned())),
         }
     }
 }
@@ -171,7 +176,12 @@ impl MemoryEntry {
             // Malformed lines (no `key: value` colon) still error instead of
             // being skipped: a user's typo must surface, not silently drop
             // the field (matching the agents/skills frontmatter consumers).
-            let Some((key, value)) = line.split_once(':') else {
+            // A full-width colon separates when (and only when) the line
+            // carries no ASCII colon — an LLM writer producing Chinese-
+            // context punctuation must not make an eye-correct file
+            // unparsable; a line WITH an ASCII colon keeps ASCII semantics,
+            // so a full-width colon inside a value rides it verbatim.
+            let Some((key, value)) = line.split_once(':').or_else(|| line.split_once('：')) else {
                 return Err(MemoryError::MalformedLine(line.to_owned()));
             };
             let value = value.trim();

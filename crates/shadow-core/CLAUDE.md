@@ -25,16 +25,22 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   `TranscriptCaptureProvider` 逐轮捕获冻结前缀字节灌 `CiFixture`，2026-10-06 批4b
   DIAG-2 定夺 a）；`.github` workflow 门禁自动化归 spec 库迁移 M5，本仓现无 workflow
 - `memory/` — 记忆召回注入 + 回合末自动提取/自动 dream + 退出 drain（160/180，
-  2026-09-23 修订）：读写同走 `shadow_memory::MemoryStore`；触发形状=每用户请求
-  完成（CC Stop 真形，含工具回合）+ ≥3 词 prose 门 + 直写跳过门；回合末 dream
-  尝试臂（默认开；门=4h/2 会话/10min 节流，`DreamTrigger::turn_end`）与提取臂
-  同点 fire-and-forget；子代理工具面=read/grep/glob/只读 bash 管线/rm 限
-  store .md（`child_shell.rs` 校验器）+ write/edit 限 store；事件面=事件时序
-  拆分（DreamStarted 先发）+ MemorySaved 横幅（saved/improved）+
-  MemoryStaleReminder 下回合头 tail 注入（缓存前缀不变，wire v24）；门链
-  DebugTrace 探针（2C，--debug 可见）；settle 双面共享 `settle_core` 单源——
-  dream 面（180）规范化重写文件，提取面 `extraction_settle` 索引单面不重写
-  文件（重写即清用户字节，钉死）；召回注入体块头 stem 与正文同过卫生
+  2026-09-23 修订；2026-10-16 工具表 parity+活动日志修订）：读写同走
+  `shadow_memory::MemoryStore`；触发形状=每用户请求完成（CC Stop 真形，含工具回合）
+  + ≥3 词 prose 门 + 直写跳过门；回合末 dream 尝试臂（默认开；门=4h/2 会话/10min
+  节流，`DreamTrigger::turn_end`）与提取臂同点 fire-and-forget；**子代理工具表=
+  父表字节镜像**（`restricted_child_registry` 全表注册——裁剪会在请求 tools 段打断
+  provider 前缀缓存使 fork 冷预填全会话，2026-10-16 定案），受限面在执行层：
+  read/grep/glob/只读 bash 管线/rm 限 store .md（`child_shell.rs` 校验器）+
+  write/edit 限 store，表内其余工具经 `ChildDeniedTool` 拒绝；dream 数据源=
+  `activity_log.rs` 投影的紧凑活动日志（store `logs/YYYY/MM/*.md`，`>`/`<`/`.`
+  行前缀+会话头，seq 游标增量，投影降级带诊断回落 transcripts）；
+  settle 双面共享 `settle_core` 单源——dream 面（180）规范化重写文件（unparsable
+  诊断携带真实解析原因），提取面 `extraction_settle` 索引单面不重写文件（重写即清
+  用户字节，钉死）；事件面=事件时序拆分（DreamStarted 先发）+ MemorySaved 横幅
+  （saved/improved）+ MemoryStaleReminder 下回合头 tail 注入（缓存前缀不变，
+  wire v24）；门链 DebugTrace 探针（2C，--debug 可见）；召回注入体块头 stem 与
+  正文同过卫生
 - `prompt/` — 系统提示基线与 `compose_system_prompt` 单源拼装（158）：所有入口必经，输出字节稳定
 
 ## 已知设计语义：cache break 时 footer 命中率塌落为真实值（2026-10-14 定谳，推翻 09-21「不同步=有意设计」判决）

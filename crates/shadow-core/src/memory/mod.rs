@@ -49,7 +49,10 @@ use tokio::sync::Mutex;
 
 use crate::agent::{AgentLoop, DebugTraceTx};
 use crate::subagent::ChildBoundary;
-use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
+use crate::tools::{
+    PermissionGate, SandboxGate, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+    ToolRegistry,
+};
 
 /// The `[memory]` settings single source: resolved by `shadow-config` from
 /// the merged configuration table, carried here as one typed value so the
@@ -96,9 +99,10 @@ const RECALL_MAX_TOPICS: usize = 5;
 /// The dream reflection prompt template compiled in from the crate-internal
 /// markdown asset (contract 180; byte-identical copy of the reviewed
 /// finalization asset `specs/assets/shadow-180-dream-prompt.md`, the same
-/// two-copy discipline the extract prompt uses). The four template markers
-/// the assembler fills: the store directory, the session-transcript
-/// directory and the index line cap.
+/// two-copy discipline the extract prompt uses). The template markers the
+/// assembler fills: the store directory, the session-transcript directory,
+/// the activity-log digest directory (the projection's output, the
+/// prompt's primary recent-signal source) and the index line cap.
 pub const DREAM_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/dream.md");
 
 /// The three template markers the assembler fills: the analysis-window
@@ -367,36 +371,82 @@ fn instructions_slot(instructions: &str) -> String {
     format!("{}\n[instruction layer truncated]", &trimmed[..end])
 }
 
-/// The extraction agent's tool table: the write/edit family plus the free
-/// read family, NOTHING else. bash, task, ssh and the list-editing family
-/// stay out of the child registry on purpose — the gate cannot distinguish a
-/// bash command string that begins like `write /store/dir/x` from a real
-/// write target, so registry-level exclusion is the boundary, never gate
-/// classification.
+/// The extraction agent's executable tool set: the write/edit family plus
+/// the free read family plus bash (the read-only pipeline / store-confined
+/// rm surface, gated at the [`ExtractionGate`]). Every OTHER parent tool
+/// stays in the child's wire table — wrapped to refuse execution by
+/// [`ChildDeniedTool`] — so the child's request carries the parent's tool
+/// table byte-for-byte (see [`restricted_child_registry`]).
 const EXTRACTION_TOOLS: [&str; 6] = ["read", "grep", "glob", "write", "edit", "bash"];
 
 /// The gate texts the write/edit family produces: `gate_permission` evaluates
 /// `"<tool> <path>"` — anything not matching this shape is denied outright.
 const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 
-/// Builds the restricted child table from the session registry (contract
-/// 160/180 single source): exactly [`EXTRACTION_TOOLS`] — the write/edit
-/// family plus the free read family plus bash (the 2026-09-23 revision's
-/// read-only pipeline / store-confined rm surface, gated at the
-/// [`ExtractionGate`]) — everything else never enters ANY forked child's
-/// tool table (the extraction child and the dream reflection child both
-/// narrow through this one builder; the recall selector narrows
-/// separately — it never sees bash or the write family at all, so
-/// `run_recall_selector` builds its own read/grep/glob table — and the
-/// boundary stays registry-level by construction).
+/// Builds the memory children's tool table (contract 160/180 single
+/// source): the FULL parent table with the restriction moved to the
+/// execution face — [`EXTRACTION_TOOLS`] pass through as the parent's own
+/// objects, every other tool is wrapped by [`ChildDeniedTool`] to refuse
+/// `run`. Both forked children (the extraction child and the dream
+/// reflection child) narrow through this one builder; the recall selector
+/// builds its own read/grep/glob table separately (it never forks the
+/// parent prefix, so no cache prefix rides on its table).
+///
+/// Why the table may no longer NARROW (the 2026-10-16 wire-parity
+/// revision): the wire tool table serializes from the registry
+/// (`ToolRegistry::schema`), and a six-tool child table forks the provider
+/// cache prefix at the tools section — the anthropic adapter's breakpoint 2
+/// sits on the table and a linear prefix cache diverges there too — so the
+/// child's first round cold-prefills the ENTIRE inherited session prefix.
+/// The dream fork and every turn-end extraction paid that tax (the
+/// turn-end pass's 120 s budget largely spent before its first action);
+/// keeping the table byte-identical lets the fork ride the parent's warm
+/// cache instead — the same shape as the CC reference, which restricts its
+/// memory forks through a permission callback over an unchanged table.
 fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
     let child_registry = ToolRegistry::new();
-    for name in EXTRACTION_TOOLS {
-        if let Some(tool) = registry.get(name) {
+    for name in registry.names() {
+        let Some(tool) = registry.get(&name) else {
+            continue;
+        };
+        if EXTRACTION_TOOLS.contains(&name.as_str()) {
             child_registry.register(tool);
+        } else {
+            child_registry.register(Arc::new(ChildDeniedTool { inner: tool }));
         }
     }
     child_registry
+}
+
+/// The wire-parity denial wrapper: the definition passes through untouched
+/// so the serialized table matches the parent's request byte-for-byte, and
+/// `run` refuses with a fixed denial the model reads as a failed tool
+/// result. The permission gate stays the second layer — in-set tools still
+/// route their writes and bash lines through it, and out-of-set calls are
+/// normally denied there before this wrapper is ever reached.
+#[derive(Debug)]
+struct ChildDeniedTool {
+    inner: Arc<dyn Tool>,
+}
+
+impl Tool for ChildDeniedTool {
+    fn definition(&self) -> &ToolDefinition {
+        self.inner.definition()
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            Ok(ToolOutput::error(format!(
+                "{} is not available in this memory pass (read, grep, glob, \
+                 read-only bash, and store-confined write/edit only)",
+                self.inner.definition().name
+            )))
+        })
+    }
 }
 
 /// The extraction agent's permission gate: `write`/`edit` targets must land
@@ -569,19 +619,23 @@ struct Fork {
 /// the index line cap ride the markers (the CC feedback loop — the prompt
 /// names the same caps the read-time truncation enforces).
 #[must_use]
-pub fn dream_prompt(store: &MemoryStore, transcript_dir: &Path) -> String {
+pub fn dream_prompt(store: &MemoryStore, transcript_dir: &Path, logs_dir: &Path) -> String {
     // MEM-N5 review round 2: both paths stay RAW — {{TRANSCRIPT_DIR}}
     // is the grep root and {{MEMORY_DIR}} the write root, so a
     // sanitized spelling would break both operations (see
-    // extraction_prompt). Display-face-only hygiene.
+    // extraction_prompt). Display-face-only hygiene. {{LOGS_DIR}} joins
+    // them as the digest root (the projection's output, the prompt's
+    // primary reading source).
     let memory_dir = store.dir().display().to_string();
     let transcript_dir = transcript_dir.display().to_string();
+    let logs_dir = logs_dir.display().to_string();
     let index_max_lines = shadow_memory::INDEX_MAX_LINES.to_string();
     fill_markers(
         super::memory::DREAM_PROMPT_TEMPLATE,
         &[
             ("{{MEMORY_DIR}}", memory_dir.as_str()),
             ("{{TRANSCRIPT_DIR}}", transcript_dir.as_str()),
+            ("{{LOGS_DIR}}", logs_dir.as_str()),
             ("{{INDEX_MAX_LINES}}", index_max_lines.as_str()),
         ],
     )
@@ -862,10 +916,20 @@ fn settle_core(
         // stays the name-mismatch comparison operand — sanitizing there
         // could manufacture a false match (review MEM-2, diagnostics face).
         let label = sanitize_memory_text(&file);
-        let Ok(mut parsed) = shadow_memory::MemoryEntry::from_markdown(content) else {
+        // The parse reason rides the diagnostic: "unparsable frontmatter"
+        // alone told the operator nothing about WHY a file that reads clean
+        // was refused (an unknown type word, a colon-less line — the error
+        // text names it). The reason text can carry model-authored bytes
+        // (MalformedLine echoes the offending line), so it passes the same
+        // hygiene face as the label.
+        let parse_result = shadow_memory::MemoryEntry::from_markdown(content);
+        if let Err(error) = &parse_result {
             report.diagnostics.push(format!(
-                "{label}: unparsable frontmatter (kept on disk, not indexed)"
+                "{label}: unparsable frontmatter ({}; kept on disk, not indexed)",
+                sanitize_memory_text(&error.to_string())
             ));
+        }
+        let Ok(mut parsed) = parse_result else {
             continue;
         };
         // The frontmatter `name` is model-filled text, so the file STEM is
@@ -1443,7 +1507,12 @@ async fn dream_pass(
         .dir()
         .parent()
         .map_or_else(|| store.dir().to_path_buf(), Path::to_path_buf);
-    let prompt = dream_prompt(&store, &transcript_dir);
+    // The digest projection runs BEFORE the prompt is built so the pass
+    // reads the compact activity logs (the CC KAIROS `logs/` layer), never
+    // the raw JSONL, for its recent-signal sweep. A degraded projection is
+    // diagnosed on the outcome — never a silent fall-back to transcripts.
+    let projection = activity_log::project(&store, &transcript_dir, Utc::now());
+    let prompt = dream_prompt(&store, &transcript_dir, &projection.logs_dir);
     // Fork inputs: the live session when available (the manual and turn-end
     // arms), the store-only boot otherwise (the exit arm after the agent is
     // gone — the reflection still runs, seeded with the prompt alone).
@@ -1534,7 +1603,16 @@ async fn dream_pass(
         topics_added: settle.added,
         topics_updated: settle.updated,
         index_pruned: settle.index_pruned,
-        diagnostics: settle.diagnostics,
+        diagnostics: {
+            let mut diagnostics = settle.diagnostics;
+            if let Some(error) = projection.error {
+                diagnostics.push(format!(
+                    "activity log projection degraded ({}); the pass reads transcripts only",
+                    sanitize_memory_text(&error)
+                ));
+            }
+            diagnostics
+        },
         // The settle ran on both paths — the full pass and the abandoned
         // pass legalize the store alike; the skip face carries WHY the
         // reflection stopped (never a hardcoded false for an abandonment
@@ -3279,6 +3357,7 @@ async fn run_extraction(
     }
 }
 
+mod activity_log;
 mod child_shell;
 
 #[cfg(test)]

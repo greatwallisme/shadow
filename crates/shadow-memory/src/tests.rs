@@ -59,6 +59,44 @@ fn test_theme_file_frontmatter_malformed_line_errors() {
 }
 
 #[test]
+fn test_theme_file_frontmatter_tolerates_model_written_shapes() {
+    // The shapes an LLM writer produces that look correct to the eye yet
+    // failed the strict dialect (the 2026-10-16 revision): an ASCII-cased
+    // type word, and a full-width colon as the key separator on a line with
+    // no ASCII colon at all. The closed vocabulary itself stays closed —
+    // case folding never admits an unknown word.
+    let capitalized = "---\nname: t\ndescription: hook\ntype: Project\n---\nbody";
+    let parsed = MemoryEntry::from_markdown(capitalized).expect("case-insensitive type");
+    assert_eq!(parsed.kind, MemoryType::Project);
+    let fullwidth = "---\nname：t\ndescription：hook\ntype：project\n---\nbody";
+    let parsed = MemoryEntry::from_markdown(fullwidth).expect("full-width colon");
+    assert_eq!(parsed.name, "t");
+    assert_eq!(parsed.kind, MemoryType::Project);
+    // A line carrying an ASCII colon keeps ASCII semantics: the full-width
+    // colon rides the value verbatim.
+    let mixed = "---\nname: t\ndescription: 中文：说明\ntype: project\n---\nbody";
+    let parsed = MemoryEntry::from_markdown(mixed).expect("ascii colon wins");
+    assert_eq!(parsed.description, "中文：说明");
+    let unknown = "---\nname: t\ndescription: hook\ntype: Wizard\n---\nbody";
+    let error = MemoryEntry::from_markdown(unknown).expect_err("vocabulary stays closed");
+    assert!(matches!(error, MemoryError::InvalidType(value) if value == "Wizard"));
+}
+
+#[test]
+fn test_theme_file_frontmatter_survives_bom_and_crlf() {
+    // The byte shapes a cross-server file picks up invisibly (a BOM from an
+    // editor, CRLF from a Windows hop): the shared splitter tolerates both
+    // — pinned here at the memory layer so a transferred file that reads
+    // clean can never refuse to parse.
+    let crlf = "---\r\nname: t\r\ndescription: hook\r\ntype: project\r\n---\r\nbody";
+    let parsed = MemoryEntry::from_markdown(crlf).expect("crlf");
+    assert_eq!(parsed.kind, MemoryType::Project);
+    let bom = format!("\u{feff}{crlf}");
+    let parsed = MemoryEntry::from_markdown(&bom).expect("bom plus crlf");
+    assert_eq!(parsed.name, "t");
+}
+
+#[test]
 fn test_memory_index_limit() {
     let store = store();
     // Fill the index to the cap.
@@ -772,10 +810,10 @@ fn test_consolidate_lock() {
 #[test]
 fn test_dream_agent_tool_surface_restricted() {
     // The settle-side guarantee shadow-memory pins (the registry face lives
-    // in core's test_dream_agent_registry_excludes_bash): the settle's topic
-    // write path validates names through the SAME safe_topic_name — an
-    // illegal name produced anywhere in the dream pipeline is refused before
-    // any write.
+    // in core's test_memory_child_wire_table_matches_parent_byte_for_byte):
+    // the settle's topic write path validates names through the SAME
+    // safe_topic_name — an illegal name produced anywhere in the dream
+    // pipeline is refused before any write.
     assert_eq!(safe_topic_name("../escape"), None);
     assert_eq!(
         safe_topic_name("bash-injection"),

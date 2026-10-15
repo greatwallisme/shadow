@@ -828,7 +828,7 @@ fn test_dream_prompt_marker_fill_is_single_pass() {
     // {{N}} — absent from the dream template — so no count is load-bearing.
     let (store, _guard) = guarded_store("dream-marker-inert");
     let transcript = std::path::Path::new("/tmp/{{N}}");
-    let prompt = super::dream_prompt(&store, transcript);
+    let prompt = super::dream_prompt(&store, transcript, std::path::Path::new("/tmp/{{N}}/logs"));
     assert!(
         prompt.contains("/tmp/{{N}}/ --include"),
         "the path rides verbatim, its own marker inert: {prompt}"
@@ -840,6 +840,154 @@ fn test_dream_prompt_marker_fill_is_single_pass() {
     assert!(
         prompt.contains("under 200 lines"),
         "the cap value lands in the line-budget sentence: {prompt}"
+    );
+}
+
+/// Seeds one session file carrying the six digest-shape events and returns
+/// the store, the project root and the projection timestamp (the fixture
+/// both activity-log pins share).
+fn seeded_activity_session(
+    tag: &str,
+) -> (
+    MemoryStore,
+    std::path::PathBuf,
+    chrono::DateTime<chrono::Utc>,
+    TempGuard,
+) {
+    let (store, guard) = guarded_store(tag);
+    let project_root = store.dir().parent().expect("store sits under the project");
+    let sessions = project_root.join("sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    let ts = chrono::Utc::now();
+    let event_line = |seq: u64, kind: serde_json::Value| -> String {
+        serde_json::json!({
+            "seq": seq,
+            "ts": ts.to_rfc3339(),
+            "turn_id": format!("t{seq}"),
+            "kind": kind,
+        })
+        .to_string()
+    };
+    let lines = [
+        event_line(
+            1,
+            serde_json::json!({"type": "user_prompt", "text": "fix the login bug\nsecond line"}),
+        ),
+        event_line(
+            2,
+            serde_json::json!({"type": "assistant_text", "index": 0, "text": "looking into it"}),
+        ),
+        event_line(
+            3,
+            serde_json::json!({"type": "tool_call", "call_id": "c1", "tool_name": "bash", "arguments": {"command": "rg -n login src/"}}),
+        ),
+        event_line(
+            4,
+            serde_json::json!({"type": "tool_result", "call_id": "c1", "ok": false, "tool_name": "bash", "reference": "denied"}),
+        ),
+        event_line(
+            5,
+            serde_json::json!({"type": "tool_result", "call_id": "c2", "ok": true, "tool_name": "bash", "reference": "fine"}),
+        ),
+        event_line(
+            6,
+            serde_json::json!({"type": "steer", "instruction": "use the cached path"}),
+        ),
+    ];
+    std::fs::write(sessions.join("01sessionabc.jsonl"), lines.join("\n")).expect("session write");
+    let root = project_root.to_path_buf();
+    (store, root, ts, guard)
+}
+
+#[test]
+fn test_activity_log_projection_digest_shapes() {
+    // The digest layer (the CC KAIROS `logs/` port): one line per carried
+    // event, prefix-coded, folded to the event's UTC day; streaming and
+    // lifecycle kinds stay out; successful tool results stay out (the call
+    // line carries the intent, the digest adds failures only).
+    let (store, project_root, ts, _guard) = seeded_activity_session("activity-log");
+    let projection = super::activity_log::project(&store, &project_root, ts);
+    assert!(
+        projection.error.is_none(),
+        "clean projection: {:?}",
+        projection.error
+    );
+    let day = ts.format("%Y/%m/%Y-%m-%d").to_string();
+    let digest_path = projection.logs_dir.join(format!("{day}.md"));
+    let digest = std::fs::read_to_string(&digest_path).expect("digest written");
+    let time = ts.format("%H:%M").to_string();
+    assert!(
+        digest.contains(&format!("## {time} session 01sessio")),
+        "the session head names the file stem's first 8 chars: {digest}"
+    );
+    assert!(
+        digest.contains(&format!("> {time} fix the login bug second line")),
+        "multi-line user text folds to one digest line: {digest}"
+    );
+    assert!(
+        digest.contains(&format!("< {time} looking into it")),
+        "assistant text carries the `<` face: {digest}"
+    );
+    assert!(
+        digest.contains(&format!(". {time} bash {{\"command\"")),
+        "the tool call carries an argument snippet: {digest}"
+    );
+    assert!(
+        digest.contains(&format!(". {time} bash failed")),
+        "a failed result adds the failure line: {digest}"
+    );
+    assert!(
+        digest.contains(&format!("> {time} [steer] use the cached path")),
+        "steer rides the user face: {digest}"
+    );
+    assert_eq!(
+        digest.lines().filter(|line| line.starts_with(". ")).count(),
+        2,
+        "the successful result adds NO line (call + failure only): {digest}"
+    );
+}
+
+#[test]
+fn test_activity_log_cursor_appends_only_new_events() {
+    // The cursor: re-projecting with nothing new is byte-stable; a new
+    // event appends exactly its own line at the digest tail.
+    let (store, project_root, ts, _guard) = seeded_activity_session("activity-cursor");
+    let projection = super::activity_log::project(&store, &project_root, ts);
+    assert!(projection.error.is_none());
+    let day = ts.format("%Y/%m/%Y-%m-%d").to_string();
+    let digest_path = projection.logs_dir.join(format!("{day}.md"));
+    let before = std::fs::read_to_string(&digest_path).expect("digest");
+    let again = super::activity_log::project(&store, &project_root, ts);
+    assert!(again.error.is_none());
+    assert_eq!(
+        before,
+        std::fs::read_to_string(&digest_path).expect("digest"),
+        "an empty projection is byte-stable"
+    );
+    let tail = serde_json::json!({
+        "seq": 7,
+        "ts": ts.to_rfc3339(),
+        "turn_id": "t7",
+        "kind": {"type": "user_prompt", "text": "follow-up question"},
+    })
+    .to_string();
+    let session = project_root.join("sessions").join("01sessionabc.jsonl");
+    let lines_before = std::fs::read_to_string(&session).expect("session");
+    std::fs::write(&session, format!("{lines_before}\n{tail}")).expect("session append");
+    let grown = super::activity_log::project(&store, &project_root, ts);
+    assert!(grown.error.is_none());
+    let after_append = std::fs::read_to_string(&digest_path).expect("digest");
+    let added: Vec<String> = after_append
+        .strip_prefix(&before)
+        .expect("the digest only grows at the tail")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let time = ts.format("%H:%M").to_string();
+    assert_eq!(
+        added,
+        vec![format!("> {time} follow-up question")],
+        "exactly the new event's line lands: {after_append}"
     );
 }
 
@@ -868,6 +1016,7 @@ fn test_dream_prompt_asset_matches_compiled_structural() {
         "## Phase 4 — Prune and index",
         "{{MEMORY_DIR}}",
         "{{TRANSCRIPT_DIR}}",
+        "{{LOGS_DIR}}",
         "{{INDEX_MAX_LINES}}",
         "Reconcile memories against project instruction files",
         "absolute dates",
@@ -1473,10 +1622,12 @@ fn test_dream_prompt_references_index_caps() {
 
 #[test]
 fn test_dream_agent_registry_bash_readonly_surface() {
-    // The dream child's registry (2026-09-23 revision — user decision
-    // aligning with CC's tool filter): read/grep/glob/bash in,
-    // write/edit gated to the store, and the bash surface confined to
-    // read-only pipelines plus store-internal `.md` rm at the gate.
+    // The dream child's table (the 2026-10-16 wire-parity revision): the
+    // FULL parent table rides the child's wire request so the provider cache
+    // prefix survives the fork — the restriction lives at the execution face
+    // instead. The six in-set tools pass through unwrapped; out-of-set tools
+    // deny at `run`. The bash surface stays confined to read-only pipelines
+    // plus store-internal `.md` rm at the gate.
     let (recaller, _agent, _guard) = recaller_over("dream-tools", 1, |_| {
         vec![vec![ProviderChunk::Text {
             text: "done".to_owned(),
@@ -1488,8 +1639,8 @@ fn test_dream_agent_registry_bash_readonly_surface() {
         assert!(child.get(name).is_some(), "the dream table includes {name}");
     }
     assert!(
-        child.get("task").is_none(),
-        "task is not in the dream child's table"
+        child.get("task").is_some(),
+        "out-of-set tools stay in the table for wire parity (denied at run)"
     );
     // The bash surface rides the gate: a read-only pipeline passes, an
     // out-of-store rm is denied with a diagnostic.
@@ -1500,6 +1651,75 @@ fn test_dream_agent_registry_bash_readonly_surface() {
     assert_eq!(gate.evaluate(&pipeline).decision, Decision::Allow);
     assert_eq!(gate.evaluate(&escape).decision, Decision::Deny);
     assert!(gate.denials().contains(&escape), "denial recorded");
+}
+
+#[test]
+fn test_memory_child_wire_table_matches_parent_byte_for_byte() {
+    // The wire-parity contract (the 2026-10-16 revision): the child table
+    // serializes to the SAME bytes as the parent's, in the same order — any
+    // drift forks the provider cache prefix at the tools section and
+    // cold-prefills the whole inherited session on the child's first round.
+    let (recaller, _agent, _guard) = recaller_over("child-table-parity", 1, |_| {
+        vec![vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]]
+    });
+    let parent = recaller.registry_handle();
+    let child = super::restricted_child_registry(&parent);
+    assert!(
+        parent.names().len() > super::EXTRACTION_TOOLS.len(),
+        "the production table carries more than the six in-set tools (the assertion is empty otherwise)"
+    );
+    assert_eq!(
+        child.schema_json(),
+        parent.schema_json(),
+        "the child table's wire bytes must equal the parent's"
+    );
+    // The in-set tools are the parent's OWN objects — no wrapper sits
+    // between the model's call and the real tool.
+    for name in super::EXTRACTION_TOOLS {
+        let child_tool = child.get(name).expect("in-set tool present");
+        let parent_tool = parent.get(name).expect("parent tool present");
+        assert!(
+            Arc::ptr_eq(&child_tool, &parent_tool),
+            "{name} passes through unwrapped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_memory_child_denies_out_of_set_tools_at_run() {
+    // The execution face of the same contract: an out-of-set tool refuses
+    // with a failed tool result (never a panic, never a silent success),
+    // while an in-set tool still executes.
+    let (recaller, _agent, _guard) = recaller_over("child-deny-run", 1, |_| {
+        vec![vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]]
+    });
+    let parent = recaller.registry_handle();
+    let child = super::restricted_child_registry(&parent);
+    let spill = temp_base("child-deny-run-ctx");
+    let ctx = ToolContext::new(spill.clone(), spill);
+    let denied = child.get("task").expect("task rides the table");
+    let outcome = denied
+        .run(&ctx, serde_json::json!({"prompt": "delegate"}))
+        .await
+        .expect("the denial is a tool result, not a tool error");
+    assert!(outcome.is_error, "the denial surfaces as a failed result");
+    assert!(
+        outcome.text.contains("task"),
+        "the denial names the refused tool: {}",
+        outcome.text
+    );
+    let allowed = child.get("grep").expect("grep is in-set");
+    let outcome = allowed
+        .run(&ctx, serde_json::json!({"pattern": "x", "path": "."}))
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "the in-set tool still executes (grep over the cwd): {outcome:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,7 +2385,11 @@ fn test_memory_prompt_dir_paths_sanitized() {
         extraction.contains(&base.display().to_string()),
         "extraction prompt carries the real resolvable path: {extraction}"
     );
-    let dream = super::dream_prompt(&store, base.parent().unwrap_or(std::path::Path::new("/")));
+    let dream = super::dream_prompt(
+        &store,
+        base.parent().unwrap_or(std::path::Path::new("/")),
+        &store.dir().join("logs"),
+    );
     assert!(
         dream.contains(&base.display().to_string()),
         "dream prompt carries the real resolvable path: {dream}"
@@ -2513,6 +2737,11 @@ fn test_dream_settle_unparsable_file_kept_and_diagnosed() {
     );
     assert_eq!(settle.diagnostics.len(), 1);
     assert!(settle.diagnostics[0].contains("unparsable"));
+    assert!(
+        settle.diagnostics[0].contains("malformed line"),
+        "the underlying parse reason rides the diagnostic (an operator must be able to see WHY a cat-clean file was refused): {}",
+        settle.diagnostics[0]
+    );
     assert!(
         store.read_index().is_empty(),
         "the refused file earns no index line"

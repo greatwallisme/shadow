@@ -22,11 +22,11 @@ Tool constraints for this run: shell access is restricted to read-only commands 
 
 Look for new information worth persisting. Sources in rough priority order:
 
-1. **Session transcripts** (`.jsonl` files under the transcripts directory) — the append-only activity stream, one file per session. Read the most recent 1–3 days of sessions; each line is a JSON event prefixed-coded by `type` (`user_prompt` user, `assistant_text` assistant, `tool_call` tool calls).
+1. **Activity logs** (`{{LOGS_DIR}}/YYYY/MM/YYYY-MM-DD.md`) — the append-only digest, one line per event, prefix-coded (`>` user, `<` assistant, `.` tool; `##` starts a session). Read the most recent 1–3 days; these lines carry the sessions' shape without the JSONL bulk.
 2. **Existing memories that drifted** — facts that contradict something you see in the codebase now
-3. **Transcript search** — if you need specific context (e.g., "what was the error message from yesterday's build failure?"), grep the JSONL transcripts for narrow terms: `grep -rn "<narrow term>" {{TRANSCRIPT_DIR}}/ --include="*.jsonl" | tail -50`
+3. **Transcript search** — when a digest line points at something you need in full (e.g., "what was the error message from yesterday's build failure?"), grep the JSONL transcripts narrowly for it; never read a whole transcript: `grep -rn "<narrow term>" {{TRANSCRIPT_DIR}}/ --include="*.jsonl" | tail -50`
 
-Don't exhaustively read transcripts. Look only for things you already suspect matter.
+Don't exhaustively read anything. Look only for things you already suspect matter.
 
 ## Phase 3 — Consolidate
 

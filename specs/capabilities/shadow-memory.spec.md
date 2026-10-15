@@ -139,12 +139,14 @@ satisfies: [REQ-SHADOW-014]
   那么 分叉 LLM 代理完成 Orient / Gather / Consolidate / Prune 四阶段、
   索引压回上限、报告回显时间线（`.consolidate-lock` 下执行）
 
-场景: dream 子代理工具面受限
+场景: dream 子代理工具表字节镜像与执行面受限
   测试:
-    过滤: test_dream_agent_tool_surface_restricted
+    过滤: test_memory_child_wire_table_matches_parent_byte_for_byte
     层级: 单元
-  当 构造 dream 子代理注册表
-  那么 read/grep/glob 放行、write/edit 仅 store.dir、bash 零注册
+  当 构造 dream / 提取子代理注册表
+  那么 子代理 wire 工具表与父会话表逐字节同序镜像（前缀缓存不因 fork 断裂）、
+  read/grep/glob/write/edit/bash 原样放行（write/edit 与 bash 仍过门控限 store）、
+  其余工具保留在表内但在执行层拒绝并返回失败工具结果
 
 场景: 相对日期由 LLM 语境级绝对化
   测试:
