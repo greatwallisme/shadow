@@ -1722,6 +1722,99 @@ async fn test_memory_child_denies_out_of_set_tools_at_run() {
     );
 }
 
+/// A minimal extension-sourced tool for the provenance pin (any name the
+/// production table does not carry).
+#[derive(Debug)]
+struct ExtensionProvenanceStub {
+    def: crate::tools::ToolDefinition,
+}
+
+impl crate::tools::Tool for ExtensionProvenanceStub {
+    fn definition(&self) -> &crate::tools::ToolDefinition {
+        &self.def
+    }
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    {
+        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("stub")) })
+    }
+}
+
+#[test]
+fn test_memory_child_registry_carries_extension_provenance() {
+    // Review fix TS-10's provenance discipline on the mirror path: an
+    // extension-sourced tool keeps its tier entry in the child registry, so
+    // the contract-206 `is_builtin` faces stay truthful there too — the
+    // built-in channel would silently flip it.
+    let parent = ToolRegistry::new();
+    parent.register_extension(
+        Arc::new(ExtensionProvenanceStub {
+            def: crate::tools::ToolDefinition {
+                name: "mcp_extra".to_owned(),
+                description: "extension surface".to_owned(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: true,
+                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            },
+        }),
+        crate::tools::ExtensionTier::Mcp,
+    );
+    let child = super::restricted_child_registry(&parent);
+    assert_eq!(
+        child.extension_tier("mcp_extra"),
+        Some(crate::tools::ExtensionTier::Mcp),
+        "the child copy carries the extension tier, not a built-in slot"
+    );
+}
+
+#[test]
+fn test_activity_log_digest_never_enters_topic_scan() {
+    // The digest subtree must stay invisible to the topic scan (top-level
+    // `.md` names only, dot files excluded): digest files entering the
+    // settle would feed their `>`/`<` lines back as unparsable diagnostics
+    // and index rows. The cursor file rides the same exclusion.
+    let (store, project_root, ts, _guard) = seeded_activity_session("activity-log-invisible");
+    let projection = super::activity_log::project(&store, &project_root, ts);
+    assert!(projection.error.is_none());
+    assert!(
+        store.topic_files().is_empty(),
+        "no digest artifact may surface as a topic file: {:?}",
+        store.topic_files()
+    );
+}
+
+#[test]
+fn test_dream_settle_unparsable_diagnostic_clipped() {
+    // The parse reason echoes model-authored bytes (`MalformedLine` carries
+    // the offending line verbatim): a huge colon-less frontmatter line must
+    // reach the timeline/stderr/session faces clipped to the diagnostic
+    // budget, never as an unbounded line.
+    let (store, _guard) = guarded_store("unparsable-clip");
+    let huge = "x".repeat(4 * 1024 * 1024);
+    let markdown = format!("---\nname: t\ndescription: hook\n{huge}\n---\nbody");
+    std::fs::write(store.dir().join("huge.md"), markdown).expect("topic write");
+    let settle = super::dream_settle(&store, &[]).expect("settle succeeds");
+    assert_eq!(settle.diagnostics.len(), 1);
+    let diagnostic = &settle.diagnostics[0];
+    assert!(
+        diagnostic.chars().count() <= super::DIAGNOSTIC_MAX_CHARS + 64,
+        "the echoed line clips to the diagnostic budget: {} chars",
+        diagnostic.chars().count()
+    );
+    assert!(
+        diagnostic.ends_with("…; kept on disk, not indexed)"),
+        "the clip lands inside the reason, the suffix stays intact: {diagnostic}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Contract 160 revision: the read-time index truncation the memory layer
 // performs at assembly (the WARNING the model and the operator both see).

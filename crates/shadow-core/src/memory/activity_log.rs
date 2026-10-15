@@ -129,7 +129,15 @@ pub(crate) fn project(
             .and_then(|stem| stem.to_str())
             .unwrap_or("session");
         if let Some(max_seq) = project_session_file(path, session_id, last, &mut per_day) {
-            cursor.sessions.insert(name.to_owned(), max_seq);
+            // A zero high-water means the read yielded nothing parseable (a
+            // just-created or still-flushing session file): leaving the
+            // cursor unset keeps `header_pending` armed, so the session head
+            // lands with the first real digest line instead of being lost to
+            // an empty first read (seq is 1-based, so any parsed event
+            // exceeds it).
+            if max_seq > 0 {
+                cursor.sessions.insert(name.to_owned(), max_seq);
+            }
         }
     }
     // Past-cursor entries for files that vanished only accumulate; prune
@@ -269,7 +277,11 @@ fn clip(text: &str) -> String {
     clip_with(text, LINE_MAX_CHARS)
 }
 
-fn clip_with(text: &str, max: usize) -> String {
+/// Clips to a char-boundary budget with an ellipsis. Shared beyond the
+/// digest: the settle's parse-reason diagnostics carry model-authored bytes
+/// (`MalformedLine` echoes the offending line verbatim) and ride the same
+/// fragment budget discipline.
+pub(crate) fn clip_with(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }

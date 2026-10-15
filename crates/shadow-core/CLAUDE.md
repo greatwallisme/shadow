@@ -36,8 +36,8 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   `activity_log.rs` 投影的紧凑活动日志（store `logs/YYYY/MM/*.md`，`>`/`<`/`.`
   行前缀+会话头，seq 游标增量，投影降级带诊断回落 transcripts）；
   settle 双面共享 `settle_core` 单源——dream 面（180）规范化重写文件（unparsable
-  诊断携带真实解析原因），提取面 `extraction_settle` 索引单面不重写文件（重写即清
-  用户字节，钉死）；事件面=事件时序拆分（DreamStarted 先发）+ MemorySaved 横幅
+  诊断携带真实解析原因，200 字帽防模型原行回灌用户面），提取面 `extraction_settle`
+  索引单面不重写文件（重写即清用户字节，钉死）；事件面=事件时序拆分（DreamStarted 先发）+ MemorySaved 横幅
   （saved/improved）+ MemoryStaleReminder 下回合头 tail 注入（缓存前缀不变，
   wire v24）；门链 DebugTrace 探针（2C，--debug 可见）；召回注入体块头 stem 与
   正文同过卫生

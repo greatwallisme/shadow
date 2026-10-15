@@ -1777,6 +1777,23 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// One consistent point-in-time image of the table: `(name, tool)`
+    /// pairs collected under a single read guard, insertion order kept.
+    /// Byte-parity copiers (the memory children's wire-table mirror) need
+    /// the atomic view — a `names()` walk with per-name `get()` calls can
+    /// interleave with a concurrent extension re-registration and capture a
+    /// torn table, the exact cache-prefix break the mirror exists to
+    /// prevent.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, Arc<dyn Tool>)> {
+        self.tools
+            .read()
+            .expect("tool registry lock")
+            .iter()
+            .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
+            .collect()
+    }
+
     /// The number of registered tools.
     #[must_use]
     pub fn len(&self) -> usize {

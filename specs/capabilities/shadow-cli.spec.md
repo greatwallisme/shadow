@@ -3687,14 +3687,15 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 对比 specs/assets/shadow-180-dream-prompt.md 与编译副本字节
   那么 完全一致且含四阶段标题、索引帽引用、Reconcile 段（防资产漂移）
 
-场景: dream 子代理工具面受限
+场景: dream 子代理执行面受限（工具表字节镜像下的门控）
   测试:
     过滤: test_dream_agent_registry_bash_readonly_surface
     层级: 单元
   当 构造 dream 子代理注册表并评估 bash 请求
   那么 read/grep/glob/bash 在表、write/edit 经门限 store.dir、只读管线
   与 store 内 .md 的 rm 放行、越界写与写形 bash 被拒并留诊断
-  （2026-09-23 二次修订：bash 入表，原 excludes_bash 守卫随工具面改钉）
+  （2026-09-23 二次修订：bash 入表，原 excludes_bash 守卫随工具面改钉；
+  2026-10-16 修订：工具表改父表字节镜像不裁剪，受限面全在执行层门控）
 
 <!-- 来源: shadow-180-m5-memory-quality-overhaul -->
 ### Rule: turn-end-dream — 回合末尝试臂（2026-09-23 二次修订新增）

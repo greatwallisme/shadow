@@ -96,6 +96,13 @@ const RECALL_MAX_FILE_LINES: usize = 200;
 /// Topic files injected per recall round (contract 025's ≤5 per round).
 const RECALL_MAX_TOPICS: usize = 5;
 
+/// Settle-diagnostic text budget: a parse-reason diagnostic echoes
+/// model-authored bytes (`MalformedLine` carries the offending frontmatter
+/// line verbatim), so the reason clips on a char boundary like every other
+/// carried fragment — the timeline/stderr/session faces never render an
+/// unbounded line.
+const DIAGNOSTIC_MAX_CHARS: usize = 200;
+
 /// The dream reflection prompt template compiled in from the crate-internal
 /// markdown asset (contract 180; byte-identical copy of the reviewed
 /// finalization asset `specs/assets/shadow-180-dream-prompt.md`, the same
@@ -405,14 +412,27 @@ const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 /// memory forks through a permission callback over an unchanged table.
 fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
     let child_registry = ToolRegistry::new();
-    for name in registry.names() {
-        let Some(tool) = registry.get(&name) else {
-            continue;
-        };
-        if EXTRACTION_TOOLS.contains(&name.as_str()) {
-            child_registry.register(tool);
+    // ONE consistent image of the parent table ([`ToolRegistry::snapshot`]):
+    // a two-phase names()/get() walk could interleave with a concurrent
+    // extension re-registration and capture a torn table — the exact
+    // intermittent cache-prefix break this mirror exists to prevent.
+    for (name, tool) in registry.snapshot() {
+        let tool: Arc<dyn Tool> = if EXTRACTION_TOOLS.contains(&name.as_str()) {
+            tool
         } else {
-            child_registry.register(Arc::new(ChildDeniedTool { inner: tool }));
+            Arc::new(ChildDeniedTool { inner: tool })
+        };
+        // Review fix TS-10's provenance discipline on the mirror path: an
+        // extension-sourced tool enters through the tier-arbitrated channel
+        // so its tier entry lands in the child registry too — otherwise it
+        // would read as built-in here and contract 206's `is_builtin` faces
+        // would misfire. (No refusal is possible: each name registers once
+        // into a fresh registry.)
+        match registry.extension_tier(&name) {
+            Some(tier) => {
+                child_registry.register_extension(tool, tier);
+            }
+            None => child_registry.register(tool),
         }
     }
     child_registry
@@ -421,9 +441,14 @@ fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
 /// The wire-parity denial wrapper: the definition passes through untouched
 /// so the serialized table matches the parent's request byte-for-byte, and
 /// `run` refuses with a fixed denial the model reads as a failed tool
-/// result. The permission gate stays the second layer — in-set tools still
-/// route their writes and bash lines through it, and out-of-set calls are
-/// normally denied there before this wrapper is ever reached.
+/// result. This wrapper is the ONLY denial face for out-of-set tools — the
+/// permission gate is consulted solely inside the state-changing tools' own
+/// run paths (write/edit/apply_patch build the `"<tool> <path>"` gate text;
+/// bash/ssh gate their command lines), so a call to any other tool always
+/// reaches here. In-set write/edit/bash lines still evaluate their gate
+/// texts as the second layer. Denials here are failed tool RESULTS and
+/// intentionally stay out of the gate's denial trail — the same shape as
+/// the pre-parity unknown-tool refusal this wrapper replaced.
 #[derive(Debug)]
 struct ChildDeniedTool {
     inner: Arc<dyn Tool>,
@@ -926,7 +951,10 @@ fn settle_core(
         if let Err(error) = &parse_result {
             report.diagnostics.push(format!(
                 "{label}: unparsable frontmatter ({}; kept on disk, not indexed)",
-                sanitize_memory_text(&error.to_string())
+                activity_log::clip_with(
+                    &sanitize_memory_text(&error.to_string()),
+                    DIAGNOSTIC_MAX_CHARS
+                )
             ));
         }
         let Ok(mut parsed) = parse_result else {

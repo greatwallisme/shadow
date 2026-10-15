@@ -53,7 +53,24 @@ satisfies: [REQ-SHADOW-014]
     层级: 单元
   假设 手写 frontmatter 字段间含空行
   当 `from_markdown` 解析
-  那么 解析成功且字段齐全（空行是排版不是内容；无冒号行仍报 MalformedLine）
+  那么 解析成功且字段齐全（空行是排版不是内容；ASCII 与全角冒号皆无的行仍报 MalformedLine）
+
+场景: frontmatter 容忍模型笔误形（2026-10-16 修订）
+  测试:
+    过滤: test_theme_file_frontmatter_tolerates_model_written_shapes
+    层级: 单元
+  假设 LLM 写手产出 ASCII 大写 type 词或全角冒号键分隔行
+  当 `from_markdown` 解析
+  那么 type 词 ASCII 大小写折叠入封闭词汇表（未知词仍拒绝并携带原值）、
+  行内无 ASCII 冒号时全角冒号作键分隔、有 ASCII 冒号则全角冒号随值 verbatim
+
+场景: frontmatter 不可见字节形存活（2026-10-16 修订）
+  测试:
+    过滤: test_theme_file_frontmatter_survives_bom_and_crlf
+    层级: 单元
+  假设 跨服务器搬运的文件带 BOM 或 CRLF
+  当 `from_markdown` 解析
+  那么 解析成功且字段齐全（共享切分器容错在记忆层回归钉死）
 
 场景: 写时裁剪返回计数（2026-09-23 修订，MEM-5）
   测试:
@@ -139,14 +156,29 @@ satisfies: [REQ-SHADOW-014]
   那么 分叉 LLM 代理完成 Orient / Gather / Consolidate / Prune 四阶段、
   索引压回上限、报告回显时间线（`.consolidate-lock` 下执行）
 
-场景: dream 子代理工具表字节镜像与执行面受限
+场景: dream 子代理工具表字节镜像
   测试:
     过滤: test_memory_child_wire_table_matches_parent_byte_for_byte
     层级: 单元
   当 构造 dream / 提取子代理注册表
   那么 子代理 wire 工具表与父会话表逐字节同序镜像（前缀缓存不因 fork 断裂）、
-  read/grep/glob/write/edit/bash 原样放行（write/edit 与 bash 仍过门控限 store）、
-  其余工具保留在表内但在执行层拒绝并返回失败工具结果
+  受限集 read/grep/glob/write/edit/bash 传父对象原样放行
+  （write/edit 与 bash 仍过门控限 store，门控面另见 shadow-cli 侧同族场景）
+
+场景: 扩展工具入子表携 tier 档案（2026-10-16 修订）
+  测试:
+    过滤: test_memory_child_registry_carries_extension_provenance
+    层级: 单元
+  当 父表含扩展来源工具再构造子代理注册表
+  那么 子表同名工具保留原 ExtensionTier 档案（不经 built-in 通道抹成 built-in）
+
+场景: 表内受限工具执行层拒绝（2026-10-16 修订）
+  测试:
+    过滤: test_memory_child_denies_out_of_set_tools_at_run
+    层级: 单元
+  当 子代理调用表内非受限集工具
+  那么 返回失败工具结果并点名被拒工具（绝不 panic、绝不静默成功）、
+  受限集工具照常执行
 
 场景: 相对日期由 LLM 语境级绝对化
   测试:
@@ -179,6 +211,28 @@ satisfies: [REQ-SHADOW-014]
   当 auto_dream_on_exit=true 且 dream_timeout_secs=120（默认）时会话退出
   那么 drain 后执行 LLM dream、超时上限生效、TUI 黄色 dreaming... 随起随灭；
   false 时零执行
+
+场景: 活动日志投影摘要形（2026-10-16 修订）
+  测试:
+    过滤: test_activity_log_projection_digest_shapes
+    层级: 单元
+  当 dream 前投影近 3 天会话 JSONL
+  那么 摘要行按前缀编码落入 store `logs/YYYY/MM/` 日文件（会话头、
+  用户/助手/工具行、失败结果行，成功结果零行）、流式与生命周期面不投影
+
+场景: 活动日志游标增量（2026-10-16 修订）
+  测试:
+    过滤: test_activity_log_cursor_appends_only_new_events
+    层级: 单元
+  当 同一会话文件二次投影或尾部新增事件后再投影
+  那么 空投影字节稳定、新事件恰落自身一行于摘要尾（seq 游标增量不重不漏）
+
+场景: 活动日志对主题扫描不可见（2026-10-16 修订）
+  测试:
+    过滤: test_activity_log_digest_never_enters_topic_scan
+    层级: 单元
+  当 投影写入 `logs/` 子树后再扫主题文件
+  那么 零摘要工件进主题面（顶层 `.md` 名扫描，digest 永不入索引不入 settle）
 
 <!-- 来源: shadow-025-auto-memory -->
 ### Rule: crate-guards — 记忆 crate 守卫（2026-09-24 自 160/180 迁入）
