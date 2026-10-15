@@ -366,11 +366,11 @@ impl AgentLoop {
         self.request_cache = None;
         // Reactive recovery budgets are per-turn (contract 198): the strip
         // projection too — a later turn re-applies it on demand if the
-        // overflow recurs. The mid-stream idle re-dispatch budget likewise
-        // (contract 216).
+        // overflow recurs. The mid-stream idle re-dispatch budget is NOT
+        // listed here: it re-arms per dispatch round in `drive_turn`
+        // (contract 216 revision).
         self.reactive_recovery_attempted = false;
         self.media_strip_attempted = false;
-        self.stream_retry_remaining = STREAM_RETRY_BUDGET;
         self.strip_images_in_request = false;
         self.suppress_stop_hooks = false;
         // Contract 229 review fix: the subagent feedback cap is per turn, and
@@ -861,10 +861,6 @@ impl AgentLoop {
         // Contract 229: the consecutive stop-block count is per turn.
         self.stop_continuation_count = 0;
         let mut text_index = 0u32;
-        // One backoff instance across the turn's stream retries (contract
-        // 216, codex `ResponsesStreamRetryState` shape): consecutive stalls
-        // walk the exponential ladder instead of restarting at the base.
-        let mut retry_backoff = shadow_provider::ExponentialBackoff::new();
         // The cancel handle for the retry backoff sleep (contract 216): the
         // stream poll already races the flag; the sleep must too.
         let cancel_flag = self.cancel.flag();
@@ -886,6 +882,14 @@ impl AgentLoop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
+            // The mid-stream retry budget and its backoff ladder re-arm at
+            // EVERY dispatch round (contract 216 revision): codex declares
+            // its `ResponsesStreamRetryState` inside the per-sampling-step
+            // function, so a round that burned reconnects never taxes the
+            // next round — the old per-turn budget surfaced a later stall
+            // as "attempt 3/3" and failed the turn one stall early.
+            self.stream_retry_remaining = self.stream_retry_budget;
+            let mut retry_backoff = shadow_provider::ExponentialBackoff::new();
             // LSP diagnostics injection (contract 204, D2 定夺默认开;
             // 2026-09-17 修订): drained before EVERY provider request —
             // the first loop iteration subsumes the old turn-boundary arm,
@@ -935,6 +939,11 @@ impl AgentLoop {
                         // Stop/StopFailure hook faces suppressed (the
                         // death-spiral guard, CC query.ts:1143-1147).
                         if self.recover_from_overflow(events, &error).await {
+                            // The chain's re-dispatch is a NEW request: it
+                            // re-arms the stream budget and ladder like any
+                            // round head (contract 216 revision).
+                            self.stream_retry_remaining = self.stream_retry_budget;
+                            retry_backoff = shadow_provider::ExponentialBackoff::new();
                             recovery_pending_success = true;
                             continue;
                         }
@@ -975,7 +984,7 @@ impl AgentLoop {
                         // exhaustion and every non-transient class fall
                         // through to the ordinary error face below.
                         self.stream_retry_remaining -= 1;
-                        let attempt = STREAM_RETRY_BUDGET - self.stream_retry_remaining;
+                        let attempt = self.stream_retry_budget - self.stream_retry_remaining;
                         let wait = retry_backoff.next_interval();
                         // codex order: surface the reconnect face FIRST, then
                         // sleep — the user sees the retry before the wait,
@@ -997,7 +1006,7 @@ impl AgentLoop {
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::StreamRetried {
                                     attempt,
-                                    max_retries: STREAM_RETRY_BUDGET,
+                                    max_retries: self.stream_retry_budget,
                                 },
                                 origin: None,
                             },

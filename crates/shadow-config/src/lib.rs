@@ -1338,6 +1338,12 @@ pub struct SessionLimits {
     /// vision (vLLM, Ollama, ...) stops image input before it can poison
     /// history with requests the upstream 400s.
     pub accepts_images: bool,
+    /// The mid-stream retry budget (contract 216) —
+    /// `provider.<active>.stream_max_retries`, default
+    /// [`DEFAULT_STREAM_MAX_RETRIES`]. The budget re-arms at every provider
+    /// dispatch round; applied through the CLI `apply_session_limits`
+    /// funnel and the SDK `new_with_limits`.
+    pub stream_max_retries: u32,
 }
 
 impl SessionLimits {
@@ -1371,6 +1377,75 @@ fn read_non_negative_u64(config: &Config, key: &str) -> Result<Option<u64>, Stri
         }
         Some(other) => Err(format!("{key} must be a non-negative integer, got {other}")),
     }
+}
+
+/// The default dispatch retry count (the HLD §7 reliability envelope the
+/// three adapters ship): the `[provider.<name>] max_retries` value when
+/// the key is absent. Mirrors the adapter config structs' built-in
+/// default so the resolver and the adapters can never disagree.
+pub const DEFAULT_PROVIDER_MAX_RETRIES: u32 = 3;
+
+/// The default mid-stream retry budget (contract 216): the
+/// `provider.<active>.stream_max_retries` value when the key is absent.
+/// Matches the core loop's built-in `STREAM_RETRY_BUDGET`.
+pub const DEFAULT_STREAM_MAX_RETRIES: u32 = 3;
+
+/// Reads one `[provider.<name>]` retry-count key: non-negative (`0` is
+/// legal and means no re-sends), defaulting when absent, u32-ranged. The
+/// single source for the dispatch (`max_retries`) and mid-stream
+/// (`stream_max_retries`) faces — a mistyped value fails startup, never
+/// silently unset.
+fn provider_retry_count(
+    config: Option<&Config>,
+    provider: &str,
+    key: &str,
+    default: u32,
+) -> Result<u32, String> {
+    let Some(config) = config else {
+        return Ok(default);
+    };
+    let full_key = format!("provider.{provider}.{key}");
+    match read_non_negative_u64(config, &full_key)? {
+        None => Ok(default),
+        Some(value) => {
+            u32::try_from(value).map_err(|source| format!("{full_key} out of range: {source}"))
+        }
+    }
+}
+
+/// The `[provider.<name>] max_retries` dispatch retry count (default
+/// [`DEFAULT_PROVIDER_MAX_RETRIES`]): how many re-sends a dispatch-level
+/// transient failure (429 / 503 / connect) gets after the first attempt.
+///
+/// # Errors
+///
+/// Returns a classified error naming the key when the value is negative,
+/// not an integer, or beyond `u32` range.
+pub fn provider_max_retries(config: Option<&Config>, provider: &str) -> Result<u32, String> {
+    provider_retry_count(
+        config,
+        provider,
+        "max_retries",
+        DEFAULT_PROVIDER_MAX_RETRIES,
+    )
+}
+
+/// The `provider.<active>.stream_max_retries` mid-stream retry budget
+/// (default [`DEFAULT_STREAM_MAX_RETRIES`]): how many times the
+/// core loop re-sends a request whose STREAM died mid-flight (idle kill /
+/// transport drop / 5xx). The budget re-arms at every dispatch round.
+///
+/// # Errors
+///
+/// Returns a classified error naming the key when the value is negative,
+/// not an integer, or beyond `u32` range.
+pub fn provider_stream_max_retries(config: Option<&Config>, provider: &str) -> Result<u32, String> {
+    provider_retry_count(
+        config,
+        provider,
+        "stream_max_retries",
+        DEFAULT_STREAM_MAX_RETRIES,
+    )
 }
 
 /// The resolved `[memory]` auto-memory settings (contract 160): the single
@@ -1619,6 +1694,7 @@ pub fn resolve_session_limits_with_images(
             turn_timeout: None,
             subagent_turn_timeout: None,
             accepts_images: capability_accepts_images,
+            stream_max_retries: DEFAULT_STREAM_MAX_RETRIES,
         });
     };
     // The active provider resolves through the single default_provider
@@ -1652,12 +1728,16 @@ pub fn resolve_session_limits_with_images(
             ));
         }
     };
+    // The mid-stream retry budget resolves through the same per-provider
+    // single source as the dispatch count (contract 216).
+    let stream_max_retries = provider_stream_max_retries(Some(config), active)?;
     Ok(SessionLimits {
         context_window,
         max_output_tokens,
         turn_timeout,
         subagent_turn_timeout,
         accepts_images,
+        stream_max_retries,
     })
 }
 
@@ -3545,6 +3625,73 @@ pub(crate) mod tests {
         assert_eq!(
             limits.subagent_turn_timeout, None,
             "absence spells unbounded"
+        );
+    }
+
+    #[test]
+    fn test_provider_retry_keys_resolution() {
+        // The dispatch (`max_retries`) and mid-stream (`stream_max_retries`)
+        // retry counts resolve per active provider; absence falls to the
+        // documented defaults and an explicit value overrides either face.
+        let base = loader_with(BTreeMap::new())
+            .load()
+            .expect("loads merged config");
+        let limits = super::resolve_session_limits_with_images(200_000, false, Some(&base))
+            .expect("resolves limits");
+        assert_eq!(
+            limits.stream_max_retries,
+            super::DEFAULT_STREAM_MAX_RETRIES,
+            "absence spells the documented stream default"
+        );
+        assert_eq!(
+            super::provider_max_retries(Some(&base), "deepseek").expect("resolves"),
+            super::DEFAULT_PROVIDER_MAX_RETRIES,
+            "absence spells the documented dispatch default"
+        );
+        let configured =
+            toml::from_str("[provider.deepseek]\nmax_retries = 5\nstream_max_retries = 7\n")
+                .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(configured)
+            .load()
+            .expect("loads merged config");
+        let limits = super::resolve_session_limits_with_images(200_000, false, Some(&config))
+            .expect("resolves limits");
+        assert_eq!(limits.stream_max_retries, 7, "the stream key resolves");
+        assert_eq!(
+            super::provider_max_retries(Some(&config), "deepseek").expect("resolves"),
+            5,
+            "the dispatch key resolves"
+        );
+    }
+
+    #[test]
+    fn test_provider_retry_keys_type_strict() {
+        // A mistyped or negative retry count fails startup — never silently
+        // unset (the type-strict discipline every numeric key follows).
+        let mistyped = loader_with(BTreeMap::new())
+            .with_global(
+                toml::from_str("[provider.deepseek]\nmax_retries = \"many\"\n")
+                    .expect("parses global"),
+            )
+            .load()
+            .expect("loads merged config");
+        let err = super::provider_max_retries(Some(&mistyped), "deepseek")
+            .expect_err("mistyped dispatch count rejected");
+        assert!(
+            err.contains("provider.deepseek.max_retries"),
+            "the diagnostic names the key: {err}"
+        );
+        let negative = loader_with(BTreeMap::new())
+            .with_global(
+                toml::from_str("[provider.deepseek]\nstream_max_retries = -1\n")
+                    .expect("parses global"),
+            )
+            .load()
+            .expect("loads merged config");
+        assert!(
+            super::resolve_session_limits_with_images(200_000, false, Some(&negative)).is_err(),
+            "a negative stream budget fails startup"
         );
     }
 

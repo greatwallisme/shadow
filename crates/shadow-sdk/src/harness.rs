@@ -183,6 +183,9 @@ impl AgentHarness {
         if let Some(timeout) = limits.turn_timeout {
             agent = agent.with_turn_timeout(timeout);
         }
+        // Mid-stream retry budget parity with the CLI funnel (contract
+        // 216): the harness resolves the same `SessionLimits` face.
+        agent = agent.with_stream_retry_budget(limits.stream_max_retries);
         Self::assemble_default_prompt(&mut agent);
         Self {
             agent,
@@ -617,12 +620,14 @@ mod tests {
                 turn_timeout: Some(std::time::Duration::from_secs(1)),
                 subagent_turn_timeout: None,
                 accepts_images: false,
+                stream_max_retries: 9,
             },
             shadow_config::CollapseSettings::default(),
         );
         assert_eq!(harness.agent.context_window(), 500_000);
         assert_eq!(harness.agent.compaction_window(), Some(500_000));
         assert_eq!(harness.agent.max_output_tokens(), Some(4_096));
+        assert_eq!(harness.agent.stream_retry_budget(), 9);
         assert_eq!(
             harness.agent.turn_timeout(),
             Some(std::time::Duration::from_secs(1))
@@ -653,6 +658,7 @@ mod tests {
                 turn_timeout: None,
                 subagent_turn_timeout: None,
                 accepts_images: false,
+                stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
             },
             shadow_config::CollapseSettings {
                 collapse_model: Some("collapse-model-sdk".to_owned()),
@@ -713,6 +719,7 @@ mod tests {
                 turn_timeout: None,
                 subagent_turn_timeout: None,
                 accepts_images: false,
+                stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
             },
             shadow_config::CollapseSettings::default(),
         );

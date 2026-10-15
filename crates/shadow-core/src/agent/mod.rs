@@ -525,16 +525,24 @@ pub struct AgentLoop {
     /// turn before the compaction escalation is allowed. Reset at every
     /// turn start.
     media_strip_attempted: bool,
-    /// Remaining mid-stream retry budget for the current turn (contract
-    /// 216): when the provider's `with_idle_timeout` kills a flowing
-    /// stream, the SAME request is rebuilt from the message store and
-    /// re-sent after a bounded exponential backoff — the codex
+    /// Remaining mid-stream retry budget for the CURRENT DISPATCH ROUND
+    /// (contract 216 revision): when the provider's `with_idle_timeout`
+    /// kills a flowing stream, the SAME request is rebuilt from the message
+    /// store and re-sent after a bounded exponential backoff — the codex
     /// `responses_retry.rs` structure. Identical bytes keep the warm cache
     /// prefix, so a transient gateway stall heals instead of killing the
     /// turn (the 2026-09-20 Ark incident: five healthy-but-stalled streams
-    /// died at the 30s mark, every manual resubmit succeeded). Reset at
-    /// every turn start; the subagent loop inherits the same budget.
+    /// died at the 30s mark, every manual resubmit succeeded). Re-armed at
+    /// every dispatch round in `drive_turn` — codex declares its retry
+    /// state inside the per-sampling-step function, so one round's stalls
+    /// never tax the next; the subagent loop inherits the same budget.
     stream_retry_remaining: u32,
+    /// The configured mid-stream retry budget (contract 216): the
+    /// `[provider.<name>] stream_max_retries` config value, defaulting to
+    /// [`turn::STREAM_RETRY_BUDGET`]. Re-armed into
+    /// `stream_retry_remaining` at every dispatch round; `0` keeps the
+    /// single attempt with no re-sends.
+    stream_retry_budget: u32,
     /// The request-view projection for the media-strip recovery (contract
     /// 198): while set, `build_request` replaces every image content part
     /// with a text placeholder. The message STORE is never rewritten — a
@@ -790,6 +798,7 @@ impl AgentLoop {
             reactive_recovery_enabled: false,
             reactive_recovery_attempted: false,
             media_strip_attempted: false,
+            stream_retry_budget: turn::STREAM_RETRY_BUDGET,
             stream_retry_remaining: turn::STREAM_RETRY_BUDGET,
             strip_images_in_request: false,
             suppress_stop_hooks: false,
@@ -882,6 +891,25 @@ impl AgentLoop {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = Some(timeout);
         self
+    }
+
+    /// Overrides the mid-stream retry budget (contract 216) — the
+    /// `[provider.<name>] stream_max_retries` config key. The budget
+    /// re-arms at every dispatch round; `0` keeps the single attempt with
+    /// no re-sends. Production wiring rides the `apply_session_limits`
+    /// funnel (run / interactive / serve).
+    #[must_use]
+    pub fn with_stream_retry_budget(mut self, budget: u32) -> Self {
+        self.stream_retry_budget = budget;
+        self
+    }
+
+    /// The configured mid-stream retry budget (contract 216) — the value
+    /// [`Self::with_stream_retry_budget`] installed, defaulting to the
+    /// loop's built-in constant.
+    #[must_use]
+    pub fn stream_retry_budget(&self) -> u32 {
+        self.stream_retry_budget
     }
 
     /// Overrides the session context window (the
@@ -5502,6 +5530,112 @@ mod tests {
             .next_back()
             .unwrap_or_default();
         assert_eq!(reply, "recovered", "the regenerated reply is persisted");
+    }
+
+    #[tokio::test]
+    async fn test_stream_retry_budget_rearms_each_dispatch_round() {
+        // Contract 216 revision: the mid-stream retry budget re-arms at
+        // EVERY dispatch round, not once per turn — codex declares its
+        // `ResponsesStreamRetryState` inside the per-sampling-step function
+        // (session/turn.rs), so a round that burned reconnects must leave
+        // the next round a full budget and a fresh backoff ladder. The
+        // regression this pins: round 1 stalls twice and completes with a
+        // tool call; round 2 stalls twice more and still recovers. Under
+        // the old per-turn budget round 2's first stall surfaced as
+        // attempt 3 and its second stall failed the whole turn.
+        let (cwd, _guard) = temp_cwd();
+        let note = cwd.join("note.txt");
+        std::fs::write(&note, "payload").expect("fixture file writes");
+        let idle = || {
+            Err(ProviderError::Upstream {
+                status: 0,
+                message: shadow_provider::STREAM_IDLE_MESSAGE.to_owned(),
+            })
+        };
+        let usage = || {
+            Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 10,
+                completion_tokens: 5,
+            })
+        };
+        let dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(StalledStreamProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                // Round 1, attempt 1: partial text then the idle kill.
+                vec![Ok(text_chunk("partial ")), idle()],
+                // Round 1, attempt 2: the second stall — round 1 burns two.
+                vec![Ok(text_chunk("partial1b ")), idle()],
+                // Round 1, attempt 3: regenerated reply requesting the tool.
+                vec![Ok(ProviderChunk::ToolCall {
+                    call_id: "call-1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": note.to_string_lossy() }),
+                })],
+                // Round 2, attempt 1: another stall — the budget must be full again.
+                vec![Ok(text_chunk("partial2 ")), idle()],
+                // Round 2, attempt 2: second stall — only a re-armed budget allows it.
+                vec![Ok(text_chunk("partial3 ")), idle()],
+                // Round 2, attempt 3: the regenerated final reply.
+                vec![Ok(text_chunk("recovered")), usage()],
+            ],
+            std::sync::Arc::clone(&dispatches),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("round 2 recovers on a re-armed budget");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "two stalls in round 1 plus two stalls and the reply in round 2"
+        );
+        let attempts: Vec<u32> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::StreamRetried { attempt, .. } => Some(*attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            vec![1, 2, 1, 2],
+            "each round restarts the attempt ladder: {attempts:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Error { .. })),
+            "no terminal error: the re-armed budget absorbs both rounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stream_retry_budget_zero_single_attempt() {
+        // Contract 216: `0` keeps the single attempt with no re-sends —
+        // the first transient stream failure surfaces immediately instead
+        // of walking the backoff ladder (the configured budget transfers
+        // through `with_stream_retry_budget`).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ =
+            AgentLoop::new(provider, registry, context).with_stream_retry_budget(0);
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("the single attempt fails");
+        assert!(
+            !loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::StreamRetried { .. })),
+            "no reconnect face on a zero budget"
+        );
     }
 
     #[tokio::test]

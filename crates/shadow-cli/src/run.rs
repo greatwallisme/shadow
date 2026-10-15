@@ -201,8 +201,9 @@ fn provider_base_url(config: Option<&shadow_config::Config>, name: &str) -> Opti
         .map(str::to_owned)
 }
 
-/// Builds the DeepSeek adapter config: model, effort, credential, and the
-/// optional `provider.deepseek.base_url` endpoint override.
+/// Builds the DeepSeek adapter config: model, effort, credential, the
+/// optional `provider.deepseek.base_url` endpoint override, and the
+/// `provider.deepseek.max_retries` dispatch retry count.
 fn deepseek_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
@@ -221,11 +222,13 @@ fn deepseek_config(
     if let Some(key) = resolve_provider_key_for_profile(config, "deepseek", startup_profile)? {
         cfg.api_key = Some(key);
     }
+    cfg.max_retries = shadow_config::provider_max_retries(config, "deepseek")?;
     Ok(cfg)
 }
 
 /// Builds the OpenAI-compatible adapter config: model, effort, credential,
-/// and the optional `provider.openai.base_url` endpoint override.
+/// the optional `provider.openai.base_url` endpoint override, and the
+/// `provider.openai.max_retries` dispatch retry count.
 fn openai_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
@@ -247,11 +250,13 @@ fn openai_config(
     if let Some(key) = resolve_provider_key_for_profile(config, "openai", startup_profile)? {
         cfg.api_key = Some(key);
     }
+    cfg.max_retries = shadow_config::provider_max_retries(config, "openai")?;
     Ok(cfg)
 }
 
-/// Builds the Anthropic adapter config: model, effort, credential, and the
-/// optional `provider.anthropic.base_url` endpoint override.
+/// Builds the Anthropic adapter config: model, effort, credential, the
+/// optional `provider.anthropic.base_url` endpoint override, and the
+/// `provider.anthropic.max_retries` dispatch retry count.
 fn anthropic_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
@@ -270,6 +275,7 @@ fn anthropic_config(
     if let Some(key) = resolve_provider_key_for_profile(config, "anthropic", startup_profile)? {
         cfg.api_key = Some(key);
     }
+    cfg.max_retries = shadow_config::provider_max_retries(config, "anthropic")?;
     Ok(cfg)
 }
 
@@ -2013,10 +2019,14 @@ pub(crate) fn apply_session_limits(
     let agent = agent
         .with_max_output_tokens(limits.max_output_tokens)
         .with_context_window(limits.context_window);
-    Ok(match limits.turn_timeout {
+    let agent = match limits.turn_timeout {
         Some(timeout) => agent.with_turn_timeout(timeout),
         None => agent,
-    })
+    };
+    // The mid-stream retry budget (contract 216) rides the same funnel:
+    // run / rpc / serve resolve ONE `provider.<active>.stream_max_retries`
+    // value here, and the SDK harness mirrors the face.
+    Ok(agent.with_stream_retry_budget(limits.stream_max_retries))
 }
 
 /// Builds the lifecycle-hook runner from the `[hooks.*]` configuration
@@ -7340,6 +7350,7 @@ mod tests {
             turn_timeout: None,
             subagent_turn_timeout: None,
             accepts_images: false,
+            stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
         };
         let (dir, _guard) = temp_dir();
         let wired = wired_agent(&dir);
@@ -7354,6 +7365,26 @@ mod tests {
         let wired = wired_agent(&dir);
         let agent = apply_session_limits(wired, &healthy).expect("healthy limits apply");
         assert_eq!(agent.context_window(), 128_000);
+    }
+
+    #[test]
+    fn test_apply_session_limits_transfers_stream_retry_budget() {
+        // Contract 216: the resolved mid-stream retry budget rides the
+        // assembly funnel — the loop's budget equals the limits field, so
+        // the `provider.<active>.stream_max_retries` config key reaches
+        // the turn driver instead of dying at resolution.
+        let (dir, _guard) = temp_dir();
+        let wired = wired_agent(&dir);
+        let limits = shadow_config::SessionLimits {
+            context_window: 128_000,
+            max_output_tokens: None,
+            turn_timeout: None,
+            subagent_turn_timeout: None,
+            accepts_images: false,
+            stream_max_retries: 7,
+        };
+        let agent = apply_session_limits(wired, &limits).expect("limits apply");
+        assert_eq!(agent.stream_retry_budget(), 7);
     }
 
     #[test]
@@ -9619,6 +9650,7 @@ mod tests {
             turn_timeout: None,
             subagent_turn_timeout: Some(std::time::Duration::from_mins(5)),
             accepts_images: false,
+            stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
         };
         let boundary = crate::run::child_boundary_from(&limits);
         assert_eq!(
@@ -9639,6 +9671,7 @@ mod tests {
             turn_timeout: Some(std::time::Duration::from_secs(30)),
             subagent_turn_timeout: None,
             accepts_images: false,
+            stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
         };
         let boundary = crate::run::child_boundary_from(&limits);
         assert!(
@@ -9660,6 +9693,7 @@ mod tests {
             turn_timeout: None,
             subagent_turn_timeout: None,
             accepts_images: false,
+            stream_max_retries: shadow_config::DEFAULT_STREAM_MAX_RETRIES,
         };
         let mut agent = apply_session_limits(agent, &limits).expect("limits apply");
         apply_project_instructions(&mut agent, None);

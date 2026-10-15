@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE]
 ---
 
 ## 意图
@@ -7661,6 +7661,18 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 重试梯走完
   那么 恰发 4 次请求且 `StreamRetried` 面恰 3 条（attempt 1..3）
   并且 终态 Error 事件 kind 为 timeout 且 `TurnCompleted` failure 同类
+
+<!-- 来源: REQ-SHADOW-044-CORE -->
+场景: 跨轮派发预算重臂（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_retry_budget_rearms_each_dispatch_round
+    层级: 单元
+  假设 第 1 轮派发两次中段停顿后以工具调用完成
+  当 第 2 轮派发再次两次中段停顿
+  那么 两轮各自从 attempt 1 重新计梯（`StreamRetried` 面恰 4 条且
+    attempt 依次 1..2..1..2）且共 6 次派发后回合成功
+  并且 预算作用域为每次派发轮：回合内前一轮的消耗不影响后一轮
 
 场景: 流中传输错误重发成功（critical）
   标签: critical

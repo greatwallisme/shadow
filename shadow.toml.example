@@ -58,6 +58,14 @@ model = "deepseek-v4-flash"
 # 注意：Anthropic 按各模型自身的输出上限校验这个字段，内置默认值 128000
 # 只对 Claude Sonnet 5 一类大输出上限的模型安全；你的模型上限更小（例如
 # Haiku 档只有 8192）时必须显式设置，否则每个请求都会被整批拒绝。
+# ---- 重试次数（不写就用默认值 3）----
+# 「派发层」重试：连接失败、429 / 503 这类瞬时错误时，首次请求之后最多
+# 再补发几次。0 表示不补发，但仍会发一次、把真实错误报出来。
+# max_retries = 3
+# 「流中段」重试：响应流已开始后被空闲看门狗掐断 / 传输中断 / 5xx 时的
+# 重连预算。每轮请求各自享有完整预算——上一轮用掉多少不影响下一轮；
+# 界面上 "reconnecting (attempt n/max)" 的 max 就是它。
+# stream_max_retries = 3
 # ---- API 密钥怎么配 ----
 # 方式一（最省事）：什么都不写，直接设环境变量再启动：
 #   export DEEPSEEK_API_KEY=sk-xxx   # openai 用 OPENAI_API_KEY；anthropic 用 ANTHROPIC_API_KEY

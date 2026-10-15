@@ -211,6 +211,10 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "shadow-147 observability getter: tests verify the installed auto-compaction driver shares the resolved window",
     ),
     (
+        "stream_retry_budget",
+        "REQ-SHADOW-044 observability getter: embedders and tests inspect the configured mid-stream retry budget (the value wiring itself rides with_stream_retry_budget)",
+    ),
+    (
         "with_context_manager",
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
@@ -873,7 +877,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        45,
+        46,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
     // 2026-10-06 批4b: 45 → 44 — the `wire_prefix` entry retired with the
@@ -884,6 +888,9 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // report_findings card face (the contract-224 `preview` blind-spot
     // precedent: the production caller sits past render/mod.rs's early
     // testutil split).
+    // 2026-10-15: 45 → 46 — the `stream_retry_budget` entry added with the
+    // REQ-SHADOW-044 mid-stream retry budget face (the `turn_timeout` /
+    // `max_output_tokens` observability-getter precedent).
 }
 
 // --- shared reconstruction driver -------------------------------------------

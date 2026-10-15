@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG]
 ---
 
 ## 意图
@@ -960,3 +960,31 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 一条 Command 类变更
   当 分类作用域
   Then 作用域语义与相邻 kind 一致且可被宿主换表消费（输出：作用域枚举）
+
+<!-- 来源: REQ-SHADOW-044-CONFIG -->
+### Rule: provider-retry-keys — 派发与中流重试次数配置键
+
+场景: 两键解析默认与显式覆盖
+  测试:
+    过滤: test_provider_retry_keys_resolution
+    层级: 单元
+  假设 无配置层与带 `[provider.deepseek]` 两键的配置各一份
+  当 解析 `max_retries` 与 `stream_max_retries`
+  那么 缺省分别落 `DEFAULT_PROVIDER_MAX_RETRIES` 与
+    `DEFAULT_STREAM_MAX_RETRIES` 且显式值覆盖两键
+
+场景: 错类型与负值显式报错
+  测试:
+    过滤: test_provider_retry_keys_type_strict
+    层级: 单元
+  假设 `max_retries` 为字符串、`stream_max_retries` 为负值
+  当 解析两键
+  那么 分类错误命名全键名且启动失败，绝不静默回退（输出：错误诊断）
+
+场景: 装配漏斗送达中流预算
+  测试:
+    过滤: test_apply_session_limits_transfers_stream_retry_budget
+    层级: 单元
+  假设 SessionLimits 携带解析后的 stream_max_retries
+  当 apply_session_limits 装配
+  那么 循环预算等于该值（`stream_retry_budget` 读数一致）
