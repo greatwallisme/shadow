@@ -54,6 +54,24 @@ impl HistoryNav {
             .map(|entry| entry.display.clone())
     }
 
+    /// Steps the walk for one Up/Down press (the 196 machine): `previous`
+    /// recalls the entry older than the cursor (saving the draft on the
+    /// first step), `next` walks back toward it. One shape for every
+    /// dispatch site — the idle loop and the mid-turn busy arm cannot
+    /// drift apart on the recall semantics.
+    pub fn walk(
+        &mut self,
+        entries: &[HistoryEntry],
+        previous: bool,
+        current_input: &str,
+    ) -> Option<String> {
+        if previous {
+            self.previous(entries, current_input)
+        } else {
+            self.next(entries)
+        }
+    }
+
     /// Resets to the draft position and drops the draft (submit / clear).
     pub fn reset(&mut self) {
         self.index = 0;
@@ -242,6 +260,32 @@ mod tests {
         // index 0 — at index 1 the draft stays whatever was saved then.
         let restored = nav.next(&entries).expect("back");
         assert_eq!(restored, "e1");
+    }
+
+    #[test]
+    fn test_walk_dispatch_and_hand_clear_reset() {
+        // The shared walk shape (idle loop + mid-turn busy arm): previous
+        // walks oldest-ward, next walks back — and the 清空复位 rule resets
+        // the walk when the buffer is emptied by hand, so the next Up
+        // restarts at the newest entry instead of skipping the viewed one.
+        let (log, _guard) = seeded(&["e2", "e1"]);
+        let entries = log.recent("s1");
+        let mut nav = HistoryNav::new();
+        let first = nav.walk(&entries, true, "").expect("e1");
+        assert_eq!(first, "e1");
+        let second = nav.walk(&entries, true, &first).expect("e2");
+        assert_eq!(second, "e2");
+        // Hand-emptied buffer: the reset returns to the draft position.
+        nav.sync_input("");
+        assert!(
+            nav.walk(&entries, false, "").is_none(),
+            "next at the draft position is a no-op"
+        );
+        assert_eq!(
+            nav.walk(&entries, true, "")
+                .expect("restarts at the newest"),
+            "e1"
+        );
     }
 
     #[test]

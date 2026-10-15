@@ -45,6 +45,104 @@ pub fn parse_unified_diff(content: &str) -> Option<Vec<DiffLine>> {
     (has_hunk && has_change).then_some(lines)
 }
 
+/// Quadratic-cell cap for the minimal-diff LCS table. Memory-bounded like
+/// shadow-core's `line_diff_counts` (the model-facing `+N -M` count source
+/// this block must agree with), tightened for a presentation face: the
+/// table is a transient per-card allocation. Beyond the cap the block
+/// degrades to the prefix/suffix trim, which may overstate a rotation but
+/// never shows a line that did not change.
+const MINIMAL_DIFF_LCS_CELL_CAP: usize = 4_194_304;
+
+/// The minimal line diff between two blocks (the edit/write preview's
+/// initializer): common prefix/suffix lines are context (dropped) and the
+/// middle is an LCS script, emitted as remove-runs followed by add-runs
+/// per hunk. LCS alignment keeps the block consistent with the LCS count
+/// face (a whole-line rotation renders one removed + one added line, not a
+/// four-line wall) and splits disjoint changes into separate hunks.
+pub(crate) fn minimal_line_diff(old: &str, new: &str) -> Vec<DiffLine> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut start = 0;
+    while start < old_lines.len() && start < new_lines.len() && old_lines[start] == new_lines[start]
+    {
+        start += 1;
+    }
+    let (mut end_old, mut end_new) = (old_lines.len(), new_lines.len());
+    while end_old > start && end_new > start && old_lines[end_old - 1] == new_lines[end_new - 1] {
+        end_old -= 1;
+        end_new -= 1;
+    }
+    let mid_old = &old_lines[start..end_old];
+    let mid_new = &new_lines[start..end_new];
+    let width = mid_new.len() + 1;
+    let cells = mid_old.len().saturating_add(1).saturating_mul(width);
+    let mut events: Vec<(DiffLineKind, &str)> = Vec::new();
+    if cells <= MINIMAL_DIFF_LCS_CELL_CAP {
+        // Backward LCS walk: `table[(i, j)]` is the LCS length of the
+        // first i old and j new middle lines (the count source's
+        // recurrence); the walk emits inserts before deletes per run, so
+        // the reverse holds the forward script order.
+        let mut table = vec![0u32; cells];
+        for (row, old_line) in mid_old.iter().enumerate() {
+            for (col, new_line) in mid_new.iter().enumerate() {
+                table[(row + 1) * width + col + 1] = if old_line == new_line {
+                    table[row * width + col] + 1
+                } else {
+                    table[row * width + col + 1].max(table[(row + 1) * width + col])
+                };
+            }
+        }
+        let (mut i, mut j) = (mid_old.len(), mid_new.len());
+        while i > 0 || j > 0 {
+            if i > 0 && j > 0 && mid_old[i - 1] == mid_new[j - 1] {
+                i -= 1;
+                j -= 1;
+            } else if j > 0 && (i == 0 || table[i * width + j] == table[i * width + j - 1]) {
+                events.push((DiffLineKind::Add, mid_new[j - 1]));
+                j -= 1;
+            } else {
+                events.push((DiffLineKind::Remove, mid_old[i - 1]));
+                i -= 1;
+            }
+        }
+        events.reverse();
+    } else {
+        events.extend(
+            mid_old
+                .iter()
+                .rev()
+                .map(|line| (DiffLineKind::Remove, *line)),
+        );
+        events.extend(mid_new.iter().rev().map(|line| (DiffLineKind::Add, *line)));
+        events.reverse();
+    }
+    // Each contiguous run renders its removes before its adds (the
+    // unified-diff hunk convention the trim block already followed).
+    let mut diff: Vec<DiffLine> = Vec::new();
+    let mut removes: Vec<&str> = Vec::new();
+    for (kind, text) in events {
+        match kind {
+            DiffLineKind::Remove => removes.push(text),
+            DiffLineKind::Add => {
+                diff.extend(removes.drain(..).map(|text| DiffLine {
+                    kind: DiffLineKind::Remove,
+                    text: text.to_owned(),
+                }));
+                diff.push(DiffLine {
+                    kind: DiffLineKind::Add,
+                    text: text.to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    diff.extend(removes.drain(..).map(|text| DiffLine {
+        kind: DiffLineKind::Remove,
+        text: text.to_owned(),
+    }));
+    diff
+}
+
 fn classify(line: &str) -> DiffLine {
     if let Some(rest) = line.strip_prefix("@@") {
         return DiffLine {
@@ -146,5 +244,46 @@ mod tests {
             .find(|line| line.text.contains("b/notes.txt"))
             .expect("the file header");
         assert_eq!(header.kind, DiffLineKind::Other);
+    }
+
+    #[test]
+    fn minimal_diff_rotation_agrees_with_lcs_count() {
+        // A whole-line rotation is ONE removed + ONE added line under the
+        // LCS arithmetic the `+N -M` count face uses — the preview block
+        // must agree with the count row directly above it, not render the
+        // rotation as a four-line wall.
+        let diff = super::minimal_line_diff("A\nB", "B\nA");
+        let faces: Vec<(super::DiffLineKind, &str)> = diff
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            faces,
+            vec![
+                (super::DiffLineKind::Remove, "A"),
+                (super::DiffLineKind::Add, "A")
+            ]
+        );
+    }
+
+    #[test]
+    fn minimal_diff_splits_disjoint_hunks() {
+        // Disjoint changes around a shared middle line render as two hunks —
+        // the shared line never appears as a -/+ pair (the greedy trim block
+        // rewrote it as deleted and re-created).
+        let diff = super::minimal_line_diff("int x;\ncommon;\nint y;", "int x2;\ncommon;\nint y2;");
+        let faces: Vec<(super::DiffLineKind, &str)> = diff
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            faces,
+            vec![
+                (super::DiffLineKind::Remove, "int x;"),
+                (super::DiffLineKind::Add, "int x2;"),
+                (super::DiffLineKind::Remove, "int y;"),
+                (super::DiffLineKind::Add, "int y2;"),
+            ]
+        );
     }
 }

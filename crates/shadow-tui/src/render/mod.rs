@@ -21,6 +21,7 @@ mod markdown;
 mod question;
 mod subagent_view;
 
+use diff::minimal_line_diff;
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
@@ -608,58 +609,34 @@ impl ToolCard {
 
     /// The CC-style edit/write diff preview, synthesized from the call
     /// arguments (2026-10-15 用户批准呈现面): an `edit` renders the
-    /// old_string→new_string replacement as a minimal line diff (common
-    /// prefix/suffix lines trimmed, removed lines before added lines) and a
+    /// old_string→new_string replacement as a minimal line diff and a
     /// `write` renders the whole content as added lines. Presentation-only
     /// projection — the model-visible result text is untouched. `None` for
     /// other tools, missing or non-string arguments, or an empty diff (a
     /// no-op replacement), which falls the card back to its generic faces.
+    /// Borrows the seeded cache: the row family runs on every measure and
+    /// draw, so a per-read clone of a large block would multiply into the
+    /// frame budget.
     #[must_use]
-    pub fn edit_write_preview(&self) -> Option<Vec<DiffLine>> {
+    pub fn edit_write_preview(&self) -> Option<&[DiffLine]> {
         self.preview_cache
             .get_or_init(|| edit_write_diff(&self.tool_name, &self.arguments))
-            .clone()
+            .as_deref()
     }
 }
 
 /// The synthesized edit/write diff behind [`ToolCard::edit_write_preview`]
-/// (the cache's initializer): only the actually-changed block renders, so
-/// an edit inside a mostly-shared old/new pair shows one hunk instead of a
-/// full-block plus/minus wall.
+/// (the cache's initializer): a minimal LCS line diff (`diff::minimal_line_diff`),
+/// so the block agrees with the `+N -M` count summary's own LCS arithmetic —
+/// only the actually-changed lines render, as hunks.
 fn edit_write_diff(tool_name: &str, arguments: &serde_json::Value) -> Option<Vec<DiffLine>> {
     let str_arg = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
-    let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = match tool_name {
-        "edit" => {
-            let old = str_arg("old_string")?;
-            let new = str_arg("new_string")?;
-            (old.lines().collect(), new.lines().collect())
-        }
-        "write" => (Vec::new(), str_arg("content")?.lines().collect()),
+    let (old, new) = match tool_name {
+        "edit" => (str_arg("old_string")?, str_arg("new_string")?),
+        "write" => ("", str_arg("content")?),
         _ => return None,
     };
-    let mut start = 0;
-    while start < old_lines.len() && start < new_lines.len() && old_lines[start] == new_lines[start]
-    {
-        start += 1;
-    }
-    let (mut end_old, mut end_new) = (old_lines.len(), new_lines.len());
-    while end_old > start && end_new > start && old_lines[end_old - 1] == new_lines[end_new - 1] {
-        end_old -= 1;
-        end_new -= 1;
-    }
-    let mut diff: Vec<DiffLine> = Vec::new();
-    for line in &old_lines[start..end_old] {
-        diff.push(DiffLine {
-            kind: DiffLineKind::Remove,
-            text: (*line).to_owned(),
-        });
-    }
-    for line in &new_lines[start..end_new] {
-        diff.push(DiffLine {
-            kind: DiffLineKind::Add,
-            text: (*line).to_owned(),
-        });
-    }
+    let diff = minimal_line_diff(old, new);
     (!diff.is_empty()).then_some(diff)
 }
 
@@ -754,14 +731,13 @@ impl ToolResultView {
             .map(shadow_protocol::ToolResultNotice::display_text)
     }
 
-    /// The diff kinds when the result carries a parsed unified diff,
-    /// aligned with the leading tier rows (contract 151: the diff preview
-    /// wins the tier ladder, so tier row `i` for `i < len` is diff line
-    /// `i`; a trailing notice row — if any — falls outside the window).
-    fn diff_kinds(&self) -> Option<Vec<DiffLineKind>> {
-        self.diff
-            .as_ref()
-            .map(|diff| diff.iter().map(|line| line.kind).collect())
+    /// The parsed diff when the result carries one, for kind-aligned tier
+    /// rows (contract 151: the diff preview wins the tier ladder, so tier
+    /// row `i` for `i < len` is diff line `i`; a trailing notice row — if
+    /// any — falls outside the window). Borrows: the row family runs on
+    /// every measure and draw, a per-read collect would not.
+    fn diff_lines(&self) -> Option<&[DiffLine]> {
+        self.diff.as_deref()
     }
 
     /// The collapsed-tier result rows (contract 151): diff preview wins,
@@ -2994,7 +2970,7 @@ fn report_findings_expanded_rows(card: &ToolCard) -> Vec<String> {
 /// (terminal default foreground) and the diff rows (add/remove colors),
 /// replacing the former diff-offset arithmetic (which duplicated the row
 /// accounting the wrap measure already owns).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CardRowClass {
     /// The head row: split into three spans at draw time (state marker /
     /// tool-family name / state-colored tail) and substituted by the live
@@ -3007,24 +2983,63 @@ enum CardRowClass {
     /// "call preview dim, result bright" layering the `!` bash block
     /// already had.
     Result,
-    /// A diff row: drawn `{marker} {text}` in the diff palette. Carries
-    /// the classified line because the collapsed tier gutter is a
-    /// plain-row prefix the draw drops (the 151 diff face).
-    Diff(DiffLineKind, String),
+    /// A diff row, drawn verbatim in the diff palette: the row text
+    /// already carries its `{marker} {text}` drawn form, so the wrap
+    /// measure sees exactly the cells the draw emits (the marker added at
+    /// draw time, the old design, under-measured a width-straddling line
+    /// by two cells and hid the timeline tail).
+    Diff(DiffLineKind),
+}
+
+/// One row of the tool-card family: the measured text and its draw class
+/// in one value — the pairing is the type, not a convention between two
+/// parallel vecs (contract 140/177).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CardRow {
+    text: String,
+    class: CardRowClass,
+}
+
+impl CardRow {
+    /// A dim bookkeeping row (the argument wall, notices, subagent rows).
+    fn dim(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            class: CardRowClass::Dim,
+        }
+    }
+
+    /// A diff row whose text is its drawn `{marker} {text}` form.
+    fn diff(kind: DiffLineKind, text: &str) -> Self {
+        Self {
+            text: diff_row_text(kind, text),
+            class: CardRowClass::Diff(kind),
+        }
+    }
+}
+
+/// The drawn form of one diff row: the marker the palette colors, one
+/// space, then the classified content.
+fn diff_row_text(kind: DiffLineKind, text: &str) -> String {
+    let marker = match kind {
+        DiffLineKind::Add => "+",
+        DiffLineKind::Remove => "-",
+        DiffLineKind::HunkHeader => "@@",
+        DiffLineKind::Context | DiffLineKind::Other => " ",
+    };
+    format!("{marker} {text}")
 }
 
 /// The plain-text face of the row family — the wrap estimator's and most
-/// tests' view. The styled draw consumes [`tool_card_rows`] (texts paired
-/// with classes) so the brightness layering cannot drift from the measured
-/// heights (contract 140/177 single source).
+/// tests' view. The styled draw consumes [`tool_card_rows`] (rows carrying
+/// text and class together) so the brightness layering cannot drift from
+/// the measured heights (contract 140/177 single source).
 #[must_use]
 fn tool_card_row_texts(card: &ToolCard, task_tails: &[Vec<String>], width: usize) -> Vec<String> {
-    tool_card_rows(card, task_tails, width).0
-}
-
-/// Splits the paired row family into its (texts, classes) consumers.
-fn unzip_rows(rows: Vec<(String, CardRowClass)>) -> (Vec<String>, Vec<CardRowClass>) {
-    rows.into_iter().unzip()
+    tool_card_rows(card, task_tails, width)
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
 }
 
 /// The row-family single source (contract 140/177): one assembly returns
@@ -3037,12 +3052,8 @@ fn unzip_rows(rows: Vec<(String, CardRowClass)>) -> (Vec<String>, Vec<CardRowCla
               family the 140/177 discipline holds together"
 )]
 #[must_use]
-fn tool_card_rows(
-    card: &ToolCard,
-    task_tails: &[Vec<String>],
-    _width: usize,
-) -> (Vec<String>, Vec<CardRowClass>) {
-    let mut rows: Vec<(String, CardRowClass)> = Vec::new();
+fn tool_card_rows(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) -> Vec<CardRow> {
+    let mut rows: Vec<CardRow> = Vec::new();
     let marker = match &card.result {
         None => "\u{25cf}",
         Some(result) if result.ok => "\u{2713}",
@@ -3061,60 +3072,46 @@ fn tool_card_rows(
         .and_then(|result| result.duration_ms)
         .map(|ms| format!(" \u{b7} {}", format_duration_ms(ms)))
         .unwrap_or_default();
-    rows.push((
-        format!(
+    rows.push(CardRow {
+        text: format!(
             "{marker} {}({}){duration_tail}",
             tool_display_name(&card.tool_name),
             card.summary()
         ),
-        CardRowClass::Head,
-    ));
+        class: CardRowClass::Head,
+    });
     let preview = card.edit_write_preview();
     if !card.expanded {
         if card.tool_name == "report_findings" {
             rows.extend(
                 report_findings_collapsed_rows(card)
                     .into_iter()
-                    .map(|row| (row, CardRowClass::Dim)),
+                    .map(CardRow::dim),
             );
         }
         if let Some(result) = &card.result {
-            let kinds = result.diff_kinds();
-            for (index, row) in result.tier_rows().into_iter().enumerate() {
-                let class = kinds
-                    .as_ref()
-                    .and_then(|diff_kinds| diff_kinds.get(index))
-                    .map_or(CardRowClass::Result, |kind| {
-                        CardRowClass::Diff(*kind, row.clone())
-                    });
-                rows.push((format!("  \u{23bf} {row}"), class));
-            }
+            rows.extend(tier_card_rows(result, "  \u{23bf} ", CardRowClass::Result));
         }
         // The args-side preview rides below the result face (CC order: the
         // count line, then the diff block). No cap — the operator opted
         // into the full block (2026-10-15 定夺).
-        if let Some(diff) = &preview {
-            rows.extend(diff.iter().map(|line| {
-                (
-                    line.text.clone(),
-                    CardRowClass::Diff(line.kind, line.text.clone()),
-                )
-            }));
+        if let Some(diff) = preview {
+            rows.extend(diff.iter().map(|line| CardRow::diff(line.kind, &line.text)));
         }
         for notice in &card.attached_notices {
-            rows.push((format!("  \u{23bf} {notice}"), CardRowClass::Dim));
+            rows.push(CardRow::dim(format!("  \u{23bf} {notice}")));
         }
         let mut subagent = Vec::new();
         push_subagent_row_texts(&mut subagent, card);
-        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
-        return unzip_rows(rows);
+        rows.extend(subagent.into_iter().map(CardRow::dim));
+        return rows;
     }
     if card.tool_name == "task" {
         // The expanded task face is the delegations' live activity (the
         // caller gathered the tails), never the prompt's argument wall.
         let mut subagent = Vec::new();
         push_subagent_row_texts_with_tails(&mut subagent, card, task_tails);
-        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
+        rows.extend(subagent.into_iter().map(CardRow::dim));
     } else if card.tool_name == "bash"
         && let Some(command) = card
             .arguments
@@ -3125,7 +3122,7 @@ fn tool_card_rows(
             command_row_family(command)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|text| (text, CardRowClass::Dim)),
+                .map(CardRow::dim),
         );
     } else if card.tool_name == "report_findings" {
         // The expanded findings face is the typed finding groups, never the
@@ -3135,75 +3132,100 @@ fn tool_card_rows(
         rows.extend(
             report_findings_expanded_rows(card)
                 .into_iter()
-                .map(|text| (text, CardRowClass::Dim)),
+                .map(CardRow::dim),
         );
-    } else if let Some(diff) = &preview {
+    } else if let Some(diff) = preview {
         // The edit/write preview replaces the JSON argument wall (CC
         // parity): the old/new strings ARE the content, and their escaped
         // JSON form carried nothing the diff doesn't.
-        rows.extend(diff.iter().map(|line| {
-            (
-                line.text.clone(),
-                CardRowClass::Diff(line.kind, line.text.clone()),
-            )
-        }));
+        rows.extend(diff.iter().map(|line| CardRow::diff(line.kind, &line.text)));
     } else {
         for arg in card.arg_lines() {
-            rows.push((format!("  {arg}"), CardRowClass::Dim));
+            rows.push(CardRow::dim(format!("  {arg}")));
         }
     }
     if let Some(result) = &card.result {
-        if let Some(kinds) = result.diff_kinds() {
-            for (index, row) in result.tier_rows().into_iter().enumerate() {
-                let class = kinds.get(index).map_or(CardRowClass::Dim, |kind| {
-                    CardRowClass::Diff(*kind, row.clone())
-                });
-                rows.push((row, class));
-            }
+        if result.diff.is_some() {
+            // The bare result-diff face: no gutter, and every non-diff row
+            // past the window is the notice twin — dim.
+            rows.extend(tier_card_rows(result, "", CardRowClass::Dim));
         } else if preview.is_some() {
             // The args-side preview already shows WHAT changed; the count
-            // summary row is the result face (the raw "edited path (+N -M)"
-            // model text adds nothing beyond it).
-            if let Some(counts) = edit_write_count_summary(&result.full_text) {
-                rows.push((format!("  \u{23bf} {counts}"), CardRowClass::Result));
-            }
+            // summary is the result face — and when the result text is not
+            // a count (a failed replacement, a spill summary), the ladder
+            // renders that instead, so expanding never hides the failure
+            // behind the preview.
+            rows.extend(tier_card_rows(result, "  \u{23bf} ", CardRowClass::Result));
         } else {
             let lines: Vec<&str> = result.full_text.lines().collect();
             match capped_row_family(lines.len(), EXPANDED_RESULT_ROWS_CAP) {
-                None => rows.extend(
-                    lines
-                        .iter()
-                        .map(|line| (format!("  {line}"), CardRowClass::Result)),
-                ),
+                None => rows.extend(lines.iter().map(|line| CardRow {
+                    text: format!("  {line}"),
+                    class: CardRowClass::Result,
+                })),
                 Some((head, tail)) => {
-                    rows.extend(
-                        lines[..head]
-                            .iter()
-                            .map(|line| (format!("  {line}"), CardRowClass::Result)),
-                    );
+                    rows.extend(lines[..head].iter().map(|line| CardRow {
+                        text: format!("  {line}"),
+                        class: CardRowClass::Result,
+                    }));
                     let hidden = lines.len() - head - tail;
-                    rows.push((
-                        format!("  \u{2026} (+{hidden} \u{884c})"),
-                        CardRowClass::Dim,
-                    ));
-                    rows.extend(
-                        lines[lines.len() - tail..]
-                            .iter()
-                            .map(|line| (format!("  {line}"), CardRowClass::Result)),
-                    );
+                    rows.push(CardRow::dim(format!("  \u{2026} (+{hidden} \u{884c})")));
+                    rows.extend(lines[lines.len() - tail..].iter().map(|line| CardRow {
+                        text: format!("  {line}"),
+                        class: CardRowClass::Result,
+                    }));
                 }
             }
         }
     }
     for notice in &card.attached_notices {
-        rows.push((format!("  \u{23bf} {notice}"), CardRowClass::Dim));
+        rows.push(CardRow::dim(format!("  \u{23bf} {notice}")));
     }
     if card.tool_name != "task" {
         let mut subagent = Vec::new();
         push_subagent_row_texts(&mut subagent, card);
-        rows.extend(subagent.into_iter().map(|text| (text, CardRowClass::Dim)));
+        rows.extend(subagent.into_iter().map(CardRow::dim));
     }
-    unzip_rows(rows)
+    rows
+}
+
+/// Classifies one result's tier ladder into card rows (contract 151: the
+/// diff preview wins the ladder, so tier row `i` for `i < diff.len()` is
+/// diff line `i`). Non-diff rows take `non_diff_class`, prefixed by
+/// `gutter` (the collapsed `⎿ ` slot line; empty on the expanded diff
+/// face). A trailing structured notice — the only rows past the diff
+/// window, and the ladder's closer on the no-window faces — always dims,
+/// like every other notice row on the card.
+fn tier_card_rows(
+    result: &ToolResultView,
+    gutter: &str,
+    non_diff_class: CardRowClass,
+) -> Vec<CardRow> {
+    let diff = result.diff_lines();
+    let tier = result.tier_rows();
+    let notice_tail = result.notice.is_some();
+    let total = tier.len();
+    tier.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let class = if let Some(kind) = diff
+                .and_then(|lines| lines.get(index))
+                .map(|line| line.kind)
+            {
+                CardRowClass::Diff(kind)
+            } else if diff.is_some() || (notice_tail && index + 1 == total) {
+                CardRowClass::Dim
+            } else {
+                non_diff_class
+            };
+            let text = if let CardRowClass::Diff(kind) = class {
+                diff_row_text(kind, &row)
+            } else {
+                format!("{gutter}{row}")
+            };
+            CardRow { text, class }
+        })
+        .collect()
 }
 
 /// Appends one card's delegation rows with their live activity tails
@@ -7375,8 +7397,8 @@ impl Renderer {
         width: usize,
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
-        let (plain, classes) = tool_card_rows(card, task_tails, width);
-        self.styled_card_rows(card, plain, classes, running_marker)
+        let rows = tool_card_rows(card, task_tails, width);
+        self.styled_card_rows(card, rows, running_marker)
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
@@ -7393,8 +7415,7 @@ impl Renderer {
     fn styled_card_rows<'a>(
         &self,
         card: &ToolCard,
-        plain: Vec<String>,
-        classes: Vec<CardRowClass>,
+        rows: Vec<CardRow>,
         running_marker: Option<(char, Color)>,
     ) -> Vec<Line<'a>> {
         let color = match &card.result {
@@ -7403,25 +7424,28 @@ impl Renderer {
             Some(_) => Some(self.palette.error),
         };
         let mut out = Vec::new();
-        for (row, class) in plain.into_iter().zip(classes) {
-            match class {
-                CardRowClass::Diff(kind, text) => {
-                    out.push(Line::from(self.diff_span(kind, &text)));
+        for row in rows {
+            match row.class {
+                CardRowClass::Diff(kind) => {
+                    // The row text is its drawn `{marker} {text}` form (the
+                    // wrap measure saw exactly these cells); only the color
+                    // is attributed here.
+                    out.push(Line::from(self.span(row.text, self.diff_kind_color(kind))));
                 }
                 CardRowClass::Result => {
                     // The collapsed tier gutter (`⎿ `) stays dim while the
                     // content reads at full strength.
-                    if let Some(content) = row.strip_prefix("  \u{23bf} ") {
+                    if let Some(content) = row.text.strip_prefix("  \u{23bf} ") {
                         out.push(Line::from(vec![
                             self.span("  \u{23bf} ".to_owned(), Some(self.palette.dim)),
                             self.span(content.to_owned(), None),
                         ]));
                     } else {
-                        out.push(Line::from(self.span(row, None)));
+                        out.push(Line::from(self.span(row.text, None)));
                     }
                 }
                 CardRowClass::Dim => {
-                    out.push(Line::from(self.span(row, Some(self.palette.dim))));
+                    out.push(Line::from(self.span(row.text, Some(self.palette.dim))));
                 }
                 // The head row splits into THREE spans: the state marker
                 // keeps its state color (131: ✓ green / ✗ red / ● dim),
@@ -7432,9 +7456,10 @@ impl Renderer {
                 // single-source row texts (contract 140/177); only the color
                 // attribution changes.
                 CardRowClass::Head => {
-                    let marker_end = row.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
+                    let text = row.text;
+                    let marker_end = text.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
                     if marker_end > 0 {
-                        let (marker, rest) = row.split_at(marker_end);
+                        let (marker, rest) = text.split_at(marker_end);
                         let name_end = rest.find('(').map_or(rest.len(), |end| end);
                         // The LIVE pending card's marker is the one place a
                         // card animates: the blink glyph and its blink color
@@ -7464,7 +7489,7 @@ impl Renderer {
                             self.span(rest[name_end..].to_owned(), color),
                         ]));
                     } else {
-                        out.push(Line::from(self.span(row, color)));
+                        out.push(Line::from(self.span(text, color)));
                     }
                 }
             }
@@ -7733,14 +7758,16 @@ impl Renderer {
         segments
     }
 
-    fn diff_span<'a>(&self, kind: DiffLineKind, text: &str) -> Span<'a> {
-        let (marker, color) = match kind {
-            DiffLineKind::Add => ("+", Some(self.palette.add)),
-            DiffLineKind::Remove => ("-", Some(self.palette.remove)),
-            DiffLineKind::HunkHeader => ("@@", Some(self.palette.accent)),
-            DiffLineKind::Context | DiffLineKind::Other => (" ", None),
-        };
-        self.span(format!("{marker} {text}"), color)
+    /// The diff palette for one classified line — the drawn `{marker}
+    /// {text}` form lives in the row text itself (see [`diff_row_text`]),
+    /// so the draw only attributes the color.
+    fn diff_kind_color(&self, kind: DiffLineKind) -> Option<ratatui::style::Color> {
+        match kind {
+            DiffLineKind::Add => Some(self.palette.add),
+            DiffLineKind::Remove => Some(self.palette.remove),
+            DiffLineKind::HunkHeader => Some(self.palette.accent),
+            DiffLineKind::Context | DiffLineKind::Other => None,
+        }
     }
 
     /// The one-row queued-prompt preview (contract 223): the FIFO count
@@ -13507,8 +13534,9 @@ mod tests {
     #[test]
     fn test_report_findings_row_count_matches_family() {
         // The wrap estimator and the row family share one source; the
-        // texts-classes parity face is pinned here so a future fork goes
-        // red (140 discipline — a class-less row is unrepresentable).
+        // findings face's class map is pinned here so a misattributed row
+        // goes red (140 discipline — text and class travel together by
+        // construction, the map itself is the invariant).
         let findings: Vec<_> = (1..=3)
             .map(|n| one_finding(&format!("bug {n}"), n))
             .collect();
@@ -13519,19 +13547,17 @@ mod tests {
         );
         let mut expanded = collapsed.clone();
         expanded.expanded = true;
-        let (collapsed_texts, collapsed_classes) = super::tool_card_rows(&collapsed, &[], 100);
-        assert_eq!(
-            collapsed_texts.len(),
-            collapsed_classes.len(),
-            "every collapsed row carries a class"
-        );
-        let (expanded_texts, expanded_classes) = super::tool_card_rows(&expanded, &[], 100);
-        assert_eq!(
-            expanded_texts.len(),
-            expanded_classes.len(),
-            "every expanded row carries a class"
-        );
-        assert_eq!(collapsed_classes[0], super::CardRowClass::Head);
+        for card in [&collapsed, &expanded] {
+            let rows = super::tool_card_rows(card, &[], 100);
+            assert_eq!(rows[0].class, super::CardRowClass::Head);
+            assert!(
+                rows[1..]
+                    .iter()
+                    .all(|row| row.class == super::CardRowClass::Dim),
+                "findings rows are bookkeeping, dim in both states: {:?}",
+                rows[1..].iter().map(|row| row.class).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -16350,12 +16376,11 @@ mod command_text_render_177 {
         model.toggle_tool("call_1");
         let card = tool_cards_of(&model)[0];
         assert!(card.result.as_ref().expect("result present").diff.is_some());
-        let (texts, classes) = super::tool_card_rows(card, &[], 100);
-        let rendered: Vec<&str> = texts
+        let rows = super::tool_card_rows(card, &[], 100);
+        let rendered: Vec<&str> = rows
             .iter()
-            .zip(&classes)
-            .filter(|(_, class)| matches!(class, super::CardRowClass::Diff(..)))
-            .map(|(text, _)| text.as_str())
+            .filter(|row| matches!(row.class, super::CardRowClass::Diff(..)))
+            .map(|row| row.text.as_str())
             .collect();
         assert_eq!(rendered.len(), 250, "all diff rows present, none withheld");
         assert!(
@@ -16452,26 +16477,24 @@ mod command_text_render_177 {
     #[test]
     fn test_edit_card_collapsed_rows_count_then_diff() {
         // 2026-10-15 user-approved face: the count row first, then the full
-        // diff block (no cap) — and never the JSON argument wall.
+        // diff block (no cap) — and never the JSON argument wall. The diff
+        // rows carry their drawn `{marker} {text}` form: the wrap measure
+        // sees the exact cells the styled draw emits.
         let card = edit_card_with_result();
-        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
-        assert_eq!(texts[1], "  \u{23bf} Added 1 line, removed 1 line");
-        assert_eq!(classes[1], super::CardRowClass::Result);
-        assert_eq!(texts[2], "B");
+        let rows = super::tool_card_rows(&card, &[], 100);
+        assert_eq!(rows[1].text, "  \u{23bf} Added 1 line, removed 1 line");
+        assert_eq!(rows[1].class, super::CardRowClass::Result);
+        assert_eq!(rows[2].text, "- B");
         assert_eq!(
-            classes[2],
-            super::CardRowClass::Diff(super::DiffLineKind::Remove, "B".to_owned())
+            rows[2].class,
+            super::CardRowClass::Diff(super::DiffLineKind::Remove)
         );
-        assert_eq!(texts[3], "X");
+        assert_eq!(rows[3].text, "+ X");
         assert_eq!(
-            classes[3],
-            super::CardRowClass::Diff(super::DiffLineKind::Add, "X".to_owned())
+            rows[3].class,
+            super::CardRowClass::Diff(super::DiffLineKind::Add)
         );
-        assert_eq!(
-            texts.len(),
-            4,
-            "no JSON argument wall in the collapsed card"
-        );
+        assert_eq!(rows.len(), 4, "no JSON argument wall in the collapsed card");
     }
 
     #[test]
@@ -16483,32 +16506,64 @@ mod command_text_render_177 {
             "edit",
             serde_json::json!({ "path": "f.rs", "old_string": "a", "new_string": "b" }),
         );
-        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
-        assert_eq!(texts.len(), 3, "head + the two diff rows");
-        assert_eq!(texts[1], "a");
+        let rows = super::tool_card_rows(&card, &[], 100);
+        assert_eq!(rows.len(), 3, "head + the two diff rows");
+        assert_eq!(rows[1].text, "- a");
         assert_eq!(
-            classes[1],
-            super::CardRowClass::Diff(super::DiffLineKind::Remove, "a".to_owned())
+            rows[1].class,
+            super::CardRowClass::Diff(super::DiffLineKind::Remove)
         );
-        assert_eq!(texts[2], "b");
+        assert_eq!(rows[2].text, "+ b");
     }
 
     #[test]
     fn test_edit_card_expanded_replaces_argument_wall() {
         let mut card = edit_card_with_result();
         card.expanded = true;
-        let (texts, classes) = super::tool_card_rows(&card, &[], 100);
+        let rows = super::tool_card_rows(&card, &[], 100);
         assert!(
-            !texts.iter().any(|t| t.contains("old_string")),
+            !rows.iter().any(|row| row.text.contains("old_string")),
             "the escaped JSON wall is gone"
         );
-        assert_eq!(texts[1], "B");
-        assert_eq!(texts[2], "X");
+        assert_eq!(rows[1].text, "- B");
+        assert_eq!(rows[2].text, "+ X");
         assert_eq!(
-            texts[3], "  \u{23bf} Added 1 line, removed 1 line",
+            rows[3].text, "  \u{23bf} Added 1 line, removed 1 line",
             "the count summary is the result face"
         );
-        assert_eq!(classes[3], super::CardRowClass::Result);
+        assert_eq!(rows[3].class, super::CardRowClass::Result);
+    }
+
+    #[test]
+    fn test_edit_card_expanded_failure_shows_error_tiers() {
+        // A failed replacement's result text is not a count summary: the
+        // expanded face renders the failure through the tier ladder —
+        // expanding the card must never hide the error behind the preview.
+        let mut card = super::ToolCard::new(
+            "c8",
+            "edit",
+            serde_json::json!({
+                "path": "f.rs",
+                "old_string": "a",
+                "new_string": "b"
+            }),
+        );
+        card.result = Some(super::ToolResultView::from_reference(
+            false,
+            shadow_protocol::ToolResultRef::Inline(
+                "edit failed: old_string not found in f.rs".to_owned(),
+            ),
+            None,
+            None,
+        ));
+        card.expanded = true;
+        let rows = super::tool_card_rows(&card, &[], 100);
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("old_string not found")),
+            "the failure text renders on the expanded face: {:?}",
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -16518,8 +16573,8 @@ mod command_text_render_177 {
         // the diff rows keep the add/remove palette.
         let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::Sixteen);
         let card = edit_card_with_result();
-        let (plain, classes) = super::tool_card_rows(&card, &[], 100);
-        let lines = renderer.styled_card_rows(&card, plain, classes, None);
+        let rows = super::tool_card_rows(&card, &[], 100);
+        let lines = renderer.styled_card_rows(&card, rows, None);
         let result_line = &lines[1];
         assert_eq!(
             result_line.spans[0].style.fg,
@@ -16546,11 +16601,45 @@ mod command_text_render_177 {
         // is dim (call preview, never brightened).
         let mut read_card = super::ToolCard::new("c7", "read", serde_json::json!({ "path": "f" }));
         read_card.expanded = true;
-        let (plain, classes) = super::tool_card_rows(&read_card, &[], 100);
-        let lines = renderer.styled_card_rows(&read_card, plain, classes, None);
+        let rows = super::tool_card_rows(&read_card, &[], 100);
+        let lines = renderer.styled_card_rows(&read_card, rows, None);
         assert_eq!(
             lines[1].spans[0].style.fg,
             Some(ratatui::style::Color::DarkGray)
+        );
+    }
+
+    #[test]
+    fn test_trailing_notice_row_dims_on_diff_face() {
+        // The structured notice twin closes the ladder past the diff window:
+        // a notice row, dim like every other notice on the card — never
+        // brightened into the result-content class by the kinds fallback.
+        let result = super::ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("@@ -1 +1 @@\n-old\n+new\n".to_owned()),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: "/session".to_owned(),
+            }),
+        );
+        let rows = super::tier_card_rows(&result, "  \u{23bf} ", super::CardRowClass::Result);
+        assert_eq!(rows.len(), 4, "three diff rows + the notice twin");
+        assert_eq!(
+            rows[0].class,
+            super::CardRowClass::Diff(super::DiffLineKind::HunkHeader)
+        );
+        assert_eq!(
+            rows[1].class,
+            super::CardRowClass::Diff(super::DiffLineKind::Remove)
+        );
+        assert_eq!(
+            rows[2].class,
+            super::CardRowClass::Diff(super::DiffLineKind::Add)
+        );
+        assert_eq!(
+            rows[3].class,
+            super::CardRowClass::Dim,
+            "the notice twin dims"
         );
     }
 

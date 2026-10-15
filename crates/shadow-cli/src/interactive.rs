@@ -5596,11 +5596,11 @@ async fn event_loop(
                         history_entries = log.recent(session_id.as_deref().unwrap_or(""));
                         history_entries_session = session_id.clone();
                     }
-                    let installed = if matches!(action, UiAction::HistoryPrevious) {
-                        history_nav.previous(&history_entries, prompt.text())
-                    } else {
-                        history_nav.next(&history_entries)
-                    };
+                    let installed = history_nav.walk(
+                        &history_entries,
+                        matches!(action, UiAction::HistoryPrevious),
+                        prompt.text(),
+                    );
                     if let Some(text) = installed {
                         prompt.replace_text(&text);
                         // Recalled text is NOT typed input (contract 196
@@ -7623,12 +7623,16 @@ async fn drive_turn(
     let rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // The 196 recall face MID-TURN (2026-10-15 用户报告修复): a per-turn
-    // entries snapshot (the log holds at most 100 lines) refreshed when the
-    // session id moves; the NAV is shared with the idle loop, so a walk
+    // entries snapshot (the log holds at most 100 lines; `recent` reads the
+    // file, so the snapshot — not a per-keypress re-read — is the idle
+    // loop's own economy). The NAV is shared with the idle loop, so a walk
     // continues across the turn boundary instead of restarting per turn.
-    let mut turn_history_entries: Vec<shadow_rollout::HistoryEntry> =
+    // Entries recorded DURING the turn (a queued line lands at the next
+    // tool boundary, the 224 injections likewise) surface next turn; the
+    // session id cannot move inside a turn, so one snapshot per turn is
+    // exact and no refresh guard is needed.
+    let turn_history_entries: Vec<shadow_rollout::HistoryEntry> =
         history.map_or(Vec::new(), |log| log.recent(session_id.unwrap_or("")));
-    let mut turn_history_entries_session: Option<String> = session_id.map(str::to_owned);
     // Contract 224: install the mid-turn injection source for THIS turn.
     // The closure drains the Model's shared queue (the single source — no
     // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
@@ -8727,20 +8731,14 @@ async fn drive_turn(
                     UiAction::HistoryPrevious | UiAction::HistoryNext => {
                         // The same walk the idle arm runs (contract 196):
                         // recall replaces the whole buffer with the caret
-                        // at the tail. No log (no session store) is a no-op.
-                        if let Some(log) = history {
-                            if turn_history_entries_session.as_deref() != session_id {
-                                turn_history_entries = log.recent(session_id.unwrap_or(""));
-                                turn_history_entries_session = session_id.map(str::to_owned);
-                            }
-                            let installed = if matches!(action, UiAction::HistoryPrevious) {
-                                history_nav.previous(&turn_history_entries, prompt.text())
-                            } else {
-                                history_nav.next(&turn_history_entries)
-                            };
-                            if let Some(text) = installed {
-                                prompt.replace_text(&text);
-                            }
+                        // at the tail. No log means an empty snapshot, and
+                        // an empty walk is a no-op.
+                        if let Some(text) = history_nav.walk(
+                            &turn_history_entries,
+                            matches!(action, UiAction::HistoryPrevious),
+                            prompt.text(),
+                        ) {
+                            prompt.replace_text(&text);
                         }
                     }
                     UiAction::CaretLeft => prompt.left(),
@@ -8791,6 +8789,12 @@ async fn drive_turn(
                 model.prompt.clear();
                 model.prompt.push_str(prompt.text());
                 model.prompt_caret = prompt.cursor();
+                // The 清空复位 rule mid-turn too (contract 196 fix round): a
+                // buffer the operator emptied by hand — or the busy Submit's
+                // own clear after enqueue — returns the shared walk to the
+                // draft position, exactly like the idle loop's
+                // per-iteration sync. No-op at the draft position.
+                history_nav.sync_input(prompt.text());
                 if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
                     frame_dirty = false;
                     if terminal
