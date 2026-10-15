@@ -15,7 +15,9 @@ use futures::StreamExt;
 /// Resolves once the given cancel flag is set (contract 197): a polling
 /// wait — the flag is a plain `AtomicBool` set from foreign threads, and a
 /// 20ms poll is imperceptible next to the chunk/tool latencies it bounds.
-async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
+/// Shared by the provider phase's connect race and the compaction staging
+/// request (the same hung-endpoint class, the 2026-10-15 review closure).
+pub(crate) async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
     while !flag.load(std::sync::atomic::Ordering::Relaxed) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }

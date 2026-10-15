@@ -1328,6 +1328,10 @@ struct DreamBackground {
     /// finished half when the pass settles, so the session file never holds
     /// an unpaired half from a process that left mid-pass.
     started: shadow_protocol::Event,
+    /// The session the pass started under (the 2026-10-15 review): a /clear
+    /// or /resume mid-pass swaps the live session id, and the settled pair
+    /// must land in the session the pass actually ran on.
+    session_id: Option<String>,
 }
 
 /// Maps a settled dream outcome to the typed report faces (contract 180
@@ -4206,8 +4210,11 @@ async fn event_loop(
                 let _ = shutdown_rx.changed().await;
             } => {
                 // The 2026-10-14 detached-dream discipline: the hangup asks a
-                // running pass to stop before the session closes — the exit
-                // drain's lock slack covers the remainder of the settle.
+                // running pass to stop before the session closes — best-effort
+                // (the 2026-10-15 review truthing): the settle lands only when
+                // the funnel's drains outlast the round; otherwise the
+                // teardown drops the pass and its lock releases through the
+                // Drop guard.
                 if let Some(bg) = dream.as_ref() {
                     bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -4301,12 +4308,27 @@ async fn event_loop(
                     },
                 };
                 let finished = shadow_core::memory::dream_finished_event(report.ok, &report.text);
-                model.apply(finished.clone());
-                model.flush_text();
                 // Taking here is safe: the arm future that borrowed the slot
                 // was dropped when the select resolved, and the Esc arm only
                 // reads the slot between polls.
-                let started = dream.take().map_or_else(
+                let bg = dream.take();
+                // The pair belongs to the session the pass STARTED under (the
+                // 2026-10-15 review): a /clear or /resume mid-pass swaps the
+                // live session id, and persisting against the swapped id
+                // would land the lifecycle in a session the pass never ran
+                // on. The timeline projection stays with the live session —
+                // a switched session gets the report as a plain notice, since
+                // its timeline holds no DreamStarted segment for the finished
+                // half to clear.
+                let started_session = bg.as_ref().and_then(|bg| bg.session_id.clone());
+                if started_session.as_deref() == session_id.as_deref() {
+                    model.apply(finished.clone());
+                    model.flush_text();
+                } else {
+                    model.info_notice(report.text.clone());
+                    model.flush_text();
+                }
+                let started = bg.map_or_else(
                     || {
                         shadow_core::memory::dream_started_event(
                             shadow_core::agent::session_clock().now(),
@@ -4315,7 +4337,9 @@ async fn event_loop(
                     },
                     |bg| bg.started,
                 );
-                if let (Some(store), Some(session_id)) = (store.as_ref(), session_id.as_deref())
+                let paired_session = started_session.or_else(|| session_id.clone());
+                if let (Some(store), Some(session_id)) =
+                    (store.as_ref(), paired_session.as_deref())
                     && let Err(error) = store.append_batch(session_id, &[started, finished])
                 {
                     model.error_notice(format!("Error persisting dream events: {error}"));
@@ -4757,7 +4781,18 @@ async fn event_loop(
                     )
                     .await;
                     match outcome {
-                        RouteOutcome::Exit => return Ok(()),
+                        RouteOutcome::Exit => {
+                            // The 2026-10-15 review: an Exit outcome is a
+                            // stop face too — the running pass is asked to
+                            // settle before the funnel runs. Best-effort:
+                            // the marker ends it at its next round boundary;
+                            // a pass still mid-round at teardown is dropped,
+                            // its lock released through the Drop guard.
+                            if let Some(bg) = dream.as_ref() {
+                                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            return Ok(());
+                        }
                         RouteOutcome::Reloaded => {
                             commands_baseline = swap_command_table(
                                 &mut dispatcher,
@@ -5469,10 +5504,20 @@ async fn event_loop(
         // at its next round boundary with a full settle; the completion arm
         // lands the canceled face.
         if dream.is_some() && is_bang_cancel_key(&event) {
+            // The notice rides the false->true flip only (the 2026-10-15
+            // review): re-presses while a pass is already stopping stay
+            // quiet. The load-then-store pair is benign — this loop is the
+            // marker's only writer, and the worst race is one repeated
+            // notice.
+            let fresh_stop = dream
+                .as_ref()
+                .is_some_and(|bg| !bg.stop.load(std::sync::atomic::Ordering::Relaxed));
             if let Some(bg) = dream.as_ref() {
                 bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            model.info_notice("dream: stopping (the pass will settle)".to_owned());
+            if fresh_stop {
+                model.info_notice("dream: stopping (the pass will settle)".to_owned());
+            }
             if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
                 terminal.draw(|frame| renderer.draw(frame, model))?;
             }
@@ -5487,6 +5532,13 @@ async fn event_loop(
                 // Contract 184 F4 + REQ-SHADOW-041 exit parity: the key exit runs
                 // the same background harvest the /quit route does — a completion
                 // or a failure racing the exit key would die with the process.
+                // The detached dream is a stop face here too (the 2026-10-15
+                // review): the marker asks the pass to settle. Best-effort —
+                // a pass still mid-round at teardown is dropped, its lock
+                // released through the Drop guard.
+                if let Some(bg) = dream.as_ref() {
+                    bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let kinds = agent.exit_background_harvest();
                 persist_exit_batch(agent, model, store.as_ref(), session_id.as_deref(), kinds);
                 return Ok(());
@@ -5670,7 +5722,18 @@ async fn event_loop(
                 )
                 .await;
                 match outcome {
-                    RouteOutcome::Exit => return Ok(()),
+                    RouteOutcome::Exit => {
+                        // The 2026-10-15 review: an Exit outcome is a
+                        // stop face too — the running pass is asked to
+                        // settle before the funnel runs. Best-effort:
+                        // the marker ends it at its next round boundary;
+                        // a pass still mid-round at teardown is dropped,
+                        // its lock released through the Drop guard.
+                        if let Some(bg) = dream.as_ref() {
+                            bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Ok(());
+                    }
                     // A host-handled line NEVER reaches the provider — the
                     // control-plane boundary every reference harness draws
                     // (codex `InputResult::Command` never becomes a
@@ -5822,7 +5885,21 @@ async fn event_loop(
                                         )
                                         .await
                                         {
-                                            RouteOutcome::Exit => return Ok(()),
+                                            RouteOutcome::Exit => {
+                                                // The 2026-10-15 review: an Exit outcome is a
+                                                // stop face too — the running pass is asked to
+                                                // settle before the funnel runs. Best-effort:
+                                                // the marker ends it at its next round boundary;
+                                                // a pass still mid-round at teardown is dropped,
+                                                // its lock released through the Drop guard.
+                                                if let Some(bg) = dream.as_ref() {
+                                                    bg.stop.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                                return Ok(());
+                                            }
                                             RouteOutcome::Reloaded => {
                                                 commands_baseline = swap_command_table(
                                                     &mut dispatcher,
@@ -6210,8 +6287,12 @@ async fn submit_route(
         SubmitRoute::Quit => {
             // The 2026-10-14 detached-dream discipline: a running pass is
             // asked to stop BEFORE the session closes — the marker ends it
-            // at its next round boundary with a full settle, and the exit
-            // drain's lock slack covers the remainder.
+            // at its next round boundary with a full settle WHEN the funnel's
+            // drains outlast the round; a pass still mid-round at teardown is
+            // dropped instead (best-effort by design, the 2026-10-15 review
+            // truthing): the consolidate lock releases through its Drop guard
+            // either way, and the unpaired-half rule keeps the session file
+            // clean.
             if let Some(bg) = dream.as_ref() {
                 bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -6470,6 +6551,7 @@ async fn submit_route(
                 stop,
                 task,
                 started,
+                session_id: session_id.as_deref().map(str::to_owned),
             });
             return RouteOutcome::Handled;
         }

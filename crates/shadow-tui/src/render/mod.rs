@@ -5275,10 +5275,12 @@ impl Renderer {
     /// cards render DOCKED — the content pane shrinks by their height and
     /// each card paints into its own band, so a peek card never covers the
     /// timeline. Stack order: tasks, `/mcp`, `/status`, `/vault`. The total
-    /// is capped at `content_rows - 1` (one content row always survives);
-    /// a card that no longer fits whole is CLIPPED to the remaining rows
-    /// (the card's scroll window keeps its pinned row visible), never
-    /// dropped, so an open panel stays closable. The tasks band is measured
+    /// is capped at `content_rows - 1` (one content row always survives).
+    /// A card left two or more reservable rows is CLIPPED to them (the
+    /// card's scroll window keeps its pinned row visible); a card left
+    /// fewer YIELDS instead — no closed box fits below two rows — and its
+    /// keys still close it, since the panel dispatch reads state, not
+    /// paint (the 2026-10-15 review truthing). The tasks band is measured
     /// through `task_panel_rows` itself — the same generation-cached call
     /// the paint half makes, so measure and paint cannot disagree.
     fn measure_peek_dock(&self, model: &mut Model, area: Rect, content_rows: u16) -> PeekDock {

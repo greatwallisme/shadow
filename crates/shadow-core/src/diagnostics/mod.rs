@@ -138,6 +138,14 @@ pub struct CacheDiagnostics {
     /// cache is a ModelChanged miss, not a post-compaction one), and a switch
     /// BACK to the original provider still gets correctly excluded.
     post_compact_pending: Option<PrefixFingerprint>,
+    /// The most recent break alert this session raised. Detection folds the
+    /// window the moment an alert fires, so `detect_cache_break` is None at
+    /// every read site outside `record` — the collapsed rate carries the live
+    /// signal and this field carries the cause (the `/status` attribution
+    /// face). A resumed session restores the rate but not this field: the
+    /// discovery face across resume is the persisted `CacheBreakAlert` event
+    /// on the replayed timeline.
+    last_break_alert: Option<CacheBreakAlert>,
 }
 
 impl CacheDiagnostics {
@@ -196,6 +204,10 @@ impl CacheDiagnostics {
             None
         };
         if break_alert.is_some() {
+            // The attribution face survives the fold it triggers: `/status`
+            // reads the cause from here, never from a post-fold detection
+            // (always None — the window no longer holds the baseline).
+            self.last_break_alert.clone_from(&break_alert);
             self.fold_break_window();
         }
         RecordOutcome {
@@ -218,16 +230,43 @@ impl CacheDiagnostics {
         self.records.drain(..last_steady);
     }
 
-    /// Re-applies the break fold to a rebuilt window (the resume path): the
+    /// Re-applies the break folds to a rebuilt window (the resume path): the
     /// persisted rows replay verbatim, so the restored window would hold the
     /// full pre-fold history the live session had already discarded — the
     /// footer would re-dilute a break the operator already watched collapse.
-    /// Each fold strictly shrinks the window toward its last steady row, so
-    /// the loop terminates at the same shape the live session held.
+    ///
+    /// The replay re-runs each detection WHERE the live session ran it: as
+    /// each row landed. A tail loop (`detect, fold, repeat` over the whole
+    /// rebuilt window) cannot reproduce that shape — once the cache re-warms,
+    /// the healthy tail becomes the detection's `curr`, the pre-break peak
+    /// becomes its baseline, and the verdict either flips into an over-fold
+    /// against the stale peak or never fires and re-dilutes the rate. Walking
+    /// the rows in landing order over the shrinking prefix re-runs the exact
+    /// windows the live `record` calls detected in, so the pass terminates at
+    /// the same shape the live session held. Residual bound: a baseline row
+    /// the replay's tail drain already dropped can only make an early prefix
+    /// under-detect — strictly closer to the live shape than re-detecting
+    /// over the whole rebuilt window.
     pub fn fold_breaks(&mut self) {
-        while self.detect_cache_break().is_some() {
-            self.fold_break_window();
+        let mut start = 0;
+        let mut cursor = 1;
+        while cursor < self.records.len() {
+            if Self::detect_within(&self.records[start..=cursor]).is_some() {
+                // The live fold kept the break row itself: the last steady
+                // row of the window the detection ran in (a row that raises
+                // the alert always participates).
+                if let Some(last_steady) = self.records[start..=cursor]
+                    .iter()
+                    .rposition(|record| !record.is_first && !record.is_post_compact)
+                {
+                    start += last_steady;
+                    cursor = start + 1;
+                    continue;
+                }
+            }
+            cursor += 1;
         }
+        self.records.drain(..start);
     }
 
     /// The recorded turns in append order.
@@ -282,14 +321,26 @@ impl CacheDiagnostics {
     }
 
     /// Detects a cache break by comparing the latest steady turn against the
-    /// best steady turn since the last alert-worthy break, emitting an alert
-    /// with attribution when the drop exceeds both thresholds.
+    /// best steady turn in the window, emitting an alert with attribution
+    /// when the drop exceeds both thresholds.
     ///
     /// The baseline is the peak rate of the window, not just the immediately
-    /// preceding turn: a sustained break (miss, miss, miss…) must keep
-    /// alerting, not fire once and go quiet while the provider stays evicted.
+    /// preceding turn, so one soft round cannot mask a real drop. The read
+    /// sites are `record` — which folds the window right after an alert, so
+    /// this is the single-alert gate the 2026-10-14 ruling pinned (a
+    /// sustained eviction never re-fires; the collapsed rate carries the
+    /// live signal and `last_break_alert` carries the cause) — and the
+    /// resume fold replay.
     #[must_use]
     pub fn detect_cache_break(&self) -> Option<CacheBreakAlert> {
+        Self::detect_within(&self.records)
+    }
+
+    /// The slice-level detection body: the same walk over any window shape,
+    /// shared by the live window and the resume fold replay's prefixes (the
+    /// replay re-runs detection over the prefix each row landed in — see
+    /// `fold_breaks`).
+    fn detect_within(records: &[TurnUsage]) -> Option<CacheBreakAlert> {
         // Two pointer passes over the raw records (batch 4c2, third-party
         // review DIAG-3): the steady filter used to COLLECT up to
         // CACHE_WINDOW_MAX references on every call — an allocation on the
@@ -300,7 +351,7 @@ impl CacheDiagnostics {
         // Vec.
         let mut first: Option<&TurnUsage> = None;
         let mut last: Option<&TurnUsage> = None;
-        for record in &self.records {
+        for record in records {
             if record.is_first || record.is_post_compact {
                 continue;
             }
@@ -316,7 +367,7 @@ impl CacheDiagnostics {
             return None;
         }
         let mut skipping_curr = true;
-        for candidate in self.records.iter().rev() {
+        for candidate in records.iter().rev() {
             if candidate.is_first || candidate.is_post_compact {
                 continue;
             }
@@ -358,7 +409,7 @@ impl CacheDiagnostics {
             Some(rate) => lines.push(format!("cache hit rate: {:.2}% ({rate:.4})", rate * 100.0)),
             None => lines.push("cache hit rate: n/a (no steady-state turns yet)".to_owned()),
         }
-        if let Some(alert) = self.detect_cache_break() {
+        if let Some(alert) = &self.last_break_alert {
             lines.push(format!(
                 "cache-break alert: {:.2}% -> {:.2}%, -{} tok, cause: {}",
                 alert.from_hit_rate * 100.0,
@@ -453,6 +504,7 @@ pub fn restore_cache_diagnostics(events: &[Event]) -> CacheDiagnostics {
     CacheDiagnostics {
         records,
         post_compact_pending,
+        last_break_alert: None,
     }
 }
 
@@ -735,6 +787,88 @@ mod tests {
         diagnostics.record(steady_turn("turn-6", 100_000, 0, fixed_at(5)));
         let recovered = diagnostics.steady_state_hit_rate().expect("rate computed");
         assert!(recovered > warming, "the climb continues: {recovered}");
+    }
+
+    #[test]
+    fn test_restore_replays_fold_shape_after_rewarm() {
+        // The fold replay must survive a re-warm tail (the 2026-10-15 review
+        // red pin): the live window folded at the break and then re-warmed,
+        // so the restored window holds [break, re-warm]. A tail detection
+        // over the rebuilt history cannot produce that shape — the healthy
+        // tail is never a drop against the pre-break peak (re-dilution), or
+        // the stale peak fires a spurious alert and over-folds to the last
+        // row. The landing-order replay reproduces the live shape exactly.
+        let mut live = CacheDiagnostics::new();
+        live.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
+        live.record(steady_turn("turn-2", 100_000, 0, fixed_at(1)));
+        live.record(steady_turn("turn-3", 0, 100_000, fixed_at(2)));
+        live.record(steady_turn("turn-4", 40_000, 60_000, fixed_at(3)));
+        assert_eq!(live.len(), 2, "the live window folded at the break row");
+        let replay = vec![
+            usage_event(1, "turn-1", 100_000, 0, false, false),
+            usage_event(2, "turn-2", 100_000, 0, false, false),
+            usage_event(3, "turn-3", 0, 100_000, false, false),
+            usage_event(4, "turn-4", 40_000, 60_000, false, false),
+        ];
+        let mut restored = restore_cache_diagnostics(&replay);
+        assert_eq!(restored.len(), 4, "the raw replay holds the full history");
+        restored.fold_breaks();
+        assert_eq!(
+            restored.len(),
+            live.len(),
+            "the fold reproduces the live shape"
+        );
+        assert_eq!(
+            restored.steady_state_hit_rate(),
+            live.steady_state_hit_rate(),
+            "the collapsed rate survives the resume"
+        );
+        assert!(
+            restored.detect_cache_break().is_none(),
+            "the already-reported break does not re-alert"
+        );
+    }
+
+    #[test]
+    fn test_break_attributions_model_change() {
+        // The run.rs resume test's comment pins the raw attribution faces on
+        // these unit tests: a model flip between the baseline and the break
+        // turn attributes ModelChanged — never the server-side fallback — at
+        // exactly both alert thresholds (the 2026-10-14 fold revision moved
+        // the assertion out of the cli resume test).
+        let mut diagnostics = CacheDiagnostics::new();
+        diagnostics.record(TurnUsage {
+            turn_id: "turn-1".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 50,
+            is_first: true,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "deepseek-v4-flash", 2),
+        });
+        diagnostics.record(TurnUsage {
+            turn_id: "turn-2".to_owned(),
+            hit_tokens: 2_000,
+            miss_tokens: 20,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(1),
+            prefix: fingerprint(1, 1, "deepseek-v4-flash", 2),
+        });
+        let outcome = diagnostics.record(TurnUsage {
+            turn_id: "turn-3".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 2_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(2),
+            prefix: fingerprint(1, 1, "deepseek-v4-flash-x", 2),
+        });
+        let alert = outcome
+            .break_alert
+            .expect("the model flip breaks at exactly both thresholds");
+        assert_eq!(alert.cause, CacheBreakCause::ModelChanged, "{alert:?}");
+        assert_eq!(alert.drop_tokens, 2_000, "{alert:?}");
     }
 
     #[test]

@@ -249,15 +249,26 @@ impl AgentLoop {
         session_summary_path: Option<&std::path::Path>,
         instructions: Option<&str>,
     ) -> Result<Vec<Event>, LoopError> {
-        let outcome = compactor
-            .compact(
+        // The whole round races the cancel flag (the 2026-10-15 review
+        // closure of the connect-hang class in the summary path): connect,
+        // stream and typed retries are one boxed future inside `compact` —
+        // a hung endpoint must not hold the round hostage until the
+        // OS-level error, and a cancel must surface as Cancelled, never as
+        // CompactionFailed (a failure reads as the summary-fallback face; a
+        // cancel is an interrupt).
+        let cancel_flag = self.cancel.flag();
+        let outcome = tokio::select! {
+            biased;
+            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                return Err(LoopError::Cancelled);
+            }
+            outcome = compactor.compact(
                 self.messages.get(),
                 file_state,
                 session_summary_path,
                 instructions,
-            )
-            .await
-            .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
+            ) => outcome.map_err(|e| LoopError::CompactionFailed(e.to_string()))?,
+        };
         // Replace the conversation with the compacted result and freeze it:
         // the summary is the new wire prefix base. The fresh store's revision
         // starts from zero and the request memo is dropped, so the next phase
@@ -611,15 +622,17 @@ impl AgentLoop {
             // `compacting` word instead of the bare `run` one.
             self.compaction_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let sent = &self.messages.get()[..self.messages.sent_count()];
-            compactor
-                .compact(
-                    sent,
-                    &self.file_state,
-                    self.session_summary_path.as_deref(),
-                    None,
-                )
-                .await
+            let raced = self.auto_round_racing_cancel(compactor.as_ref()).await;
+            // Cleared on EVERY arm below (the match never diverges): success,
+            // breaker-advancing failures and the Busy skip alike — a stuck
+            // flag would freeze the word after the round. The cancel arm of
+            // the race cleared it already.
+            self.compaction_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            match raced {
+                Some(round) => round,
+                None => return,
+            }
         };
         // Cleared on EVERY arm below (the match never diverges): success,
         // breaker-advancing failures and the Busy skip alike — a stuck flag
@@ -680,6 +693,37 @@ impl AgentLoop {
                 self.auto_compact_failures += 1;
                 self.emit_compaction_failed(events, &err).await;
             }
+        }
+    }
+
+    /// Races the AUTO driver's summary round against the cancel flag (the
+    /// connect-hang closure shared with `compact_session`): connect, stream
+    /// and typed retries are one boxed future inside `compact` — a hung
+    /// endpoint must not hold the turn hostage until the OS-level error.
+    /// The cancel arm clears the live-feedback word and the pending
+    /// announcement, counts neither success nor breaker failure, and returns
+    /// `None` — the turn's next checkpoint aborts.
+    async fn auto_round_racing_cancel(
+        &mut self,
+        compactor: &crate::compaction::Compactor,
+    ) -> Option<Result<crate::compaction::CompactionOutcome, crate::compaction::CompactionError>>
+    {
+        let sent = &self.messages.get()[..self.messages.sent_count()];
+        let cancel_flag = self.cancel.flag();
+        tokio::select! {
+            biased;
+            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                self.compaction_active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.pending_compaction_turn = None;
+                None
+            }
+            round = compactor.compact(
+                sent,
+                &self.file_state,
+                self.session_summary_path.as_deref(),
+                None,
+            ) => Some(round),
         }
     }
 
@@ -861,9 +905,25 @@ impl AgentLoop {
     /// Runs the small staging request and collects the capped summary text;
     /// `None` on any failure or an empty answer (the local breaker's input).
     async fn request_span_summary(&self, request: ChatRequest) -> Option<String> {
-        let mut streaming = self.provider.stream_chat(request).await.ok()?;
+        // The staging connect races the cancel flag — the same shape the
+        // provider phase races (the 2026-10-15 review closure of the
+        // connect-hang class the provider phase fix rooted out): a hung
+        // endpoint must not hold the turn hostage until the OS-level connect
+        // error. `None` on cancel lands in the burst loop's `is_cancelled`
+        // head check, which stops the staging within one attempt.
+        let cancel_flag = self.cancel.flag();
+        let mut streaming = tokio::select! {
+            biased;
+            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                return None;
+            }
+            streamed = self.provider.stream_chat(request) => streamed.ok()?,
+        };
         let mut text = String::new();
         while let Some(chunk) = streaming.as_mut().next().await {
+            if self.is_cancelled() {
+                return None;
+            }
             match chunk {
                 Ok(ProviderChunk::Text { text: piece }) => text.push_str(&piece),
                 Ok(
@@ -1078,14 +1138,25 @@ impl AgentLoop {
             // prompt too, and the spec's retry face is 「边界+摘要+恢复段」
             // — the prompt folds into the summary exactly as CC's reactive
             // compact folds the query.
-            compactor
-                .compact(
+            //
+            // The cancel race (the same connect-hang closure as
+            // `compact_session`): a cancelled recovery round takes the Busy
+            // class — the retry does not fire and the breaker does not
+            // count (contract 198: 恢复不触发不计) — and the turn's next
+            // checkpoint aborts.
+            let cancel_flag = self.cancel.flag();
+            tokio::select! {
+                biased;
+                () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                    return RecoveryCompaction::Exhausted(false);
+                }
+                round = compactor.compact(
                     self.messages.get(),
                     &self.file_state,
                     self.session_summary_path.as_deref(),
                     None,
-                )
-                .await
+                ) => round,
+            }
         };
         match round {
             Ok(outcome) => {
