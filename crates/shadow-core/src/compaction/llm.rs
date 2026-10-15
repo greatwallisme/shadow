@@ -91,7 +91,13 @@ impl LlmSummaryGenerator {
             // one-shot request writes no cache tail (contracts 027/190).
             skip_cache_write: true,
         };
-        let mut streaming = self.provider.stream_chat(request).await?;
+        // Zero-config endpoint tolerance (2026-10-15): the summary generator
+        // is a full dispatch site — the strict-gateway 400 family must
+        // self-heal here exactly as the turn path does, or the FIRST full
+        // compaction on such an endpoint dies as SummaryFailed while the
+        // capability ledger already holds the answer.
+        let mut streaming =
+            crate::agent::stream_with_param_tolerance(&self.provider, &request, |_| {}).await?;
         let mut text = String::new();
         while let Some(chunk) = streaming.as_mut().next().await {
             match chunk {

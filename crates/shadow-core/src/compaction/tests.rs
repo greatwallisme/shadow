@@ -522,15 +522,17 @@ async fn test_micro_compaction_never_orphans_tool_results() {
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
     // No kept tool message may lack a preceding assistant tool_calls message.
-    let mut saw_tool_announce = false;
-    for message in &outcome.messages {
+    assert_no_orphan_tool_results(&outcome.messages);
+}
+
+/// Asserts every tool result in `messages` is preceded by its announcer —
+/// the shared wire-shape guard behind the micro-compaction tests.
+fn assert_no_orphan_tool_results(messages: &[ChatMessage]) {
+    let mut saw_announce = false;
+    for message in messages {
         match message.role.as_str() {
-            "tool" => assert!(
-                saw_tool_announce,
-                "orphaned tool result survived: {:?}",
-                outcome.messages
-            ),
-            "assistant" if message.tool_calls.is_some() => saw_tool_announce = true,
+            "tool" => assert!(saw_announce, "orphaned tool result survived: {messages:?}"),
+            "assistant" if message.tool_calls.is_some() => saw_announce = true,
             _ => {}
         }
     }
@@ -594,18 +596,7 @@ async fn test_micro_compaction_keeps_trailing_tool_run() {
         outcome.messages
     );
     // And no orphaned tool result can appear.
-    let mut saw_tool_announce = false;
-    for message in &outcome.messages {
-        match message.role.as_str() {
-            "tool" => assert!(
-                saw_tool_announce,
-                "orphaned tool result survived: {:?}",
-                outcome.messages
-            ),
-            "assistant" if message.tool_calls.is_some() => saw_tool_announce = true,
-            _ => {}
-        }
-    }
+    assert_no_orphan_tool_results(&outcome.messages);
 }
 
 #[tokio::test]
@@ -681,18 +672,7 @@ async fn test_micro_compaction_snaps_head_off_split_tool_run() {
     );
     // Both shapes keep the conversation well-formed for the wire.
     for outcome in [&outcome, &outcome2] {
-        let mut saw_announce = false;
-        for message in &outcome.messages {
-            match message.role.as_str() {
-                "tool" => assert!(
-                    saw_announce,
-                    "orphaned tool result survived: {:?}",
-                    outcome.messages
-                ),
-                "assistant" if message.tool_calls.is_some() => saw_announce = true,
-                _ => {}
-            }
-        }
+        assert_no_orphan_tool_results(&outcome.messages);
     }
 }
 
@@ -2108,6 +2088,7 @@ use std::sync::Mutex;
 struct SummaryScriptedProvider {
     requests: Mutex<Vec<(Vec<ChatMessage>, bool)>>,
     responses: Mutex<std::collections::VecDeque<Vec<Result<ProviderChunk, ProviderError>>>>,
+    connect_errors: Mutex<std::collections::VecDeque<ProviderError>>,
 }
 
 impl SummaryScriptedProvider {
@@ -2133,6 +2114,21 @@ impl SummaryScriptedProvider {
         Self {
             requests: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
+            connect_errors: Mutex::default(),
+        }
+    }
+
+    /// One connect-phase `ParamRejected` discovery followed by an ok answer —
+    /// the strict-gateway shape the tolerance wiring must survive.
+    fn with_param_discovery(param: &str, text: &str) -> Self {
+        Self {
+            connect_errors: Mutex::new(
+                [ProviderError::ParamRejected {
+                    param: param.to_owned(),
+                }]
+                .into(),
+            ),
+            ..Self::with_text(text)
         }
     }
 
@@ -2163,6 +2159,14 @@ impl Provider for SummaryScriptedProvider {
             .lock()
             .expect("requests")
             .push((request.messages, request.skip_cache_write));
+        if let Some(error) = self
+            .connect_errors
+            .lock()
+            .expect("connect errors")
+            .pop_front()
+        {
+            return Box::pin(async move { Err(error) });
+        }
         let chunks = self
             .responses
             .lock()
@@ -2211,6 +2215,33 @@ async fn test_llm_summary_request_carries_instruction_and_skip_cache_write() {
     );
     // The conversation messages precede the instruction message.
     assert!(request_messages.len() >= 3);
+}
+
+#[tokio::test]
+async fn test_llm_summary_survives_param_rejection_discovery() {
+    // Zero-config endpoint tolerance (2026-10-15): the strict-gateway 400
+    // family must self-heal inside the SUMMARY GENERATOR too — a
+    // connect-phase ParamRejected is retried by the dispatch helper (the
+    // capability is already recorded in the adapter) instead of surfacing
+    // as SummaryFailed on the first full compaction round. One discovery
+    // round plus one adapted round = two stream_chat calls, one summary.
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_param_discovery(
+        "prompt_cache_retention",
+        "a summary of the conversation",
+    ));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    let summary = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("the discovery retries past, never surfacing as SummaryFailed");
+    assert!(summary.contains("summary of the conversation"));
+    assert_eq!(
+        provider.requested().len(),
+        2,
+        "exactly the discovery round plus the adapted retry"
+    );
 }
 
 #[tokio::test]

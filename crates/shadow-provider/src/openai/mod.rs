@@ -589,8 +589,10 @@ type ParamCapabilityLedger = std::sync::Mutex<
 /// body. The names double as the 400-body markers: they are highly specific
 /// tokens, so a rejection text containing one is unambiguous evidence the
 /// ENDPOINT rejected that param — a genuine request defect never mentions
-/// them.
-const OPTIONAL_CACHE_PARAMS: [&str; 2] = ["prompt_cache_retention", "prompt_cache_key"];
+/// them. Public because the strip-and-retry bound in shadow-core's dispatch
+/// helper derives from this list's length — the injection site is the single
+/// source for how many corrections can ever converge.
+pub const OPTIONAL_CACHE_PARAMS: [&str; 2] = ["prompt_cache_retention", "prompt_cache_key"];
 
 /// The process-level (endpoint, model) → rejected-params ledger. Process
 /// level because the pair survives adapter re-instantiation: a model swap
@@ -612,6 +614,11 @@ fn rejected_params(endpoint: &str, model: &str) -> std::collections::BTreeSet<St
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    // The overwhelmingly common healthy-endpoint shape: an empty ledger must
+    // not pay key construction plus a set clone on the per-request hot path.
+    if guard.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
     guard
         .get(&(endpoint.to_owned(), model.to_owned()))
         .cloned()
@@ -920,6 +927,25 @@ mod tests {
                 );
             }
             Err(error) => panic!("unexpected provider error: {error}"),
+        }
+    }
+
+    /// The minimal ok SSE replay body shared by the adaptation fixtures: one
+    /// text delta, a usage tail with cached tokens, DONE.
+    const OK_SSE_BODY: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    /// A chat request over `model` — the ledger-isolation knob for the
+    /// adaptation fixtures: distinct model names keep the process-global
+    /// (endpoint, model) ledger from leaking a learned rejection across
+    /// tests when ephemeral ports are reused.
+    fn request_with_model(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.to_owned(),
+            ..mock_request()
         }
     }
 
@@ -1261,11 +1287,7 @@ mod tests {
                 second.contains("\"prompt_cache_key\""),
                 "the retry keeps the accepted param"
             );
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
-                "data: [DONE]\n\n"
-            );
+            let body = OK_SSE_BODY;
             respond(
                 &mut stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
@@ -1285,11 +1307,16 @@ mod tests {
             );
         });
         let provider = provider_at(format!("http://{addr}"));
-        drive_stream(&provider, mock_request(), Some("prompt_cache_retention")).await;
-        drive_stream(&provider, mock_request(), None).await;
+        drive_stream(
+            &provider,
+            request_with_model("gpt-5-adapt-retention"),
+            Some("prompt_cache_retention"),
+        )
+        .await;
+        drive_stream(&provider, request_with_model("gpt-5-adapt-retention"), None).await;
         // The third server segment: a later call on the same pair never
         // re-sends the stripped param (the learned capability sticks).
-        drive_stream(&provider, mock_request(), None).await;
+        drive_stream(&provider, request_with_model("gpt-5-adapt-retention"), None).await;
         handle.join().expect("server thread joins");
     }
 
@@ -1313,11 +1340,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accepts");
             let retry = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
             assert!(!retry.contains("\"prompt_cache_key\""), "stripped: {retry}");
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
-                "data: [DONE]\n\n"
-            );
+            let body = OK_SSE_BODY;
             respond(
                 &mut stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
@@ -1337,21 +1360,14 @@ mod tests {
             );
         });
         let provider = provider_at(format!("http://{addr}"));
-        let rejected = ChatRequest {
-            model: "model_a".to_owned(),
-            ..mock_request()
-        };
-        drive_stream(&provider, rejected, Some("prompt_cache_key")).await;
-        let retried = ChatRequest {
-            model: "model_a".to_owned(),
-            ..mock_request()
-        };
-        drive_stream(&provider, retried, None).await;
-        let other = ChatRequest {
-            model: "model_b".to_owned(),
-            ..mock_request()
-        };
-        drive_stream(&provider, other, None).await;
+        drive_stream(
+            &provider,
+            request_with_model("model_a"),
+            Some("prompt_cache_key"),
+        )
+        .await;
+        drive_stream(&provider, request_with_model("model_a"), None).await;
+        drive_stream(&provider, request_with_model("model_b"), None).await;
         handle.join().expect("server thread joins");
     }
 
@@ -1411,11 +1427,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accepts");
             let third = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
             assert!(!third.contains("\"prompt_cache_key\""), "stripped: {third}");
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
-                "data: [DONE]\n\n"
-            );
+            let body = OK_SSE_BODY;
             respond(
                 &mut stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
@@ -1423,9 +1435,19 @@ mod tests {
             );
         });
         let provider = provider_at(format!("http://{addr}"));
-        drive_stream(&provider, mock_request(), Some("prompt_cache_retention")).await;
-        drive_stream(&provider, mock_request(), Some("prompt_cache_key")).await;
-        drive_stream(&provider, mock_request(), None).await;
+        drive_stream(
+            &provider,
+            request_with_model("gpt-5-adapt-double"),
+            Some("prompt_cache_retention"),
+        )
+        .await;
+        drive_stream(
+            &provider,
+            request_with_model("gpt-5-adapt-double"),
+            Some("prompt_cache_key"),
+        )
+        .await;
+        drive_stream(&provider, request_with_model("gpt-5-adapt-double"), None).await;
         handle.join().expect("server thread joins");
     }
 

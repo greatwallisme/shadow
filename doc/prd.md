@@ -568,7 +568,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **传输 = OpenAI Chat Completions（`/chat/completions`）**；**不支持 Responses API（`/v1/responses`，§1.3）**。缓存参数（`prompt_cache_key` / `prompt_cache_retention`）经 `chat.completions.create` 传入。
 - 全自动缓存，精确前缀；静态内容在前、可变内容在后；tools/images 逐字节一致。
 - 最小可缓存 1024 tok；若前缀不足，把「项目 digest + 项目配置」并入凑足，**绝不为凑数而塞易变内容**。
-- **TTL 处理**：默认内存 5-10min（≤1h）是三厂商中最脆的窗口 → 显式 `prompt_cache_retention: "24h"` 一律随 OpenAI 兼容请求发送（2026-09-25 评审修订：原「对支持的模型」条件无能力位实现，收口为一律发送，不引入模型族硬编码）；idle 续命策略退役（无实现无测试，随评审 PR-7 撤销）。
+- **TTL 处理**：默认内存 5-10min（≤1h）是三厂商中最脆的窗口 → 显式 `prompt_cache_retention: "24h"` 随 OpenAI 兼容请求发送；严格校验端点以 400 点名拒绝某注入参数时，运行时记录（端点，模型）能力并剥离该参数变形重试（2026-10-15 修订：零配置端点容错，取代 2026-09-25「一律发送」定案——该无条件形态在生产严格网关上逐请求 400；宽容端点零影响）；idle 续命策略退役（无实现无测试，随评审 PR-7 撤销）。
 - 路由：`prompt_cache_key`（clamp 到 64 字符，对齐 pi）钉住同一副本，降低溢出 miss；注意命中计 TPM 限流。
 - 度量：`usage.prompt_tokens_details.cached_tokens`。
 

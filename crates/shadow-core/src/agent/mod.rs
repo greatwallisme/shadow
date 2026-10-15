@@ -63,21 +63,28 @@ pub fn session_clock() -> Arc<dyn Clock> {
 /// typed discovery, so the NEXT `stream_chat` call builds its request body
 /// without the rejected param. Every discovery fires `on_adapted` exactly
 /// once — the turn path emits the operator-facing `provider_adapted`
-/// record, the internal summary/title paths pass a no-op. Corrections are
-/// bounded by the optional-param count (two): a further discovery means a
-/// diverging endpoint and surfaces as-is. The retry itself spends NO
-/// retry budget and NO backoff — it is a one-shot wire-shape
-/// self-correction, not a capacity failure.
-pub(super) async fn stream_with_param_tolerance(
+/// record; the internal paths (compaction summary generator, collapse
+/// staging, session title) pass a no-op. Corrections are bounded by the
+/// adapter's optional-param count — the single source lives with the
+/// injection list itself (`OPTIONAL_CACHE_PARAMS`); a further discovery
+/// means a diverging endpoint and surfaces as-is. The retry itself spends
+/// NO retry budget and NO backoff — it is a one-shot wire-shape
+/// self-correction, not a capacity failure. Crate-visible because the
+/// compaction summary generator (`compaction::llm`) is a production
+/// dispatch site in its own right and must not be able to forget the
+/// tolerance.
+pub(crate) async fn stream_with_param_tolerance(
     provider: &Arc<dyn Provider>,
     request: &ChatRequest,
     mut on_adapted: impl FnMut(&str),
 ) -> Result<shadow_provider::Streaming, ProviderError> {
-    let mut corrections = 0u32;
+    let mut corrections = 0usize;
     loop {
         match provider.stream_chat(request.clone()).await {
             Ok(stream) => return Ok(stream),
-            Err(ProviderError::ParamRejected { param }) if corrections < 2 => {
+            Err(ProviderError::ParamRejected { param })
+                if corrections < shadow_provider::openai::OPTIONAL_CACHE_PARAMS.len() =>
+            {
                 corrections += 1;
                 on_adapted(&param);
             }
@@ -2563,6 +2570,119 @@ mod tests {
             "the boundary protects a prefix, not the whole store: {head}"
         );
         assert_every_announcer_answered(&loop_);
+    }
+
+    /// A provider surfacing a scripted run of connect-phase param
+    /// discoveries, then one empty ok stream — the minimal fixture for the
+    /// dispatch helper's bounded strip-and-retry.
+    #[derive(Debug)]
+    struct ParamDiscoveryProvider {
+        discoveries: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+    }
+
+    impl ParamDiscoveryProvider {
+        fn new(discoveries: Vec<&'static str>) -> Self {
+            Self {
+                discoveries: std::sync::Mutex::new(discoveries.into()),
+            }
+        }
+    }
+
+    impl shadow_provider::Provider for ParamDiscoveryProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "discovery-model"
+        }
+
+        fn name(&self) -> &'static str {
+            "param-discovery"
+        }
+
+        fn stream_chat(
+            &self,
+            _request: shadow_provider::ChatRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
+        > {
+            let discovery = self.discoveries.lock().expect("discoveries").pop_front();
+            Box::pin(async move {
+                match discovery {
+                    Some(param) => Err(shadow_provider::ProviderError::ParamRejected {
+                        param: param.to_owned(),
+                    }),
+                    None => Ok(Box::pin(futures::stream::empty()) as shadow_provider::Streaming),
+                }
+            })
+        }
+    }
+
+    fn discovery_request() -> shadow_provider::ChatRequest {
+        shadow_provider::ChatRequest {
+            model: "discovery-model".to_owned(),
+            messages: vec![shadow_provider::ChatMessage::text("user", "hi")],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_param_tolerance_retries_discovery_and_fires_on_adapted_once() {
+        // Zero-config endpoint tolerance: one connect-phase discovery is
+        // retried immediately (no budget, no backoff) and fires on_adapted
+        // exactly once before the adapted stream comes back.
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ParamDiscoveryProvider::new(vec!["prompt_cache_retention"]));
+        let adapted: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        assert!(
+            super::stream_with_param_tolerance(&provider, &discovery_request(), |param| adapted
+                .lock()
+                .expect("adapted")
+                .push(param.to_owned()))
+            .await
+            .is_ok(),
+            "the discovery retries past to the adapted stream"
+        );
+        assert_eq!(
+            *adapted.lock().expect("adapted"),
+            ["prompt_cache_retention".to_owned()],
+            "exactly one discovery fired on_adapted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_param_tolerance_bound_surfaces_diverging_discovery() {
+        // The correction bound is the adapter's optional-param count (the
+        // single source lives with the injection list): a THIRD discovery
+        // means a diverging endpoint and surfaces as-is, with exactly two
+        // on_adapted firings behind it.
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ParamDiscoveryProvider::new(vec![
+                "prompt_cache_retention",
+                "prompt_cache_key",
+                "prompt_cache_retention",
+            ]));
+        let adapted: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let Err(error) =
+            super::stream_with_param_tolerance(&provider, &discovery_request(), |param| {
+                adapted.lock().expect("adapted").push(param.to_owned());
+            })
+            .await
+        else {
+            panic!("the third discovery must surface as-is, never retry forever");
+        };
+        assert!(
+            matches!(error, shadow_provider::ProviderError::ParamRejected { .. }),
+            "the diverging discovery is the typed error: {error}"
+        );
+        assert_eq!(adapted.lock().expect("adapted").len(), 2);
     }
 
     #[tokio::test]

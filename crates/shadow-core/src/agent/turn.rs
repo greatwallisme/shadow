@@ -1196,6 +1196,35 @@ impl AgentLoop {
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
+    /// Emits one operator-facing `provider_adapted` record per collected
+    /// discovery (zero-config endpoint tolerance, 2026-10-15). Runs on EVERY
+    /// connect exit path — success, cancel, failure: the capability ledger
+    /// learning is permanent, so a record skipped here is a wire-shape
+    /// change with no operator, audit, or timeline trace, ever.
+    async fn emit_provider_adapted(
+        &mut self,
+        events: &mut Vec<Event>,
+        turn_id: &str,
+        adapted: &[(String, String)],
+    ) {
+        for (param, model) in adapted {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ProviderAdapted {
+                        param: param.clone(),
+                        model: model.clone(),
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the provider phase streams reasoning/text/usage/tool-call chunks through one ordered match per contract 002/149; extracting arms would hide the chunk-ordering the emission contract pins"
@@ -1206,6 +1235,18 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         text_index: &mut u32,
     ) -> Result<ProviderPhase, LoopError> {
+        // The connect await's terminal shape. Resolved to a value instead of
+        // returning from the select arms: the discovery records must emit on
+        // EVERY exit path — the capability ledger learning is permanent
+        // (process lifetime), so a cancelled or failed connect still owes
+        // the operator-facing record for the wire change that actually
+        // happened. A leading item, above every statement: the pedantic lint
+        // forbids items after statements.
+        enum ConnectOutcome {
+            Stream(shadow_provider::Streaming),
+            Cancelled,
+            Failed(shadow_provider::ProviderError),
+        }
         let schema_bytes = self.schema_bytes();
         let request = self.build_request(&schema_bytes);
         // Contract 197 2026-10-14 revision (operator field report): the
@@ -1223,34 +1264,24 @@ impl AgentLoop {
         // operator-facing `provider_adapted` record emits below, before the
         // regenerated stream's first delta reaches the timeline.
         let mut adapted: Vec<(String, String)> = Vec::new();
-        let mut stream = Box::pin(tokio::select! {
+        // The connect resolves to an outcome instead of returning from the
+        // arms (see `ConnectOutcome` above).
+        let outcome = tokio::select! {
             biased;
-            () = wait_cancelled(Arc::clone(&cancel_flag)) => {
-                return Err(LoopError::Cancelled);
-            }
+            () = wait_cancelled(Arc::clone(&cancel_flag)) => ConnectOutcome::Cancelled,
             stream = super::stream_with_param_tolerance(&self.provider, &request, |param| {
                 adapted.push((param.to_owned(), request.model.clone()));
             }) => match stream {
-                Ok(stream) => stream,
-                Err(error) => return Err(error.into()),
+                Ok(stream) => ConnectOutcome::Stream(stream),
+                Err(error) => ConnectOutcome::Failed(error),
             },
+        };
+        self.emit_provider_adapted(events, turn_id, &adapted).await;
+        let mut stream = Box::pin(match outcome {
+            ConnectOutcome::Stream(stream) => stream,
+            ConnectOutcome::Cancelled => return Err(LoopError::Cancelled),
+            ConnectOutcome::Failed(error) => return Err(error.into()),
         });
-        for (param, model) in &adapted {
-            self.emit_event(
-                events,
-                Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::ProviderAdapted {
-                        param: param.clone(),
-                        model: model.clone(),
-                    },
-                    origin: None,
-                },
-            )
-            .await;
-        }
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();
