@@ -1,9 +1,10 @@
 //! Tests for the Lua sandbox runtime (contract 015).
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use shadow_core::tools::{Tool, ToolContext, ToolRegistry};
@@ -1979,5 +1980,303 @@ fn test_lua_hook_callable_error_fails() {
     assert!(
         error.contains("exploded"),
         "the failure carries the script error: {error}"
+    );
+}
+
+// --- code-quality example plugin (examples/code-quality) ---------------------
+// The shipped plugin asset is tested through the PRODUCTION adapter
+// (`LuaHookCallable`): the fixture bytes ride `include_str!`, the module loads
+// through the real loader, and the scanned file lands under a project root
+// wired as an extra fs root — the same wiring `wire_lua_into_registry` uses.
+
+/// Loads the shipped plugin module and returns its hook callable plus the
+/// temp project root the plugin reads scanned files from.
+fn code_quality_callable() -> (crate::LuaHookCallable, PathBuf, TempRootGuard) {
+    let (root, guard) = temp_root();
+    // The lua root and the project root stay SIBLINGS (the production layout:
+    // `<project>/.shadow/lua` vs the project itself) — a project dir inside
+    // the lua root would load as a sibling module and warn.
+    let lua_root = root.join("lua");
+    let module = lua_root.join("code-quality");
+    let rules_dir = module.join("rules");
+    std::fs::create_dir_all(&rules_dir).expect("module dirs create");
+    std::fs::write(
+        module.join("init.lua"),
+        include_str!("../examples/code-quality/init.lua"),
+    )
+    .expect("entry writes");
+    std::fs::write(
+        rules_dir.join("init.lua"),
+        include_str!("../examples/code-quality/rules/init.lua"),
+    )
+    .expect("rules write");
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("src")).expect("project src creates");
+    let mut registry = ToolRegistry::new();
+    let load = crate::register_user_tools_ext(
+        &mut registry,
+        &lua_root,
+        std::slice::from_ref(&project),
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    );
+    assert!(
+        load.warnings.is_empty(),
+        "the plugin module loads clean: {:?}",
+        load.warnings
+    );
+    assert_eq!(load.hooks.len(), 1, "the post_tool_use hook registers");
+    assert_eq!(load.hooks[0].event, "post_tool_use");
+    let binding = &load.hooks[0];
+    (
+        crate::LuaHookCallable::new(
+            std::sync::Arc::clone(&binding.sandbox),
+            std::sync::Arc::clone(&binding.function),
+        ),
+        project,
+        guard,
+    )
+}
+
+/// Writes `fixture` under `rel` in the project root and dispatches one
+/// post_tool_use context for a `write` of that path through the callable.
+fn code_quality_outcome(
+    callable: &crate::LuaHookCallable,
+    project: &std::path::Path,
+    rel: &str,
+    fixture: &str,
+    tool_name: &str,
+) -> Result<shadow_hooks::HookCallableOutcome, String> {
+    let target = project.join(rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).expect("fixture dirs create");
+    }
+    std::fs::write(target, fixture).expect("fixture writes");
+    let context = json!({
+        "event": "post_tool_use",
+        "tool_name": tool_name,
+        "tool_input": { "path": project.join(rel).to_string_lossy() },
+        "cwd": project.to_string_lossy(),
+    });
+    callable.call(&context.to_string())
+}
+
+fn code_quality_decision(outcome: &shadow_hooks::HookCallableOutcome) -> serde_json::Value {
+    assert_eq!(outcome.exit_code, 2, "the block projects exit 2");
+    serde_json::from_str(&outcome.stdout).expect("the announcement parses as JSON")
+}
+
+#[test]
+fn test_code_quality_blocks_dirty_rust_with_cc_shaped_reason() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/main.rs",
+        include_str!("test_fixtures/dirty_rust.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    assert_eq!(decision["decision"], "block");
+    let reason = decision["reason"].as_str().expect("reason is a string");
+    assert!(
+        reason.starts_with(
+            "Code quality issues in src/main.rs (2 total), \
+             you **must** review and fix: Debug: 1, Placeholders: 0, FIXME: 0, TODO: 1 |"
+        ),
+        "the CC-shaped header rides verbatim: {reason}"
+    );
+    assert!(
+        reason.contains("\n  → src/main.rs:2 - Found debug print macro"),
+        "the debug detail names its line: {reason}"
+    );
+    assert!(
+        reason.contains("\n  → src/main.rs:4 - // TODO: fix the thing"),
+        "the marker detail carries the comment verbatim (CC keeps the head): {reason}"
+    );
+}
+
+#[test]
+fn test_code_quality_passes_clean_rust() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/lib.rs",
+        include_str!("test_fixtures/clean_rust.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    assert_eq!(outcome.exit_code, 0, "a clean file never blocks");
+    assert!(
+        outcome.stdout.is_empty(),
+        "no announcement: {:?}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn test_code_quality_flags_use_inside_function_body() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/loader.rs",
+        include_str!("test_fixtures/use_in_fn.txt"),
+        "edit",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    let reason = decision["reason"].as_str().expect("reason is a string");
+    assert!(
+        reason.contains("Placeholders: 1")
+            && reason.contains("use statement inside function body (move to file top)"),
+        "the structural rule fires through the edit face: {reason}"
+    );
+}
+
+#[test]
+fn test_code_quality_allows_panic_inside_test_module() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/lib_tests.rs",
+        include_str!("test_fixtures/test_module_panic.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "the cfg(test) module state exempts panic"
+    );
+}
+
+#[test]
+fn test_code_quality_allows_exhaustive_unreachable() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/pick.rs",
+        include_str!("test_fixtures/unreachable_exempt.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    assert_eq!(outcome.exit_code, 0, "the _ => arm exempts unreachable");
+}
+
+#[test]
+fn test_code_quality_flags_production_panic() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/pick.rs",
+        include_str!("test_fixtures/production_panic.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    let reason = decision["reason"].as_str().expect("reason is a string");
+    assert!(
+        reason.contains("panic! in production code (use Result instead)"),
+        "the production panic fires: {reason}"
+    );
+}
+
+#[test]
+fn test_code_quality_flags_python_pass_and_debug_print() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/handler.py",
+        include_str!("test_fixtures/dirty_python.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    let reason = decision["reason"].as_str().expect("reason is a string");
+    assert!(
+        reason.contains("Debug: 1, Placeholders: 1")
+            && reason.contains("Empty pass statement (possible placeholder)")
+            && reason.contains("Found print/debug statement"),
+        "both python families fire: {reason}"
+    );
+}
+
+#[test]
+fn test_code_quality_flags_js_debugger_and_comment_marker() {
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/app.js",
+        include_str!("test_fixtures/dirty_js.txt"),
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    let reason = decision["reason"].as_str().expect("reason is a string");
+    assert!(
+        reason.contains("Debug: 1, Placeholders: 0, FIXME: 2, TODO: 0"),
+        "the FIXME line counts on both CC rules (markers + hardcoded family): {reason}"
+    );
+}
+
+#[test]
+fn test_code_quality_ignores_other_tools_and_skipped_paths() {
+    let (callable, project, _guard) = code_quality_callable();
+    let fixture = include_str!("test_fixtures/dirty_rust.txt");
+    let bash = code_quality_outcome(&callable, &project, "src/main.rs", fixture, "bash")
+        .expect("the hook runs");
+    assert_eq!(bash.exit_code, 0, "a non write/edit tool never scans");
+    let markdown = code_quality_outcome(&callable, &project, "docs/note.md", fixture, "write")
+        .expect("the hook runs");
+    assert_eq!(markdown.exit_code, 0, "the skip list exempts .md");
+    let outside = {
+        std::fs::write(project.join("src/main.rs"), fixture).expect("fixture writes");
+        let context = json!({
+            "event": "post_tool_use",
+            "tool_name": "write",
+            "tool_input": { "path": "/opt/elsewhere/project/src/main.rs" },
+            "cwd": project.to_string_lossy(),
+        });
+        callable.call(&context.to_string()).expect("the hook runs")
+    };
+    assert_eq!(
+        outside.exit_code, 0,
+        "a path outside cwd is unreachable, not scanned"
+    );
+}
+
+#[test]
+fn test_code_quality_scans_fourteen_k_lines_fast() {
+    let (callable, project, _guard) = code_quality_callable();
+    // 2000 clean repetitions = 14k lines: the shell hook spent its 60s timeout
+    // on files like this (per-line fork/exec); the plugin scans them in-process.
+    let mut file = String::with_capacity(1 << 19);
+    for n in 0..2000u32 {
+        write!(
+            file,
+            "fn item_{n}(x: u32) -> u32 {{\n    let scaled = x.wrapping_mul({n});\n    \
+             if scaled > 0 {{\n        return scaled;\n    }}\n    x\n}}\n"
+        )
+        .expect("format writes");
+    }
+    let started = Instant::now();
+    let outcome = code_quality_outcome(&callable, &project, "src/bulk.rs", &file, "write")
+        .expect("the scan runs");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        outcome.exit_code, 0,
+        "the filler is clean, no false positives"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "14k lines scan far under the shell hook's timeout: {elapsed:?}"
     );
 }

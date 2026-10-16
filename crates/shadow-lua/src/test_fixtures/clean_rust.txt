@@ -1,0 +1,6 @@
+use std::collections::BTreeMap;
+
+fn main() {
+    let mut seen = BTreeMap::new();
+    seen.insert(1, 2);
+}

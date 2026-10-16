@@ -1,0 +1,3 @@
+fn pick(x: u8) -> u8 {
+    panic!("bad path")
+}

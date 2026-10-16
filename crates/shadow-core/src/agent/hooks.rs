@@ -15,6 +15,10 @@ use super::AgentLoop;
 // past it the oldest lines are dropped — a hook cannot exhaust memory
 // through a chatty session.
 const HOOK_DIAGNOSTIC_CAP: usize = 128;
+/// The pre-face tool-input capture cap (the post-face replay pool): one
+/// live batch is at most a handful of calls, so this bounds only the
+/// aborted-batch leftovers a turn can strand.
+const HOOK_TOOL_INPUT_CAP: usize = 64;
 
 /// The hook runner slot (contract 228): lock-wrapped so the reload apply
 /// face swaps the runner mid-session while every dispatch read takes the
@@ -603,9 +607,39 @@ impl AgentLoop {
         }
         let hook_event = face.event();
         let matcher = face.tool(kind);
+        // The tool INPUT rides the `ToolCall` kind; the result kinds carry no
+        // arguments, so the pre face's capture replays here by call id — the
+        // `post_tool_use` feedback face (contract 229) must see the same
+        // input a claude-code PostToolUse hook reads (a code-quality gate
+        // reads `tool_input.path`). Each entry is removed at its result
+        // dispatch; only a batch aborted between the two faces can leave a
+        // leftover, evicted oldest-first past the capture cap.
+        if let EventKind::ToolCall {
+            call_id, arguments, ..
+        } = kind
+        {
+            let mut inputs = match self.hook_tool_inputs.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if inputs.len() >= HOOK_TOOL_INPUT_CAP
+                && let Some(oldest) = inputs.keys().next().cloned()
+            {
+                inputs.remove(&oldest);
+            }
+            inputs.insert(call_id.clone(), arguments.clone());
+        }
         let mut context = self.hook_identity_context(self.context.cwd.get());
         context.tool_name = matcher.clone();
         context.tool_input = kind.tool_call_arguments().cloned();
+        if context.tool_input.is_none()
+            && let EventKind::ToolResult { call_id, .. } = kind
+        {
+            context.tool_input = match self.hook_tool_inputs.lock() {
+                Ok(mut guard) => guard.remove(call_id),
+                Err(poisoned) => poisoned.into_inner().remove(call_id),
+            };
+        }
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
             EventKind::PermissionRequest { text, .. } => context.command = Some(text.clone()),

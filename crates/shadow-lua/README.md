@@ -16,19 +16,20 @@ Shadow 的 Lua 脚本面：在项目或全局目录放 `*.lua` 脚本，脚本�
 项目信任开关：启动前 `export SHADOW_TRUST_PROJECT=1`。不受信时项目脚本整体跳过，
 启动时会在 stderr 提示 `project lua tool scripts skipped`。
 
-### 两个开关（缺一不可）
+### 两个开关都要打开（少开一个，脚本静默不装载）
 
-项目 `shadow.toml` 里同时打开：
+lua 脚本通道由两道独立的开关共同控制，项目 `shadow.toml` 里两个都写成 `true`：
 
 ```toml
 [lua]
-enabled = true
+enabled = true          # 配置开关：要不要启用 lua 脚本通道
 
 [flags]
-experimental_lua = true
+experimental_lua = true # 实验特性开关：这是实验能力，单独再锁一道
 ```
 
-两个开关全关且 `.shadow/lua/` 存在时，启动完全静默（当前无提示，脚本不会装载）。
+**只要有一个没开，整个 lua 通道就是关闭的，且启动时没有任何提示**——
+`.shadow/lua/` 目录存在也不会有警告，脚本就是不装载。脚本「莫名没出现」先查这里。
 注意 `[flags]` 与 `[lua]` 都不是安全键，可以放项目层；凭证类配置仍须放
 `.shadow.local/shadow.toml` 或全局层。
 
@@ -90,8 +91,35 @@ shadow.register_tool(
 返回值形态：字符串原样给模型；table / number / boolean 自动 JSON 序列化
 （模型收到的是文本，不是 Lua 对象）。
 
-`shadow.register_hook` / `shadow.register_command` 也可注册，但当前工具通道只消费
-`register_tool`——前两者会被记录并在装载时出诊断（注册了也不生效）。
+`shadow.register_command` 注册斜杠命令（REQ-SHADOW-043：命令通道消费，批 6 起 live）。
+`shadow.register_hook(event, fn)` 注册生命周期钩子：`event` 是 hooks 事件词表的
+snake_case 名（如 `post_tool_use`），处理函数收一参
+`{ context = <context JSON 字符串> }`（与命令 hook 的 stdin 文档同形，字段见
+`crates/shadow-hooks` 的 context document）；返回 nil 或字符串 = 放行（exit 0），
+返回 table = 序列化为 stdout，且 `decision = "block"|"blocked"` 时按 exit 2
+（block 公告）投递——`post_tool_use` 的 block+reason 由 runner 解析为
+`HookDecision::Feedback`，反馈文本附加进模型可见的工具结果（contract 229）。
+
+### 示例插件：code-quality
+
+[`examples/code-quality/`](examples/code-quality/) 是 CC `code-quality.sh`
+质量门 hook 的 shadow lua 移植（2026-10-16）：装载期注册 `post_tool_use` 钩子，
+对 `write`/`edit` 触碰的源码文件做 CC 同形的占位/调试残留扫描（十语言规则族、
+四计数、前 10 条明细），命中即 block+reason 回灌模型修复。性能形：整文件一次
+读入、全文预筛规则组、逐行单趟 plain find——CC 版逐行 fork/exec grep 的
+大文件 60s 超时假阴性（14k 行耗尽 60s 帽）在此为毫秒级全量扫描。安装即复制：
+
+```bash
+cp -r crates/shadow-lua/examples/code-quality ~/.shadow/lua/    # Global 级，全项目可用，复制即生效
+```
+
+放项目级（`<项目>/.shadow/lua/code-quality/`）则复制后还要做两件事，少一件脚本不装载：
+
+1. 项目 `shadow.toml` 打开两个键：`[lua] enabled = true` 和 `[flags] experimental_lua = true`；
+2. 启动前 `export SHADOW_TRUST_PROJECT=1`（项目脚本默认不信任）。
+
+规则行为由 `crates/shadow-lua/src/tests.rs` 的 `test_code_quality_*` 钉住
+（与 CC 原脚本八夹具对照同判）。
 
 ## 3. 标准库（`shadow.*` 全 14 模块）
 
@@ -170,7 +198,7 @@ TUI 只显示分类（如 `lua run spin_forever: limit failure`），错误原�
 
 | 现象 | 原因与处置 |
 | --- | --- |
-| 工具没出现在模型工具表 | 查双开关、`SHADOW_TRUST_PROJECT=1`、文件扩展名是否 `.lua`、`register_tool` 是否在装载期被调到 |
+| 工具没出现在模型工具表 | 依次查：`[lua] enabled` 与 `[flags] experimental_lua` 是否都为 `true`（少一个即静默关闭）、项目脚本是否缺 `SHADOW_TRUST_PROJECT=1`、文件扩展名是否 `.lua`、`register_tool` 是否在装载期被调到 |
 | 启动 stderr 有 `lua tool script: …` | 该脚本装载失败被跳过（语法错/运行错/未注册工具），按消息修脚本，其余脚本不受影响 |
 | `attempt to index a nil value`（`os.`/`io.` 开头） | 装载根白名单：改用 `shadow.time`/`shadow.fs` 等替代面 |
 | `http headers must be a table…` | headers 传了非 table（缺省不传是合法的，等于无自定义头） |

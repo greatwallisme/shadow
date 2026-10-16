@@ -1,0 +1,4 @@
+fn load() {
+    use std::collections::BTreeMap;
+    let map = BTreeMap::new();
+}

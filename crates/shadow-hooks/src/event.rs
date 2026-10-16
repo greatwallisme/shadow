@@ -395,7 +395,10 @@ pub enum TimeoutPolicy {
 pub struct HookContext {
     /// The tool about to run / that ran (pre/post tool events).
     pub tool_name: Option<String>,
-    /// The tool input JSON (pre_tool_use; a hook may rewrite it).
+    /// The tool input JSON (`pre_tool_use`, where a hook may rewrite it).
+    /// The post faces replay the input captured at the pre face by call id
+    /// (the result kinds carry no arguments) — a `post_tool_use` hook reads
+    /// the same input its claude-code counterpart would.
     pub tool_input: Option<serde_json::Value>,
     /// The user prompt or message (user_prompt_* events).
     pub message: Option<String>,

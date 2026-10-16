@@ -2804,7 +2804,12 @@ pub(crate) fn apply_hooks_for_profile(
             }
         }
     }
-    if entries.is_empty() {
+    // The empty short-circuit predates the Lua bridge (contract 163 shape)
+    // and used to strand a project that ships ONLY a lua hook (the
+    // code-quality plugin shape): no `[hooks.*]` section meant the runner
+    // was never built, so the lua specs — already validated upstream — never
+    // armed. Arm whenever EITHER channel has content.
+    if entries.is_empty() && lua_hooks.is_empty() {
         return Ok(());
     }
     let vault = config
@@ -14094,6 +14099,82 @@ shadow.register_tool(
         assert!(
             wait_until_207(|| marker.exists()),
             "control: the Full registry really runs the hook"
+        );
+    }
+
+    /// Test hook callable: records every context document it receives and
+    /// always answers with a blocking announcement.
+    struct RecordingHookCallable(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl shadow_hooks::HookCallable for RecordingHookCallable {
+        fn call(&self, context_json: &str) -> Result<shadow_hooks::HookCallableOutcome, String> {
+            self.0
+                .lock()
+                .expect("recorder lock")
+                .push(context_json.to_owned());
+            Ok(shadow_hooks::HookCallableOutcome {
+                exit_code: 2,
+                stdout: r#"{"decision":"block","reason":"lua-hook-fired"}"#.to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lua_only_hook_arms_the_runner_without_config_hooks() {
+        // REQ-SHADOW-043 regression (code-quality plugin smoke, 2026-10-16):
+        // the apply face short-circuited on an empty `[hooks.*]` section, so
+        // a project shipping ONLY a lua hook never armed the runner and the
+        // validated specs stayed dead on every face that shares this body.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        let global = dir.join("global-shadow.toml");
+        std::fs::write(&global, "name = \"hookless\"\n").expect("global config writes");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global_path(&global)
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads");
+        let wired_context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PostToolUse,
+            shadow_hooks::HookCommand::Lua(Arc::new(RecordingHookCallable(Arc::clone(&recorded)))),
+        );
+        let mut script = tool_turn("c-echo", "bash", serde_json::json!({"command": "echo hi"}));
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut agent = minimal_agent(&dir, script);
+        super::apply_hooks_for_profile(
+            &mut agent,
+            &wired_context,
+            Some(&config),
+            shadow_protocol::StartupProfile::Full,
+            false,
+            &[spec],
+        )
+        .expect("hooks assemble");
+        agent.inject("run the tool").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        let calls = recorded.lock().expect("recorder lock");
+        assert_eq!(
+            calls.len(),
+            1,
+            "the lua hook fires for the bash tool result: {calls:?}"
+        );
+        assert!(
+            calls[0].contains("\"event\":\"post_tool_use\""),
+            "the context document rides: {}",
+            calls[0]
+        );
+        // The pre-face capture replays onto the post face: a claude-code
+        // PostToolUse hook reads tool_input (the code-quality gate reads
+        // `tool_input.path`), so the bash arguments must be in the document.
+        assert!(
+            calls[0].contains("\"tool_input\":{\"command\":\"echo hi\"}"),
+            "the captured input replays by call id: {}",
+            calls[0]
         );
     }
 
