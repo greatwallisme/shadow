@@ -69,7 +69,7 @@ local GATES = {
     refactor = { "refactor", "not optimal", "suboptimal", "work" },
     hardcoded = { "stub", "placeholder", "hard", "magic", "testing", "fixme", "hack" },
     debug_orig = { "println!", "dbg!(", "eprintln!", "eprint!" },
-    struct = { "use ", "todo!(", "unimplemented!(", "unreachable!(", "panic!(", "#![allow", "#![expect" },
+    struct = { "use", "todo!(", "unimplemented!(", "unreachable!(", "panic!(", "#![allow", "#![expect" },
   },
   ruby = {
     markers = MARKERS,
@@ -267,12 +267,14 @@ local function mockdata_rule(low, report, line_no, with_hardcode)
   end
 end
 
--- temporar 已覆盖 temporary.*solution（y 或 .y 都以 temporar 起头），version/hack 按语言变体。
+-- temporar 已覆盖 temporary.*solution（y 或 .y 都以 temporar 起头），version/hack 按语言变体；
+-- rust 是 CC 全表唯一不用裸 temporar 的语言（仅 temporary.*solution 全形），经变体关裸词开全形。
 local function simplified_rule(low, report, line_no, variants)
   local hit = has(low, "simplified") or seq(low, "simplify", "later")
     or (variants.version and seq(low, "simplify", "version"))
-    or has(low, "for now") or has(low, "temporar")
-    or has(low, "quick fix") or seq(low, "quick", "dirty")
+    or (variants.temporar ~= false and has(low, "temporar"))
+    or (variants.temporary_solution and seq(low, "temporary", "solution"))
+    or has(low, "for now") or has(low, "quick fix") or seq(low, "quick", "dirty")
     or (variants.hack and seq(low, "quick", "hack"))
   if hit then
     report(line_no, "Simplified/temporary code", "placeholder")
@@ -344,12 +346,10 @@ local function rust_context(state, orig)
   if orig:find("#[test]", 1, true) or orig:find("#[tokio::test]", 1, true)
     or orig:find("#[async_std::test]", 1, true) then
     state.in_test_function = true
-    state.found_fn_start = true
     return
   end
   if fn_line(orig) then
     state.in_function = true
-    state.found_fn_start = true
     if state.in_test_function then
       state.in_test_function = false
     end
@@ -357,7 +357,6 @@ local function rust_context(state, orig)
   local open = count_char(orig, "{")
   if open > 0 then
     state.brace_depth = state.brace_depth + open
-    state.found_fn_start = false
   end
   local close = count_char(orig, "}")
   if close > 0 then
@@ -468,9 +467,10 @@ checkers.java = function(state, line_no, orig, low, report)
   if g.markers then
     comment_marker_rule(low, orig, { "//", "/*" }, report, line_no)
   end
+  -- CC 这条是全表少见的 case-sensitive grep（无 -i），对原文匹配。
   if g.notimpl and (g.notimpl_orig and (has(orig, "throw new NotImplementedException")
       or has(orig, "throw new UnsupportedOperationException"))
-    or seq(low, "not", "implemented")) then
+    or orig:find("not.*implemented")) then
     report(line_no, "Not implemented placeholder", "placeholder")
   end
   if g.mockdata then
@@ -497,8 +497,8 @@ checkers.c_cpp = function(state, line_no, orig, low, report)
     comment_marker_rule(low, orig, { "//", "/*" }, report, line_no)
   end
   if g.notimpl and (has(low, "not implemented") or has(low, "unimplemented")
-    or has(orig, "__builtin_unreachable()") or has(orig, "__assert(0")
-    or has(orig, "assert(false)") or seq(low, "#error", "todo")) then
+    or has(low, "__builtin_unreachable()") or has(low, "__assert(0")
+    or has(low, "assert(false)") or seq(low, "#error", "todo")) then
     report(line_no, "Not implemented placeholder", "placeholder")
   end
   if g.mockdata then
@@ -570,8 +570,9 @@ checkers.rust = function(state, line_no, orig, low, report)
     and not state.in_test_module
     and not (seq3(low, "//", "unwrap", "contract") or seq3(low, "//", "must", "never")
       or seq(low, "//", "invariant") or seq3(low, "//", "expect", "failed"))
-    and not low:find('panic%(".*must') and not low:find('panic%(".*never')
-    and not low:find('panic%(".*contract') then
+    -- CC 的消息豁免是 case-sensitive（无 -i），对原文匹配；注释豁免才是 -i。
+    and not orig:find('panic%(".*must') and not orig:find('panic%(".*never')
+    and not orig:find('panic%(".*contract') then
     report(line_no, "panic! in production code (use Result instead)", "placeholder")
   end
   if g.markers then
@@ -581,13 +582,13 @@ checkers.rust = function(state, line_no, orig, low, report)
     mockdata_rule(low, report, line_no, false)
   end
   if g.simplified then
-    simplified_rule(low, report, line_no, {})
+    simplified_rule(low, report, line_no, { temporar = false, temporary_solution = true })
   end
   if g.refactor then
     refactor_rule(low, report, line_no, {})
   end
   if g.hardcoded and (has(low, "stub") or seq(low, "placeholder", "function")
-    or has(low, "hardcoded") or low:find("hard.code") or seq(low, "magic", "number")
+    or has(low, "hardcoded") or low:find("hard%.code") or seq(low, "magic", "number")
     or seq3(low, "for", "testing", "only") or seq(low, "//", "fixme")
     or seq(low, "//", "hack")) then
     -- rust 的 const 数字豁免（case-sensitive，对原文，CC 同形）。
@@ -772,11 +773,6 @@ function rules.checker(lang, content)
     gates.debug_orig = true
     any_active = true
   end
-  -- 文件首行即 `use ` 的形态没有 "\nuse " 前导，补一次原文前缀检查。
-  if lang == "rust" and not gates.struct and low_all:sub(1, 4) == "use " then
-    gates.struct = true
-    any_active = true
-  end
   if not any_active then
     return nil
   end
@@ -786,7 +782,6 @@ function rules.checker(lang, content)
     state.in_test_module = false
     state.in_function = false
     state.brace_depth = 0
-    state.found_fn_start = false
   end
   local check = checkers[lang]
   return function(line_no, orig, low, report)

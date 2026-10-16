@@ -2276,7 +2276,115 @@ fn test_code_quality_scans_fourteen_k_lines_fast() {
         "the filler is clean, no false positives"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(2),
         "14k lines scan far under the shell hook's timeout: {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_code_quality_rust_wording_matches_the_cc_script() {
+    // CC's rust checker is the odd one out on two wordings: `temporary` only
+    // counts with a `solution` tail (every other language accepts the bare
+    // word) and `hard.code` is a LITERAL dot (the other ten carry it unescaped
+    // in the shell regex, where the dot is a wildcard — same over-match, so
+    // same shape). Both lines below are CLEAN under the shell script.
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/render.rs",
+        "// temporary buffer reused each frame\nfn render() {\n    \
+         // this is hard code, sorry\n}\n",
+        "edit",
+    )
+    .expect("the scan runs");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "bare temporary and spaced hard code stay clean: {:?}",
+        outcome.stdout
+    );
+    // The panic-message exemption is case-sensitive in CC (`panic!\(".*must`,
+    // no -i): a capitalized "Must" never exempts, so this must block.
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/pick.rs",
+        "fn pick(x: u8) -> u8 {\n    panic!(\"Must never happen\")\n}\n",
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    assert!(
+        decision["reason"]
+            .as_str()
+            .expect("reason is a string")
+            .contains("panic! in production code (use Result instead)"),
+        "the capitalized message exemption must not fire: {:?}",
+        decision["reason"]
+    );
+}
+
+#[test]
+fn test_code_quality_case_fidelity_matches_the_cc_script() {
+    // CC's c_cpp not-implemented family is `grep -qiE` (case-insensitive
+    // across the WHOLE alternation), so an uppercase `ASSERT(FALSE);` fires.
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/main.cpp",
+        "int main() {\n    ASSERT(FALSE);\n}\n",
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    assert!(
+        decision["reason"]
+            .as_str()
+            .expect("reason is a string")
+            .contains("Not implemented placeholder"),
+        "the uppercase assert fires like the shell script: {:?}",
+        decision["reason"]
+    );
+    // CC's java `not.*implemented` half is one of the few WITHOUT -i
+    // (case-sensitive): a capitalized `Implemented` stays clean.
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/Main.java",
+        "// Not Implemented here\n",
+        "write",
+    )
+    .expect("the scan runs");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "capitalized not-Implemented stays clean like the shell script: {:?}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn test_code_quality_struct_gate_stays_conservative_for_tabs() {
+    // The struct gate's `use` token must stay CONSERVATIVE (the file header's
+    // own invariant): the rule accepts any whitespace after `use`, so a
+    // tab-separated `use` line must open the gate or the whole group is
+    // structurally skipped for the file.
+    let (callable, project, _guard) = code_quality_callable();
+    let outcome = code_quality_outcome(
+        &callable,
+        &project,
+        "src/loader.rs",
+        "fn load() {\n\tuse\tstd::collections::BTreeMap;\n}\n",
+        "write",
+    )
+    .expect("the scan runs");
+    let decision = code_quality_decision(&outcome);
+    assert!(
+        decision["reason"]
+            .as_str()
+            .expect("reason is a string")
+            .contains("use statement inside function body (move to file top)"),
+        "the tab-separated use fires through the open gate: {:?}",
+        decision["reason"]
     );
 }

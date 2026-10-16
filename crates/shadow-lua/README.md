@@ -110,8 +110,13 @@ snake_case 名（如 `post_tool_use`），处理函数收一参
 大文件 60s 超时假阴性（14k 行耗尽 60s 帽）在此为毫秒级全量扫描。安装即复制：
 
 ```bash
-cp -r crates/shadow-lua/examples/code-quality ~/.shadow/lua/    # Global 级，全项目可用，复制即生效
+cp -r crates/shadow-lua/examples/code-quality ~/.shadow/lua/
 ```
+
+Global 级对全项目生效，但**lua 通道的总开关对 Global 层同样硬性前置**：
+global 层 `shadow.toml` 里也要打开 `[lua] enabled = true` 和
+`[flags] experimental_lua = true`，少一个脚本就静默不装载（与上文规则相同）。
+Global 级免的只有项目信任门——不需要 `SHADOW_TRUST_PROJECT=1`。
 
 放项目级（`<项目>/.shadow/lua/code-quality/`）则复制后还要做两件事，少一件脚本不装载：
 

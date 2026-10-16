@@ -78,7 +78,10 @@ local function scan(rel, lang, content)
       local low = line:lower()
       check(line_no, line, low, function(no, message, counter)
         counters[counter] = counters[counter] + 1
-        issues[#issues + 1] = string.format("  → %s:%d - %s", rel, no, message)
+        -- 明细只留前 MAX_DETAILS 条（CC 只打印前 10），其余只计数不存串。
+        if #issues < MAX_DETAILS then
+          issues[#issues + 1] = string.format("  → %s:%d - %s", rel, no, message)
+        end
       end)
     end
   end
@@ -92,14 +95,11 @@ local function scan(rel, lang, content)
     rel, total, counters.debug, counters.placeholder, counters.fixme, counters.todo
   )
   local details = {}
-  for i, issue in ipairs(issues) do
-    if i > MAX_DETAILS then
-      break
-    end
+  for _, issue in ipairs(issues) do
     details[#details + 1] = "\n" .. issue
   end
-  if #issues > MAX_DETAILS then
-    details[#details + 1] = string.format("\n  ... (%d more issues)", #issues - MAX_DETAILS)
+  if total > MAX_DETAILS then
+    details[#details + 1] = string.format("\n  ... (%d more issues)", total - MAX_DETAILS)
   end
   return { decision = "block", reason = reason .. " |" .. table.concat(details) }
 end
@@ -116,8 +116,9 @@ shadow.register_hook("post_tool_use", function(args)
   if type(tool_input) ~= "table" then
     return nil
   end
-  -- CC 取 `.tool_input.file_path // .tool_input.path`；shadow 写面参数键是 `path`。
-  local path = tool_input.path or tool_input.file_path
+  -- CC 取 `.tool_input.file_path // .tool_input.path`（file_path 优先）；
+  -- shadow 写面参数键是 `path`，落在兜底臂。
+  local path = tool_input.file_path or tool_input.path
   if type(path) ~= "string" or path == "" then
     return nil
   end

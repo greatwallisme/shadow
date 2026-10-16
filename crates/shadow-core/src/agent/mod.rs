@@ -637,9 +637,10 @@ pub struct AgentLoop {
     /// null `tool_input` forever — unreadable for every input-driven post
     /// hook (the code-quality gate reads `tool_input.path`). Entries are
     /// removed at their result dispatch; only an aborted batch can leave a
-    /// leftover, evicted oldest-first past the capture cap. Touched ONLY
-    /// from `agent/hooks.rs` (the same reach rule as the slot above).
-    hook_tool_inputs: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// leftover, and the FIFO pool drops its oldest entry past the capture
+    /// cap (`agent/hooks.rs` owns the capture/replay mechanics and this
+    /// field's every access — the same reach rule as the slot above).
+    hook_tool_inputs: std::sync::Mutex<std::collections::VecDeque<(String, serde_json::Value)>>,
     /// The text submitted through [`Self::submit_prompt`] (contract 076's
     /// single entry) and not yet consumed by the prompt hook face (163
     /// review fix F6). `Some` ONLY for real submissions — `inject` /
@@ -855,7 +856,7 @@ impl AgentLoop {
             collapse_drained_this_turn: false,
             hooks: hooks::new_slot(),
             hook_engine: HookEngine::default(),
-            hook_tool_inputs: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            hook_tool_inputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
             pending_prompt_hook_text: None,
             pending_prompt_expansion: false,
             stop_continuation_count: 0,

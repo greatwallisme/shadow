@@ -613,7 +613,9 @@ impl AgentLoop {
         // input a claude-code PostToolUse hook reads (a code-quality gate
         // reads `tool_input.path`). Each entry is removed at its result
         // dispatch; only a batch aborted between the two faces can leave a
-        // leftover, evicted oldest-first past the capture cap.
+        // leftover. The pool is FIFO: past the capture cap the oldest
+        // leftover is dropped, and an in-flight call is always newer than
+        // any leftover it could evict.
         if let EventKind::ToolCall {
             call_id, arguments, ..
         } = kind
@@ -622,12 +624,10 @@ impl AgentLoop {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if inputs.len() >= HOOK_TOOL_INPUT_CAP
-                && let Some(oldest) = inputs.keys().next().cloned()
-            {
-                inputs.remove(&oldest);
+            if inputs.len() >= HOOK_TOOL_INPUT_CAP {
+                inputs.pop_front();
             }
-            inputs.insert(call_id.clone(), arguments.clone());
+            inputs.push_back((call_id.clone(), arguments.clone()));
         }
         let mut context = self.hook_identity_context(self.context.cwd.get());
         context.tool_name = matcher.clone();
@@ -635,10 +635,15 @@ impl AgentLoop {
         if context.tool_input.is_none()
             && let EventKind::ToolResult { call_id, .. } = kind
         {
-            context.tool_input = match self.hook_tool_inputs.lock() {
-                Ok(mut guard) => guard.remove(call_id),
-                Err(poisoned) => poisoned.into_inner().remove(call_id),
+            let mut inputs = match self.hook_tool_inputs.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
             };
+            if let Some(position) = inputs.iter().position(|(id, _)| id == call_id)
+                && let Some((_, input)) = inputs.remove(position)
+            {
+                context.tool_input = Some(input);
+            }
         }
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
