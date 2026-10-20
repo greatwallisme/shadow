@@ -1858,8 +1858,13 @@ async fn test_deliver_delegation_completions_injects_tail() {
         .await
         .expect("the child finishes");
     let mut events = Vec::new();
-    let delivered = super::deliver_delegation_completions(&mut agent, &mut events);
-    assert_eq!(delivered, 1, "one completion delivered");
+    let delivery = super::deliver_delegation_completions(&mut agent, &mut events);
+    assert_eq!(delivery.delivered, 1, "one completion delivered");
+    assert!(
+        delivery.failed.is_empty(),
+        "a well-formed reminder body is never refused: {:?}",
+        delivery.failed
+    );
     assert_eq!(
         agent.messages().len(),
         before + 1,
@@ -1884,9 +1889,38 @@ async fn test_deliver_delegation_completions_injects_tail() {
     );
     // Draining twice is safe: the second pass delivers nothing.
     assert_eq!(
-        super::deliver_delegation_completions(&mut agent, &mut events),
+        super::deliver_delegation_completions(&mut agent, &mut events).delivered,
         0,
         "the queue is empty after the first drain"
+    );
+}
+
+#[test]
+fn test_delegation_delivery_failure_lines_name_the_loss() {
+    // 2026-10-20 (review finding 16): a refused inject used to vanish via a
+    // bare `continue`; the typed return hands the completion back and the
+    // single-sourced line names it, so every host face reports one wording.
+    let delivery = super::DelegationDelivery {
+        delivered: 1,
+        failed: vec![crate::tools::DelegationCompletion {
+            subagent_id: "child-9".to_owned(),
+            agent_name: "general-purpose".to_owned(),
+            parent_call_id: Some("call-9".to_owned()),
+            outcome: Ok("product".to_owned()),
+        }],
+    };
+    let lines = delivery.failure_lines();
+    assert_eq!(lines.len(), 1, "one line per refused completion");
+    assert!(
+        lines[0].contains("general-purpose") && lines[0].contains("child-9"),
+        "the line names the agent and the child id: {}",
+        lines[0]
+    );
+    assert!(
+        super::DelegationDelivery::default()
+            .failure_lines()
+            .is_empty(),
+        "a clean drain has no diagnostics"
     );
 }
 

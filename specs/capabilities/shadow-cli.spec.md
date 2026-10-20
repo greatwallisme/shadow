@@ -5704,6 +5704,33 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 用户提交输入
   Then 计数归零且后续 blocking 通告恢复正常唤起
 
+场景: delegation 完成与钩子共享唤起连续帽
+  测试:
+    过滤: test_delegation_wake_cap_defers_until_reset
+    层级: 单元
+    包: shadow-cli
+  假设 连续唤起计数已达帽且 runner 完成队列非空
+  当 空闲唤起排水臂处理
+  Then 不取队列、不开新回合、出点名延后数量的告警（每唤起一次一条）；计数复位后恢复取投，空队列永远静默
+
+场景: 用户提交补投超帽延后的 delegation 完成（结构守卫）
+  测试:
+    过滤: test_delegation_completions_share_rewake_chain_cap
+    层级: 单元
+    包: shadow-cli
+  假设 链帽拒过的完成仍在 runner 持久队列
+  当 用户提交真实输入（连续帽归零处）
+  Then 提交臂即取队列并将完成体排在用户回合后投递；源码钉死：空闲臂帽门先于取队列且录取批次全数计数
+
+场景: run 回合失败点名搁浅 delegation
+  测试:
+    过滤: test_stranded_delegation_warning
+    层级: 单元
+    包: shadow-cli
+  假设 run 回合失败且存在未投递完成或仍在运行的后台子代理
+  当 走 fail_turn 早退路径（跳过完成排水循环）
+  Then 失败报告前先出点名两类数量的 stderr 告警；零搁浅静默（输出：告警行与静默两态可区分）
+
 场景: resume 重放为尾 user message
   测试:
     过滤: test_hook_rewake_resume_replays_tail_user_message

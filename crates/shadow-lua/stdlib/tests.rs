@@ -184,7 +184,11 @@ fn test_fs_symlink_escape_rejected_across_roots() {
     // refused even though the project root is also a root.
     let (script_dir, script_guard) = temp_root();
     let (project_dir, project_guard) = temp_root();
-    let secret = std::env::temp_dir().join(format!("shadow-secret-{}", std::process::id()));
+    // The pid key disambiguates PROCESSES, not the threads one test binary
+    // runs on: this file must also be unique per TEST (2026-10-21 flake —
+    // the escape test below shared `shadow-secret-{pid}` and one's cleanup
+    // deleted the other's fixture mid-read).
+    let secret = std::env::temp_dir().join(format!("shadow-secret-roots-{}", std::process::id()));
     std::fs::write(&secret, "secret").expect("secret writes");
     std::os::unix::fs::symlink(&secret, script_dir.join("leak")).expect("link creates");
     std::fs::write(project_dir.join("ok.txt"), "visible").expect("project file writes");
@@ -293,7 +297,9 @@ fn test_shadow_fs_symlink_escape_rejected() {
     let (sandbox, _guard) = sandbox(SandboxTier::Project);
     let root = sandbox.root().to_path_buf();
     // A secret file outside the sandbox root, and an in-root symlink to it.
-    let secret = std::env::temp_dir().join(format!("shadow-secret-{}", std::process::id()));
+    // The per-test suffix keeps this fixture disjoint from the across-roots
+    // sibling above (same process, same pid, parallel threads).
+    let secret = std::env::temp_dir().join(format!("shadow-secret-escape-{}", std::process::id()));
     std::fs::write(&secret, "secret-content").expect("secret writes");
     let link = root.join("leak");
     std::os::unix::fs::symlink(&secret, &link).expect("symlink creates");

@@ -532,6 +532,15 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
         Vec::new()
     }
 
+    /// How many finished delegations sit in the queue, undrained (2026-10-20,
+    /// review finding 15). The interactive idle face peeks BEFORE deciding
+    /// whether the rewake chain cap admits a drain: past the cap the queue
+    /// must stay put for the operator's next submission, and only a peek
+    /// leaves it intact. Default 0 — consistent with the empty drain default.
+    fn queued_completions(&self) -> usize {
+        0
+    }
+
     /// The wake source for background completions (2026-10-19). A host arms
     /// one select arm on it so a finished delegation starts a turn instead of
     /// waiting for the operator's next keystroke. Default `None` — runners

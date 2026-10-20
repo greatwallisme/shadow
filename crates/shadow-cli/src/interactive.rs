@@ -4785,13 +4785,29 @@ async fn event_loop(
                 }
                 let mut warn = |line: String| model.warn_notice(line);
                 let mut bodies = rewake_bodies_from(&notices, rewake_chain.as_ref(), &mut warn);
-                let completions = agent
-                    .tool_context()
-                    .subagent
-                    .as_ref()
-                    .map(|runner| runner.take_completions())
-                    .unwrap_or_default();
-                bodies.extend(completions.iter().map(delegation_completion_body));
+                // Delegation completions share the chain cap (2026-10-20
+                // review, finding 15): every background-driven turn must
+                // count, or a model re-dispatching a detached child each
+                // follow-up turn self-sustains an unattended chain the hook
+                // guard never saw. Unlike the ephemeral hook notices the
+                // completions live in the runner's persistent queue, so at
+                // the cap the lossless move is to NOT drain: the results wait
+                // for the submit arm below, which delivers them the moment
+                // the operator speaks (that arm also resets the counter).
+                if let Some(runner) = agent.tool_context().subagent.as_ref() {
+                    let queued = runner.queued_completions();
+                    if delegation_wake_admits(queued, rewake_chain.as_ref(), &mut warn) {
+                        let completions = runner.take_completions();
+                        // Per-body parity with the hook half: the admitted
+                        // batch counts in full, so the cap stops the NEXT
+                        // unattended wake. A completion landing between the
+                        // peek and the take rides this wake — bounded by one
+                        // batch, exact on the counter.
+                        let taken = u32::try_from(completions.len()).unwrap_or(u32::MAX);
+                        rewake_chain.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
+                        bodies.extend(completions.iter().map(delegation_completion_body));
+                    }
+                }
                 if bodies.is_empty() {
                     // A spurious wake (the drains are authoritative).
                     continue;
@@ -5740,6 +5756,28 @@ async fn event_loop(
                 // chained-rewake counter (the shared atomic the turn
                 // driver and the mid-turn source also see).
                 rewake_chain.store(0, std::sync::atomic::Ordering::Relaxed);
+                // The finding-15 deferral's other half: completions the idle
+                // arm refused at the cap are still in the runner's queue, and
+                // the counter just reset — drain them NOW behind the
+                // operator's turn (attended delivery; the 223 chain drives
+                // them after it). This wake-less path is the only guaranteed
+                // delivery point once a wake was refused: the completion
+                // notify already fired and will not fire again for what sits
+                // in the queue.
+                if let Some(runner) = agent.tool_context().subagent.as_ref() {
+                    for body in runner
+                        .take_completions()
+                        .iter()
+                        .map(delegation_completion_body)
+                    {
+                        if !model.queued.push(body) {
+                            model.warn_notice(
+                                "background completion dropped: the queued-input queue is full"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
                 // The submit leaves the input bar in the SAME frame: the
                 // render copy syncs here, because the 176 rework removed the
                 // turn-loop-head draw — the turn loop's only sync point is
@@ -7494,6 +7532,33 @@ fn rewake_bodies_from(
             ))
         })
         .collect()
+}
+
+/// The delegation half of the rewake chain cap (2026-10-20 review, finding
+/// 15): whether THIS wake may drain the runner's completion queue. At the
+/// cap the queue stays put — unlike hook notices the completions persist in
+/// the runner, so not draining is the lossless deferral — and the named
+/// diagnostic fires once per wake. An empty queue short-circuits silently so
+/// pure hook wakes never see this diagnostic. Split from the runner handle
+/// so the gate is unit-testable; the arm owns the take and the per-body
+/// counter increment (the admitted batch counts in full).
+fn delegation_wake_admits(
+    queued: usize,
+    chain: &std::sync::atomic::AtomicU32,
+    warn: &mut dyn FnMut(String),
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if queued == 0 {
+        return false;
+    }
+    if chain.load(Ordering::Relaxed) >= REWAKE_CHAIN_CAP {
+        warn(format!(
+            "rewake chain cap reached ({REWAKE_CHAIN_CAP} chained turns); {queued} delegation \
+             completion(s) stay queued until your next submission"
+        ));
+        return false;
+    }
+    true
 }
 
 /// Mints, persists and renders the `hook_rewake` events for `notices`
@@ -14653,6 +14718,86 @@ mod tests {
             "after a reset a blocking completion wakes again"
         );
         assert!(warnings.is_empty(), "no cap diagnostic after reset");
+    }
+
+    // Finding 15 (2026-10-20): the delegation half of the chain cap — a
+    // queued batch is admitted only while the counter has room, a capped
+    // wake leaves the queue untouched with ONE named diagnostic, an empty
+    // queue stays silent, and the submit arm's reset re-arms the drain.
+    #[test]
+    fn test_delegation_wake_cap_defers_until_reset() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        fn admits(queued: usize, chain: &AtomicU32) -> (bool, Vec<String>) {
+            let mut warnings = Vec::new();
+            let mut warn = |line: String| warnings.push(line);
+            let admitted = super::delegation_wake_admits(queued, chain, &mut warn);
+            (admitted, warnings)
+        }
+        let chain = AtomicU32::new(0);
+        let (admitted, warnings) = admits(0, &chain);
+        assert!(!admitted, "an empty queue never admits a drain");
+        assert!(warnings.is_empty(), "an empty queue stays silent");
+        let (admitted, warnings) = admits(2, &chain);
+        assert!(admitted, "room in the counter admits the batch");
+        assert!(warnings.is_empty(), "admission carries no diagnostic");
+        // The arm counts an admitted batch in full; three chained turns is
+        // the cap.
+        chain.store(3, Ordering::Relaxed);
+        let (admitted, warnings) = admits(1, &chain);
+        assert!(!admitted, "at the cap the queue stays put");
+        assert_eq!(warnings.len(), 1, "one named diagnostic per capped wake");
+        assert!(
+            warnings[0].contains("chain cap") && warnings[0].contains("1 delegation"),
+            "the diagnostic names the deferred count: {}",
+            warnings[0]
+        );
+        chain.store(0, Ordering::Relaxed);
+        let (admitted, _) = admits(1, &chain);
+        assert!(admitted, "the submit arm's reset re-arms the drain");
+    }
+
+    // Finding 15's wiring guard: the idle arm gates the delegation drain
+    // behind the chain cap BEFORE touching the queue and counts the admitted
+    // batch; the submit arm drains what the capped wakes deferred, behind
+    // the operator's own turn.
+    #[test]
+    fn test_delegation_completions_share_rewake_chain_cap() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let start = production
+            .find("IdleWake::Rewake => {")
+            .expect("the idle rewake wake arm exists");
+        let arm = &production[start
+            ..production
+                .find("IdleWake::Event(recv) => match recv")
+                .expect("the wake arm ends at the next arm")];
+        let gate = arm
+            .find("delegation_wake_admits(")
+            .expect("the delegation drain is chain-capped");
+        let drain = arm
+            .find("runner.take_completions()")
+            .expect("the idle arm drains the runner queue");
+        assert!(gate < drain, "the cap gate precedes the queue drain");
+        assert!(
+            arm.contains("rewake_chain.fetch_add("),
+            "the admitted batch counts against the chain"
+        );
+        let reset = production
+            .find("rewake_chain.store(0, std::sync::atomic::Ordering::Relaxed)")
+            .expect("the submit arm resets the chain counter");
+        let submit = &production[reset
+            ..production[reset..]
+                .find("if text.is_empty()")
+                .map(|pos| reset + pos)
+                .expect("the submit arm continues to the empty-text guard")];
+        assert!(
+            submit.contains("take_completions()") && submit.contains("model.queued.push"),
+            "a real submission drains the deferred completions behind its turn"
+        );
     }
 
     // REQ-SHADOW-041 structural guards: the four wiring faces of the wake

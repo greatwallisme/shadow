@@ -2379,6 +2379,17 @@ impl SubagentRunner for TaskRunner {
         std::mem::take(&mut *queue)
     }
 
+    /// The undrained completion count (2026-10-20, review finding 15): the
+    /// chain-capped idle wake peeks here so a refused wake leaves the queue
+    /// intact for the operator's next submission.
+    fn queued_completions(&self) -> usize {
+        self.completions
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock")
+            .len()
+    }
+
     /// How many detached children are still running (2026-10-19).
     fn pending_background(&self) -> usize {
         self.pending.load(std::sync::atomic::Ordering::SeqCst)
@@ -2536,25 +2547,31 @@ fn spawn_record_id(records: &[Event], agent_name: &str) -> Option<String> {
 /// the completion joins the NEXT request's tail exactly like every other
 /// injection in this family (append-only, cache-prefix safe).
 ///
-/// Returns the number of completions delivered, so a caller that must keep
-/// prompting (a headless one-shot with a pending child) can tell "nothing
-/// finished" from "something did".
+/// The outcome is a [`DelegationDelivery`] (2026-10-20, review finding 16),
+/// so a caller that must keep prompting (a headless one-shot with a pending
+/// child) can tell "nothing finished" from "something did" — and a refused
+/// injection is named in `failed` instead of vanishing silently.
 pub fn deliver_delegation_completions(
     agent: &mut crate::agent::AgentLoop,
     events: &mut Vec<Event>,
-) -> usize {
+) -> DelegationDelivery {
     let completions = agent
         .tool_context()
         .subagent
         .as_ref()
         .map(|runner| runner.take_completions())
         .unwrap_or_default();
-    let mut delivered = 0;
+    let mut delivery = DelegationDelivery::default();
     for completion in completions {
         let body = completion.reminder_body();
         // The tail message first, then its record: a failed inject would
-        // leave the event claiming a message the model never saw.
+        // leave the event claiming a message the model never saw. The refusal
+        // is handed back, NOT retried (finding 16): `inject` rejects only
+        // empty bodies — before touching any state — and `reminder_body` is
+        // non-empty by construction, so a failure here reports a formatting
+        // regression and replaying identical bytes could never succeed.
         if agent.inject(&body).is_err() {
+            delivery.failed.push(completion);
             continue;
         }
         let seq = events.last().map_or(1, |event| event.seq + 1);
@@ -2571,9 +2588,46 @@ pub fn deliver_delegation_completions(
         // "something landed, drive a follow-up turn", so counting a failed
         // inject would spend a provider round on a message that is not in the
         // conversation.
-        delivered += 1;
+        delivery.delivered += 1;
     }
-    delivered
+    delivery
+}
+
+/// The outcome of one [`deliver_delegation_completions`] drain (2026-10-20,
+/// review finding 16): what the model received versus what the inject
+/// refused, so no completion loss is ever silent.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct DelegationDelivery {
+    /// Completions the model actually received (injected AND recorded).
+    pub delivered: usize,
+    /// Completions the inject refused. Unreachable from production today —
+    /// `AgentLoop::inject` rejects only empty bodies and
+    /// [`crate::tools::DelegationCompletion::reminder_body`] is non-empty by
+    /// construction — so a non-empty list reports a formatting regression,
+    /// not a transient. The completions are handed back for the host face to
+    /// name; the child's lifecycle records ride the session events
+    /// regardless.
+    pub failed: Vec<crate::tools::DelegationCompletion>,
+}
+
+impl DelegationDelivery {
+    /// One diagnostic line per undelivered completion (2026-10-20),
+    /// single-sourced so the run / rpc / serve faces report a loss in the
+    /// same words. Empty when nothing was lost.
+    #[must_use]
+    pub fn failure_lines(&self) -> Vec<String> {
+        self.failed
+            .iter()
+            .map(|completion| {
+                format!(
+                    "background delegation `{}` ({}) result was not delivered to the model; \
+                     the child's records ride the session events",
+                    completion.agent_name, completion.subagent_id
+                )
+            })
+            .collect()
+    }
 }
 
 /// The single spawn-admission rule (review fix 187-F12): a WOULD-BE spawn

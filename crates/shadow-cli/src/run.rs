@@ -4308,6 +4308,22 @@ fn persist_terminal_events(
     }
 }
 
+/// The stranded-delegation diagnostic for the fail path (2026-10-20, review
+/// finding 16): `fail_turn` exits before the completion drain, so a finished
+/// but undelivered child — or one still running when the turn died — would
+/// vanish silently. Pure (returns the line, the caller owns the stderr
+/// write) so the wording is unit-testable; `None` when nothing is stranded.
+fn stranded_delegation_warning(queued: usize, pending: usize) -> Option<String> {
+    if queued == 0 && pending == 0 {
+        return None;
+    }
+    Some(format!(
+        "shadow: warning: the failed turn strands {queued} undelivered background delegation \
+         result(s) and {pending} still-running child(ren); finished children's records ride \
+         the session events"
+    ))
+}
+
 /// Persists a failed turn's terminal events and emits the run failure
 /// report (one shape for the json and plain modes), so `run` stays under the
 /// line budget and the failure path has a single home. The LSP ordered reap
@@ -4932,6 +4948,19 @@ pub async fn run(
     let mut events = match agent.run_turn().await {
         Ok(events) => events,
         Err(e) => {
+            // Finding 16 (2026-10-20): fail_turn exits BEFORE the completion
+            // drain below, so a child that finished during the failed turn —
+            // or one still running — would vanish without a word. Name what
+            // is stranded; the process is already on its way out.
+            let (queued, pending) = agent
+                .tool_context()
+                .subagent
+                .as_ref()
+                .map(|runner| (runner.queued_completions(), runner.pending_background()))
+                .unwrap_or_default();
+            if let Some(line) = stranded_delegation_warning(queued, pending) {
+                err_out(line);
+            }
             return fail_turn(
                 json,
                 &store,
@@ -4961,9 +4990,12 @@ pub async fn run(
     // path's loss shape did. The loop now exits only when a drain found
     // nothing AND no child is still running.
     loop {
-        let delivered =
+        let delivery =
             shadow_core::subagent::deliver_delegation_completions(&mut agent, &mut events);
-        if delivered == 0 {
+        for line in delivery.failure_lines() {
+            err_out(format!("shadow: warning: {line}"));
+        }
+        if delivery.delivered == 0 {
             if agent
                 .tool_context()
                 .subagent
@@ -5390,6 +5422,45 @@ mod tests {
             "credential masked: {message}"
         );
         assert!(!message.contains("sk-new") && !message.contains("sk-old"));
+    }
+
+    #[test]
+    fn test_stranded_delegation_warning() {
+        // Finding 16 (2026-10-20): the fail path's loss diagnostic — silent
+        // when nothing is stranded, names both counts otherwise.
+        assert!(
+            super::stranded_delegation_warning(0, 0).is_none(),
+            "nothing stranded, no diagnostic"
+        );
+        let line = super::stranded_delegation_warning(2, 1).expect("stranded work is named");
+        assert!(
+            line.contains("2 undelivered") && line.contains("1 still-running"),
+            "the line names both counts: {line}"
+        );
+        let only_pending = super::stranded_delegation_warning(0, 3).expect("pending alone warns");
+        assert!(
+            only_pending.contains("0 undelivered") && only_pending.contains("3 still-running"),
+            "a child still running at exit is named too: {only_pending}"
+        );
+        // The wiring: the failed-turn arm emits the diagnostic BEFORE the
+        // failure report, so the loss is named even as the process exits.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(root.join("src/run.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let arm_start = production
+            .find("let mut events = match agent.run_turn().await")
+            .expect("the run-turn match exists");
+        let arm = &production[arm_start..production.len().min(arm_start + 1500)];
+        let diagnostic = arm
+            .find("stranded_delegation_warning(queued, pending)")
+            .expect("the fail arm calls the diagnostic");
+        let report = arm.find("return fail_turn(").expect("the fail arm reports");
+        assert!(
+            diagnostic < report,
+            "the diagnostic precedes the failure report"
+        );
     }
 
     #[test]

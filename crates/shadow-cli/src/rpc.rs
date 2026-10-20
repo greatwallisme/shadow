@@ -776,11 +776,14 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                         // with its result still queued; guarding on the
                         // counter dropped exactly that record.
                         loop {
-                            let delivered = shadow_core::subagent::deliver_delegation_completions(
+                            let delivery = shadow_core::subagent::deliver_delegation_completions(
                                 &mut agent,
                                 &mut events,
                             );
-                            if delivered == 0 {
+                            for line in delivery.failure_lines() {
+                                crate::err_out(format!("shadow: warning: {line}"));
+                            }
+                            if delivery.delivered == 0 {
                                 if agent
                                     .tool_context()
                                     .subagent

@@ -298,7 +298,7 @@ impl std::fmt::Debug for ServeHarness {
 impl ServeHarness {
     /// Builds the harness over the assembled SDK harness and creates the
     /// rollout session (the store root decides where the JSONL lands — the
-    /// CLI passes the project store, tests pass a temporary one). The
+    /// CLI passes the project store, tests pass a scratch one). The
     /// recaller is `None` for driver-level scenarios that do not assemble
     /// memory (the transport fixtures); the CLI assembly passes the one its
     /// prompt-layer closure resolved.
@@ -659,11 +659,14 @@ impl ServeDriver for ServeHarness {
                 // boundary later.
                 let mut completed = Vec::new();
                 let mut guard = harness.lock().await;
-                shadow_core::subagent::deliver_delegation_completions(
+                let delivery = shadow_core::subagent::deliver_delegation_completions(
                     guard.agent_mut(),
                     &mut completed,
                 );
                 drop(guard);
+                for line in delivery.failure_lines() {
+                    tracing::warn!("{line}");
+                }
                 if !completed.is_empty() {
                     persist_logged(&store, &session_id, &completed, false);
                     if let Some(audit) = &audit {

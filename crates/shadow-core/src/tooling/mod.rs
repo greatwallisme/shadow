@@ -11931,6 +11931,14 @@ mod tests {
             )
         }
 
+        fn queued_completions(&self) -> usize {
+            self.completions
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .len()
+        }
+
         fn completion_notify_internal(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
             Some(std::sync::Arc::clone(&self.notify))
         }
