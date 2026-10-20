@@ -1,15 +1,18 @@
 //! Steady-state summary and gate evaluation (contract 233): the summary is
 //! computed over idle-phase samples only (the turn phase spikes by design),
 //! the tail window judges the steady state, and the head-vs-tail difference
-//! reports growth. Gates are the regression contract: steady RSS <= 50MiB,
+//! reports growth. Gates are the regression contract: steady RSS <= 60MiB,
 //! steady CPU <= 4% of one core, idle writes <= 128KB/min on the child face;
 //! the in-process face gates growth (its absolute numbers include the test
 //! fixture itself). Peaks are reported, never gated.
 
 use crate::sampler::{Phase, Sample};
 
-/// Steady-state RSS budget: 50MiB (the user hard line, 2026-10-04).
-pub const STEADY_RSS_BUDGET_KB: f64 = 50.0 * 1024.0;
+/// Steady-state RSS budget: 60MiB (the user hard line — 50MiB from
+/// 2026-10-04, raised on 2026-10-19 when ordinary dependency growth left the
+/// old line ~1.5MB of headroom; REQ-SHADOW-030 judges against the PRD metric,
+/// so the gate tracks the raise).
+pub const STEADY_RSS_BUDGET_KB: f64 = 60.0 * 1024.0;
 /// Steady-state CPU budget: 4% of one core (the CLAUDE.md hard line).
 pub const STEADY_CPU_BUDGET_PCT: f64 = 4.0;
 /// Idle-window write budget (implementation-side proposal, revisable):
@@ -328,8 +331,8 @@ mod tests {
     #[test]
     fn test_gate_rss_fails_over_budget() {
         let samples = vec![
-            sample(1_000, IDLE, 60_000, 0, 0),
-            sample(2_000, IDLE, 60_000, 0, 0),
+            sample(1_000, IDLE, 70_000, 0, 0),
+            sample(2_000, IDLE, 70_000, 0, 0),
         ];
         let summary = summarize(&samples, false, STEADY_WINDOW_SECS);
         let gates = evaluate(&summary, Face::Child);

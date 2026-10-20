@@ -19,14 +19,19 @@
   https 分支走 rustls+ring+webpki-roots（081 第三轮修订，纯 Rust 零系统 OpenSSL）；同步 TLS 实现只落本模块一处；
   `tls_client_config()` 公开导出共享 `Arc<ClientConfig>`——mcp SSE 异步拨号（tokio-rustls，081 第五轮修订授权的唯一例外）
   亦从本单源取信任面，**任何消费方不得自建根证书库/ClientConfig**；
-  另导出 `is_https_url`（scheme 判定单源）与 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection）
+  另导出 `is_https_url`（scheme 判定单源）与 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection/Proxy-Authorization）
+- `proxy.rs` — 全局网络代理单源（234 / REQ-SHADOW-046）：代理 URL 解析（http/https/socks5/socks5h，
+  userinfo redaction 与 percent 编解码）、`no_proxy`/loopback 匹配、CONNECT/SOCKS5 协商字节、进程级
+  `install_plan`/`active_plan` 共享 cell；reqwest 投影面在 `shadow-provider::proxy`（本 crate 不引 reqwest）
 - `question.rs` — `AskUserQuestion` 共享 wire 类型单源（contract 189）：`QuestionPayload`/`QuestionSpec` 校验（1..4 问/2..4 项/header≤12/双唯一）、宿主回填结构 `QuestionAnswer`/`QuestionAnnotationEntry`/`QuestionOutcome`、serve/WebUI 原始作答上行 `RawQuestionAnswer`；结构体层 deny_unknown_fields（内标签枚举受 serde 限制，模块头如实记档）
 - `platform.rs` — 平台家目录解析单源（contract 186 修订，MC-8）：unix `$HOME` / windows `%USERPROFILE%` + 空值视为未设置；消费面=shadow-config 全局路径面、shadow-mcp 目录缓存、shadow-instructions 全局指令目录、shadow-cli 全局 skills 目录，**任何 crate 不得本地重定义家目录解析**（跨 crate 结构守卫 `no_local_home_reads_outside_the_single_source` 封口）；记档例外=shadow-ssh 的 known_hosts 基座（`~/.ssh` 域，contract 120 钉定 `HOME`→`USERPROFILE` 回退链，2026-09-28 复审已补空值过滤）
 - `hashing.rs` / `gitprobe.rs` — 前缀指纹与 git 状态探测
 
 ## 边界（合约硬约束）
 
-- 零内部依赖、无业务逻辑：事件/会话/redact/hash 面只是数据契约；**唯一例外是 `http.rs`**（081 单源，持有同步网络 I/O 与 rustls 依赖——该例外由合约 081 第三轮修订授权，不得向本 crate 其他模块扩散）
+- 零内部依赖、无业务逻辑：事件/会话/redact/hash 面只是数据契约；**网络 I/O 例外仅 `http.rs` 与
+  `proxy.rs` 两处**（前者由合约 081 第三轮修订授权；后者由合约 234 授权——CONNECT/SOCKS5 拨号与
+  TLS 包装，TLS 信任面复用 `http::tls_client_config` 单源），不得再向本 crate 其他模块扩散
 - 新增事件变体 = 全系统词汇表扩展，须同步评审 TUI 渲染 / SDK RPC / server 转发 / rollout 持久化四个消费面
 - schema 变更受 shadow-034 契约冻结：v1 后只能走版本化迁移，禁止静默变更
 

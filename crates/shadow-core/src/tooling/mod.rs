@@ -3596,8 +3596,13 @@ impl Tool for TaskTool {
                 // returns `None`, and the call falls back to the blocking
                 // path below.
                 return match runner.spawn_background(ctx.call_id.as_deref(), payload) {
+                    // The handle names the DISPATCH, not the child: the
+                    // runtime mints the real subagent id at admission, so
+                    // this id is not a `TaskStop` key — the completion
+                    // message carries the runtime id.
                     Some(handle) => Ok(ToolOutput::ok(format!(
-                        "delegation started in the background: {}",
+                        "delegation started in the background: {} (dispatch handle; the \
+                         completion message carries the runtime id a stop or lookup needs)",
                         handle.subagent_id
                     ))),
                     // A runner without detached support falls back to the
@@ -3654,8 +3659,10 @@ impl Tool for TaskStopTool {
                 "TaskStop",
                 "Stop ONE running delegation by its subagent id, leaving this turn running. \
                  Use it to abandon a runaway or wrongly-dispatched child while the rest of the \
-                 fan-out continues. The id is the one a `task` call returned, or a row of the \
-                 live subagent view; call with no id to list the ids that are running now.",
+                 fan-out continues. The id is the child's runtime id — a row of the live subagent \
+                 view, or the id a background delegation's completion message reports (the \
+                 immediate acknowledgement of a `background` task call carries only a dispatch \
+                 handle, which cannot be stopped). Call with no id to list the running ids.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -3837,6 +3844,20 @@ fn check_supported(schema: &serde_json::Value, path: &str, out: &mut Vec<String>
                 }
             }
             "items" => check_supported(value, &format!("{path}/items"), out),
+            // A `type` the validator cannot honour must fail BEFORE a child
+            // is spawned: unknown names fail every value at check time (a
+            // guaranteed late failure), and a non-string `type` (e.g. the
+            // JSON Schema array form) is silently SKIPPED by the checker —
+            // a false pass. Both are refused here.
+            "type" => {
+                let known = matches!(
+                    value.as_str(),
+                    Some("object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
+                );
+                if !known {
+                    out.push(format!("{path}/type (unknown or non-string type name)"));
+                }
+            }
             _ => {}
         }
     }
@@ -11776,6 +11797,39 @@ mod tests {
             error.to_string().contains("invalid `schema`"),
             "the error names the schema face: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_rejects_nested_bad_type_before_spawn() {
+        // A NESTED unknown type name never satisfies any value (a guaranteed
+        // late failure after the child ran), and the JSON Schema array form
+        // (`"type": ["string","null"]`) is silently skipped by the checker (a
+        // false pass). Both are refused at the call boundary.
+        for bad in [
+            serde_json::json!({
+                "type": "object",
+                "properties": { "f": { "type": "flob" } }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "f": { "type": ["string", "null"] } }
+            }),
+        ] {
+            let error = run_task_with_answer(
+                r#"{"f":"x"}"#,
+                serde_json::json!({
+                    "description": "bad nested schema",
+                    "prompt": "review",
+                    "schema": bad
+                }),
+            )
+            .await
+            .expect_err("a nested bad type is rejected up front");
+            assert!(
+                error.to_string().contains("invalid `schema`"),
+                "the error names the schema face: {error}"
+            );
+        }
     }
 
     #[tokio::test]

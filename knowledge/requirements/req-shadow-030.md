@@ -9,8 +9,8 @@ tags: [functional, performance]
 
 ## Problem
 
-PRD 硬指标（单 agent 单核 CPU ≤4%、内存 ≤50MB）此前无系统化度量手段；无采样器与门禁时，
-资源回归只能靠偶发观察发现，无法在 CI/验收期拦截。
+PRD 硬指标（单 agent 单核 CPU ≤4%、内存 ≤60MB）此前无系统化度量手段；无采样器与门禁时，
+资源回归只能靠偶发观察发现，无法在 CI/验收期拦截。（内存上限 2026-10-19 由 50MB 上调。）
 
 ## Requirements
 
@@ -35,7 +35,7 @@ Scenario: 稳态门禁判定
   Then 预热窗被剔除且稳态值对照 PRD 指标给出 pass/fail（输出判定）
 
 Scenario: 超限拦截
-  Given 稳态 RSS 超过 50MB 的画像
+  Given 稳态 RSS 超过 60MB 的画像
   When 门禁运行
   Then 判定 fail 且退出码非零（输出超限值）
 

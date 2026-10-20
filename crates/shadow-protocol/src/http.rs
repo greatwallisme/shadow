@@ -207,6 +207,14 @@ fn read_bounded(
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
                 break;
             }
+            // A signal interruption (EINTR — e.g. SIGCHLD from a sibling
+            // subprocess exiting while this read blocks) is not a transport
+            // failure: retry the read; the socket deadline still bounds the
+            // total wait, and classifying the interruption as "read failed"
+            // mislabels a stall the way the WouldBlock arm below refuses to.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
             // The socket read timeout (`set_read_timeout`) surfaces as
             // `WouldBlock` on Linux (EAGAIN) — that IS the timeout firing,
             // not a transport fault. Naming it a timeout keeps the error
@@ -1174,5 +1182,45 @@ mod tests {
             Ok(response) => panic!("a held-open server must not yield a response: {response:?}"),
         }
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_read_bounded_retries_interrupted_reads() {
+        // EINTR (e.g. SIGCHLD from a sibling subprocess exiting while the
+        // read blocks) is not a transport failure: the read retries and the
+        // response still lands. Before the retry arm, the interruption
+        // surfaced as "read failed: Interrupted system call", which flipped
+        // the MCP POST timeout test's classification under full-suite load.
+        struct Flaky {
+            state: usize,
+        }
+        impl std::io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.state += 1;
+                match self.state {
+                    1 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    2 => {
+                        let bytes = b"HTTP/1.1 200 OK\r\n\r\nhi";
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        impl std::io::Write for Flaky {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl crate::proxy::ProxyStream for Flaky {}
+        let mut fake = Flaky { state: 0 };
+        let stream: &mut dyn crate::proxy::ProxyStream = &mut fake;
+        let raw = super::read_bounded(stream, "http://x/", std::time::Duration::from_secs(1))
+            .expect("the interrupted read retries");
+        assert!(raw.ends_with(b"hi"), "the response lands: {raw:?}");
     }
 }

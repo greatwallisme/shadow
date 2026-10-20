@@ -4983,6 +4983,10 @@ pub async fn run(
             if let Some(notify) = notify {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
                     .await;
+            } else {
+                // A bare runner has no wake source: poll at a low rate
+                // instead of spinning this loop until the child lands.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             continue;
         }

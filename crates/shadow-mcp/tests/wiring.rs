@@ -358,32 +358,47 @@ fn test_mcp_end_to_end_tool_invocation() {
 /// Rule: config-wiring — a server whose command does not exist degrades
 /// that server only: one warning naming server and error class, the other
 /// server's tools register, and wiring returns normally.
-#[tokio::test]
-async fn test_mcp_single_server_failure_degrades() {
-    let registry = builtin_registry();
-    let dead = McpWiringServer::stdio(
-        "dead-server",
-        vec!["/nonexistent/shadow-mcp-mock-nowhere".to_owned()],
-        Vec::new(),
-        false,
-        Duration::from_secs(10),
-    );
-    let warnings = wire_mcp_servers(&registry, &[dead, mock_server("alive", true)]).await;
-    assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
-    assert_eq!(warnings[0].server, "dead-server");
-    assert_eq!(
-        warnings[0].kind, "transport",
-        "a spawn failure is transport-class"
-    );
-    assert!(
-        warnings[0].message.contains("dead-server") || warnings[0].message.contains("spawn"),
-        "the warning carries diagnostics: {}",
-        warnings[0].message
-    );
-    assert!(
-        registry.get("echo_tool").is_some(),
-        "the surviving server's tools register"
-    );
+#[test]
+fn test_mcp_single_server_failure_degrades() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let dead = McpWiringServer::stdio(
+                "dead-server",
+                vec!["/nonexistent/shadow-mcp-mock-nowhere".to_owned()],
+                Vec::new(),
+                false,
+                Duration::from_secs(10),
+            );
+            let warnings = wire_mcp_servers(&registry, &[dead, mock_server("alive", true)]).await;
+            assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+            assert_eq!(warnings[0].server, "dead-server");
+            assert_eq!(
+                warnings[0].kind, "transport",
+                "a spawn failure is transport-class"
+            );
+            assert!(
+                warnings[0].message.contains("dead-server")
+                    || warnings[0].message.contains("spawn"),
+                "the warning carries diagnostics: {}",
+                warnings[0].message
+            );
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the surviving server's tools register"
+            );
+        });
 }
 
 /// Rule: config-wiring — a handshake that never completes within
@@ -436,56 +451,84 @@ fn test_mcp_connect_timeout_classified() {
 
 /// Rule: call-path — untrusted server output is sanitized and wrapped in
 /// the contract-033 data boundary before entering the tool output.
-#[tokio::test]
-async fn test_mcp_untrusted_output_sanitized_boundary() {
-    let registry = builtin_registry();
-    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", false)]).await;
-    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
-    let tool = registry.get("echo_tool").expect("registered");
-    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    // The mock echoes `hello <message>`; an invisible-directional-mark
-    // payload exercises the contract-033 strip.
-    let injection = "\u{202E}gnitces\u{202C}";
-    let output = tool
-        .run(&context, json!({ "message": injection }))
-        .await
-        .expect("call succeeds");
-    assert!(
-        output
-            .text
-            .contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
-        "untrusted output rides the data boundary: {:?}",
-        output.text
-    );
-    assert!(
-        !output.text.contains('\u{202E}'),
-        "the invisible mark is stripped: {:?}",
-        output.text
-    );
+#[test]
+fn test_mcp_untrusted_output_sanitized_boundary() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let warnings = wire_mcp_servers(&registry, &[mock_server("mock", false)]).await;
+            assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+            let tool = registry.get("echo_tool").expect("registered");
+            let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            // The mock echoes `hello <message>`; an invisible-directional-mark
+            // payload exercises the contract-033 strip.
+            let injection = "\u{202E}gnitces\u{202C}";
+            let output = tool
+                .run(&context, json!({ "message": injection }))
+                .await
+                .expect("call succeeds");
+            assert!(
+                output
+                    .text
+                    .contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+                "untrusted output rides the data boundary: {:?}",
+                output.text
+            );
+            assert!(
+                !output.text.contains('\u{202E}'),
+                "the invisible mark is stripped: {:?}",
+                output.text
+            );
+        });
 }
 
 /// Rule: call-path — a wired MCP tool call goes through the permission
 /// gate; an ask verdict blocks the call before any server request (the
 /// headless ask semantics: no gate means deny).
-#[tokio::test]
-async fn test_mcp_tool_call_permission_gated() {
-    let registry = builtin_registry();
-    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
-    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
-    let tool = registry.get("echo_tool").expect("registered");
-    let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    context.permission = Some(Arc::new(FixedGate(Decision::Deny)));
-    let error = tool
-        .run(&context, json!({ "message": "x" }))
-        .await
-        .expect_err("a deny verdict blocks the call");
-    assert!(
-        matches!(
-            error,
-            shadow_core::tools::ToolError::PermissionRequired { .. }
-        ),
-        "the call fails through the permission pipeline, not execution: {error:?}"
-    );
+#[test]
+fn test_mcp_tool_call_permission_gated() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
+            assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+            let tool = registry.get("echo_tool").expect("registered");
+            let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            context.permission = Some(Arc::new(FixedGate(Decision::Deny)));
+            let error = tool
+                .run(&context, json!({ "message": "x" }))
+                .await
+                .expect_err("a deny verdict blocks the call");
+            assert!(
+                matches!(
+                    error,
+                    shadow_core::tools::ToolError::PermissionRequired { .. }
+                ),
+                "the call fails through the permission pipeline, not execution: {error:?}"
+            );
+        });
 }
 
 /// Drives the remote (streamable HTTP) form end to end over a real local
@@ -1664,126 +1707,168 @@ fn test_mcp_tool_name_validation_rejects_invalid() {
     }
 }
 
-#[tokio::test]
-async fn test_prompts_capability_gated_no_commands() {
-    // Contract 226: a server WITHOUT the `prompts` capability contributes
-    // zero prompt commands; one WITH it yields one entry per advertised
-    // prompt, declaration order preserved.
-    let registry = builtin_registry();
-    let before = registry.len();
-    // The gated server omits prompts via the mock switch.
-    let gated_args = shadow_mcp::McpWiringServer {
-        argv: Some(vec![mock_exe(), "--no-prompts".to_owned()]),
-        ..mock_server("bare", true)
-    };
-    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&gated_args)).await;
-    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
-        &registry,
-        std::slice::from_ref(&gated_args),
-        outcomes,
-        &[],
-        None,
-    );
-    assert!(
-        face.prompts.is_empty(),
-        "a server without the prompts capability registers zero commands: {:?}",
-        face.prompts
-    );
+#[test]
+fn test_prompts_capability_gated_no_commands() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // Contract 226: a server WITHOUT the `prompts` capability contributes
+            // zero prompt commands; one WITH it yields one entry per advertised
+            // prompt, declaration order preserved.
+            let registry = builtin_registry();
+            let before = registry.len();
+            // The gated server omits prompts via the mock switch.
+            let gated_args = shadow_mcp::McpWiringServer {
+                argv: Some(vec![mock_exe(), "--no-prompts".to_owned()]),
+                ..mock_server("bare", true)
+            };
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&gated_args)).await;
+            let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+                &registry,
+                std::slice::from_ref(&gated_args),
+                outcomes,
+                &[],
+                None,
+            );
+            assert!(
+                face.prompts.is_empty(),
+                "a server without the prompts capability registers zero commands: {:?}",
+                face.prompts
+            );
 
-    let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
-    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
-        &registry,
-        &[mock_server("mock", true)],
-        outcomes,
-        &[],
-        None,
-    );
-    assert_eq!(face.prompts.len(), 2, "both advertised prompts register");
-    assert_eq!(face.prompts[0].prompt, "greet");
-    assert_eq!(face.prompts[0].arg_names, vec!["name".to_owned()]);
-    assert_eq!(face.prompts[1].prompt, "dirty");
-    assert_eq!(registry.len(), before + 3, "+1 tool and +2 resource tools");
+            let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
+            let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+                &registry,
+                &[mock_server("mock", true)],
+                outcomes,
+                &[],
+                None,
+            );
+            assert_eq!(face.prompts.len(), 2, "both advertised prompts register");
+            assert_eq!(face.prompts[0].prompt, "greet");
+            assert_eq!(face.prompts[0].arg_names, vec!["name".to_owned()]);
+            assert_eq!(face.prompts[1].prompt, "dirty");
+            assert_eq!(registry.len(), before + 3, "+1 tool and +2 resource tools");
+        });
 }
 
-#[tokio::test]
-async fn test_prompts_listing_failure_warns_and_keeps_tools() {
-    // The 2026-10-01 review fix (findings F-1 + F-13): the prompt
-    // enumeration runs OUTSIDE the shared handshake deadline with its own
-    // budget — a hung prompts/list degrades to zero commands WITH a wiring
-    // warning, never sinking the server's tool wiring.
-    let registry = builtin_registry();
-    let before = registry.len();
-    let hanging = McpWiringServer::stdio(
-        "hanging",
-        vec![mock_exe(), "--hang-prompts".to_owned()],
-        Vec::new(),
-        true,
-        Duration::from_secs(5),
-    );
-    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hanging)).await;
-    let (reports, warnings, face) = shadow_mcp::register_wired_with_capabilities(
-        &registry,
-        std::slice::from_ref(&hanging),
-        outcomes,
-        &[],
-        None,
-    );
-    assert_eq!(reports.len(), 1, "the server still lands: {reports:?}");
-    assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
-    assert!(
-        face.prompts.is_empty(),
-        "the hung listing degrades to zero commands: {:?}",
-        face.prompts
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.message.contains("prompts/list failed")),
-        "the listing failure is observable: {warnings:?}"
-    );
+#[test]
+fn test_prompts_listing_failure_warns_and_keeps_tools() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // The 2026-10-01 review fix (findings F-1 + F-13): the prompt
+            // enumeration runs OUTSIDE the shared handshake deadline with its own
+            // budget — a hung prompts/list degrades to zero commands WITH a wiring
+            // warning, never sinking the server's tool wiring.
+            let registry = builtin_registry();
+            let before = registry.len();
+            let hanging = McpWiringServer::stdio(
+                "hanging",
+                vec![mock_exe(), "--hang-prompts".to_owned()],
+                Vec::new(),
+                true,
+                Duration::from_secs(5),
+            );
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hanging)).await;
+            let (reports, warnings, face) = shadow_mcp::register_wired_with_capabilities(
+                &registry,
+                std::slice::from_ref(&hanging),
+                outcomes,
+                &[],
+                None,
+            );
+            assert_eq!(reports.len(), 1, "the server still lands: {reports:?}");
+            assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+            assert!(
+                face.prompts.is_empty(),
+                "the hung listing degrades to zero commands: {:?}",
+                face.prompts
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.message.contains("prompts/list failed")),
+                "the listing failure is observable: {warnings:?}"
+            );
+        });
 }
 
-#[tokio::test]
-async fn test_paged_prompts_register() {
-    // The 2026-10-01 review fix (finding F-7): a paged prompts/list is
-    // followed to exhaustion — every page's prompt registers.
-    let registry = builtin_registry();
-    let before = registry.len();
-    let paged = McpWiringServer::stdio(
-        "paged",
-        vec![mock_exe(), "--page-prompts".to_owned()],
-        Vec::new(),
-        true,
-        Duration::from_secs(10),
-    );
-    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&paged)).await;
-    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
-        &registry,
-        std::slice::from_ref(&paged),
-        outcomes,
-        &[],
-        None,
-    );
-    let names: Vec<&str> = face
-        .prompts
-        .iter()
-        .map(|command| command.prompt.as_str())
-        .collect();
-    assert_eq!(
-        names,
-        vec!["greet", "dirty"],
-        "both pages registered in declaration order: {names:?}"
-    );
-    assert_eq!(
-        face.prompts[0].required_names,
-        vec!["name".to_owned()],
-        "the required flag rides the registration"
-    );
-    assert_eq!(
-        face.prompts[0].description, "Greet one person",
-        "the description rides the registration"
-    );
-    assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+#[test]
+fn test_paged_prompts_register() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // The 2026-10-01 review fix (finding F-7): a paged prompts/list is
+            // followed to exhaustion — every page's prompt registers.
+            let registry = builtin_registry();
+            let before = registry.len();
+            let paged = McpWiringServer::stdio(
+                "paged",
+                vec![mock_exe(), "--page-prompts".to_owned()],
+                Vec::new(),
+                true,
+                Duration::from_secs(10),
+            );
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&paged)).await;
+            let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+                &registry,
+                std::slice::from_ref(&paged),
+                outcomes,
+                &[],
+                None,
+            );
+            let names: Vec<&str> = face
+                .prompts
+                .iter()
+                .map(|command| command.prompt.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["greet", "dirty"],
+                "both pages registered in declaration order: {names:?}"
+            );
+            assert_eq!(
+                face.prompts[0].required_names,
+                vec!["name".to_owned()],
+                "the required flag rides the registration"
+            );
+            assert_eq!(
+                face.prompts[0].description, "Greet one person",
+                "the description rides the registration"
+            );
+            assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+        });
 }
 
 /// A minimal extension tool (the shadow-core test shape) pre-landing the
@@ -1830,38 +1915,67 @@ impl shadow_core::tools::Tool for ResourceToolIncumbent {
     }
 }
 
-#[tokio::test]
-async fn test_resource_tool_name_collision_warns() {
-    // The 2026-10-01 review fix (finding F-10): a resource tool whose name
-    // an incumbent owns is refused OBSERVABLY — a wiring warning, never the
-    // silent `let _ =` drop. The incumbent shape is what a server tool
-    // landed first in aggregate mode produces.
-    let registry = builtin_registry();
-    let before = registry.len();
-    let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
-    let incumbent = Arc::new(ResourceToolIncumbent::named_list());
-    match registry.register_extension_replacing(incumbent, shadow_core::tools::ExtensionTier::Mcp) {
-        shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
-        other => panic!("the test incumbent lands over the fresh table: {other:?}"),
-    }
-    let (_reports, warnings, _face) = shadow_mcp::register_wired_with_capabilities(
-        &registry,
-        &[mock_server("mock", true)],
-        outcomes,
-        &[],
-        None,
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.message.contains("resource tool(s) refused")),
-        "the resource-tool refusal is a warning: {warnings:?}"
-    );
-    let _ = before;
+#[test]
+fn test_resource_tool_name_collision_warns() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // The 2026-10-01 review fix (finding F-10): a resource tool whose name
+            // an incumbent owns is refused OBSERVABLY — a wiring warning, never the
+            // silent `let _ =` drop. The incumbent shape is what a server tool
+            // landed first in aggregate mode produces.
+            let registry = builtin_registry();
+            let before = registry.len();
+            let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
+            let incumbent = Arc::new(ResourceToolIncumbent::named_list());
+            match registry
+                .register_extension_replacing(incumbent, shadow_core::tools::ExtensionTier::Mcp)
+            {
+                shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+                other => panic!("the test incumbent lands over the fresh table: {other:?}"),
+            }
+            let (_reports, warnings, _face) = shadow_mcp::register_wired_with_capabilities(
+                &registry,
+                &[mock_server("mock", true)],
+                outcomes,
+                &[],
+                None,
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.message.contains("resource tool(s) refused")),
+                "the resource-tool refusal is a warning: {warnings:?}"
+            );
+            let _ = before;
+        });
 }
 
-#[tokio::test]
-async fn test_hung_prompts_list_lands_within_shared_budget() {
+#[test]
+fn test_hung_prompts_list_lands_within_shared_budget() {
+    // The CATALOG_LOCK + CatalogHome window (the same idiom the other
+    // catalog-writing tests use): the wiring path stores the mock's catalog
+    // entry on a successful handshake, and without the serialized temp HOME
+    // that store either lands in the operator's real catalog or races a
+    // catalog test's HOME swap (the leftover entry failed
+    // test_catalog_store_collects_orphan_fingerprints under full-suite load).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
     // Batch 4c2 (third-party review MF-3): a server that advertises prompts
     // but never answers prompts/list — ALIVE and silent — used to sit on
     // the landing critical path for its OWN per-request budget after the
@@ -1924,4 +2038,5 @@ async fn test_hung_prompts_list_lands_within_shared_budget() {
             .contains("remaining connection budget"),
         "the remainder-timeout arm fired (not the full-budget client timeout): {budget_warning:?}"
     );
+        });
 }

@@ -414,7 +414,16 @@ impl ProxyEndpoint {
             ));
         }
         match reply[1] {
-            0x00 => Ok(0x00),
+            0x00 if self.credentials.is_none() => Ok(0x00),
+            // The greeting offers ONLY user/pass when credentials are
+            // configured, so a compliant server can never pick 0x00 here.
+            // Accepting it would proceed unauthenticated — the silent
+            // credential drop the greeting's shape exists to prevent.
+            0x00 => Err(format!(
+                "proxy {}: SOCKS5 server selected no-authentication but credentials are \
+                 configured (the greeting offered only user/pass)",
+                self.redacted()
+            )),
             0x02 if self.credentials.is_some() => Ok(0x02),
             0x02 => Err(format!(
                 "proxy {}: SOCKS5 server requires authentication but none is configured",
@@ -604,17 +613,20 @@ fn percent_encode_userinfo(text: &str) -> String {
 /// Redacts the userinfo of a RAW (possibly unparsable) proxy URL for use in
 /// diagnostics. Parsing may fail before an endpoint exists, but the error
 /// still must not echo a password: everything between `://` and the last `@`
-/// of the authority becomes [`crate::REDACTED`].
+/// of the authority becomes [`crate::REDACTED`]. The cut applies to the
+/// scheme-less shape too: `user:pass@host:port` (the conventional bare
+/// `*_PROXY` form) is accepted by [`ProxyEndpoint::parse`], so its error
+/// text carries the same credential and needs the same redaction.
 fn redact_raw_url(text: &str) -> String {
-    let Some((scheme, rest)) = text.split_once("://") else {
-        // Bare `host:port` has no userinfo by shape.
-        return text.to_owned();
+    let (prefix, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), text),
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
     match authority.rsplit_once('@') {
         Some((_userinfo, host)) => {
-            format!("{scheme}://{}@{host}{tail}", crate::REDACTED)
+            format!("{prefix}{}@{host}{tail}", crate::REDACTED)
         }
         None => text.to_owned(),
     }
@@ -1051,13 +1063,31 @@ fn split_authority(
 /// reqwest: an empty authority, whitespace, or a control character. The
 /// projection builds a `reqwest::Proxy` from this host, and an invalid one
 /// there is a builder error the projection cannot recover from.
+///
+/// The WHATWG forbidden domain code points are rejected too: the structural
+/// splits (scheme, userinfo, path, port) already remove `/ ? # @`, but `%`,
+/// a bare `]`, `\`, `^`, `|`, `<`, `>` or a stray `:` pass through them while
+/// reqwest's URL parser still refuses the rebuilt URL — turning the
+/// projection's "the parser accepted it" `expect` into a panic from
+/// configuration. Refusing here keeps parse-time the single rejection point.
 fn check_host(host: &str, original: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err(format!("proxy `{original}`: missing host"));
     }
-    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "#%/?<>@[\\]^|".contains(c))
+    {
         return Err(format!(
-            "proxy `{original}`: host contains whitespace or a control character"
+            "proxy `{original}`: host contains a character the URL parser rejects"
+        ));
+    }
+    // A colon means an UNBRACKETED IPv6 literal (the authority renderer
+    // restores the brackets) — anything else with a colon is a second
+    // port-ish segment the URL parser refuses.
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!(
+            "proxy `{original}`: host contains a character the URL parser rejects"
         ));
     }
     Ok(())
@@ -1909,5 +1939,57 @@ mod tests {
         assert!(line.contains("source: config"), "{line}");
         assert!(!line.contains("secret"), "{line}");
         assert!(line.contains(crate::REDACTED), "{line}");
+    }
+
+    #[test]
+    fn test_bare_url_userinfo_is_redacted_in_errors() {
+        // The scheme-less `*_PROXY` shape (`user:pass@host:port`) carries the
+        // same credentials as the `://` form; a parse error naming the URL
+        // must not echo them (REQ-SHADOW-046).
+        let error = ProxyEndpoint::parse("alice:supersecret@proxy:notaport").expect_err("refused");
+        assert!(
+            !error.contains("supersecret"),
+            "password leaked in `{error}`"
+        );
+        assert!(error.contains(crate::REDACTED), "{error}");
+        // The valid bare shape still parses with its credentials.
+        let endpoint = ProxyEndpoint::parse("alice:supersecret@proxy:8080").expect("parses");
+        assert_eq!(
+            endpoint.credentials().expect("creds").password(),
+            "supersecret"
+        );
+    }
+
+    #[test]
+    fn test_socks5_no_auth_reply_rejected_when_credentials_configured() {
+        // The greeting offers ONLY user/pass when credentials exist, so a
+        // 0x00 selection is a protocol violation; accepting it would drop
+        // the operator's credentials silently.
+        let endpoint = ProxyEndpoint::parse("socks5://u:p@p:1080").expect("parses");
+        let error = endpoint
+            .check_socks5_method(&[5, 0])
+            .expect_err("no-auth with configured credentials is refused");
+        assert!(error.contains("no-authentication"), "{error}");
+        // Without credentials, 0x00 stays the expected path.
+        ProxyEndpoint::parse("socks5://p:1080")
+            .expect("parses")
+            .check_socks5_method(&[5, 0])
+            .expect("anonymous no-auth accepted");
+    }
+
+    #[test]
+    fn test_host_rejects_what_reqwest_rejects() {
+        // A host the protocol parser accepted but the URL parser refuses
+        // turned the projection's `expect` into a panic-from-configuration.
+        for url in ["http://%zz:8080", "http://a:b:8080", "http://ho]st:80"] {
+            assert!(
+                ProxyEndpoint::parse(url).is_err(),
+                "`{url}` must be refused at parse time"
+            );
+        }
+        // Unbracketed IPv6 stays accepted (the authority renderer brackets it).
+        let endpoint = ProxyEndpoint::parse("http://::1:8080").expect("bare v6 parses");
+        assert_eq!(endpoint.host(), "::1");
+        assert_eq!(endpoint.authority(), "[::1]:8080");
     }
 }

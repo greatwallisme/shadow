@@ -208,12 +208,12 @@ fn test_soak_budget_timeout_marks_partial() {
 
 #[test]
 fn test_soak_fails_when_gate_fails() {
-    // An over-budget idle tail: steady RSS 60000 KB against the 51200 KB budget.
+    // An over-budget idle tail: steady RSS 70000 KB against the 61440 KB budget.
     let breach = |ts_ms: u64| sampler::Sample {
         ts_ms,
         phase: sampler::Phase::Idle,
         fields: sampler::ProcFields {
-            rss_kb: Some(60_000),
+            rss_kb: Some(70_000),
             utime: Some(0),
             stime: Some(0),
             write_bytes: Some(0),
@@ -297,10 +297,7 @@ fn test_prd_memory_metric_line_60mb() {
     for (name, document) in [("doc/prd.md", prd), ("doc/hld.md", hld)] {
         let lowered = document.to_lowercase();
         assert!(!lowered.contains("80mb"), "{name} has no 80MB remnant");
-        assert!(
-            !lowered.contains("≤ 50mb") && !lowered.contains("≤50mb"),
-            "{name} has no 50MB remnant"
-        );
+        assert!(!lowered.contains("50mb"), "{name} has no 50MB remnant");
     }
     assert!(
         prd.contains("稳态会话 RSS ≤ 60MB"),

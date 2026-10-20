@@ -154,7 +154,7 @@ agent-spec trace <req-id>                                 # 需求 → 满足规
 - 记忆：结构化 markdown 文件（**禁止向量 / embedding / 语义检索**）
 - 遥测：默认零遥测，opt-in；许可：Apache-2.0
 - 沙箱：v1 仅 Linux；远程：v1 含 serve/WS/Web UI 托管/SSH/认证审计
-- 硬件资源消耗(单一主agent无subagent工作)：单核cpu <= 4%, 内存占用 <= 50MB
+- 硬件资源消耗(单一主agent无subagent工作)：单核cpu <= 4%, 内存占用 <= 60MB
 
 # 参考项目
 
