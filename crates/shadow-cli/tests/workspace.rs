@@ -39,11 +39,10 @@ fn test_single_binary_output() {
 /// 50 MB to 60 MB on 2026-10-19 by operator decision: the old line left
 /// ~1.5 MB of headroom, so ordinary dependency growth tripped it and the
 /// measurement itself oscillated 51.2-51.6 MB on a clean tree in this
-/// environment. The function name keeps `50mb` because the contract
-/// scenario pins it by filter — renaming would break that reference for no
-/// behavioral gain.
+/// environment. The function name tracks the live ceiling; the capability
+/// scenario pins it by filter and is renamed in lockstep.
 #[test]
-fn test_idle_rss_under_50mb() {
+fn test_idle_rss_under_60mb() {
     #[cfg(target_os = "linux")]
     {
         let bin = env!("CARGO_BIN_EXE_shadow");

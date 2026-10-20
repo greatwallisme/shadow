@@ -32,7 +32,7 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
 
 场景: 稳态内存基线
   测试:
-    过滤: test_idle_rss_under_50mb
+    过滤: test_idle_rss_under_60mb
     层级: 集成
   假设 一个稳态会话（空闲与工作稳态同判）
   当 按 /proc 或 ps 口径测量 RSS
@@ -5543,7 +5543,7 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
 
 场景: PRD 内存指标修订为 60MB
   测试:
-    过滤: test_prd_memory_metric_line_50mb
+    过滤: test_prd_memory_metric_line_60mb
     层级: 集成
   假设 硬上限为 "60MB"（2026-10-19 定夺，旧 "50MB" 与更早的 "80MB" 均作废）
   并且 仓库工作树就绪

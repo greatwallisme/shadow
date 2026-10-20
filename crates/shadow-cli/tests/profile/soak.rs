@@ -277,7 +277,7 @@ fn test_structural_global_allocator_pinned() {
 }
 
 #[test]
-fn test_prd_memory_metric_line_50mb() {
+fn test_prd_memory_metric_line_60mb() {
     let prd = include_str!("../../../../doc/prd.md");
     let hld = include_str!("../../../../doc/hld.md");
     // The workspace contract's metric scenarios moved into the shadow-cli
