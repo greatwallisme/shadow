@@ -59,6 +59,12 @@ pub fn builtin_registry() -> ToolRegistry {
     // tool table serialization stays byte-stable within a session; the
     // Full-profile golden (contract 205) is regenerated with the registry.
     registry.register(Arc::new(report_findings::ReportFindingsTool));
+    // Appended after report_findings (2026-10-20, append-only order): the
+    // main agent's stop face for a single delegation. Registered AFTER every
+    // existing tool so the serialized table stays byte-stable for every
+    // prefix and only grows a tail — the same discipline the ask/report
+    // additions followed.
+    registry.register(Arc::new(TaskStopTool));
     registry
 }
 
@@ -3485,7 +3491,15 @@ impl Tool for TaskTool {
                     "properties": {
                         "description": { "type": "string", "description": "A short (3-5 word) description of what this delegation does" },
                         "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." },
-                        "agent": { "type": "string", "description": "The agent name to dispatch (from the available_agents listing); omit for the default agent. Preferred over embedding {\"agent\": ...} inside prompt." }
+                        "agent": { "type": "string", "description": "The agent name to dispatch (from the available_agents listing); omit for the default agent. Preferred over embedding {\"agent\": ...} inside prompt." },
+                        "schema": {
+                            "type": "object",
+                            "description": "Optional JSON Schema the child's final answer MUST satisfy. When set, the child is told to answer with one JSON value of that shape, the result is validated here, and the parent receives the validated JSON as the tool output. The check is one-shot: a mismatch or a non-JSON answer fails the delegation with the validation errors, so the parent can re-dispatch with a narrower task. Supported keywords: type, required, properties, items, enum, minimum, maximum, additionalProperties, description; any other keyword is refused before a child is spawned."
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "Run the delegation detached from this tool call: the call returns immediately with a handle, and the child's result arrives later as a parent-visible message. Use it when the work is long and the parent has other things to do. Cannot be combined with `schema`."
+                        }
                     },
                     "required": ["description", "prompt"]
                 }),
@@ -3531,13 +3545,71 @@ impl Tool for TaskTool {
                 .get("agent")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            let payload = named_agent
-                .map(|agent| serde_json::json!({ "agent": agent, "prompt": prompt }).to_string());
             let runner = ctx
                 .subagent
                 .as_ref()
                 .ok_or(ToolError::SubagentUnavailable)?;
-            let spawn = runner.run(ctx.call_id.as_deref(), payload.as_deref().unwrap_or(prompt));
+            // Structured deliverable (2026-10-19): when the caller names a
+            // schema, the child is TOLD to answer with one JSON value of that
+            // shape and its answer is validated here, so "did it finish?"
+            // becomes a checkable state instead of prose the parent has to
+            // interpret. The instruction rides the prompt tail (the same
+            // append-only discipline as every other injection) rather than a
+            // separate turn.
+            let schema = args.get("schema").filter(|value| !value.is_null());
+            if let Some(schema) = schema {
+                reject_unsatisfiable_schema(schema)?;
+            }
+            let prompt_with_contract = match schema {
+                Some(schema) => format!("{prompt}\n\n{}", structured_output_instruction(schema)),
+                None => prompt.to_owned(),
+            };
+            let payload = named_agent.map(|agent| {
+                serde_json::json!({ "agent": agent, "prompt": prompt_with_contract }).to_string()
+            });
+            let payload = payload.as_deref().unwrap_or(&prompt_with_contract);
+            // Detached dispatch (2026-10-19): the caller may ask for a
+            // delegation that outlives this tool call. The parent turn keeps
+            // working (or ends) and the child's result arrives through the
+            // runner's completion queue, which the host drains at its own
+            // boundary. A schema is incompatible with the detached face (the
+            // result would need validation long after this call returned), so
+            // the two are rejected together instead of being silently
+            // ignored.
+            if args
+                .get("background")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                if schema.is_some() {
+                    return Err(ToolError::InvalidArguments {
+                        tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+                        detail: "`background` cannot be combined with `schema` (a detached \
+                                 result cannot be validated before this call returns)"
+                            .to_owned(),
+                    });
+                }
+                // A detached child whose completion nobody drains is worse
+                // than a blocking one: the parent gets a handle and never the
+                // result, and the queue grows. That capability travels on
+                // `spawn_background` itself — a runner with no delivery face
+                // returns `None`, and the call falls back to the blocking
+                // path below.
+                return match runner.spawn_background(ctx.call_id.as_deref(), payload) {
+                    Some(handle) => Ok(ToolOutput::ok(format!(
+                        "delegation started in the background: {}",
+                        handle.subagent_id
+                    ))),
+                    // A runner without detached support falls back to the
+                    // blocking path: the caller asked for a delegation, not
+                    // for a particular concurrency shape.
+                    None => runner
+                        .run(ctx.call_id.as_deref(), payload)
+                        .await
+                        .map(ToolOutput::ok),
+                };
+            }
+            let spawn = runner.run(ctx.call_id.as_deref(), payload);
             // Interrupt face (review fix 188-F1): cancellation is the
             // RUNTIME's decision — the runtime's admitted-phase select races
             // the same flag and lands the full lifecycle record set even
@@ -3545,8 +3617,315 @@ impl Tool for TaskTool {
             // that future (and its records) before the runtime could flush,
             // the exact loss shape the review closed.
             let result = spawn.await;
-            result.map(ToolOutput::ok)
+            let Some(schema) = schema else {
+                return result.map(ToolOutput::ok);
+            };
+            let text = result?;
+            validate_structured_output(schema, &text)
         })
+    }
+}
+
+/// `TaskStop` — terminates ONE delegation by id without ending the parent
+/// turn (2026-10-20).
+///
+/// Before this tool the only stop was the loop's own cancel flag, which ends
+/// the whole turn: a main agent that dispatched a fan-out could neither
+/// abandon one runaway child nor recover from a wrong dispatch while keeping
+/// the rest. The runtime's per-spawn flag table is the mechanism; this tool
+/// is its model-facing surface, and the live view's `x` key is the
+/// operator-facing one.
+///
+/// Main-agent-only by construction (the subagent face filters it): a child
+/// stopping its sibling would let one delegation decide another's lifetime,
+/// and the parent already owns that decision.
+#[derive(Debug)]
+struct TaskStopTool;
+
+impl Tool for TaskStopTool {
+    fn definition(&self) -> &ToolDefinition {
+        static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| ToolDefinition {
+            // Stopping is a control signal, not a long-running operation: the
+            // call itself must never be dropped mid-flight by a timeout.
+            self_bounded: true,
+            main_agent_only: true,
+            ..def(
+                "TaskStop",
+                "Stop ONE running delegation by its subagent id, leaving this turn running. \
+                 Use it to abandon a runaway or wrongly-dispatched child while the rest of the \
+                 fan-out continues. The id is the one a `task` call returned, or a row of the \
+                 live subagent view; call with no id to list the ids that are running now.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "subagent_id": {
+                            "type": "string",
+                            "description": "The delegation to stop. Omit to list the running ids instead."
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+                true,
+                false,
+            )
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let runner = ctx
+                .subagent
+                .as_ref()
+                .ok_or(ToolError::SubagentUnavailable)?;
+            let Some(id) = args
+                .get("subagent_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                // The listing face: "nothing to stop" and "not a capability"
+                // read differently to a model deciding what to do next, so
+                // the empty case names the ids it did see.
+                let running = runner.running_subagents();
+                if running.is_empty() {
+                    return Ok(ToolOutput::ok("no delegation is running"));
+                }
+                return Ok(ToolOutput::ok(format!(
+                    "running delegations: {}",
+                    running.join(", ")
+                )));
+            };
+            if runner.stop_subagent(id) {
+                // Phrased as a request, not an outcome: the child observes
+                // the flag at its next checkpoint, so the stop is requested
+                // now and its `subagent_stop(ok:false)` record follows.
+                Ok(ToolOutput::ok(format!(
+                    "stop requested for delegation {id}; it ends at its next checkpoint"
+                )))
+            } else {
+                // Absent from the table: the id is unknown or the child
+                // already finished. Reporting "stopped" here would be a lie
+                // the model acts on.
+                Err(ToolError::Execution {
+                    tool: "TaskStop".to_owned(),
+                    message: format!(
+                        "no running delegation with id `{id}` — it may have finished already; \
+                         call TaskStop with no arguments to list the running ids"
+                    ),
+                })
+            }
+        })
+    }
+}
+
+/// The closing instruction appended to a schema-carrying `task` prompt. It is
+/// a PROMPT face, not a budget: it tells the child the required output shape
+/// and nothing about how long to work.
+fn structured_output_instruction(schema: &serde_json::Value) -> String {
+    format!(
+        "## Required output\n\
+         Your final answer MUST be exactly one JSON value satisfying this schema, \
+         and nothing else — no prose before or after, no code fence:\n\
+         {schema}"
+    )
+}
+
+/// Validates the child's final text against the caller's schema, returning the
+/// canonical JSON as the tool output. A mismatch is retriable by the parent
+/// (it can re-dispatch with a narrower task); the error names the violations
+/// instead of erasing them.
+///
+/// The validator is a deliberate SUBSET of JSON Schema — `type`, `required`,
+/// `properties`, `items`, `enum`, `minimum`/`maximum` and `additionalProperties`
+/// — implemented here rather than pulled from a crate. The full validator
+/// dragged in `fancy-regex` and friends, whose static footprint added ~1 MiB
+/// of idle RSS: enough to sit on the ceiling the contract-233 gate measured
+/// at the time (50 MiB then; 60 MiB since 2026-10-19), and the subset costs
+/// nothing. A delegation deliverable needs shape checking, not a conformance
+/// suite; an unsupported keyword is reported rather than silently ignored, so
+/// a caller is never told "valid" by a check that did not run.
+fn validate_structured_output(
+    schema: &serde_json::Value,
+    text: &str,
+) -> Result<ToolOutput, ToolError> {
+    let parsed: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
+        ToolError::Execution {
+            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+            message: format!(
+                "the child did not answer with JSON (schema was requested): {error}; answer head: {}",
+                text.chars().take(200).collect::<String>()
+            ),
+        }
+    })?;
+    let mut violations = Vec::new();
+    check_schema(schema, &parsed, "", &mut violations);
+    if !violations.is_empty() {
+        return Err(ToolError::Execution {
+            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+            message: format!(
+                "the child's answer does not satisfy the requested schema: {}",
+                violations.join("; ")
+            ),
+        });
+    }
+    Ok(ToolOutput::ok(parsed.to_string()))
+}
+
+/// Rejects a schema this validator cannot honor, before a child is spawned on
+/// it: silently ignoring an unsupported keyword would report a false pass.
+fn reject_unsatisfiable_schema(schema: &serde_json::Value) -> Result<(), ToolError> {
+    let mut unsupported = Vec::new();
+    check_supported(schema, "", &mut unsupported);
+    if !unsupported.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+            detail: format!(
+                "invalid `schema`: unsupported keyword(s) {}",
+                unsupported.join(", ")
+            ),
+        });
+    }
+    if !matches!(
+        schema.get("type").and_then(serde_json::Value::as_str),
+        Some("object")
+    ) {
+        return Err(ToolError::InvalidArguments {
+            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+            detail: "invalid `schema`: the root type must be `object` (the child returns one \
+                     JSON object)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// The keywords this validator implements. Anything else is refused up front.
+const SUPPORTED_SCHEMA_KEYWORDS: [&str; 9] = [
+    "type",
+    "required",
+    "properties",
+    "items",
+    "enum",
+    "minimum",
+    "maximum",
+    "additionalProperties",
+    "description",
+];
+
+/// Collects every unsupported keyword path in `schema`.
+fn check_supported(schema: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    let Some(map) = schema.as_object() else {
+        out.push(format!("{path} (schema must be an object)"));
+        return;
+    };
+    for (key, value) in map {
+        if !SUPPORTED_SCHEMA_KEYWORDS.contains(&key.as_str()) {
+            out.push(format!("{path}/{key}"));
+            continue;
+        }
+        match key.as_str() {
+            "properties" => {
+                if let Some(properties) = value.as_object() {
+                    for (name, child) in properties {
+                        check_supported(child, &format!("{path}/properties/{name}"), out);
+                    }
+                }
+            }
+            "items" => check_supported(value, &format!("{path}/items"), out),
+            _ => {}
+        }
+    }
+}
+
+/// Checks `value` against `schema`, appending one human-readable line per
+/// violation. `path` is the instance path (empty at the root).
+fn check_schema(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    let where_ = if path.is_empty() { "<root>" } else { path };
+    if let Some(expected) = schema.get("type").and_then(serde_json::Value::as_str)
+        && !type_matches(expected, value)
+    {
+        out.push(format!("{where_}: expected {expected}"));
+        return;
+    }
+    if let Some(allowed) = schema.get("enum").and_then(serde_json::Value::as_array)
+        && !allowed.iter().any(|candidate| candidate == value)
+    {
+        out.push(format!(
+            "{where_}: value is not one of the enumerated values"
+        ));
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+                for name in required.iter().filter_map(serde_json::Value::as_str) {
+                    if !map.contains_key(name) {
+                        out.push(format!("{where_}: missing required field `{name}`"));
+                    }
+                }
+            }
+            let properties = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
+            for (name, child) in map {
+                match properties.and_then(|properties| properties.get(name)) {
+                    Some(child_schema) => {
+                        check_schema(child_schema, child, &format!("{path}/{name}"), out);
+                    }
+                    None if schema.get("additionalProperties")
+                        == Some(&serde_json::Value::Bool(false)) =>
+                    {
+                        out.push(format!("{where_}: unexpected field `{name}`"));
+                    }
+                    None => {}
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    check_schema(item_schema, item, &format!("{path}/{index}"), out);
+                }
+            }
+        }
+        serde_json::Value::Number(number) => {
+            if let Some(minimum) = schema.get("minimum").and_then(serde_json::Value::as_f64)
+                && number.as_f64().is_some_and(|actual| actual < minimum)
+            {
+                out.push(format!("{where_}: below minimum {minimum}"));
+            }
+            if let Some(maximum) = schema.get("maximum").and_then(serde_json::Value::as_f64)
+                && number.as_f64().is_some_and(|actual| actual > maximum)
+            {
+                out.push(format!("{where_}: above maximum {maximum}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value` satisfies a JSON Schema `type` name.
+fn type_matches(expected: &str, value: &serde_json::Value) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_f64().is_some_and(|number| number.fract() == 0.0),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        // An unknown type name can never be satisfied — refuse it at the
+        // rejection gate instead of passing everything here.
+        _ => false,
     }
 }
 
@@ -3646,12 +4025,18 @@ fn web_search_status_class(status: reqwest::StatusCode) -> String {
 fn web_search_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        // A build failure here is environmental (TLS backend unavailable);
-        // reqwest documents no recoverable cause, so the tool surface turns
-        // it into a network-class error per call via `get_or_init` fallback.
-        reqwest::Client::builder()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+        // The proxy projection is refused by the protocol parser first, so
+        // this `expect` cannot be reached by bad configuration. A client
+        // build failure is environmental (TLS backend unavailable); reqwest
+        // documents no recoverable cause, so the tool surface turns it into
+        // a network-class error per call via `get_or_init` fallback.
+        shadow_provider::proxy::apply(
+            reqwest::Client::builder(),
+            shadow_protocol::proxy::active_plan().as_ref(),
+        )
+        .expect("the proxy URL passed the protocol parser")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
@@ -3956,11 +4341,15 @@ const WEB_FETCH_MAX_REDIRECTS: usize = 5;
 fn web_fetch_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(WEB_FETCH_MAX_REDIRECTS))
-            .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+        shadow_provider::proxy::apply(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::limited(WEB_FETCH_MAX_REDIRECTS))
+                .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION"))),
+            shadow_protocol::proxy::active_plan().as_ref(),
+        )
+        .expect("the proxy URL passed the protocol parser")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
@@ -6135,7 +6524,8 @@ mod tests {
                 "TaskGet",
                 "TaskList",
                 "AskUserQuestion",
-                "report_findings"
+                "report_findings",
+                "TaskStop"
             ]
         );
     }
@@ -10982,6 +11372,7 @@ mod tests {
             "TaskList",
             "AskUserQuestion",
             "report_findings",
+            "TaskStop",
         ];
         let mut first = builtin_registry();
         super::register_web_tools(&mut first, true);
@@ -11104,6 +11495,30 @@ mod tests {
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert!(!names.contains(&"agent"), "agent stays optional: {names:?}");
+        // The delegation contract's two optional faces (2026-10-19): a
+        // caller may name the output shape and may detach the call.
+        assert_eq!(
+            schema
+                .pointer("/properties/schema/type")
+                .and_then(serde_json::Value::as_str),
+            Some("object"),
+            "schema is a declared object property"
+        );
+        assert_eq!(
+            schema
+                .pointer("/properties/background/type")
+                .and_then(serde_json::Value::as_str),
+            Some("boolean"),
+            "background is a declared boolean property"
+        );
+        assert!(
+            !names.contains(&"schema"),
+            "schema stays optional: {names:?}"
+        );
+        assert!(
+            !names.contains(&"background"),
+            "background stays optional: {names:?}"
+        );
     }
 
     #[tokio::test]
@@ -11228,10 +11643,494 @@ mod tests {
         );
     }
 
-    /// The independent transcription of the CC description pieces (prompt.ts
-    /// DESCRIPTION + ASK_USER_QUESTION_TOOL_PROMPT without the plan-mode
-    /// note + PREVIEW_FEATURE_PROMPT.markdown): double-entry against the
-    /// registry's live description — a drift on either side fails here.
+    /// A runner whose answer is fixed, so the schema-validation faces can be
+    /// driven through the real tool.
+    #[derive(Debug)]
+    struct AnsweringTaskRunner(&'static str);
+
+    impl crate::tools::SubagentRunner for AnsweringTaskRunner {
+        fn run(
+            &self,
+            _parent_call_id: Option<&str>,
+            _prompt: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
+        {
+            let answer = self.0;
+            Box::pin(async move { Ok(answer.to_owned()) })
+        }
+    }
+
+    async fn run_task_with_answer(
+        answer: &'static str,
+        args: serde_json::Value,
+    ) -> Result<crate::tools::ToolOutput, ToolError> {
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        ctx.subagent = Some(std::sync::Arc::new(AnsweringTaskRunner(answer))
+            as std::sync::Arc<dyn crate::tools::SubagentRunner>);
+        run_tool(&registry, &ctx, crate::subagent::TASK_TOOL_NAME, args).await
+    }
+
+    fn findings_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["findings"],
+            "properties": {
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["file", "summary"],
+                        "properties": {
+                            "file": { "type": "string" },
+                            "summary": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_accepts_conforming_answer() {
+        // A schema-carrying call turns "did the child finish?" into a
+        // checkable state: the validated JSON is what the parent receives.
+        let out = run_task_with_answer(
+            r#"{"findings":[{"file":"a.rs","summary":"leak"}]}"#,
+            serde_json::json!({
+                "description": "structured finder",
+                "prompt": "review",
+                "schema": findings_schema()
+            }),
+        )
+        .await
+        .expect("a conforming answer passes");
+        assert!(!out.is_error, "the delegation reports success");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.text).expect("the output is JSON");
+        assert_eq!(
+            parsed.pointer("/findings/0/file").and_then(|v| v.as_str()),
+            Some("a.rs"),
+            "the parent receives the validated payload: {}",
+            out.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_rejects_conforming_but_wrong_shape() {
+        let error = run_task_with_answer(
+            r#"{"findings":[{"file":"a.rs"}]}"#,
+            serde_json::json!({
+                "description": "structured finder",
+                "prompt": "review",
+                "schema": findings_schema()
+            }),
+        )
+        .await
+        .expect_err("a missing required field fails the delegation");
+        let text = error.to_string();
+        assert!(
+            text.contains("does not satisfy"),
+            "the failure names the schema violation: {text}"
+        );
+        assert!(
+            text.contains("summary"),
+            "the violation names the missing field: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_rejects_non_json_answer() {
+        let error = run_task_with_answer(
+            "I found three problems.",
+            serde_json::json!({
+                "description": "structured finder",
+                "prompt": "review",
+                "schema": findings_schema()
+            }),
+        )
+        .await
+        .expect_err("prose fails a schema-carrying delegation");
+        assert!(
+            error.to_string().contains("did not answer with JSON"),
+            "the failure names the shape problem: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_rejects_invalid_schema_before_spawn() {
+        // An unusable schema fails at the CALL boundary, not after a child has
+        // burned a delegation on it.
+        let error = run_task_with_answer(
+            "{}",
+            serde_json::json!({
+                "description": "bad schema",
+                "prompt": "review",
+                "schema": { "type": "not-a-real-type" }
+            }),
+        )
+        .await
+        .expect_err("an invalid schema is rejected up front");
+        assert!(
+            error.to_string().contains("invalid `schema`"),
+            "the error names the schema face: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_schema_instruction_rides_the_prompt() {
+        // The child must be TOLD the shape; the instruction is appended to
+        // the prompt (append-only, like every other injection).
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let runner = std::sync::Arc::new(CapturingTaskRunner::new());
+        ctx.subagent = Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
+        );
+        let _ = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "description": "structured finder",
+                "prompt": "review",
+                "schema": findings_schema()
+            }),
+        )
+        .await;
+        let payloads = runner.recorded();
+        assert_eq!(payloads.len(), 1, "one dispatch");
+        assert!(
+            payloads[0].contains("Required output") && payloads[0].contains("JSON"),
+            "the prompt carries the output contract: {}",
+            payloads[0]
+        );
+        assert!(
+            payloads[0].starts_with("review"),
+            "the caller's prompt stays first (append-only): {}",
+            payloads[0]
+        );
+    }
+
+    /// A runner that records the prompt and exposes the detached faces, so
+    /// the `background` path can be driven end to end without a child loop.
+    #[derive(Debug)]
+    struct DetachedRunner {
+        prompts: std::sync::Mutex<Vec<String>>,
+        completions: std::sync::Mutex<Vec<crate::tools::DelegationCompletion>>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+        detached: bool,
+    }
+
+    impl crate::tools::SubagentRunner for DetachedRunner {
+        fn run(
+            &self,
+            _parent_call_id: Option<&str>,
+            prompt: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
+        {
+            self.prompts
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .push(prompt.to_owned());
+            Box::pin(async move { Ok("blocking result".to_owned()) })
+        }
+
+        fn spawn_background(
+            &self,
+            parent_call_id: Option<&str>,
+            prompt: &str,
+        ) -> Option<crate::tools::BackgroundSpawn> {
+            if !self.detached {
+                return None;
+            }
+            self.prompts
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .push(prompt.to_owned());
+            let id = "child-1".to_owned();
+            self.completions
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .push(crate::tools::DelegationCompletion {
+                    subagent_id: id.clone(),
+                    agent_name: "worker".to_owned(),
+                    parent_call_id: parent_call_id.map(str::to_owned),
+                    outcome: Ok("detached result".to_owned()),
+                });
+            self.notify.notify_one();
+            Some(crate::tools::BackgroundSpawn { subagent_id: id })
+        }
+
+        fn take_completions(&self) -> Vec<crate::tools::DelegationCompletion> {
+            std::mem::take(
+                &mut *self
+                    .completions
+                    .lock()
+                    .map_err(std::sync::PoisonError::into_inner)
+                    .expect("lock"),
+            )
+        }
+
+        fn completion_notify_internal(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+            Some(std::sync::Arc::clone(&self.notify))
+        }
+    }
+
+    fn detached_runner(detached: bool) -> std::sync::Arc<DetachedRunner> {
+        std::sync::Arc::new(DetachedRunner {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            completions: std::sync::Mutex::new(Vec::new()),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            detached,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_task_background_returns_a_handle_without_waiting() {
+        // The parent turn must not block on a detached delegation: the tool
+        // returns a handle, the result arrives on the completion queue, and
+        // the host's wake source is signalled.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let runner = detached_runner(true);
+        ctx.subagent = Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
+        );
+        let out = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "description": "detached finder",
+                "prompt": "review",
+                "background": true
+            }),
+        )
+        .await
+        .expect("the detached call returns at once");
+        assert!(
+            out.text.contains("delegation started in the background"),
+            "the tool result is a handle, not the child's product: {}",
+            out.text
+        );
+        let completions = crate::tools::SubagentRunner::take_completions(runner.as_ref());
+        assert_eq!(completions.len(), 1, "one completion queued");
+        assert_eq!(
+            completions[0].outcome.as_deref(),
+            Ok("detached result"),
+            "the child's product rides the completion record"
+        );
+        assert!(
+            crate::tools::SubagentRunner::completion_notify_internal(runner.as_ref()).is_some(),
+            "the host's wake source is exposed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_background_falls_back_when_runner_cannot_detach() {
+        // A runner without detached support still runs the delegation — the
+        // caller asked for a delegation, not for a concurrency shape.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let runner = detached_runner(false);
+        ctx.subagent = Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
+        );
+        let out = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "description": "detached finder",
+                "prompt": "review",
+                "background": true
+            }),
+        )
+        .await
+        .expect("the fallback runs");
+        assert_eq!(
+            out.text, "blocking result",
+            "the blocking product is returned when detaching is unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_background_rejects_schema_combination() {
+        // A detached result cannot be validated before the call returns, so
+        // the combination is refused instead of silently dropping one half.
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let runner = detached_runner(true);
+        ctx.subagent = Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
+        );
+        let error = run_tool(
+            &registry,
+            &ctx,
+            crate::subagent::TASK_TOOL_NAME,
+            serde_json::json!({
+                "description": "detached finder",
+                "prompt": "review",
+                "background": true,
+                "schema": findings_schema()
+            }),
+        )
+        .await
+        .expect_err("background + schema is rejected");
+        assert!(
+            error.to_string().contains("cannot be combined"),
+            "the error names the conflict: {error}"
+        );
+        assert!(
+            runner.prompts.lock().expect("lock").is_empty(),
+            "nothing was dispatched on the rejected call"
+        );
+    }
+
+    /// A runner exposing the per-delegation stop table, so the `TaskStop`
+    /// faces can be driven through the real tool (2026-10-20).
+    #[derive(Debug, Default)]
+    struct StoppableRunner {
+        running: std::sync::Mutex<Vec<String>>,
+        stopped: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::tools::SubagentRunner for StoppableRunner {
+        fn run(
+            &self,
+            _parent_call_id: Option<&str>,
+            _prompt: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
+        {
+            Box::pin(async move { Ok(String::new()) })
+        }
+
+        fn stop_subagent(&self, subagent_id: &str) -> bool {
+            let mut running = self.running.lock().expect("lock");
+            let Some(index) = running.iter().position(|id| id == subagent_id) else {
+                return false;
+            };
+            running.remove(index);
+            self.stopped
+                .lock()
+                .expect("lock")
+                .push(subagent_id.to_owned());
+            true
+        }
+
+        fn running_subagents(&self) -> Vec<String> {
+            self.running.lock().expect("lock").clone()
+        }
+    }
+
+    fn run_task_stop(
+        runner: &std::sync::Arc<StoppableRunner>,
+        args: serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<crate::tools::ToolOutput, ToolError>> {
+        let (dir, guard) = temp_dir();
+        let registry = builtin_registry();
+        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        ctx.subagent =
+            Some(std::sync::Arc::clone(runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>);
+        async move {
+            let outcome = run_tool(&registry, &ctx, "TaskStop", args).await;
+            drop(guard);
+            outcome
+        }
+    }
+
+    #[tokio::test]
+    async fn test_task_stop_stops_one_delegation() {
+        // The main agent's stop face: one id in, a request out, and the
+        // runner's table records exactly which delegation was targeted.
+        let runner = std::sync::Arc::new(StoppableRunner::default());
+        runner
+            .running
+            .lock()
+            .expect("lock")
+            .extend(["child-a".to_owned(), "child-b".to_owned()]);
+        let out = run_task_stop(&runner, serde_json::json!({ "subagent_id": "child-a" }))
+            .await
+            .expect("the stop is accepted");
+        assert!(
+            out.text.contains("stop requested") && out.text.contains("child-a"),
+            "the result names the target: {}",
+            out.text
+        );
+        assert_eq!(
+            *runner.stopped.lock().expect("lock"),
+            vec!["child-a".to_owned()],
+            "only the named delegation was stopped"
+        );
+        assert_eq!(
+            crate::tools::SubagentRunner::running_subagents(runner.as_ref()),
+            vec!["child-b".to_owned()],
+            "the sibling keeps running"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_stop_lists_running_ids_without_an_argument() {
+        // "Nothing to stop" and "not a capability" read differently, so the
+        // empty call is a listing face rather than an error.
+        let runner = std::sync::Arc::new(StoppableRunner::default());
+        let empty = run_task_stop(&runner, serde_json::json!({}))
+            .await
+            .expect("the empty call answers");
+        assert!(
+            empty.text.contains("no delegation is running"),
+            "the empty listing is explicit: {}",
+            empty.text
+        );
+        runner
+            .running
+            .lock()
+            .expect("lock")
+            .push("child-a".to_owned());
+        let listed = run_task_stop(&runner, serde_json::json!({}))
+            .await
+            .expect("the listing answers");
+        assert!(
+            listed.text.contains("child-a"),
+            "the listing names the stoppable ids: {}",
+            listed.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_stop_unknown_id_is_an_error() {
+        // Reporting success for an id the runner never had would make the
+        // model believe a runaway child is gone.
+        let runner = std::sync::Arc::new(StoppableRunner::default());
+        let error = run_task_stop(&runner, serde_json::json!({ "subagent_id": "ghost" }))
+            .await
+            .expect_err("an unknown id fails the call");
+        assert!(
+            error.to_string().contains("no running delegation"),
+            "the error names the miss: {error}"
+        );
+    }
+
+    #[test]
+    fn test_task_stop_is_main_agent_only() {
+        // A child stopping its sibling would let one delegation decide
+        // another's lifetime; the parent owns that decision.
+        let registry = builtin_registry();
+        let tool = registry.get("TaskStop").expect("TaskStop is registered");
+        assert!(
+            tool.definition().main_agent_only,
+            "TaskStop stays out of the subagent face"
+        );
+    }
     #[test]
     fn test_tool_description_verbatim_cc() {
         let expected = concat!(

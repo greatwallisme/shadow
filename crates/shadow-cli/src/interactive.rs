@@ -3006,14 +3006,30 @@ fn persist_turn_tail(
 /// loop and the turn loop. The view owns the keyboard exclusively while
 /// open — keys it classifies drive it, every other key is swallowed (the
 /// modal discipline), and closing with Esc must never leak into the
-/// running turn below. Returns whether the event was consumed; `false`
-/// means the view is closed and the event still needs routing.
-fn dispatch_subagent_view_key(
+/// running turn below.
+///
+/// Returns whether the event was consumed: `true` means the modal owns it
+/// (including every unclassified key), `false` means the view is closed and
+/// the caller must route the key itself.
+///
+/// `runner` is the delegation stop face (2026-10-20): `x` requests a stop
+/// for the SELECTED row and reports the outcome through the model's notice
+/// surface. The runner is a parameter because only the host holds it — the
+/// view itself never decides what a stop means. A runner that does not
+/// implement the capability (`None`, or a test double whose `stop_subagent`
+/// returns `false`) gets an explicit diagnostic instead of a silent no-op:
+/// the operator pressed a key and must learn whether it did anything.
+fn dispatch_subagent_view_key_with(
     model: &mut shadow_tui::render::Model,
     event: &crossterm::event::Event,
+    runner: Option<&std::sync::Arc<dyn shadow_core::tools::SubagentRunner>>,
 ) -> bool {
+    if model.subagent_view.is_none() {
+        return false;
+    }
     let Some(view_key) = shadow_tui::render::subagent_view_key(event) else {
-        return model.subagent_view.is_some();
+        // An unclassified key is swallowed by the open modal.
+        return true;
     };
     let Some(panel) = model.subagent_view.as_mut() else {
         return false;
@@ -3024,6 +3040,43 @@ fn dispatch_subagent_view_key(
         shadow_tui::render::SubagentViewKey::PageUp => panel.page(-5),
         shadow_tui::render::SubagentViewKey::PageDown => panel.page(5),
         shadow_tui::render::SubagentViewKey::Switch => panel.switch_next(),
+        shadow_tui::render::SubagentViewKey::StopSelected => {
+            let Some(row) = panel.selected_row() else {
+                // No selectable row: nothing to stop, but the modal still
+                // owns the key.
+                return true;
+            };
+            let id = row.subagent_id.clone();
+            let label = row.label.clone();
+            // The verdict lands on the PANEL too (2026-10-20): the operator
+            // pressing `x` is looking at the modal, so a main-timeline-only
+            // notice is invisible to them — the footer carries the state.
+            let (state, message) = match runner.map(|runner| runner.stop_subagent(&id)) {
+                Some(true) => (
+                    shadow_tui::render::StopRequestState::Requested,
+                    format!(
+                        "stop requested for subagent {label} ({id}); it ends at its next checkpoint"
+                    ),
+                ),
+                Some(false) => (
+                    shadow_tui::render::StopRequestState::NotRunning,
+                    format!(
+                        "subagent {label} ({id}) is not running — it may have finished already"
+                    ),
+                ),
+                None => (
+                    shadow_tui::render::StopRequestState::Unavailable,
+                    "subagent stop is unavailable on this entry point".to_owned(),
+                ),
+            };
+            if let Some(panel) = model.subagent_view.as_mut() {
+                panel.stop_state = state;
+            }
+            if state == shadow_tui::render::StopRequestState::Requested {
+                model.note_stop_requested(&id);
+            }
+            model.warn_notice(message);
+        }
         shadow_tui::render::SubagentViewKey::Close => model.subagent_view = None,
     }
     true
@@ -3705,7 +3758,9 @@ fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
 enum IdleWake {
     /// An asyncrewake completion landed while idle (REQ-SHADOW-041): the
     /// wake arm drains, persists every completion as an event, and a
-    /// blocking one takes the user submission path as a new turn.
+    /// blocking one takes the user submission path as a new turn. A finished
+    /// detached `task` delegation resolves here too (2026-10-19) — the same
+    /// arm drains its completion queue, so one submission path serves both.
     Rewake,
     /// A question dialog signal arrived with no turn to own it (contract
     /// 189): the same stale-window discipline as [`IdleWake::Approval`].
@@ -4205,6 +4260,13 @@ async fn event_loop(
         // ITERATION — a /reload swaps the runner mid-session and an old
         // handle would go silent forever. `None` (no hooks) retires the arm.
         let rewake_notify = agent.rewake_notify();
+        // 2026-10-19: the detached-delegation completion wake, re-read PER
+        // ITERATION for the same reason (a /reload swaps the runner).
+        let delegation_notify = agent
+            .tool_context()
+            .subagent
+            .as_ref()
+            .and_then(|runner| runner.completion_notify_internal());
         let idle = tokio::select! {
             () = async {
                 let _ = shutdown_rx.changed().await;
@@ -4450,6 +4512,18 @@ async fn event_loop(
             }, if rewake_notify.is_some() => {
                 IdleWake::Rewake
             }
+            // 2026-10-19: a detached `task` delegation finished while idle.
+            // Same per-iteration re-read as the rewake arm (a /reload swaps
+            // the runner). It resolves to the SAME `Rewake` disposition: the
+            // arm drains both sources, so one submission path serves them.
+            () = async {
+                match delegation_notify.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if delegation_notify.is_some() => {
+                IdleWake::Rewake
+            }
         };
         let event = match idle {
             IdleWake::Debounce => {
@@ -4684,31 +4758,49 @@ async fn event_loop(
                 continue;
             }
             IdleWake::Rewake => {
-                // REQ-SHADOW-041: a completion landed while idle. The drain
-                // face persists EVERY completion as a `hook_rewake` event
-                // and renders it; the first blocking body takes the user
-                // submission path VERBATIM (history + submit_route + the
-                // 223 chain), the rest queue behind it. The chain cap is
-                // the drain helper's count — past it the completion stays
-                // event-only with the named diagnostic.
+                // Two wake sources share one submission path (2026-10-19):
+                // - Rewake (REQ-SHADOW-041): a background HOOK completed; its
+                //   blocking notices become turns.
+                // - A detached `task` child finished; its product becomes a
+                //   turn so the model reads it without waiting for the
+                //   operator's next keystroke.
+                // The persistence and rendering faces differ; the
+                // history/route/queue sequence does not, so the drain below
+                // pools both into one body list.
+                // REQ-SHADOW-041: the drain face persists EVERY completion as
+                // a `hook_rewake` event and renders it; the first blocking
+                // body takes the user submission path VERBATIM (history +
+                // submit_route + the 223 chain), the rest queue behind it.
+                // The chain cap is the drain helper's count — past it the
+                // completion stays event-only with the named diagnostic.
                 let notices = agent.take_rewake_notices();
-                if notices.is_empty() {
-                    // A spurious wake (the drain is authoritative).
+                if !notices.is_empty() {
+                    log_rewake_events(
+                        agent,
+                        model,
+                        store.as_ref(),
+                        session_id.as_deref(),
+                        &notices,
+                    );
+                }
+                let mut warn = |line: String| model.warn_notice(line);
+                let mut bodies = rewake_bodies_from(&notices, rewake_chain.as_ref(), &mut warn);
+                let completions = agent
+                    .tool_context()
+                    .subagent
+                    .as_ref()
+                    .map(|runner| runner.take_completions())
+                    .unwrap_or_default();
+                bodies.extend(completions.iter().map(delegation_completion_body));
+                if bodies.is_empty() {
+                    // A spurious wake (the drains are authoritative).
                     continue;
                 }
-                log_rewake_events(
-                    agent,
-                    model,
-                    store.as_ref(),
-                    session_id.as_deref(),
-                    &notices,
-                );
-                let mut warn = |line: String| model.warn_notice(line);
-                let bodies = rewake_bodies_from(&notices, rewake_chain.as_ref(), &mut warn);
                 for extra in bodies.iter().skip(1) {
                     if !model.queued.push(extra.clone()) {
                         model.warn_notice(
-                            "rewake body dropped: the queued-input queue is full".to_owned(),
+                            "background completion dropped: the queued-input queue is full"
+                                .to_owned(),
                         );
                     }
                 }
@@ -5118,13 +5210,16 @@ async fn event_loop(
         }
         // The subagent live view owns the keyboard exclusively (contract
         // 213): ↑/↓ and PageUp/PageDown scroll, Tab switches rows within
-        // the owning card, Esc/Ctrl-C/Ctrl-R close — every other key is
-        // swallowed, the same modal discipline the `/mcp` panel uses. The
-        // check sits before the other modals' dispatch it stacks against:
-        // a modal outranks a menu, and an open view outranks the router.
-        // The dispatch itself is the single-source helper (one arm shared
-        // by the idle loop, the bang exec loop and the turn loop).
-        if dispatch_subagent_view_key(model, &event) {
+        // the owning card, `x` stops the selected delegation (2026-10-20),
+        // Esc/Ctrl-C/Ctrl-R close — every other key is swallowed, the same
+        // modal discipline the `/mcp` panel uses. The check sits before the
+        // other modals' dispatch it stacks against: a modal outranks a
+        // menu, and an open view outranks the router. The dispatch itself is
+        // the single-source helper (one arm shared by the idle loop, the
+        // bang exec loop and the turn loop); the runner is read here
+        // because only the host holds it.
+        if model.subagent_view.is_some() {
+            dispatch_subagent_view_key_with(model, &event, agent.tool_context().subagent.as_ref());
             continue;
         }
         // The `/resume` picker owns the keyboard exclusively (contract
@@ -7227,9 +7322,14 @@ async fn submit_route(
                         // The subagent live view owns the keyboard first
                         // (contract 213): without this arm a running Esc —
                         // the bang exec's process-cancel key — would kill
-                        // the command instead of closing the view. The
-                        // dispatch is the single-source helper.
-                        if dispatch_subagent_view_key(model, &raw) {
+                        // the command instead of closing the view. `x` stops
+                        // the selected delegation (2026-10-20).
+                        if model.subagent_view.is_some() {
+                            dispatch_subagent_view_key_with(
+                                model,
+                                &raw,
+                                agent.tool_context().subagent.as_ref(),
+                            );
                             continue;
                         }
                         // The task panel closes with Esc first (contract
@@ -7354,6 +7454,18 @@ const REWAKE_CHAIN_CAP: u32 = 3;
 /// cap (REQ-SHADOW-041): past [`REWAKE_CHAIN_CAP`] consecutive chain turns
 /// the body is withheld and the named diagnostic goes to `warn`. Shared by
 /// the idle face and the busy select arm so both degrade identically.
+///
+/// The body a finished detached delegation contributes to the next turn
+/// (2026-10-19): it names the agent, the child id (the correlation key a
+/// reader can find in the session tree) and the outcome, and wraps the
+/// child's product in the reminder envelope so it is read as a harness fact
+/// rather than as the operator speaking. The body itself is single-sourced
+/// in core (`DelegationCompletion::reminder_body`) so every entry point
+/// delivers identical bytes.
+fn delegation_completion_body(completion: &shadow_core::tools::DelegationCompletion) -> String {
+    completion.reminder_body()
+}
+
 fn rewake_bodies_from(
     notices: &[shadow_hooks::HookRewakeNotice],
     chain: &std::sync::atomic::AtomicU32,
@@ -7771,6 +7883,11 @@ async fn drive_turn(
     // mutable borrow `run` holds on the agent.
     let mut turn_rx = agent.subscribe();
     let mut live_seq: u64 = 0;
+    // The cumulative dropped-event count behind the coalesced lag notice
+    // (2026-10-20): a long delegation's reasoning stream overflows the
+    // 256-slot bus repeatedly, and one notice per `Lagged` filled the
+    // timeline and evicted the `task` cards.
+    let mut lagged_total: u64 = 0;
     // A fresh turn must not inherit queued decisions from a
     // cancelled/dead predecessor (contract 153).
     approval_gate.reset(notify_rx);
@@ -7802,6 +7919,12 @@ async fn drive_turn(
     // only complete view of the running turn, and the flusher re-baselines
     // from it instead of freezing mid-turn persistence.
     let events_mirror = agent.events_mirror();
+    // The delegation stop face (2026-10-20): the runner handle is taken
+    // BEFORE the turn future pins `agent`'s `&mut`, so the live view's `x`
+    // key can stop a child while the turn runs. A `Deref`-through context
+    // read is impossible mid-turn for the same borrow reason the other
+    // handles above are captured here.
+    let subagent_runner = agent.tool_context().subagent.clone();
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
@@ -8435,9 +8558,8 @@ async fn drive_turn(
                                     // later event and mid-turn persistence
                                     // freezes (the 213 review repro: a
                                     // running child's run log never grew).
-                                    model.warn_notice(format!(
-                                        "live view lagged: {n} events"
-                                    ));
+                                    lagged_total = lagged_total.saturating_add(n);
+                                    model.note_live_view_lag(lagged_total);
                                     let snapshot = match events_mirror.read() {
                                         Ok(events) => events.clone(),
                                         Err(poisoned) => poisoned.into_inner().clone(),
@@ -8456,7 +8578,8 @@ async fn drive_turn(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        model.warn_notice(format!("live view lagged: {n} events"));
+                        lagged_total = lagged_total.saturating_add(n);
+                        model.note_live_view_lag(lagged_total);
                         // Same producer-side re-baseline (contract 213
                         // revision): the lagged window must not park the
                         // rest of the turn out of mid-turn persistence.
@@ -8594,9 +8717,13 @@ async fn drive_turn(
                 // turn and every running delegation with it (the 213 review
                 // repro: two spawned children died as `cancelled`, 0 tokens).
                 // While the view is open, Esc/Ctrl-C/Ctrl-R close it and
-                // every other key is swallowed. The dispatch is the
-                // single-source helper.
-                if dispatch_subagent_view_key(model, &event) {
+                // every other key is swallowed; `x` stops the selected
+                // delegation (2026-10-20) — the one action inside the view
+                // that must reach the runner while the turn future owns the
+                // loop's `&mut`. The runner handle is read from the context
+                // (shared, `&self`) before the dispatch.
+                if model.subagent_view.is_some() {
+                    dispatch_subagent_view_key_with(model, &event, subagent_runner.as_ref());
                     frame_dirty = false;
                     if terminal
                         .draw(|frame| renderer.draw(frame, model))
@@ -14280,7 +14407,7 @@ mod tests {
         };
         // View closed: nothing is consumed, even keys the view would take.
         assert!(
-            !super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Up)),
+            !super::dispatch_subagent_view_key_with(&mut model, &press(KeyCode::Up), None),
             "a closed view consumes nothing"
         );
         // Open over nothing: inert (no rows) — still owns the keyboard.
@@ -14294,12 +14421,13 @@ mod tests {
             scroll: 0,
             follow: false,
             wrapped_rows_memo: None,
+            stop_state: shadow_tui::render::StopRequestState::Idle,
         });
         if let Some(panel) = model.subagent_view.as_mut() {
             panel.scroll = 3;
         }
         assert!(
-            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Up)),
+            super::dispatch_subagent_view_key_with(&mut model, &press(KeyCode::Up), None),
             "a classified key is consumed"
         );
         assert_eq!(
@@ -14308,7 +14436,7 @@ mod tests {
             "the classified key drove the view"
         );
         assert!(
-            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Char('x'))),
+            super::dispatch_subagent_view_key_with(&mut model, &press(KeyCode::Char('z')), None),
             "an unclassified key is swallowed while the view is open"
         );
         assert!(
@@ -14316,10 +14444,44 @@ mod tests {
             "typing never reaches the editor"
         );
         assert!(
-            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Esc)),
+            super::dispatch_subagent_view_key_with(&mut model, &press(KeyCode::Esc), None),
             "Esc is consumed"
         );
         assert!(model.subagent_view.is_none(), "Esc closed the view");
+    }
+
+    #[test]
+    fn test_subagent_view_stop_key_is_never_silent() {
+        // 2026-10-20: the `x` stop key must never be a silent no-op. With no
+        // runner wired it reports the unavailable face on the timeline, and
+        // the modal still consumes the key (it never reaches the editor).
+        let mut model = shadow_tui::render::Model::new();
+        model.subagent_view = Some(shadow_tui::render::SubagentViewPanel {
+            rows: vec![shadow_tui::render::SubagentViewRow {
+                subagent_id: "s".to_owned(),
+                label: "w".to_owned(),
+            }],
+            selected: 0,
+            scroll: 0,
+            follow: false,
+            wrapped_rows_memo: None,
+            stop_state: shadow_tui::render::StopRequestState::Idle,
+        });
+        let press = crossterm::event::Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+        ));
+        let blocks_before = model.blocks.len();
+        assert!(
+            super::dispatch_subagent_view_key_with(&mut model, &press, None),
+            "the stop key belongs to the view"
+        );
+        assert!(
+            model.blocks.len() > blocks_before,
+            "the stop key is never a silent no-op: it warns on the timeline"
+        );
+        assert!(model.prompt.is_empty(), "the key never reaches the editor");
     }
 
     #[test]
@@ -15088,6 +15250,7 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let mut saw_lag = false;
                 let mut saw_notice = false;
+                let mut lagged_total: u64 = 0;
                 loop {
                     match rx.recv().await {
                         Ok(event) => {
@@ -15100,9 +15263,11 @@ mod tests {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             saw_lag = true;
-                            // The production arm's behavior: one warn notice
-                            // per lag, the loop keeps consuming.
-                            model.warn_notice(format!("live view lagged: {n} events"));
+                            // The production arm's behavior (2026-10-20): every
+                            // lag accumulates into ONE notice that updates in
+                            // place, so a burst cannot fill the timeline.
+                            lagged_total = lagged_total.saturating_add(n);
+                            model.note_live_view_lag(lagged_total);
                             saw_notice = true;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -15124,6 +15289,14 @@ mod tests {
         assert!(
             rendered.contains("live view lagged"),
             "the warn notice landed in the timeline"
+        );
+        // Coalescing (2026-10-20): a burst of lags must produce ONE row, not
+        // one per dropped window — the pre-fix form appended a fresh notice
+        // each time and the 200-block budget then evicted the task cards.
+        assert_eq!(
+            rendered.matches("live view lagged").count(),
+            1,
+            "lag notices coalesce into a single row: {rendered}"
         );
     }
 
@@ -15196,8 +15369,8 @@ mod tests {
         // window — the outer Lagged/Closed arms are inside the guard only
         // when the window is the whole arm.
         assert!(
-            body.contains("live view lagged"),
-            "the outer lag arm keeps the 175 warn notice"
+            body.contains("note_live_view_lag"),
+            "the outer lag arm keeps the 175 warn notice (coalesced 2026-10-20)"
         );
         assert!(
             body.contains("The bus sender lives in the agent loop"),
@@ -19974,9 +20147,17 @@ mod tests {
             body.contains("TryRecvError::Lagged(n)"),
             "the drain loop has a Lagged arm"
         );
+        // The 175 warn notice is now COALESCED (2026-10-20): the arm feeds
+        // the cumulative count, and the render layer owns the one visible
+        // row. The invariant is that the drop still surfaces — not that the
+        // literal string lives in this file.
         assert!(
-            body.contains("live view lagged"),
-            "the lag surfaces the 175 warn notice"
+            body.contains("note_live_view_lag"),
+            "the lag surfaces the 175 warn notice (coalesced)"
+        );
+        assert!(
+            body.contains("lagged_total"),
+            "the arm accumulates the dropped count for the single notice"
         );
         // The outer recv arm keeps the original Lagged handler too.
         assert!(
@@ -22825,7 +23006,12 @@ mod tests {
             &["commit", "--allow-empty", "-q", "-m", "fixture"],
         ];
         for args in steps {
+            // `-c commit.gpgsign=false`: some hosts (and CI images) force
+            // commit signing globally via /etc/gitconfig, which makes an
+            // isolated fixture commit fail for reasons unrelated to the
+            // footer logic under test.
             let step = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .current_dir(&target)
                 .output()

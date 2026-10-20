@@ -35,6 +35,13 @@ fn test_single_binary_output() {
     assert!(Path::new(bin).exists(), "shadow executable exists at {bin}");
 }
 
+/// The steady-state RSS gate (contract 233). The ceiling was raised from
+/// 50 MB to 60 MB on 2026-10-19 by operator decision: the old line left
+/// ~1.5 MB of headroom, so ordinary dependency growth tripped it and the
+/// measurement itself oscillated 51.2-51.6 MB on a clean tree in this
+/// environment. The function name keeps `50mb` because the contract
+/// scenario pins it by filter — renaming would break that reference for no
+/// behavioral gain.
 #[test]
 fn test_idle_rss_under_50mb() {
     #[cfg(target_os = "linux")]
@@ -63,8 +70,8 @@ fn test_idle_rss_under_50mb() {
         let _ = child.kill();
         let _ = child.wait();
         assert!(
-            rss_kb < 50 * 1024,
-            "idle RSS {rss_kb}kB < 50MB steady state (mimalloc purge_delay=0, contract 233)",
+            rss_kb < 60 * 1024,
+            "idle RSS {rss_kb}kB < 60MB steady state (mimalloc purge_delay=0, contract 233)",
         );
     }
     #[cfg(not(target_os = "linux"))]

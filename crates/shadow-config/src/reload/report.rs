@@ -214,6 +214,12 @@ fn requires_restart(key: &str) -> bool {
     shadow_protocol::is_provider_credential_key(key)
         || key == "sandbox"
         || key.starts_with("sandbox.")
+        // Contract 234: the proxy decision is installed once at assembly into
+        // the process-wide plan and baked into every HTTP client; swapping it
+        // mid-session would leave the in-flight connection pool on the old
+        // route. A restart is the honest scope.
+        || key == "proxy"
+        || key.starts_with("proxy.")
 }
 
 /// The entry content fingerprint: the `shadow_protocol::fnv1a` single source
@@ -401,6 +407,18 @@ mod tests {
             let key = format!("provider.deepseek.{suffix}");
             assert_eq!(
                 classify_scope(ReloadKind::Settings, &key),
+                ReloadScope::Restart,
+                "{key} requires a restart"
+            );
+        }
+    }
+
+    #[test]
+    fn test_proxy_change_requires_restart() {
+        // Contract 234: the proxy plan is baked into the assembled clients.
+        for key in ["proxy", "proxy.url", "proxy.no_proxy"] {
+            assert_eq!(
+                classify_scope(ReloadKind::Settings, key),
                 ReloadScope::Restart,
                 "{key} requires a restart"
             );

@@ -143,6 +143,11 @@ type: {{user, feedback, project, reference}}
 {{memory content — for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}
 ```
 
+The `type` field is a CLOSED vocabulary: exactly one of `user`, `feedback`,
+`project`, `reference`. Never invent a category such as `finding`, `note`,
+`insight`, or `todo` — a file carrying any other word is kept on disk but NOT
+indexed, so recall cannot see it.
+
 The `name` field is a machine coordinate, not a title. It MUST:
 
 - use only lowercase ASCII letters, digits, `-` and `_` — no spaces, no

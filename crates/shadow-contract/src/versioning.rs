@@ -324,6 +324,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "sdk: signature change only — embedders pass the resolved collapse settings (or defaults); no data migration",
     )
     .expect("shipped sdk v5 migration registers");
+    // The v5→v6 SDK surface extension (2026-10-19): `AgentHarness::agent_mut`
+    // hands a host the mutable loop handle it needs to inject a harness fact
+    // at a turn boundary (a finished detached delegation). Additive
+    // control-plane accessor only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 6,
+            surface: Surface::Sdk,
+            description: "AgentHarness::agent_mut exposes the mutable loop handle so a host can inject a harness fact (a delivered background delegation) at a turn boundary".to_owned(),
+        },
+        "sdk: additive accessor only — no data migration",
+    )
+    .expect("shipped sdk v6 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

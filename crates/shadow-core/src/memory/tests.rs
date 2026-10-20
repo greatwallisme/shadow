@@ -1621,6 +1621,39 @@ fn test_dream_prompt_references_index_caps() {
 }
 
 #[test]
+fn test_prompts_name_closed_memory_type_vocabulary() {
+    // The `finding` regression: the reflection/extraction writers were told
+    // to follow "the type conventions" while no model-visible surface ever
+    // enumerated the four legal values, so a writer invented a category and
+    // the settle refused the file as unparsable. Every writer-facing prompt
+    // must spell the closed vocabulary out, and the main agent's literacy
+    // section (which the dream fork inherits as its system prompt) must too.
+    for (label, prompt) in [
+        ("dream", DREAM_PROMPT_TEMPLATE),
+        ("extract", EXTRACT_PROMPT_TEMPLATE),
+    ] {
+        assert!(
+            prompt.contains("CLOSED vocabulary"),
+            "{label} prompt names the vocabulary as closed"
+        );
+        for kind in ["`user`", "`feedback`", "`project`", "`reference`"] {
+            assert!(prompt.contains(kind), "{label} prompt enumerates {kind}");
+        }
+    }
+    let literacy = crate::prompt::texts::MEMORY_LITERACY_SECTION;
+    assert!(
+        literacy.contains("closed vocabulary"),
+        "the main-agent section names the vocabulary as closed"
+    );
+    for kind in ["`user`", "`feedback`", "`project`", "`reference`"] {
+        assert!(
+            literacy.contains(kind),
+            "the main-agent section enumerates {kind}"
+        );
+    }
+}
+
+#[test]
 fn test_dream_agent_registry_bash_readonly_surface() {
     // The dream child's table (the 2026-10-16 wire-parity revision): the
     // FULL parent table rides the child's wire request so the provider cache
@@ -2600,6 +2633,7 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         context_window: Some(200_000),
         max_output_tokens: Some(1_024),
         turn_timeout: Some(std::time::Duration::from_secs(3)),
+        stream_max_retries: None,
     };
     let recaller = MemoryRecaller::new(
         store,

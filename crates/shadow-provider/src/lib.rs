@@ -21,6 +21,7 @@ pub mod deepseek;
 pub mod error;
 pub mod openai;
 pub mod provider;
+pub mod proxy;
 pub mod reduce;
 pub mod sse_frame;
 

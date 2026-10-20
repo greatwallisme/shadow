@@ -1181,8 +1181,47 @@ impl AgentLoop {
             // execution segment, and the next request would send tool calls
             // with no matching tool results (provider 400, permanent — contract
             // 044).
+            // A round-terminating call is the harness-side completion
+            // condition (2026-10-20): a delegation whose reporting tool
+            // SUCCEEDED has delivered its product, so the loop ends here
+            // instead of re-entering the provider. This is the shadow
+            // equivalent of Claude Code's `ReportFindings` being the
+            // finder's terminal tool call — a state the executor can check,
+            // not the model's own judgement that it has searched enough.
+            // Unarmed by default (`round_terminating_tools` is empty), so a
+            // normal loop keeps shadow-143's no-ceiling semantics.
+            let terminating = phase
+                .tool_calls
+                .iter()
+                .any(|call| self.terminates_round(&call.tool_name));
+            let delivered = phase
+                .tool_calls
+                .iter()
+                .filter(|call| self.terminates_round(&call.tool_name))
+                .map(|call| call.call_id.clone())
+                .collect::<Vec<_>>();
+            let before_tool_results = events
+                .iter()
+                .filter(|event| matches!(&event.kind, EventKind::ToolResult { .. }))
+                .count();
             self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
+            if terminating
+                && events
+                    .iter()
+                    .skip(before_tool_results)
+                    .any(|event| match &event.kind {
+                        EventKind::ToolResult {
+                            call_id, ok: true, ..
+                        } => delivered.iter().any(|id| id == call_id),
+                        _ => false,
+                    })
+            {
+                // The deliverable status is carried by the tool result the
+                // parent reads back; the loop stops without an extra
+                // continuation message.
+                return Ok(());
+            }
             // The 224 injection gate arms here — tool results just joined
             // the message list (the CC snapshot point), not at the loop
             // head by iteration count (review F-4).

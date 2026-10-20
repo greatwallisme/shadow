@@ -511,6 +511,115 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     fn specs_snapshot(&self) -> Vec<crate::subagent::SubagentSpec> {
         Vec::new()
     }
+
+    /// Starts a delegation WITHOUT waiting for it, returning an opaque handle
+    /// (2026-10-19). The completion lands on [`Self::take_completions`]. A
+    /// runner that cannot run detached returns `None`, and the caller falls
+    /// back to the blocking [`Self::run`] path — so the background face is an
+    /// optimization, never a capability a runner can silently drop.
+    fn spawn_background(
+        &self,
+        _parent_call_id: Option<&str>,
+        _prompt: &str,
+    ) -> Option<BackgroundSpawn> {
+        None
+    }
+
+    /// Takes every delegation that finished since the last call (2026-10-19).
+    /// The host drains this at its own boundaries (idle wake / turn head) and
+    /// turns each result into a parent-visible message. Default empty.
+    fn take_completions(&self) -> Vec<DelegationCompletion> {
+        Vec::new()
+    }
+
+    /// The wake source for background completions (2026-10-19). A host arms
+    /// one select arm on it so a finished delegation starts a turn instead of
+    /// waiting for the operator's next keystroke. Default `None` — runners
+    /// with no host wiring (test doubles, bare runtimes) never wake anyone.
+    fn completion_notify_internal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
+    /// How many detached delegations are still running (2026-10-19). A
+    /// turn-driven host that must deliver every result before exiting (run)
+    /// uses this to decide whether another turn is owed. Default 0.
+    fn pending_background(&self) -> usize {
+        0
+    }
+
+    /// Stops ONE delegation by id (2026-10-20), leaving the parent turn
+    /// running. Returns whether a live delegation carried that id — `false`
+    /// means it already finished, and the caller reports that instead of
+    /// pretending a stop landed.
+    ///
+    /// Default `false`: runners with no stop table (test doubles, bare
+    /// embedders) can only be interrupted wholesale, and saying so is
+    /// honest. The production runtime implements it over the per-spawn flag
+    /// table.
+    fn stop_subagent(&self, _subagent_id: &str) -> bool {
+        false
+    }
+
+    /// The delegation ids this runner can currently stop (2026-10-20). The
+    /// empty default keeps "nothing to stop" distinguishable from "not a
+    /// capability", which the operator faces report differently.
+    fn running_subagents(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The handle a background delegation returns to its caller (2026-10-19).
+///
+/// Deliberately opaque and copyable: the completion arrives through
+/// [`SubagentRunner::take_completions`], not through this handle, so the host
+/// needs no per-spawn bookkeeping of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundSpawn {
+    /// The child's id (the session-tree correlation key).
+    pub subagent_id: String,
+}
+
+/// One finished background delegation (2026-10-19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationCompletion {
+    /// The child's id — the same value its lifecycle records carry.
+    pub subagent_id: String,
+    /// The agent definition the child ran.
+    pub agent_name: String,
+    /// The `task` call that dispatched it, when the host stamped one.
+    pub parent_call_id: Option<String>,
+    /// The child's final text, or the failure message. A cancelled or failed
+    /// delegation carries the partial-progress digest in the same way the
+    /// blocking path does, so an interrupt never loses the work done.
+    pub outcome: Result<String, String>,
+}
+
+impl DelegationCompletion {
+    /// The parent-visible body for this completion: the agent, the child id
+    /// (the correlation key a reader can find in the session tree), the
+    /// dispatch call id and the product, wrapped in the reminder envelope so
+    /// it is read as a harness fact rather than as the operator speaking.
+    ///
+    /// Single-sourced HERE (2026-10-19) because every entry point that
+    /// delivers a detached result must produce the same bytes: the
+    /// interactive face submits it as the next turn, and the turn-driven
+    /// faces (run / rpc / serve) inject it at their next turn boundary.
+    #[must_use]
+    pub fn reminder_body(&self) -> String {
+        let (status, detail) = match &self.outcome {
+            Ok(text) => ("completed", text.as_str()),
+            Err(error) => ("failed", error.as_str()),
+        };
+        let cleaned = shadow_sanitize::sanitize_trusted_content(detail);
+        let call = self.parent_call_id.as_deref().unwrap_or("-");
+        format!(
+            "{}background delegation `{}` ({}, call {call}) {status}:\n{cleaned}{}",
+            shadow_instructions::REMINDER_OPEN,
+            self.agent_name,
+            self.subagent_id,
+            shadow_instructions::REMINDER_CLOSE,
+        )
+    }
 }
 
 /// The remote SSH target the `ssh` tool connects to (contract 121):
@@ -1463,6 +1572,23 @@ impl ToolContext {
 pub trait Tool: Send + Sync + std::fmt::Debug {
     /// The tool's static definition.
     fn definition(&self) -> &ToolDefinition;
+
+    /// Whether calling this tool ENDS the caller's tool-round loop
+    /// (2026-10-20).
+    ///
+    /// This is the harness-side half of a checkable completion condition: a
+    /// delegation whose only stop condition is its own judgement that the
+    /// work is done has no terminal state, which is how two review finders
+    /// each ran 110+ model rounds over 53 minutes with 0.8 s of actual tool
+    /// time. A tool returning `true` gives the executor a state it can check
+    /// (the call happened) instead of prose it must interpret.
+    ///
+    /// Defaults to `false`, so the existing definitions are untouched; only
+    /// the reporting face opts in, and only a loop that armed
+    /// [`crate::agent::AgentLoop::with_round_terminating_tools`] honors it.
+    fn terminates_round(&self) -> bool {
+        false
+    }
 
     /// Executes the tool with parsed `args`.
     fn run<'a>(

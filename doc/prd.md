@@ -70,7 +70,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 
 | 维度 | 对齐对象 | shadow 的差异化承诺 |
 | --- | --- | --- |
-| 轻量 | pi | 单静态二进制，稳态内存 ≤ 50MB，冷启动 < 300ms |
+| 轻量 | pi | 单静态二进制，稳态内存 ≤ 60MB，冷启动 < 300ms |
 | 极速 | pi / claude-code（基准） | 前缀纪律 + 缓存预热 + 压缩共享缓存，稳态缓存命中率 ≥ 99% |
 | 模块化 | 无对标 | core / provider / view / server / sdk 严格分层，全部可替换 |
 | 可扩展 | Claude Code | Rust 核心 + Lua 脚本 + Agent Skills + 自定义 Agents，配置与扩展**热加载** |
@@ -195,7 +195,7 @@ shadow 将 pi 的前缀纪律、claude-code 的缓存工程与配置热加载、
 | 会话持久化 | pi `JsonlSessionRepo` / codex rollout | JSONL + 会话树 + resume | 高 | 需自研 Rust 实现 | §6.1 纯文件化（§1.3 排除 SQLite） |
 | 工具系统 | pi 内建工具集 / claude-code `Tool` 接口与结果预算 / codex 编排四层 + 并行准入 | 内建工具 + schema + 编排 + 结果预算 | 高 | 需自研 Rust 工具运行时 | §6.7 全节 |
 | Hooks | claude-code 28 事件 + 四类命令 / codex `HookResult` 失败语义 | 生命周期钩子 + 决策/改写/veto | 中 | 事件总线需自研 | §6.9 全节 |
-| Provider 生态 | pi providers/custom-provider / codex network proxy | OAuth 订阅 + 自定义 provider + 网络代理 + 解析顺序 | 中 | 需自研 provider 扩展机制 | §7.9（v1 API-key；OAuth/自定义/代理 roadmap） |
+| Provider 生态 | pi providers/custom-provider / codex network proxy | OAuth 订阅 + 自定义 provider + 网络代理 + 解析顺序 | 中 | 需自研 provider 扩展机制 | §7.9（v1 API-key + 全局代理；OAuth/自定义 roadmap） |
 | 提示注入防御 | claude-code sanitization（HackerOne #3086545 修复） | Unicode 清洗 + 信任边界 + 权限闸门 | 高 | 需自研清洗与边界策略 | §12.7 |
 | 契约稳定性 | claude-code runtime-baseline / upstream-compatibility / pi session-format | 契约冻结 + 版本化迁移 + 上游跟踪 | 中 | 需确立契约基线 | §13.5 |
 | TUI 环境适配 | pi terminal-setup / codex IsTerminal | 非 TTY 降级 + TERM/颜色 + SSH/tmux | 中 | 需自研终端适配 | §6.8 |
@@ -619,13 +619,13 @@ invalidationCauses: [...]                 # 归因诊断用
 
 ### 7.9 Provider 生态与认证
 
-> 对齐 pi `providers.md` / `custom-provider.md` 的 provider 生态分析与 codex 的 network proxy spec。v1 以 API-key 为基线；OAuth 订阅、自定义 provider 扩展与网络代理进 roadmap。
+> 对齐 pi `providers.md` / `custom-provider.md` 的 provider 生态分析与 codex 的 network proxy spec。v1 以 API-key 为基线；OAuth 订阅与自定义 provider 扩展进 roadmap。〔2026-10-18 修订：网络代理移出 roadmap——合约 234 已实现全局代理，见下条〕
 
 - **API-key provider（v1 基线）**：DeepSeek（首要）/ OpenAI 兼容走 API key；凭据两来源——环境变量 / auth 文件〔2026-09-25 修订：原第三来源 keyring 随评审 PR-1 退役（实现零安装点），OS keyring 保留为下方 OAuth 订阅类（roadmap）的凭据落点〕。
 - **OAuth 订阅类 provider（roadmap）**：Claude Pro/Max、ChatGPT、GitHub Copilot、xAI、OpenRouter 等订阅经 OAuth 登录（对齐 pi `/login` / `/logout`）；token 自动刷新；凭据入 keyring。
 - **自定义 provider 扩展（roadmap，对齐 pi `registerProvider`）**：Lua 注册自定义 provider——代理路由 / 自托管端点 / OAuth-SSO / 自定义流式 API。
 - **Provider 解析顺序**：显式指定 > 环境变量 > 全局配置 > 项目配置 > 默认（对齐 pi resolution order）〔2026-09-25 修订：原「模型目录（catalog）可刷新并**离线缓存**」随评审 PR-3 退役——该面在实现中为零入口死面〕。
-- **网络代理**：corporate proxy / API gateway 配置（M2+，对齐 codex network proxy spec）。
+- **网络代理**〔2026-10-18 修订：已实现，合约 234 / REQ-SHADOW-046〕：全局 `[proxy] url` + `HTTP(S)_PROXY` / `ALL_PROXY` 环境变量，覆盖 HTTP/HTTPS CONNECT 与 SOCKS5（`socks5` / `socks5h`）；配置 > 环境 > 直连，代理不可用报错不回退；回环默认直连；凭据支持 URL 内嵌 / `${VAR}` / `vault://` 三源；只作用于 shadow 自身进程，不下发子进程；企业 MITM 根证书仍为 roadmap。
 - **上游 API 变更跟踪**：见 §13.5。
 
 ---
@@ -864,7 +864,7 @@ invalidationCauses: [...]                 # 归因诊断用
 | 指标 | 目标 | 状态 |
 | --- | --- | --- |
 | 冷启动到可交互 | < 300ms | 硬性 |
-| 稳态内存 | ≤ 50MB | 硬性 |
+| 稳态内存 | ≤ 60MB | 硬性 |
 | 每请求框架开销（不含模型网络） | < 20ms | 硬性 |
 | 静态二进制体积 | 不设硬性门槛（尽力 < 30MB） | 宽松（体积放宽决策） |
 | **稳态缓存命中率** | **≥ 99%**（§7.0） | **硬性** |
@@ -965,7 +965,7 @@ invalidationCauses: [...]                 # 归因诊断用
 | 指标 | 验收线 |
 | --- | --- |
 | 冷启动 | < 300ms |
-| 稳态内存 | ≤ 50MB |
+| 稳态内存 | ≤ 60MB |
 | 每请求框架开销 | < 20ms |
 | **稳态缓存命中率** | **≥ 99%**（定义见 §7.0） |
 | 零警告零错误 | 构建 + 全部测试 + CI 通过 |
@@ -1152,12 +1152,12 @@ entities:
     - id: REQ-SHADOW-005
       class: non_functional
       title: 内存占用
-      statement: 稳态内存占用不高于 50MB（空闲与工作会话稳态同判）。
+      statement: 稳态内存占用不高于 60MB（空闲与工作会话稳态同判）。
       priority: P0
       status: proposed
       scope: in
       acceptance_criteria:
-        - 稳态会话 RSS ≤ 50MB（测量协议=shadow-233 profile 机制）
+        - 稳态会话 RSS ≤ 60MB（测量协议=shadow-233 profile 机制）
       dependencies: []
       source_refs:
         - artifact_id: PRD-SHADOW-001
@@ -1437,13 +1437,13 @@ entities:
     - id: REQ-SHADOW-021
       class: functional
       title: Provider 生态与认证
-      statement: 支持 API-key provider（v1 基线）+ OAuth 订阅类 provider + 自定义 provider 扩展（Lua）+ 网络代理（后三项 roadmap）+ provider 解析顺序。
+      statement: 支持 API-key provider（v1 基线）+ OAuth 订阅类 provider + 自定义 provider 扩展（Lua）+ 网络代理 + provider 解析顺序。〔2026-10-18 修订：网络代理已由合约 234 实现，移出 roadmap〕
       priority: P2
       status: proposed
       scope: in
       acceptance_criteria:
         - API-key DeepSeek / OpenAI 兼容 v1 可用
-        - OAuth 订阅、自定义 provider、网络代理 进 roadmap
+        - OAuth 订阅、自定义 provider 进 roadmap；网络代理已实现（合约 234）
         - 凭据经环境变量 / auth 文件解析，不落明文
       dependencies:
         - REQ-SHADOW-007

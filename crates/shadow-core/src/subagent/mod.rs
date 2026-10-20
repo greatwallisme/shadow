@@ -71,6 +71,13 @@ pub enum SubagentError {
     /// call site.
     #[error("cancelled")]
     Cancelled,
+    /// One delegation was stopped by id — the operator's `x` in the live
+    /// view or the main agent's `TaskStop` tool (2026-10-20). Unlike
+    /// [`Self::Cancelled`], the PARENT turn keeps running: only this spawn
+    /// resolved to a terminal stop, and its records still travel through
+    /// the harvest path.
+    #[error("stopped")]
+    Stopped,
     /// A regular failure whose produced record set must still reach the
     /// session sink: the `records` travel WITH the error so the `task`-tool
     /// adapter can flush them before mapping the failure to the parent's
@@ -146,6 +153,14 @@ pub const DEFAULT_MAX_DEPTH: u32 = shadow_config::DEFAULT_MAX_DEPTH;
 /// Single source: derived from the config crate's documented default, the
 /// same shape [`crate::tools::DEFAULT_EXEC_TIMEOUT`] rides.
 pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_CONCURRENCY;
+
+/// How long an interrupted delegation may run after the cancel flip so its
+/// child loop can harvest the current turn's records (contract 187 revision,
+/// 2026-10-19). The loop races the same flag per chunk, so this normally
+/// returns in milliseconds; the bound exists so a wedged provider cannot
+/// delay the operator's interrupt. On expiry the record set is whatever the
+/// turn had already produced — never a hang.
+pub const CANCEL_HARVEST_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The admission budget is derived from the parent tool context's per-call
 /// timeout by shaving this grace off (review fix 188-F2, contract 208
@@ -231,11 +246,11 @@ impl PermissionGate for RestrictedGate {
 }
 
 /// The parent session's boundary parameters inherited by every child loop
-/// (shadow-148): resolved window, output ceiling and the opt-in whole-turn
-/// timeout travel as ONE set through ONE construction path. With the
-/// iteration cap deleted (shadow-143), a child missing any of them would be
-/// an unbounded loop with no compactor — exactly the vacuum the cap used to
-/// paper over.
+/// (shadow-148): resolved window, output ceiling, the opt-in whole-turn
+/// timeout and the mid-stream retry budget travel as ONE set through ONE
+/// construction path. With the iteration cap deleted (shadow-143), a child
+/// missing any of them would be an unbounded loop with no compactor —
+/// exactly the vacuum the cap used to paper over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildBoundary {
     /// Resolved session window (`None` keeps the capability default).
@@ -244,6 +259,13 @@ pub struct ChildBoundary {
     pub max_output_tokens: Option<u64>,
     /// Opt-in whole-turn wall clock.
     pub turn_timeout: Option<std::time::Duration>,
+    /// The mid-stream retry budget (contract 216) —
+    /// `provider.<active>.stream_max_retries` as the session resolved it.
+    /// `None` (a bare builder) keeps the loop's built-in
+    /// [`turn::STREAM_RETRY_BUDGET`]; a wired assembly always carries the
+    /// resolved value, so a child heals a stalled stream on the operator's
+    /// budget instead of the hard-coded default.
+    pub stream_max_retries: Option<u32>,
 }
 
 /// Runs nested subagent turns for the `task` tool (contract 026).
@@ -313,6 +335,14 @@ pub struct SubagentRuntime {
     /// dropped receiver simply turns later pushes into no-ops (the vec
     /// sink keeps everything).
     live_channel: std::sync::Mutex<tokio::sync::mpsc::Sender<Event>>,
+    /// The per-delegation stop table (2026-10-20): `subagent_id -> flag`.
+    /// The runtime's single cancel flag (contract 188) aborts the WHOLE
+    /// turn; this one targets ONE child, which is what an operator watching
+    /// the live view or a main agent reviewing its own fan-out needs. A child
+    /// publishes its entry at admission and removes it on every exit path
+    /// (the guard below owns the removal), so a stale id can never resolve
+    /// to a flag that a later spawn reused.
+    stops: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl SubagentRuntime {
@@ -340,6 +370,73 @@ impl SubagentRuntime {
             live_channel: std::sync::Mutex::new(
                 tokio::sync::mpsc::channel(LIVE_CHANNEL_CAPACITY).0,
             ),
+            stops: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Requests a stop for ONE delegation by id (2026-10-20). Returns
+    /// whether a live delegation carried that id: `false` means the child
+    /// already finished (or never existed), and the caller reports that
+    /// rather than pretending a stop landed.
+    ///
+    /// The flag is separate from the loop's own cancel plane on purpose
+    /// (contract 188 keeps that one meaning "the whole turn is over"): a
+    /// stopped delegation ends as [`SubagentError::Stopped`] while the
+    /// parent keeps running.
+    pub fn stop_subagent(&self, subagent_id: &str) -> bool {
+        let Ok(stops) = self.stops.lock() else {
+            return false;
+        };
+        let Some(flag) = stops.get(subagent_id) else {
+            return false;
+        };
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// The live delegation ids this runtime currently runs (2026-10-20):
+    /// the operator-facing listing behind `TaskStop`'s "what can I stop"
+    /// answer and the live view's stop key.
+    #[must_use]
+    pub fn running_subagents(&self) -> Vec<String> {
+        self.stops
+            .lock()
+            .map(|stops| stops.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Registers one delegation's stop flag (2026-10-20) and returns the
+    /// flag the drive loop polls. Paired with [`StopGuard`].
+    fn publish_stop(&self, subagent_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut stops) = self.stops.lock() {
+            stops.insert(subagent_id.to_owned(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    /// Publishes one delegation's stop entry and returns it with the guard
+    /// that retires it (2026-10-20). Published BEFORE the start record so an
+    /// operator (or the main agent's `TaskStop`) can address the child from
+    /// the moment it exists in the session tree; the guard removes it on
+    /// EVERY exit — success, failure, panic, cancellation — so a finished id
+    /// never resolves to a flag.
+    fn arm_stop<'a>(
+        &'a self,
+        subagent_id: &str,
+    ) -> (Arc<std::sync::atomic::AtomicBool>, StopGuard<'a>) {
+        let flag = self.publish_stop(subagent_id);
+        let guard = StopGuard {
+            runtime: self,
+            subagent_id: subagent_id.to_owned(),
+        };
+        (flag, guard)
+    }
+
+    /// Removes one delegation's stop entry (2026-10-20).
+    fn retire_stop(&self, subagent_id: &str) {
+        if let Ok(mut stops) = self.stops.lock() {
+            stops.remove(subagent_id);
         }
     }
 
@@ -901,6 +998,8 @@ impl SubagentRuntime {
             depth,
             parent_call_id: parent_call_id.map(str::to_owned),
         });
+        // The per-delegation stop entry (2026-10-20): see `publish_stop`.
+        let (stop_flag, _stop_guard) = self.arm_stop(&subagent_id);
         let mut events = vec![Event {
             seq: 1,
             ts: now,
@@ -952,24 +1051,105 @@ impl SubagentRuntime {
         let result = {
             let cancel_flag = self.cancel_flag();
             let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
-            let child = std::panic::AssertUnwindSafe(self.run_child(
+            // The per-delegation stop (2026-10-20): a second poller over THIS
+            // child's own flag. The two stay separate arms so the failure
+            // names which one fired — "stopped" tells the parent one
+            // delegation ended while it keeps running, "cancelled" means the
+            // whole turn is over.
+            let stopped = crate::tools::cancel_poller(Some(&stop_flag));
+            // The child loop's producer-side mirror is filled BEFORE `events`
+            // (the current turn's records only reach `events` when `run_turn`
+            // returns). An interrupt therefore loses the in-flight turn unless
+            // it harvests this handle — see the cancel arm below.
+            let mut child_mirror: Option<Arc<std::sync::RwLock<Vec<Event>>>> = None;
+            let mut child = Box::pin(self.run_child(
                 spec,
                 prompt,
                 depth,
                 composed_prefix,
                 origin.as_ref(),
                 &mut events,
+                &mut child_mirror,
                 boundary,
             ));
-            tokio::select! {
-                outcome = futures::FutureExt::catch_unwind(child) => match outcome {
+            // Which exit the select took: a completed child needs no harvest
+            // (its records are already in `events`), while either interrupt
+            // drains the mirror the in-flight turn left behind.
+            let exit = tokio::select! {
+                outcome = futures::FutureExt::catch_unwind(
+                    std::panic::AssertUnwindSafe(child.as_mut()),
+                ) => Exit::Done(match outcome {
                     Ok(inner) => inner,
                     Err(payload) => Err(SubagentError::Failed(panic_payload_text(&*payload))),
-                },
-                () = cancelled => Err(SubagentError::Cancelled),
+                }),
+                () = cancelled => Exit::Interrupted(SubagentError::Cancelled),
+                () = stopped => Exit::Interrupted(SubagentError::Stopped),
+            };
+            // The interrupt-harvest tail (2026-10-19, extended to the
+            // per-delegation stop 2026-10-20): give the child loop a bounded
+            // window to observe the flag, then drain the mirror either way.
+            // The child races the same flags per chunk, so it normally
+            // returns well within [`CANCEL_HARVEST_GRACE`] and `events`
+            // carries this turn's records; dropping the future without this
+            // discarded every record the CURRENT turn had already produced —
+            // the production shape was 287 executed tool calls and a
+            // one-word tool result. If the grace expires (a wedged provider),
+            // the producer-side mirror taken at admission still holds them.
+            match exit {
+                Exit::Done(inner) => {
+                    // Release the future's borrows of `events` / `origin`
+                    // before the completion tail consumes them.
+                    drop(child);
+                    inner
+                }
+                Exit::Interrupted(failure) => {
+                    let _ = tokio::time::timeout(CANCEL_HARVEST_GRACE, &mut child).await;
+                    drop(child);
+                    self.harvest_mirror(child_mirror.take(), origin.as_ref(), &mut events);
+                    Err(failure)
+                }
             }
         };
         self.finish_gated(subagent_id, origin, now, events, result)
+    }
+
+    /// Drains an interrupted child's producer-side mirror into the delegation
+    /// records (contract 187 revision, 2026-10-19). The mirror holds the turn
+    /// that was still in flight — the one face `run_turn` never returned — so
+    /// a cancelled delegation can still show what it ran and last said.
+    /// Records already in `events` are de-duplicated through the shared
+    /// record-identity key, so a child that DID return before the grace
+    /// expired never double-counts its tail.
+    fn harvest_mirror(
+        &self,
+        mirror: Option<Arc<std::sync::RwLock<Vec<Event>>>>,
+        origin: Option<&EventOrigin>,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(mirror) = mirror else {
+            return;
+        };
+        let Ok(mut turn) = mirror.try_write() else {
+            return;
+        };
+        let drained: Vec<Event> = std::mem::take(&mut *turn);
+        drop(turn);
+        let known: std::collections::HashSet<u64> = events
+            .iter()
+            .filter_map(shadow_protocol::subagent_record_key)
+            .collect();
+        let mut tail: Vec<Event> = drained
+            .into_iter()
+            .filter(|event| {
+                shadow_protocol::subagent_record_key(event).is_none_or(|key| !known.contains(&key))
+            })
+            .collect();
+        Self::attribute_tail(&mut tail, origin);
+        Self::renumber_tail(&mut tail, events);
+        for event in &tail {
+            self.live_send(event.clone());
+        }
+        events.extend(tail);
     }
 
     /// The completion tail of [`Self::run_gated`]: usage rollup, the stop
@@ -1007,6 +1187,19 @@ impl SubagentRuntime {
                 };
                 self.live_send(error_event.clone());
                 events.push(error_event);
+                // Contract 187 revision (2026-10-19): a delegation that is
+                // cancelled or fails still hands the parent a bounded
+                // account of what it HAD done — rounds, executed tool calls
+                // and the last streamed text. Without this the parent only
+                // saw `cancelled` and every conclusion reached before the
+                // interrupt was unreachable without re-reading the child log
+                // by hand. The record set still travels separately through
+                // `FailedWithRecords`; this digest only makes the failure
+                // actionable from the tool result alone.
+                let message = match partial_progress_digest(&events) {
+                    Some(digest) => format!("{message} ({digest})"),
+                    None => message,
+                };
                 (false, String::new(), Some((error, message)))
             }
         };
@@ -1043,16 +1236,16 @@ impl SubagentRuntime {
         };
         self.live_send(stop_event.clone());
         events.push(stop_event);
-        if ok {
-            return Ok((events, final_text));
+        // One arm per outcome: the failure carries the digest-enriched
+        // message (the bare `Display` text drops the partial-progress
+        // account added above), and there is no unreachable branch to keep.
+        match error_kind {
+            None => Ok((events, final_text)),
+            Some((_error, message)) => Err(SubagentError::FailedWithRecords {
+                records: events,
+                error: message,
+            }),
         }
-        let Some((error, _message)) = error_kind else {
-            unreachable!("the failure arm only runs when result is Err");
-        };
-        Err(SubagentError::FailedWithRecords {
-            records: events,
-            error: error.to_string(),
-        })
     }
 
     /// The never-ran delegation's record set (review fix 188-F3, review
@@ -1284,6 +1477,15 @@ impl SubagentRuntime {
         // streams on (contract 027 revision 2026-09-29): clone before `new`
         // consumes the handle.
         let summary_provider = Arc::clone(&provider);
+        let terminating: Vec<String> = registry
+            .names()
+            .into_iter()
+            .filter(|name| {
+                registry
+                    .get(name)
+                    .is_some_and(|tool| tool.terminates_round())
+            })
+            .collect();
         let mut child = AgentLoop::new(provider, registry, context);
         if let Some(clock) = clock {
             child = child.with_clock(clock);
@@ -1305,6 +1507,26 @@ impl SubagentRuntime {
         }
         if let Some(turn_timeout) = boundary.turn_timeout {
             child = child.with_turn_timeout(turn_timeout);
+        }
+        // The mid-stream retry budget rides the SAME boundary set
+        // (contract 216): the session resolved `provider.<active>.stream_max_retries`
+        // once, and every child loop — task delegations and the memory-side
+        // children alike — re-sends a stalled stream on that budget instead
+        // of the loop's built-in default. `None` keeps the default (a bare
+        // builder with no session limits resolved).
+        if let Some(stream_max_retries) = boundary.stream_max_retries {
+            child = child.with_stream_retry_budget(stream_max_retries);
+        }
+        // Round-terminating tools (2026-10-20): any tool in the CHILD's
+        // registry that declares itself terminal ends the child's tool-round
+        // loop once it reports success. The only such tool today is
+        // `report_findings`, which is how a delegated reviewer delivers a
+        // report and stops — the shadow equivalent of Claude Code's
+        // `ReportFindings` closing a finder's run. Read from the registry
+        // rather than a literal list so a tool's own declaration stays the
+        // single source.
+        if !terminating.is_empty() {
+            child = child.with_round_terminating_tools(terminating);
         }
         child
     }
@@ -1347,11 +1569,17 @@ impl SubagentRuntime {
         composed_prefix: String,
         origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
+        child_mirror: &mut Option<Arc<std::sync::RwLock<Vec<Event>>>>,
         boundary: &ChildBoundary,
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
         let child_context = Arc::new(self.child_context_for(spec, depth));
         let mut child = self.build_child_loop_with(child_registry, child_context, boundary);
+        // Publish the child's producer-side mirror BEFORE any turn runs: the
+        // cancelling side needs a handle to the in-flight turn's records,
+        // which `run_turn` only returns on completion (contract 187
+        // revision, 2026-10-19).
+        *child_mirror = Some(child.events_mirror());
         // The composed prefix IS the child's system prompt (review fix
         // 187-F11): the identity layer rides the baseline composition the
         // parent's prompt uses, so the child's first-round bytes are the
@@ -1741,6 +1969,31 @@ impl SubagentRuntime {
     }
 }
 
+/// Removes one delegation's stop entry when the drive loop leaves, whatever
+/// path it takes (2026-10-20). A drop guard rather than a trailing call: the
+/// drive function has several early returns (admission failure, composition
+/// rejection, cancellation, child error) and a manual removal would have to
+/// be repeated at each, where a missed one leaves an id that reports as
+/// still stoppable.
+struct StopGuard<'a> {
+    runtime: &'a SubagentRuntime,
+    subagent_id: String,
+}
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.retire_stop(&self.subagent_id);
+    }
+}
+
+/// How an admitted child's drive loop ended (2026-10-20): a completed child
+/// needs no mirror harvest (its records are already in the produced vec),
+/// while either interrupt drains what the in-flight turn left behind.
+enum Exit {
+    Done(Result<String, SubagentError>),
+    Interrupted(SubagentError),
+}
+
 /// The single 1000-token result budget shared by every surface a subagent
 /// result reaches in the parent: event payloads of all kinds (text deltas,
 /// tool arguments, tool results, error messages) and the injected final
@@ -1874,6 +2127,22 @@ impl TailBudgets {
 pub struct TaskRunner {
     runtime: Arc<SubagentRuntime>,
     events: Arc<std::sync::Mutex<Vec<Event>>>,
+    /// Delegations started in the background that have finished and not yet
+    /// been drained by the host (2026-10-19). The queue is what makes a
+    /// detached spawn observable: the `task` tool returns a handle, and the
+    /// result arrives here instead of on the tool result. `Arc` so a bare
+    /// runtime can hand the same queue to every depth wrapper.
+    completions: Arc<std::sync::Mutex<Vec<crate::tools::DelegationCompletion>>>,
+    /// How many detached children are still running (2026-10-19). A
+    /// turn-driven host (run) uses this to decide whether it must drive
+    /// another turn before exiting: a completion queue alone cannot tell
+    /// "nothing finished yet" from "everything finished".
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The idle-wake source for background completions (2026-10-19): the host
+    /// arms one arm on this notify, so a finished delegation starts a turn
+    /// instead of waiting for the operator's next keystroke. `None` for bare
+    /// runtimes (no host to wake).
+    completion_notify: Option<Arc<tokio::sync::Notify>>,
     /// The nesting depth THIS runner's spawns run at (contract 187): the
     /// root runner spawns at depth 1; a depth-2 child's `task` tool gets a
     /// runner spawned via [`TaskRunner::at_depth`] so a grandchild's origin
@@ -1914,8 +2183,21 @@ impl TaskRunner {
         Self {
             runtime,
             events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            completions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            completion_notify: None,
             depth,
         }
+    }
+
+    /// Arms the idle-wake source a host uses to turn a finished background
+    /// delegation into a turn (2026-10-19). Without it the completion still
+    /// lands in the queue and is drained at the host's next boundary; with it
+    /// the host is woken immediately.
+    #[must_use]
+    pub fn with_completion_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.completion_notify = Some(notify);
+        self
     }
 
     /// Drains the lifecycle events produced by completed spawns.
@@ -1998,6 +2280,128 @@ impl SubagentRunner for TaskRunner {
         self.runtime.spec_pairs_impl()
     }
 
+    /// Starts a delegation that outlives the tool call (2026-10-19). The
+    /// child runs on the tokio runtime; its result lands on the completion
+    /// queue and wakes the host. Nothing about the child changes — the same
+    /// runtime, boundary, cancel flag and record harvest as the blocking
+    /// path — only WHO awaits it.
+    ///
+    /// Depth wrappers never detach (2026-10-19 review fix): a child's `task`
+    /// tool runs on a runner built by [`TaskRunner::at_depth`], whose queue
+    /// and wake source have no consumer — a detached grandchild would report
+    /// into a vec nobody drains, which is the orphan face this whole entry
+    /// point exists to remove. Returning `None` makes the tool fall back to
+    /// its blocking path, so the grandchild's result still reaches the child.
+    fn spawn_background(
+        &self,
+        parent_call_id: Option<&str>,
+        prompt: &str,
+    ) -> Option<crate::tools::BackgroundSpawn> {
+        if self.depth != 1 {
+            return None;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let events = Arc::clone(&self.events);
+        let completions = Arc::clone(&self.completions);
+        let notify = self.completion_notify.clone();
+        let depth = self.depth;
+        let pending = Arc::clone(&self.pending);
+        let parent_call_id = parent_call_id.map(str::to_owned);
+        let prompt = prompt.to_owned();
+        // The child id is minted by the runtime, but the host needs a handle
+        // BEFORE the first poll; spawn a task and let it publish the id it
+        // actually got through the completion record instead. The returned
+        // handle therefore names the dispatch, not a guessed id.
+        let dispatch_id = uuid::Uuid::now_v7().to_string();
+        let returned_id = dispatch_id.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return None;
+        };
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        handle.spawn(async move {
+            let (name, payload) = split_task_payload(&runtime, &prompt);
+            // The REAL child id, read back from the runtime's own records
+            // (2026-10-19 review fix): the runtime mints the child identity
+            // inside `run_at_depth`, so no caller can know it before the
+            // spawn. The dispatch id above is only the tool call's handle;
+            // the completion must carry the identity the session tree and
+            // the child run log use, or the correlation key printed in the
+            // delivered body points at nothing.
+            let mut child_id = None;
+            let outcome = match runtime
+                .run_at_depth(&name, &payload, depth, parent_call_id.as_deref())
+                .await
+            {
+                Ok((produced, result)) => {
+                    child_id = spawn_record_id(&produced, &name);
+                    if let Ok(mut sink) = events.lock() {
+                        sink.extend(produced);
+                    }
+                    Ok(result)
+                }
+                Err(SubagentError::FailedWithRecords { records, error }) => {
+                    child_id = spawn_record_id(&records, &name);
+                    if let Ok(mut sink) = events.lock() {
+                        sink.extend(records);
+                    }
+                    Err(error)
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            if let Ok(mut queue) = completions.lock() {
+                queue.push(crate::tools::DelegationCompletion {
+                    // A spawn that failed before minting an identity (an
+                    // unknown agent name) has no real id to report; the
+                    // dispatch id is then the honest correlation key.
+                    subagent_id: child_id.unwrap_or(dispatch_id),
+                    agent_name: name,
+                    parent_call_id,
+                    outcome,
+                });
+            }
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(notify) = notify {
+                notify.notify_one();
+            }
+        });
+        Some(crate::tools::BackgroundSpawn {
+            subagent_id: returned_id,
+        })
+    }
+
+    /// Drains the finished background delegations (2026-10-19).
+    fn take_completions(&self) -> Vec<crate::tools::DelegationCompletion> {
+        let mut queue = self
+            .completions
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock");
+        std::mem::take(&mut *queue)
+    }
+
+    /// How many detached children are still running (2026-10-19).
+    fn pending_background(&self) -> usize {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stops one delegation by id (2026-10-20) — the main agent's `TaskStop`
+    /// tool. Depth wrappers delegate to the shared runtime, so a child can
+    /// stop its own grandchild; the ids live in ONE table keyed per spawn.
+    fn stop_subagent(&self, subagent_id: &str) -> bool {
+        self.runtime.stop_subagent(subagent_id)
+    }
+
+    /// The live delegation ids this runner can stop (2026-10-20).
+    fn running_subagents(&self) -> Vec<String> {
+        self.runtime.running_subagents()
+    }
+
+    /// The completion wake source (2026-10-19), re-read by hosts per idle
+    /// iteration.
+    fn completion_notify_internal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.completion_notify.clone()
+    }
+
     fn run(
         &self,
         parent_call_id: Option<&str>,
@@ -2011,33 +2415,14 @@ impl SubagentRunner for TaskRunner {
         let prompt = prompt.to_owned();
         Box::pin(async move {
             // The prompt is either a bare payload or a JSON OBJECT naming the
-            // agent; the default spec handles bare payloads. ONLY a JSON
-            // object is treated as a structured task request — a bare payload
-            // that happens to parse as a JSON scalar/array (`"hello"`, `42`,
-            // `["a"]`) must pass through verbatim, not be stripped of its
-            // quotes/brackets (contract 101).
-            let default_spec = runtime
-                .specs()
-                .first()
-                .map(|spec| spec.name.clone())
-                .unwrap_or_default();
-            let (name, payload) = match serde_json::from_str::<serde_json::Value>(&prompt) {
-                Ok(serde_json::Value::Object(map)) => {
-                    let agent = map
-                        .get("agent")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&default_spec);
-                    // A missing `prompt` falls back to the whole raw prompt
-                    // string (quotes and all), not a stripped form.
-                    let task = map
-                        .get("prompt")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&prompt);
-                    (agent.to_owned(), task.to_owned())
-                }
-                // Bare payload (not a JSON object): pass through unchanged.
-                _ => (default_spec, prompt.clone()),
-            };
+            // agent. The split is single-sourced with the detached face
+            // (`split_task_payload`), so the two cannot disagree about which
+            // agent a payload names. ONLY a JSON object is treated as a
+            // structured task request — a bare payload that happens to parse
+            // as a JSON scalar/array (`"hello"`, `42`, `["a"]`) must pass
+            // through verbatim, not be stripped of its quotes/brackets
+            // (contract 101).
+            let (name, payload) = split_task_payload(&runtime, &prompt);
             let (produced, result) = match runtime
                 .run_at_depth(&name, &payload, depth, parent_call_id.as_deref())
                 .await
@@ -2080,6 +2465,117 @@ impl SubagentRunner for TaskRunner {
     }
 }
 
+/// Splits a `task` payload into `(agent name, prompt)` (2026-10-19): the ONE
+/// place the JSON-envelope rule lives, shared by the blocking `run` and the
+/// detached `spawn_background` so the two faces cannot disagree about which
+/// agent a payload names.
+fn split_task_payload(runtime: &SubagentRuntime, prompt: &str) -> (String, String) {
+    let default_spec = runtime
+        .specs()
+        .first()
+        .map(|spec| spec.name.clone())
+        .unwrap_or_default();
+    match serde_json::from_str::<serde_json::Value>(prompt) {
+        Ok(serde_json::Value::Object(map)) => {
+            let agent = map
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&default_spec);
+            // A missing `prompt` falls back to the whole raw prompt string
+            // (quotes and all), not a stripped form.
+            let task = map
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(prompt);
+            (agent.to_owned(), task.to_owned())
+        }
+        // Bare payload (not a JSON object): pass through unchanged.
+        _ => (default_spec, prompt.to_owned()),
+    }
+}
+
+/// The child identity a spawn's records carry (2026-10-19 review fix).
+///
+/// The runtime mints the subagent id inside `run_at_depth`, so a detached
+/// spawn cannot know it when it hands the caller its handle. The records the
+/// spawn produced DO carry it: `SubagentStart` names it in the kind, and a
+/// spawn that failed before the start record still carries it on the origin.
+/// Returns `None` when the batch holds no child-attributed record at all (an
+/// unknown agent name never got past dispatch), leaving the caller's
+/// dispatch id as the honest fallback.
+///
+/// The `agent_name` filter matters for nesting: a batch can also hold a
+/// grandchild's records, and the completion belongs to THIS spawn.
+fn spawn_record_id(records: &[Event], agent_name: &str) -> Option<String> {
+    records
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::SubagentStart {
+                subagent_id,
+                agent_name: started,
+                ..
+            } if started == agent_name => Some(subagent_id.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            records.iter().find_map(|event| {
+                event
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.subagent_id.clone())
+            })
+        })
+}
+
+/// Drains every finished background delegation into the parent context
+/// (2026-10-19): one tail user message per completion, plus its
+/// `HookContextInjected` event appended to `events`.
+///
+/// This is the turn-driven faces' delivery point. `run` / `rpc` / `serve`
+/// have no idle loop to wake, so they call this at their own turn boundary:
+/// the completion joins the NEXT request's tail exactly like every other
+/// injection in this family (append-only, cache-prefix safe).
+///
+/// Returns the number of completions delivered, so a caller that must keep
+/// prompting (a headless one-shot with a pending child) can tell "nothing
+/// finished" from "something did".
+pub fn deliver_delegation_completions(
+    agent: &mut crate::agent::AgentLoop,
+    events: &mut Vec<Event>,
+) -> usize {
+    let completions = agent
+        .tool_context()
+        .subagent
+        .as_ref()
+        .map(|runner| runner.take_completions())
+        .unwrap_or_default();
+    let mut delivered = 0;
+    for completion in completions {
+        let body = completion.reminder_body();
+        // The tail message first, then its record: a failed inject would
+        // leave the event claiming a message the model never saw.
+        if agent.inject(&body).is_err() {
+            continue;
+        }
+        let seq = events.last().map_or(1, |event| event.seq + 1);
+        events.push(agent.parent_envelope(
+            seq,
+            EventKind::HookContextInjected {
+                hook: "delegation".to_owned(),
+                event: "subagent_stop".to_owned(),
+                content: body,
+            },
+        ));
+        // Counted only when the model actually received the body (2026-10-19
+        // review fix): the turn-driven hosts treat a non-zero return as
+        // "something landed, drive a follow-up turn", so counting a failed
+        // inject would spend a provider round on a message that is not in the
+        // conversation.
+        delivered += 1;
+    }
+    delivered
+}
+
 /// The single spawn-admission rule (review fix 187-F12): a WOULD-BE spawn
 /// at `depth` is admitted exactly when its depth stays within the ceiling.
 /// ONE function for every face that must agree — the depth-filtered
@@ -2115,6 +2611,75 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
         }
     }
     (hit, miss, completion, rounds)
+}
+
+/// The bounded "what did it get done before it died" account attached to a
+/// failed or cancelled delegation's error text (contract 187 revision,
+/// 2026-10-19).
+///
+/// `None` when the child produced nothing observable (a spawn rejected
+/// before its loop started), so a plain lifecycle failure keeps its exact
+/// historical text. Otherwise the digest names the executed tool calls, the
+/// dispatch rounds and the last streamed text — enough for the parent to
+/// decide whether to re-dispatch, narrow the task, or read the child log at
+/// `sessions/<parent>/subagents/<child>.jsonl` and resume from there.
+///
+/// Both counts are capped: the error line rides the parent's tool result and
+/// must stay a diagnostic, not a transcript.
+#[must_use]
+fn partial_progress_digest(events: &[Event]) -> Option<String> {
+    /// Tool names shown in the digest before collapsing the rest into `+N`.
+    const DIGEST_TOOL_NAMES: usize = 6;
+    /// Characters of trailing child text carried in the digest.
+    const DIGEST_TEXT_CHARS: usize = 240;
+
+    let mut tool_names: Vec<&str> = Vec::new();
+    let mut tool_calls = 0usize;
+    let mut last_text: Option<&str> = None;
+    for event in events {
+        match &event.kind {
+            EventKind::ToolCall { tool_name, .. } => {
+                tool_calls += 1;
+                if !tool_names.contains(&tool_name.as_str()) && tool_names.len() < DIGEST_TOOL_NAMES
+                {
+                    tool_names.push(tool_name.as_str());
+                }
+            }
+            EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    last_text = Some(text.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    let rounds = aggregate_usage(events).3;
+    if tool_calls == 0 && rounds == 0 && last_text.is_none() {
+        return None;
+    }
+    let mut digest = format!("rounds={rounds}, tool_calls={tool_calls}");
+    if !tool_names.is_empty() {
+        digest.push_str(", tools=");
+        digest.push_str(&tool_names.join(","));
+        if tool_calls > tool_names.len() {
+            use std::fmt::Write as _;
+            let _ = write!(digest, ",+{}", tool_calls - tool_names.len());
+        }
+    }
+    if let Some(text) = last_text {
+        let tail: String = {
+            let chars: Vec<char> = text.chars().collect();
+            let start = chars.len().saturating_sub(DIGEST_TEXT_CHARS);
+            chars[start..].iter().collect()
+        };
+        digest.push_str(", last_text=");
+        digest.push_str(&tail.replace('\n', " "));
+        if text.chars().count() > DIGEST_TEXT_CHARS {
+            digest.push_str(" [truncated]");
+        }
+    }
+    Some(digest)
 }
 
 /// A relay task's join handle that aborts the task when dropped (third-party
@@ -2338,7 +2903,11 @@ pub fn cli_runtime_tuned(
         .with_child_boundary(boundary)
         .with_max_depth(agents.max_depth)
         .with_subagent_concurrency(agents.subagent_concurrency);
-    TaskRunner::new(Arc::new(runtime))
+    // Detached delegations are a production capability: the host arms an
+    // idle wake on this notify so a finished child becomes a turn instead of
+    // waiting for the operator's next keystroke (2026-10-19). Bare runtimes
+    // (`TaskRunner::new` outside this funnel) stay wake-less on purpose.
+    TaskRunner::new(Arc::new(runtime)).with_completion_notify(Arc::new(tokio::sync::Notify::new()))
 }
 
 /// Builds a production AgentLoop for CLI and SDK embedders (contract 110):

@@ -116,6 +116,16 @@ pub const RPC_METHODS: &[RpcMethod] = &[
         face: RpcMethodFace::RpcOnly,
         arm: RpcImmediateArm::Answer,
     },
+    // One delegation's stop (2026-10-20): queued like the other state
+    // methods — it needs the agent's context to reach the runner, and it
+    // must not race the turn it is narrowing (the whole-turn `agent.cancel`
+    // keeps its lock-free immediate arm). `params.subagent_id` names the
+    // target; omitting it lists the running ids.
+    RpcMethod {
+        name: "agent.stop",
+        face: RpcMethodFace::Shared,
+        arm: RpcImmediateArm::None,
+    },
     RpcMethod {
         name: "mcp.servers",
         face: RpcMethodFace::RpcOnly,
@@ -615,7 +625,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), count, "no duplicate vocabulary names");
-        assert_eq!(count, 8, "the frozen v1 table has eight methods");
+        assert_eq!(count, 9, "the frozen v1 table has nine methods");
 
         // RpcOnly faces are exactly the protocol.md-annotated pair.
         for name in ["agent.answer", "mcp.servers"] {
@@ -628,6 +638,7 @@ mod tests {
             "agent.cancel",
             "agent.reset",
             "agent.compact",
+            "agent.stop",
         ] {
             assert_eq!(method_face(name), Some(RpcMethodFace::Shared), "{name}");
         }

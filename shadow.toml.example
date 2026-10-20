@@ -64,7 +64,8 @@ model = "deepseek-v4-flash"
 # max_retries = 3
 # 「流中段」重试：响应流已开始后被空闲看门狗掐断 / 传输中断 / 5xx 时的
 # 重连预算。每轮请求各自享有完整预算——上一轮用掉多少不影响下一轮；
-# 界面上 "reconnecting (attempt n/max)" 的 max 就是它。
+# 界面上 "reconnecting (attempt n/max)" 的 max 就是它。同一预算也传给
+# task 派生的子代理与记忆子代理（子代理不再回落到内置值 3）。
 # stream_max_retries = 3
 # ---- API 密钥怎么配 ----
 # 方式一（最省事）：什么都不写，直接设环境变量再启动：
@@ -128,6 +129,25 @@ default = "medium"
 # [todo]
 # reminder_enabled = true           # 回合末提醒未完成任务（默认开；false 关闭）
 
+
+# ---- 网络代理（安全键，只能放全局配置或 .shadow.local）----
+# 需要代理才能连模型或访问网页时配置。不写这里也没关系：设置了
+# HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量同样生效。
+# 选择规则：配置了 [proxy] url 就用它；否则用环境变量；两者都没有就直连。
+# 代理连不上会直接报错，不会悄悄改走直连（避免绕过公司出口策略）。
+# 本机回环（localhost / 127.0.0.1 / ::1）默认直连，不会被送进代理。
+# 协议：http:// https:// socks5:// socks5h://
+#   socks5  = 本地解析域名后再交给代理
+#   socks5h = 域名交给代理解析（Clash 的 7890 端口两种都支持）
+# 凭据三种写法：
+#   url = "http://user:pass@proxy.corp:8080"          直接写
+#   url = "http://${PROXY_USER}:${PROXY_PASS}@proxy:8080"   取环境变量
+#   url = "vault://user/proxy-url"                    存进 vault（整串引用）
+# 没有密码的代理直接写 "http://proxy.corp:8080" 即可。
+# 代理只影响 shadow 自己；bash / MCP / LSP / hooks 子进程不会继承。
+# [proxy]
+# url = "http://proxy.corp:8080"
+# no_proxy = "localhost,127.0.0.1,.corp"   # 可选；不写沿用 NO_PROXY 环境变量
 
 # ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
 # 注意：取消注释时必须连下面的段头 [permissions] 一起放开，

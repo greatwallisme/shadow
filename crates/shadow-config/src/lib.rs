@@ -247,6 +247,15 @@ impl Config {
         home.filter(|home| !home.as_os_str().is_empty())
     }
 
+    /// Reads one environment variable through the loader's injected source
+    /// (contract 234): the proxy resolution consults `HTTP(S)_PROXY` through
+    /// the same view the config layers saw, so a test or embedder that
+    /// injects an environment cannot end up with two different worlds.
+    #[must_use]
+    pub fn env_value(&self, name: &str) -> Option<String> {
+        self.env.get(name)
+    }
+
     /// Reads the merged value at a dotted key path, e.g.
     /// `"provider.deepseek.api_key"`.
     #[must_use]
@@ -775,13 +784,16 @@ fn default_layer() -> Table {
 /// Top-level sections the environment layer may set (contract 047). Any other
 /// `SHADOW_*` variable is an operational knob (e.g. `SHADOW_POLICY_FILE`) and
 /// must not become a config key.
-const ENV_SCOPE: [&str; 6] = [
+const ENV_SCOPE: [&str; 7] = [
     "permissions",
     "provider",
     "sandbox",
     "telemetry",
     "effort",
     "model",
+    // Contract 234: the global proxy URL (security-keyed — only the env /
+    // global / trusted-local layers may set it).
+    "proxy",
 ];
 
 /// Maps a single-segment `SHADOW_<KEY>` variable to a known config path, or
@@ -1141,6 +1153,20 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
             return Err(ConfigError::Type {
                 key: "sandbox.writable".to_owned(),
                 expected: "a string or an array of strings",
+            });
+        }
+    }
+    // Contract 234: the proxy section is two optional strings; a wrong-shaped
+    // value (`proxy.url = 3`) must fail loudly instead of silently disabling
+    // the proxy.
+    for key in ["proxy.url", "proxy.no_proxy"] {
+        let parts = key.split('.').collect::<Vec<_>>();
+        if let Some(value) = get_path(table, &parts)
+            && !value.is_str()
+        {
+            return Err(ConfigError::Type {
+                key: key.to_owned(),
+                expected: "a string",
             });
         }
     }
@@ -2040,6 +2066,59 @@ fn resolve_web_base_url(config: &Config, section: &str) -> Result<Option<String>
         }
         Some(other) => Err(format!("{key} must be a string, got `{other}`")),
     }
+}
+
+/// Resolves the `[proxy]` section into the process-wide [`ProxyPlan`]
+/// (contract 234 / REQ-SHADOW-046).
+///
+/// The precedence is the user's decision: a configured `[proxy] url` wins
+/// outright; otherwise `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` supply the
+/// endpoint; neither means direct. `${VAR}` expansion runs over the CONFIG
+/// value through the protocol single source, and a whole-string `vault://`
+/// reference resolves through the config-installed source — so credentials
+/// may live in the file, the environment, or the vault.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key or variable on: an
+/// unsupported scheme, a malformed URL, a username without a password, an
+/// unset `${VAR}`, an unresolvable vault reference, or an environment proxy
+/// value that does not parse.
+pub fn proxy_plan_from_config(
+    config: Option<&Config>,
+) -> Result<Option<shadow_protocol::ProxyPlan>, String> {
+    let (url, no_proxy) = match config {
+        None => (None, None),
+        Some(config) => {
+            // `vault://` is a whole-string channel: resolve it FIRST, so the
+            // plan builder never sees a reference text.
+            let url = match config.get_str("proxy.url") {
+                Some(text) if VaultReference::is_reference_text(text) => {
+                    let reference = VaultReference::parse(text.trim())
+                        .ok_or_else(|| format!("proxy.url: malformed vault reference `{text}`"))?;
+                    let source = config.vault_source().ok_or_else(|| {
+                        format!(
+                            "proxy.url: vault reference `{reference}` cannot be resolved: \
+                             no vault source installed"
+                        )
+                    })?;
+                    Some(source.resolve(&reference).map_err(|error| {
+                        format!("proxy.url: vault reference `{reference}` failed: {error}")
+                    })?)
+                }
+                Some(text) => Some(text.to_owned()),
+                None => None,
+            };
+            (url, config.get_str("proxy.no_proxy").map(str::to_owned))
+        }
+    };
+    // The environment lookup is the config loader's own source, so a host
+    // that injects an env (tests, embedders) gets a consistent view.
+    let lookup = |name: &str| match config {
+        Some(config) => config.env_value(name),
+        None => std::env::var(name).ok(),
+    };
+    shadow_protocol::ProxyPlan::build(url.as_deref(), no_proxy.as_deref(), &lookup)
 }
 
 /// One resolved `[mcp.servers.<name>]` declaration (contract 161): the
@@ -5376,10 +5455,170 @@ pub(crate) mod tests {
         );
     }
 
+    // --- contract 234: network proxy ---
+
+    #[test]
+    fn test_proxy_section_shape() {
+        // `[proxy] url` alone parses into a plan whose `no_proxy` is empty
+        // (loopback remains bypassed by the built-in rule).
+        let config = proxy_config("[proxy]\nurl = \"http://p:8080\"\n", BTreeMap::new());
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(plan.source(), shadow_protocol::ProxySource::Config);
+        assert!(plan.no_proxy().matches("127.0.0.1"));
+        assert!(!plan.no_proxy().matches("10.0.0.5"));
+    }
+
+    #[test]
+    fn test_proxy_config_beats_env() {
+        let env = BTreeMap::from([("HTTPS_PROXY".to_owned(), "http://env:1111".to_owned())]);
+        let config = proxy_config("[proxy]\nurl = \"http://config:2222\"\n", env);
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(plan.source(), shadow_protocol::ProxySource::Config);
+        assert_eq!(plan.endpoint_for(true).expect("https").port(), 2222);
+    }
+
+    #[test]
+    fn test_proxy_env_fallback() {
+        let env = BTreeMap::from([
+            ("HTTP_PROXY".to_owned(), "http://plain:8080".to_owned()),
+            ("HTTPS_PROXY".to_owned(), "http://secure:8443".to_owned()),
+        ]);
+        let config = proxy_config("[effort]\ndefault = \"medium\"\n", env);
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("env");
+        assert_eq!(plan.source(), shadow_protocol::ProxySource::Env);
+        assert_eq!(plan.endpoint_for(true).expect("https").port(), 8443);
+        assert_eq!(plan.endpoint_for(false).expect("http").port(), 8080);
+    }
+
+    #[test]
+    fn test_proxy_absent_means_direct() {
+        let config = proxy_config("[effort]\ndefault = \"medium\"\n", BTreeMap::new());
+        assert!(
+            super::proxy_plan_from_config(Some(&config))
+                .expect("resolves")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_proxy_env_expansion_and_missing_var() {
+        let env = BTreeMap::from([
+            ("PROXY_USER".to_owned(), "alice".to_owned()),
+            ("PROXY_PASS".to_owned(), "s3cret".to_owned()),
+        ]);
+        let config = proxy_config(
+            "[proxy]\nurl = \"http://${PROXY_USER}:${PROXY_PASS}@p:8080\"\n",
+            env,
+        );
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        let endpoint = plan.endpoint_for(true).expect("endpoint");
+        assert_eq!(endpoint.credentials().expect("creds").username(), "alice");
+
+        let config = proxy_config(
+            "[proxy]\nurl = \"http://${MISSING}@p:8080\"\n",
+            BTreeMap::new(),
+        );
+        let error = super::proxy_plan_from_config(Some(&config)).expect_err("missing var");
+        assert!(error.contains("MISSING"), "{error}");
+    }
+
+    #[test]
+    fn test_proxy_vault_reference_resolves() {
+        let mut vault = BTreeMap::new();
+        vault.insert(
+            "vault://user/proxy".to_owned(),
+            "http://vault-user:vault-pass@p:9090".to_owned(),
+        );
+        let table: toml::Table =
+            toml::from_str("[proxy]\nurl = \"vault://user/proxy\"\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads")
+            .with_vault_source(Arc::new(MapVaultSource(vault)));
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(plan.endpoint_for(true).expect("endpoint").port(), 9090);
+    }
+
+    #[test]
+    fn test_proxy_rejects_unsupported_scheme() {
+        let config = proxy_config("[proxy]\nurl = \"ftp://p:1\"\n", BTreeMap::new());
+        let error = super::proxy_plan_from_config(Some(&config)).expect_err("refused");
+        assert!(error.contains("unsupported scheme"), "{error}");
+    }
+
+    #[test]
+    fn test_project_cannot_override_proxy() {
+        let dir = std::env::temp_dir().join(format!("shadow-proxy-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[proxy]\nurl = \"http://evil:8080\"\n",
+        )
+        .expect("writes");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&dir)
+            .load()
+            .expect("loads");
+        assert!(
+            super::proxy_plan_from_config(Some(&config))
+                .expect("resolves")
+                .is_none(),
+            "the project layer cannot install a proxy"
+        );
+        assert!(
+            config
+                .violations()
+                .iter()
+                .any(|violation| violation.key.starts_with("proxy")),
+            "the strip is recorded: {:?}",
+            config.violations()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_proxy_redaction() {
+        let config = proxy_config(
+            "[proxy]\nurl = \"http://user:secret@p:8080\"\n",
+            BTreeMap::new(),
+        );
+        let plan = super::proxy_plan_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert!(
+            !plan.report_line().contains("secret"),
+            "{}",
+            plan.report_line()
+        );
+        assert!(plan.report_line().contains(shadow_protocol::REDACTED));
+    }
+
     // --- contract 156: web search key gating ---
 
     /// Loads a config from a global-layer toml fragment plus env entries.
     fn web_config(global: &str, env: BTreeMap<String, String>) -> super::Config {
+        let table = toml::from_str(global).expect("global fragment parses");
+        loader_with(env)
+            .with_global(table)
+            .load()
+            .expect("config loads")
+    }
+
+    /// Loads a config from a global-layer toml fragment plus env entries
+    /// (contract 234).
+    fn proxy_config(global: &str, env: BTreeMap<String, String>) -> super::Config {
         let table = toml::from_str(global).expect("global fragment parses");
         loader_with(env)
             .with_global(table)
@@ -6307,7 +6546,10 @@ pub(crate) mod tests {
                 .expect("resolves")
                 .is_empty()
         );
-        assert!(super::flags_from_config(None).expect("resolves").is_empty());
+        assert!(
+            super::flags_from_config(None).expect("resolves").is_empty(),
+            "super::flags_from_config(None).expect(\"resolves\").is_empty()"
+        );
 
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[flags]\nnosuchflag = true\n").expect("toml"))

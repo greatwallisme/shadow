@@ -73,7 +73,7 @@ pub enum MemoryError {
     MissingField(String),
     #[error("memory frontmatter malformed line `{0}` (expected `key: value`)")]
     MalformedLine(String),
-    #[error("memory type invalid: {0}")]
+    #[error("memory type invalid: {0} — expected one of: user, feedback, project, reference")]
     InvalidType(String),
     #[error("another dream pass holds the lock")]
     Locked,

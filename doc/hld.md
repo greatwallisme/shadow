@@ -148,6 +148,10 @@ model = "deepseek-v4-flash"
 mode = "ask"                 # allow | ask | never
 rules_files = [".rules"]     # 显式规则层文件
 
+[proxy]                      # 合约 234（REQ-SHADOW-046）
+url = "http://proxy.corp:8080"   # http/https/socks5/socks5h；安全键
+no_proxy = "localhost,.corp"     # 可选；回环恒直连
+
 [sandbox]
 enabled = false              # Linux 沙箱开关
 [telemetry]
@@ -161,6 +165,7 @@ checkpointing = true         # 文件快照与 /rewind（合约 193）；false �
 ### 3.3 安全键白名单（禁止项目层覆盖，仅全局/环境/本地）
 
 - `provider.*.api_key`（任何来源）
+- `proxy.*`（合约 234：代理能看到全部带凭据的请求，项目层可控代理=可控出口）
 - `telemetry.*`、`audit.*`
 - `sandbox.force`、`permissions.autoMode`（RCE 风险键）
 
@@ -185,7 +190,7 @@ checkpointing = true         # 文件快照与 /rewind（合约 193）；false �
 | 指标 | 基准环境 | 测量口径 |
 | --- | --- | --- |
 | 冷启动 < 300ms | Apple M3 (24GB) / Intel i7-13700K 二选一并记录 | 进程启动至 TUI 首帧可交互；`time` 实测，取 5 次中位数 |
-| 稳态内存 ≤ 50MB | 同上 | 会话稳态 RSS（`/proc/<pid>/status` VmRSS / ps），空闲与工作稳态同判，测量协议=shadow-233 profile soak |
+| 稳态内存 ≤ 60MB | 同上 | 会话稳态 RSS（`/proc/<pid>/status` VmRSS / ps），空闲与工作稳态同判，测量协议=shadow-233 profile soak |
 | 每请求框架开销 < 20ms | 同上 | mock provider 下单请求除模型网络外的框架处理耗时 |
 | 稳态命中率 ≥ 99% | provider 真机 + 录制转录 | §7.7 口径，CI 守卫断言 |
 

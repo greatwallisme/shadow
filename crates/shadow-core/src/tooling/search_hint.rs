@@ -140,6 +140,12 @@ impl SearchHint for super::report_findings::ReportFindingsTool {
     }
 }
 
+impl SearchHint for super::TaskStopTool {
+    fn search_hint(&self) -> &'static str {
+        "Stop one running delegation by id without ending this turn; omit the id to list running ids."
+    }
+}
+
 impl SearchHint for WebSearchTool {
     fn search_hint(&self) -> &'static str {
         "Search the web to discover unknown information sources; returns title/link/snippet rows."
@@ -219,9 +225,9 @@ mod tests {
 
     /// Every built-in tool with its authored hint, in `builtin_registry`
     /// insertion order (ten core tools, the four task tools from 174,
-    /// contract 189's ask tool, and the code-review reporting tool — sixteen
-    /// total; the former "fixed eleven" comment predated the task-tool
-    /// family). The name list doubles as the registry-shape guard: a tool
+    /// contract 189's ask tool, the code-review reporting tool, and the
+    /// per-delegation stop tool appended 2026-10-20 — seventeen total; the
+    /// former "fixed eleven" comment predated the task-tool family). The name list doubles as the registry-shape guard: a tool
     /// added to `builtin_registry` without a line here goes red on the
     /// name-set assert below.
     fn builtin_hint_pairs() -> Vec<(&'static str, &'static str)> {
@@ -245,6 +251,7 @@ mod tests {
                 "report_findings",
                 crate::tooling::report_findings::ReportFindingsTool.search_hint(),
             ),
+            ("TaskStop", crate::tooling::TaskStopTool.search_hint()),
         ]
     }
 

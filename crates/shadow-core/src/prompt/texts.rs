@@ -169,6 +169,11 @@ their work.
   `description`, `type`), then add ONE index line to `MEMORY.md`
   (`- [Title](file.md) — one-line hook`, under ~150 characters). Never write
   memory content directly into `MEMORY.md` — lines after 200 are truncated.
+- `type` is a closed vocabulary: exactly one of `user` (who the user is),
+  `feedback` (how to approach work), `project` (context not derivable from
+  the repo), or `reference` (pointers to external systems). Any other word
+  (e.g. `finding`, `note`, `todo`) makes the file unparsable: it is kept on
+  disk but never indexed, so recall cannot see it.
 - The frontmatter `name` is a machine coordinate, not a title: lowercase
   ASCII letters, digits, `-` and `_` only (no spaces), exactly equal to the
   file name without `.md` (`feedback_authoritative_docs.md` →

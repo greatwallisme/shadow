@@ -119,6 +119,9 @@ pub struct OpenAIProviderConfig {
     pub fast: bool,
     /// Thinking mode (session-latched).
     pub thinking: bool,
+    /// The workspace proxy decision (contract 234): `None` installs an
+    /// explicit-direct client. The assembly sets it from `[proxy]`.
+    pub proxy: Option<shadow_protocol::ProxyPlan>,
     /// Per-request timeout.
     pub request_timeout: Duration,
     /// Idle threshold after which a streaming response with no chunks is
@@ -142,6 +145,7 @@ impl OpenAIProviderConfig {
             effort: EffortLevel::default(),
             fast: false,
             thinking: false,
+            proxy: None,
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: crate::STREAM_IDLE_TIMEOUT,
             max_retries: OPENAI_DEFAULT_MAX_RETRIES,
@@ -226,11 +230,15 @@ impl OpenAIProvider {
         // it always fires strictly AFTER `with_idle_timeout` — the provider
         // idle wrapper stays the sole idle authority at every config
         // (contract 091/216).
-        let client = reqwest::Client::builder()
-            .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout + config.stream_idle_timeout)
-            .build()
-            .expect("reqwest client builds");
+        let client = crate::proxy::apply(
+            reqwest::Client::builder()
+                .connect_timeout(config.request_timeout)
+                .read_timeout(config.request_timeout + config.stream_idle_timeout),
+            config.proxy.as_ref(),
+        )
+        .expect("the proxy URL passed the protocol parser")
+        .build()
+        .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: ProviderCapability::openai(),

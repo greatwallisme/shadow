@@ -649,6 +649,27 @@ impl ServeDriver for ServeHarness {
                         append_audit_logged(audit, &session_id, &tail).await;
                     }
                 }
+                // Detached delegations (2026-10-19): serve is request-driven,
+                // so a finished child cannot open a turn on its own. The
+                // completion is injected as the next request's tail (the
+                // model reads it whenever the client next speaks) and its
+                // record joins this turn's tail batch — the same
+                // append-only, cache-safe shape as every other injection.
+                // A child still running at this boundary simply reports one
+                // boundary later.
+                let mut completed = Vec::new();
+                let mut guard = harness.lock().await;
+                shadow_core::subagent::deliver_delegation_completions(
+                    guard.agent_mut(),
+                    &mut completed,
+                );
+                drop(guard);
+                if !completed.is_empty() {
+                    persist_logged(&store, &session_id, &completed, false);
+                    if let Some(audit) = &audit {
+                        append_audit_logged(audit, &session_id, &completed).await;
+                    }
+                }
                 // Contract 231 revision (2026-10-03 F-4): a turn that died
                 // without walking a cancel / disconnect release path (a
                 // timeout unwind, a failure) leaves its ask parked in the

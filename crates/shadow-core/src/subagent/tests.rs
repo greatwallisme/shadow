@@ -1774,6 +1774,154 @@ async fn test_task_runner_caps_and_events() {
 }
 
 #[tokio::test]
+async fn test_task_runner_background_completes_through_the_queue() {
+    // 2026-10-19: a detached delegation returns immediately, runs on the
+    // tokio runtime, and delivers its product through the completion queue
+    // while waking the host. This is the face that keeps a long `task` from
+    // occupying the parent turn (the 65-minute production shape).
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let runner = TaskRunner::new(runtime).with_completion_notify(Arc::clone(&notify));
+    let handle = runner
+        .spawn_background(Some("call-1"), "hello world")
+        .expect("the detached spawn is accepted");
+    assert!(!handle.subagent_id.is_empty(), "a handle is returned");
+    assert!(
+        crate::tools::SubagentRunner::take_completions(&runner).is_empty(),
+        "the completion is not available before the child finishes"
+    );
+    // The child's first provider round is immediate; wait for the wake.
+    tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+        .await
+        .expect("the host is woken when the child finishes");
+    let completions = crate::tools::SubagentRunner::take_completions(&runner);
+    assert_eq!(completions.len(), 1, "one completion: {completions:?}");
+    assert_eq!(
+        completions[0].outcome.as_deref(),
+        Ok("first reply"),
+        "the child's product rides the completion"
+    );
+    assert_eq!(
+        completions[0].parent_call_id.as_deref(),
+        Some("call-1"),
+        "the dispatch's correlation id rides along"
+    );
+    // The lifecycle records reached the shared sink, exactly as the blocking
+    // path's harvest does.
+    let events = runner.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SubagentStop { .. })),
+        "the child's stop record reached the sink: {events:?}"
+    );
+    // The completion names the child the SESSION TREE names (2026-10-19
+    // review fix): the dispatch UUID is only the tool call's handle, and the
+    // body's correlation key must point at the real run log.
+    let real_id = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::SubagentStart { subagent_id, .. } => Some(subagent_id.clone()),
+            _ => None,
+        })
+        .expect("the spawn recorded its child identity");
+    assert_eq!(
+        completions[0].subagent_id, real_id,
+        "the completion carries the CHILD's id, not the dispatch handle"
+    );
+    assert_ne!(
+        completions[0].subagent_id, handle.subagent_id,
+        "the dispatch handle is not the child's identity"
+    );
+}
+
+#[tokio::test]
+async fn test_deliver_delegation_completions_injects_tail() {
+    // 2026-10-19: the turn-driven faces (run / rpc / serve) deliver a
+    // finished detached delegation at their own turn boundary — one tail
+    // user message per completion plus its record. The interactive face
+    // submits the same body as a new turn, so both paths read one source.
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(TaskRunner::new(runtime).with_completion_notify(Arc::clone(&notify)));
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let mut context = crate::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    context.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
+    let context = Arc::new(context);
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let mut agent = crate::agent::AgentLoop::new(provider, registry, context);
+    let before = agent.messages().len();
+    let _handle = runner
+        .spawn_background(Some("call-7"), "hello world")
+        .expect("detached spawn accepted");
+    tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+        .await
+        .expect("the child finishes");
+    let mut events = Vec::new();
+    let delivered = super::deliver_delegation_completions(&mut agent, &mut events);
+    assert_eq!(delivered, 1, "one completion delivered");
+    assert_eq!(
+        agent.messages().len(),
+        before + 1,
+        "exactly one tail user message lands"
+    );
+    let tail = agent.messages().last().expect("tail message");
+    assert_eq!(tail.role, "user", "the delivery is a user-role tail");
+    let body = tail.content.as_deref().unwrap_or_default();
+    assert!(
+        body.contains("background delegation") && body.contains("general-purpose"),
+        "the body names the delegation: {body}"
+    );
+    assert!(
+        body.contains("first reply"),
+        "the child's product rides the body: {body}"
+    );
+    assert_eq!(events.len(), 1, "one record accompanies the message");
+    assert!(
+        matches!(&events[0].kind, EventKind::HookContextInjected { hook, .. } if hook == "delegation"),
+        "the record is the injection family's: {:?}",
+        events[0].kind
+    );
+    // Draining twice is safe: the second pass delivers nothing.
+    assert_eq!(
+        super::deliver_delegation_completions(&mut agent, &mut events),
+        0,
+        "the queue is empty after the first drain"
+    );
+}
+
+#[tokio::test]
+async fn test_depth_wrapper_refuses_detached_spawn() {
+    // 2026-10-19 review fix: a child's `task` tool runs on a depth wrapper
+    // (`TaskRunner::at_depth`) whose completion queue nobody drains. A
+    // detached grandchild there would report into a vec with no consumer —
+    // the orphan face the detached face exists to remove. The runner must
+    // return `None` (the tool then falls back to its blocking path) rather
+    // than accept a spawn it cannot deliver.
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let wrapper = TaskRunner::at_depth(Arc::clone(&runtime), 2);
+    assert!(
+        wrapper
+            .spawn_background(Some("call-nested"), "hello world")
+            .is_none(),
+        "a depth wrapper must not detach"
+    );
+    assert_eq!(
+        crate::tools::SubagentRunner::pending_background(&wrapper),
+        0,
+        "a refused detach leaves no pending child"
+    );
+    // The depth-1 runner (the host-facing one) still detaches.
+    let root =
+        TaskRunner::new(runtime).with_completion_notify(Arc::new(tokio::sync::Notify::new()));
+    assert!(
+        root.spawn_background(Some("call-root"), "hello world")
+            .is_some(),
+        "the root runner remains the detached face"
+    );
+}
+
+#[tokio::test]
 async fn test_spawn_stamps_parent_call_id_on_every_origin() {
     // Fan-out attribution (contract 187, wire v20): the `task` call's
     // correlation id rides EVERY lifecycle record's origin — start, child
@@ -2080,6 +2228,116 @@ impl Tool for StaticTool {
     ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
         let output = self.output.clone();
         Box::pin(async move { Ok(crate::tools::ToolOutput::ok(output)) })
+    }
+}
+
+/// A reporting tool that NEVER stops on its own (2026-10-20 control case):
+/// the child keeps asking for it and the provider never produces text, so
+/// without a terminal state the loop would run until an external stop.
+#[derive(Debug)]
+struct EndlessTool;
+
+impl Tool for EndlessTool {
+    fn definition(&self) -> &crate::tools::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::tools::ToolDefinition {
+            name: "static".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            is_concurrency_safe: true,
+            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            external_output: false,
+            outer_timeout_arg: None,
+            parks_on_operator: false,
+            self_bounded: false,
+            main_agent_only: false,
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("still working")) })
+    }
+}
+
+/// The delivery tool (2026-10-20): a successful call is the child's terminal
+/// state, mirroring `report_findings` for a delegated finder.
+#[derive(Debug)]
+struct DeliveringTool;
+
+impl Tool for DeliveringTool {
+    fn definition(&self) -> &crate::tools::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::tools::ToolDefinition {
+            name: "static".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            is_concurrency_safe: true,
+            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            external_output: false,
+            outer_timeout_arg: None,
+            parks_on_operator: false,
+            self_bounded: false,
+            main_agent_only: false,
+        })
+    }
+
+    fn terminates_round(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("delivered")) })
+    }
+}
+
+/// A provider that requests the tool on EVERY round, forever (no text): the
+/// shape that ran 110+ rounds in production.
+#[derive(Debug, Default)]
+struct EndlessToolProvider {
+    rounds_served: AtomicU32,
+}
+
+impl Provider for EndlessToolProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "endless"
+    }
+
+    fn name(&self) -> &'static str {
+        "endless"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let round = self.rounds_served.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let chunks = vec![
+                Ok(ProviderChunk::ToolCall {
+                    call_id: format!("c{round}"),
+                    tool_name: "static".to_owned(),
+                    arguments: serde_json::json!({}),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 1,
+                    completion_tokens: 1,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
     }
 }
 
@@ -2516,6 +2774,109 @@ fn test_child_loop_inherits_max_output_tokens() {
     assert_eq!(child.max_output_tokens(), Some(4_096));
 }
 
+#[test]
+fn test_child_loop_inherits_stream_retry_budget() {
+    // Contract 216 boundary face: the session's resolved
+    // `provider.<active>.stream_max_retries` rides the ChildBoundary into
+    // the child loop. Before this face the child built a bare AgentLoop and
+    // healed a stalled stream on the hard-coded 3 no matter what the
+    // operator configured — a delegation failed at attempt 3/3 while the
+    // parent kept the configured budget.
+    let runtime = bounded_tool_runtime(
+        Arc::new(EchoProvider::default()),
+        1,
+        super::ChildBoundary {
+            stream_max_retries: Some(10),
+            ..super::ChildBoundary::default()
+        },
+    );
+    let child = runtime.build_child_loop_with(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir())),
+        &super::ChildBoundary {
+            stream_max_retries: Some(10),
+            ..super::ChildBoundary::default()
+        },
+    );
+    assert_eq!(child.stream_retry_budget(), 10);
+}
+
+#[test]
+fn test_child_loop_stream_budget_default_when_unset() {
+    // The bare builder arm (no session limits resolved) keeps the loop's
+    // built-in default: `None` must never read as a zero budget.
+    let runtime = bounded_tool_runtime(
+        Arc::new(EchoProvider::default()),
+        1,
+        super::ChildBoundary::default(),
+    );
+    let child = runtime.build_child_loop_with(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir())),
+        &super::ChildBoundary::default(),
+    );
+    assert_eq!(
+        child.stream_retry_budget(),
+        shadow_config::DEFAULT_STREAM_MAX_RETRIES
+    );
+}
+
+#[tokio::test]
+async fn test_child_stream_retry_uses_configured_budget() {
+    // End-to-end through the delegation: a child whose first dispatch is
+    // healed by attempt 2 still works (the pre-fix default would too), but
+    // the RETRY FACE must carry the CONFIGURED budget, not the constant —
+    // the exact value the operator reads in the session log.
+    let idle = || {
+        Err(ProviderError::Upstream {
+            status: 0,
+            message: shadow_provider::STREAM_IDLE_MESSAGE.to_owned(),
+        })
+    };
+    let provider: Arc<dyn Provider> = Arc::new(StalledThenRecoveredProvider::new(vec![
+        vec![
+            Ok(ProviderChunk::Text {
+                text: "partial ".to_owned(),
+            }),
+            idle(),
+        ],
+        vec![
+            Ok(ProviderChunk::Text {
+                text: "healed".to_owned(),
+            }),
+            Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 10,
+                completion_tokens: 5,
+            }),
+        ],
+    ]));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, stub_child_registry(), temp_context())
+            .with_specs(vec![SubagentSpec::new("general-purpose")])
+            .with_child_boundary(super::ChildBoundary {
+                stream_max_retries: Some(10),
+                ..super::ChildBoundary::default()
+            }),
+    );
+    let (events, result) = runtime
+        .run("general-purpose", "produce the answer")
+        .await
+        .expect("the child heals the stall");
+    assert_eq!(result, "healed");
+    let max_retries = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::StreamRetried { max_retries, .. } => Some(*max_retries),
+            _ => None,
+        })
+        .expect("the retry face rode the child's event tail");
+    assert_eq!(
+        max_retries, 10,
+        "the child's retry face carries the boundary's budget, not the loop default"
+    );
+}
+
 #[tokio::test]
 async fn test_child_loop_inherits_turn_timeout() {
     // The opt-in wall clock arms on the CHILD loop too: without it a slow
@@ -2638,6 +2999,7 @@ fn test_subagent_child_bare_construction_guard() {
         "with_context_window(",
         "with_max_output_tokens(",
         "with_turn_timeout(",
+        "with_stream_retry_budget(",
     ] {
         assert!(body.contains(marker), "build_child_loop applies {marker}");
     }
@@ -3203,6 +3565,238 @@ async fn test_interrupt_harvests_partial_subagent_events() {
             .iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
         "the stop(ok:false) record survives"
+    );
+}
+
+/// A provider that emits one tool call, then parks until cancelled — the
+/// shape that produced hundreds of executed calls before an interrupt in
+/// production.
+#[derive(Debug)]
+struct ToolThenHeldProvider {
+    calls: AtomicUsize,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Provider for ToolThenHeldProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "tool-then-held"
+    }
+
+    fn name(&self) -> &'static str {
+        "tool-then-held"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let notify = Arc::clone(&self.notify);
+        Box::pin(async move {
+            if call == 0 {
+                let chunks = vec![
+                    Ok(ProviderChunk::Text {
+                        text: "partial finding: boundary dropped the field".to_owned(),
+                    }),
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "call_1".to_owned(),
+                        tool_name: "echo".to_owned(),
+                        arguments: serde_json::json!({ "text": "ok" }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 5,
+                    }),
+                ];
+                return Ok(Box::pin(futures::stream::iter(chunks)) as Streaming);
+            }
+            notify.notified().await;
+            let chunks: Vec<Result<ProviderChunk, ProviderError>> = Vec::new();
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_cancelled_delegation_reports_partial_progress() {
+    // Contract 187 revision (2026-10-19): an interrupted delegation must tell
+    // the parent WHAT it had already done. The production incident this pins:
+    // two finders ran 287 / 264 tool calls for 65 minutes and the parent's
+    // tool result read only `task failed: cancelled`, so every conclusion
+    // reached before the interrupt was unreachable without hand-reading the
+    // child log.
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(ToolThenHeldProvider {
+                calls: AtomicUsize::new(0),
+                notify: Arc::clone(&notify),
+            }),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec {
+            max_turns: Some(2),
+            ..SubagentSpec::new("worker")
+        }])
+        .with_cancel_flag(Arc::clone(&flag)),
+    );
+    let spawn = tokio::spawn(async move { runtime.run("worker", "go").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
+        .await
+        .expect("interrupt resolves promptly")
+        .expect("the join never panics");
+    let super::SubagentError::FailedWithRecords { records, error } =
+        result.expect_err("an interrupted delegation reports the failure")
+    else {
+        panic!("the interrupted delegation must carry its record set");
+    };
+    assert!(
+        error.contains("cancelled"),
+        "the failure still names the interrupt: {error}"
+    );
+    assert!(
+        error.contains("tool_calls=1"),
+        "the digest counts the executed tool call: {error}"
+    );
+    assert!(
+        error.contains("tools=echo"),
+        "the digest names the executed tool: {error}"
+    );
+    assert!(
+        error.contains("partial finding"),
+        "the digest carries the last streamed text: {error}"
+    );
+    // The record set is unchanged by the digest (the two faces stay
+    // separable): the error RECORD keeps the bare failure text.
+    assert!(
+        records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message == "cancelled"
+        )),
+        "the persisted error record keeps the bare failure text"
+    );
+}
+
+#[tokio::test]
+async fn test_stop_subagent_ends_one_delegation_and_keeps_the_parent() {
+    // 2026-10-20: the per-delegation stop is the control the fan-out case
+    // needs — before it, the only stop was the loop's cancel flag, which
+    // ends the WHOLE turn. This drives the production path: a child parks in
+    // its provider stream, `stop_subagent` flips its flag, and the delegation
+    // resolves `Stopped` (not `Cancelled`) with its records intact.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(ToolThenHeldProvider {
+                calls: AtomicUsize::new(0),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            }),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec {
+            max_turns: Some(2),
+            ..SubagentSpec::new("stoppable")
+        }])
+        // The parent's OWN cancel flag is installed and must stay false: a
+        // stop must not touch it, or the parent turn would end too.
+        .with_cancel_flag(Arc::clone(&flag)),
+    );
+    let runner = Arc::new(TaskRunner::new(Arc::clone(&runtime)));
+    // The spawn publishes its id before the first turn, so the id race is
+    // only against scheduling — poll briefly instead of sleeping blind.
+    let handle = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.run("stoppable", "go").await }
+    });
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        ids = runtime.running_subagents();
+        if !ids.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(ids.len(), 1, "the running delegation is listed: {ids:?}");
+    assert!(
+        runner.stop_subagent(&ids[0]),
+        "the listed id is stoppable through the runner face"
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("the stop resolves promptly")
+        .expect("the join never panics");
+    let super::SubagentError::FailedWithRecords { records, error } =
+        result.expect_err("a stopped delegation reports the failure")
+    else {
+        panic!("a stopped delegation must carry its record set");
+    };
+    assert!(
+        error.contains("stopped"),
+        "the failure names the per-delegation stop, not a turn cancel: {error}"
+    );
+    assert!(
+        !flag.load(std::sync::atomic::Ordering::SeqCst),
+        "the parent's own cancel flag is untouched — the turn keeps running"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the stopped child still closes its lifecycle record: {records:?}"
+    );
+    // The table retires the id on exit: a later stop of the same id is
+    // honestly reported as not running.
+    assert!(
+        runtime.running_subagents().is_empty(),
+        "a finished delegation is no longer listed"
+    );
+    assert!(
+        !runner.stop_subagent(&ids[0]),
+        "stopping a finished delegation reports false instead of pretending"
+    );
+}
+
+#[tokio::test]
+async fn test_stop_subagent_unknown_id_is_false() {
+    // An id the runtime never minted must not resolve as "stopped": the
+    // operator faces turn `false` into an explicit diagnostic.
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let runner = TaskRunner::new(runtime);
+    assert!(!runner.stop_subagent("no-such-delegation"));
+    assert!(runner.running_subagents().is_empty());
+}
+
+#[tokio::test]
+async fn test_rejected_spawn_digest_stays_empty() {
+    // A spawn rejected before its loop started has no progress to report;
+    // its error text must stay exactly the historical rejection message.
+    let spec = SubagentSpec {
+        allowed_tools: vec!["does_not_exist".to_owned()],
+        ..SubagentSpec::new("hollow-digest")
+    };
+    let runtime = runtime_with(vec![spec]);
+    let Err(super::SubagentError::FailedWithRecords { error, .. }) =
+        runtime.run("hollow-digest", "go").await
+    else {
+        panic!("the rejected spawn fails");
+    };
+    assert!(
+        error.contains("empty tool registry"),
+        "the rejection face is preserved: {error}"
+    );
+    assert!(
+        !error.contains("rounds=") && !error.contains("tool_calls="),
+        "no progress digest on a spawn that never ran: {error}"
     );
 }
 
@@ -5200,6 +5794,7 @@ async fn test_queue_time_counts_toward_timeout() {
             context_window: None,
             max_output_tokens: None,
             turn_timeout: None,
+            stream_max_retries: None,
         }),
     );
     let results = tokio::join!(
@@ -5307,6 +5902,7 @@ async fn test_queued_child_keeps_full_run_budget() {
                 context_window: None,
                 max_output_tokens: None,
                 turn_timeout: Some(std::time::Duration::from_millis(900)),
+                stream_max_retries: None,
             }),
     );
     let results = tokio::join!(runtime.run("w1", "wave"), runtime.run("w2", "run"));
@@ -5400,6 +5996,7 @@ async fn test_queue_budget_bounded_under_admission_grace() {
             context_window: None,
             max_output_tokens: None,
             turn_timeout: None,
+            stream_max_retries: None,
         }),
     );
     let results = tokio::join!(
@@ -5629,6 +6226,7 @@ async fn test_internal_timeout_harvests_partial_events() {
                 context_window: None,
                 max_output_tokens: None,
                 turn_timeout: Some(std::time::Duration::from_millis(400)),
+                stream_max_retries: None,
             }),
     );
     let Err(super::SubagentError::FailedWithRecords { records, error }) =
@@ -5712,6 +6310,7 @@ async fn test_later_turn_deadline_harvests() {
                 context_window: None,
                 max_output_tokens: None,
                 turn_timeout: Some(std::time::Duration::from_millis(400)),
+                stream_max_retries: None,
             }),
     );
     let Err(super::SubagentError::FailedWithRecords { records, error }) =
@@ -7459,5 +8058,62 @@ fn test_tuned_assembly_carries_collapse_settings() {
         agent.collapse_settings(),
         (Some("collapse-model-tuned"), Some(123_456)),
         "the bundled collapse settings reach the loop atomically with the face"
+    );
+}
+
+#[tokio::test]
+async fn test_terminal_delivery_ends_the_round_loop() {
+    // 2026-10-20, the convergence fix: a child whose tool is declared
+    // terminal stops as soon as that call SUCCEEDS. The provider here
+    // requests the tool on every round with no text, i.e. exactly the shape
+    // two production finders ran for 110+ rounds — the only difference is
+    // that the deliverable now exists, so "delivered" is a state the
+    // executor can check instead of the model's judgement.
+    let concrete = Arc::new(EndlessToolProvider::default());
+    let provider: Arc<dyn Provider> = Arc::clone(&concrete) as Arc<dyn Provider>;
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(DeliveringTool));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                allowed_tools: vec!["static".to_owned()],
+                ..SubagentSpec::new("general-purpose")
+            },
+        ]),
+    );
+    let (_events, result) = delegation_outcome(runtime.run("general-purpose", "deliver").await);
+    assert!(
+        result.contains("delivered"),
+        "the terminal tool's output is the delegation product: {result:?}"
+    );
+    assert_eq!(
+        concrete.rounds_served.load(Ordering::SeqCst),
+        1,
+        "the loop ends on the successful delivery, not on a later judgement"
+    );
+}
+
+#[tokio::test]
+async fn test_without_a_terminal_tool_the_loop_keeps_going() {
+    // The control for the test above: the SAME provider with a tool that is
+    // not terminal does not stop after one round. This pins that the stop in
+    // `test_terminal_delivery_ends_the_round_loop` comes from the terminal
+    // declaration, not from the provider shape.
+    let concrete = Arc::new(ToolOnlyProvider::new(""));
+    let provider: Arc<dyn Provider> = Arc::clone(&concrete) as Arc<dyn Provider>;
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(EndlessTool));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                allowed_tools: vec!["static".to_owned()],
+                ..SubagentSpec::new("general-purpose")
+            },
+        ]),
+    );
+    let _ = delegation_outcome(runtime.run("general-purpose", "work").await);
+    assert!(
+        concrete.rounds_served.load(Ordering::SeqCst) > 1,
+        "a non-terminal tool keeps the loop running (the control)"
     );
 }

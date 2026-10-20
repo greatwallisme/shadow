@@ -281,25 +281,29 @@ fn test_prd_memory_metric_line_50mb() {
     let prd = include_str!("../../../../doc/prd.md");
     let hld = include_str!("../../../../doc/hld.md");
     // The workspace contract's metric scenarios moved into the shadow-cli
-    // capability during the M3 migration; the 50MB presence check rides the
-    // capability copy, while the 80MB-remnant ban targets the two living
-    // docs (the capability legitimately cites the retired value as prose).
+    // capability during the M3 migration; the presence check rides the
+    // capability copy, while the retired-value bans target the two living
+    // docs (the capability legitimately cites the retired values as prose).
+    // 2026-10-19: the ceiling moved 50MB -> 60MB; 50MB joins 80MB as a
+    // retired value the living docs must not still assert.
     let workspace_cap = include_str!("../../../../specs/capabilities/shadow-cli.spec.md");
     for (name, document) in [
         ("doc/prd.md", prd),
         ("doc/hld.md", hld),
         ("specs/capabilities/shadow-cli.spec.md", workspace_cap),
     ] {
-        assert!(document.contains("50MB"), "{name} carries the 50MB metric");
+        assert!(document.contains("60MB"), "{name} carries the 60MB metric");
     }
     for (name, document) in [("doc/prd.md", prd), ("doc/hld.md", hld)] {
+        let lowered = document.to_lowercase();
+        assert!(!lowered.contains("80mb"), "{name} has no 80MB remnant");
         assert!(
-            !document.to_lowercase().contains("80mb"),
-            "{name} has no 80MB remnant"
+            !lowered.contains("≤ 50mb") && !lowered.contains("≤50mb"),
+            "{name} has no 50MB remnant"
         );
     }
     assert!(
-        prd.contains("稳态会话 RSS ≤ 50MB"),
-        "the REQ-SHADOW-005 acceptance pins the 50MB steady form"
+        prd.contains("稳态会话 RSS ≤ 60MB"),
+        "the REQ-SHADOW-005 acceptance pins the 60MB steady form"
     );
 }

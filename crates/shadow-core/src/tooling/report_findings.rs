@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::tools::{InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 /// The effort level the review ran at, echoed on the card head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewLevel {
     Low,
@@ -32,7 +32,7 @@ pub enum ReviewLevel {
 /// The verify pass's per-finding verdict. `REFUTED` findings never reach
 /// this tool (they are dropped by the review pipeline before reporting),
 /// so the two-value ladder is the whole truth here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReviewVerdict {
     Confirmed,
@@ -40,7 +40,7 @@ pub enum ReviewVerdict {
 }
 
 /// What happened to a finding on the post-`--fix` re-report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewOutcome {
     Fixed,
@@ -234,10 +234,26 @@ impl Tool for ReportFindingsTool {
             outer_timeout_arg: None,
             parks_on_operator: false,
             self_bounded: false,
-            // Subagents never report: the review's terminal face belongs to
-            // the orchestrating session (the CC `mainAgentOnly` semantics).
-            main_agent_only: true,
+            // Available to subagents too (2026-10-20 revision): a finder's
+            // report IS its terminal action, exactly as in Claude Code where
+            // `ReportFindings` is the finder's last call. Keeping it
+            // main-agent-only left a delegated finder with no way to signal
+            // "delivered": its only stop condition was its own judgement that
+            // it had searched enough, which is how two finders burned 110+
+            // model rounds over 53 minutes without producing a report. The
+            // tool is side-effect-free (a typed payload, nothing executed),
+            // so a child calling it is safe; the host still decides what to
+            // render, and only a loop armed with
+            // `with_round_terminating_tools` treats the call as terminal.
+            main_agent_only: false,
         })
+    }
+
+    /// The finder's terminal action (2026-10-20): a successful report ends
+    /// the caller's tool-round loop, so "delivered" becomes a state the
+    /// executor can check instead of a judgement the model must make.
+    fn terminates_round(&self) -> bool {
+        true
     }
 
     fn run<'a>(
@@ -247,10 +263,28 @@ impl Tool for ReportFindingsTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let payload: ReportFindingsArgs =
-                serde_json::from_value(args).map_err(|error| ToolError::InvalidArguments {
-                    tool: Self::NAME.to_owned(),
-                    detail: error.to_string(),
+                serde_json::from_value(args.clone()).map_err(|error| {
+                    ToolError::InvalidArguments {
+                        tool: Self::NAME.to_owned(),
+                        detail: error.to_string(),
+                    }
                 })?;
+            let canonical_findings = payload
+                .findings
+                .iter()
+                .map(|finding| {
+                    serde_json::json!({
+                        "file": finding.file,
+                        "line": finding.line,
+                        "summary": finding.summary,
+                        "short_summary": finding.short_summary,
+                        "failure_scenario": finding.failure_scenario,
+                        "category": finding.category,
+                        "verdict": finding.verdict,
+                        "outcome": finding.outcome,
+                    })
+                })
+                .collect::<Vec<_>>();
             for (index, finding) in payload.findings.iter().enumerate() {
                 if finding.file.trim().is_empty() {
                     return Err(ToolError::InvalidArguments {
@@ -278,15 +312,32 @@ impl Tool for ReportFindingsTool {
                 }
                 validate_lengths(index, finding)?;
             }
-            // CC mapToolResultToToolResultBlockParam parity: the body is the
-            // count line only — the payload reaches the UI through the call
-            // arguments, never back through the model context.
+            // The body carries the count line AND the canonical payload.
+            //
+            // The count-only body was correct while this tool was a
+            // main-agent-only UI face (the payload reached the card through
+            // the call arguments). It stops being correct now that a
+            // delegated finder uses it as its TERMINAL deliverable
+            // (2026-10-20): a child that ends on this call produces no text,
+            // so the delegation's product is aggregated from its tool
+            // results — and a count line would hand the parent "6 findings
+            // reported." with the findings themselves missing. The payload
+            // is therefore part of the result text: the card still renders
+            // from the call arguments, and the parent receives the report.
             Ok(ToolOutput::ok(if payload.findings.is_empty() {
                 "No findings reported.".to_owned()
             } else {
+                // Re-serialize the VALIDATED findings (not the raw args) so
+                // the delivered payload is the checked one.
+                let canonical = serde_json::to_string(&canonical_findings).map_err(|error| {
+                    ToolError::Execution {
+                        tool: Self::NAME.to_owned(),
+                        message: format!("the report payload could not be serialized: {error}"),
+                    }
+                })?;
                 format!(
-                    "{} reported.",
-                    shadow_protocol::count_phrase(payload.findings.len(), "finding", "findings",)
+                    "{} reported:\n{canonical}",
+                    shadow_protocol::count_phrase(payload.findings.len(), "finding", "findings")
                 )
             }))
         })
@@ -322,7 +373,29 @@ mod tests {
                 serde_json::json!({ "level": "high", "findings": [finding_json("a"), finding_json("b")] }),
             ))
             .expect("report runs");
-        assert_eq!(some.text, "2 findings reported.");
+        // The body now carries the canonical payload after the count line
+        // (2026-10-20): a delegated finder ends on this call and produces no
+        // text, so the delegation's product is aggregated from tool results
+        // — a count-only body would hand the parent "2 findings reported."
+        // with the findings themselves missing.
+        assert!(
+            some.text.starts_with("2 findings reported:"),
+            "count line leads: {:?}",
+            some.text
+        );
+        let delivered: serde_json::Value = serde_json::from_str(
+            some.text
+                .split_once('\n')
+                .map(|(_, json)| json)
+                .expect("the payload follows the count line"),
+        )
+        .expect("the delivered payload is JSON");
+        assert_eq!(
+            delivered.as_array().map(Vec::len),
+            Some(2),
+            "the report itself reaches the parent: {delivered}"
+        );
+        assert_eq!(delivered[0]["summary"], "a");
     }
 
     #[test]
@@ -395,7 +468,16 @@ mod tests {
         let definition = ReportFindingsTool.definition();
         assert_eq!(definition.name, "report_findings");
         assert!(definition.is_concurrency_safe);
-        assert!(definition.main_agent_only);
+        // 2026-10-20: a finder must be able to submit its report — the tool
+        // is the delegation's terminal action, not a host-only face.
+        assert!(
+            !definition.main_agent_only,
+            "report_findings must reach a delegated finder"
+        );
+        assert!(
+            ReportFindingsTool.terminates_round(),
+            "a successful report ends the round loop"
+        );
         assert!(!definition.external_output);
         assert!(!definition.parks_on_operator);
         assert!(!definition.self_bounded);

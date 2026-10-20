@@ -83,6 +83,9 @@ pub struct AnthropicConfig {
     pub max_retries: u32,
     pub request_timeout: Duration,
     pub stream_idle_timeout: Duration,
+    /// The workspace proxy decision (contract 234): `None` installs an
+    /// explicit-direct client. The assembly sets it from `[proxy]`.
+    pub proxy: Option<shadow_protocol::ProxyPlan>,
     /// `anthropic-version` header value.
     pub api_version: String,
     /// thinking / effort configuration latched for the session; flipping it
@@ -106,6 +109,7 @@ impl AnthropicConfig {
             max_retries: 3,
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            proxy: None,
             api_version: "2023-06-01".to_owned(),
             thinking: false,
             effort: None,
@@ -296,11 +300,15 @@ impl AnthropicProvider {
         // it always fires strictly AFTER `with_idle_timeout` — the provider
         // idle wrapper stays the sole idle authority at every config
         // (contract 091/216).
-        let client = reqwest::Client::builder()
-            .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout + config.stream_idle_timeout)
-            .build()
-            .expect("reqwest client builds");
+        let client = crate::proxy::apply(
+            reqwest::Client::builder()
+                .connect_timeout(config.request_timeout)
+                .read_timeout(config.request_timeout + config.stream_idle_timeout),
+            config.proxy.as_ref(),
+        )
+        .expect("the proxy URL passed the protocol parser")
+        .build()
+        .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: anthropic_capability(),

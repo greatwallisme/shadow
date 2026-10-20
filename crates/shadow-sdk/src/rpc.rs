@@ -101,6 +101,28 @@ async fn dispatch_method(
             harness.cancel();
             Ok(json!({ "ok": true }))
         }
+        // One delegation's stop (2026-10-20): narrower than `agent.cancel`.
+        // The in-process harness holds the loop, so the runner is reachable
+        // without any cross-thread plumbing.
+        "agent.stop" => {
+            let Some(id) = request
+                .params
+                .get("subagent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                return Ok(json!({
+                    "ok": true,
+                    "running": harness.running_subagents(),
+                }));
+            };
+            if harness.stop_subagent(id) {
+                Ok(json!({ "ok": true, "stopped": id }))
+            } else {
+                Err(format!("no running delegation with id `{id}`"))
+            }
+        }
         "agent.reset" => {
             harness.reset();
             Ok(json!({ "ok": true }))

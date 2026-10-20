@@ -12,8 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pinned to the SAME version as rust-toolchain.toml (which matches the
+      # MSRV in Cargo.toml). Installing `@stable` here let new clippy lints
+      # land on unchanged code and drift CI away from local runs.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          components: clippy, rustfmt
 
       - name: Cache cargo
         uses: actions/cache@v4

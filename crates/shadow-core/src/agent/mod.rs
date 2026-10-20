@@ -412,6 +412,13 @@ pub struct AgentLoop {
     /// window, never a whole-turn deadline; shadow-143). When set, the turn
     /// ends as `TimedOut` with an `interrupted` error event.
     turn_timeout: Option<Duration>,
+    /// Tool names whose successful call ENDS the turn's tool-round loop
+    /// (2026-10-20). Empty by default: a plain loop keeps the shadow-143
+    /// "no iteration ceiling" semantics. Armed by the delegation path, where
+    /// the child is given a reporting tool precisely so that submitting its
+    /// deliverable IS the terminal state — without it a finder has no way to
+    /// signal completion and can only keep searching.
+    round_terminating_tools: Vec<String>,
     /// Session output ceiling override (`[provider.<name>] max_output_tokens`
     /// config key). `None` keeps `ChatRequest::max_tokens` off the wire so
     /// DeepSeek/OpenAI endpoints apply their own default; Anthropic resolves
@@ -817,6 +824,7 @@ impl AgentLoop {
             pending_memory_notices: std::sync::Mutex::new(Vec::new()),
             cancel,
             turn_timeout: None,
+            round_terminating_tools: Vec::new(),
             max_output_tokens: None,
             turn_counter: 0,
             debug_seq: Arc::new(AtomicU64::new(0)),
@@ -1036,6 +1044,25 @@ impl AgentLoop {
     #[must_use]
     pub fn turn_timeout(&self) -> Option<Duration> {
         self.turn_timeout
+    }
+
+    /// Arms the tools whose successful call terminates this loop's tool-round
+    /// loop (2026-10-20). The delegation path passes the reporting tool here
+    /// so a child's deliverable has a checkable terminal state; the default
+    /// empty list keeps a bare loop's shadow-143 semantics (no ceiling).
+    #[must_use]
+    pub fn with_round_terminating_tools(mut self, tools: Vec<String>) -> Self {
+        self.round_terminating_tools = tools;
+        self
+    }
+
+    /// Whether a tool call ends the round loop (see
+    /// [`Self::with_round_terminating_tools`]).
+    #[must_use]
+    pub fn terminates_round(&self, tool_name: &str) -> bool {
+        self.round_terminating_tools
+            .iter()
+            .any(|armed| armed == tool_name)
     }
 
     /// The session output ceiling override feeding every outgoing request

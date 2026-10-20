@@ -677,6 +677,41 @@ fn test_doctor_detects_env_credential() {
 }
 
 #[test]
+fn test_doctor_reports_proxy_source() {
+    // Contract 234: `doctor` reports the resolved proxy with its source and
+    // a REDACTED endpoint — a credential must never reach the report.
+    let (dir, _guard) = temp_root();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"deepseek\"\n",
+    )
+    .expect("writes project config");
+    let (home, _home_guard) = temp_root();
+    std::fs::create_dir_all(home.join(".shadow")).expect("global dir creates");
+    std::fs::write(
+        home.join(".shadow").join("shadow.toml"),
+        "[proxy]\nurl = \"http://user:secret@proxy.corp:8080\"\n",
+    )
+    .expect("writes global config");
+    let output = doctor_in_with_home(&dir, &home)
+        .output()
+        .expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("proxy:") && stdout.contains("source: config"),
+        "doctor reports the proxy source: {stdout}"
+    );
+    assert!(
+        stdout.contains("<redacted>"),
+        "the proxy credentials are redacted: {stdout}"
+    );
+    assert!(
+        !stdout.contains("secret"),
+        "the proxy password never appears: {stdout}"
+    );
+}
+
+#[test]
 fn test_doctor_reports_contract_status() {
     // Contract 034 user-visible face: `doctor` prints the frozen surfaces'
     // registered versions and the pinned upstream baseline, so a user can
@@ -689,9 +724,15 @@ fn test_doctor_reports_contract_status() {
     .expect("writes project config");
     let output = doctor_in(&dir).output().expect("shadow doctor spawns");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    // The sdk version is read from the ledger, not pinned here: the surface
+    // has grown (v6 added `agent_mut` on 2026-10-19) and a hardcoded literal
+    // makes every additive registration edit this test instead of guarding
+    // the report.
+    let sdk_version =
+        shadow_contract::shipped_changelog().latest_version(shadow_contract::Surface::Sdk);
     assert!(
         stdout.contains(&format!(
-            "contract: cli v10, config v2, session v{CURRENT_SESSION_VERSION}, sdk v5"
+            "contract: cli v10, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"

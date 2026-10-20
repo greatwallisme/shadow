@@ -1,0 +1,18 @@
+# clippy 配置（非 lint 等级）
+#
+# 本文件只放 clippy 的**配置项**：MSRV、阈值、禁用方法等。
+# lint 的**等级**（warn / deny）按 Cargo 的设计必须写在 Cargo.toml 的
+# `[workspace.lints.clippy]` 里 —— cargo 不支持在本文件设置 lint 等级，
+# 试图搬移会被静默忽略。
+#
+# 工具链版本由仓库根的 `rust-toolchain.toml` 钉定（与 Cargo.toml 的
+# `rust-version` 一致），避免 stable 推进时新增 lint 把存量代码判成警告。
+
+# 与 Cargo.toml `rust-version` 保持一致：clippy 据此只提示在该版本已经
+# 稳定的写法。
+msrv = "1.96"
+
+# 函数超过该行数才提示。仓库里的长函数都带
+# `#[expect(clippy::too_many_lines, reason = "...")]`，这里的阈值只作用于
+# 没有豁免的函数。
+too-many-lines-threshold = 100

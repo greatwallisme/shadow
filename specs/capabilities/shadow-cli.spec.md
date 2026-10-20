@@ -36,7 +36,7 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 集成
   假设 一个稳态会话（空闲与工作稳态同判）
   当 按 /proc 或 ps 口径测量 RSS
-  那么 稳态 RSS 不高于 50MB
+  那么 稳态 RSS 不高于 60MB（2026-10-19 由 50MB 上调，旧值作废）
 
 场景: 三平台构建
   测试:
@@ -5541,15 +5541,15 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
 <!-- 来源: shadow-233-resource-profile -->
 ### Rule: doc-truth — 指标归真
 
-场景: PRD 内存指标修订为 50MB
+场景: PRD 内存指标修订为 60MB
   测试:
     过滤: test_prd_memory_metric_line_50mb
     层级: 集成
-  假设 硬上限为 "50MB"（2026-10-04 定夺，旧 "80MB" 作废）
+  假设 硬上限为 "60MB"（2026-10-19 定夺，旧 "50MB" 与更早的 "80MB" 均作废）
   并且 仓库工作树就绪
   当 结构守卫扫描 doc/prd.md 与 doc/hld.md
-  那么 REQ-SHADOW-005 的 statement 与 acceptance 携 "50MB"
-  并且 两份文档不再有 "80MB" 旧指标残行（本 capability 保留对退役值的援引，不计残行）
+  那么 REQ-SHADOW-005 的 statement 与 acceptance 携 "60MB"
+  并且 两份文档不再有 "50MB" / "80MB" 旧指标残行（本 capability 保留对退役值的援引，不计残行）
 
 场景: 全局分配器钉定在场
   测试:

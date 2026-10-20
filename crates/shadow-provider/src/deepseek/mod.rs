@@ -36,6 +36,10 @@ pub struct DeepSeekConfig {
     pub max_retries: u32,
     pub request_timeout: Duration,
     pub stream_idle_timeout: Duration,
+    /// The workspace proxy decision (contract 234): `None` installs an
+    /// explicit-direct client, so reqwest never re-reads the environment on
+    /// its own. The assembly sets it from the resolved `[proxy]` plan.
+    pub proxy: Option<shadow_protocol::ProxyPlan>,
     /// Reasoning effort for thinking mode; `None` leaves the endpoint
     /// default in effect. DeepSeek accepts every tier verbatim — including
     /// `max` (official thinking-mode guide) — so no OpenAI-compatibility
@@ -54,6 +58,7 @@ impl DeepSeekConfig {
             max_retries: 3,
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            proxy: None,
             effort: None,
         }
     }
@@ -100,11 +105,15 @@ impl DeepSeekProvider {
         // request timeout PLUS the idle window, so it always fires strictly
         // AFTER `with_idle_timeout` — the provider idle wrapper stays the
         // sole idle authority at every config (contract 091/216).
-        let client = reqwest::Client::builder()
-            .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout + config.stream_idle_timeout)
-            .build()
-            .expect("reqwest client builds");
+        let client = crate::proxy::apply(
+            reqwest::Client::builder()
+                .connect_timeout(config.request_timeout)
+                .read_timeout(config.request_timeout + config.stream_idle_timeout),
+            config.proxy.as_ref(),
+        )
+        .expect("the proxy URL passed the protocol parser")
+        .build()
+        .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: ProviderCapability::deepseek(),

@@ -15,11 +15,9 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use rustls::pki_types::ServerName;
+use std::time::Duration;
 
 /// Upper bound on one HTTP response body (16 MiB): a server trickling an
 /// endless body must not grow client memory without limit (contract 078/081
@@ -33,7 +31,17 @@ pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// therefore refuses from callers (contract 081 third-revision fix: the Lua
 /// bridge consults THIS list — a second hand-maintained copy was exactly the
 /// drift family 081 exists to close). Matching is ASCII case-insensitive.
-pub const MANAGED_HEADERS: [&str; 3] = ["host", "content-length", "connection"];
+///
+/// `proxy-authorization` is managed too (contract 234): on a plaintext
+/// request riding a forward proxy this module derives it from the plan, so a
+/// caller-supplied value would duplicate it; inside a CONNECT tunnel the same
+/// header would reach the ORIGIN and leak the proxy credential.
+pub const MANAGED_HEADERS: [&str; 4] = [
+    "host",
+    "content-length",
+    "connection",
+    "proxy-authorization",
+];
 
 /// True when `name` is one of the [`MANAGED_HEADERS`] (ASCII
 /// case-insensitive).
@@ -82,45 +90,28 @@ pub fn request(
     }
     let (host, port, path, host_header) = parse_url(url)?;
     let https = parse_url_scheme(url)?;
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("{url}: resolve failed: {e}"))?;
-    let deadline = Instant::now() + timeout;
-    let mut last_error = None;
-    let mut stream = None;
-    for addr in addrs {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            last_error = Some("connect deadline elapsed".to_owned());
-            break;
-        }
-        match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(sock) => {
-                stream = Some(sock);
-                break;
-            }
-            Err(e) => last_error = Some(e.to_string()),
-        }
-    }
-    let mut stream = stream.ok_or_else(|| {
-        format!(
-            "{url}: connect failed: {}",
-            last_error.unwrap_or_else(|| "no address".to_owned())
-        )
-    })?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("{url}: read timeout not settable: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("{url}: write timeout not settable: {e}"))?;
+    // Contract 234: the proxy decision is the process-wide plan installed by
+    // the session assembly. An excluded host (and the loopback default)
+    // resolves to `None`, which keeps this path byte-identical to the
+    // historical direct connection.
+    let proxy = crate::proxy::active_endpoint(&host, https);
+    let target = crate::proxy::ProxyTarget::new(host.clone(), port, host_header.clone(), https);
+    let (mut stream, dialed) = crate::proxy::connect(proxy.as_ref(), &target, timeout, url)?;
 
     let payload = body.unwrap_or("");
+    // The request target: origin-form for a direct connection and for an
+    // HTTPS tunnel; ABSOLUTE form when a plaintext HTTP request rides a
+    // forward proxy (RFC 9112 §3.2.2).
+    let target_form = if dialed.absolute_form {
+        url
+    } else {
+        path.as_str()
+    };
     // The Host header carries the authority verbatim, explicit port and IPv6
     // brackets included (RFC 9110 §7.2) — dropping a non-default port breaks
     // strict virtual-host routing.
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {target_form} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
         payload.len()
     );
     for (name, value) in headers {
@@ -142,6 +133,17 @@ pub fn request(
         }
         let _ = write!(head, "{name}: {value}\r\n");
     }
+    // A plaintext HTTP request through a forward proxy authenticates AT the
+    // proxy with `Proxy-Authorization` (a tunnel uses it on CONNECT only).
+    if dialed.absolute_form
+        && let Some(credentials) = proxy.as_ref().and_then(|p| p.credentials())
+    {
+        let _ = write!(
+            head,
+            "Proxy-Authorization: {}\r\n",
+            credentials.basic_authorization()
+        );
+    }
     head.push_str("\r\n");
     // The write arms share the read arm's classification discipline: a
     // socket write/flush that surfaces `WouldBlock` (EAGAIN) is the
@@ -159,18 +161,10 @@ pub fn request(
             format!("{url}: write failed: {e}")
         }
     };
-    let raw = if https {
-        let mut tls = tls_handshake(stream, &host, url)?;
-        tls.write_all(head.as_bytes()).map_err(&write_err)?;
-        tls.write_all(payload.as_bytes()).map_err(&write_err)?;
-        tls.flush().map_err(&write_err)?;
-        read_bounded(&mut tls, url, timeout)?
-    } else {
-        stream.write_all(head.as_bytes()).map_err(&write_err)?;
-        stream.write_all(payload.as_bytes()).map_err(&write_err)?;
-        stream.flush().map_err(&write_err)?;
-        read_bounded(&mut stream, url, timeout)?
-    };
+    stream.write_all(head.as_bytes()).map_err(write_err)?;
+    stream.write_all(payload.as_bytes()).map_err(write_err)?;
+    stream.flush().map_err(write_err)?;
+    let raw = read_bounded(&mut *stream, url, timeout)?;
     parse_http_response(&raw)
 }
 
@@ -178,7 +172,7 @@ pub fn request(
 /// to the shared bounded reader.
 trait ReadWrite: Read + Write {}
 impl ReadWrite for TcpStream {}
-impl ReadWrite for TlsStream {}
+impl ReadWrite for dyn crate::proxy::ProxyStream {}
 
 /// Reads the response to EOF, failing once the buffer exceeds
 /// [`MAX_BODY_BYTES`] (an untrusted server must not OOM the client), then
@@ -196,7 +190,7 @@ impl ReadWrite for TlsStream {}
 /// 2026-09-22 review fix moved the check off the TLS-only exit, where a
 /// plaintext truncation came back as `Ok` with a silently short body.
 fn read_bounded(
-    stream: &mut impl ReadWrite,
+    stream: &mut (impl ReadWrite + ?Sized),
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
@@ -307,13 +301,6 @@ fn chunked_body_terminated(body: &[u8]) -> bool {
     }
 }
 
-/// A rustls client session over a connected TCP stream (pure-Rust TLS: the
-/// ring backend needs no system OpenSSL and builds from source on every
-/// platform, keeping the linux/macOS/windows single-source promise).
-/// `StreamOwned` is rustls' own connection-over-socket adapter, so reads and
-/// writes drive the handshake implicitly.
-type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
-
 /// The shared TLS client configuration: root store (the full embedded
 /// webpki-roots CA set, decoded once per process) plus the verifier. Every
 /// https request reuses it — rebuilding the ~200-certificate store per call
@@ -336,20 +323,6 @@ pub fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
                 .with_no_client_auth(),
         )
     })
-}
-
-/// Completes the TLS handshake over `sock` for `host`, verifying the
-/// certificate chain against the embedded webpki-roots CA set.
-fn tls_handshake(sock: TcpStream, host: &str, url: &str) -> Result<TlsStream, String> {
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|e| format!("{url}: invalid server name `{host}`: {e}"))?;
-    let session = rustls::ClientConnection::new(Arc::clone(tls_client_config()), name)
-        .map_err(|e| format!("{url}: tls session failed: {e}"))?;
-    let mut tls = rustls::StreamOwned::new(session, sock);
-    tls.conn
-        .complete_io(&mut tls.sock)
-        .map_err(|e| format!("{url}: tls handshake failed: {e}"))?;
-    Ok(tls)
 }
 
 /// Parses a full raw HTTP/1.1 response (head + body) into
@@ -603,7 +576,17 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
 
-    use super::{MinimalHttpResponse, parse_http_response, request};
+    use super::{MinimalHttpResponse, is_managed_header, parse_http_response, request};
+
+    #[test]
+    fn test_proxy_authorization_is_managed() {
+        // Contract 234: the forward-proxy arm derives this header from the
+        // plan. A caller value would duplicate it on a plaintext request and
+        // would reach the ORIGIN inside a CONNECT tunnel, leaking the proxy
+        // credential.
+        assert!(is_managed_header("Proxy-Authorization"));
+        assert!(is_managed_header("proxy-authorization"));
+    }
 
     #[test]
     fn test_minimal_http_parses_chunked_and_status() {

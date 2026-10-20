@@ -764,6 +764,53 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                             &mut events,
                         )
                         .await;
+                        // Detached delegations (2026-10-19): rpc is
+                        // turn-driven, so a finished child is delivered at
+                        // the turn boundary and the follow-up turn rides the
+                        // SAME response — the client sees one run's whole
+                        // result, never a late unsolicited turn.
+                        //
+                        // Drain before checking the counter (2026-10-19
+                        // review fix): a child pushes its completion and THEN
+                        // decrements, so the last child leaves `pending == 0`
+                        // with its result still queued; guarding on the
+                        // counter dropped exactly that record.
+                        loop {
+                            let delivered = shadow_core::subagent::deliver_delegation_completions(
+                                &mut agent,
+                                &mut events,
+                            );
+                            if delivered == 0 {
+                                if agent
+                                    .tool_context()
+                                    .subagent
+                                    .as_ref()
+                                    .is_none_or(|runner| runner.pending_background() == 0)
+                                {
+                                    break;
+                                }
+                                let notify = agent
+                                    .tool_context()
+                                    .subagent
+                                    .as_ref()
+                                    .and_then(|runner| runner.completion_notify_internal());
+                                if let Some(notify) = notify {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
+                                        notify.notified(),
+                                    )
+                                    .await;
+                                }
+                                continue;
+                            }
+                            match agent.run_turn().await {
+                                Ok(mut more) => events.append(&mut more),
+                                Err(shadow_core::agent::LoopError::Cancelled) => {
+                                    return Ok(json!({ "ok": false, "interrupted": true }));
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            }
+                        }
                         // Contract 184 F4 revision (exit reap): rpc owns no
                         // session store, so the background faces ride THIS
                         // response's event face — the last stream a client
@@ -848,6 +895,35 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
             shared.cancel.cancel();
             let _resolved = shared.question_gate.resolve(QuestionOutcome::Declined);
             Ok(json!({ "ok": true }))
+        }
+        // One delegation's stop (2026-10-20): narrower than `agent.cancel`,
+        // so the client can abandon a single runaway child and keep the run.
+        // Reading the running ids needs no mutex beyond the agent's own
+        // context handle; a stop mutates the runner's flag table only.
+        "agent.stop" => {
+            let agent = shared.agent.lock().await;
+            let runner = agent
+                .tool_context()
+                .subagent
+                .clone()
+                .ok_or_else(|| "this session has no subagent runner".to_owned())?;
+            let Some(id) = params
+                .get("subagent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                let running = runner.running_subagents();
+                return Ok(json!({ "ok": true, "running": running }));
+            };
+            if runner.stop_subagent(id) {
+                Ok(json!({ "ok": true, "stopped": id }))
+            } else {
+                // An unknown or already-finished id is answered as a failed
+                // request, not a silent success: a client that believes it
+                // stopped a runaway child would stop watching it.
+                Err(format!("no running delegation with id `{id}`"))
+            }
         }
         "agent.reset" => {
             let agent = shared.agent.lock().await;

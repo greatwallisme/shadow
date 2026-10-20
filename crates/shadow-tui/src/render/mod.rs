@@ -25,10 +25,13 @@ use diff::minimal_line_diff;
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
-use subagent_view::{SUBAGENT_STREAM_MAP_CAP, face_line_count, project_face};
+use subagent_view::{
+    SUBAGENT_STREAM_MAP_CAP, SUBAGENT_VIEW_PAINT_BLOCKS, face_line_count, project_face,
+    reasoning_face_lines,
+};
 pub use subagent_view::{
-    StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel, SubagentViewRow,
-    stream_face_lines, subagent_view_key,
+    StopRequestState, StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel,
+    SubagentViewRow, stream_face_lines, subagent_view_key,
 };
 
 /// Maximum number of streamed text lines kept in memory.
@@ -1010,6 +1013,36 @@ pub enum TimelineBlock {
 /// 052): oldest blocks are evicted so memory stays linear over a long
 /// session.
 const MAX_TIMELINE_BLOCKS: usize = 200;
+
+/// Whether a block is a `task` card that still owns a RUNNING delegation
+/// row (2026-10-20). Such a card is the anchor every child record resolves
+/// its owning row through, so [`Model::enforce_timeline_budget`] never
+/// evicts it while the delegation lives: dropping it orphaned every later
+/// child event and produced a notice per event, which is what filled the
+/// timeline in the first place.
+fn is_live_delegation_anchor(block: &TimelineBlock) -> bool {
+    let TimelineBlock::Tool { card, .. } = block else {
+        return false;
+    };
+    card.tool_name == "task"
+        && card
+            .subagent_rows
+            .as_deref()
+            .is_some_and(|rows| rows.iter().any(|row| row.state == SubagentState::Running))
+}
+
+/// The lag notice's stable prefix (2026-10-20): [`Model::note_live_view_lag`]
+/// finds the existing row by this text instead of a stored index, because the
+/// timeline evicts from the front and any memoized offset would drift.
+const LAG_NOTICE_PREFIX: &str = "live view lagged";
+
+/// The coalesced lag notice body: the cumulative dropped count plus the one
+/// fact an operator can act on (the view is behind the stream, not broken).
+fn lag_message(total: u64) -> String {
+    format!(
+        "{LAG_NOTICE_PREFIX}: {total} events dropped so far — the live view is behind the stream"
+    )
+}
 
 /// One block's memoized wrapped-row count keyed by width (contract 185):
 /// `Cell` over `(width, rows)` so `&self` height walks can fill it. A block
@@ -2231,6 +2264,11 @@ pub struct Model {
     /// persistently broken sessions dir costs one notice per delegation
     /// instead of one per keypress.
     warned_subagent_log_reads: std::collections::HashSet<String>,
+    /// The delegations the OPERATOR requested a stop for (2026-10-20): the
+    /// wire spells an operator stop and a genuine failure identically
+    /// (`SubagentStop { ok: false }`), so the view needs this to say
+    /// "stopped by request" instead of "stop failed".
+    stop_requested: std::collections::HashSet<String>,
     /// The open `/status` panel (contract 190): the cache-diagnostics
     /// snapshot opened by the Status submit arm, closed by Esc — same
     /// modal discipline as the `/mcp` panel.
@@ -3288,6 +3326,7 @@ impl Model {
             subagent_streams: Vec::new(),
             hydrated_subagent_logs: std::collections::HashSet::new(),
             warned_subagent_log_reads: std::collections::HashSet::new(),
+            stop_requested: std::collections::HashSet::new(),
             status_panel: None,
             resume_picker: None,
             rewind_picker: None,
@@ -3415,9 +3454,7 @@ impl Model {
             rows: std::sync::OnceLock::new(),
             height: BlockHeight::default(),
         });
-        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-            self.blocks.pop_front();
-        }
+        self.enforce_timeline_budget();
         self.invalidate_wrapped_height();
     }
 
@@ -3433,9 +3470,7 @@ impl Model {
             height: BlockHeight::default(),
             seq,
         });
-        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-            self.blocks.pop_front();
-        }
+        self.enforce_timeline_budget();
         self.invalidate_wrapped_height();
     }
 
@@ -3474,9 +3509,7 @@ impl Model {
                 closed: false,
                 height: BlockHeight::default(),
             });
-            while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-                self.blocks.pop_front();
-            }
+            self.enforce_timeline_budget();
         }
         if let Some(TimelineBlock::Reasoning {
             source,
@@ -4065,7 +4098,7 @@ impl Model {
             EventKind::ToolCall { tool_name, .. } => tool_name.clone(),
             _ => String::new(),
         };
-        let folded = self.fold_subagent_row(&origin.subagent_id, |row| {
+        self.fold_subagent_row(&origin.subagent_id, |row| {
             if !action.is_empty() {
                 row.last_action.clone_from(&action);
             }
@@ -4076,20 +4109,15 @@ impl Model {
                 row.tokens_live = row.tokens_live.saturating_add(*completion_tokens);
             }
         });
-        if !folded
-            && action.is_empty()
-            && let EventKind::TurnUsage {
-                completion_tokens, ..
-            } = kind
-        {
-            // A usage frame with no owning row (unknown card) degrades to a
-            // plain notice — the cost fact stays visible (the lifecycle arm
-            // below keeps the same face for the summary rollup).
-            self.push_notice(Notice::info(format!(
-                "Subagent {}: {} output tokens",
-                origin.agent_name, completion_tokens
-            )));
-        }
+        // An orphaned usage frame (no owning row: the card was evicted, or a
+        // resume replay predates the spawn) is DELIBERATELY SILENT
+        // (2026-10-20). This used to append "Subagent <agent>: N output
+        // tokens" once per model round; with the card gone that is a notice
+        // per turn, which is what buried the timeline. The cost fact is not
+        // lost — the delegation's `SubagentUsage` rollup still reaches
+        // `apply_subagent_usage` (with duration and rounds) and the session's
+        // own token accounting lives in the footer, neither of which depends
+        // on the card existing.
     }
 
     fn apply_subagent_start(
@@ -4202,9 +4230,20 @@ impl Model {
     /// child count (`SUBAGENT_STREAM_MAP_CAP`, oldest-inserted evicted so
     /// a fan-out-heavy session cannot accumulate unbounded buffers).
     fn record_subagent_stream(&mut self, subagent_id: &str, event: &Event) {
-        let Some(face) = project_face(&event.kind) else {
+        let Some(mut face) = project_face(&event.kind) else {
             return;
         };
+        // An operator-requested stop ends the child with `ok: false` (it did
+        // not complete its work), which the wire spells identically to a
+        // genuine failure. In the view that read as `stop failed` right after
+        // the operator pressed `x` — as if the stop had not landed
+        // (2026-10-20). The request itself is render-layer state, so the
+        // wording is corrected here without touching the wire vocabulary.
+        if self.stop_requested.contains(subagent_id)
+            && matches!(&event.kind, EventKind::SubagentStop { ok: false, .. })
+        {
+            face = StreamFace::Lifecycle("stopped by request".to_owned());
+        }
         self.stream_entry(subagent_id).push_face(face, event.ts);
         // An expanded `task` card renders this stream as its live tail
         // (REQ-SHADOW-038-TUI): the per-block height memo (contract 185)
@@ -4462,6 +4501,7 @@ impl Model {
             scroll: 0,
             follow: true,
             wrapped_rows_memo: None,
+            stop_state: StopRequestState::Idle,
         });
         true
     }
@@ -4606,10 +4646,42 @@ impl Model {
         // former "O(1) call-id index" claim had no contract backing and the
         // set had no readers (contract 151 revision, third-party review
         // 2026-10-07 TU-4).
-        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-            self.blocks.pop_front();
-        }
+        self.enforce_timeline_budget();
         self.invalidate_wrapped_height();
+    }
+
+    /// Evicts oldest-first until the timeline fits [`MAX_TIMELINE_BLOCKS`],
+    /// but NEVER evicts a `task` card that still owns a row (2026-10-20).
+    ///
+    /// Rationale: child payload events resolve their owning row by scanning
+    /// the timeline for the `task` card that spawned them. Evicting that card
+    /// turns every subsequent child event into an orphan, and the fallback
+    /// faces (the usage notice, the stop notice) then append a row per event
+    /// — which pushes more cards out, which orphans more events. Measured on
+    /// a 53-minute delegation: a burst of lag notices filled the 200-block
+    /// budget, both `task` cards were evicted, and the timeline then showed
+    /// "Subagent general-purpose: N output tokens" once per model round. A
+    /// card holding live delegations is the anchor for that child's records,
+    /// so it outlives the budget; the budget then falls on the other blocks.
+    /// When EVERY block is a delegation card the floor is raised rather than
+    /// dropping the anchors (bounded by the number of live delegations).
+    fn enforce_timeline_budget(&mut self) {
+        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+            // Remove the oldest block that is NOT a live delegation anchor.
+            let victim = self
+                .blocks
+                .iter()
+                .position(|block| !is_live_delegation_anchor(block));
+            match victim {
+                Some(index) => {
+                    self.blocks.remove(index);
+                }
+                // Nothing but anchors left: keep them (the live delegations
+                // are the only thing this timeline is showing; the count is
+                // bounded by how many delegations actually run at once).
+                None => break,
+            }
+        }
     }
 
     /// Folds a `ToolResult` event into the card resolved by `call_id` — a
@@ -5081,11 +5153,48 @@ impl Model {
             details: notice.details,
             height: BlockHeight::default(),
         });
-        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-            self.blocks.pop_front();
-        }
+        self.enforce_timeline_budget();
         // The notice pane contributes to the wrapped height (contract 071).
         self.invalidate_wrapped_height();
+    }
+
+    /// Records that the OPERATOR asked for this delegation to stop
+    /// (2026-10-20), so the stream can render the terminal `ok: false`
+    /// record as "stopped by request" rather than as a failure. Called only
+    /// when the runner accepted the request.
+    pub fn note_stop_requested(&mut self, subagent_id: &str) {
+        self.stop_requested.insert(subagent_id.to_owned());
+    }
+
+    /// Records one live-bus lag, coalesced (2026-10-20): the FIRST lag of a
+    /// burst appends one warning; later lags in the same burst update that
+    /// row's count in place. `total` is the producer's cumulative dropped
+    /// count, so the operator sees the real magnitude instead of one row per
+    /// dropped window. Without this a long delegation's reasoning stream
+    /// (hundreds of deltas against a 256-slot bus) filled the 200-block
+    /// timeline with identical "live view lagged" rows and evicted the
+    /// `task` cards — which then made every child event an orphan and
+    /// produced the "Subagent X: N output tokens" cascade.
+    pub fn note_live_view_lag(&mut self, total: u64) {
+        // Resolve the row by its stable prefix, not a stored index: the
+        // timeline evicts from the front, so any index memo would point at a
+        // different block after the next push.
+        let existing = self.blocks.iter().rposition(|block| {
+            matches!(block, TimelineBlock::Notice { message, .. }
+                if message.starts_with(LAG_NOTICE_PREFIX))
+        });
+        if let Some(index) = existing
+            && let Some(TimelineBlock::Notice {
+                message, height, ..
+            }) = self.blocks.get_mut(index)
+        {
+            *message = lag_message(total);
+            height.invalidate();
+            self.invalidate_wrapped_height();
+            return;
+        }
+        let notice = Notice::warn(lag_message(total));
+        self.push_notice(notice);
     }
 }
 
@@ -5650,11 +5759,11 @@ impl Renderer {
     /// real content height (the same draw-seeded precedent as
     /// `set_measured_height`).
     fn draw_subagent_view_overlay(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
-        let title = {
+        let (title, stop_state) = {
             let Some(panel) = model.subagent_view.as_ref() else {
                 return;
             };
-            match panel.selected_row() {
+            let title = match panel.selected_row() {
                 Some(row) => format!(
                     "subagent {} ({}/{})",
                     row.label,
@@ -5662,7 +5771,8 @@ impl Renderer {
                     panel.rows.len()
                 ),
                 None => "subagent".to_owned(),
-            }
+            };
+            (title, panel.stop_state)
         };
         let stream = model.subagent_view.as_ref().and_then(|panel| {
             let id = &panel.selected_row()?.subagent_id;
@@ -5672,24 +5782,7 @@ impl Renderer {
                 .find(|(stream_id, _)| stream_id == id)
                 .map(|(_, stream)| stream)
         });
-        let mut rows: Vec<Line> = Vec::new();
-        match stream {
-            Some(stream) if !stream.is_empty() => {
-                for block in &stream.blocks {
-                    self.push_stream_face(&mut rows, &block.face);
-                }
-            }
-            _ => {
-                rows.push(Line::from(self.span(
-                    "no in-process buffer for this run — the live view keeps the current process only",
-                    Some(self.palette.dim),
-                )));
-            }
-        }
-        rows.push(Line::from(self.span(
-            "esc close · tab next agent · ↑↓ scroll",
-            Some(self.palette.dim),
-        )));
+        let rows = self.subagent_view_rows(stream);
         let viewport = usize::from(area.height).saturating_sub(2).max(1);
         // The scroll bound is the WRAPPED height (review fix): the
         // Paragraph folds long lines through the same WordWrapper the
@@ -5743,10 +5836,22 @@ impl Renderer {
             }
         }
         let offset = model.subagent_view.as_ref().map_or(0, |panel| panel.scroll);
+        // The key hint and the stop face belong in the BORDER FOOTER, not in
+        // the scrolling body (2026-10-20): as a body row the hint scrolled
+        // off the top as soon as an operator paged up — the operator's own
+        // report was "下方没有看到任何提示如何关闭". A `title_bottom` line is
+        // painted on every frame regardless of the offset, and it names the
+        // terminate key the view actually implements.
+        let hint = if stop_state == StopRequestState::Idle {
+            "x  stop selected \u{b7} tab  next agent \u{b7} \u{2191}\u{2193}/pgup/pgdn  scroll \u{b7} esc  close".to_owned()
+        } else {
+            format!("{} \u{b7} esc close", stop_state.footer_text())
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(self.span(title, Some(self.palette.accent)));
+            .title(self.span(title, Some(self.palette.accent)))
+            .title_bottom(self.span(hint, Some(self.palette.dim)));
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(rows)
@@ -5755,6 +5860,57 @@ impl Renderer {
                 .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
             area,
         );
+    }
+
+    /// The visible rows of the open live view: the trailing window of the
+    /// selected child's stream, or the degraded face when there is no
+    /// in-process buffer (2026-10-20 extraction).
+    fn subagent_view_rows<'a>(&self, stream: Option<&SubagentStream>) -> Vec<Line<'a>> {
+        let mut rows: Vec<Line> = Vec::new();
+        match stream {
+            Some(stream) if !stream.is_empty() => {
+                // Paint only the trailing window: unfolding and wrapping
+                // EVERY buffered block each frame is what made the view fall
+                // behind the bus on a long run (408 blocks / 2.1 MB /
+                // ~13k rows). The buffer still holds the whole run for
+                // hydration; the paint is bounded.
+                let painted = stream.blocks.iter().skip(
+                    stream
+                        .blocks
+                        .len()
+                        .saturating_sub(SUBAGENT_VIEW_PAINT_BLOCKS),
+                );
+                let painted_count = painted.count();
+                for block in stream.blocks.iter().skip(
+                    stream
+                        .blocks
+                        .len()
+                        .saturating_sub(SUBAGENT_VIEW_PAINT_BLOCKS),
+                ) {
+                    self.push_stream_face(&mut rows, &block.face);
+                }
+                if stream.blocks.len() > painted_count {
+                    // The marker goes at the TAIL of the painted window, not
+                    // the head: follow mode pins the view to the bottom, so a
+                    // head marker would sit above the scroll position and
+                    // never be seen. There it also reads as a boundary — the
+                    // rows above it are outside the window.
+                    rows.push(Line::from(self.span(
+                        format!(
+                            "\u{22ee} earlier blocks not painted (the view paints the newest {SUBAGENT_VIEW_PAINT_BLOCKS} blocks)"
+                        ),
+                        Some(self.palette.dim),
+                    )));
+                }
+            }
+            _ => {
+                rows.push(Line::from(self.span(
+                    "no in-process buffer for this run — the live view keeps the current process only",
+                    Some(self.palette.dim),
+                )));
+            }
+        }
+        rows
     }
 
     /// Unfolds one stream face into render lines (the contract 213
@@ -5768,9 +5924,10 @@ impl Renderer {
     fn stream_block_signature(stream: &SubagentStream) -> u64 {
         let blocks = &stream.blocks;
         let last_len = blocks.back().map_or(0, |block| match &block.face {
-            StreamFace::Text(text) | StreamFace::Lifecycle(text) | StreamFace::Failure(text) => {
-                text.len() as u64
-            }
+            StreamFace::Text(text)
+            | StreamFace::Reasoning(text)
+            | StreamFace::Lifecycle(text)
+            | StreamFace::Failure(text) => text.len() as u64,
             StreamFace::Action { tool, summary } => (tool.len() + summary.len()) as u64,
             StreamFace::Result { tool, .. } => tool.len() as u64,
         });
@@ -5782,6 +5939,16 @@ impl Renderer {
             StreamFace::Text(text) => {
                 for line in text.lines() {
                     rows.push(Line::from(self.span(line.to_owned(), None)));
+                }
+            }
+            // The child's chain of thought renders in the parent timeline's
+            // own voice: the `✻ `-headed rows through `reasoning_row_line`,
+            // which owns the dim-italic style (contract 137). Reusing that
+            // function is the point — a second style would let the child's
+            // thought and the parent's drift apart on screen.
+            StreamFace::Reasoning(text) => {
+                for line in reasoning_face_lines(text) {
+                    rows.push(self.reasoning_row_line(&line));
                 }
             }
             StreamFace::Action { tool, summary } => {
@@ -8320,6 +8487,18 @@ mod tests {
             super::text_content(&super::buffer_lines(terminal.backend().buffer()))
         }
 
+        /// The drawn frame's rows as plain strings (2026-10-20: the footer
+        /// assertions need ROW granularity — a bottom-border check cannot be
+        /// expressed over one concatenated text blob).
+        fn frame_rows(model: &mut Model) -> Vec<String> {
+            let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+            terminal
+                .draw(|frame| renderer.draw(frame, model))
+                .expect("draws");
+            super::buffer_lines(terminal.backend().buffer())
+        }
+
         fn has_foreground(model: &mut Model, want: ratatui::style::Color) -> bool {
             let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
             let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
@@ -8356,6 +8535,30 @@ mod tests {
             assert!(text.contains("child says hi"), "body text: {text}");
             assert!(text.contains("● bash"), "tool action line: {text}");
             assert!(text.contains("⎿ bash ok"), "tool result line: {text}");
+        }
+
+        #[test]
+        fn test_subagent_view_shows_the_childs_reasoning() {
+            // 2026-10-19: the view dropped every `reasoning_delta` through
+            // the projection's `_` arm, so a delegation that ran 287 tool
+            // calls showed no thought at all. The child's chain of thought
+            // now renders with the timeline's `✻ ` head.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                7,
+                EventKind::ReasoningDelta {
+                    text: "weighing the options".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("✻ weighing the options"),
+                "the child's thought is visible: {text}"
+            );
         }
 
         #[test]
@@ -8441,8 +8644,11 @@ mod tests {
             assert!(model.open_subagent_view());
             // A printable character classifies as None: the modal dispatch
             // swallows it before the router, so the editor never sees it.
+            // `x` is the exception by design — it is the stop key
+            // (2026-10-20) — and it is still consumed by the modal, never
+            // typed.
             let press = crossterm::event::Event::Key(KeyEvent::new_with_kind(
-                KeyCode::Char('x'),
+                KeyCode::Char('z'),
                 KeyModifiers::NONE,
                 KeyEventKind::Press,
             ));
@@ -8859,6 +9065,185 @@ mod tests {
                 "the buffer survived: {text}"
             );
             assert_eq!(child_stream_len(&model, "sub-1"), 4);
+        }
+
+        #[test]
+        fn test_subagent_view_footer_is_pinned_and_names_the_stop_key() {
+            // 2026-10-20: the key hint used to be a BODY row, so paging up
+            // scrolled it out of view — the operator's report was "下方没有
+            // 看到任何提示如何关闭". It now rides the block's bottom border
+            // and names the stop key.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            let rows = frame_rows(&mut model);
+            let footer = rows.last().expect("a bottom border row");
+            for needle in ["x", "esc", "tab", "pgup"] {
+                assert!(
+                    footer.contains(needle),
+                    "the pinned footer names {needle}: {footer:?}"
+                );
+            }
+            assert!(
+                footer.contains('╰'),
+                "the hint sits on the bottom border, not in the body: {footer:?}"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_stop_state_reaches_the_footer() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            model.subagent_view.as_mut().expect("open").stop_state =
+                crate::render::StopRequestState::Requested;
+            let rows = frame_rows(&mut model);
+            let footer = rows.last().expect("a bottom border row");
+            assert!(
+                footer.contains("stopping"),
+                "the footer reports the stop request: {footer:?}"
+            );
+            assert!(
+                !footer.contains("tab"),
+                "the idle key hints yield to the stop face: {footer:?}"
+            );
+        }
+
+        #[test]
+        fn test_operator_stop_renders_as_stopped_by_request() {
+            // The wire spells an operator stop and a genuine failure the same
+            // way (`ok: false`); the view must not tell the operator who just
+            // pressed `x` that the stop FAILED.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.note_stop_requested("sub-1");
+            model.apply(typed(
+                9,
+                EventKind::SubagentStop {
+                    subagent_id: "sub-1".to_owned(),
+                    ok: false,
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("stopped by request"),
+                "an operator stop is named as such: {text}"
+            );
+            assert!(
+                !text.contains("stop failed"),
+                "and is not reported as a failure: {text}"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_paints_a_bounded_tail() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            let total = crate::render::subagent_view::SUBAGENT_VIEW_PAINT_BLOCKS + 40;
+            for index in 0..total {
+                model.apply(typed(
+                    index as u64 + 100,
+                    EventKind::ToolCall {
+                        call_id: format!("bulk{index}"),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({"command": format!("cmd{index}")}),
+                    },
+                    "sub-1",
+                    "call-1",
+                ));
+            }
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("earlier blocks not painted"),
+                "the view says it is showing a tail: {text}"
+            );
+            assert!(
+                text.contains(&format!("cmd{}", total - 1)),
+                "the newest block is painted: {text}"
+            );
+            assert!(
+                !text.contains("cmd0 "),
+                "the oldest blocks are outside the painted window"
+            );
+        }
+
+        #[test]
+        fn test_timeline_budget_spares_live_delegation_cards() {
+            // 2026-10-20: evicting a `task` card that still owns a RUNNING
+            // row orphans every later child event, and the fallback faces
+            // then append a notice per event — the cascade that buried the
+            // operator's timeline.
+            let mut model = Model::new();
+            card_with_orphan_row(&mut model);
+            // Make the card's row RUNNING (the anchor condition).
+            if let Some(TimelineBlock::Tool { card, .. }) = model.blocks.front_mut()
+                && let Some(rows) = card.subagent_rows.as_deref_mut()
+                && let Some(row) = rows.first_mut()
+            {
+                row.state = crate::render::SubagentState::Running;
+            }
+            let anchor_call = model
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    TimelineBlock::Tool { card, .. } => Some(card.call_id.clone()),
+                    _ => None,
+                })
+                .expect("the seeded card");
+            for index in 0..(crate::render::MAX_TIMELINE_BLOCKS + 20) {
+                model.warn_notice(format!("filler {index}"));
+            }
+            let survives = model.blocks.iter().any(|block| match block {
+                TimelineBlock::Tool { card, .. } => card.call_id == anchor_call,
+                _ => false,
+            });
+            assert!(survives, "the live delegation card outlives the budget");
+        }
+
+        #[test]
+        fn test_orphan_subagent_usage_is_silent() {
+            let mut model = Model::new();
+            let before = model.blocks.len();
+            model.apply(typed(
+                1,
+                EventKind::TurnUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 1,
+                    completion_tokens: 7,
+                    is_first: false,
+                    is_post_compact: false,
+                    prefix: shadow_protocol::TurnPrefixFingerprint::default(),
+                },
+                "no-such-subagent",
+                "call-x",
+            ));
+            assert_eq!(
+                model.blocks.len(),
+                before,
+                "an orphaned usage frame adds no timeline block"
+            );
+        }
+
+        #[test]
+        fn test_lag_notice_coalesces() {
+            let mut model = Model::new();
+            model.note_live_view_lag(5);
+            model.note_live_view_lag(12);
+            model.note_live_view_lag(30);
+            let rendered = format!("{model:?}");
+            assert_eq!(
+                rendered.matches("live view lagged").count(),
+                1,
+                "one row for the whole burst"
+            );
+            assert!(
+                rendered.contains("30 events"),
+                "the row carries the cumulative count: {rendered}"
+            );
         }
 
         #[test]

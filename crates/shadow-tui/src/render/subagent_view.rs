@@ -36,12 +36,62 @@ pub const SUBAGENT_TEXT_MERGE_MAX: usize = 64 * 1024;
 /// Eviction is oldest-inserted (the vec's natural scan order).
 pub const SUBAGENT_STREAM_MAP_CAP: usize = 128;
 
+/// How many TRAILING stream blocks the live view unfolds per frame
+/// (2026-10-20). The buffer keeps up to [`SUBAGENT_STREAM_CAP`] blocks so a
+/// late-open hydration can replay a whole run, but unfolding EVERY block
+/// into `Line`s and word-wrapping them on every repaint is what let the view
+/// fall behind the event bus: a 53-minute delegation held 408 blocks / 2.1 MB
+/// of reasoning (~13k folded rows), so each repaint re-laid-out the entire
+/// history and the consumer never caught up. Painting a bounded tail keeps
+/// per-frame work O(window) while follow mode still shows the newest lines.
+pub const SUBAGENT_VIEW_PAINT_BLOCKS: usize = 96;
+
+/// The stop request's operator-facing state inside the view (2026-10-20).
+/// `x` used to report ONLY through the main timeline, so an operator looking
+/// at the modal saw nothing happen. The view now carries the
+/// requested/finished face itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StopRequestState {
+    /// No stop requested for the selected row in this view session.
+    #[default]
+    Idle,
+    /// `x` was pressed and the runner accepted the id: the child ends at its
+    /// next checkpoint (a request, never an outcome).
+    Requested,
+    /// The runner had no live delegation under that id (already finished).
+    NotRunning,
+    /// No runner exists on this entry point (a bare embedder / test double).
+    Unavailable,
+}
+
+impl StopRequestState {
+    /// The footer's stop face, or empty when nothing was requested (an idle
+    /// view must never claim a stop happened).
+    #[must_use]
+    pub fn footer_text(self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::Requested => "stopping the selected delegation (ends at its next checkpoint)",
+            Self::NotRunning => "that delegation is not running any more",
+            Self::Unavailable => "stop is unavailable on this entry point",
+        }
+    }
+}
+
 /// One buffered subagent event projected into its operator-facing face.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamFace {
     /// Assistant output text (rendered as the body; consecutive text
     /// events merge into one block so a delta stream reads as prose).
     Text(String),
+    /// The child's chain of thought (2026-10-19 revision): a separate face
+    /// from [`Self::Text`] so the view can render it dim and italic exactly
+    /// like the parent timeline's reasoning block, and so consecutive
+    /// reasoning merges into its own block instead of bleeding into the
+    /// assistant prose. Before this face every child `ReasoningDelta` fell
+    /// through the projection's `_` arm: the view showed a delegation's 287
+    /// tool calls and not one line of what it was thinking.
+    Reasoning(String),
     /// A tool invocation line.
     Action { tool: String, summary: String },
     /// A tool result line (`ok` / `failed`).
@@ -84,17 +134,28 @@ impl SubagentStream {
         true
     }
 
-    /// Appends one already-projected face, merging consecutive text faces
-    /// so a `TextDelta` stream reads as prose instead of one block per
-    /// delta — until the merge bound, so a text-only run splits into
-    /// bounded blocks rather than growing one unbounded `String`.
+    /// Appends one already-projected face, merging consecutive faces of the
+    /// SAME kind so a `TextDelta` stream reads as prose and a
+    /// `ReasoningDelta` stream reads as one thought — until the merge
+    /// bound, so a text-only run splits into bounded blocks rather than
+    /// growing one unbounded `String`. Reasoning never merges into text (or
+    /// the reverse): the two render with different styling, so a shared
+    /// block would lose the boundary.
     pub fn push_face(&mut self, face: StreamFace, ts: chrono::DateTime<chrono::Utc>) {
-        if let (StreamFace::Text(incoming), Some(last)) = (&face, self.blocks.back_mut())
-            && let StreamFace::Text(held) = &mut last.face
-            && held.len() + incoming.len() <= SUBAGENT_TEXT_MERGE_MAX
-        {
-            held.push_str(incoming);
-            return;
+        if let Some(last) = self.blocks.back_mut() {
+            let merged = match (&face, &mut last.face) {
+                (StreamFace::Text(incoming), StreamFace::Text(held))
+                | (StreamFace::Reasoning(incoming), StreamFace::Reasoning(held))
+                    if held.len() + incoming.len() <= SUBAGENT_TEXT_MERGE_MAX =>
+                {
+                    held.push_str(incoming);
+                    true
+                }
+                _ => false,
+            };
+            if merged {
+                return;
+            }
         }
         self.blocks.push_back(StreamBlock { face, ts });
         self.enforce_cap();
@@ -128,6 +189,13 @@ pub(crate) fn project_face(kind: &EventKind) -> Option<StreamFace> {
     match kind {
         EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. } => {
             (!text.is_empty()).then(|| StreamFace::Text(text.clone()))
+        }
+        // The child's chain of thought (2026-10-19 revision, contract 213):
+        // both wire forms project, like the parent timeline's two arms. The
+        // empty-delta guard matches `apply_reasoning_delta` — an empty frame
+        // must not open a blank block.
+        EventKind::ReasoningDelta { text } | EventKind::ReasoningText { text } => {
+            (!text.is_empty()).then(|| StreamFace::Reasoning(text.clone()))
         }
         EventKind::ToolCall {
             tool_name,
@@ -182,6 +250,10 @@ pub struct SubagentViewRow {
 pub fn stream_face_lines(face: &StreamFace) -> Vec<String> {
     match face {
         StreamFace::Text(text) => text.lines().map(str::to_owned).collect(),
+        // The parent timeline's reasoning vocabulary (contract 137/140): the
+        // `✻ ` head marker and the two-space continuation indent, so the
+        // child's thought reads the same in the view as in the timeline.
+        StreamFace::Reasoning(text) => reasoning_face_lines(text),
         StreamFace::Action { tool, summary } => {
             let mut line = format!("\u{25cf} {tool}");
             if !summary.is_empty() {
@@ -208,11 +280,36 @@ pub fn stream_face_lines(face: &StreamFace) -> Vec<String> {
 pub fn face_line_count(face: &StreamFace) -> usize {
     match face {
         StreamFace::Text(text) => text.lines().count(),
+        StreamFace::Reasoning(text) => reasoning_face_lines(text).len(),
         StreamFace::Action { .. }
         | StreamFace::Result { .. }
         | StreamFace::Lifecycle(_)
         | StreamFace::Failure(_) => 1,
     }
+}
+
+/// The plain-text rows of one reasoning face. Shares the parent timeline's
+/// row grammar (`✻ ` head, two-space continuation, blank line for a blank
+/// source line) without sharing its `Model`-bound cache: the stream buffer
+/// already bounds and merges the source, so this projection is per-draw and
+/// cheap.
+pub(crate) fn reasoning_face_lines(source: &str) -> Vec<String> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    source
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                format!("\u{273b} {line}")
+            } else if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect()
 }
 
 /// The open subagent live view (contract 213): which rows the owning task
@@ -239,6 +336,9 @@ pub struct SubagentViewPanel {
     /// the renderer recomputes only on a miss — an append or a resize —
     /// instead of O(buffer) folding per frame.
     pub wrapped_rows_memo: Option<WrappedRowsMemo>,
+    /// The stop request's face for the selected row (2026-10-20): `x` used
+    /// to report only on the main timeline, invisible from inside the modal.
+    pub stop_state: StopRequestState,
 }
 
 /// The cache key + value of the wrapped-row total behind the live view's
@@ -297,6 +397,10 @@ impl SubagentViewPanel {
         self.selected = (self.selected + 1) % self.rows.len();
         self.scroll = 0;
         self.follow = true;
+        // The stop face belongs to the row that was selected when `x` was
+        // pressed; carrying it across a switch would attribute one
+        // delegation's stop to another (2026-10-20).
+        self.stop_state = StopRequestState::Idle;
         // The memo keys on (width, stream signature) only (third-party
         // review 2026-10-05 batch-review finding): two agents with equal
         // block counts and equal last-block lengths collide, and the new
@@ -322,6 +426,11 @@ pub enum SubagentViewKey {
     PageDown,
     /// Move to the next row of the owning card (Tab).
     Switch,
+    /// Request a stop for the SELECTED row's delegation (`x`,
+    /// 2026-10-20). The view only reports the intent: the host holds the
+    /// runner and decides what a stop means, so the render layer keeps its
+    /// no-business-logic boundary.
+    StopSelected,
     /// Close the view (Esc / Ctrl-C — the can-never-trap guarantee — or
     /// Ctrl-R again, the toggle).
     Close,
@@ -342,6 +451,10 @@ pub fn subagent_view_key(event: &crossterm::event::Event) -> Option<SubagentView
         KeyCode::PageUp => Some(SubagentViewKey::PageUp),
         KeyCode::PageDown => Some(SubagentViewKey::PageDown),
         KeyCode::Tab => Some(SubagentViewKey::Switch),
+        // `x` stops the selected delegation (2026-10-20). A bare letter is
+        // safe here: the view swallows every unlisted key already, so no
+        // typing can reach the editor while it is open.
+        KeyCode::Char('x') => Some(SubagentViewKey::StopSelected),
         KeyCode::Esc => Some(SubagentViewKey::Close),
         KeyCode::Char('c' | 'r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             Some(SubagentViewKey::Close)
@@ -354,7 +467,7 @@ pub fn subagent_view_key(event: &crossterm::event::Event) -> Option<SubagentView
 mod tests {
     use super::{
         SUBAGENT_STREAM_CAP, SUBAGENT_TEXT_MERGE_MAX, StreamFace, SubagentStream, SubagentViewKey,
-        project_face, subagent_view_key,
+        face_line_count, project_face, stream_face_lines, subagent_view_key,
     };
     use crate::render::{Event, EventKind};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -386,12 +499,20 @@ mod tests {
 
     #[test]
     fn test_projection_covers_the_visible_vocabulary() {
-        // The visible set: text / tool call / tool result / error / the
-        // three lifecycle kinds. Everything else is accounting noise.
+        // The visible set: text / reasoning / tool call / tool result /
+        // error / the three lifecycle kinds. Everything else is accounting
+        // noise. Reasoning joins the set on 2026-10-19: it was silently
+        // dropped, so a child that thought for minutes showed only tools.
         let visible = [
             EventKind::TextDelta {
                 index: 0,
                 text: "hi".to_owned(),
+            },
+            EventKind::ReasoningDelta {
+                text: "thinking".to_owned(),
+            },
+            EventKind::ReasoningText {
+                text: "thinking".to_owned(),
             },
             EventKind::ToolCall {
                 call_id: "c".to_owned(),
@@ -491,6 +612,76 @@ mod tests {
     }
 
     #[test]
+    fn test_reasoning_faces_merge_and_stay_separate_from_text() {
+        // 2026-10-19: a child's chain of thought is a visible face and
+        // merges like text — but never INTO the text block, because the two
+        // render with different styling and a shared block would erase the
+        // boundary.
+        let mut stream = SubagentStream::default();
+        assert!(stream.record(&ev(
+            1,
+            EventKind::ReasoningDelta {
+                text: "first ".to_owned(),
+            }
+        )));
+        assert!(stream.record(&ev(
+            2,
+            EventKind::ReasoningDelta {
+                text: "thought".to_owned(),
+            }
+        )));
+        assert_eq!(stream.len(), 1, "consecutive reasoning merges");
+        assert_eq!(
+            stream.blocks.front().map(|block| &block.face),
+            Some(&StreamFace::Reasoning("first thought".to_owned())),
+            "the merged block holds the whole thought"
+        );
+        // Assistant text after reasoning opens its own block.
+        assert!(stream.record(&ev(
+            3,
+            EventKind::TextDelta {
+                index: 0,
+                text: "answer".to_owned(),
+            }
+        )));
+        assert_eq!(stream.len(), 2, "reasoning and text never share a block");
+        assert_eq!(
+            stream.blocks.back().map(|block| &block.face),
+            Some(&StreamFace::Text("answer".to_owned()))
+        );
+        // The whole-block replay form folds the same way.
+        assert!(stream.record(&ev(
+            4,
+            EventKind::ReasoningText {
+                text: "again".to_owned(),
+            }
+        )));
+        assert_eq!(stream.len(), 3, "the replay form reopens reasoning");
+    }
+
+    #[test]
+    fn test_reasoning_face_renders_the_timeline_grammar() {
+        // The view's reasoning rows carry the same `✻ ` head and two-space
+        // continuation the parent timeline uses (contract 137), plus the
+        // blank-line pass-through.
+        let lines = stream_face_lines(&StreamFace::Reasoning(
+            "first line\n\nsecond line".to_owned(),
+        ));
+        assert_eq!(
+            lines,
+            vec![
+                "\u{273b} first line".to_owned(),
+                String::new(),
+                "  second line".to_owned(),
+            ]
+        );
+        assert_eq!(
+            face_line_count(&StreamFace::Reasoning("a\nb".to_owned())),
+            2
+        );
+    }
+
+    #[test]
     fn test_merged_text_block_is_byte_bounded() {
         // The merge bound (review fix): a text-only run splits into blocks
         // once one block reaches SUBAGENT_TEXT_MERGE_MAX bytes — the buffer
@@ -575,9 +766,15 @@ mod tests {
             subagent_view_key(&key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             Some(SubagentViewKey::Close)
         );
-        // A printable character is swallowed (never reaches the editor).
+        // `x` requests a stop for the selected row (2026-10-20).
         assert_eq!(
             subagent_view_key(&key(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Some(SubagentViewKey::StopSelected)
+        );
+        // Another printable character is swallowed (never reaches the
+        // editor).
+        assert_eq!(
+            subagent_view_key(&key(KeyCode::Char('z'), KeyModifiers::NONE)),
             None
         );
         // Releases never navigate.
@@ -608,6 +805,7 @@ mod tests {
             scroll: 0,
             follow: true,
             wrapped_rows_memo: None,
+            stop_state: super::StopRequestState::Idle,
         };
         let mut panel = panel;
         // Scroll up takes over from follow.

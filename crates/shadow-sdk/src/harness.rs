@@ -158,6 +158,10 @@ impl AgentHarness {
                     // dedicated `[agent] subagent_turn_timeout_secs` key, not
                     // the parent turn's budget.
                     turn_timeout: limits.subagent_turn_timeout,
+                    // Contract 216 parity with the CLI funnel: the same
+                    // resolved `stream_max_retries` reaches every child loop,
+                    // not just the parent agent assembled below.
+                    stream_max_retries: Some(limits.stream_max_retries),
                 },
                 custom_specs: Vec::new(),
                 // The SDK harness builds with no config layers: the default
@@ -352,6 +356,15 @@ impl AgentHarness {
         &self.agent
     }
 
+    /// Mutable access to the loop (2026-10-19): a host that must inject a
+    /// harness fact at a turn boundary (a finished detached delegation) needs
+    /// the same handle the control plane uses. Mutation stays a host concern
+    /// — the SDK itself still drives every turn through `start`.
+    #[must_use]
+    pub fn agent_mut(&mut self) -> &mut AgentLoop {
+        &mut self.agent
+    }
+
     /// The mid-session background harvest (contract 184 F4 + the 041
     /// review): records every background hook dispatch that has FINISHED
     /// under its true outcome and mints the pending failure kinds plus
@@ -419,6 +432,33 @@ impl AgentHarness {
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.agent.cancel();
+    }
+
+    /// Stops ONE delegation by id, leaving the turn running (2026-10-20).
+    /// Returns whether a live delegation carried that id — `false` means it
+    /// already finished, and the embedder should report that rather than
+    /// assume the child is gone.
+    ///
+    /// Narrower than [`Self::cancel`] on purpose: a host that dispatched a
+    /// fan-out needs to abandon one wrong dispatch without discarding the
+    /// rest of the turn.
+    pub fn stop_subagent(&self, subagent_id: &str) -> bool {
+        self.agent
+            .tool_context()
+            .subagent
+            .as_ref()
+            .is_some_and(|runner| runner.stop_subagent(subagent_id))
+    }
+
+    /// The delegation ids a host can currently stop (2026-10-20).
+    #[must_use]
+    pub fn running_subagents(&self) -> Vec<String> {
+        self.agent
+            .tool_context()
+            .subagent
+            .as_ref()
+            .map(|runner| runner.running_subagents())
+            .unwrap_or_default()
     }
 
     /// Clears a previous cancel so `inject` / `start` work again.

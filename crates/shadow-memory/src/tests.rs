@@ -42,10 +42,23 @@ fn test_theme_file_frontmatter() {
     assert_eq!(parsed.description, "prefers uv for Python");
     assert_eq!(parsed.kind, MemoryType::Feedback);
     assert_eq!(parsed.body, "body text");
-    // An unknown type is rejected.
+    // An unknown type is rejected — and the message names the closed
+    // vocabulary, so a dream/reflection writer that invented a category
+    // sees the legal words in the settle diagnostic.
     let bad = markdown.replace("type: feedback", "type: vector");
     let error = MemoryEntry::from_markdown(&bad).expect_err("invalid type");
     assert!(matches!(error, MemoryError::InvalidType(_)));
+    let message = error.to_string();
+    assert!(
+        message.contains("vector"),
+        "the offending value rides the message: {message}"
+    );
+    for allowed in ["user", "feedback", "project", "reference"] {
+        assert!(
+            message.contains(allowed),
+            "the message names the legal type `{allowed}`: {message}"
+        );
+    }
 }
 
 #[test]

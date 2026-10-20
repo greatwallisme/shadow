@@ -32,6 +32,14 @@ Don't exhaustively read anything. Look only for things you already suspect matte
 
 For each thing worth remembering, write or update a memory file at the top level of the memory directory. Use the memory file format and type conventions from your system prompt's auto-memory section — it's the source of truth for what to save, how to structure it, and what NOT to save.
 
+The frontmatter `type` is a CLOSED vocabulary: use exactly one of `user`,
+`feedback`, `project`, `reference`. Never invent a category such as `finding`,
+`note`, `insight`, or `todo` — a file carrying any other word is kept on disk
+but NOT indexed, so it becomes invisible to recall. If an EXISTING topic file
+carries an invented type, rewrite its frontmatter with the closest legal type
+(finding/insight → `project` unless it is user guidance or an external
+pointer) so the file gets indexed again.
+
 Focus on:
 - Merging new signal into existing topic files rather than creating near-duplicates
 - Converting relative dates ("yesterday", "last week") to absolute dates so they remain interpretable after time passes

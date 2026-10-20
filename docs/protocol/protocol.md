@@ -61,6 +61,7 @@
 | `agent.cancel` | — | `{ "ok": true }` | 取消在飞回合（回合运行中即时生效，经共享取消句柄） |
 | `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
 | `agent.compact` | — | `{ "ok": true, "events": [ ... ] }` | 手动压缩回合 |
+| `agent.stop` | `{ "subagent_id"?: "..." }` | `{ "ok": true, "stopped": "<id>" }` / `{ "ok": true, "running": [ "<id>", ... ] }` | 终止**单个**子代理，父回合继续运行（2026-10-20）。带 `subagent_id` 时停止该委派并回显 `stopped`；省略（或空串）时改为列出当前可终止的 id。未知或已结束的 id 回 `-32000`（`no running delegation with id ...`），不谎报成功。排队路径（非即时臂）：需要经 agent 上下文取 runner，且必须与它所收窄的回合保持到达序一致；整回合的 `agent.cancel` 仍走即时臂 |
 | `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }`。**仅 shadow rpc 传输面实现**——`shadow rpc` 二进制与编程客户端；`shadow-sdk` 进程内 `AgentHarness` 的 gate 注入面为后续合约（当前 SDK 会话中该工具返回无交互面错误） |
 | `mcp.servers` | — | `{ "servers": [ { "name", "transport", "trusted", "tools": [ { "name", "description" } ] } ] }` | 已接线 MCP 服务器报告（contract 183）；tools 元素为 `{name, description}` 摘要（2026-09-14 修订，v1 为字符串数组）。**仅 shadow rpc 传输面实现**——MCP 接线报告属 CLI 装配面，`shadow-sdk` 参考面无从产报告（2026-09-28 修订，SD-1 归真） |
 

@@ -4,7 +4,7 @@
 //! their full `type_name` path, functions by path references AND signatures
 //! — so a rename, removal, module move or SIGNATURE change breaks this guard,
 //! and the `Surface::Sdk` ledger must carry the v1 frozen baseline plus the
-//! v2/v3/v4/v5 registered changes. A pub-surface change without a matching ledger
+//! v2/v3/v4/v5/v6 registered changes. A pub-surface change without a matching ledger
 //! entry is a silent contract violation by construction (the honest scope:
 //! renames, removals, moves and signature changes are caught mechanically;
 //! additions are covered by the review discipline that pairs every surface
@@ -201,6 +201,7 @@ fn test_sdk_type_surface_frozen() {
     let _ = AgentHarness::last_events;
     let _ = AgentHarness::subscribe;
     let _ = AgentHarness::agent_ref;
+    let _ = AgentHarness::agent_mut;
     let _ = AgentHarness::harvest_background_faces;
     let _ = AgentHarness::is_cancelled;
     let _ = AgentHarness::interrupt_event;
@@ -248,9 +249,9 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         ledger.latest_version(shadow_contract::Surface::Sdk),
-        5,
-        "the ledger carries v2 (handle_rpc/conformance), v3 (client faces), v4 (exit background harvest) \
-         and v5 (new_with_limits collapse parameter): {sdk_versions:?}"
+        6,
+        "the ledger carries v2 (handle_rpc/conformance), v3 (client faces), v4 (exit background harvest), \
+         v5 (new_with_limits collapse parameter) and v6 (agent_mut): {sdk_versions:?}"
     );
 }
 

@@ -218,8 +218,31 @@ struct SseDelta {
     /// on the assistant tool-call message.
     #[serde(default)]
     reasoning_content: Option<String>,
+    /// The OpenAI-compatible deliberation spelling (contract 136 revision,
+    /// 2026-10-19): some gateways serve thinking models under the
+    /// `reasoning` key instead of `reasoning_content`. Both are the same
+    /// wire fact — the chain of thought — so the parser accepts either
+    /// spelling rather than losing the entire reasoning face on such an
+    /// endpoint (the observed production shape: `reasoning` plus a
+    /// `reasoning_details` mirror in every frame).
+    #[serde(default)]
+    reasoning: Option<String>,
+    /// The structured mirror some gateways emit alongside `reasoning`
+    /// (`[{"type":"reasoning.text","index":0,"text":"..."}]`). It carries the
+    /// same text as its sibling, so it is read ONLY when neither of the two
+    /// string fields is present — the fallback keeps one reasoning chunk per
+    /// frame instead of double-counting the same deliberation.
+    #[serde(default)]
+    reasoning_details: Vec<SseReasoningDetail>,
     #[serde(default)]
     tool_calls: Vec<SseToolCallDelta>,
+}
+
+/// One entry of a gateway's `delta.reasoning_details` array.
+#[derive(Debug, Default, Deserialize)]
+struct SseReasoningDetail {
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,6 +324,9 @@ fn parse_data(
     }
 
     for choice in chunk.choices {
+        // Read the chain of thought BEFORE the tool-call fragments move out of
+        // the delta (the borrow checker enforces the single-pass read).
+        let reasoning = reasoning_text_of(&choice.delta);
         // A delta may carry tool-call fragments AND text in the same frame;
         // both are processed — accumulating the tool call never drops the
         // text (contract 052).
@@ -319,7 +345,12 @@ fn parse_data(
         // Reasoning precedes content within a frame (thinking comes before
         // the answer), and all three delta kinds are processed — capturing
         // the chain of thought never drops text or tool calls (contract 136).
-        if let Some(reasoning) = choice.delta.reasoning_content
+        // The wire spelling differs by endpoint (contract 136 revision):
+        // `reasoning_content` on the vendor's native shape, `reasoning`
+        // (often mirrored in `reasoning_details`) on OpenAI-compatible
+        // gateways. Precedence is first-non-empty, so one frame yields ONE
+        // reasoning chunk and the mirror never double-counts it.
+        if let Some(reasoning) = reasoning
             && !reasoning.is_empty()
         {
             out.push(ParsedChunk::Emit(ProviderChunk::Reasoning {
@@ -336,6 +367,31 @@ fn parse_data(
         }
     }
     Ok(out)
+}
+
+/// The frame's chain-of-thought text under any of the wire spellings
+/// (contract 136 revision, 2026-10-19): `reasoning_content` (the native
+/// DeepSeek shape) wins, then `reasoning` (OpenAI-compatible gateways), then
+/// the joined `reasoning_details[].text` mirror. Fewer than one non-empty
+/// source means no reasoning chunk — an empty `reasoning` frame followed by
+/// a populated one must not emit an empty delta.
+fn reasoning_text_of(delta: &SseDelta) -> Option<String> {
+    if let Some(text) = delta.reasoning_content.as_deref()
+        && !text.is_empty()
+    {
+        return Some(text.to_owned());
+    }
+    if let Some(text) = delta.reasoning.as_deref()
+        && !text.is_empty()
+    {
+        return Some(text.to_owned());
+    }
+    let joined: String = delta
+        .reasoning_details
+        .iter()
+        .filter_map(|detail| detail.text.as_deref())
+        .collect();
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Converts accumulated tool-call fragments into emitted tool-call chunks.
@@ -859,6 +915,96 @@ mod tests {
                 |c| matches!(c, ProviderChunk::ToolCall { tool_name, .. } if tool_name == "echo")
             ),
             "the tool call is emitted: {ok:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_gateway_spelling_emits_reasoning_chunk() {
+        // Contract 136 revision (2026-10-19): OpenAI-compatible gateways
+        // stream the deliberation under `reasoning` and mirror it in
+        // `reasoning_details`. Before this face those frames produced ZERO
+        // reasoning events, so a whole session looked like it never thought
+        // even though the tokens were billed as completion.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"role":"assistant","reasoning":"","reasoning_details":[{"index":0,"type":"reasoning.text","text":""}]}}]}"#,
+                r#"{"choices":[{"delta":{"reasoning":"We","reasoning_details":[{"index":0,"type":"reasoning.text","text":"We"}]}}]}"#,
+                r#"{"choices":[{"delta":{"reasoning":" need","reasoning_details":[{"index":0,"type":"reasoning.text","text":" need"}]}}]}"#,
+                r#"{"choices":[{"delta":{"content":" OK"}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let reasoning: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            vec!["We".to_owned(), " need".to_owned()],
+            "the gateway spelling emits one reasoning chunk per non-empty frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_details_fallback_when_strings_absent() {
+        // The mirror is read only when neither string spelling is present:
+        // one frame must never emit the same deliberation twice.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"a"},{"index":1,"type":"reasoning.text","text":"b"}]}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let reasoning: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            vec!["ab".to_owned()],
+            "the details mirror joins into one chunk, not one per entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_content_precedes_gateway_spelling() {
+        // Both spellings in one frame is a gateway quirk; precedence is
+        // `reasoning_content` first, so the parser still yields one chunk.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"reasoning_content":"native","reasoning":"gateway","reasoning_details":[{"text":"mirror"}]}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let reasoning: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            vec!["native".to_owned()],
+            "exactly one reasoning chunk, from the highest-precedence spelling"
         );
     }
 

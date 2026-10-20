@@ -921,6 +921,102 @@ impl AsyncWrite for SseFace {
     }
 }
 
+/// Dials the SSE socket, routing through the workspace proxy plan when one
+/// applies (contract 234).
+///
+/// The direct arm is the historical `TcpStream::connect` byte for byte. The
+/// proxy arm opens the proxy socket, runs the tunnel negotiation on the
+/// blocking pool (the exchange is synchronous by shape), then hands the
+/// tunnel's inside back to the async runtime — TLS toward the TARGET is
+/// still `sse_tls_face`'s job, so the trust face stays single-sourced.
+async fn dial_sse_socket(
+    server: &str,
+    base_url: &str,
+    host: &str,
+    port: u16,
+    authority: String,
+    https: bool,
+    timeout: Duration,
+) -> Result<TcpStream, McpError> {
+    let Some(endpoint) = shadow_protocol::proxy::active_endpoint(host, https) else {
+        return TcpStream::connect((host, port))
+            .await
+            .map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("{base_url}: connect failed: {e}"),
+            });
+    };
+    let stream = TcpStream::connect((endpoint.host(), endpoint.port()))
+        .await
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: proxy {endpoint}: connect failed: {e}"),
+        })?;
+    let target = shadow_protocol::proxy::ProxyTarget::new(host.to_owned(), port, authority, https);
+    let mut blocking = stream.into_std().map_err(|e| McpError::Transport {
+        server: server.to_owned(),
+        message: format!("{base_url}: proxy socket conversion failed: {e}"),
+    })?;
+    // `into_std` PRESERVES the socket's non-blocking flag (tokio documents
+    // this). The negotiation below is synchronous `read`/`write`, so without
+    // switching back it would fail instantly with `WouldBlock` instead of
+    // waiting for the proxy. Blocking is restored for the negotiation and
+    // the handle returns to the runtime in the final `from_std`.
+    blocking
+        .set_nonblocking(false)
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: proxy socket blocking mode failed: {e}"),
+        })?;
+    // A silent proxy would otherwise block the negotiation thread forever:
+    // `negotiate_tunnel`'s deadline is only checked BETWEEN reads. The read
+    // timeout turns a stalled proxy into a named error.
+    blocking
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: proxy socket timeout failed: {e}"),
+        })?;
+    blocking
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: proxy socket timeout failed: {e}"),
+        })?;
+    let base = base_url.to_owned();
+    let (socket, result) = tokio::task::spawn_blocking(move || {
+        let result = shadow_protocol::proxy::negotiate_tunnel(
+            &endpoint,
+            &target,
+            &mut blocking,
+            timeout,
+            &base,
+        );
+        (blocking, result)
+    })
+    .await
+    .map_err(|e| McpError::Transport {
+        server: server.to_owned(),
+        message: format!("{base_url}: proxy negotiation task failed: {e}"),
+    })?;
+    result.map_err(|message| McpError::Transport {
+        server: server.to_owned(),
+        message,
+    })?;
+    // Hand the socket back to tokio in non-blocking mode (the `TcpStream`
+    // contract `from_std` requires).
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: proxy socket runtime mode failed: {e}"),
+        })?;
+    TcpStream::from_std(socket).map_err(|e| McpError::Transport {
+        server: server.to_owned(),
+        message: format!("{base_url}: proxy socket conversion failed: {e}"),
+    })
+}
+
 /// Wraps a connected socket in a TLS session when the endpoint is https —
 /// the handshake MUST complete before the GET is written, closing the
 /// plaintext-dial-into-443 failure mode the review surfaced. Plaintext
@@ -1039,7 +1135,7 @@ impl SseTransport {
             extra_headers: extra_headers.clone(),
         };
         let (tx, rx) = mpsc::channel(16);
-        let (reader, endpoint) = Self::open(server, base_url, &extra_headers).await?;
+        let (reader, endpoint) = Self::open(server, base_url, timeout, &extra_headers).await?;
         if let Ok(mut slot) = message_url.write() {
             *slot = endpoint;
         }
@@ -1068,6 +1164,7 @@ impl SseTransport {
     async fn open(
         server: &str,
         base_url: &str,
+        timeout: Duration,
         extra_headers: &[(String, String)],
     ) -> Result<(BufReader<SseFace>, String), McpError> {
         // URL/authority parsing consumes the shadow-protocol single source
@@ -1088,12 +1185,16 @@ impl SseTransport {
                 message: format!("{base_url}: {message}"),
             }
         })?;
-        let stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| McpError::Transport {
-                server: server.to_owned(),
-                message: format!("{base_url}: connect failed: {e}"),
-            })?;
+        let stream = dial_sse_socket(
+            server,
+            base_url,
+            &host,
+            port,
+            authority.clone(),
+            https,
+            timeout,
+        )
+        .await?;
         let mut face =
             sse_tls_face(server, base_url, stream, https, &host, Self::tls_config()).await?;
         // The Host header carries the authority verbatim — explicit port and
@@ -1271,28 +1372,29 @@ impl SseTransport {
             // new event loop binds to the same hub, write face and message
             // url slot, so reverse responses follow the re-resolved
             // endpoint (contract 226).
-            let (reader, endpoint) = Self::open(server, &self.base_url, &self.extra_headers)
-                .await
-                .map_err(|error| {
-                    // Strip ONE leading "`{server}`: " prefix the connect
-                    // error already carries (batch 4c2, third-party review
-                    // MF-7): `replace` rewrote EVERY occurrence — a server
-                    // name appearing inside the message body would have been
-                    // mangled too. Exactly one layer: `strip_prefix`, and only
-                    // when the message actually leads with it.
-                    let server_prefix = format!("`{server}`: ");
-                    let detail = match &error {
-                        McpError::Transport { message, .. }
-                        | McpError::Protocol { message, .. }
-                        | McpError::Handshake { message, .. } => message
-                            .strip_prefix(&server_prefix)
-                            .map_or_else(|| message.clone(), str::to_owned),
-                    };
-                    McpError::Transport {
-                        server: server.to_owned(),
-                        message: format!("event stream dropped and reconnect failed: {detail}"),
-                    }
-                })?;
+            let (reader, endpoint) =
+                Self::open(server, &self.base_url, self.timeout, &self.extra_headers)
+                    .await
+                    .map_err(|error| {
+                        // Strip ONE leading "`{server}`: " prefix the connect
+                        // error already carries (batch 4c2, third-party review
+                        // MF-7): `replace` rewrote EVERY occurrence — a server
+                        // name appearing inside the message body would have been
+                        // mangled too. Exactly one layer: `strip_prefix`, and only
+                        // when the message actually leads with it.
+                        let server_prefix = format!("`{server}`: ");
+                        let detail = match &error {
+                            McpError::Transport { message, .. }
+                            | McpError::Protocol { message, .. }
+                            | McpError::Handshake { message, .. } => message
+                                .strip_prefix(&server_prefix)
+                                .map_or_else(|| message.clone(), str::to_owned),
+                        };
+                        McpError::Transport {
+                            server: server.to_owned(),
+                            message: format!("event stream dropped and reconnect failed: {detail}"),
+                        }
+                    })?;
             if let Ok(mut slot) = self.message_url.write() {
                 *slot = endpoint;
             }
@@ -1777,6 +1879,22 @@ pub(crate) async fn read_line_limited_for_test<R: tokio::io::AsyncBufRead + Unpi
     buf: &mut String,
 ) -> Result<Result<usize, String>, std::io::Error> {
     read_line_limited(reader, buf).await
+}
+
+/// Test-visible alias for [`dial_sse_socket`] (contract 234 revision): the
+/// proxy arm's socket-mode handling is pinned by a real loopback CONNECT
+/// exchange, which needs the dial without a full transport assembly.
+#[cfg(test)]
+pub(crate) async fn dial_sse_socket_for_test(
+    server: &str,
+    base_url: &str,
+    host: &str,
+    port: u16,
+    authority: String,
+    https: bool,
+    timeout: Duration,
+) -> Result<TcpStream, McpError> {
+    dial_sse_socket(server, base_url, host, port, authority, https, timeout).await
 }
 
 /// Test-visible alias for [`response_frames`]: the body-mode family

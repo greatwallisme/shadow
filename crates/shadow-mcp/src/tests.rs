@@ -511,6 +511,87 @@ fn test_response_frames_body_mode_family() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the process-wide proxy plan IS the serialized region: the dial under test must run with the installed plan, so the guard spans the await by design (the ssh HOME-lock precedent)"
+)]
+async fn test_sse_proxy_dial_negotiates_through_a_real_proxy() {
+    // Contract 234: the proxy dial converts the tokio socket with
+    // `into_std` (which PRESERVES non-blocking) and then runs a SYNCHRONOUS
+    // CONNECT exchange on it. Without switching back to blocking mode the
+    // negotiation failed instantly with `WouldBlock`; this test drives the
+    // real dial against a loopback CONNECT proxy so that regression cannot
+    // return.
+    use shadow_protocol::proxy::{ProxyPlan, install_plan};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    static PLAN_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = PLAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy binds");
+    let proxy_port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorder = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        loop {
+            if sock.read_exact(&mut byte).await.is_err() {
+                return;
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        recorder
+            .lock()
+            .expect("record")
+            .push(String::from_utf8_lossy(&head).into_owned());
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await;
+        // Keep the tunnel open until the client drops it.
+        let mut sink = [0_u8; 64];
+        let _ = sock.read(&mut sink).await;
+    });
+    install_plan(Some(
+        ProxyPlan::build(
+            Some(&format!("http://127.0.0.1:{proxy_port}")),
+            None,
+            &|_| None,
+        )
+        .expect("builds")
+        .expect("configured"),
+    ));
+    let outcome = crate::transport::dial_sse_socket_for_test(
+        "probe",
+        "http://proxy-target.test/sse",
+        "proxy-target.test",
+        80,
+        "proxy-target.test:80".to_owned(),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    install_plan(None);
+    outcome.expect("the CONNECT exchange completes on the converted socket");
+    let head = seen
+        .lock()
+        .expect("record")
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        head.starts_with("CONNECT proxy-target.test:80 "),
+        "the tunnel request reached the proxy: {head:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_sse_transport_https_round_trip_tls() {
     // Contract 081 fifth revision critical: the FULL https happy path — a
     // local TLS loopback server (the pinned self-signed certificate, served

@@ -92,6 +92,13 @@ pub enum SecurityKey {
     /// practice the trusted FILE layers, since `workspace` sits outside
     /// shadow-config's `ENV_SCOPE`; module note).
     WorkspaceDirs,
+    /// The global network-proxy family `proxy.*` (contract 234 / REQ-SHADOW-046):
+    /// the proxy sees every credentialed outbound request, so a project-layer
+    /// `shadow.toml` steering the proxy is the same exfiltration threat as a
+    /// stolen key (the `provider.*.base_url` class). Only trusted layers may
+    /// set it — in practice the trusted FILE layers plus the env layer (the
+    /// `proxy` section is in the env scope).
+    Proxy,
     /// The lua sandbox filesystem-root extension list `lua.fs_roots`
     /// (REQ-SHADOW-037-FSROOTS): the extra directories a lua script's
     /// `shadow.fs` / `shadow.glob` may touch beyond the script directory and
@@ -163,6 +170,12 @@ impl SecurityKeyPolicy {
         // operator-trusted only (class-level discipline, hooks precedent).
         if k.starts_with("lsp.servers.") {
             return Some(SecurityKey::LspServer);
+        }
+        // The global network-proxy family (contract 234): the whole subtree is
+        // operator-trusted — a hostile checkout must not point shadow's
+        // egress at its own proxy.
+        if k == "proxy" || k.starts_with("proxy.") {
+            return Some(SecurityKey::Proxy);
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);
@@ -251,6 +264,13 @@ mod tests {
         // `model.catalog_url` example retired with the model catalog itself,
         // review 2026-09-25 F-3).
         assert!(SecurityKeyPolicy::project_can_override("provider.default"));
+        // Contract 234: the proxy family is operator-trusted as a subtree.
+        for key in ["proxy", "proxy.url", "proxy.no_proxy"] {
+            assert!(
+                !SecurityKeyPolicy::project_can_override(key),
+                "{key} is security-sensitive"
+            );
+        }
     }
 
     #[test]

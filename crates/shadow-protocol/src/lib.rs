@@ -18,6 +18,7 @@ pub mod hashing;
 pub mod http;
 pub mod pathing;
 pub mod platform;
+pub mod proxy;
 pub mod question;
 pub mod redact;
 pub mod rpc;
@@ -42,6 +43,9 @@ pub use event::{
 pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
+pub use proxy::{
+    NoProxy, ProxyCredentials, ProxyEndpoint, ProxyPlan, ProxyScheme, ProxySource, ProxyTarget,
+};
 pub use question::{
     ASK_USER_QUESTION_TOOL_NAME, QuestionAnnotationEntry, QuestionAnswer, QuestionOption,
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,

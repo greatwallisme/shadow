@@ -223,6 +223,7 @@ fn deepseek_config(
         cfg.api_key = Some(key);
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "deepseek")?;
+    cfg.proxy = shadow_protocol::proxy::active_plan();
     Ok(cfg)
 }
 
@@ -251,6 +252,7 @@ fn openai_config(
         cfg.api_key = Some(key);
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "openai")?;
+    cfg.proxy = shadow_protocol::proxy::active_plan();
     Ok(cfg)
 }
 
@@ -276,6 +278,7 @@ fn anthropic_config(
         cfg.api_key = Some(key);
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "anthropic")?;
+    cfg.proxy = shadow_protocol::proxy::active_plan();
     Ok(cfg)
 }
 
@@ -3030,6 +3033,13 @@ pub(crate) fn child_boundary_from(
         // turn's `[agent] turn_timeout_secs` no longer doubles as the
         // child's model-latency budget (default None = unbounded).
         turn_timeout: limits.subagent_turn_timeout,
+        // The mid-stream retry budget (contract 216) is a SESSION limit,
+        // not a parent-loop-only face: a delegation otherwise healed a
+        // stalled stream on the loop's built-in default while the
+        // operator's `provider.<active>.stream_max_retries` never reached
+        // it. `resolve_session_limits` resolved it once for the session;
+        // the same value now rides every child loop.
+        stream_max_retries: Some(limits.stream_max_retries),
     }
 }
 
@@ -3300,8 +3310,25 @@ pub(crate) fn precheck_hooks() -> Result<shadow_config::Config, String> {
     // The vault source installs on the ONE shared assembly face, so every
     // entry mode (run/rpc/interactive/serve) resolves `vault://` references
     // through the same file-backed source (REQ-SHADOW-040-CLI).
+    //
+    // ORDER MATTERS: the proxy URL may itself be a `vault://` reference, and
+    // the resolver is read off the config handed to the proxy builder.
+    // Installing the source first is what makes such a configuration
+    // resolvable at startup; the reverse order failed every one of them with
+    // "no vault source installed".
     let project_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    crate::vault_cmd::install_vault_source(config, &project_root)
+    let config = crate::vault_cmd::install_vault_source(config, &project_root)?;
+    // Contract 234: the proxy decision installs on the same shared assembly
+    // face every entry mode passes through, BEFORE any provider or MCP client
+    // is built. A malformed proxy is a startup error (the type-strict
+    // discipline): silently falling back to direct would bypass the
+    // operator's egress policy.
+    let proxy = shadow_config::proxy_plan_from_config(Some(&config))?;
+    if let Some(plan) = &proxy {
+        crate::err_out(format!("shadow: {}", plan.report_line()));
+    }
+    shadow_protocol::proxy::install_plan(proxy);
+    Ok(config)
 }
 
 /// The config-shaped startup gates every entry face resolves BEFORE the
@@ -4918,6 +4945,58 @@ pub async fn run(
     };
     if let Some(mut rx) = debug_rx {
         drain_debug_traces_to_stderr(&mut rx);
+    }
+    // Detached delegations (2026-10-19): `run` is turn-driven, so it delivers
+    // completions at its own turn boundary and drives follow-up turns while
+    // children are still running. Without this a `task background` here would
+    // be an orphan — which is why the tool refuses the flag on a runner with
+    // no wake source; this loop is what makes the flag legal.
+    //
+    // The drain comes FIRST, before the pending check (2026-10-19 review
+    // fix): a child publishes its completion and THEN decrements the counter,
+    // so the last child to finish leaves `pending == 0` with its result still
+    // queued. A guard on `pending > 0` therefore skipped the drain in the
+    // single-background-child case — the one every `run` invocation with the
+    // flag actually hits — and the result was dropped exactly as the blocking
+    // path's loss shape did. The loop now exits only when a drain found
+    // nothing AND no child is still running.
+    loop {
+        let delivered =
+            shadow_core::subagent::deliver_delegation_completions(&mut agent, &mut events);
+        if delivered == 0 {
+            if agent
+                .tool_context()
+                .subagent
+                .as_ref()
+                .is_none_or(|runner| runner.pending_background() == 0)
+            {
+                break;
+            }
+            // Wait for at least one child to finish (the notify is armed by
+            // the production funnel). A timeout keeps a wedged child from
+            // pinning the process forever; the next iteration re-checks.
+            let notify = agent
+                .tool_context()
+                .subagent
+                .as_ref()
+                .and_then(|runner| runner.completion_notify_internal());
+            if let Some(notify) = notify {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+                    .await;
+            }
+            continue;
+        }
+        // A delivered completion rides the next request's tail: drive one
+        // more turn so the model actually reads it.
+        match agent.run_turn().await {
+            Ok(mut follow_up) => events.append(&mut follow_up),
+            Err(e) => {
+                err_out(format!(
+                    "shadow: warning: background delegation turn failed: {e}"
+                ));
+                break;
+            }
+        }
     }
     // Contract 160: a successful turn feeds the auto-memory observer
     // (fire-and-forget; the derivation itself never blocks this path).
@@ -9662,6 +9741,29 @@ mod tests {
             boundary.turn_timeout,
             Some(std::time::Duration::from_mins(5)),
             "the boundary takes the child clock from the dedicated key"
+        );
+    }
+
+    #[test]
+    fn test_child_boundary_carries_stream_retry_budget() {
+        // Contract 216 boundary face: the resolved
+        // `provider.<active>.stream_max_retries` reaches the child boundary.
+        // The pre-fix mapping dropped it entirely, so every delegation
+        // healed a stalled stream on the loop's built-in 3 while the
+        // operator's configured budget only ever reached the parent.
+        let limits = shadow_config::SessionLimits {
+            context_window: 200_000,
+            max_output_tokens: None,
+            turn_timeout: None,
+            subagent_turn_timeout: None,
+            accepts_images: false,
+            stream_max_retries: 10,
+        };
+        let boundary = crate::run::child_boundary_from(&limits);
+        assert_eq!(
+            boundary.stream_max_retries,
+            Some(10),
+            "the child boundary carries the resolved mid-stream budget"
         );
     }
 
