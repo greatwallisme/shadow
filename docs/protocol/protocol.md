@@ -136,6 +136,12 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 | `error` | `kind`, `message` | 中断 / 故障 |
 | `workspace_dirs_changed` | `dirs` | 附加工作目录全集合快照（合约 232，wire v28）：`--add-dir`/`[workspace] additional_directories` 种子非空时与每次 `/add-dir` 成功臂各落一条；resume 取最后一条恢复集合，fork 经父前缀继承 |
 
+流式块的两个面（2026-10-21 内存修订）：
+- **实时流**（SDK `subscribe` / `agent.debug` 通知）逐片段推送 `text_delta` / `reasoning_delta`，同一流式块的全部片段**共享该块的 `seq`**——按 `seq` 去重/续传的消费方把一个块当作一个位置事件处理；拼接同 `seq` 片段即得整块文本。
+- **回合返回列表**（`agent.run` 的 `events`）中每个流式块恰一条事件，`text` 为该块全部片段按到达序拼接，`text_delta.index` 为块首片段的序号；`seq` 仍为位置连续计数。
+- 子代理（带 `origin`）的 `text_delta` / `reasoning_delta` 只走实时流（`seq` 取父回合当前尾 `seq`，不推进任何游标），不进入父回合返回列表；子代理完整转写由运行时写入其运行日志（`sessions/<会话>/subagents/<子代理>.jsonl`）。
+- `resource_alert` 不再写入会话 JSONL（诊断日志与 incident bundle 承载）；旧会话中既有的 `resource_alert` 行照常可读。
+
 `agent.cancel` 之后：
 - 若取消落在在飞回合上，该次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`（该臂不携 `events` 数组——2026-09-28 修订，形状归真）。
 - 取消后的下一次 `agent.run` 不驱动 provider 请求，直接返回 `{ "ok": true, "events": [error/interrupted 标记] }`；标记为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`，构造器单源）；`agent.inject` 返回 `-32000` 错误（`cannot inject after cancel; call reset first`，文本钉定且无库面前缀——SD-5 归真）。

@@ -121,6 +121,33 @@ satisfies: [REQ-SHADOW-047-DIAG]
   当 检测器评估
   那么 无任何判定产出
 
+场景: 持续高 CPU 判定不要求心跳停滞（2026-10-21 现场修订）
+  测试:
+    过滤: test_detector_cpu_sustained_while_progressing
+    层级: 单元
+  假设 尾部 cpu_sustained_secs 窗口内平均 CPU 超阈值且事件心跳持续推进的样本窗
+  当 检测器评估两次
+  那么 首次恰产出一条 cpu_sustained 判定并附 CPU 读数、最热线程名与 ≥窗口时长
+  并且 同一持续段第二次评估不再产出
+
+场景: 短时突发不触发持续高 CPU
+  测试:
+    过滤: test_detector_cpu_sustained_ignores_short_bursts
+    层级: 单元
+  假设 窗口内前数秒满核、其余空闲、平均低于阈值的样本窗
+  当 检测器评估
+  那么 无任何判定产出
+
+场景: 内存增长判定携带 CPU 且具滞回（2026-10-21 现场修订）
+  测试:
+    过滤: test_detector_memory_alert_carries_cpu_and_hysteresis
+    层级: 单元
+  假设 RSS 持续爬升后斜率短暂回落、再小幅增长、最后越过再触发步长
+  当 检测器逐段评估
+  那么 首段产出的 memory_growth 判定附 CPU 读数与最热线程名
+  并且 短暂回落与随后小幅增长均不再产出
+  并且 越过再触发步长后恰再产出一条
+
 <!-- 来源: REQ-SHADOW-047-DIAG -->
 ### Rule: diag-incident — 尸检 bundle
 
@@ -175,6 +202,14 @@ satisfies: [REQ-SHADOW-047-DIAG]
   假设 常规窗口与告警窗口样本流
   当 落盘
   那么 常规窗口按节流间隔写、告警窗口逐样本写
+
+场景: 诊断跟随宿主当前会话（2026-10-21 现场修订：/resume 后数据仍记在启动会话名下）
+  测试:
+    过滤: test_diagnostics_follow_the_host_session_switch
+    层级: 单元
+  假设 诊断以宿主会话单元启动于会话 first，随后单元被改指向 resumed
+  当 采样器下一个 tick 跟随会话并写一次 incident
+  那么 metrics 文件以 resumed 重新打开，incident 的 meta.json 记 session_id 为 resumed
 
 <!-- 来源: REQ-SHADOW-047-DIAG -->
 ### Rule: diag-panic — panic 捕获

@@ -128,7 +128,7 @@ pub fn stderr_sink_enabled(interactive: bool, log_to_stderr: bool, env_level_set
 /// home is unresolvable.
 pub fn assemble_diag(
     inputs: &DiagInputs,
-    session_id: Option<String>,
+    session: shadow_diag::SessionCell,
     log_ring: shadow_diag::LogRing,
     on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
 ) -> Option<DiagHandle> {
@@ -146,8 +146,9 @@ pub fn assemble_diag(
         incidents_keep,
         settings.metrics_keep_days,
         home,
-    );
-    let handle = shadow_diag::spawn(config, session_id, Some(log_ring), on_alert)?;
+    )
+    .with_cpu_sustained_secs(settings.cpu_sustained_secs);
+    let handle = shadow_diag::spawn(config, session, Some(log_ring), on_alert)?;
     if let Some(snapshot) = inputs.snapshot.as_ref() {
         handle.set_config_snapshot(snapshot);
     }
@@ -157,45 +158,25 @@ pub fn assemble_diag(
 
 /// The headless-mode assembly (run / rpc / serve, REQ-SHADOW-047-CLI): the
 /// turn future owns `&mut AgentLoop` there, so alerts do not ride the live
-/// bus — the callback persists each fire straight into the session JSONL
-/// (the SessionClosed host-record precedent, `append_batch` keeps the
-/// version-downgrade discipline) and logs it. `echo_stderr` adds a
-/// `shadow: warning:` line for the run face, whose stderr IS the operator
-/// channel; rpc/serve keep stdout/stderr protocol-clean.
+/// bus. An alert is harness self-observation, not conversation: it is
+/// written to the diagnostics log (with the incident bundle the detector
+/// already wrote) and never to the session JSONL (2026-10-21 user decision).
+/// `echo_stderr` adds a `shadow: warning:` line for the run face, whose
+/// stderr IS the operator channel; rpc/serve keep stdout/stderr
+/// protocol-clean.
 #[must_use]
 pub fn assemble_headless(
     inputs: &DiagInputs,
-    persist: Option<(shadow_rollout::SessionStore, String)>,
+    session_id: Option<String>,
     echo_stderr: bool,
 ) -> Option<DiagHandle> {
     let log_ring = shadow_diag::LogRing::new(shadow_diag::DEFAULT_LOG_RING_CAP);
     init_tracing(&inputs.settings, false, Some(log_ring.clone()));
-    let session_id = persist.as_ref().map(|(_, sid)| sid.clone());
-    assemble_diag(inputs, session_id, log_ring, move |alert| {
-        let event = alert_to_event(alert);
-        if let Some((store, sid)) = persist.as_ref()
-            && let Err(error) = store.append_batch(sid, std::slice::from_ref(&event))
-        {
-            tracing::warn!(%error, "resource alert persist failed");
-        }
-        tracing::warn!(
-            alert = alert.alert,
-            cpu_milli_pct = ?alert.cpu_milli_pct,
-            rss_bytes = ?alert.rss_bytes,
-            hot_thread = ?alert.hot_thread,
-            "diagnostics resource alert"
-        );
+    let session = std::sync::Arc::new(std::sync::RwLock::new(session_id));
+    assemble_diag(inputs, session, log_ring, move |alert| {
+        log_alert(alert);
         if echo_stderr {
-            crate::err_out(format!(
-                "shadow: warning: resource alert {} ({}ms){}",
-                alert.alert,
-                alert.duration_ms,
-                alert
-                    .hot_thread
-                    .as_deref()
-                    .map(|thread| format!(", hot thread {thread}"))
-                    .unwrap_or_default()
-            ));
+            crate::err_out(format!("shadow: warning: {}", alert_summary(alert)));
         }
     })
 }
@@ -208,11 +189,7 @@ pub fn assemble_serve(
     inputs: &DiagInputs,
     session_id: &str,
 ) -> (Option<DiagHandle>, Option<shadow_server::MetricsSource>) {
-    let handle = assemble_headless(
-        inputs,
-        Some((crate::run::session_store(), session_id.to_owned())),
-        false,
-    );
+    let handle = assemble_headless(inputs, Some(session_id.to_owned()), false);
     let metrics = handle.as_ref().map(|handle| {
         let share = handle.share();
         shadow_server::MetricsSource(std::sync::Arc::new(move || metrics_json(&share)))
@@ -244,24 +221,35 @@ fn install_panic_hook_once(home: &std::path::Path, keep: usize) {
     });
 }
 
-/// Maps one detector fire onto the session event vocabulary (turn_id `diag`
-/// and seq 0 follow the SessionClosed host-record precedent; the caller
-/// persists through `append_batch` and folds it into its own view).
+/// Writes one alert fire to the diagnostics log with every reading — the
+/// durable record of an alert (the incident bundle carries the forensics).
+pub fn log_alert(alert: &AlertRecord) {
+    tracing::warn!(
+        alert = alert.alert,
+        duration_ms = alert.duration_ms,
+        cpu_milli_pct = ?alert.cpu_milli_pct,
+        rss_bytes = ?alert.rss_bytes,
+        hot_thread = ?alert.hot_thread,
+        "diagnostics resource alert"
+    );
+}
+
+/// One line naming an alert and its readings — the stderr face and the
+/// `--debug` trace body share it.
 #[must_use]
-pub fn alert_to_event(alert: &AlertRecord) -> shadow_protocol::Event {
-    shadow_protocol::Event {
-        seq: 0,
-        ts: shadow_core::agent::session_clock().now(),
-        turn_id: "diag".to_owned(),
-        kind: shadow_protocol::EventKind::ResourceAlert {
-            alert: alert.alert.to_owned(),
-            cpu_milli_pct: alert.cpu_milli_pct,
-            rss_bytes: alert.rss_bytes,
-            duration_ms: alert.duration_ms,
-            hot_thread: alert.hot_thread.clone(),
-        },
-        origin: None,
+pub fn alert_summary(alert: &AlertRecord) -> String {
+    use std::fmt::Write as _;
+    let mut line = format!("resource alert {} ({}ms)", alert.alert, alert.duration_ms);
+    if let Some(cpu) = alert.cpu_milli_pct {
+        let _ = write!(line, ", cpu {:.1}%", f64::from(cpu) / 1_000.0);
     }
+    if let Some(rss) = alert.rss_bytes {
+        let _ = write!(line, ", rss {}MiB", rss / (1024 * 1024));
+    }
+    if let Some(thread) = alert.hot_thread.as_deref() {
+        let _ = write!(line, ", hot thread {thread}");
+    }
+    line
 }
 
 /// The SIGUSR2 face (unix): each signal writes a `manual` incident bundle;
@@ -624,20 +612,5 @@ mod tests {
             manifest.contains("pprof = { version = \"0.15\", optional = true"),
             "pprof is optional"
         );
-    }
-
-    #[test]
-    fn test_alert_to_event_mapping() {
-        let alert = AlertRecord {
-            alert: shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED,
-            cpu_milli_pct: Some(99_000),
-            rss_bytes: Some(100),
-            duration_ms: 12_000,
-            hot_thread: Some("worker".to_owned()),
-            at: chrono::Utc::now(),
-        };
-        let event = alert_to_event(&alert);
-        assert_eq!(event.kind.type_name(), "resource_alert");
-        assert_eq!(event.turn_id, "diag");
     }
 }

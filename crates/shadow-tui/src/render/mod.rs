@@ -26,8 +26,8 @@ pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
 use subagent_view::{
-    SUBAGENT_STREAM_MAP_CAP, SUBAGENT_VIEW_PAINT_BLOCKS, face_line_count, project_face,
-    reasoning_face_lines,
+    SUBAGENT_STREAM_MAP_CAP, SUBAGENT_STREAMS_TOTAL_BYTES_CAP, SUBAGENT_VIEW_PAINT_BLOCKS,
+    face_line_count, project_face, reasoning_face_lines,
 };
 pub use subagent_view::{
     StopRequestState, StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel,
@@ -555,6 +555,14 @@ pub enum SubagentState {
     Failed,
     /// Resume replay: no stop record was ever seen for this row.
     Unknown,
+    /// The owning `task` call resolved while this row still ran and no stop
+    /// record came (2026-10-21: an operator interrupt drops the delegation
+    /// before its stop record is written). The child is gone; the elapsed
+    /// time is frozen at the moment the result landed.
+    Interrupted {
+        /// Elapsed milliseconds at the moment the owning call resolved.
+        elapsed_ms: u64,
+    },
 }
 
 impl ToolCard {
@@ -1035,6 +1043,35 @@ fn is_live_delegation_anchor(block: &TimelineBlock) -> bool {
 /// finds the existing row by this text instead of a stored index, because the
 /// timeline evicts from the front and any memoized offset would drift.
 const LAG_NOTICE_PREFIX: &str = "live view lagged";
+
+/// The stable prefix of one alert kind's row (2026-10-21): the in-place
+/// refresh finds the row by it.
+fn resource_alert_prefix(alert: &str) -> String {
+    format!("resource alert: {alert} ")
+}
+
+/// One alert row's text: the kind, how long the condition held, and every
+/// reading the fire carried (the incident bundle has the rest).
+fn resource_alert_message(
+    alert: &str,
+    duration_ms: u64,
+    cpu_milli_pct: Option<u32>,
+    rss_bytes: Option<u64>,
+    hot_thread: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = format!("{}({duration_ms}ms)", resource_alert_prefix(alert));
+    if let Some(cpu) = cpu_milli_pct {
+        let _ = write!(line, ", cpu {:.1}%", f64::from(cpu) / 1_000.0);
+    }
+    if let Some(rss) = rss_bytes {
+        let _ = write!(line, ", rss {}MiB", rss / (1024 * 1024));
+    }
+    if let Some(thread) = hot_thread {
+        let _ = write!(line, ", hot thread: {thread}");
+    }
+    line
+}
 
 /// The coalesced lag notice body: the cumulative dropped count plus the one
 /// fact an operator can act on (the view is behind the stream, not broken).
@@ -2795,6 +2832,13 @@ fn subagent_row_face(row: &SubagentRow) -> String {
             )
         }
         SubagentState::Unknown => format!("{} · unknown outcome (stop record lost)", row.label),
+        SubagentState::Interrupted { elapsed_ms } => {
+            format!(
+                "{} · interrupted after {}",
+                row.label,
+                format_duration_ms(elapsed_ms)
+            )
+        }
     }
 }
 
@@ -2820,7 +2864,7 @@ fn subagent_row_glyph(row: &SubagentRow) -> &'static str {
     match row.state {
         SubagentState::Running => "\u{23f3}",
         SubagentState::Finished => "\u{2713}",
-        SubagentState::Failed => "\u{2717}",
+        SubagentState::Failed | SubagentState::Interrupted { .. } => "\u{2717}",
         SubagentState::Unknown => "\u{00b7}",
     }
 }
@@ -4053,20 +4097,13 @@ impl Model {
                 rss_bytes,
                 duration_ms,
                 hot_thread,
-            } => {
-                use std::fmt::Write as _;
-                let mut line = format!("resource alert: {alert} ({duration_ms}ms)");
-                if let Some(cpu) = cpu_milli_pct {
-                    let _ = write!(line, ", cpu {:.1}%", f64::from(cpu) / 1_000.0);
-                }
-                if let Some(rss) = rss_bytes {
-                    let _ = write!(line, ", rss {:.0}MiB", rss as f64 / 1_048_576.0);
-                }
-                if let Some(thread) = hot_thread {
-                    let _ = write!(line, ", hot thread: {thread}");
-                }
-                self.push_notice(Notice::warn(line));
-            }
+            } => self.note_resource_alert(
+                &alert,
+                duration_ms,
+                cpu_milli_pct,
+                rss_bytes,
+                hot_thread.as_deref(),
+            ),
         }
     }
 
@@ -4280,6 +4317,7 @@ impl Model {
             face = StreamFace::Lifecycle("stopped by request".to_owned());
         }
         self.stream_entry(subagent_id).push_face(face, event.ts);
+        self.enforce_streams_budget(subagent_id);
         // An expanded `task` card renders this stream as its live tail
         // (REQ-SHADOW-038-TUI): the per-block height memo (contract 185)
         // must drop, or the tail grows under a stale row count.
@@ -4414,6 +4452,7 @@ impl Model {
                 self.subagent_streams.remove(0);
             }
             self.subagent_streams.push((subagent_id.to_owned(), stream));
+            self.enforce_streams_budget(subagent_id);
             self.invalidate_expanded_task_card_heights(subagent_id);
             return;
         };
@@ -4429,10 +4468,31 @@ impl Model {
             }
         }
         self.subagent_streams[index].1 = merged;
+        self.enforce_streams_budget(subagent_id);
         // The merge can grow the stream (the lag-resync backfill this
         // function exists for), so the owning expanded cards' height memos
         // must drop just like on a live append (REQ-SHADOW-038-TUI).
         self.invalidate_expanded_task_card_heights(subagent_id);
+    }
+
+    /// Evicts the oldest OTHER streams while every stream together holds
+    /// more than [`SUBAGENT_STREAMS_TOTAL_BYTES_CAP`] bytes (2026-10-21
+    /// memory fix). The stream being written is never the victim; an evicted
+    /// stream re-hydrates from its run log when its view opens again.
+    fn enforce_streams_budget(&mut self, keep: &str) {
+        let mut total: usize = self
+            .subagent_streams
+            .iter()
+            .map(|(_, stream)| stream.bytes())
+            .sum();
+        while total > SUBAGENT_STREAMS_TOTAL_BYTES_CAP {
+            let Some(victim) = self.subagent_streams.iter().position(|(id, _)| id != keep) else {
+                break;
+            };
+            let (id, stream) = self.subagent_streams.remove(victim);
+            total = total.saturating_sub(stream.bytes());
+            self.hydrated_subagent_logs.remove(&id);
+        }
     }
 
     /// Whether the Ctrl-O expansion hydration guard already merged this
@@ -4739,6 +4799,22 @@ impl Model {
             {
                 card.result = Some(view);
                 card.live = false;
+                // A delegation still Running when its own call resolved will
+                // never send a stop record: freeze its elapsed time instead
+                // of letting the row tick on a wall clock forever.
+                if let Some(rows) = card.subagent_rows.as_deref_mut() {
+                    let now = chrono::Utc::now();
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.state == SubagentState::Running)
+                    {
+                        let elapsed_ms = row.started_at.map_or(0, |started| {
+                            u64::try_from((now - started).num_milliseconds().max(0))
+                                .unwrap_or_default()
+                        });
+                        row.state = SubagentState::Interrupted { elapsed_ms };
+                    }
+                }
                 height.invalidate();
                 resolved = true;
                 break;
@@ -5210,6 +5286,38 @@ impl Model {
     /// timeline with identical "live view lagged" rows and evicted the
     /// `task` cards — which then made every child event an orphan and
     /// produced the "Subagent X: N output tokens" cascade.
+    /// Shows one diagnostics alert as ONE row per alert kind, refreshed in
+    /// place on every later fire (2026-10-21) — the `live view lagged`
+    /// notice's discipline: a sustained condition that fires repeatedly must
+    /// not bury the timeline under a row per fire.
+    pub fn note_resource_alert(
+        &mut self,
+        alert: &str,
+        duration_ms: u64,
+        cpu_milli_pct: Option<u32>,
+        rss_bytes: Option<u64>,
+        hot_thread: Option<&str>,
+    ) {
+        let line = resource_alert_message(alert, duration_ms, cpu_milli_pct, rss_bytes, hot_thread);
+        let prefix = resource_alert_prefix(alert);
+        // Resolved by prefix, never a stored index (the lag notice's rule:
+        // the timeline evicts from the front).
+        let existing = self.blocks.iter().rposition(|block| {
+            matches!(block, TimelineBlock::Notice { message, .. } if message.starts_with(&prefix))
+        });
+        if let Some(index) = existing
+            && let Some(TimelineBlock::Notice {
+                message, height, ..
+            }) = self.blocks.get_mut(index)
+        {
+            *message = line;
+            height.invalidate();
+            self.invalidate_wrapped_height();
+            return;
+        }
+        self.push_notice(Notice::warn(line));
+    }
+
     pub fn note_live_view_lag(&mut self, total: u64) {
         // Resolve the row by its stable prefix, not a stored index: the
         // timeline evicts from the front, so any index memo would point at a
@@ -9362,6 +9470,88 @@ mod tests {
                 model.subagent_streams.first().map(|(id, _)| id.as_str()),
                 Some("sub-10"),
                 "the oldest ten were evicted"
+            );
+        }
+
+        #[test]
+        fn test_resource_alert_rows_refresh_in_place_per_kind() {
+            // 2026-10-21 user report: repeated memory_growth fires stacked a
+            // timeline row each. One row per alert KIND, refreshed in place
+            // with the latest readings; a different kind gets its own row.
+            let mut model = Model::new();
+            let mib = 1024 * 1024;
+            for step in 1..=20u64 {
+                model.note_resource_alert(
+                    "memory_growth",
+                    60_000,
+                    Some(45_000),
+                    Some(step * 100 * mib),
+                    Some("shadow"),
+                );
+            }
+            model.note_resource_alert(
+                "cpu_sustained",
+                30_000,
+                Some(98_000),
+                Some(mib),
+                Some("shadow"),
+            );
+            let rows: Vec<&str> = model
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    TimelineBlock::Notice { message, .. } if message.contains("resource alert") => {
+                        Some(message.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows.len(), 2, "one row per kind: {rows:?}");
+            assert!(
+                rows[0].contains("memory_growth") && rows[0].contains("rss 2000MiB"),
+                "the memory row carries the latest reading: {}",
+                rows[0]
+            );
+            assert!(
+                rows[0].contains("cpu 45.0%"),
+                "the memory row carries CPU: {}",
+                rows[0]
+            );
+            assert!(rows[1].contains("cpu_sustained") && rows[1].contains("cpu 98.0%"));
+        }
+
+        #[test]
+        fn test_subagent_streams_total_bytes_bounded() {
+            // 2026-10-21 memory fix: a wide fan-out of chatty children keeps
+            // ALL stream buffers under the global byte budget; the oldest
+            // streams go first and the one being written always survives.
+            let mut model = Model::new();
+            open_card_fixture(&mut model);
+            let budget = crate::render::subagent_view::SUBAGENT_STREAMS_TOTAL_BYTES_CAP;
+            let chunk = "z".repeat(64 * 1024);
+            for child in 0..32 {
+                let id = format!("sub-{child}");
+                for round in 0..16u64 {
+                    model.apply(typed(
+                        round + 1,
+                        EventKind::ReasoningDelta {
+                            text: chunk.clone(),
+                        },
+                        &id,
+                        "call-1",
+                    ));
+                }
+            }
+            let total: usize = model
+                .subagent_streams
+                .iter()
+                .map(|(_, stream)| stream.bytes())
+                .sum();
+            assert!(total <= budget, "streams hold {total} bytes");
+            assert_eq!(
+                model.subagent_streams.last().map(|(id, _)| id.as_str()),
+                Some("sub-31"),
+                "the stream being written survives"
             );
         }
 
@@ -17463,6 +17653,54 @@ mod dream_tests {
                 && last_notice_contains(&model, "api-gateway"),
             "the notice names the injected topics"
         );
+    }
+
+    #[test]
+    fn test_interrupted_task_freezes_running_rows() {
+        // 2026-10-21 user report: after an interrupt the task card's rows
+        // kept counting up. The child IS gone (the interrupt drops it before
+        // a stop record is written); the row must say so and stop ticking.
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-task".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "description": "review", "prompt": "p" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        model.apply(typed_event(
+            3,
+            EventKind::ToolResult {
+                notice: None,
+                duration_ms: None,
+                call_id: "call-task".to_owned(),
+                ok: false,
+                tool_name: Some("task".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline("interrupted by user".to_owned()),
+            },
+        ));
+        let card = tool_card_of(&model);
+        let row = &card.subagent_rows()[0];
+        assert!(
+            matches!(row.state, SubagentState::Interrupted { .. }),
+            "the row leaves Running: {:?}",
+            row.state
+        );
+        let first = subagent_row_face(row);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(subagent_row_face(row), first, "the elapsed time is frozen");
+        assert!(first.contains("interrupted after"), "{first}");
     }
 
     // Contract 187: the task card renders one live row per running

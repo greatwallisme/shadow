@@ -227,6 +227,7 @@ pub(crate) fn spawn_sampler_thread(
                     fire_alert(&shared, &alert, &on_alert);
                 }
                 let alert_active = detector.alert_window_active();
+                shared.follow_session();
                 if let Ok(mut slot) = shared.metrics.lock()
                     && let Some(writer) = slot.as_mut()
                 {

@@ -1082,13 +1082,14 @@ satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
   当 分流执行
   那么 header 的 parent_call_id 为 null 且事件行完整落盘
 
-场景: 白名单摘要行子日志内同样落一份
+场景: 白名单摘要行子日志内同样落一份（2026-10-21 单写者修订：父面与子面各自单一写者）
   测试:
     过滤: test_whitelist_rows_also_land_in_child_log
     层级: 单元
   假设 批次含带 origin 的 subagent_start、subagent_usage、subagent_stop
-  当 分流执行
-  那么 三行在父文件与子日志各存一份、内容一致
+  当 父面 append_batch 与子面 append_child_rows 各自写入同批
+  那么 父 append_batch 不产生任何子日志
+  并且 三行在父文件与子日志各存一份、内容一致
 
 场景: 并行 fan-out 各归各文件
   测试:
@@ -1163,13 +1164,15 @@ satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
   当 含 origin 事件的批次 append
   那么 append 返回 Ok 且父文件照常承载白名单行（失败保底决策）
 
-场景: 父写失败零分流重试不重复
+场景: 父面不分流、子行重投恰落一次（2026-10-21 单写者修订：子日志唯一写者=生产侧 append_child_rows）
   测试:
-    过滤: test_subagent_log_divert_after_parent_lands_no_retry_duplicates
+    过滤: test_child_rows_retry_lands_once_and_parent_never_diverts
     层级: 单元
-  假设 会话文件路径被目录占位（父写必失败）后恢复原文件并重试同一批次
-  当 失败轮与重试轮先后 append
-  那么 失败轮子日志零落盘、重试轮恰好一份 header 一份事件行且 seq 为 1
+  假设 一行带 origin 的 subagent_stop
+  当 先经 append_batch 写父面，再经 append_child_rows 写入并原样重投一次，再对未知会话 append_child_rows
+  那么 父面写入后 subagents 目录不存在
+  并且 子日志恰好一份 header 一份事件行且 seq 为 1
+  并且 未知会话返回 NotFound
 
 场景: 非法会话 id 零文件系统副作用
   测试:

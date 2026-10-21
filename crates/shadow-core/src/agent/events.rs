@@ -16,6 +16,82 @@ use shadow_provider::ChatMessage;
 
 use super::{AgentLoop, Clock, HookVerdict, LoopError, next_seq};
 
+/// Which streamed block class an open delta run belongs to; text runs carry
+/// the latest fragment index the continuation rule compares against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaClass {
+    Reasoning,
+    Text { tail: u32 },
+}
+
+/// The open delta run at the tail of the retained list (2026-10-21 memory
+/// fix): the folded block's seq and class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpenDelta {
+    seq: u64,
+    class: DeltaClass,
+}
+
+impl OpenDelta {
+    /// The run a freshly pushed event opens: a delta opens one, anything
+    /// else closes whatever was open.
+    fn opened_by(event: &Event) -> Option<Self> {
+        let class = match &event.kind {
+            EventKind::ReasoningDelta { .. } => DeltaClass::Reasoning,
+            EventKind::TextDelta { index, .. } => DeltaClass::Text { tail: *index },
+            _ => return None,
+        };
+        Some(Self {
+            seq: event.seq,
+            class,
+        })
+    }
+}
+
+/// A synchronous observer of every event the emission anchor produces
+/// (2026-10-21 memory fix): fragment-granular for streamed deltas, called in
+/// emission order before the retained list absorbs the event.
+#[derive(Clone)]
+pub(crate) struct EventTap(Arc<dyn Fn(&Event) + Send + Sync>);
+
+impl EventTap {
+    /// Wraps an observer closure.
+    pub(crate) fn new(observer: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observer))
+    }
+
+    fn observe(&self, event: &Event) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for EventTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EventTap")
+    }
+}
+
+/// Whether `event` is a subagent's streamed text or reasoning — in either
+/// form (a live fragment, or a folded block a harvest re-offers): the face
+/// the parent never retains (2026-10-21 memory fix).
+pub(crate) fn is_child_fragment(event: &Event) -> bool {
+    event.origin.is_some()
+        && matches!(
+            event.kind,
+            EventKind::TextDelta { .. }
+                | EventKind::ReasoningDelta { .. }
+                | EventKind::AssistantText { .. }
+                | EventKind::ReasoningText { .. }
+        )
+}
+
+/// Appends one streamed fragment to a folded delta block.
+fn append_fragment(kind: &mut EventKind, fragment: &str) {
+    if let EventKind::ReasoningDelta { text } | EventKind::TextDelta { text, .. } = kind {
+        text.push_str(fragment);
+    }
+}
+
 /// The envelope turn id every debug trace carries (contract 191): a
 /// live-only bookkeeping row belongs to no turn.
 const DEBUG_TRACE_TURN_ID: &str = "debug";
@@ -140,12 +216,34 @@ impl AgentLoop {
     /// 224 `UserPrompt` steering line — must NOT re-arm the 163
     /// `user_prompt_submit` face, which `submit_prompt` alone arms through
     /// the pending channel taken at the turn head.
-    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
+    ///
+    /// Delta folding (2026-10-21 memory fix): a streamed fragment that
+    /// continues the open block at the tail of the retained list is
+    /// appended INTO that block (retained list and mirror alike) instead of
+    /// becoming a new event, so retained memory scales with blocks, not
+    /// tokens. The live bus still receives the raw fragment, stamped with
+    /// the block's seq — every consumer's `seq <= cursor` dedup treats the
+    /// fragments of one block as one positional event. Continuation mirrors
+    /// `shadow_protocol::consolidate_deltas` exactly (same turn id, same
+    /// class, text index repeating or following the tail), so the
+    /// persistence projection of a folded list is byte-identical to the
+    /// projection of the unfolded one.
+    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, mut event: Event) {
         // REQ-SHADOW-047: the process-global event heartbeat — the
         // diagnostics detector's "hot AND stagnant" spin rule reads its
         // delta. One relaxed fetch-add in the single anchor covers every
         // mode with zero per-mode wiring.
         shadow_diag::bump_event_heartbeat();
+        if let Some(tap) = self.event_tap.as_ref() {
+            tap.observe(&event);
+        }
+        if let Some(open) = self.fold_target(events, &event) {
+            event.seq = open.seq;
+            self.fold_into_open_block(events, &event, open);
+            let _unused = self.event_bus.send(event);
+            return;
+        }
+        self.open_delta = OpenDelta::opened_by(&event);
         // The live-bus face renders the image SUMMARY (contract 181
         // revision: base64 never reaches the subscribers — TUI timeline, SDK
         // stream, serve WS — the session JSONL is the single on-disk image
@@ -167,6 +265,58 @@ impl AgentLoop {
     fn record_event_mirror(&self, event: Event) {
         if let Ok(mut mirror) = self.events_mirror.write() {
             mirror.push(event);
+        }
+    }
+
+    /// The open block `event` continues, when it continues one. The state
+    /// is only trusted while the retained list's tail still IS the block it
+    /// recorded (same seq, same class): any other push in between — even
+    /// one that bypassed the anchor — makes the fragment open a new block.
+    fn fold_target(&self, events: &[Event], event: &Event) -> Option<OpenDelta> {
+        let open = self.open_delta?;
+        let tail = events.last()?;
+        if tail.seq != open.seq || tail.turn_id != event.turn_id || tail.origin != event.origin {
+            return None;
+        }
+        let continues = match (&tail.kind, &event.kind, open.class) {
+            (
+                EventKind::ReasoningDelta { .. },
+                EventKind::ReasoningDelta { .. },
+                DeltaClass::Reasoning,
+            ) => true,
+            (
+                EventKind::TextDelta { .. },
+                EventKind::TextDelta { index, .. },
+                DeltaClass::Text { tail },
+            ) => *index == tail || tail.checked_add(1) == Some(*index),
+            _ => false,
+        };
+        continues.then_some(open)
+    }
+
+    /// Appends a continuing fragment into the open block of the retained
+    /// list and the mirror, and advances the text tail index.
+    fn fold_into_open_block(&mut self, events: &mut [Event], event: &Event, open: OpenDelta) {
+        let fragment = match &event.kind {
+            EventKind::ReasoningDelta { text } | EventKind::TextDelta { text, .. } => text.as_str(),
+            _ => return,
+        };
+        if let Some(block) = events.last_mut() {
+            append_fragment(&mut block.kind, fragment);
+        }
+        if let Ok(mut mirror) = self.events_mirror.write()
+            && let Some(block) = mirror.last_mut()
+            && block.seq == open.seq
+        {
+            append_fragment(&mut block.kind, fragment);
+        }
+        if let (DeltaClass::Text { .. }, EventKind::TextDelta { index, .. }) =
+            (open.class, &event.kind)
+        {
+            self.open_delta = Some(OpenDelta {
+                seq: open.seq,
+                class: DeltaClass::Text { tail: *index },
+            });
         }
     }
 
@@ -192,11 +342,24 @@ impl AgentLoop {
     /// wins and every re-offer, on any face, is consumed — and the set
     /// clears at each turn start (spawns never outlive the turn that
     /// spawned them), so keys cannot accumulate across a session.
+    ///
+    /// A child's streamed fragment (2026-10-21 memory fix) is LIVE-ONLY on
+    /// this face: it reaches the bus — stamped with the parent's current
+    /// tail seq, so no consumer cursor moves — and nothing else. The parent
+    /// retained list, the mirror and the identity ledger never hold it: the
+    /// child's own records are its transcript, written to the run log on
+    /// the producer side.
     pub(super) async fn forward_live_event(
         &mut self,
         events: &mut Vec<Event>,
         event: Event,
     ) -> HookVerdict {
+        if is_child_fragment(&event) {
+            let mut event = event;
+            event.seq = events.last().map_or(0, |tail| tail.seq);
+            let _unused = self.event_bus.send(event);
+            return HookVerdict::None;
+        }
         if let Some(key) = shadow_protocol::subagent_record_key(&event)
             && !self.live_forwarded.insert(key)
         {
@@ -214,10 +377,17 @@ impl AgentLoop {
     /// delivered, a present key skips the record — a forwarded record is
     /// never delivered twice, and records the live faces never carried are
     /// delivered exactly here.
+    ///
+    /// A child's streamed text or reasoning is ALWAYS treated as delivered
+    /// (2026-10-21): the live face carried it and the producer-side run log
+    /// holds it, so a drain re-offer must not land it in the parent list.
     pub(super) fn already_live_forwarded(
         forwarded: &mut std::collections::HashSet<u64>,
         event: &Event,
     ) -> bool {
+        if is_child_fragment(event) {
+            return true;
+        }
         match shadow_protocol::subagent_record_key(event) {
             Some(key) => !forwarded.insert(key),
             None => false,

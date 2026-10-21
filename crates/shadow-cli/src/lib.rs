@@ -1382,6 +1382,7 @@ enabled = false
 # tui_footer = false             # TUI footer 显示 RSS/CPU（窄屏会多占一行，/status 随时可看）
 # stall_cpu_milli_pct = 50000    # 自旋判定：单核占用阈值（千分比，50000=半核）
 # stall_secs = 10                # 自旋判定：持续秒数
+# cpu_sustained_secs = 30        # 持续高 CPU 告警：平均窗口秒数（阈值同 stall_cpu_milli_pct，不要求事件停滞）
 # rss_growth_mb_per_min = 50     # 内存增长告警斜率
 # loop_lag_ms = 500              # 事件循环卡顿告警阈值
 # incidents_keep = 20            # incident 保留数

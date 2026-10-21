@@ -879,9 +879,11 @@ impl AgentLoop {
             // Contract 184 F4 (review revision): awaited-face failures
             // carry the TRIGGERING anchor event's turn_id, so the record
             // groups with its turn on every consumer. The record pushes
-            // DIRECTLY (never re-enters `emit_event`, which would recurse
-            // through the dispatch arm it lives in) and the bus face uses
-            // this same real envelope — no synthetic seq/turn_id anywhere.
+            // through the no-dispatch anchor (never re-enters `emit_event`,
+            // which would recurse through the dispatch arm it lives in), so
+            // the record reaches the bus, the retained list AND the producer
+            // mirror like every other event (2026-10-21: the mirror is the
+            // mid-turn persistence source and must carry every seq).
             let event = Event {
                 seq: super::next_seq(events),
                 ts: self.clock.now(),
@@ -889,8 +891,7 @@ impl AgentLoop {
                 kind,
                 origin: None,
             };
-            let _unused = self.event_bus.send(event.clone());
-            events.push(event);
+            self.emit_event_unhooked(events, event);
         }
     }
 

@@ -76,6 +76,9 @@ pub struct AlertRecord {
     pub at: DateTime<Utc>,
 }
 
+/// The sustained-CPU window's default length in seconds.
+pub const DEFAULT_CPU_SUSTAINED_SECS: u64 = 30;
+
 /// Diagnostics configuration (the `[diagnostics]` config section's runtime
 /// shape; shadow-config owns the TOML face and the defaults documented on
 /// each field).
@@ -91,6 +94,10 @@ pub struct DiagConfig {
     pub stall_cpu_milli_pct: u32,
     /// How long the hot-and-stagnant condition must hold (default 10s).
     pub stall_secs: u64,
+    /// The trailing window the sustained-CPU rule averages over (default
+    /// 30s): process CPU averaged past `stall_cpu_milli_pct` across it fires
+    /// `cpu_sustained` whether or not events flow.
+    pub cpu_sustained_secs: u64,
     /// RSS growth slope alerting threshold in MiB per minute (default 50).
     pub rss_growth_mb_per_min: u64,
     /// Event-loop wake lag alert threshold in milliseconds (default 500).
@@ -134,6 +141,7 @@ impl DiagConfig {
             sample_interval: Duration::from_millis(sample_interval_ms.max(100)),
             stall_cpu_milli_pct,
             stall_secs,
+            cpu_sustained_secs: DEFAULT_CPU_SUSTAINED_SECS,
             rss_growth_mb_per_min,
             loop_lag_ms,
             incidents_keep,
@@ -142,6 +150,15 @@ impl DiagConfig {
             ring_logs: 2048,
             home,
         }
+    }
+}
+
+impl DiagConfig {
+    /// Overrides the sustained-CPU window (`diagnostics.cpu_sustained_secs`).
+    #[must_use]
+    pub fn with_cpu_sustained_secs(mut self, secs: u64) -> Self {
+        self.cpu_sustained_secs = secs.max(1);
+        self
     }
 }
 
@@ -265,7 +282,13 @@ impl Drop for DiagHandle {
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) config: DiagConfig,
-    pub(crate) session_id: Option<String>,
+    /// The session the host is CURRENTLY writing (2026-10-21): the host's
+    /// own session cell, shared — `/resume`, `/clear` and the compact fork
+    /// re-point it, and the sampler follows on its next tick (metrics file
+    /// re-opened under the new id, incident bundles name it).
+    pub(crate) session: SessionCell,
+    /// The session id the open metrics file was created for.
+    pub(crate) bound_session: Mutex<Option<String>>,
     pub(crate) started: Instant,
     pub(crate) started_wall: DateTime<Utc>,
     pub(crate) snapshot: RwLock<Option<MetricsSampleRecord>>,
@@ -278,6 +301,41 @@ pub(crate) struct Shared {
     pub(crate) last_incident_at: Mutex<Option<(/* alert */ &'static str, Instant)>>,
 }
 
+/// The host's live session-id cell (the same `Arc` the tool context holds).
+pub type SessionCell = Arc<RwLock<Option<String>>>;
+
+impl Shared {
+    /// The session id the host is writing right now.
+    pub(crate) fn current_session(&self) -> Option<String> {
+        match self.session.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Re-opens the metrics file when the host switched sessions since the
+    /// last tick, so a resumed or cleared session's samples land under its
+    /// own id. A failed re-open keeps the previous file (best-effort).
+    pub(crate) fn follow_session(&self) {
+        let current = self.current_session();
+        let Ok(mut bound) = self.bound_session.lock() else {
+            return;
+        };
+        if *bound == current {
+            return;
+        }
+        if let Ok(writer) = MetricsWriter::open(
+            &self.config.home.join("metrics"),
+            current.as_deref(),
+            self.config.metrics_keep_days,
+        ) && let Ok(mut slot) = self.metrics.lock()
+        {
+            *slot = Some(writer);
+        }
+        *bound = current;
+    }
+}
+
 /// Spawns the sampler + detector task and returns the handle, or `None` when
 /// diagnostics are disabled or the home root is unusable. Must be called from
 /// within a tokio runtime.
@@ -288,7 +346,7 @@ pub(crate) struct Shared {
 #[must_use]
 pub fn spawn(
     config: DiagConfig,
-    session_id: Option<String>,
+    session: SessionCell,
     log_ring: Option<LogRing>,
     on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
 ) -> Option<DiagHandle> {
@@ -298,6 +356,10 @@ pub fn spawn(
     std::fs::create_dir_all(config.home.join("metrics")).ok()?;
     std::fs::create_dir_all(config.home.join("incidents")).ok()?;
     let log_ring = log_ring.unwrap_or_else(|| LogRing::new(config.ring_logs));
+    let session_id = match session.read() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
     let metrics = MetricsWriter::open(
         &config.home.join("metrics"),
         session_id.as_deref(),
@@ -315,7 +377,8 @@ pub fn spawn(
         last_incident_at: Mutex::new(None),
         started: Instant::now(),
         started_wall: Utc::now(),
-        session_id,
+        session,
+        bound_session: Mutex::new(session_id),
         config,
     });
     let lag_ms = Arc::new(AtomicU64::new(0));

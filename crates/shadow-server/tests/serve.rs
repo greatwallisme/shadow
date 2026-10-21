@@ -457,6 +457,29 @@ async fn connect(
 /// helpers' outer bounds so their elapsed panics stay reachable.
 const TEST_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The next JSON frame, or `None` once the server ended the connection
+/// (close frame, EOF or a transport error). Unlike [`next_json`] it does not
+/// impose its own read bound: the caller's timeout is the silence detector.
+async fn next_json_or_end(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<serde_json::Value> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+                if value["type"].as_str() == Some("session_state") {
+                    continue;
+                }
+                return Some(value);
+            }
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
 async fn next_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -4057,10 +4080,20 @@ async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
                 busy = true;
                 break;
             }
+            // The second connection subscribes to the SAME session, so the
+            // first turn's tail fans out to it too: a `turn_completed` only
+            // counts once THIS connection's own turn has started.
+            if frame["type"] == "turn_started" {
+                turn_two_frames.clear();
+            }
             turn_two_frames.push(frame);
-            if turn_two_frames
-                .last()
-                .is_some_and(|frame| frame["type"] == "turn_completed")
+            let own_turn_started = turn_two_frames
+                .first()
+                .is_some_and(|frame| frame["type"] == "turn_started");
+            if own_turn_started
+                && turn_two_frames
+                    .last()
+                    .is_some_and(|frame| frame["type"] == "turn_completed")
             {
                 submitted.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
@@ -4126,25 +4159,30 @@ async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
     assert_eq!(prompts, 2, "both turns persisted");
     assert_eq!(completions, 2, "both completion boundaries persisted");
 
-    // No silent limbo (the suite-time guard, server half): the wedged
-    // connection's stream ended WITHOUT its boundary — the terminal retry
-    // gave up against the unread socket — so the server must CLOSE the
-    // connection. Once this test drains the socket, the buffered frames
-    // flush and the connection reaches a visible end within a bounded
-    // wait; an open, silent socket here is exactly the hang shape that
-    // once cost the suite minutes.
+    // No silent limbo (the suite-time guard, server half): once this test
+    // drains the wedged socket, its buffered frames flush and the stream
+    // reaches a VISIBLE end within a bounded wait — either its own turn
+    // boundary (the live ring absorbed the flood as a lag gap, so the sink
+    // never wedged and the terminal was delivered: the connection is healthy
+    // and stays open) or a server close (the terminal give-up path). An
+    // open, SILENT socket is the hang shape that once cost the suite
+    // minutes.
     let drain_started = std::time::Instant::now();
     loop {
         assert!(
             drain_started.elapsed() < std::time::Duration::from_secs(20),
             "the wedged connection drains to a visible end, never silence"
         );
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), wedged.next())
-            .await
-            .expect("the per-read bound never fires while the outer bound is checked first");
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            next_json_or_end(&mut wedged),
+        )
+        .await
+        .expect("the wedged connection is never silent while it drains");
         match frame {
-            Some(Ok(_frame)) => {}
-            None | Some(Err(_)) => break,
+            Some(frame) if frame["type"] == "turn_completed" => break,
+            Some(_) => {}
+            None => break,
         }
     }
 }

@@ -2350,14 +2350,6 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 单块达到 64 KiB 合并上限
   那么 合并断开新起一块，任何块都不超上限
 
-场景: resync 丢弃已落地前缀并重锚 next_seq
-  测试:
-    过滤: test_flusher_resync_drops_landed_prefix_and_reanchors_next_seq
-    层级: 单元
-  假设 mid-turn 已落地 seq 1..=4 后广播 Lagged，生产端镜像含全回合
-  当 flusher 以镜像重基线
-  那么 pending 只含 seq>cursor、后续活事件被连续接受且不重写已落地行
-
 场景: 视图键分发单源消费
   测试:
     过滤: test_dispatch_subagent_view_key_consumes_exclusively
@@ -2366,6 +2358,38 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 视图开/合两态下分发各类按键
   那么 开态全消费（分类键驱动、其余吞掉）、合态零消费模型不动
 <!-- lint-ack: error-path — 无操作面（3/4）、模态焦点（6）、暂停跟随（8）、缓冲有界（10）、错误面（11/12）、空态退化（14）、主时间线不变（15）、堆叠/装载/折行/合并/resync/单源（16-21）即本合约异常路径主体，对 2 个 happy path 已失衡于异常侧 -->
+
+场景: 子代理流缓冲按字节有界并保留最新尾部（2026-10-21 内存修订）
+  测试:
+    过滤: test_stream_buffer_is_byte_bounded_and_keeps_the_newest_text
+    层级: 单元
+  假设 单个子代理流入 2000 段各 8 KiB 推理
+  当 逐段写入流缓冲
+  那么 缓冲字节不超过单流上限、字节计数与块内容一致、最新片段保留
+
+场景: 超大单片段按字符边界保留尾部
+  测试:
+    过滤: test_single_oversized_fragment_keeps_its_tail_on_a_char_boundary
+    层级: 单元
+  假设 单个多字节字符片段超过单流上限
+  当 写入流缓冲
+  那么 缓冲不超过上限且只含完整字符
+
+场景: 全部子代理流共享全局字节预算
+  测试:
+    过滤: test_subagent_streams_total_bytes_bounded
+    层级: 单元
+  假设 32 个子代理各流入 1 MiB 推理
+  当 逐个写入
+  那么 全部流字节总和不超过全局预算，且正在写入的流不被逐出
+
+场景: 委派调用已出结果时运行行冻结为已中断（2026-10-21 现场修订）
+  测试:
+    过滤: test_interrupted_task_freezes_running_rows
+    层级: 单元
+  假设 task 卡上一行运行中子代理、随后该 task 调用以 interrupted by user 出结果且无 stop 记录
+  当 渲染该行并相隔一秒再次渲染
+  那么 行状态为已中断、两次渲染文本完全相同且含 interrupted after
 
 <!-- 来源: shadow-214-tui-narrow-table-adaptive -->
 ### Rule: shadow-214-tui-narrow-table-adaptive — 无归组场景收编（M3 全量搬定夺）
@@ -2697,3 +2721,12 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 资源摘要文本注入状态面板
   当 渲染
   那么 面板含 RSS/CPU/loop lag/告警行
+
+场景: 资源告警每类一行原地刷新（2026-10-21 用户定案：告警不入会话 JSONL、默认显示一行原地刷新）
+  测试:
+    过滤: test_resource_alert_rows_refresh_in_place_per_kind
+    层级: 单元
+  假设 同一 memory_growth 连续触发 20 次、随后触发一次 cpu_sustained
+  当 逐次写入时间线
+  那么 时间线恰两行告警（每类一行）
+  并且 memory_growth 行携带最新 RSS 与 CPU 读数，cpu_sustained 行携带其 CPU 读数

@@ -36,6 +36,18 @@ pub const SUBAGENT_TEXT_MERGE_MAX: usize = 64 * 1024;
 /// Eviction is oldest-inserted (the vec's natural scan order).
 pub const SUBAGENT_STREAM_MAP_CAP: usize = 128;
 
+/// How many bytes of face text one subagent's stream buffer keeps
+/// (2026-10-21 memory fix). The block caps above bound COUNTS, and their
+/// product (4096 blocks x 64 KiB) allowed a single stream to reach 256 MiB.
+/// The buffer is a live tail; the complete transcript is the child's run log
+/// on disk, which the view and the expanded card hydrate from on open.
+pub const SUBAGENT_STREAM_BYTES_CAP: usize = 1024 * 1024;
+
+/// How many bytes ALL subagent stream buffers keep together (2026-10-21):
+/// a wide fan-out evicts its oldest streams past this, the same oldest-first
+/// order [`SUBAGENT_STREAM_MAP_CAP`] uses.
+pub const SUBAGENT_STREAMS_TOTAL_BYTES_CAP: usize = 8 * 1024 * 1024;
+
 /// How many TRAILING stream blocks the live view unfolds per frame
 /// (2026-10-20). The buffer keeps up to [`SUBAGENT_STREAM_CAP`] blocks so a
 /// late-open hydration can replay a whole run, but unfolding EVERY block
@@ -119,6 +131,9 @@ pub struct StreamBlock {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentStream {
     pub blocks: VecDeque<StreamBlock>,
+    /// The face-text bytes the blocks hold, kept in step with every push,
+    /// merge and eviction.
+    bytes: usize,
 }
 
 impl SubagentStream {
@@ -154,18 +169,45 @@ impl SubagentStream {
                 _ => false,
             };
             if merged {
+                self.bytes += face_bytes(&face);
+                self.enforce_cap();
                 return;
             }
         }
+        self.bytes += face_bytes(&face);
         self.blocks.push_back(StreamBlock { face, ts });
         self.enforce_cap();
     }
 
-    /// Drops the oldest blocks past the per-child cap.
+    /// Drops the oldest blocks past the per-child block and byte caps. The
+    /// newest block always survives: a single block past the byte cap keeps
+    /// its trailing bytes only (char-boundary aligned).
     fn enforce_cap(&mut self) {
-        while self.blocks.len() > SUBAGENT_STREAM_CAP {
-            self.blocks.pop_front();
+        while self.blocks.len() > SUBAGENT_STREAM_CAP
+            || (self.bytes > SUBAGENT_STREAM_BYTES_CAP && self.blocks.len() > 1)
+        {
+            if let Some(dropped) = self.blocks.pop_front() {
+                self.bytes = self.bytes.saturating_sub(face_bytes(&dropped.face));
+            }
         }
+        if self.bytes > SUBAGENT_STREAM_BYTES_CAP
+            && let Some(last) = self.blocks.back_mut()
+            && let StreamFace::Text(text) | StreamFace::Reasoning(text) = &mut last.face
+        {
+            let excess = self.bytes - SUBAGENT_STREAM_BYTES_CAP;
+            let mut cut = excess.min(text.len());
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text.drain(..cut);
+            self.bytes -= cut;
+        }
+    }
+
+    /// The face-text bytes this stream holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// How many blocks this stream currently holds.
@@ -178,6 +220,18 @@ impl SubagentStream {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+    }
+}
+
+/// The text bytes one face holds (the byte-cap accounting unit).
+fn face_bytes(face: &StreamFace) -> usize {
+    match face {
+        StreamFace::Text(text)
+        | StreamFace::Reasoning(text)
+        | StreamFace::Lifecycle(text)
+        | StreamFace::Failure(text) => text.len(),
+        StreamFace::Action { tool, summary } => tool.len() + summary.len(),
+        StreamFace::Result { tool, .. } => tool.len(),
     }
 }
 
@@ -466,8 +520,9 @@ pub fn subagent_view_key(event: &crossterm::event::Event) -> Option<SubagentView
 #[cfg(test)]
 mod tests {
     use super::{
-        SUBAGENT_STREAM_CAP, SUBAGENT_TEXT_MERGE_MAX, StreamFace, SubagentStream, SubagentViewKey,
-        face_line_count, project_face, stream_face_lines, subagent_view_key,
+        SUBAGENT_STREAM_BYTES_CAP, SUBAGENT_STREAM_CAP, SUBAGENT_TEXT_MERGE_MAX, StreamFace,
+        SubagentStream, SubagentViewKey, face_bytes, face_line_count, project_face,
+        stream_face_lines, subagent_view_key,
     };
     use crate::render::{Event, EventKind};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -715,6 +770,53 @@ mod tests {
             first_len <= SUBAGENT_TEXT_MERGE_MAX,
             "no merged block exceeds the bound: {first_len}"
         );
+    }
+
+    #[test]
+    fn test_stream_buffer_is_byte_bounded_and_keeps_the_newest_text() {
+        // 2026-10-21 memory fix: the block caps alone allowed 256 MiB per
+        // stream. A long run stays under the byte cap, the byte count is
+        // exact, and the newest text survives (the view is a live tail).
+        let mut stream = SubagentStream::default();
+        let chunk = "y".repeat(8192);
+        for index in 0..2000u64 {
+            stream.record(&ev(
+                index,
+                EventKind::ReasoningDelta {
+                    text: format!("{chunk}{index:06}"),
+                },
+            ));
+        }
+        assert!(
+            stream.bytes() <= SUBAGENT_STREAM_BYTES_CAP,
+            "held {} bytes",
+            stream.bytes()
+        );
+        let counted: usize = stream
+            .blocks
+            .iter()
+            .map(|block| face_bytes(&block.face))
+            .sum();
+        assert_eq!(counted, stream.bytes(), "the byte count tracks the blocks");
+        let Some(StreamFace::Reasoning(last)) = stream.blocks.back().map(|b| &b.face) else {
+            panic!("reasoning face expected");
+        };
+        assert!(last.ends_with("001999"), "the newest fragment survives");
+    }
+
+    #[test]
+    fn test_single_oversized_fragment_keeps_its_tail_on_a_char_boundary() {
+        // A fragment larger than the whole budget keeps its trailing bytes,
+        // cut on a UTF-8 boundary (multi-byte text must never panic).
+        let mut stream = SubagentStream::default();
+        let text = "\u{4e2d}".repeat(SUBAGENT_STREAM_BYTES_CAP);
+        stream.record(&ev(0, EventKind::ReasoningDelta { text }));
+        assert!(stream.bytes() <= SUBAGENT_STREAM_BYTES_CAP);
+        let Some(StreamFace::Reasoning(kept)) = stream.blocks.back().map(|b| &b.face) else {
+            panic!("reasoning face expected");
+        };
+        assert!(kept.chars().all(|c| c == '\u{4e2d}'), "no split character");
+        assert_eq!(kept.len(), stream.bytes());
     }
 
     #[test]

@@ -7,7 +7,8 @@
 
 use chrono::{DateTime, Utc};
 use shadow_protocol::event::{
-    RESOURCE_ALERT_LOOP_LAG, RESOURCE_ALERT_MEMORY_GROWTH, RESOURCE_ALERT_SPIN_SUSPECTED,
+    RESOURCE_ALERT_CPU_SUSTAINED, RESOURCE_ALERT_LOOP_LAG, RESOURCE_ALERT_MEMORY_GROWTH,
+    RESOURCE_ALERT_SPIN_SUSPECTED,
 };
 use shadow_protocol::metrics_log::MetricsSampleRecord;
 
@@ -21,6 +22,17 @@ struct Episode {
     fired: bool,
 }
 
+/// The memory-growth episode (2026-10-21 hysteresis): a fired episode stays
+/// open across short slope dips, re-fires only past a further growth step,
+/// and closes only after a full calm slope window.
+#[derive(Debug, Default, Clone, Copy)]
+struct GrowthEpisode {
+    /// RSS at the last fire; `None` while no episode is open.
+    fired_at_rss: Option<u64>,
+    /// When the slope first went calm inside an open episode.
+    calm_since: Option<DateTime<Utc>>,
+}
+
 /// The threshold detector. Pure over the sample window — time and heartbeat
 /// come in as parameters, so tests drive synthetic sequences.
 #[derive(Debug)]
@@ -29,9 +41,11 @@ pub struct Detector {
     stall_secs: u64,
     rss_growth_bytes_per_min: u64,
     loop_lag_ms: u64,
+    cpu_sustained_secs: u64,
     spin: Episode,
-    memory: Episode,
+    memory: GrowthEpisode,
     lag: Episode,
+    sustained: Episode,
     /// The last evaluation time the event heartbeat advanced: the anchor
     /// that turns per-tick deltas into run-wide stagnation.
     last_progress: Option<DateTime<Utc>>,
@@ -49,9 +63,11 @@ impl Detector {
             stall_secs: config.stall_secs,
             rss_growth_bytes_per_min: config.rss_growth_mb_per_min * 1024 * 1024,
             loop_lag_ms: config.loop_lag_ms,
+            cpu_sustained_secs: config.cpu_sustained_secs,
             spin: Episode::default(),
-            memory: Episode::default(),
+            memory: GrowthEpisode::default(),
             lag: Episode::default(),
+            sustained: Episode::default(),
             last_progress: None,
             alert_window: false,
         }
@@ -82,12 +98,21 @@ impl Detector {
         if let Some(alert) = self.check_loop_lag(window, now) {
             fired.push(alert);
         }
+        // A spin is the stronger diagnosis of the same hot core: while its
+        // episode is open the sustained rule stays quiet.
+        let spinning = self.spin.since.is_some();
+        if let Some(alert) = self.check_cpu_sustained(window, now, spinning) {
+            fired.push(alert);
+        }
         self.alert_window = !fired.is_empty() || self.alert_window && self.any_episode_open();
         fired
     }
 
     fn any_episode_open(&self) -> bool {
-        self.spin.since.is_some() || self.memory.since.is_some() || self.lag.since.is_some()
+        self.spin.since.is_some()
+            || self.memory.fired_at_rss.is_some()
+            || self.lag.since.is_some()
+            || self.sustained.since.is_some()
     }
 
     /// spin_suspected: every sample in the stall window sits at/above the
@@ -145,7 +170,12 @@ impl Detector {
     }
 
     /// memory_growth: the RSS slope across the window exceeds the per-minute
-    /// budget (scaled to the actual window span).
+    /// budget (scaled to the actual window span). Hysteresis (2026-10-21):
+    /// once fired, the episode re-fires only after RSS grows a further
+    /// [`GROWTH_REFIRE_WINDOWS`] budgets past the last fire, and closes only
+    /// after a full calm slope window — a slope that dips for a few samples
+    /// no longer re-arms it (the field report wrote 20 bundles for one
+    /// climb). The alert carries the CPU reading and hot thread too.
     fn check_memory(
         &mut self,
         window: &[MetricsSampleRecord],
@@ -153,30 +183,85 @@ impl Detector {
     ) -> Option<AlertRecord> {
         let slope_window = tail_span(window, 60);
         let (Some(oldest), Some(latest)) = (slope_window.first(), slope_window.last()) else {
-            self.memory = Episode::default();
+            self.memory = GrowthEpisode::default();
             return None;
         };
         let secs = span_secs(slope_window).max(1);
         let growing = latest.rss_bytes > oldest.rss_bytes
             && (latest.rss_bytes - oldest.rss_bytes) * 60 / secs > self.rss_growth_bytes_per_min;
-        if growing {
-            let episode = &mut self.memory;
-            episode.since.get_or_insert(now);
-            if episode.fired {
+        let step = self
+            .rss_growth_bytes_per_min
+            .saturating_mul(GROWTH_REFIRE_WINDOWS);
+        match self.memory.fired_at_rss {
+            None if growing => {}
+            None => return None,
+            Some(fired_at) if growing => {
+                self.memory.calm_since = None;
+                if latest.rss_bytes < fired_at.saturating_add(step) {
+                    return None;
+                }
+            }
+            Some(_) => {
+                let calm_since = *self.memory.calm_since.get_or_insert(now);
+                if (now - calm_since).num_seconds() >= 60 {
+                    self.memory = GrowthEpisode::default();
+                }
                 return None;
             }
-            episode.fired = true;
-            return Some(AlertRecord {
-                alert: RESOURCE_ALERT_MEMORY_GROWTH,
-                cpu_milli_pct: None,
-                rss_bytes: Some(latest.rss_bytes),
-                duration_ms: span_ms(slope_window),
-                hot_thread: None,
-                at: now,
-            });
         }
-        self.memory = Episode::default();
-        None
+        self.memory = GrowthEpisode {
+            fired_at_rss: Some(latest.rss_bytes),
+            calm_since: None,
+        };
+        Some(AlertRecord {
+            alert: RESOURCE_ALERT_MEMORY_GROWTH,
+            cpu_milli_pct: Some(latest.cpu_milli_pct),
+            rss_bytes: Some(latest.rss_bytes),
+            duration_ms: span_ms(slope_window),
+            hot_thread: latest.hot_threads.first().map(|thread| thread.name.clone()),
+            at: now,
+        })
+    }
+
+    /// cpu_sustained: the process CPU averaged over the trailing
+    /// `cpu_sustained_secs` window sits at/above the threshold — no
+    /// stagnation requirement (2026-10-21). The window must be fully covered
+    /// by samples, so a short burst at startup cannot fire it.
+    fn check_cpu_sustained(
+        &mut self,
+        window: &[MetricsSampleRecord],
+        now: DateTime<Utc>,
+        spinning: bool,
+    ) -> Option<AlertRecord> {
+        let span = tail_span(window, self.cpu_sustained_secs);
+        let covered = span_secs(span) >= self.cpu_sustained_secs;
+        let average = if span.is_empty() {
+            0
+        } else {
+            span.iter()
+                .map(|sample| u64::from(sample.cpu_milli_pct))
+                .sum::<u64>()
+                / span.len() as u64
+        };
+        if !covered || average < u64::from(self.stall_cpu_milli_pct) {
+            self.sustained = Episode::default();
+            return None;
+        }
+        let episode = &mut self.sustained;
+        episode.since.get_or_insert(now);
+        if episode.fired || spinning {
+            return None;
+        }
+        episode.fired = true;
+        let latest = span.last()?;
+        Some(AlertRecord {
+            alert: RESOURCE_ALERT_CPU_SUSTAINED,
+            cpu_milli_pct: Some(u32::try_from(average).unwrap_or(u32::MAX)),
+            rss_bytes: Some(latest.rss_bytes),
+            duration_ms: span_ms(span),
+            hot_thread: latest.hot_threads.first().map(|thread| thread.name.clone()),
+            at: now,
+        })
     }
 
     /// loop_lag: the latest wake-lag probe exceeds the threshold.
@@ -211,6 +296,10 @@ impl Detector {
         }
     }
 }
+
+/// How many per-minute growth budgets RSS must climb past the last
+/// memory-growth fire before the same episode fires again.
+const GROWTH_REFIRE_WINDOWS: u64 = 2;
 
 /// The trailing slice covering the last `secs`, by record timestamps.
 fn tail_span(window: &[MetricsSampleRecord], secs: u64) -> &[MetricsSampleRecord] {
@@ -391,6 +480,91 @@ mod tests {
         let now = window.last().expect("window").ts;
         assert!(detector.evaluate(&window, 1, now).is_empty());
         assert!(!detector.alert_window_active());
+    }
+
+    #[test]
+    fn test_detector_cpu_sustained_while_progressing() {
+        // 2026-10-21 field report: a turn burned 40-100% of a core for
+        // minutes WHILE events kept flowing — the spin rule (hot AND
+        // stagnant) never fired. The sustained rule needs no stagnation:
+        // a trailing-window average over the threshold fires once, with the
+        // reading and the hot thread.
+        let mut detector = Detector::new(&config());
+        let window: Vec<_> = (0..=30)
+            .map(|i| sample(i, if i % 5 == 0 { 20_000 } else { 70_000 }, 1000, Some(1)))
+            .collect();
+        let now = window.last().expect("window").ts;
+        let alerts = detector.evaluate(&window, 5, now);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        let alert = &alerts[0];
+        assert_eq!(alert.alert, RESOURCE_ALERT_CPU_SUSTAINED);
+        assert!(alert.cpu_milli_pct.is_some_and(|cpu| cpu >= 50_000));
+        assert_eq!(alert.hot_thread.as_deref(), Some("hot-worker"));
+        assert!(alert.duration_ms >= 30_000);
+        assert!(
+            detector.evaluate(&window, 5, now).is_empty(),
+            "a sustained episode fires once"
+        );
+    }
+
+    #[test]
+    fn test_detector_cpu_sustained_ignores_short_bursts() {
+        // Short bursts are expected (a big render, a parse): a window whose
+        // AVERAGE stays under the threshold never fires.
+        let mut detector = Detector::new(&config());
+        let window: Vec<_> = (0..=30)
+            .map(|i| sample(i, if i < 8 { 100_000 } else { 2_000 }, 1000, Some(1)))
+            .collect();
+        let now = window.last().expect("window").ts;
+        assert!(detector.evaluate(&window, 5, now).is_empty());
+    }
+
+    #[test]
+    fn test_detector_memory_alert_carries_cpu_and_hysteresis() {
+        // The memory alert carries the CPU reading and the hot thread, and a
+        // slope that dips under budget for a moment does NOT re-arm the
+        // episode (the field report: 20 bundles for one growth episode):
+        // only a growth step past the last fire, or a full calm window,
+        // fires again.
+        let mut detector = Detector::new(&config());
+        let mib = 1024 * 1024;
+        let grow = |from: i64, base: u64| -> Vec<MetricsSampleRecord> {
+            (from..=from + 60)
+                .map(|i| {
+                    sample(
+                        i,
+                        45_000,
+                        base + u64::try_from(i - from).unwrap_or(0) * 2 * mib,
+                        Some(1),
+                    )
+                })
+                .collect()
+        };
+        let first = grow(0, 100 * mib);
+        let now = first.last().expect("window").ts;
+        let alerts = detector.evaluate(&first, 5, now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].alert, RESOURCE_ALERT_MEMORY_GROWTH);
+        assert_eq!(alerts[0].cpu_milli_pct, Some(45_000));
+        assert_eq!(alerts[0].hot_thread.as_deref(), Some("hot-worker"));
+        // A flat window of a few samples (slope under budget) …
+        let flat: Vec<_> = (61..=70)
+            .map(|i| sample(i, 45_000, 220 * mib, Some(1)))
+            .collect();
+        let now = flat.last().expect("window").ts;
+        assert!(detector.evaluate(&flat, 5, now).is_empty());
+        // … then a little more growth: still the same episode, no refire.
+        let small = grow(71, 220 * mib).into_iter().take(10).collect::<Vec<_>>();
+        let now = small.last().expect("window").ts;
+        assert!(
+            detector.evaluate(&small, 5, now).is_empty(),
+            "a brief dip does not re-arm the growth episode"
+        );
+        // A further growth step past the re-fire step fires again.
+        let big = grow(81, 400 * mib);
+        let now = big.last().expect("window").ts;
+        let alerts = detector.evaluate(&big, 5, now);
+        assert_eq!(alerts.len(), 1, "a new growth step re-fires: {alerts:?}");
     }
 
     #[test]

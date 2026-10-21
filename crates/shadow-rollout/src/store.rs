@@ -1131,20 +1131,9 @@ impl SessionStore {
             .cloned()
             .collect();
         if summary.is_empty() {
-            // An all-live-only batch (mid-turn child delta flushes) lands no
-            // parent rows, but its child transcript rows still divert — the
-            // id is already validated and the parent face is definitionally
-            // landed (nothing to write). The divert runs under the same
-            // in-process append mutex as the parent face (review RO-6): the
-            // child-log count→write section must never interleave with this
-            // store's other writer on platforms without flock either, so
-            // "child locks are only taken under the parent lock" holds for
-            // BOTH paths out of this function.
-            let _append_lock = self
-                .append_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.persist_subagent_logs(session_id, events);
+            // An all-live-only batch lands no parent rows. Child run logs
+            // are NOT written here (2026-10-21): the producer side is their
+            // single writer ([`Self::append_child_rows`]).
             return Ok(());
         }
         //
@@ -1241,20 +1230,41 @@ impl SessionStore {
             consolidated.len() as u64,
             pre_stamp,
         );
-        // The subagent run-log divert (contract 211), AFTER the parent face
-        // has landed (review fix): every origin-bearing, non-DebugTrace event
-        // lands in its child's own JSONL under the session's directory, so a
-        // delegation's full transcript survives on disk without growing the
-        // parent file by a single byte. Running it here makes the divert
-        // retry-idempotent — a failed parent write diverts nothing, so a
-        // caller that re-flushes the batch on Err (the interactive turn-tail
-        // path) re-runs the divert exactly once, against a child count that
-        // was never advanced. The divert itself is per-child best-effort and
-        // silent (the `write_facts` sidecar precedent): a child-log write
-        // failure yields to the parent result this batch already produced,
-        // never the reverse. Child locks are taken only while this session's
-        // parent lock is held exclusively, so at most one writer can sit in a
-        // child-log section for this session — no lock-order cycle exists.
+        Ok(())
+    }
+
+    /// Appends delegation rows to their per-child run logs (contract 211;
+    /// single-writer form 2026-10-21). The subagent runtime is the ONE
+    /// writer of every child log — start, the child's records in emission
+    /// order (streamed fragments folded into whole blocks), usage, stop — so
+    /// the log's (ts, seq) dedup cursor only ever sees a monotone stream.
+    /// The parent [`Self::append_batch`] no longer diverts: two writers
+    /// interleaving on one child log let a late-landing earlier row fall
+    /// below the cursor and vanish.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::SessionIdInvalid`] for an id the path layer rejects
+    /// and [`SessionError::NotFound`] when the parent session does not
+    /// exist; per-child write failures stay best-effort and silent.
+    pub fn append_child_rows(
+        &self,
+        session_id: &str,
+        events: &[Event],
+    ) -> Result<(), SessionError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let path = self.session_path(session_id)?;
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let _append_lock = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.persist_subagent_logs(session_id, events);
         Ok(())
     }
@@ -3563,15 +3573,15 @@ mod tests {
             event(1, Utc::now() - chrono::Duration::seconds(2)),
             event(2, Utc::now() - chrono::Duration::seconds(1)),
         ];
-        store.append_batch(&id, &batch).expect("first land");
-        store.append_batch(&id, &batch).expect("re-offer");
+        store.append_child_rows(&id, &batch).expect("first land");
+        store.append_child_rows(&id, &batch).expect("re-offer");
         let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-1")
             .expect("reads")
             .expect("log exists");
         assert_eq!(log.events.len(), 2, "the re-offer added no duplicates");
         // A genuinely newer event still lands after the dedup cursor.
         let newer = vec![event(3, Utc::now())];
-        store.append_batch(&id, &newer).expect("newer lands");
+        store.append_child_rows(&id, &newer).expect("newer lands");
         let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-1")
             .expect("reads")
             .expect("log exists");
@@ -3670,8 +3680,10 @@ mod tests {
             delta(2, base + chrono::Duration::milliseconds(10)),
             delta(3, base + chrono::Duration::milliseconds(20)),
         ];
-        store.append_batch(&id, &run).expect("first land");
-        store.append_batch(&id, &run).expect("re-offer of the run");
+        store.append_child_rows(&id, &run).expect("first land");
+        store
+            .append_child_rows(&id, &run)
+            .expect("re-offer of the run");
         let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-run")
             .expect("reads")
             .expect("log exists");
@@ -3712,10 +3724,10 @@ mod tests {
         };
         let at = Utc::now() - chrono::Duration::seconds(1);
         store
-            .append_batch(&id, &[event(1, at)])
+            .append_child_rows(&id, &[event(1, at)])
             .expect("first land");
         store
-            .append_batch(&id, &[event(2, at)])
+            .append_child_rows(&id, &[event(2, at)])
             .expect("same-ts newer seq lands");
         let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-tie")
             .expect("reads")
@@ -3854,7 +3866,7 @@ mod tests {
                         })
                         .collect();
                     store
-                        .append_batch(&session_id, &batch)
+                        .append_child_rows(&session_id, &batch)
                         .expect("live-only batch diverts");
                 }
             };
@@ -3942,7 +3954,7 @@ mod tests {
                 Some("call-1"),
             ),
         ];
-        store.append_batch(&id, &batch).expect("appends");
+        store.append_child_rows(&id, &batch).expect("appends");
         let events = child_log_events(&store, &id, child);
         assert_eq!(
             events.len(),
@@ -4030,7 +4042,7 @@ mod tests {
         if let Some(origin) = event.origin.as_mut() {
             origin.agent_name = "explorer".to_owned();
         }
-        store.append_batch(&id, &[event]).expect("appends");
+        store.append_child_rows(&id, &[event]).expect("appends");
         let line = child_log_lines(&store, &id, child).remove(0);
         let header: SubagentLogHeader = serde_json::from_str(&line).expect("header parses");
         assert_eq!(header.format, "shadow-subagent-log");
@@ -4051,7 +4063,7 @@ mod tests {
             .expect("creates");
         let child = "01a0aeee-0000-0000-0000-000000000002";
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[child_event(
                     1,
@@ -4078,7 +4090,7 @@ mod tests {
     fn test_whitelist_rows_also_land_in_child_log() {
         // The start/usage/stop summary rows exist in BOTH faces: the parent
         // keeps its transcript-visible index, the child log stays
-        // self-contained.
+        // self-contained — each face with its own single writer.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
@@ -4122,7 +4134,17 @@ mod tests {
                 Some("call-7"),
             ),
         ];
+        // Two writers, one per face (2026-10-21 single-writer form): the
+        // parent index through `append_batch`, the self-contained child log
+        // through `append_child_rows`.
         store.append_batch(&id, &batch).expect("appends");
+        assert!(
+            !store.sessions_dir().join(&id).join("subagents").exists(),
+            "the parent append never writes a child log"
+        );
+        store
+            .append_child_rows(&id, &batch)
+            .expect("child rows append");
         let parent_kinds: Vec<&str> = store
             .resume(&id)
             .expect("resumes")
@@ -4153,7 +4175,7 @@ mod tests {
         let first = "01a0aeee-0000-0000-0000-00000000000a";
         let second = "01a0aeee-0000-0000-0000-00000000000b";
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[
                     child_event(
@@ -4204,7 +4226,7 @@ mod tests {
         let parent_child = "01a0aeee-0000-0000-0000-00000000000p";
         let grandchild = "01a0aeee-0000-0000-0000-00000000000g";
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[
                     child_event(
@@ -4272,9 +4294,9 @@ mod tests {
                 Some("call-1"),
             ),
         ];
-        store.append_batch(&id, &first).expect("first appends");
+        store.append_child_rows(&id, &first).expect("first appends");
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[child_event(
                     3,
@@ -4352,7 +4374,7 @@ mod tests {
             .expect("creates");
         let child = "01a0aeee-0000-0000-0000-000000000006";
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[
                     child_event(
@@ -4475,7 +4497,7 @@ mod tests {
             .expect("creates");
         let child = "01a0aeee-0000-0000-0000-000000000009";
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[child_event(
                     1,
@@ -4493,18 +4515,16 @@ mod tests {
     }
 
     #[test]
-    fn test_subagent_log_divert_after_parent_lands_no_retry_duplicates() {
-        // The divert runs only after the parent face has landed (review
-        // fix): a failed parent write diverts nothing, so a caller that
-        // retries the batch (the interactive turn-tail re-flush on Err)
-        // lands the child rows exactly once.
+    fn test_child_rows_retry_lands_once_and_parent_never_diverts() {
+        // 2026-10-21 single-writer form: `append_batch` writes the parent
+        // index only — even a batch of child rows leaves no child log — and
+        // a retried `append_child_rows` (the producer writer re-offering a
+        // window after a failure) lands each row exactly once.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
-        let path = store.session_path(&id).expect("path");
-        let original = std::fs::read_to_string(&path).expect("header-only session reads");
         let child = "01a0aeee-0000-0000-0000-0000000000aa";
         let batch = [child_event(
             1,
@@ -4516,28 +4536,27 @@ mod tests {
             1,
             Some("call-1"),
         )];
-        // A directory occupying the session file path fails the parent face
-        // at the lock (deterministic I/O failure) and must leave no
-        // child-log row behind.
-        std::fs::remove_file(&path).expect("session file removes");
-        std::fs::create_dir(&path).expect("occupying dir creates");
-        let err = store
-            .append_batch(&id, &batch)
-            .expect_err("occupied parent path fails the parent write");
-        assert!(matches!(err, SessionError::Io { .. }));
+        store.append_batch(&id, &batch).expect("parent appends");
         assert!(
             !store.sessions_dir().join(&id).join("subagents").exists(),
-            "a failed parent write diverts nothing"
+            "the parent face diverts nothing"
         );
-        // The retry (parent path restored) lands the child rows once.
-        std::fs::remove_dir(&path).expect("occupying dir removes");
-        std::fs::write(&path, original).expect("restores the original header");
-        store.append_batch(&id, &batch).expect("retry appends");
+        store
+            .append_child_rows(&id, &batch)
+            .expect("child rows land");
+        store
+            .append_child_rows(&id, &batch)
+            .expect("retry re-offers");
         let lines = child_log_lines(&store, &id, child);
         assert_eq!(lines.len(), 2, "one header plus one event row: {lines:?}");
         let events = child_log_events(&store, &id, child);
         assert_eq!(events.len(), 1, "the retry does not duplicate child rows");
         assert_eq!(events[0].seq, 1);
+        // An unknown parent session refuses with no filesystem side effect.
+        let err = store
+            .append_child_rows("01a0aeee-0000-0000-0000-0000000000ff", &batch)
+            .expect_err("unknown session refuses");
+        assert!(matches!(err, SessionError::NotFound { .. }));
     }
 
     #[test]
@@ -4595,7 +4614,7 @@ mod tests {
             .join(format!("{bad}.jsonl"));
         std::fs::create_dir_all(&occupied).expect("occupying dir creates");
         store
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[
                     child_event(
@@ -4642,7 +4661,7 @@ mod tests {
             .expect("creates");
         let child = "01a0aeee-0000-0000-0000-0000000000ae";
         store_a
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[
                     child_event(
@@ -4672,7 +4691,7 @@ mod tests {
         drop(store_a);
         let store_b = SessionStore::new(&root);
         store_b
-            .append_batch(
+            .append_child_rows(
                 &id,
                 &[child_event(
                     3,

@@ -1526,12 +1526,13 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 不订阅任何 receiver 直接驱动 run_turn 至完成
   那么 run_turn 返回完整事件列表且与广播通道存在前的基线形状一致
 
-场景: 广播与 last_events 单源一致
+场景: 广播与 last_events 单源一致（2026-10-21 内存修订：保留列表按块折叠）
   测试:
     过滤: test_broadcast_stream_equals_last_events
     层级: 单元
   当 驱动 run_turn 至完成并收集全部广播事件
-  那么 广播收集的序列与 run_turn 返回列表逐事件相等（seq 顺序一致）
+  那么 广播逐片段送达（同一流式块的片段共享该块 seq）
+  并且 按 seq 将同块片段折叠后与 run_turn 返回列表逐事件相等（seq 顺序一致）
 
 场景: 发射点单源结构守卫
   测试:
@@ -3527,13 +3528,13 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 排空循环执行
   那么 每批至多 DRAIN_BOUND 个后让出、键入在下一唤醒被服务（无跨批独占）
 
-场景: 排空与持久化语义不变
+场景: 排空与持久化解耦（2026-10-21 镜像水位修订）
   测试:
-    过滤: test_drain_keeps_flusher_push_per_event
-    层级: 单元
-  假设 一批事件经排空路径
-  当 逐个 apply
-  那么 每事件恰好一次 flusher.push（155 节律不变）
+    过滤: test_normal_recv_path_unchanged
+    层级: 守卫
+  假设 回合循环 live bus 臂源码
+  当 扫描该臂
+  那么 每事件仍推进 live_seq 并 apply、该臂不触碰 flusher（落盘源为生产侧镜像）
 
 <!-- 来源: shadow-176-m4-tui-render-discipline -->
 ### Rule: ctx-snapshot — ctx 占用中途时效（用户 findings 转入）

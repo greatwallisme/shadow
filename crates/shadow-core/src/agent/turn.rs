@@ -316,6 +316,7 @@ impl AgentLoop {
         if let Ok(mut mirror) = self.events_mirror.write() {
             mirror.clear();
         }
+        self.open_delta = None;
         // The live-forward dedup ledger restarts with the turn (2026-09-25
         // review revision AG-2b): every spawn completes within the turn that
         // owns it, so by the time a new turn begins all three delivery faces

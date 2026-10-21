@@ -2863,7 +2863,7 @@ pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<Collapse
 /// discipline the `[features]`/`[compaction]` catalogues apply. All keys are
 /// NON-security (they steer local files and thresholds, never egress or
 /// credentials), so project layers may set them.
-const DIAGNOSTICS_KEYS: [&str; 11] = [
+const DIAGNOSTICS_KEYS: [&str; 12] = [
     "enabled",
     "sample_interval_ms",
     "log_level",
@@ -2871,6 +2871,7 @@ const DIAGNOSTICS_KEYS: [&str; 11] = [
     "tui_footer",
     "stall_cpu_milli_pct",
     "stall_secs",
+    "cpu_sustained_secs",
     "rss_growth_mb_per_min",
     "loop_lag_ms",
     "incidents_keep",
@@ -2902,6 +2903,9 @@ pub struct DiagnosticsSettings {
     /// `diagnostics.stall_secs` — sustained seconds before a spin fires
     /// (default 10).
     pub stall_secs: u64,
+    /// `diagnostics.cpu_sustained_secs` — the trailing window the
+    /// sustained-CPU alert averages over (default 30).
+    pub cpu_sustained_secs: u64,
     /// `diagnostics.rss_growth_mb_per_min` — memory-growth slope budget
     /// (default 50).
     pub rss_growth_mb_per_min: u64,
@@ -2924,6 +2928,7 @@ impl Default for DiagnosticsSettings {
             tui_footer: false,
             stall_cpu_milli_pct: 50_000,
             stall_secs: 10,
+            cpu_sustained_secs: 30,
             rss_growth_mb_per_min: 50,
             loop_lag_ms: 500,
             incidents_keep: 20,
@@ -2990,6 +2995,7 @@ pub fn diagnostics_from_config(config: Option<&Config>) -> Result<DiagnosticsSet
     int_key("sample_interval_ms", &mut settings.sample_interval_ms)?;
     int_key("stall_cpu_milli_pct", &mut settings.stall_cpu_milli_pct)?;
     int_key("stall_secs", &mut settings.stall_secs)?;
+    int_key("cpu_sustained_secs", &mut settings.cpu_sustained_secs)?;
     int_key("rss_growth_mb_per_min", &mut settings.rss_growth_mb_per_min)?;
     int_key("loop_lag_ms", &mut settings.loop_lag_ms)?;
     int_key("incidents_keep", &mut settings.incidents_keep)?;

@@ -165,7 +165,7 @@ pub(crate) fn write_bundle(
         .ok()
         .and_then(|slot| slot.clone());
     let context = BundleContext {
-        session_id: shared.session_id.clone(),
+        session_id: shared.current_session(),
         started_wall: Some(shared.started_wall),
         uptime_secs: shared.started.elapsed().as_secs(),
     };
@@ -297,6 +297,42 @@ mod tests {
     }
 
     #[test]
+    fn test_diagnostics_follow_the_host_session_switch() {
+        // 2026-10-21 field report: after `/resume` the metrics file and the
+        // incident bundles kept naming the session the process STARTED
+        // with, while the work went to the resumed one. Re-pointing the
+        // host's session cell moves both on the next tick.
+        let home =
+            std::env::temp_dir().join(format!("shadow-diag-test-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
+        let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = runtime.block_on(async {
+            let handle = crate::spawn(config, std::sync::Arc::clone(&session), None, |_alert| {})
+                .expect("spawn");
+            *session.write().expect("cell") = Some("resumed".to_owned());
+            let shared = &handle.as_share().shared;
+            shared.follow_session();
+            shared.ring.lock().expect("ring lock").push(sample(0));
+            handle
+                .manual_incident("manual")
+                .expect("bundle io")
+                .expect("bundle written")
+        });
+        assert!(
+            home.join("metrics").join("resumed.jsonl").exists(),
+            "the metrics file re-opens under the resumed session"
+        );
+        let meta = std::fs::read_to_string(dir.join("meta.json")).expect("meta reads");
+        assert!(meta.contains("\"session_id\": \"resumed\""), "{meta}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn test_incident_meta_redacted() {
         // The full path: a snapshot carrying credential leaves is bound
         // through the diag face, a bundle is written, and meta.json carries
@@ -310,8 +346,13 @@ mod tests {
             .build()
             .expect("runtime");
         let dir = runtime.block_on(async {
-            let handle =
-                crate::spawn(config, Some("s".to_owned()), None, |_alert| {}).expect("spawn");
+            let handle = crate::spawn(
+                config,
+                std::sync::Arc::new(std::sync::RwLock::new(Some("s".to_owned()))),
+                None,
+                |_alert| {},
+            )
+            .expect("spawn");
             handle.set_config_snapshot(&serde_json::json!({
                 "provider": { "deepseek": { "api_key": "sk-live-SECRET", "model": "m" } },
                 "token": "tok-SECRET",

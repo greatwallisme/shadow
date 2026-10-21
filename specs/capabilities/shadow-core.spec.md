@@ -657,6 +657,49 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   那么 前缀 project_context 层携带同源冻结串；未注入的直构 runtime 该段缺席；
     memory/skills 层保持缺席（[2026-09-27 复审 F-11] 组合公式「其余层保持空」钉定）
 
+场景: 保留列表按块折叠流式片段（2026-10-21 内存修订）
+  测试:
+    过滤: test_retained_events_scale_with_blocks_not_deltas
+    层级: 单元
+  假设 provider 一轮推送 100 个 Reasoning 片段与工具调用、下一轮推送 100 个 Text 片段
+  当 core 跑完该回合
+  那么 返回列表与生产侧 mirror 各仅含一条推理块与一条文本块、文本为片段按序拼接、seq 保持位置连续
+  并且 广播逐片段送达且同块片段共享该块 seq
+
+场景: 父回合不保留子代理流式片段（2026-10-21 内存修订）
+  测试:
+    过滤: test_parent_retains_no_child_fragments_in_fanout
+    层级: 单元
+  假设 父回合三路并发委派、每个子代理流出数百个推理与文本片段
+  当 父回合跑完
+  那么 父返回列表与父 mirror 均不含任何带 origin 的文本或推理事件
+  并且 三个子代理的 subagent_stop 均到达父列表，且子片段仍经实时总线送达
+
+场景: 子代理运行日志由生产侧单写者按序写成（2026-10-21 单写者修订）
+  测试:
+    过滤: test_run_log_written_producer_side_in_order
+    层级: 单元
+  假设 子代理流出 200 个推理片段与 200 个文本片段、runtime 装配会话运行日志写者
+  当 委派返回
+  那么 运行日志此刻已完整落盘：首行 subagent_start、末行 subagent_stop、推理与文本各恰一行、seq 自 1 稠密、全部行归属该 spawn
+
+场景: 三路扇出峰值内存不随片段数增长（2026-10-21 内存回归基准）
+  测试:
+    包: shadow-core
+    过滤: test_three_child_fanout_peak_memory_is_flat_in_fragments
+    层级: 集成
+  假设 三个子代理各流出 2×30000 个片段、父侧有实时消费者
+  当 父回合跑完
+  那么 进程峰值 RSS 增量不超过 48 MiB，且全部片段经实时总线送达
+
+场景: 终止类工具成功即为委派产物（2026-10-21 现场修订）
+  测试:
+    过滤: test_terminal_delivery_is_the_product_even_after_narration
+    层级: 单元
+  假设 子代理每轮先流出叙述文本再调用声明为终止的交付工具且调用成功
+  当 委派返回
+  那么 父拿到的结果包含交付工具的结果正文，而非叙述文本
+
 <!-- 来源: shadow-027-compaction -->
 ### Rule: compaction-run — 压缩轮
 

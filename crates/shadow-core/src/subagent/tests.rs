@@ -6634,22 +6634,18 @@ async fn test_backfill_follows_original_order() {
     loop_.inject("fan out").expect("injects");
     let events = loop_.run_turn().await.expect("fanout turn succeeds");
     // Completion-order witness: the FAST child's stop lands before the
-    // SLOW child's stop on the shared clock.
-    let own_text = |id: &str| {
-        events
-            .iter()
-            .filter(|x| x.origin.as_ref().is_some_and(|o| o.subagent_id == id))
-            .filter_map(|x| x.kind.text_delta_text())
-            .collect::<String>()
-    };
-    let stop_ts_of = |needle: &str| {
+    // SLOW child's stop on the shared clock. Children are identified by
+    // the spawning call (2026-10-21: the parent list no longer retains a
+    // child's streamed text — its run log does).
+    let stop_ts_of = |call_id: &str| {
         let id = events
             .iter()
-            .find(|e| {
-                e.origin.is_some()
-                    && own_text(&e.origin.as_ref().expect("id").subagent_id).contains(needle)
+            .find_map(|e| {
+                e.origin
+                    .as_ref()
+                    .filter(|o| o.parent_call_id.as_deref() == Some(call_id))
+                    .map(|o| o.subagent_id.clone())
             })
-            .map(|e| e.origin.as_ref().expect("id").subagent_id.clone())
             .expect("a stop for each child");
         events
             .iter()
@@ -6659,7 +6655,7 @@ async fn test_backfill_follows_original_order() {
             .map(|e| e.ts)
             .expect("stop present")
     };
-    let (fast_ts, slow_ts) = (stop_ts_of("FAST-RESULT"), stop_ts_of("SLOW-RESULT"));
+    let (fast_ts, slow_ts) = (stop_ts_of("call-fast"), stop_ts_of("call-slow"));
     assert!(
         fast_ts < slow_ts,
         "the fast child really completed first: fast {fast_ts} slow {slow_ts}"
@@ -8149,5 +8145,270 @@ async fn test_without_a_terminal_tool_the_loop_keeps_going() {
     assert!(
         concrete.rounds_served.load(Ordering::SeqCst) > 1,
         "a non-terminal tool keeps the loop running (the control)"
+    );
+}
+
+/// A child provider streaming its answer as many small fragments (the
+/// production shape: one provider chunk per few tokens).
+#[derive(Debug)]
+struct FragmentedTextProvider {
+    fragments: usize,
+}
+
+impl Provider for FragmentedTextProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "fragmented"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let mut chunks: Vec<Result<ProviderChunk, ProviderError>> = (0..self.fragments)
+            .map(|i| {
+                Ok(ProviderChunk::Reasoning {
+                    text: format!("r{i} "),
+                })
+            })
+            .collect();
+        chunks.extend((0..self.fragments).map(|i| {
+            Ok(ProviderChunk::Text {
+                text: format!("t{i} "),
+            })
+        }));
+        chunks.push(Ok(ProviderChunk::Usage {
+            prompt_cache_hit_tokens: 0,
+            prompt_cache_miss_tokens: 10,
+            completion_tokens: 5,
+        }));
+        Box::pin(async move { Ok(Box::pin(futures::stream::iter(chunks)) as Streaming) })
+    }
+}
+
+#[tokio::test]
+async fn test_run_log_written_producer_side_in_order() {
+    // 2026-10-21 single-writer form: the runtime writes the child's run log
+    // itself — start, the child's folded blocks (one line per block, not one
+    // per fragment), usage, stop — in production order, complete when the
+    // delegation returns, and the parent store never had to divert it.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let session = store
+        .create("m", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    let session_cell = Arc::new(std::sync::RwLock::new(Some(session.clone())));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(FragmentedTextProvider { fragments: 200 }),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("general-purpose")])
+        .with_run_log(super::RunLogSink::new(store.clone(), session_cell)),
+    );
+    let (records, _result) = runtime
+        .run("general-purpose", "work")
+        .await
+        .expect("spawn succeeds");
+    let child = records
+        .iter()
+        .find_map(|e| e.origin.as_ref().map(|o| o.subagent_id.clone()))
+        .expect("attributed records");
+    let log = shadow_rollout::read_run_log(&store.sessions_dir(), &session, &child)
+        .expect("reads")
+        .expect("the log exists when the delegation returns");
+    let kinds: Vec<&str> = log.events.iter().map(|e| e.kind.type_name()).collect();
+    assert_eq!(kinds.first(), Some(&"subagent_start"), "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&"subagent_stop"), "{kinds:?}");
+    let reasoning: Vec<&shadow_protocol::Event> = log
+        .events
+        .iter()
+        .filter(|e| e.kind.streamed_reasoning().is_some())
+        .collect();
+    let text: Vec<&shadow_protocol::Event> = log
+        .events
+        .iter()
+        .filter(|e| e.kind.streamed_text().is_some())
+        .collect();
+    assert_eq!(reasoning.len(), 1, "one reasoning line: {kinds:?}");
+    assert_eq!(text.len(), 1, "one text line: {kinds:?}");
+    let expected = (0..200).fold(String::new(), |mut acc, i| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "t{i} ");
+        acc
+    });
+    assert_eq!(text[0].kind.streamed_text(), Some(expected.as_str()));
+    let seqs: Vec<u64> = log.events.iter().map(|e| e.seq).collect();
+    let dense: Vec<u64> = (1..=log.events.len() as u64).collect();
+    assert_eq!(seqs, dense, "dense child-local seqs");
+    assert!(
+        log.events
+            .iter()
+            .all(|e| e.origin.as_ref().is_some_and(|o| o.subagent_id == child)),
+        "every row is attributed to the spawn"
+    );
+}
+
+#[tokio::test]
+async fn test_parent_retains_no_child_fragments_in_fanout() {
+    // 2026-10-21 memory fix: three children each streaming hundreds of
+    // fragments leave ZERO child text/reasoning in the parent's retained
+    // list and mirror — the parent keeps lifecycle, tool and usage faces
+    // only — while the live bus still carries every fragment.
+    let parent = crate::agent::ScriptedProvider::new(
+        "parent",
+        vec![
+            (0..3)
+                .map(|i| ProviderChunk::ToolCall {
+                    call_id: format!("call-{i}"),
+                    tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
+                    arguments: serde_json::json!({
+                        "description": "d", "agent": "worker", "prompt": format!("job {i}")
+                    }),
+                })
+                .collect(),
+            vec![ProviderChunk::Text {
+                text: "done".to_owned(),
+            }],
+        ],
+    );
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let base_context = temp_context();
+    let mut loop_ = fanout_loop(
+        Arc::new(parent),
+        Arc::new(FragmentedTextProvider { fragments: 150 }),
+        &registry,
+        &base_context,
+    );
+    let mut bus = loop_.subscribe();
+    let mirror = loop_.events_mirror();
+    let collector = tokio::spawn(async move {
+        let mut child_fragments = 0usize;
+        loop {
+            match bus.recv().await {
+                Ok(event) => {
+                    if event.origin.is_some() && event.kind.streamed_text().is_some() {
+                        child_fragments += 1;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return child_fragments,
+            }
+        }
+    });
+    loop_.inject("fan out").expect("injects");
+    let events = loop_.run_turn().await.expect("fanout turn succeeds");
+    let child_streamed = |list: &[shadow_protocol::Event]| {
+        list.iter()
+            .filter(|e| {
+                e.origin.is_some()
+                    && (e.kind.streamed_text().is_some() || e.kind.streamed_reasoning().is_some())
+            })
+            .count()
+    };
+    assert_eq!(
+        child_streamed(&events),
+        0,
+        "the retained list holds no child text"
+    );
+    let mirrored = mirror.read().expect("mirror").clone();
+    assert_eq!(
+        child_streamed(&mirrored),
+        0,
+        "the mirror holds no child text"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::SubagentStop { .. }))
+            .count(),
+        3,
+        "every child's lifecycle reaches the parent"
+    );
+    drop(loop_);
+    let live = collector.await.expect("collector joins");
+    assert!(live > 0, "child fragments still stream live");
+}
+
+/// A finder that NARRATES between its tool calls and ends on the terminal
+/// delivery — the 2026-10-21 production shape ("Let me check ..." prose,
+/// then `report_findings`).
+#[derive(Debug, Default)]
+struct NarratingDeliveryProvider {
+    rounds_served: AtomicU32,
+}
+
+impl Provider for NarratingDeliveryProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "narrating"
+    }
+
+    fn name(&self) -> &'static str {
+        "narrating"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let round = self.rounds_served.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let chunks = vec![
+                Ok(ProviderChunk::Text {
+                    text: format!("Let me check part {round}."),
+                }),
+                Ok(ProviderChunk::ToolCall {
+                    call_id: format!("c{round}"),
+                    tool_name: "static".to_owned(),
+                    arguments: serde_json::json!({}),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 1,
+                    completion_tokens: 1,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_terminal_delivery_is_the_product_even_after_narration() {
+    // 2026-10-21 field report: three code-review finders each called
+    // `report_findings` successfully, yet the parent received only their
+    // narration ("I'll start by reading ...") — the delivery's payload was
+    // discarded because the child had ALSO streamed text. A successful
+    // terminal delivery IS the delegation's product, whatever prose came
+    // before it.
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(DeliveringTool));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(NarratingDeliveryProvider::default()),
+            Arc::new(registry),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec {
+            allowed_tools: vec!["static".to_owned()],
+            ..SubagentSpec::new("general-purpose")
+        }]),
+    );
+    let (_events, result) = delegation_outcome(runtime.run("general-purpose", "review").await);
+    assert!(
+        result.contains("delivered"),
+        "the delivered payload reaches the parent: {result:?}"
     );
 }

@@ -145,14 +145,19 @@ pub const DEBUG_CATEGORY_PROVIDER_WARMUP: &str = "provider_warmup";
 /// declaration-order face the crate's own guard test enumerates HERE, never a
 /// local literal list. No runtime consumer matches on this array today (the
 /// debug face filters by category value); a new category joins it in lockstep
+/// The resource-alert surface (2026-10-21): one trace per diagnostics alert
+/// fire, the `--debug` face of an alert that no longer persists into the
+/// session JSONL.
+pub const DEBUG_CATEGORY_RESOURCE_ALERT: &str = "resource_alert";
 /// with the `DEBUG_CATEGORY_*` constant.
-pub const DEBUG_CATEGORIES: [&str; 6] = [
+pub const DEBUG_CATEGORIES: [&str; 7] = [
     DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE,
     DEBUG_CATEGORY_RETRY_BACKOFF,
     DEBUG_CATEGORY_CONFIG_RELOAD,
     DEBUG_CATEGORY_CACHE_USAGE,
     DEBUG_CATEGORY_PROVIDER_WARMUP,
+    DEBUG_CATEGORY_RESOURCE_ALERT,
 ];
 
 /// The `ResourceAlert` alert-kind vocabulary (REQ-SHADOW-047): the single
@@ -165,13 +170,18 @@ pub const RESOURCE_ALERT_SPIN_SUSPECTED: &str = "spin_suspected";
 pub const RESOURCE_ALERT_MEMORY_GROWTH: &str = "memory_growth";
 /// Event-loop wake lag past the configured budget.
 pub const RESOURCE_ALERT_LOOP_LAG: &str = "loop_lag";
+/// Process CPU averaged over the sustained window past the threshold, events
+/// flowing or not (2026-10-21: a busy-but-progressing turn burning a core for
+/// minutes is not a spin, and was invisible).
+pub const RESOURCE_ALERT_CPU_SUSTAINED: &str = "cpu_sustained";
 
 /// Every ResourceAlert kind, declaration order (REQ-SHADOW-047): a new kind
 /// joins in lockstep with its `RESOURCE_ALERT_*` constant.
-pub const RESOURCE_ALERT_KINDS: [&str; 3] = [
+pub const RESOURCE_ALERT_KINDS: [&str; 4] = [
     RESOURCE_ALERT_SPIN_SUSPECTED,
     RESOURCE_ALERT_MEMORY_GROWTH,
     RESOURCE_ALERT_LOOP_LAG,
+    RESOURCE_ALERT_CPU_SUSTAINED,
 ];
 
 /// The `SessionTitleSet` source written by the `/rename` command
@@ -1949,6 +1959,61 @@ pub fn consolidate_deltas_owned(events: Vec<Event>) -> Vec<Event> {
     }
     flush(&mut out, &mut pending);
     out
+}
+
+/// The index PAST the last closed-run boundary in `events` (the exclusive
+/// cut point of a flush batch), or `None` when the whole buffer is one open
+/// run with no closed boundary at all. A run CLOSES where the next event
+/// does not continue it: any non-delta event closes the open run (and is
+/// itself the boundary), and a run-type/index switch closes the run that
+/// precedes it. The continuation rules mirror
+/// [`consolidate_deltas`] exactly — reasoning continues
+/// reasoning, text continues text on the same or next fragment index — so
+/// the cut lands exactly where the batch projection would close a block,
+/// keeping multi-batch persistence equivalent to one whole-batch write.
+#[must_use]
+pub fn closed_run_prefix(events: &[Event]) -> Option<usize> {
+    // The open run's continuation state, mirroring consolidate_deltas.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Open {
+        Reasoning,
+        Text { tail: u32 },
+    }
+    let mut open: Option<Open> = None;
+    let mut cut: Option<usize> = None;
+    for (position, event) in events.iter().enumerate() {
+        match &event.kind {
+            EventKind::ReasoningDelta { .. } => {
+                if open != Some(Open::Reasoning) {
+                    // A reasoning run opens here: whatever was open before
+                    // (or nothing) closed at the previous position.
+                    if position > 0 {
+                        cut = Some(position);
+                    }
+                    open = Some(Open::Reasoning);
+                }
+            }
+            EventKind::TextDelta { index, .. } => {
+                let continues = matches!(
+                    open,
+                    Some(Open::Text { tail }) if tail == *index || tail.checked_add(1) == Some(*index)
+                );
+                if !continues && position > 0 {
+                    cut = Some(position);
+                }
+                // The tail advances on EVERY fragment (the same-branch form
+                // repeats the tail), exactly like consolidate_deltas — a
+                // frozen tail would cut a 0→1→2→3 ascending stream.
+                open = Some(Open::Text { tail: *index });
+            }
+            _ => {
+                // Any other event closes the open run and joins the batch.
+                open = None;
+                cut = Some(position + 1);
+            }
+        }
+    }
+    cut
 }
 
 /// The persistence projection of [`consolidate_deltas`] for one session
@@ -4261,18 +4326,19 @@ mod tests {
 
     #[test]
     fn test_debug_categories_single_source() {
-        // Contract 191: the six category constants are the single
-        // vocabulary. Traversal face: the array enumerates exactly the six
-        // distinct values.
-        assert_eq!(DEBUG_CATEGORIES.len(), 6);
+        // Contract 191: the category constants are the single vocabulary
+        // (seven since the 2026-10-21 resource-alert trace). Traversal face:
+        // the array enumerates exactly the seven distinct values.
+        assert_eq!(DEBUG_CATEGORIES.len(), 7);
         assert_eq!(DEBUG_CATEGORY_PROVIDER_REQUEST, "provider_request");
         assert_eq!(DEBUG_CATEGORY_PROVIDER_RESPONSE, "provider_response");
         assert_eq!(DEBUG_CATEGORY_RETRY_BACKOFF, "retry_backoff");
         assert_eq!(DEBUG_CATEGORY_CONFIG_RELOAD, "config_reload");
         assert_eq!(DEBUG_CATEGORY_CACHE_USAGE, "cache_usage");
         assert_eq!(DEBUG_CATEGORY_PROVIDER_WARMUP, "provider_warmup");
+        assert_eq!(DEBUG_CATEGORY_RESOURCE_ALERT, "resource_alert");
         let distinct: std::collections::HashSet<_> = DEBUG_CATEGORIES.iter().collect();
-        assert_eq!(distinct.len(), 6, "no duplicate categories");
+        assert_eq!(distinct.len(), 7, "no duplicate categories");
         // Structural face: no reporting consumer (provider adapters and
         // backoff, the config diff, the core bridge, the CLI assembly)
         // spells a category literal in production sources — they reference

@@ -27,6 +27,8 @@ mod title;
 mod turn;
 
 pub use self::events::DebugTraceTx;
+pub(crate) use self::events::EventTap;
+use self::events::OpenDelta;
 // The isolation-audit surface (contract 201): the inventory constants and
 // the guard helpers are the crate's public audit face — consumed by the
 // guard tests and by future assembly-side checks.
@@ -392,6 +394,16 @@ pub struct AgentLoop {
     /// so the presentation layer's persistence can re-baseline from it
     /// after a lag instead of freezing until turn end.
     events_mirror: Arc<std::sync::RwLock<Vec<Event>>>,
+    /// The open delta run at the tail of the retained list (2026-10-21
+    /// memory fix): the folded block's seq plus the latest text fragment
+    /// index. See [`Self::emit_event_unhooked`].
+    open_delta: Option<OpenDelta>,
+    /// The emission tap (2026-10-21 memory fix): observes every event the
+    /// anchor emits, fragment-granular, synchronously and in order. The
+    /// subagent runtime installs one on each child loop to stream the
+    /// child's records to the parent exactly once — replacing the 100ms
+    /// mirror-scan relay, which re-offered a folded block on every tick.
+    event_tap: Option<EventTap>,
     /// Control-plane events (steer instructions) emitted outside a turn and
     /// drained into the next turn's stream, so they are persisted and resumed
     /// (contract 044).
@@ -820,6 +832,8 @@ impl AgentLoop {
             date_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
+            open_delta: None,
+            event_tap: None,
             pending_events: Vec::new(),
             pending_memory_notices: std::sync::Mutex::new(Vec::new()),
             cancel,
@@ -1053,6 +1067,13 @@ impl AgentLoop {
     #[must_use]
     pub fn with_round_terminating_tools(mut self, tools: Vec<String>) -> Self {
         self.round_terminating_tools = tools;
+        self
+    }
+
+    /// Installs the emission tap (see the `event_tap` field).
+    #[must_use]
+    pub(crate) fn with_event_tap(mut self, tap: EventTap) -> Self {
+        self.event_tap = Some(tap);
         self
     }
 
@@ -3754,10 +3775,12 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // 2026-10-21 memory fix: continuing fragments fold into ONE retained
+        // block, joined in arrival order.
         assert_eq!(
             reasoning,
-            vec!["think ".to_owned(), "more".to_owned()],
-            "deltas persist verbatim in arrival order"
+            vec!["think more".to_owned()],
+            "deltas fold verbatim, in arrival order, into one block"
         );
         let reasoning_idx = events
             .iter()
@@ -3768,6 +3791,87 @@ mod tests {
             .position(|e| matches!(e.kind, EventKind::ToolCall { .. }))
             .expect("tool call event present");
         assert!(reasoning_idx < tool_idx, "reasoning precedes the tool call");
+    }
+
+    #[tokio::test]
+    async fn test_retained_events_scale_with_blocks_not_deltas() {
+        // M1 (2026-10-21 memory fix): a continuing delta folds into the open
+        // block of the retained list and the producer mirror, so a long
+        // stream keeps one event per block while the live bus still carries
+        // every fragment under the block's seq.
+        let (cwd, _guard) = temp_cwd();
+        let mut first_round: Vec<ProviderChunk> = (0..100)
+            .map(|i| ProviderChunk::Reasoning {
+                text: format!("r{i} "),
+            })
+            .collect();
+        first_round.push(read_call());
+        let mut second_round: Vec<ProviderChunk> =
+            (0..100).map(|i| text_chunk(&format!("t{i} "))).collect();
+        second_round.push(ProviderChunk::Usage {
+            prompt_cache_hit_tokens: 0,
+            prompt_cache_miss_tokens: 1,
+            completion_tokens: 1,
+        });
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![first_round, second_round],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let mut bus = loop_.subscribe();
+        let mirror = loop_.events_mirror();
+        loop_.inject("read it").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let reasoning: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::ReasoningDelta { .. }))
+            .collect();
+        let text: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TextDelta { .. }))
+            .collect();
+        assert_eq!(reasoning.len(), 1, "one reasoning block retained");
+        assert_eq!(text.len(), 1, "one text block retained");
+        let joined = |tag: char| {
+            (0..100).fold(String::new(), |mut acc, i| {
+                use std::fmt::Write as _;
+                let _ = write!(acc, "{tag}{i} ");
+                acc
+            })
+        };
+        let expected_reasoning = joined('r');
+        let expected_text = joined('t');
+        assert_eq!(
+            reasoning[0].kind.streamed_reasoning(),
+            Some(expected_reasoning.as_str())
+        );
+        assert_eq!(text[0].kind.streamed_text(), Some(expected_text.as_str()));
+        assert!(
+            matches!(text[0].kind, EventKind::TextDelta { index: 0, .. }),
+            "the folded block reports its head fragment index"
+        );
+        for (position, event) in events.iter().enumerate() {
+            assert_eq!(event.seq, position as u64 + 1, "seq stays positional");
+        }
+        let mirrored = mirror.read().expect("mirror readable").clone();
+        assert_eq!(
+            mirrored, events,
+            "the mirror holds exactly the retained list"
+        );
+        // The bus still streams every fragment, each under its block's seq.
+        let mut text_frames = 0usize;
+        let mut joined = String::new();
+        while let Ok(frame) = bus.try_recv() {
+            if let EventKind::TextDelta { text: fragment, .. } = &frame.kind {
+                assert_eq!(frame.seq, text[0].seq, "fragment carries the block seq");
+                text_frames += 1;
+                joined.push_str(fragment);
+            }
+        }
+        assert_eq!(text_frames, 100, "the live bus keeps per-fragment frames");
+        assert_eq!(joined, expected_text);
     }
 
     #[tokio::test]
@@ -14336,13 +14440,29 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         let mut rx = loop_.subscribe();
         let events = loop_.run_turn().await.expect("turn succeeds");
-        let mut collected = Vec::new();
+        // 2026-10-21 memory fix: the bus carries every fragment, the list
+        // holds the folded block. Re-folding the frames that share a seq
+        // must reproduce the returned list exactly — same seqs, same order,
+        // same joined text.
+        let mut collected: Vec<Event> = Vec::new();
+        let mut frames = 0usize;
         while let Ok(event) = rx.try_recv() {
-            collected.push(event);
+            frames += 1;
+            match collected.last_mut() {
+                Some(last) if last.seq == event.seq => match (&mut last.kind, &event.kind) {
+                    (
+                        EventKind::TextDelta { text, .. },
+                        EventKind::TextDelta { text: fragment, .. },
+                    ) => text.push_str(fragment),
+                    other => panic!("only delta fragments may share a seq: {other:?}"),
+                },
+                _ => collected.push(event),
+            }
         }
+        assert_eq!(frames, events.len() + 1, "both fragments reach the bus");
         assert_eq!(
             collected, events,
-            "broadcast sequence equals the returned list"
+            "the re-folded broadcast sequence equals the returned list"
         );
     }
 
@@ -14529,22 +14649,36 @@ mod tests {
         // anchor's push body is DELEGATED to the no-hook face (224 review
         // F-1 single-sourcing), so both sibling bodies share the exemption.
         // Any other hit is a regression.
-        let body = production
-            .find("fn emit_event(")
-            .and_then(|pos| {
-                production[pos..]
-                    .find('}')
-                    .map(|end| &production[pos..pos + end])
-            })
-            .unwrap_or("");
-        let unhooked = production
-            .find("fn emit_event_unhooked(")
-            .and_then(|pos| {
-                production[pos..]
-                    .find('}')
-                    .map(|end| &production[pos..pos + end])
-            })
-            .unwrap_or("");
+        // Brace-matched bodies: an early-return block inside the anchor
+        // (the 2026-10-21 delta fold) must not truncate the scan.
+        let fn_body = |name: &str| -> &str {
+            let Some(start) = production.find(name) else {
+                return "";
+            };
+            let Some(open) = production[start..].find('{') else {
+                return "";
+            };
+            let mut depth = 0usize;
+            for (offset, ch) in production[start + open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &production[start..start + open + offset];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ""
+        };
+        let body = fn_body("fn emit_event(");
+        let unhooked = fn_body("fn emit_event_unhooked(");
+        assert!(
+            unhooked.contains("events.push(event)"),
+            "the no-hook anchor owns the single push"
+        );
         if body.contains("events.push(event)") || unhooked.contains("events.push(event)") {
             offenders.retain(|line| line.trim() != "events.push(event);");
         }

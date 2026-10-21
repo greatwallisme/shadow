@@ -189,6 +189,10 @@ const MIN_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// channel only degrades liveness, never correctness.
 const LIVE_CHANNEL_CAPACITY: usize = 1024;
 
+/// How often a streaming child's closed blocks land in its run log (the
+/// interactive flusher's window).
+const RUN_LOG_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl SubagentSpec {
     /// A permissive default spec under `name`.
     #[must_use]
@@ -334,7 +338,7 @@ pub struct SubagentRuntime {
     /// the old channel's receiver out — one channel per tool segment, and a
     /// dropped receiver simply turns later pushes into no-ops (the vec
     /// sink keeps everything).
-    live_channel: std::sync::Mutex<tokio::sync::mpsc::Sender<Event>>,
+    live_channel: Arc<std::sync::Mutex<tokio::sync::mpsc::Sender<Event>>>,
     /// The per-delegation stop table (2026-10-20): `subagent_id -> flag`.
     /// The runtime's single cancel flag (contract 188) aborts the WHOLE
     /// turn; this one targets ONE child, which is what an operator watching
@@ -343,6 +347,11 @@ pub struct SubagentRuntime {
     /// (the guard below owns the removal), so a stale id can never resolve
     /// to a flag that a later spawn reused.
     stops: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// The producer-side run-log writer (contract 211 single-writer form,
+    /// 2026-10-21): installed by [`Self::with_run_log`], or derived on the
+    /// first spawn from the base context (`<task_root>/.shadow` + the
+    /// session id cell — the layout every entry mode's store uses).
+    run_log: std::sync::OnceLock<RunLogSink>,
 }
 
 impl SubagentRuntime {
@@ -367,11 +376,32 @@ impl SubagentRuntime {
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             self_handle: std::sync::OnceLock::new(),
-            live_channel: std::sync::Mutex::new(
+            live_channel: Arc::new(std::sync::Mutex::new(
                 tokio::sync::mpsc::channel(LIVE_CHANNEL_CAPACITY).0,
-            ),
+            )),
             stops: std::sync::Mutex::new(std::collections::HashMap::new()),
+            run_log: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Installs an explicit run-log writer (tests and embedders whose store
+    /// does not sit under the context's task root).
+    #[must_use]
+    pub fn with_run_log(self, sink: RunLogSink) -> Self {
+        let _unused = self.run_log.set(sink);
+        self
+    }
+
+    /// The run-log writer, derived on first use.
+    fn run_log_sink(&self) -> RunLogSink {
+        self.run_log
+            .get_or_init(|| {
+                RunLogSink::new(
+                    shadow_rollout::SessionStore::new(self.context.task_root.join(".shadow")),
+                    Arc::clone(&self.context.session_id),
+                )
+            })
+            .clone()
     }
 
     /// Requests a stop for ONE delegation by id (2026-10-20). Returns
@@ -462,6 +492,31 @@ impl SubagentRuntime {
             return;
         };
         let _unused = sender.try_send(event);
+    }
+
+    /// The child loop's emission tap (2026-10-21): every record the child
+    /// emits reaches the CURRENT segment's live channel the moment it is
+    /// produced, attributed to the spawn. Records that already carry an
+    /// origin — a grandchild's, relayed through this child — keep their own
+    /// identity (2026-09-25 review revision AG-2a). The channel slot is read
+    /// per record, so a segment re-arm between turns is honored.
+    fn forwarding_tap(&self, origin: &EventOrigin) -> crate::agent::EventTap {
+        let channel = Arc::clone(&self.live_channel);
+        let origin = origin.clone();
+        crate::agent::EventTap::new(move |record| {
+            let Ok(sender) = channel.lock() else {
+                return;
+            };
+            if sender.is_closed() {
+                return;
+            }
+            let mut event = record.clone();
+            if event.origin.is_none() {
+                event.turn_id.clone_from(&origin.subagent_id);
+                event.origin = Some(origin.clone());
+            }
+            let _unused = sender.try_send(event);
+        })
     }
 
     /// Installs a clock (deterministic tests).
@@ -972,26 +1027,7 @@ impl SubagentRuntime {
         // recorded same-name baseline emits the `subagent_cache_guard`
         // warning — observability only, never blocking.
         let fingerprint = shadow_protocol::fnv1a(composed_prefix.as_bytes());
-        let mut guard_kind = None;
-        // Baseline anchoring under the mutex (review fix 187-F13): the FIRST
-        // same-name spawn of the session inserts its fingerprint as the
-        // baseline; every later same-name spawn compares against that
-        // baseline WITHOUT overwriting it. The former insert-and-replace let
-        // a fanout's last writer erase an earlier baseline, so drift against
-        // the session's original composition became invisible — exactly the
-        // case a concurrent same-name fanout produces. A poisoned slot
-        // degrades to no drift detection; the spawn itself never fails on
-        // observability (contract 187).
-        if let Ok(mut slot) = self.fingerprints.lock() {
-            let previous = slot.entry(spec.name.clone()).or_insert(fingerprint);
-            if *previous != fingerprint {
-                guard_kind = Some(EventKind::SubagentCacheGuard {
-                    agent_name: spec.name.clone(),
-                    previous: *previous,
-                    current: fingerprint,
-                });
-            }
-        }
+        let guard_kind = self.fingerprint_drift(&spec.name, fingerprint);
         let origin = Some(EventOrigin {
             subagent_id: subagent_id.clone(),
             agent_name: spec.name.clone(),
@@ -1048,6 +1084,7 @@ impl SubagentRuntime {
         // AssertUnwindSafe: `events` is plain append-only data (the same
         // poison-recovery shape the tool-face sink documents) and every
         // shared runtime slot already recovers from a poisoned lock.
+        let run_log = self.open_run_log(origin.as_ref(), &events);
         let result = {
             let cancel_flag = self.cancel_flag();
             let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
@@ -1071,6 +1108,7 @@ impl SubagentRuntime {
                 &mut events,
                 &mut child_mirror,
                 boundary,
+                run_log.as_ref(),
             ));
             // Which exit the select took: a completed child needs no harvest
             // (its records are already in `events`), while either interrupt
@@ -1105,12 +1143,55 @@ impl SubagentRuntime {
                 Exit::Interrupted(failure) => {
                     let _ = tokio::time::timeout(CANCEL_HARVEST_GRACE, &mut child).await;
                     drop(child);
-                    self.harvest_mirror(child_mirror.take(), origin.as_ref(), &mut events);
+                    Self::harvest_mirror(
+                        child_mirror.take(),
+                        origin.as_ref(),
+                        &mut events,
+                        run_log.as_ref(),
+                    );
                     Err(failure)
                 }
             }
         };
-        self.finish_gated(subagent_id, origin, now, events, result)
+        let lifecycle_start = events.len();
+        let finished = self.finish_gated(subagent_id, origin, now, events, result);
+        close_run_log(run_log.as_ref(), finished, lifecycle_start).await
+    }
+
+    /// The cache-guard record when `fingerprint` drifts from the session's
+    /// same-name baseline. Baseline anchoring under the mutex (review fix
+    /// 187-F13): the FIRST same-name spawn of the session inserts its
+    /// fingerprint as the baseline; every later same-name spawn compares
+    /// against that baseline WITHOUT overwriting it. The former
+    /// insert-and-replace let a fanout's last writer erase an earlier
+    /// baseline, so drift against the session's original composition became
+    /// invisible — exactly the case a concurrent same-name fanout produces.
+    /// A poisoned slot degrades to no drift detection; the spawn itself
+    /// never fails on observability (contract 187).
+    fn fingerprint_drift(&self, agent_name: &str, fingerprint: u64) -> Option<EventKind> {
+        let mut slot = self.fingerprints.lock().ok()?;
+        let previous = *slot.entry(agent_name.to_owned()).or_insert(fingerprint);
+        (previous != fingerprint).then(|| EventKind::SubagentCacheGuard {
+            agent_name: agent_name.to_owned(),
+            previous,
+            current: fingerprint,
+        })
+    }
+
+    /// Opens a delegation's run log (contract 211 single-writer form) with
+    /// the records produced so far (start, guard); every later write goes
+    /// through the same cursor, in production order. `None` for an
+    /// unattributed spawn.
+    fn open_run_log(
+        &self,
+        origin: Option<&EventOrigin>,
+        opening: &[Event],
+    ) -> Option<Arc<std::sync::Mutex<ChildRunLog>>> {
+        origin.map(|origin| {
+            let mut log = ChildRunLog::new(self.run_log_sink(), origin.clone());
+            log.lifecycle(opening);
+            Arc::new(std::sync::Mutex::new(log))
+        })
     }
 
     /// Drains an interrupted child's producer-side mirror into the delegation
@@ -1121,14 +1202,17 @@ impl SubagentRuntime {
     /// record-identity key, so a child that DID return before the grace
     /// expired never double-counts its tail.
     fn harvest_mirror(
-        &self,
         mirror: Option<Arc<std::sync::RwLock<Vec<Event>>>>,
         origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
+        run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
     ) {
         let Some(mirror) = mirror else {
             return;
         };
+        // The run log takes the in-flight turn whole (open block included)
+        // before the records drain it.
+        land_whole(run_log, Some(&mirror));
         let Ok(mut turn) = mirror.try_write() else {
             return;
         };
@@ -1146,9 +1230,6 @@ impl SubagentRuntime {
             .collect();
         Self::attribute_tail(&mut tail, origin);
         Self::renumber_tail(&mut tail, events);
-        for event in &tail {
-            self.live_send(event.clone());
-        }
         events.extend(tail);
     }
 
@@ -1571,6 +1652,7 @@ impl SubagentRuntime {
         events: &mut Vec<Event>,
         child_mirror: &mut Option<Arc<std::sync::RwLock<Vec<Event>>>>,
         boundary: &ChildBoundary,
+        run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
         let child_context = Arc::new(self.child_context_for(spec, depth));
@@ -1618,6 +1700,23 @@ impl SubagentRuntime {
         // cap (contract 105). Only a genuinely text-free (tool-only) child
         // falls back.
         let mut saw_text_delta = false;
+        // The terminal delivery (2026-10-21): the result body of the last
+        // SUCCESSFUL round-terminating call (`report_findings`). When present
+        // it is the delegation's product, not the narration around it.
+        let mut delivered: Option<String> = None;
+        // STREAMING-GRANULARITY FORWARDING (contract 213 revision; tap form
+        // 2026-10-21): a delegation must stream to the operator while its
+        // first round is still thinking, not only when `run_turn` returns.
+        // The emission tap observes every record the child emits — each
+        // streamed fragment, each tool call — synchronously and in order,
+        // and forwards it attributed. This replaces the 100ms mirror-scan
+        // relay: the child mirror now folds fragments into whole blocks, so
+        // a scan would re-offer a growing block on every tick. The tap
+        // delivers each record exactly once by construction, which is why
+        // the harvest faces below no longer live-send the turn tail.
+        if let Some(origin) = origin {
+            child = child.with_event_tap(self.forwarding_tap(origin));
+        }
         // The delegation deadline (review fix 188-F4, contract 208
         // mechanism): the boundary's opt-in whole-run clock bounds the WHOLE
         // delegation, not each turn. Turn 1 rides the value armed in
@@ -1637,121 +1736,20 @@ impl SubagentRuntime {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 child = child.with_turn_timeout(remaining);
             }
-            // STREAMING-GRANULARITY RELAY (contract 213 revision): until
-            // this relay existed a delegation was silent for its WHOLE
-            // first round — the harvest faces forward a turn's records only
-            // AFTER `run_turn` returns, and an audit-style first round
-            // thinks for minutes, so the operator saw nothing but the spawn
-            // line while the child streamed reasoning and text the entire
-            // time. The relay tails the child's producer-side mirror every
-            // 100ms and live-forwards each new record, attributed here.
-            // The parent's record-identity dedup absorbs the harvest
-            // re-offer (2026-09-25 review revision AG-2b/AG-7: the ledger
-            // key is the subagent_record_key fingerprint — attribution +
-            // ts + payload, byte-identical on every delivery face).
-            //
-            // The forwarding cursor is the last forwarded event's TS, never
-            // a buffer index (review fix): the mirror resets at every
-            // `run_turn` entry, so an index read against the PRE-clear
-            // snapshot (the first tick fires before the clear loses the
-            // race on a multi-thread runtime) kept counting across the
-            // reset and skipped the next turn's first N records — or its
-            // whole output when the turn was shorter than N. The emitter
-            // stamps ts from one clock in emit order, so a strict ts filter
-            // survives the reset; a same-ts pair inside one window is
-            // forwarded whole (strict `<`), and anything the ledger already
-            // delivered is consumed by the identity key on re-offer. A
-            // failed `try_send` (mpsc full) retries the same window next
-            // tick instead of advancing past it.
-            let relay = if let Some(origin) = origin {
-                let mirror = child.events_mirror();
-                let sender = self.live_channel.lock().ok().map(|slot| slot.clone());
-                let subagent_id = origin.subagent_id.clone();
-                let origin = origin.clone();
-                // A CLOSED channel has no receiver to accelerate (the
-                // initial channel's receiver is dropped at construction, so
-                // every runner that never armed a live view — nested
-                // delegations, headless parents — would otherwise spawn a
-                // 100 ms ticker that tries a dead send for the child's
-                // whole run). An open channel keeps the relay exactly as
-                // before: the depth-1 live-view path holds its receiver
-                // for the whole segment.
-                sender.filter(|sender| !sender.is_closed()).map(|sender| {
-                    AbortOnDrop(tokio::spawn(async move {
-                        let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
-                        // 2026-09-26 review fix (AG-7 cursor revision): the
-                        // strict-`<` ts cursor alone re-sends the same-ts
-                        // tail records on every tick once the child goes
-                        // quiet — this task-local identity-key set makes
-                        // each record's push exactly-once at the source.
-                        // The parent loop's ledger remains the cross-face
-                        // arbiter; this set only stops the relay's own
-                        // re-scan from crowding the live channel.
-                        let mut forwarded: std::collections::HashSet<u64> =
-                            std::collections::HashSet::new();
-                        let mut ticker =
-                            tokio::time::interval(std::time::Duration::from_millis(100));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        loop {
-                            ticker.tick().await;
-                            let Ok(snapshot) = mirror.try_read() else {
-                                continue;
-                            };
-                            for record in snapshot.iter() {
-                                // 2026-09-25 review revision AG-7: strictly
-                                // less — a same-ts pair inside one window
-                                // forwards BOTH records instead of skipping
-                                // the second (the mirror is emit-ordered on
-                                // one clock, so `ts < last` never skips a
-                                // newer record); any re-offer the ledger has
-                                // already seen is consumed by the record-
-                                // identity key, not by this cursor.
-                                if last_ts.is_some_and(|ts| record.ts < ts) {
-                                    continue;
-                                }
-                                let mut event = record.clone();
-                                // 2026-09-25 review revision AG-2a: stamp the
-                                // child's identity ONLY onto records that do
-                                // not already carry one — the child's OWN
-                                // records. A nested spawn's records relay
-                                // through this window with their own origin
-                                // and turn id already set, and overwriting
-                                // them collapsed the spawn tree back into the
-                                // misattribution the attribute_tail rule
-                                // explicitly forbids (the grandchild's
-                                // usage/stop surfaced as the child's).
-                                if event.origin.is_none() {
-                                    event.turn_id.clone_from(&subagent_id);
-                                    event.origin = Some(origin.clone());
-                                }
-                                // The cursor only bounds the prefix scan —
-                                // the key set decides the push. A record
-                                // whose identity was already pushed is
-                                // skipped before it can crowd the channel.
-                                let key = shadow_protocol::subagent_record_key(&event);
-                                if key.is_some_and(|k| forwarded.contains(&k)) {
-                                    continue;
-                                }
-                                if sender.try_send(event).is_ok() {
-                                    last_ts = Some(record.ts);
-                                    // Claimed only after the push succeeds so
-                                    // a failed `try_send` retries the same
-                                    // window next tick.
-                                    if let Some(k) = key {
-                                        forwarded.insert(k);
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }))
-                })
-            } else {
-                None
-            };
+            // The run log grows WHILE the turn streams (contract 213 live
+            // view): a ticker lands the child mirror's closed blocks every
+            // window, the turn end lands the rest — open block included.
+            let mirror = child.events_mirror();
+            let ticker =
+                run_log.map(|log| spawn_run_log_ticker(Arc::clone(log), Arc::clone(&mirror)));
             let turn_outcome = child.run_turn().await;
-            drop(relay);
+            drop(ticker);
+            if let Some(log) = run_log
+                && let Ok(mut log) = log.lock()
+            {
+                log.land(&mirror, true);
+                log.next_turn();
+            }
             match turn_outcome {
                 Ok(mut turn_events) => {
                     if turn_events
@@ -1759,6 +1757,9 @@ impl SubagentRuntime {
                         .any(|e| matches!(&e.kind, EventKind::TextDelta { .. }))
                     {
                         saw_text_delta = true;
+                    }
+                    if let Some(body) = terminal_delivery(&turn_events, &child) {
+                        delivered = Some(body);
                     }
                     // Field-level attribution (contract 187): every child
                     // event carries the spawn's origin record AND the
@@ -1808,9 +1809,6 @@ impl SubagentRuntime {
                     // and the parent's live dedup key rides the (subagent
                     // id, seq) pair.
                     Self::renumber_tail(&mut turn_events, events);
-                    for event in &turn_events {
-                        self.live_send(event.clone());
-                    }
                     events.extend(turn_events);
                 }
                 Err(LoopError::Cancelled) => {
@@ -1823,9 +1821,6 @@ impl SubagentRuntime {
                     let mut tail: Vec<Event> = child.last_events().to_vec();
                     Self::attribute_tail(&mut tail, origin);
                     Self::renumber_tail(&mut tail, events);
-                    for event in &tail {
-                        self.live_send(event.clone());
-                    }
                     events.extend(tail);
                     return Err(SubagentError::Cancelled);
                 }
@@ -1863,9 +1858,6 @@ impl SubagentRuntime {
                         return Err(SubagentError::Failed(error.to_string()));
                     }
                     Self::renumber_tail(&mut tail, events);
-                    for event in &tail {
-                        self.live_send(event.clone());
-                    }
                     events.extend(tail);
                     // Soft completion TERMINATES the delegation (the break
                     // shadow-148 restored): driving the finished child
@@ -1889,13 +1881,17 @@ impl SubagentRuntime {
                     let mut tail: Vec<Event> = child.last_events().to_vec();
                     Self::attribute_tail(&mut tail, origin);
                     Self::renumber_tail(&mut tail, events);
-                    for event in &tail {
-                        self.live_send(event.clone());
-                    }
                     events.extend(tail);
                     return Err(SubagentError::Failed(error.to_string()));
                 }
             }
+        }
+        if let Some(body) = delivered {
+            // The delivery is metered by a FRESH budget at the report size
+            // (the contract-097 independent-budget face): the narration it
+            // replaces is never returned, so its charge must not shrink it.
+            let mut independent = ResultBudget::with_cap(SUBAGENT_TEXT_TOKEN_CAP);
+            return Ok(independent.cap_string(body));
         }
         if !saw_text_delta {
             // A tool-only child produced no text deltas: the final text is
@@ -1967,6 +1963,78 @@ impl SubagentRuntime {
             event.seq = crate::agent::next_seq_at(count);
         }
     }
+}
+
+/// The result body of the last successful round-terminating call in one
+/// child turn (2026-10-21: the delegated finder's `report_findings`).
+fn terminal_delivery(turn: &[Event], child: &crate::agent::AgentLoop) -> Option<String> {
+    turn.iter().rev().find_map(|event| match &event.kind {
+        EventKind::ToolResult {
+            ok: true,
+            tool_name: Some(tool),
+            reference,
+            ..
+        } if child.terminates_round(tool) => Some(reference.display_text()),
+        _ => None,
+    })
+}
+
+/// Lands everything an interrupted child's mirror still holds — the open
+/// block included — into its run log.
+fn land_whole(
+    run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
+    mirror: Option<&std::sync::RwLock<Vec<Event>>>,
+) {
+    if let (Some(log), Some(mirror)) = (run_log, mirror)
+        && let Ok(mut log) = log.lock()
+    {
+        log.land(mirror, true);
+    }
+}
+
+/// Writes the closing lifecycle rows (error, usage, stop) a finished
+/// delegation appended past `lifecycle_start`, then waits until the run log
+/// holds them: the log is complete when the delegation returns. The lock is
+/// released before the await (a std guard must not cross it). Hands the
+/// outcome back unchanged.
+async fn close_run_log(
+    run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
+    finished: Result<(Vec<Event>, String), SubagentError>,
+    lifecycle_start: usize,
+) -> Result<(Vec<Event>, String), SubagentError> {
+    let (Ok((records, _)) | Err(SubagentError::FailedWithRecords { records, .. })) = &finished
+    else {
+        return finished;
+    };
+    let sink = run_log.and_then(|log| {
+        log.lock().ok().map(|mut log| {
+            log.lifecycle(records.get(lifecycle_start..).unwrap_or_default());
+            log.sink()
+        })
+    });
+    if let Some(sink) = sink {
+        sink.flush().await;
+    }
+    finished
+}
+
+/// The run-log window ticker (contract 213 live view): lands the child
+/// mirror's closed blocks once per window while a child turn streams. The
+/// guard aborts it on every exit path of the turn.
+fn spawn_run_log_ticker(
+    log: Arc<std::sync::Mutex<ChildRunLog>>,
+    mirror: Arc<std::sync::RwLock<Vec<Event>>>,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RUN_LOG_WINDOW);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Ok(mut log) = log.lock() {
+                log.land(&mirror, false);
+            }
+        }
+    }))
 }
 
 /// Removes one delegation's stop entry when the drive loop leaves, whatever
@@ -3169,6 +3237,10 @@ pub fn wire_runtime_capabilities_tuned(
     runner.install_session_date_slot(agent.session_date_slot());
     (agent, wired)
 }
+
+mod run_log;
+use run_log::ChildRunLog;
+pub use run_log::RunLogSink;
 
 #[cfg(test)]
 mod tests;

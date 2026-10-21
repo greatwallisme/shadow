@@ -33,11 +33,12 @@ pub use event::interrupt_marker;
 pub use event::{
     CHILD_OUTPUT_CAP_BYTES, CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, DEBUG_CATEGORIES,
     DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
-    DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_PROVIDER_WARMUP, DEBUG_CATEGORY_RETRY_BACKOFF,
-    Event, EventKind, EventOrigin, FileCheckpointEntry, FileCheckpointSource, ImageRefKind,
-    POST_CAP_GRACE, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
-    TaskSnapshot, ToolResultNotice, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
-    UserImagePart, abandoned_stream_indices, consolidate_deltas, consolidate_deltas_for_version,
+    DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_PROVIDER_WARMUP,
+    DEBUG_CATEGORY_RESOURCE_ALERT, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
+    FileCheckpointEntry, FileCheckpointSource, ImageRefKind, POST_CAP_GRACE, TITLE_SOURCE_AUTO,
+    TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER, TaskSnapshot, ToolResultNotice,
+    ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart, abandoned_stream_indices,
+    closed_run_prefix, consolidate_deltas, consolidate_deltas_for_version,
     consolidate_deltas_for_version_owned, consolidate_deltas_owned, retained_streamed_text,
     subagent_record_key,
 };

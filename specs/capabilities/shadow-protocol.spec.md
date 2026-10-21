@@ -442,13 +442,13 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   当 reconstruct_messages 重建
   那么 assistant 消息不带 reasoning_content 键
 
-场景: core 同步发射事件
+场景: core 同步发射事件（2026-10-21 内存修订：续接片段折入当前块）
   测试:
     过滤: test_core_emits_reasoning_delta_events
     层级: 单元
   假设 provider 流含两个 Reasoning chunk 与工具调用
   当 core 跑完该 phase
-  那么 事件流含两条 ReasoningDelta 且文本逐帧对应、先于 ToolCall 事件
+  那么 返回列表含一条 ReasoningDelta，其文本为两帧按到达序拼接，且先于 ToolCall 事件
 
 <!-- 来源: shadow-137-m4-reasoning-persistence -->
 ### Rule: session-version-2 — 会话版本化
@@ -758,26 +758,23 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   那么 仅 seq 3..=4 落盘（四碎片终态两行、无重复行）；对全落盘列表
   再次 flush_tail 为无操作（游标推进后幂等）
 
-场景: Lagged 间隙驻留而非封死（critical）
+场景: 落盘源为生产侧镜像，Lagged 不截断不重复（critical，2026-10-21 镜像水位修订）
   标签: critical
   测试:
-    过滤: test_flusher_gap_parks_instead_of_sealing
+    过滤: test_flusher_reads_the_mirror_so_a_lag_cannot_truncate
     层级: 单元
-  假设 seq 1..=5 已落盘（游标=5）、接收端 lag 跨过 6..=30 后 31..=35 到达
-  当 后续事件 push 进 flusher 且完成臂以返回列表补尾
-  那么 越隙事件驻留 skipped（pending 不并入、游标停在 5 不跳 35）；
-  尾部谓词自返回列表整批落盘 6..=35（间隙自愈、投影合并为单行、
-  全 30 碎片内容完整）
+  假设 推理块开放期间实时消费者 lag（丢失任意直播帧），生产侧镜像持续把片段折入该块
+  当 闭合事件到达后的窗口按水位从镜像取批、结算成功后再次取批
+  那么 取批携带完整的整块（镜像中的全部片段）与闭合事件
+  并且 再次取批与残留均为空（已落盘行不二次追加）
 
-场景: 挂断臂排空残留而非终局视图
+场景: 挂断臂按水位落盘镜像残留
   测试:
-    过滤: test_flusher_hangup_drains_residue_not_last_events
+    过滤: test_flusher_residue_is_the_mirror_past_the_cursor
     层级: 单元
-  假设 回合进行中挂断（drop(run)）、flusher 持 pending=[2,3] 与
-  skipped=[31]（last_events 为空或陈旧）
-  当 挂断臂执行残留排空
-  那么 落盘源是 pending+skipped 按 seq 排序去重（[2,3,31]）且排空
-  一次性完成（二次排空为空）；生产代码挂断臂内无 last_events() 调用
+  假设 首批已落盘（游标=2）后镜像又进入闭合事件与一条开放文本块
+  当 取残留
+  那么 残留恰为游标之后的全部事件（开放块亦含），已落盘事件不在其中
 
 场景: 失败降级与重试退避
   测试:
@@ -786,8 +783,7 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   假设 一次中途刷盘尝试失败（如 ENOSPC 窗口）
   当 settle 提交失败结果
   那么 该回合中途刷盘整体降级（due() 恒假、无逐 tick 重试风暴）、
-  失败批前插回 pending（在途期间新 push 的事件按 seq 序排其后）、
-  完成臂尾部仍自返回列表全量补齐
+  游标不推进（失败批仍在镜像中）、完成臂尾部仍自返回列表全量补齐
 
 场景: 跨窗口思考块落盘单行（critical）
   标签: critical
@@ -796,7 +792,7 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
     层级: 单元
   假设 一个 reasoning 块跨节流窗流式（窗口 1 内无闭合事件）
   当 窗口 1 取批（块驻留）且窗口 2 前闭合事件到达
-  那么 窗口 1 取批为空（开放块驻留 pending）；闭合批携带整块与闭合事件、
+  那么 窗口 1 取批为空（开放块不出批）；闭合批携带整块与闭合事件、
   投影为单行 reasoning_text（块不按窗口切片）
 
 场景: 开放块跨任意窗口驻留到闭合
@@ -816,7 +812,7 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   假设 crates/shadow-cli/src/interactive.rs 生产段回合循环源码
   当 扫描回合 select 与挂断臂
   那么 select 声明 biased; 且 run future 为首位分支（同轮就绪完成臂
-  确定性胜出）；挂断臂经 drain_residue() 排空且无 last_events() 调用
+  确定性胜出）；挂断臂经共享收尾漏斗按水位落盘镜像残留且无 last_events() 调用
 
 场景: flush lane 单飞派发（在途未回报不派新批）
   测试:
@@ -827,26 +823,6 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   那么 busy 为真、本窗跳过且在途批不被 detach；完成口报告 (批,成败)
   配对正确且观察后 busy 复假；发送端死亡（Closed）报告失败
 
-场景: resync 重入副本在结算时清偿（critical）
-  标签: critical
-  测试:
-    过滤: test_flusher_settle_purges_resync_overlapped_batch
-    层级: 单元
-  假设 批次 1..=5 已取走且写盘在途、接收端 Lagged 后 resync_from 以未
-  结算 cursor 把 1..=6 灌回 pending
-  当 settle 提交在途批成功且 cursor 推进至 5
-  那么 pending 仅剩 6（1..=5 重入副本被清偿）；下一窗取批仅含 6..=7、
-  不含任何不大于 cursor 的事件（已落盘行不二次追加）
-
-场景: 取批落盘前缀过滤兜底
-  测试:
-    过滤: test_flusher_take_batch_drops_landed_prefix
-    层级: 单元
-  假设 pending 中混有不大于游标的事件（如 3..=4 已落盘、5..=6 未落盘）
-  当 take_batch 取批
-  那么 已落盘的 3..=4 被丢弃、出批仅含 5..=6（兜底保证任何重入路径都
-  不能二次追加已落盘行）
-
 场景: 收尾臂等待在途写回报再过滤（critical）
   标签: critical
   测试:
@@ -855,27 +831,8 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   假设 批次 1..=5 已取走并派发、完成口尚未回报（写盘在途）
   当 try-observe settle 观察不到回报（cursor 仍为 0）、随后 settle_waiting
   等待完成口回报成功
-  那么 cursor 推进至 5 且 pending 无不大于 5 的 seq（尾谓词按真实盘面
-  过滤，在途批不再被尾写二次追加）；lane 复归空闲
-
-场景: 失败臂重入副本排序去重
-  测试:
-    过滤: test_settle_failure_dedups_resync_overlap_copies
-    层级: 单元
-  假设 批次 1..=5 已取走且写盘失败、resync 把 1..=6 灌回 pending（副本
-  位于前插批之后、重复不相邻）
-  当 settle 提交走失败臂排序去重
-  那么 pending 恰含 1..=6 各一份且按 seq 升序、cursor 仍为 0、回合
-  degraded（裸 dedup_by_key 留双副本的形态不再出现）
-
-场景: 空批取批重窗节流
-  测试:
-    过滤: test_empty_take_rearms_throttle_window
-    层级: 单元
-  假设 pending 仅含一条未闭合 TextDelta（整块开放 run）、节流窗 500ms
-  当 窗到取批为空并 rearm_after_empty_take 重置节流锚
-  那么 同一时刻 due 为假、一个窗后 due 复真（开放块期 take_batch 全量
-  扫描维持每窗一次，不随 ticker 每 tick 重扫）
+  那么 cursor 推进至 5 且再次取批为空（尾谓词按真实盘面过滤，在途批
+  不再被尾写二次追加）；lane 复归空闲
 
 场景: 写边界计数推进结构守卫
   测试:

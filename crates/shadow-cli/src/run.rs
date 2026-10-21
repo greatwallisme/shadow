@@ -4906,13 +4906,10 @@ pub async fn run(
         return ExitCode::from(2);
     }
     // REQ-SHADOW-047-CLI: the diagnostics assembly binds the resolved
-    // session (alerts persist into its JSONL); the guard lives to the end
-    // of `run` — its Drop stops the sampler task.
-    let _diag = crate::diag::assemble_headless(
-        &diag_inputs,
-        session_id.clone().map(|sid| (store.clone(), sid)),
-        true,
-    );
+    // session (the metrics file and incident bundles name it; alerts go to
+    // the diagnostics log and stderr, never the session JSONL); the guard
+    // lives to the end of `run` — its Drop stops the sampler task.
+    let _diag = crate::diag::assemble_headless(&diag_inputs, session_id.clone(), true);
     // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
     // and lifecycle sink ride the session identity resolved above (the
     // non-interactive gate keeps both arms off unless
