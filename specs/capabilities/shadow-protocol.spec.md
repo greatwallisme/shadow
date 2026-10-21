@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-protocol"
 tags: [capability]
-satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOCOL]
+satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOCOL, REQ-SHADOW-047-PROTOCOL]
 ---
 
 ## 意图
@@ -1861,3 +1861,43 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   假设 既有四变量渲染调用不传参数槽
   当 渲染
   Then 输出与既有行为逐字节一致（输出：四变量渲染回归面）
+
+<!-- 来源: REQ-SHADOW-047-PROTOCOL -->
+### Rule: metrics-log-schema — metrics 文件家族单源
+
+场景: header roundtrip（critical）
+  标签: critical
+  测试:
+    过滤: test_metrics_log_header_roundtrip
+    层级: 单元
+  假设 构造的 MetricsLogHeader
+  当 serde 序列化再反序列化
+  那么 逐字段相等且 format 为 shadow-metrics-log、版本为 1
+
+场景: 样本记录 roundtrip
+  测试:
+    过滤: test_metrics_sample_record_roundtrip
+    层级: 单元
+  假设 构造的 MetricsSampleRecord（含 hot_threads 与 None 降级字段）
+  当 serde 序列化再反序列化
+  那么 逐字段相等且 Option 字段省略回填语义正确
+
+<!-- 来源: REQ-SHADOW-047-PROTOCOL -->
+### Rule: resource-alert-event — 资源告警事件
+
+场景: wire 纪律（critical）
+  标签: critical
+  测试:
+    过滤: test_resource_alert_wire_discipline
+    层级: 单元
+  假设 EventKind::ResourceAlert 实例
+  当 序列化并查词汇表属性
+  那么 type 为 resource_alert、min_session_version 为引入版本、persists_mid_turn 为 true、is_audit_event 为 false
+
+场景: 低版本会话省略告警行
+  测试:
+    过滤: test_resource_alert_downgrade_omitted
+    层级: 单元
+  假设 目标会话版本低于 ResourceAlert 引入版本
+  当 投影写盘
+  那么 该事件行被省略且其余行不受影响

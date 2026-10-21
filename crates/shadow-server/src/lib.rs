@@ -39,6 +39,20 @@ use shadow_webui::WebAssets;
 use crate::auth::{TokenAuth, token_from_query};
 use crate::driver::ServeRunner;
 
+/// The `/metrics` snapshot source (REQ-SHADOW-047-SERVE): a host-supplied
+/// closure producing the JSON body, so the transport stays free of any
+/// diagnostics dependency — the CLI assembly binds it to the process
+/// sampler. Payloads carry numbers and enum words only (no session content,
+/// no sensitive keys).
+#[derive(Clone)]
+pub struct MetricsSource(pub Arc<dyn Fn() -> serde_json::Value + Send + Sync>);
+
+impl std::fmt::Debug for MetricsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MetricsSource(..)")
+    }
+}
+
 /// Shared server state.
 ///
 /// `Clone` is manual because the driver is shared by connection: every WS
@@ -109,6 +123,10 @@ pub struct ServeState {
     pub current_submitter: Arc<AtomicU64>,
     /// Monotonic connection ids (the submitter-skip key).
     pub next_connection: Arc<AtomicU64>,
+    /// The `/metrics` snapshot source (REQ-SHADOW-047-SERVE); `None` when
+    /// diagnostics are disabled — the endpoint then answers
+    /// `{"enabled": false}`.
+    pub metrics: Option<MetricsSource>,
 }
 
 impl Clone for ServeState {
@@ -128,6 +146,7 @@ impl Clone for ServeState {
             refresh: self.refresh.clone(),
             current_submitter: Arc::clone(&self.current_submitter),
             next_connection: Arc::clone(&self.next_connection),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -155,7 +174,7 @@ pub fn router(state: ServeState) -> Router {
             "/ws",
             get(ws_handler).layer(axum::middleware::from_fn_with_state(
                 state.clone(),
-                ws_auth_middleware,
+                token_auth_middleware,
             )),
         )
         .route("/", get(index_handler))
@@ -170,13 +189,23 @@ pub fn router(state: ServeState) -> Router {
         // minimal marker. Unauthenticated like `/healthz` — it carries the
         // profile word and nothing else; no credential or session content.
         .route("/meta", get(meta_handler))
+        // REQ-SHADOW-047-SERVE: the process resource snapshot. It carries
+        // session runtime data, so it sits behind the SAME token gate as
+        // `/ws` (unlike `/healthz` / `/meta`).
+        .route(
+            "/metrics",
+            get(metrics_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
         .with_state(state)
 }
 
-/// Token gate on `/ws`, running before the WS upgrade extractor so an
-/// unauthenticated request is refused with 401 regardless of upgrade
-/// headers (contract 031: never bypass token verification).
-async fn ws_auth_middleware(
+/// Token gate on `/ws` and `/metrics`, running before the WS upgrade
+/// extractor so an unauthenticated request is refused with 401 regardless
+/// of upgrade headers (contract 031: never bypass token verification).
+async fn token_auth_middleware(
     State(state): State<ServeState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -233,6 +262,13 @@ pub async fn serve(addr: SocketAddr, state: ServeState) -> Result<(), ServeError
     serve_on(listener, state).await
 }
 
+async fn metrics_handler(State(state): State<ServeState>) -> impl IntoResponse {
+    Json(state.metrics.as_ref().map_or_else(
+        || serde_json::json!({ "enabled": false }),
+        |source| (source.0)(),
+    ))
+}
+
 async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
 }
@@ -283,7 +319,7 @@ fn asset_response(assets: &WebAssets, path: &str) -> axum::response::Response {
 }
 
 async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    // Auth already ran in `ws_auth_middleware` before the upgrade; this
+    // Auth already ran in `token_auth_middleware` before the upgrade; this
     // handler only performs the protocol upgrade. The session-wide seq
     // counter travels with the state so every connection — including
     // reconnects — draws from the same session order (contract 123).

@@ -1,0 +1,643 @@
+//! Diagnostics wiring for the `shadow` binary (REQ-SHADOW-047-CLI): the
+//! tracing subscriber (the ONLY subscriber face in the workspace — library
+//! crates keep the facade), the process-level sampler/detector assembly, the
+//! SIGUSR2 manual-incident face, and the `shadow stats` / `shadow doctor`
+//! read faces over the diagnostics home.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Once, OnceLock};
+
+use shadow_config::DiagnosticsSettings;
+use shadow_diag::{AlertRecord, DiagConfig, DiagHandle, DiagShare};
+use shadow_protocol::metrics_log::{MetricsLogHeader, MetricsSampleRecord};
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// The process-lifetime guard for the non-blocking file writer (dropping it
+/// would strand buffered lines; the binary lives as long as the guard).
+static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+
+/// The non-blocking log writer's queue bound (lines).
+const LOG_QUEUE_LINES: usize = 1024;
+
+/// Initializes tracing: a daily-rolled file under
+/// `<HOME>/.shadow/diagnostics/logs/` at the configured level, plus the
+/// in-memory ring the incident bundles draw from (always at `warn`), plus
+/// stderr ONLY when explicitly asked (`log_to_stderr` or `SHADOW_LOG` set)
+/// and never in interactive mode (the TUI owns the terminal). `SHADOW_LOG`
+/// overrides the configured level (the RUST_LOG-style developer face).
+/// Idempotent: a second call is a no-op (tests drive several assemblies).
+pub fn init_tracing(
+    settings: &DiagnosticsSettings,
+    interactive: bool,
+    log_ring: Option<shadow_diag::LogRing>,
+) {
+    let env_level = std::env::var("SHADOW_LOG")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let level = env_level.as_deref().unwrap_or(&settings.log_level);
+    let stderr_on = stderr_sink_enabled(interactive, settings.log_to_stderr, env_level.is_some());
+
+    let file_layer = (level != "off").then(|| {
+        let logs = shadow_diag::diagnostics_home()?.join("logs");
+        std::fs::create_dir_all(&logs).ok()?;
+        let appender = tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .max_log_files(7)
+            .filename_prefix("shadow")
+            .build(logs)
+            .ok()?;
+        // The default queue preallocates 128_000 slots (tens of MB of idle
+        // RSS — measured 35MB -> 63MB, breaking the 60MB budget). 1024 lines
+        // absorbs any realistic burst at warn level; `lossy` drops under
+        // sustained overload instead of back-pressuring the caller, so the
+        // logger can never stall the event loop it observes.
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(LOG_QUEUE_LINES)
+            .lossy(true)
+            .finish(appender);
+        let _ = LOG_GUARD.set(guard);
+        let filter = tracing_subscriber::filter::EnvFilter::new(level);
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer)
+                .with_filter(filter),
+        )
+    });
+    let stderr_layer = (stderr_on && level != "off").then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_filter(tracing_subscriber::filter::EnvFilter::new(level))
+    });
+    let ring_layer = log_ring.map(|ring| {
+        shadow_diag::logring::RingLayer::new(ring).with_filter(
+            tracing_subscriber::filter::EnvFilter::new(if level == "off" { "warn" } else { level }),
+        )
+    });
+    // Some layers are None on purpose (off level, interactive stderr ban);
+    // `with(None)` is a documented no-op.
+    let _ = tracing_subscriber::registry()
+        .with(file_layer)
+        .with(stderr_layer)
+        .with(ring_layer)
+        .try_init();
+}
+
+/// The diagnostics inputs every mode resolves off its prechecked config:
+/// the `[diagnostics]` settings plus the redacted effective-config snapshot
+/// the incident meta records (REQ-SHADOW-047-PROTOCOL). Resolving both in
+/// one place keeps the snapshot from being forgotten by any one mode.
+#[derive(Debug, Clone)]
+pub struct DiagInputs {
+    /// The resolved `[diagnostics]` section.
+    pub settings: DiagnosticsSettings,
+    /// `Config::redacted_json` of the session's effective config, when one
+    /// loaded (`set_config_snapshot` redacts once more through the protocol
+    /// single source).
+    pub snapshot: Option<serde_json::Value>,
+}
+
+impl DiagInputs {
+    /// Resolves both inputs; an unknown or mis-typed `[diagnostics]` key is
+    /// the loud startup failure (the 042 catalogue discipline).
+    pub fn resolve(config: Option<&shadow_config::Config>) -> Result<Self, String> {
+        Ok(Self {
+            settings: shadow_config::diagnostics_from_config(config)?,
+            snapshot: config.map(shadow_config::Config::redacted_json),
+        })
+    }
+}
+
+/// The stderr-sink decision (REQ-SHADOW-047-CLI): interactive mode NEVER
+/// writes the terminal (the TUI owns it — a log line would tear the frame);
+/// the headless faces add stderr only when asked (`log_to_stderr` or an
+/// explicit `SHADOW_LOG`).
+#[must_use]
+pub fn stderr_sink_enabled(interactive: bool, log_to_stderr: bool, env_level_set: bool) -> bool {
+    !interactive && (log_to_stderr || env_level_set)
+}
+
+/// Maps the config face into the diag runtime shape and spawns the
+/// sampler/detector task, the panic hook (once per process) and the SIGUSR2
+/// manual-incident face. Returns `None` when diagnostics are disabled or the
+/// home is unresolvable.
+pub fn assemble_diag(
+    inputs: &DiagInputs,
+    session_id: Option<String>,
+    log_ring: shadow_diag::LogRing,
+    on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
+) -> Option<DiagHandle> {
+    let settings = &inputs.settings;
+    let home = shadow_diag::diagnostics_home()?;
+    let incidents_keep = usize::try_from(settings.incidents_keep).unwrap_or(20);
+    install_panic_hook_once(&home, incidents_keep);
+    let config = DiagConfig::new(
+        settings.enabled,
+        settings.sample_interval_ms,
+        u32::try_from(settings.stall_cpu_milli_pct).unwrap_or(50_000),
+        settings.stall_secs,
+        settings.rss_growth_mb_per_min,
+        settings.loop_lag_ms,
+        incidents_keep,
+        settings.metrics_keep_days,
+        home,
+    );
+    let handle = shadow_diag::spawn(config, session_id, Some(log_ring), on_alert)?;
+    if let Some(snapshot) = inputs.snapshot.as_ref() {
+        handle.set_config_snapshot(snapshot);
+    }
+    spawn_signal_face(handle.share());
+    Some(handle)
+}
+
+/// The headless-mode assembly (run / rpc / serve, REQ-SHADOW-047-CLI): the
+/// turn future owns `&mut AgentLoop` there, so alerts do not ride the live
+/// bus — the callback persists each fire straight into the session JSONL
+/// (the SessionClosed host-record precedent, `append_batch` keeps the
+/// version-downgrade discipline) and logs it. `echo_stderr` adds a
+/// `shadow: warning:` line for the run face, whose stderr IS the operator
+/// channel; rpc/serve keep stdout/stderr protocol-clean.
+#[must_use]
+pub fn assemble_headless(
+    inputs: &DiagInputs,
+    persist: Option<(shadow_rollout::SessionStore, String)>,
+    echo_stderr: bool,
+) -> Option<DiagHandle> {
+    let log_ring = shadow_diag::LogRing::new(shadow_diag::DEFAULT_LOG_RING_CAP);
+    init_tracing(&inputs.settings, false, Some(log_ring.clone()));
+    let session_id = persist.as_ref().map(|(_, sid)| sid.clone());
+    assemble_diag(inputs, session_id, log_ring, move |alert| {
+        let event = alert_to_event(alert);
+        if let Some((store, sid)) = persist.as_ref()
+            && let Err(error) = store.append_batch(sid, std::slice::from_ref(&event))
+        {
+            tracing::warn!(%error, "resource alert persist failed");
+        }
+        tracing::warn!(
+            alert = alert.alert,
+            cpu_milli_pct = ?alert.cpu_milli_pct,
+            rss_bytes = ?alert.rss_bytes,
+            hot_thread = ?alert.hot_thread,
+            "diagnostics resource alert"
+        );
+        if echo_stderr {
+            crate::err_out(format!(
+                "shadow: warning: resource alert {} ({}ms){}",
+                alert.alert,
+                alert.duration_ms,
+                alert
+                    .hot_thread
+                    .as_deref()
+                    .map(|thread| format!(", hot thread {thread}"))
+                    .unwrap_or_default()
+            ));
+        }
+    })
+}
+
+/// The serve assembly (REQ-SHADOW-047-CLI/SERVE): process diagnostics bound
+/// to the serving session plus the `/metrics` source over the same handle.
+/// The handle is the guard — the caller keeps it for the process lifetime.
+#[must_use]
+pub fn assemble_serve(
+    inputs: &DiagInputs,
+    session_id: &str,
+) -> (Option<DiagHandle>, Option<shadow_server::MetricsSource>) {
+    let handle = assemble_headless(
+        inputs,
+        Some((crate::run::session_store(), session_id.to_owned())),
+        false,
+    );
+    let metrics = handle.as_ref().map(|handle| {
+        let share = handle.share();
+        shadow_server::MetricsSource(std::sync::Arc::new(move || metrics_json(&share)))
+    });
+    (handle, metrics)
+}
+
+/// The `/metrics` JSON body (REQ-SHADOW-047-SERVE): the latest sample's
+/// fields, uptime, detector alert count and ring depth — numbers and enum
+/// words only.
+#[must_use]
+pub fn metrics_json(share: &DiagShare) -> serde_json::Value {
+    let sample = share.snapshot();
+    serde_json::json!({
+        "enabled": true,
+        "uptime_secs": share.uptime().as_secs(),
+        "alert_count": share.alert_count(),
+        "ring_depth": share.ring_depth(),
+        "latest_alert": share.alerts().last().map(|alert| alert.alert),
+        "sample": sample,
+    })
+}
+
+/// The panic hook installs once per process, at the configured retention.
+fn install_panic_hook_once(home: &std::path::Path, keep: usize) {
+    static PANIC_ONCE: Once = Once::new();
+    PANIC_ONCE.call_once(|| {
+        shadow_diag::panic_hook::install_panic_hook(home.join("incidents"), keep);
+    });
+}
+
+/// Maps one detector fire onto the session event vocabulary (turn_id `diag`
+/// and seq 0 follow the SessionClosed host-record precedent; the caller
+/// persists through `append_batch` and folds it into its own view).
+#[must_use]
+pub fn alert_to_event(alert: &AlertRecord) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "diag".to_owned(),
+        kind: shadow_protocol::EventKind::ResourceAlert {
+            alert: alert.alert.to_owned(),
+            cpu_milli_pct: alert.cpu_milli_pct,
+            rss_bytes: alert.rss_bytes,
+            duration_ms: alert.duration_ms,
+            hot_thread: alert.hot_thread.clone(),
+        },
+        origin: None,
+    }
+}
+
+/// The SIGUSR2 face (unix): each signal writes a `manual` incident bundle;
+/// with the `profiling` feature and `SHADOW_PPROF=1` it additionally captures
+/// a ~10s CPU flamegraph next to the bundle. Non-unix: a documented no-op
+/// (REQ-SHADOW-047-CLI degrade).
+#[cfg(unix)]
+fn spawn_signal_face(share: DiagShare) {
+    tokio::spawn(async move {
+        let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+        else {
+            return;
+        };
+        loop {
+            signal.recv().await;
+            maybe_pprof_capture();
+            match share.manual_incident("manual") {
+                Ok(Some(dir)) => {
+                    tracing::warn!(bundle = %dir.display(), "SIGUSR2: incident bundle written");
+                }
+                Ok(None) => tracing::warn!("SIGUSR2: no samples yet, incident skipped"),
+                Err(error) => tracing::warn!(%error, "SIGUSR2: incident write failed"),
+            }
+        }
+    });
+}
+
+/// The non-unix no-op face (REQ-SHADOW-047-CLI: the mechanism degrades, the
+/// build never does).
+#[cfg(not(unix))]
+fn spawn_signal_face(_share: DiagShare) {}
+
+#[cfg(all(feature = "profiling", target_os = "linux", target_env = "gnu"))]
+fn maybe_pprof_capture() {
+    if std::env::var("SHADOW_PPROF").ok().as_deref() != Some("1") {
+        return;
+    }
+    // The capture blocks for the profile window: a dedicated thread keeps it
+    // off the async runtime.
+    std::thread::spawn(|| {
+        let Ok(guard) = pprof::ProfilerGuard::new(100) else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let Ok(report) = guard.report().build() else {
+            return;
+        };
+        let Some(home) = shadow_diag::diagnostics_home() else {
+            return;
+        };
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
+        let path = home
+            .join("incidents")
+            .join(format!("profile-{stamp}-{}.svg", std::process::id()));
+        if let Ok(file) = std::fs::File::create(&path)
+            && report.flamegraph(file).is_ok()
+        {
+            tracing::warn!(profile = %path.display(), "SIGUSR2: pprof flamegraph written");
+        }
+    });
+}
+
+#[cfg(not(all(feature = "profiling", target_os = "linux", target_env = "gnu")))]
+fn maybe_pprof_capture() {}
+
+/// The `/status` panel's resource section (REQ-SHADOW-047-TUI): composed
+/// from the tick-injected UiStats snapshot — no provider round, no event.
+#[must_use]
+pub fn resource_status_section(stats: &shadow_tui::render::UiStats) -> String {
+    let (Some(rss), Some(cpu)) = (stats.rss_bytes, stats.cpu_milli_pct) else {
+        return "\nresources: sampler starting…\n".to_owned();
+    };
+    format!(
+        "\nresources: rss {:.0}M · cpu {:.1}%\n",
+        rss as f64 / 1_048_576.0,
+        f64::from(cpu) / 1_000.0,
+    )
+}
+
+/// `shadow stats`: renders resource summaries from the metrics logs.
+#[must_use]
+pub fn stats_cmd(last: Option<usize>, session: Option<&str>) -> ExitCode {
+    let Some(home) = shadow_diag::diagnostics_home() else {
+        crate::out("shadow stats: diagnostics home unresolvable (no HOME)");
+        return ExitCode::from(1);
+    };
+    crate::out(render_stats(&home, last, session));
+    ExitCode::SUCCESS
+}
+
+/// The pure render face (tests drive it against a fixture home).
+#[must_use]
+pub fn render_stats(home: &std::path::Path, last: Option<usize>, session: Option<&str>) -> String {
+    let metrics_dir = home.join("metrics");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&metrics_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "jsonl")
+                        && session.is_none_or(|want| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name == format!("{want}.jsonl"))
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Newest first by modification time.
+    files.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    files.reverse();
+    files.truncate(last.unwrap_or(5));
+
+    let incidents = list_incidents(home);
+    let mut out = String::new();
+    if files.is_empty() {
+        out.push_str(
+            "shadow stats: no metrics yet — metrics land in ~/.shadow/diagnostics/metrics/ \
+             while a session runs (diagnostics.enabled).",
+        );
+    }
+    for path in &files {
+        out.push_str(&summarize_file(path));
+    }
+    let _ = writeln!(
+        out,
+        "incidents: {} ({})",
+        incidents.len(),
+        home.join("incidents").display()
+    );
+    for (name, _modified) in incidents.iter().take(3) {
+        let _ = writeln!(out, "  latest: {name}");
+    }
+    out
+}
+
+/// Lists incident bundle directory names, newest first.
+fn list_incidents(home: &std::path::Path) -> Vec<(String, std::time::SystemTime)> {
+    let mut bundles: Vec<(String, std::time::SystemTime)> =
+        std::fs::read_dir(home.join("incidents"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let modified = entry
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        (name, modified)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    bundles.sort_by_key(|bundle| std::cmp::Reverse(bundle.1));
+    bundles
+}
+
+/// The one-file summary block for `shadow stats`.
+fn summarize_file(path: &std::path::Path) -> String {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return format!("{}: unreadable\n", path.display());
+    };
+    let mut lines = body.lines();
+    let header = lines
+        .next()
+        .and_then(|line| serde_json::from_str::<MetricsLogHeader>(line).ok());
+    let records: Vec<MetricsSampleRecord> = lines
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let name = header.as_ref().map_or_else(
+        || {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?")
+                .to_owned()
+        },
+        |header| {
+            header.session_id.clone().map_or_else(
+                || format!("pid {}", header.pid),
+                |session| format!("{session} (pid {})", header.pid),
+            )
+        },
+    );
+    if records.is_empty() {
+        return format!("== {name}: header only\n");
+    }
+    let count = records.len();
+    let rss_max = records.iter().map(|r| r.rss_bytes).max().unwrap_or(0);
+    let rss_avg =
+        records.iter().map(|r| r.rss_bytes).sum::<u64>() / u64::try_from(count).unwrap_or(1);
+    let cpu_max = records.iter().map(|r| r.cpu_milli_pct).max().unwrap_or(0);
+    let cpu_avg = records
+        .iter()
+        .map(|record| u64::from(record.cpu_milli_pct))
+        .sum::<u64>()
+        / u64::try_from(count).unwrap_or(1);
+    let lag_max = records
+        .iter()
+        .filter_map(|r| r.loop_lag_ms)
+        .max()
+        .unwrap_or(0);
+    let mut hottest = String::from("-");
+    let mut hottest_cpu = 0;
+    for record in &records {
+        for thread in &record.hot_threads {
+            if thread.cpu_milli_pct > hottest_cpu {
+                hottest_cpu = thread.cpu_milli_pct;
+                hottest.clone_from(&thread.name);
+            }
+        }
+    }
+    let span = records
+        .first()
+        .zip(records.last())
+        .map_or(0, |(first, last)| (last.ts - first.ts).num_seconds());
+    format!(
+        "== {name}: {count} samples over {span}s | rss avg {:.0}MiB max {:.0}MiB | cpu avg {:.1}% max {:.1}% | lag max {lag_max}ms | hottest thread {hottest} ({:.1}%)\n",
+        rss_avg as f64 / 1_048_576.0,
+        rss_max as f64 / 1_048_576.0,
+        cpu_avg as f64 / 1_000.0,
+        cpu_max as f64 / 1_000.0,
+        hottest_cpu as f64 / 1_000.0,
+    )
+}
+
+/// The `shadow doctor` diagnostics section lines (incidents + metrics home).
+#[must_use]
+pub fn doctor_diagnostics_lines() -> Vec<String> {
+    let Some(home) = shadow_diag::diagnostics_home() else {
+        return vec!["diagnostics: home unresolvable (no HOME)".to_owned()];
+    };
+    let incidents = list_incidents(&home);
+    let mut lines = vec![format!(
+        "diagnostics: incidents: {} ({})",
+        incidents.len(),
+        home.join("incidents").display()
+    )];
+    for (name, _modified) in incidents.iter().take(3) {
+        lines.push(format!("  {name}"));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_home(tag: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("shadow-cli-diag-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("metrics")).expect("metrics dir");
+        std::fs::create_dir_all(home.join("incidents")).expect("incidents dir");
+        home
+    }
+
+    fn write_metrics(home: &std::path::Path, session: &str) {
+        let header = MetricsLogHeader::new(
+            Some(session.to_owned()),
+            4242,
+            chrono::Utc::now(),
+            "0.1.0".to_owned(),
+            "linux-x86_64".to_owned(),
+        );
+        let mut body = serde_json::to_string(&header).expect("header");
+        body.push('\n');
+        for index in 0..4 {
+            let record = MetricsSampleRecord {
+                ts: chrono::DateTime::from_timestamp(1_700_000_000 + index, 0).expect("ts"),
+                rss_bytes: 40_000_000 + index as u64 * 1_000_000,
+                vms_bytes: 100_000_000,
+                cpu_milli_pct: 2_000 * (index as u32 + 1),
+                threads: 8,
+                fds: Some(40),
+                loop_lag_ms: Some(3),
+                hot_threads: vec![shadow_protocol::metrics_log::HotThreadSample {
+                    name: "tokio-runtime-worker".to_owned(),
+                    cpu_milli_pct: 1_800,
+                }],
+            };
+            body.push_str(&serde_json::to_string(&record).expect("record"));
+            body.push('\n');
+        }
+        std::fs::write(home.join("metrics").join(format!("{session}.jsonl")), body)
+            .expect("writes fixture");
+    }
+
+    #[test]
+    fn test_render_stats_summary() {
+        let home = fixture_home("summary");
+        write_metrics(&home, "s-1");
+        std::fs::create_dir_all(
+            home.join("incidents")
+                .join("20261021T000000-spin_suspected-1"),
+        )
+        .expect("seed incident");
+        let text = render_stats(&home, None, None);
+        assert!(text.contains("s-1 (pid 4242)"), "{text}");
+        assert!(text.contains("4 samples"), "{text}");
+        assert!(
+            text.contains("hottest thread tokio-runtime-worker"),
+            "{text}"
+        );
+        assert!(text.contains("incidents: 1"), "{text}");
+        assert!(text.contains("spin_suspected"), "{text}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_render_stats_empty_state() {
+        let home = fixture_home("empty");
+        let text = render_stats(&home, None, None);
+        assert!(text.contains("no metrics yet"), "{text}");
+        assert!(text.contains("incidents: 0"), "{text}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_interactive_logs_stay_off_terminal() {
+        // Every interactive combination keeps the terminal sink off — the
+        // file sink is the only face; headless honors the explicit asks.
+        for log_to_stderr in [false, true] {
+            for env_level_set in [false, true] {
+                assert!(
+                    !stderr_sink_enabled(true, log_to_stderr, env_level_set),
+                    "interactive never writes the terminal ({log_to_stderr}, {env_level_set})"
+                );
+            }
+        }
+        assert!(
+            !stderr_sink_enabled(false, false, false),
+            "headless default: file only"
+        );
+        assert!(
+            stderr_sink_enabled(false, true, false),
+            "log_to_stderr opts in"
+        );
+        assert!(
+            stderr_sink_enabled(false, false, true),
+            "SHADOW_LOG opts in"
+        );
+    }
+
+    #[test]
+    fn test_profiling_feature_default_off() {
+        // The default build must not link pprof: the feature is off and the
+        // capture face compiles to the no-op twin.
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.contains("default = []"), "no default features");
+        assert!(
+            manifest.contains("pprof = { version = \"0.15\", optional = true"),
+            "pprof is optional"
+        );
+    }
+
+    #[test]
+    fn test_alert_to_event_mapping() {
+        let alert = AlertRecord {
+            alert: shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED,
+            cpu_milli_pct: Some(99_000),
+            rss_bytes: Some(100),
+            duration_ms: 12_000,
+            hot_thread: Some("worker".to_owned()),
+            at: chrono::Utc::now(),
+        };
+        let event = alert_to_event(&alert);
+        assert_eq!(event.kind.type_name(), "resource_alert");
+        assert_eq!(event.turn_id, "diag");
+    }
+}

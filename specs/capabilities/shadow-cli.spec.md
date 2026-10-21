@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI]
 ---
 
 ## 意图
@@ -5806,3 +5806,74 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 会话运行中命令目录新增一个文件且删除另一个
   当 执行 /reload
   Then 会话命令表反映新命令集且报告行点名命令类变更（输出：命令表与报告行）
+
+<!-- 来源: REQ-SHADOW-047-CLI -->
+### Rule: diag-logging — 日志落地
+
+场景: 日志文件创建与级别纪律（critical）
+  标签: critical
+  测试:
+    过滤: test_log_file_created_with_shadow_log
+    层级: 集成
+  假设 SHADOW_LOG=debug
+  当 运行子命令
+  那么 日志目录出现滚动文件且含 debug 行；未设置时仅 warn 及以上
+
+场景: interactive 不占屏
+  测试:
+    过滤: test_interactive_logs_stay_off_terminal
+    层级: 单元
+  假设 interactive 模式日志装配
+  当 初始化 subscriber
+  那么 终端 sink 为空且文件 sink 就位
+
+<!-- 来源: REQ-SHADOW-047-CLI -->
+### Rule: diag-faces — stats 与 doctor 面
+
+场景: stats 渲染摘要（critical）
+  标签: critical
+  测试:
+    过滤: test_stats_renders_summary
+    层级: 集成
+  假设 存在 metrics JSONL 文件
+  当 执行 shadow stats
+  那么 输出 RSS/CPU 摘要与告警计数
+
+场景: stats 空态
+  测试:
+    过滤: test_stats_empty_state
+    层级: 集成
+  假设 无任何 metrics 文件
+  当 执行 shadow stats
+  那么 输出可读空态且退出码 0
+
+场景: doctor 列出 incidents
+  测试:
+    过滤: test_doctor_lists_incidents
+    层级: 集成
+  假设 incidents 目录有历史 bundle
+  当 执行 shadow doctor
+  那么 输出含最近 incidents 列表节
+
+<!-- 来源: REQ-SHADOW-047-CLI -->
+### Rule: diag-signal — SIGUSR2 手动转储
+
+场景: SIGUSR2 触发 incident（critical）
+  标签: critical
+  测试:
+    过滤: test_sigusr2_triggers_incident_unix
+    层级: 集成
+  假设 Unix 上运行中的 shadow 进程
+  当 发送 SIGUSR2
+  那么 incidents 目录出现 manual 原因 bundle
+
+<!-- 来源: REQ-SHADOW-047-CLI -->
+### Rule: diag-profiling-gate — pprof 构建特性闸
+
+场景: 默认不链入
+  测试:
+    过滤: test_profiling_feature_default_off
+    层级: 单元
+  假设 默认特性构建
+  当 检查 cfg
+  那么 profiling feature 关闭且 pprof 不在依赖图

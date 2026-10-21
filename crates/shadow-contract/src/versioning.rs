@@ -754,6 +754,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v31 migration registers");
+    // REQ-SHADOW-047 (the runtime observability face): the `resource_alert`
+    // event kind joins the vocabulary — the diagnostics detector's fire
+    // record (spin suspected / memory growth / loop lag). NEW vocabulary on
+    // EVENT lines only, header identity, no data migration (older files
+    // never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 32,
+            surface: Surface::Session,
+            description: "runtime observability: resource_alert kind".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v32 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.
@@ -864,6 +878,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v10 registration registers");
+    // REQ-SHADOW-047 (runtime observability): the CLI surface gains the
+    // `stats` command (metrics-log summary viewer, `--last` / `--session`).
+    // Additive command only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 11,
+            surface: Surface::Cli,
+            description: "`stats` command added (runtime metrics summary with --last/--session)"
+                .to_owned(),
+        },
+        "cli: additive command only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v11 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

@@ -12,7 +12,7 @@
 
 | 不变量 | 状态 |
 | --- | --- |
-| 每个 `crates/**` 路径恰好被 1 个 capability 声明（按 crate 目录整段归属） | 已达成：27 crate 目录与 27 份 capability 一一对应，无交叉 |
+| 每个 `crates/**` 路径恰好被 1 个 capability 声明（按 crate 目录整段归属） | 已达成：29 crate 目录与 29 份 capability 一一对应，无交叉 |
 | capability Rule 均有 ≥1 场景 | `agent-spec audit` unproven=0 |
 | capability lint | 全部 100%（零 ERROR/WARNING） |
 
@@ -47,6 +47,7 @@
 | `shadow-webui` | `shadow-029-remote-server` 的 `webui`（按定义所在 crate 归位） | 1 | `crates/shadow-webui/**` |
 | `shadow-frontmatter` | `shadow-017-skills` 的 `frontmatter`（按定义所在 crate 归位） | 1 | `crates/shadow-frontmatter/**` |
 | `shadow-lsp` | 202/203/204 场景逐字搬运分 3 Rule（LSP 无 001-034 基线合约） | 3 | `crates/shadow-lsp/**` |
+| `shadow-diag` | REQ-SHADOW-047-DIAG 新建（2026-10-21 观测性战役，无 001-034 基线合约） | 6 | `crates/shadow-diag/**` |
 
 ## 关键归属定夺（跨 crate 特性）
 
@@ -58,6 +59,7 @@
 | 配置热重载 | 019 | `shadow-config` | 机制定义所在 crate |
 | 注入防御 | 033 | `shadow-sanitize` | 清洗单源 |
 | 外部契约冻结 | 034 | `shadow-contract` | 冻结面所在 crate |
+| 运行时观测与诊断 | REQ-SHADOW-047 | 核心 `shadow-diag`；schema `shadow-protocol`；面在 config/cli/tui/server | 采样/检测/尸检机制集中一 crate；wire schema 单源仍在 protocol |
 | 认证审计 | 031 | `shadow-server` + `shadow-audit` | server 承载 serve 面；audit Rule 按定义 crate 归位 `shadow-audit` |
 | SDK wire 单源 | 022 | `shadow-sdk` + `shadow-protocol` | in/out-process/mixed/client/conformance 留 `shadow-sdk`；`wire-single-source` 按定义 crate 归位 `shadow-protocol` |
 | Web UI | 029 | `shadow-server` + `shadow-webui` | serve 面留 `shadow-server`；webui Rule 按定义 crate 归位 `shadow-webui` |

@@ -281,6 +281,16 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
+    // REQ-SHADOW-047-CLI: the diagnostics settings resolve off the SAME
+    // prechecked config — an unknown/mis-typed [diagnostics] key fails the
+    // session build loudly, the 042 catalogue discipline.
+    let diag_inputs = match crate::diag::DiagInputs::resolve(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     // The contract-192 startup faces resolve BEFORE the assembly (one
     // summaries pass per face — see [`resolve_startup_faces`]).
     let mut startup = match resolve_startup_faces(&selection, &store) {
@@ -342,6 +352,23 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
+    // REQ-SHADOW-047-CLI: the diagnostics assembly — the logging subscriber
+    // (file + in-memory ring, NEVER the terminal), the sampler/detector
+    // task, the SIGUSR2 manual-incident face and the panic hook. The alert
+    // forwarder feeds an unbounded channel the TUI loop drains; the handle
+    // guard lives to the end of `run` (its Drop stops the sampler task).
+    let diag_log_ring = shadow_diag::LogRing::new(shadow_diag::DEFAULT_LOG_RING_CAP);
+    crate::diag::init_tracing(&diag_inputs.settings, true, Some(diag_log_ring.clone()));
+    let (diag_alert_tx, diag_alert_rx) = tokio::sync::mpsc::unbounded_channel();
+    let diag_guard = crate::diag::assemble_diag(
+        &diag_inputs,
+        session_id.clone(),
+        diag_log_ring,
+        move |alert| {
+            let _ = diag_alert_tx.send(alert.clone());
+        },
+    );
+    let diag_share = diag_guard.as_ref().map(shadow_diag::DiagHandle::share);
     // The slot fills from the SAME handle the assembly carried, so the
     // provider sink and the bridges share one forwarding path (contract
     // 191). The watcher starts here: baseline read at spawn, redacted diff
@@ -401,6 +428,9 @@ pub async fn run(
                 memory_rx,
                 session_id,
                 assembled,
+                diag_share,
+                diag_alert_rx,
+                diag_inputs.settings.tui_footer,
             )
             .await
         }
@@ -942,6 +972,12 @@ async fn run_tui(
     memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
     session_id: Option<String>,
     assembled: TuiAssembly,
+    // REQ-SHADOW-047: the diagnostics face — the footer readout's snapshot
+    // source and the alert drain channel (None = diagnostics off).
+    diag: Option<shadow_diag::DiagShare>,
+    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+    // REQ-SHADOW-047-TUI: `[diagnostics] tui_footer` (opt-in readout).
+    resource_footer: bool,
 ) -> ExitCode {
     let TuiAssembly {
         mut agent,
@@ -988,6 +1024,7 @@ async fn run_tui(
         cli_effort_to_display,
     );
     model.permission_mode = runtime_mode;
+    model.show_resource_footer = resource_footer;
     // Contract 205: the status-bar marker rides the same injection path —
     // the assembly resolved the session's effective profile (header on
     // resume), the TUI only displays it.
@@ -1186,6 +1223,8 @@ async fn run_tui(
             debug_tx,
             startup_prefill: startup.picker_prefill,
             title_pending,
+            diag,
+            diag_alert_rx,
         },
     )
     .await;
@@ -3769,6 +3808,9 @@ enum IdleWake {
     /// 2026-09-23): the idle arm drains the channel onto the model — the
     /// status bar arms/clears and the banner lands even while idle.
     Memory,
+    /// A diagnostics alert fired while idle (REQ-SHADOW-047): persisted and
+    /// folded in the select arm; this marker only routes the wake.
+    DiagAlert,
     /// A key / resize / paste event, or the receive timeout.
     Event(Result<Option<Event>, tokio::time::error::Elapsed>),
     /// The completion debounce deadline elapsed.
@@ -3906,6 +3948,11 @@ struct TuiLoop<'a> {
     /// Contract 192: still eligible for the post-first-turn auto title —
     /// `drive_turn` consumes the flag on the first completed turn.
     title_pending: bool,
+    /// REQ-SHADOW-047: the diagnostics face (footer readout source; `None`
+    /// when diagnostics are off).
+    diag: Option<shadow_diag::DiagShare>,
+    /// REQ-SHADOW-047: detector fires, drained by the idle and busy arms.
+    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
 }
 
 /// The toolset-correction notice texts, one per `toolset_changed` report
@@ -3977,6 +4024,8 @@ async fn event_loop(
         startup_prefill,
         mut title_pending,
         flags,
+        diag,
+        mut diag_alert_rx,
     } = ctx;
     // Review F-9: the turn-entry faces read the SHARED handle through one
     // derivation — no second field can drift from it.
@@ -4215,9 +4264,11 @@ async fn event_loop(
         Vec<crate::completion::ItemKind>,
     )> = None;
     let mut exec_counter: u64 = 0;
+    // REQ-SHADOW-047: the alert arm's open gate (closed-channel hot-spin guard).
+    let mut diag_alerts_open = true;
 
     loop {
-        refresh_stats(agent, model, &branch);
+        refresh_stats(agent, model, &branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
             menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
@@ -4321,6 +4372,29 @@ async fn event_loop(
             signal = question_rx.recv() => {
                 signal.expect("question gate sender outlives the session");
                 IdleWake::Question
+            }
+            // REQ-SHADOW-047-CLI: a diagnostics alert outside any turn —
+            // persist through the direct append (the SessionClosed
+            // host-record precedent) and fold the warn notice straight onto
+            // the model. The gate flag retires the arm when the channel
+            // closes — a closed receiver is instantly ready and would spin
+            // the idle loop hot (the 97afaf5 F2 lesson).
+            alert = diag_alert_rx.recv(), if diag_alerts_open => {
+                match alert {
+                    Some(alert) => {
+                        let event = crate::diag::alert_to_event(&alert);
+                        // A notice, never stderr: the TUI owns the
+                        // alternate screen and a raw write tears the frame.
+                        if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_deref())
+                            && let Err(e) = store.append_batch(sid, std::slice::from_ref(&event))
+                        {
+                            model.warn_notice(format!("resource alert persist failed: {e}"));
+                        }
+                        model.apply(event);
+                    }
+                    None => diag_alerts_open = false,
+                }
+                IdleWake::DiagAlert
             }
             // The turn-end memory arms' live arm (contract 180 2026-09-23):
             // drain every queued banner/lifecycle event onto the model —
@@ -4532,6 +4606,11 @@ async fn event_loop(
             IdleWake::Memory => {
                 // Applied in the select arm above; the head-of-loop draw
                 // renders the new state.
+                continue;
+            }
+            IdleWake::DiagAlert => {
+                // Persisted and applied in the select arm above (the Memory
+                // arm's discipline); the head-of-loop draw renders it.
                 continue;
             }
             IdleWake::Approval => {
@@ -4945,6 +5024,8 @@ async fn event_loop(
                                 debug_tx.as_ref(),
                                 &mut title_pending,
                                 &rewake_chain,
+                                diag.as_ref(),
+                                &mut diag_alert_rx,
                             )
                             .await
                             {
@@ -5944,6 +6025,8 @@ async fn event_loop(
                                 debug_tx.as_ref(),
                                 &mut title_pending,
                                 &rewake_chain,
+                                diag.as_ref(),
+                                &mut diag_alert_rx,
                             )
                             .await
                             {
@@ -7099,9 +7182,12 @@ async fn submit_route(
         // (steady hit rate plus the latest alert attribution). No provider
         // round, no session event; Esc closes.
         SubmitRoute::Status => {
-            model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(
-                &agent.cache_diagnostics().status_text(),
-            ));
+            // REQ-SHADOW-047-TUI: the resource section rides the same panel
+            // — composed from the tick-injected UiStats snapshot, never a
+            // provider round.
+            let mut text = agent.cache_diagnostics().status_text();
+            text.push_str(&crate::diag::resource_status_section(&model.stats));
+            model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(&text));
             return RouteOutcome::Handled;
         }
         // Contract 192: `/resume` — no argument opens the picker (the
@@ -7778,6 +7864,10 @@ async fn drive_turn(
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
     title_pending: &mut bool,
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    // REQ-SHADOW-047: the diagnostics face — the ticker's resource readout
+    // source and the mid-turn alert drain channel.
+    diag: Option<&shadow_diag::DiagShare>,
+    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
 ) -> TurnDrive {
     // REQ-SHADOW-041: the wake source and the runner handle, read PER TURN
     // — a /reload swaps the runner mid-session and an old handle would go
@@ -8005,6 +8095,9 @@ async fn drive_turn(
     // its 100ms cadence (the B6 fix — the probe baseline showed
     // ~900 paints/s per-event vs the ≤10/s cap here).
     let mut frame_dirty = false;
+    // REQ-SHADOW-047: the alert arm's open gate (the 97afaf5 F2 lesson: a
+    // closed receiver is instantly ready and would win every select).
+    let mut diag_alerts_open = true;
     // The loop is value-bearing (contract 223): the completion arm breaks
     // with the queue's head line, and the tail turns it into
     // `TurnDrive::Queued` so the idle submit chain (history + route_submit)
@@ -8181,7 +8274,7 @@ async fn drive_turn(
                     model.apply(event);
                 }
                 model.flush_text();
-                refresh_stats(agent, model, branch);
+                refresh_stats(agent, model, branch, diag);
                 // Draw the post-turn state BEFORE breaking: the
                 // completion arm is the last guaranteed frame of
                 // the turn — the idle loop only draws on keys, so
@@ -8430,6 +8523,15 @@ async fn drive_turn(
                 // every usage chunk, so the footer follows within one tick
                 // instead of freezing until the completion arm.
                 model.stats.cache_hit = hit_rate_snapshot.get();
+                // REQ-SHADOW-047-TUI: the resource readout refreshes
+                // mid-turn too — same snapshot-injection discipline as the
+                // hit rate above (never an event).
+                if let Some(diag) = diag
+                    && let Some(sample) = diag.snapshot()
+                {
+                    model.stats.rss_bytes = Some(sample.rss_bytes);
+                    model.stats.cpu_milli_pct = Some(sample.cpu_milli_pct);
+                }
                 // The auto-compaction round lights the dedicated spinner word
                 // (contract 027 revision 2026-09-29b): read from the same
                 // live-handle family — the run future pins `&mut agent`, so
@@ -8531,6 +8633,27 @@ async fn drive_turn(
             // dropped events are below the anchor, the applied
             // ones at/above it). Closed means the loop is gone:
             // the turn future settling handles termination.
+            // REQ-SHADOW-047-CLI: a diagnostics alert mid-turn. Persist
+            // through the direct append (the SessionClosed host-record
+            // precedent) and fold the warn notice — deliberately NOT the
+            // live bus: the turn_rx arm would push a host seq-0 line into
+            // the seq-ordered flusher and break its contiguity rule, so the
+            // direct append is the exactly-once face.
+            alert = diag_alert_rx.recv(), if diag_alerts_open => {
+                match alert {
+                    Some(alert) => {
+                        let event = crate::diag::alert_to_event(&alert);
+                        if let (Some(store), Some(sid)) = (store, session_id)
+                            && let Err(e) = store.append_batch(sid, std::slice::from_ref(&event))
+                        {
+                            model.warn_notice(format!("resource alert persist failed: {e}"));
+                        }
+                        model.apply(event);
+                        frame_dirty = true;
+                    }
+                    None => diag_alerts_open = false,
+                }
+            }
             received = turn_rx.recv() => {
                 // Contract 176 batch drain: the FIRST event arrives
                 // via `recv`, then `try_recv` drains up to
@@ -10634,8 +10757,21 @@ fn current_branch_in(cwd: &std::path::Path) -> String {
 /// change, so this path and the mid-turn path share one source. The
 /// permission mode is not injected here: the contract-182 runtime segment
 /// (`PermissionMode.label()`) is its only footer surface.
-fn refresh_stats(agent: &AgentLoop, model: &mut Model, branch: &str) {
+fn refresh_stats(
+    agent: &AgentLoop,
+    model: &mut Model,
+    branch: &str,
+    diag: Option<&shadow_diag::DiagShare>,
+) {
     let (used, window) = agent.ctx_snapshot().get();
+    // REQ-SHADOW-047-TUI: the resource readout rides the SAME
+    // snapshot-injection discipline — tick-read from the diagnostics
+    // sampler's latest sample, never an event.
+    let (rss_bytes, cpu_milli_pct) = diag
+        .and_then(shadow_diag::DiagShare::snapshot)
+        .map_or((None, None), |sample| {
+            (Some(sample.rss_bytes), Some(sample.cpu_milli_pct))
+        });
     // The compacting word resets through the same live-handle family
     // (contract 027 revision 2026-09-29b): rounds run inside `run_turn`, so
     // at idle and post-turn sync points the flag is already cleared — this
@@ -10664,6 +10800,8 @@ fn refresh_stats(agent: &AgentLoop, model: &mut Model, branch: &str) {
         // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,
         branch: branch.to_owned(),
+        rss_bytes,
+        cpu_milli_pct,
     };
 }
 

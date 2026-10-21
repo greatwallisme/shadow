@@ -16,6 +16,7 @@ pub mod event;
 pub mod gitprobe;
 pub mod hashing;
 pub mod http;
+pub mod metrics_log;
 pub mod pathing;
 pub mod platform;
 pub mod proxy;
@@ -268,7 +269,23 @@ pub use uri::{file_path, file_url};
 /// chain (header identity), so an older reader refuses a v30 file as
 /// version-too-new — a classified rejection, never a mid-stream deserialize
 /// failure.
-pub const CURRENT_SESSION_VERSION: u32 = 31;
+/// v31 -> v32 (REQ-SHADOW-047, the runtime observability face) is NEW
+/// vocabulary: the `resource_alert` EVENT kind joins the vocabulary — the
+/// diagnostics detector's fire record (spin suspected / memory growth /
+/// loop lag, with numeric readings and an optional hot-thread name). The
+/// HEADER is untouched and every v1..=31 file reads unchanged (older files
+/// simply never contain the kind). The step is registered in
+/// shadow-contract's ledger and migration chain (header identity), so an
+/// older reader refuses a v32 file as version-too-new — a classified
+/// rejection, never a mid-stream deserialize failure.
+pub const CURRENT_SESSION_VERSION: u32 = 32;
+
+/// The wire version that introduced the runtime resource-alert kind
+/// (REQ-SHADOW-047): `resource_alert`. NEW vocabulary, not an additive
+/// field: an older file simply never contains it, so readers need no
+/// vintage gate for correctness. The constant documents the surface
+/// boundary and anchors the migration registration and tests.
+pub const SESSION_VERSION_RESOURCE_ALERT: u32 = 32;
 
 /// The wire version that introduced the workspace-dirs snapshot kind
 /// (contract 232): `workspace_dirs_changed`. NEW vocabulary, not an

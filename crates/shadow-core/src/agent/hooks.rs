@@ -314,6 +314,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // the turn_usage frame it rides has no hook face either, so the
         // alert it conditions on cannot be one.
         | EventKind::CacheBreakAlert { .. }
+        // A resource alert (REQ-SHADOW-047) is harness self-observation
+        // bookkeeping — the same no-hook family as the cache-break alert;
+        // a hook firing on it would let a diagnostics artifact steer the
+        // loop it observes.
+        | EventKind::ResourceAlert { .. }
         // A debug trace (contract 191) never passes through the emit
         // anchor at all — the live-only handle bypasses dispatch — so it
         // has no face by construction; the arm documents that and keeps

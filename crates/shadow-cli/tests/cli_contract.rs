@@ -39,9 +39,9 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v12 (2026-10-13): the `audit` export gains `--format jsonl|csv`;
-        // kept in lockstep with `shadow_contract::cli_surface`.
-        snapshot_version: 12,
+        // v13 (REQ-SHADOW-047): the `stats` command joins with `--last` /
+        // `--session`; kept in lockstep with `shadow_contract::cli_surface`.
+        snapshot_version: 13,
         global_flags,
         commands,
     }
@@ -80,7 +80,7 @@ fn test_cli_contract_snapshot_places_session_flags() {
     // the LIVE clap surface against this snapshot, so the placement cannot
     // drift back unnoticed.
     let snapshot = shadow_contract::cli_surface();
-    assert_eq!(snapshot.snapshot_version, 12);
+    assert_eq!(snapshot.snapshot_version, 13);
     assert!(
         snapshot.global_flags.is_empty(),
         "no clap globals remain: {:?}",

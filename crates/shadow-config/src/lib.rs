@@ -2858,6 +2858,156 @@ pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<Collapse
     Ok(settings)
 }
 
+/// The built-in `[diagnostics]` catalogue (REQ-SHADOW-047-CONFIG): the only
+/// keys the section accepts — a typo fails loudly at load, the same
+/// discipline the `[features]`/`[compaction]` catalogues apply. All keys are
+/// NON-security (they steer local files and thresholds, never egress or
+/// credentials), so project layers may set them.
+const DIAGNOSTICS_KEYS: [&str; 11] = [
+    "enabled",
+    "sample_interval_ms",
+    "log_level",
+    "log_to_stderr",
+    "tui_footer",
+    "stall_cpu_milli_pct",
+    "stall_secs",
+    "rss_growth_mb_per_min",
+    "loop_lag_ms",
+    "incidents_keep",
+    "metrics_keep_days",
+];
+
+/// The resolved `[diagnostics]` settings (REQ-SHADOW-047-CONFIG). Defaults
+/// are the REQ-pinned values: the mechanism ships on, cheap, and safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsSettings {
+    /// `diagnostics.enabled` — master switch (default true).
+    pub enabled: bool,
+    /// `diagnostics.sample_interval_ms` — sample cadence (default 1000).
+    pub sample_interval_ms: u64,
+    /// `diagnostics.log_level` — off/error/warn/info/debug/trace (default
+    /// warn).
+    pub log_level: String,
+    /// `diagnostics.log_to_stderr` — developer face (default false; the
+    /// interactive TUI never writes the terminal regardless).
+    pub log_to_stderr: bool,
+    /// `diagnostics.tui_footer` — the footer RSS/CPU readout (default false:
+    /// opt-in, because at narrow widths the extra segment wraps the footer
+    /// onto a second row and reflows the layout when the first sample lands;
+    /// `/status` always shows the readings on demand).
+    pub tui_footer: bool,
+    /// `diagnostics.stall_cpu_milli_pct` — single-core spin threshold in
+    /// milli-percent (default 50000 = half a core).
+    pub stall_cpu_milli_pct: u64,
+    /// `diagnostics.stall_secs` — sustained seconds before a spin fires
+    /// (default 10).
+    pub stall_secs: u64,
+    /// `diagnostics.rss_growth_mb_per_min` — memory-growth slope budget
+    /// (default 50).
+    pub rss_growth_mb_per_min: u64,
+    /// `diagnostics.loop_lag_ms` — event-loop wake-lag alert threshold
+    /// (default 500).
+    pub loop_lag_ms: u64,
+    /// `diagnostics.incidents_keep` — incident bundle retention (default 20).
+    pub incidents_keep: u64,
+    /// `diagnostics.metrics_keep_days` — metrics file retention (default 7).
+    pub metrics_keep_days: u64,
+}
+
+impl Default for DiagnosticsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sample_interval_ms: 1000,
+            log_level: "warn".to_owned(),
+            log_to_stderr: false,
+            tui_footer: false,
+            stall_cpu_milli_pct: 50_000,
+            stall_secs: 10,
+            rss_growth_mb_per_min: 50,
+            loop_lag_ms: 500,
+            incidents_keep: 20,
+            metrics_keep_days: 7,
+        }
+    }
+}
+
+/// Resolves the `[diagnostics]` keys (REQ-SHADOW-047-CONFIG). Absent section
+/// means the defaults; an unknown key or a wrong-shaped value fails the
+/// session build loudly (the 042 lesson: a new key must be registered into
+/// the six-layer merge's accepted set, never silently ignored).
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key when a `[diagnostics]`
+/// entry is unknown, wrongly shaped, or the level word is outside the
+/// catalogue.
+pub fn diagnostics_from_config(config: Option<&Config>) -> Result<DiagnosticsSettings, String> {
+    let mut settings = DiagnosticsSettings::default();
+    let Some(config) = config else {
+        return Ok(settings);
+    };
+    let Some(diagnostics) = config.get_table("diagnostics") else {
+        return Ok(settings);
+    };
+    for name in diagnostics.keys() {
+        if !DIAGNOSTICS_KEYS.contains(&name.as_str()) {
+            return Err(format!(
+                "diagnostics.{name}: unknown key (the supported set is: {})",
+                DIAGNOSTICS_KEYS.join(", ")
+            ));
+        }
+    }
+    let bool_key = |name: &str, slot: &mut bool| -> Result<(), String> {
+        if let Some(value) = diagnostics.get(name) {
+            *slot = match value {
+                toml::Value::Boolean(flag) => *flag,
+                toml::Value::String(text) => parse_bool(text).ok_or_else(|| {
+                    format!("diagnostics.{name}: the value must be a boolean (true or false)")
+                })?,
+                _ => {
+                    return Err(format!(
+                        "diagnostics.{name}: the value must be a boolean (true or false)"
+                    ));
+                }
+            };
+        }
+        Ok(())
+    };
+    let int_key = |name: &str, slot: &mut u64| -> Result<(), String> {
+        if let Some(value) = diagnostics.get(name) {
+            let integer = value
+                .as_integer()
+                .ok_or_else(|| format!("diagnostics.{name} must be an integer"))?;
+            *slot = u64::try_from(integer)
+                .map_err(|_sign| format!("diagnostics.{name} must be non-negative"))?;
+        }
+        Ok(())
+    };
+    bool_key("enabled", &mut settings.enabled)?;
+    bool_key("log_to_stderr", &mut settings.log_to_stderr)?;
+    bool_key("tui_footer", &mut settings.tui_footer)?;
+    int_key("sample_interval_ms", &mut settings.sample_interval_ms)?;
+    int_key("stall_cpu_milli_pct", &mut settings.stall_cpu_milli_pct)?;
+    int_key("stall_secs", &mut settings.stall_secs)?;
+    int_key("rss_growth_mb_per_min", &mut settings.rss_growth_mb_per_min)?;
+    int_key("loop_lag_ms", &mut settings.loop_lag_ms)?;
+    int_key("incidents_keep", &mut settings.incidents_keep)?;
+    int_key("metrics_keep_days", &mut settings.metrics_keep_days)?;
+    if let Some(value) = diagnostics.get("log_level") {
+        let level = value
+            .as_str()
+            .ok_or_else(|| "diagnostics.log_level must be a string".to_owned())?;
+        if !matches!(level, "off" | "error" | "warn" | "info" | "debug" | "trace") {
+            return Err(format!(
+                "diagnostics.log_level: unknown level {level:?} (one of off / error / warn / info / debug / trace)"
+            ));
+        }
+        level.clone_into(&mut settings.log_level);
+    }
+    Ok(settings)
+}
+
 /// Resolves the single `[features] checkpointing` switch (contract 193).
 /// Absent section or key means enabled (the default). Boolean-STRING
 /// values are accepted through the crate-wide `parse_bool` convention.
@@ -3557,7 +3707,7 @@ pub(crate) mod tests {
 
     use super::{
         ConfigError, ConfigLoader, CredentialSource, Layer, VaultReference, VaultResolutionError,
-        VaultSource,
+        VaultSource, diagnostics_from_config,
     };
     use toml::Table;
 
@@ -4680,6 +4830,78 @@ pub(crate) mod tests {
             .load()
             .expect("loads merged config");
         assert!(config.crash_reports_enabled());
+    }
+
+    #[test]
+    fn test_diagnostics_defaults() {
+        // REQ-SHADOW-047-CONFIG: absent section -> the REQ-pinned defaults,
+        // mechanism on and cheap.
+        let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
+        let settings = diagnostics_from_config(Some(&config)).expect("defaults resolve");
+        assert!(settings.enabled);
+        assert_eq!(settings.log_level, "warn");
+        assert_eq!(settings.sample_interval_ms, 1000);
+        assert_eq!(settings.stall_cpu_milli_pct, 50_000);
+        assert_eq!(settings.stall_secs, 10);
+        assert_eq!(settings.rss_growth_mb_per_min, 50);
+        assert_eq!(settings.loop_lag_ms, 500);
+        assert_eq!(settings.incidents_keep, 20);
+        assert_eq!(settings.metrics_keep_days, 7);
+        assert!(!settings.tui_footer, "the footer readout is opt-in");
+        assert!(!settings.log_to_stderr);
+        // No config at all resolves identically.
+        let bare = diagnostics_from_config(None).expect("bare resolves");
+        assert_eq!(bare, settings);
+    }
+
+    #[test]
+    fn test_diagnostics_unknown_key_rejected() {
+        let global = toml::from_str("[diagnostics]\nenable = true\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = diagnostics_from_config(Some(&config)).expect_err("unknown key fails");
+        assert!(err.contains("diagnostics.enable"), "{err}");
+        assert!(
+            err.contains("sample_interval_ms"),
+            "the catalogue is named: {err}"
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_type_validation() {
+        let global = toml::from_str("[diagnostics]\nsample_interval_ms = \"fast\"\n")
+            .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = diagnostics_from_config(Some(&config)).expect_err("wrong type fails");
+        assert!(err.contains("diagnostics.sample_interval_ms"), "{err}");
+
+        let global =
+            toml::from_str("[diagnostics]\nlog_level = \"loud\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = diagnostics_from_config(Some(&config)).expect_err("bad level fails");
+        assert!(err.contains("diagnostics.log_level"), "{err}");
+
+        // A fully-populated section resolves every override.
+        let global = toml::from_str(
+            "[diagnostics]\nenabled = true\nsample_interval_ms = 250\nlog_level = \"debug\"\nstall_secs = 5\n",
+        )
+        .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let settings = diagnostics_from_config(Some(&config)).expect("overrides resolve");
+        assert_eq!(settings.sample_interval_ms, 250);
+        assert_eq!(settings.log_level, "debug");
+        assert_eq!(settings.stall_secs, 5);
     }
 
     #[test]

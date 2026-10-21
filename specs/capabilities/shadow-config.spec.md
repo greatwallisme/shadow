@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG]
 ---
 
 ## 意图
@@ -988,3 +988,31 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 SessionLimits 携带解析后的 stream_max_retries
   当 apply_session_limits 装配
   那么 循环预算等于该值（`stream_retry_budget` 读数一致）
+
+<!-- 来源: REQ-SHADOW-047-CONFIG -->
+### Rule: diagnostics-section — 诊断配置段
+
+场景: 默认全开且开销安全（critical）
+  标签: critical
+  测试:
+    过滤: test_diagnostics_defaults
+    层级: 单元
+  假设 无 [diagnostics] 配置
+  当 加载配置
+  那么 enabled=true、log_level=warn、sample_interval_ms=1000、tui_footer=false 等默认值就位
+
+场景: 未知键硬失败
+  测试:
+    过滤: test_diagnostics_unknown_key_rejected
+    层级: 单元
+  假设 [diagnostics] 含目录外键名
+  当 启动解析配置
+  那么 启动失败并点名键名与目录全集
+
+场景: 类型错误拒绝
+  测试:
+    过滤: test_diagnostics_type_validation
+    层级: 单元
+  假设 sample_interval_ms 为字符串值
+  当 加载配置
+  那么 报类型校验错误并点名键

@@ -1,0 +1,32 @@
+[package]
+name = "shadow-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Runtime observability: resource sampling, stall detection, incident bundles, diagnostics logging (REQ-SHADOW-047)."
+keywords = ["agent", "harness"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]
+shadow-protocol = { path = "../shadow-protocol" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

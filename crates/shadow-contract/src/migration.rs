@@ -411,6 +411,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "provider adaptation: provider_adapted kind",
             "header unchanged; event lines gain the additive provider_adapted kind",
         ),
+        // v31 -> v32 is NEW event vocabulary (REQ-SHADOW-047, the runtime
+        // observability face): the `resource_alert` EVENT kind joins the
+        // vocabulary — the diagnostics detector's fire record (spin
+        // suspected / memory growth / loop lag, with numeric readings and
+        // an optional hot-thread name). The HEADER shape is unchanged, and
+        // older files never contain the kind — the step is an identity on
+        // the header.
+        step(
+            32,
+            "runtime observability: resource_alert kind",
+            "header unchanged; event lines gain the additive resource_alert kind",
+        ),
     ]
 }
 

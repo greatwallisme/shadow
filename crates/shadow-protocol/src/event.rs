@@ -155,6 +155,25 @@ pub const DEBUG_CATEGORIES: [&str; 6] = [
     DEBUG_CATEGORY_PROVIDER_WARMUP,
 ];
 
+/// The `ResourceAlert` alert-kind vocabulary (REQ-SHADOW-047): the single
+/// source the diagnostics detector and every consumer face reference. Plain
+/// string constants rather than an enum, for the same reason as the debug
+/// categories: the wire carries the kind as a field and a new alert joins by
+/// adding one constant, not by touching every consumer match.
+pub const RESOURCE_ALERT_SPIN_SUSPECTED: &str = "spin_suspected";
+/// Sustained RSS growth past the configured slope budget.
+pub const RESOURCE_ALERT_MEMORY_GROWTH: &str = "memory_growth";
+/// Event-loop wake lag past the configured budget.
+pub const RESOURCE_ALERT_LOOP_LAG: &str = "loop_lag";
+
+/// Every ResourceAlert kind, declaration order (REQ-SHADOW-047): a new kind
+/// joins in lockstep with its `RESOURCE_ALERT_*` constant.
+pub const RESOURCE_ALERT_KINDS: [&str; 3] = [
+    RESOURCE_ALERT_SPIN_SUSPECTED,
+    RESOURCE_ALERT_MEMORY_GROWTH,
+    RESOURCE_ALERT_LOOP_LAG,
+];
+
 /// The `SessionTitleSet` source written by the `/rename` command
 /// (contract 192): a user title wins over any `auto` title in the same
 /// session, at any append position.
@@ -898,6 +917,29 @@ pub enum EventKind {
         /// when a seed exists, and the apply face fires after an append.
         dirs: Vec<String>,
     },
+    /// A runtime resource alert (REQ-SHADOW-047): the diagnostics detector
+    /// fired — a suspected single-core CPU spin with a stagnant event
+    /// stream, sustained RSS growth, or event-loop wake lag. Carries only
+    /// numeric readings, the alert label (the `RESOURCE_ALERT_*` constants —
+    /// never a literal at the use sites) and an optional hot-thread name, so
+    /// the session time line gains the incident without any sensitive
+    /// payload. Not an audit event: harness self-observation, the same
+    /// category as [`EventKind::CacheBreakAlert`].
+    ResourceAlert {
+        /// The alert kind (`spin_suspected` / `memory_growth` /
+        /// `loop_lag` — the `RESOURCE_ALERT_*` constants).
+        alert: String,
+        /// Single-core CPU reading at fire time in milli-percent
+        /// (100_000 = one fully busy core); present on spin/lag alerts.
+        cpu_milli_pct: Option<u32>,
+        /// Resident set size at fire time; present on memory alerts.
+        rss_bytes: Option<u64>,
+        /// How long the condition held before the alert fired.
+        duration_ms: u64,
+        /// The hottest thread's name on a spin alert (the per-thread
+        /// attribution the incident bundle elaborates).
+        hot_thread: Option<String>,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -1037,6 +1079,7 @@ impl EventKind {
             Self::SessionClosed { .. } => "session_closed",
             Self::FileCheckpoint { .. } => "file_checkpoint",
             Self::WorkspaceDirsChanged { .. } => "workspace_dirs_changed",
+            Self::ResourceAlert { .. } => "resource_alert",
         }
     }
 
@@ -1214,6 +1257,13 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::ProviderAdapted { .. } => 31,
+            // A resource alert is v32 vocabulary (REQ-SHADOW-047, the
+            // runtime observability face): the kind appears only when the
+            // diagnostics detector fired. Writing into a pre-v32 header
+            // file OMITS the line (the established downgrade discipline — a
+            // bounded observability loss) instead of emitting a shape an
+            // older reader would reject.
+            Self::ResourceAlert { .. } => 32,
             // A tool-start record is v22 vocabulary (contract 219): the
             // kind appears only when an orchestrated call actually began
             // running. Writing into a pre-v22 header file OMITS the line
@@ -3276,7 +3326,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 31);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
@@ -3549,7 +3599,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 31);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the
@@ -4630,5 +4680,70 @@ mod tests {
         assert!(updated.injected_reminder_text().is_none());
         assert_eq!(updated.min_session_version(), 25, "v25 vocabulary binding");
         assert_eq!(snap.active_form.as_deref(), Some("shipping it"));
+    }
+
+    #[test]
+    fn test_resource_alert_wire_discipline() {
+        // REQ-SHADOW-047: the resource alert is v32 persisted vocabulary —
+        // harness self-observation, NOT an audit event (the same category as
+        // CacheBreakAlert), persisting mid-turn for a parent origin so the
+        // session time line keeps the incident.
+        let kind = EventKind::ResourceAlert {
+            alert: RESOURCE_ALERT_SPIN_SUSPECTED.to_owned(),
+            cpu_milli_pct: Some(98_500),
+            rss_bytes: None,
+            duration_ms: 12_000,
+            hot_thread: Some("tokio-runtime-worker".to_owned()),
+        };
+        assert_eq!(kind.type_name(), "resource_alert");
+        assert_eq!(kind.min_session_version(), 32);
+        assert_eq!(crate::SESSION_VERSION_RESOURCE_ALERT, 32);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
+        assert!(!kind.is_audit_event(), "self-observation is not audited");
+        assert!(kind.persists_mid_turn(None), "a parent alert persists");
+        let EventKind::ResourceAlert { alert, .. } = &kind else {
+            panic!("constructed as resource alert")
+        };
+        assert!(RESOURCE_ALERT_KINDS.contains(&alert.as_str()));
+        let event = Event {
+            seq: 9,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        };
+        let line = serde_json::to_string(&event).expect("serializes");
+        assert!(line.contains("\"resource_alert\""), "{line}");
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn test_resource_alert_downgrade_omitted() {
+        // Writing into a pre-v32 header file OMITS the alert line (the
+        // established downgrade discipline) while a v1 kind still passes
+        // through: a bounded observability loss, never a foreign line an
+        // older reader would reject.
+        let alert = v11_event(
+            1,
+            EventKind::ResourceAlert {
+                alert: RESOURCE_ALERT_MEMORY_GROWTH.to_owned(),
+                cpu_milli_pct: None,
+                rss_bytes: Some(512 * 1024 * 1024),
+                duration_ms: 60_000,
+                hot_thread: None,
+            },
+            None,
+        );
+        let steer = v11_event(
+            2,
+            EventKind::Steer {
+                instruction: "keep going".to_owned(),
+            },
+            None,
+        );
+        let downgraded = consolidate_deltas_for_version(&[alert, steer], 31);
+        assert_eq!(downgraded.len(), 1, "the v32-only kind is omitted");
+        assert_eq!(downgraded[0].kind.type_name(), "steer");
     }
 }

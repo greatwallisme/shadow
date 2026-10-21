@@ -24,11 +24,11 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 
 - 实现史：M1（001-011）→ M4（029-034）四里程碑 + 111 修复合约（035-145）+ 146-233 修复批全部实现闭环（git log 与 `doc/dev-plan.md` §实现进度为台账）。
 - **合约库形态（2026-10-09 批 5 收口，e197854→79f179f）**：232 份 task 合约 + 34 份能力基线已全部 archive
-  （`.agent-spec/archive/specs/`），活跃集 = `project.spec.md` + `specs/capabilities/` 27 份 capability
-  （712 Rule / 3291 场景 100% 归组）；KLL 需求库 57 条 REQ（父分组+子单挂分层）全部 accepted。
+  （`.agent-spec/archive/specs/`），活跃集 = `project.spec.md` + `specs/capabilities/` 29 份 capability
+  （777 Rule / 3586 场景 100% 归组，2026-10-21 audit 实测）；KLL 需求库 117 份 REQ 记录（父分组+子单挂分层）全部 accepted。
 - 门禁四线全绿且已自动化（M5）：capabilities lint / lint-knowledge --gate / requirements graph --gate /
   plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
-- 28 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 29 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
   验证再提交（跨 crate 一律 `--code .`）；提交前全量门禁（cargo test/clippy/lifecycle）由提交者
   自行先行跑过，pre-commit 只做秒级静态网（2026-10-09 缩面测试退役，见 spec-gate.sh 头注）。
@@ -52,7 +52,7 @@ musl 静态分发接线（`.cargo/config.toml`）：两 target 的 linker 与 `C
 
 agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`；M5 起已自动化：`.githooks/pre-commit` 提交即跑 `scripts/spec-gate.sh --staged`（四 gate+结构守卫的秒级静态网；变更驱动缩面测试已于 2026-10-09 退役），CI 见 `.github/workflows/spec.yml`）：
 ```bash
-agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 27 份 capability（活跃集=project.spec.md+27 capability，232 task 合约已 archive）
+agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 29 份 capability（活跃集=project.spec.md+29 capability，232 task 合约已 archive）
 agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md   # 改动 capability 对应代码后必跑（跨 crate 一律 --code .）
 scripts/spec-gate.sh --full                                   # 本地全量门禁（四 gate+audit+结构守卫）
 ```
@@ -69,7 +69,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 - 新特性面 = 先按 EARS 落 REQ（跨 crate 特性走「父分组+子单挂」分层，见 knowledge/requirements/req-shadow-002.md 先例）→ capability 增 Rule（场景块式）→ lint/plan/graph 三 gate 对账 → lifecycle --code . → 提交（pre-commit 自动复验）。
 - task 合约层已退役：不再走建约/promote/archive 轮转；specs/ 顶层由结构守卫锁死=1。
 
-# Workspace 架构（28 crate，依赖方向自下而上）
+# Workspace 架构（29 crate，依赖方向自下而上）
 
 ```
 基础层（无内部依赖或最少依赖）
@@ -79,6 +79,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
   shadow-flags      特性开关：build-time cfg + runtime FlagState（024）
   shadow-hooks      23 HookEvent × 4 HookCommand 生命周期钩子（013；229/230/232 扩表）
   shadow-vault      口令保护加密凭据库：Argon2id + AES-256-GCM 整文件单一密文域 + scope AAD 绑定（040）
+  shadow-diag       运行时观测：进程采样+每线程归因 / 自旋·内存增长·loop lag 检测 / incident bundle / metrics JSONL / panic hook（REQ-SHADOW-047）
 
 领域层
   shadow-core       agent 主循环 + 上下文/缓存纪律 + 工具四层编排（002/005/006）；
@@ -118,8 +119,8 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 | `doc/hld.md` | HLD 决策定案：crate 划分（共享 crate+子模块）、会话 JSONL schema、shadow.toml、Lua stdlib 14 模块、零构建 Vanilla JS Web UI、基准 M3、provider 可靠性常数 |
 | `doc/dev-plan.md` | 里程碑 × 评审修复轮次 × 实现进度台账（实现推进的依据；批 5 起 capability 时代口径） |
 | `doc/contract-audit.md` | 全量合约审计（P0/P1/P2/P3 缺口与修复过程） |
-| `specs/capabilities/*.spec.md` | 27 份能力基线（长寿命行为真相库，Rule+块式场景+测试选择器）；232 份 task 合约已 archive 至 `.agent-spec/archive/specs/`；`doc/spec-capability-map.md` 为归属地图 |
-| `knowledge/requirements/req-*.md` | KLL 需求记录（EARS/29148，57 条：跨 crate 特性=父分组+子单挂），capability 用 `satisfies:` 反向追溯 |
+| `specs/capabilities/*.spec.md` | 29 份能力基线（长寿命行为真相库，Rule+块式场景+测试选择器）；232 份 task 合约已 archive 至 `.agent-spec/archive/specs/`；`doc/spec-capability-map.md` 为归属地图 |
+| `knowledge/requirements/req-*.md` | KLL 需求记录（EARS/29148，117 份：跨 crate 特性=父分组+子单挂），capability 用 `satisfies:` 反向追溯 |
 
 # agent-spec 工作流（核心工具链）
 

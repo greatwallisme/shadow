@@ -235,6 +235,14 @@ pub async fn run(
         Ok(config) => Some(config),
         Err(e) => return crate::run::fail(false, &e, 2),
     };
+    // REQ-SHADOW-047-CLI: rpc never persists a session file (contract 193),
+    // so alerts land in the log + metrics + incident faces only; stdout and
+    // stderr stay protocol-clean (no echo).
+    let diag_inputs = match crate::diag::DiagInputs::resolve(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => return crate::run::fail(false, &e, 2),
+    };
+    let _diag = crate::diag::assemble_headless(&diag_inputs, None, false);
     let debug_pair = crate::debug_assembly_pair(debug);
     let provider = match crate::run::build_provider_for_profile(
         None,

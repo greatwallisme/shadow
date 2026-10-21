@@ -8,6 +8,7 @@ members = [
     "crates/shadow-config",
     "crates/shadow-contract",
     "crates/shadow-core",
+    "crates/shadow-diag",
     "crates/shadow-execpolicy",
     "crates/shadow-flags",
     "crates/shadow-frontmatter",
@@ -76,6 +77,8 @@ ignore = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "std"] }
+tracing-appender = "0.2"
 chrono = { version = "0.4.44", features = ["serde"] }
 uuid = { version = "1.24.0", features = ["v7", "serde"] }
 indexmap = "2.14.0"
@@ -119,6 +122,7 @@ windows-sys = { version = "0.59.0", features = [
     "Wdk_System_SystemServices",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
     "Win32_Foundation",
     "Win32_System_Console",
 ] }

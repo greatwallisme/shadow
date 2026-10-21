@@ -728,11 +728,14 @@ fn test_doctor_reports_contract_status() {
     // has grown (v6 added `agent_mut` on 2026-10-19) and a hardcoded literal
     // makes every additive registration edit this test instead of guarding
     // the report.
-    let sdk_version =
-        shadow_contract::shipped_changelog().latest_version(shadow_contract::Surface::Sdk);
+    let changelog = shadow_contract::shipped_changelog();
+    let sdk_version = changelog.latest_version(shadow_contract::Surface::Sdk);
+    // The cli version reads from the ledger too (REQ-SHADOW-047 `stats` made
+    // the old `v10` literal stale — the same drift the sdk note describes).
+    let cli_version = changelog.latest_version(shadow_contract::Surface::Cli);
     assert!(
         stdout.contains(&format!(
-            "contract: cli v10, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
+            "contract: cli v{cli_version}, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -2461,4 +2464,174 @@ fn test_vault_cli_noninteractive_passwd_rotation() {
         "the store survives the refused rotation: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+// --- REQ-SHADOW-047-CLI: runtime diagnostics faces ---
+
+/// The rolled log files under the sandboxed diagnostics home.
+fn diag_log_text(dir: &Path) -> String {
+    let logs = dir.join(".shadow").join("diagnostics").join("logs");
+    let mut text = String::new();
+    if let Ok(entries) = std::fs::read_dir(&logs) {
+        for entry in entries.flatten() {
+            text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+        }
+    }
+    text
+}
+
+#[test]
+fn test_log_file_created_with_shadow_log() {
+    // SHADOW_LOG=debug arms the subscriber: a rolled file appears under the
+    // diagnostics home carrying debug-level lines. The fixture run drives a
+    // real assembly, so the core/provider facades actually emit.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .env("SHADOW_LOG", "debug")
+        .output()
+        .expect("shadow runs");
+    assert!(output.status.success(), "run succeeds: {output:?}");
+    let logs = dir.join(".shadow").join("diagnostics").join("logs");
+    let files: Vec<_> = std::fs::read_dir(&logs)
+        .expect("logs dir exists")
+        .flatten()
+        .collect();
+    assert!(!files.is_empty(), "a rolled log file exists");
+    // stdout stays the JSON report only: SHADOW_LOG's stderr face never
+    // pollutes stdout.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout is exactly the json report");
+    assert_eq!(report["ok"], true);
+}
+
+#[test]
+fn test_log_level_default_drops_debug_lines() {
+    // Without SHADOW_LOG the configured default (`warn`) governs the file
+    // sink: no DEBUG/INFO line may land.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow runs");
+    assert!(output.status.success(), "run succeeds: {output:?}");
+    let text = diag_log_text(&dir);
+    assert!(!text.contains(" DEBUG "), "no debug lines at warn: {text}");
+    assert!(!text.contains(" INFO "), "no info lines at warn: {text}");
+}
+
+#[test]
+fn test_stats_renders_summary() {
+    let (dir, _guard) = temp_root();
+    let metrics = dir.join(".shadow").join("diagnostics").join("metrics");
+    std::fs::create_dir_all(&metrics).expect("metrics dir");
+    let header = serde_json::json!({
+        "format": "shadow-metrics-log", "version": 1, "session_id": "s-1",
+        "pid": 7, "started_at": "2026-10-21T00:00:00Z",
+        "shadow_version": "0.1.0", "platform": "linux-x86_64"
+    });
+    let mut body = format!("{header}\n");
+    for (second, rss, cpu) in [(0, 40, 2_000), (5, 44, 98_000), (10, 48, 3_000)] {
+        body.push_str(
+            &serde_json::json!({
+                "ts": format!("2026-10-21T00:00:{second:02}Z"),
+                "rss_bytes": rss * 1_048_576_u64, "vms_bytes": 0,
+                "cpu_milli_pct": cpu, "threads": 9,
+                "hot_threads": [{"name": "tokio-runtime-w", "cpu_milli_pct": cpu}]
+            })
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    std::fs::write(metrics.join("s-1.jsonl"), body).expect("metrics file");
+    let output = sandboxed_shadow(&dir, &["stats"])
+        .output()
+        .expect("stats runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("3 samples"), "{stdout}");
+    assert!(stdout.contains("max 48MiB"), "{stdout}");
+    assert!(stdout.contains("max 98.0%"), "{stdout}");
+    assert!(
+        stdout.contains("tokio-runtime-w"),
+        "hottest thread named: {stdout}"
+    );
+    // --session filters to the bound session; a foreign id yields nothing.
+    let filtered = sandboxed_shadow(&dir, &["stats", "--session", "other"])
+        .output()
+        .expect("stats runs");
+    assert!(!String::from_utf8_lossy(&filtered.stdout).contains("3 samples"));
+}
+
+#[test]
+fn test_stats_empty_state() {
+    let (dir, _guard) = temp_root();
+    let output = sandboxed_shadow(&dir, &["stats"])
+        .output()
+        .expect("stats runs");
+    assert!(output.status.success(), "empty state exits 0: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("no metrics"),
+        "readable empty state: {stdout}"
+    );
+}
+
+#[test]
+fn test_doctor_lists_incidents() {
+    let (dir, _guard) = temp_root();
+    let incidents = dir.join(".shadow").join("diagnostics").join("incidents");
+    std::fs::create_dir_all(incidents.join("20261021T010203-spin_suspected-42"))
+        .expect("bundle dir");
+    let output = sandboxed_shadow(&dir, &["doctor"])
+        .output()
+        .expect("doctor runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("incidents: 1"), "{stdout}");
+    assert!(stdout.contains("spin_suspected"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sigusr2_triggers_incident_unix() {
+    // A live rpc process (idle on stdin) receives SIGUSR2 after its first
+    // samples: a `manual` bundle must appear. The sample interval is pinned
+    // low through config so the ring is populated within the test budget.
+    let (dir, _guard) = temp_root_with_config("[diagnostics]\nsample_interval_ms = 100\n");
+    let mut child = sandboxed_shadow(&dir, &["rpc"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("rpc spawns");
+    let incidents = dir.join(".shadow").join("diagnostics").join("incidents");
+    let manual_bundle = || {
+        std::fs::read_dir(&incidents).ok().and_then(|entries| {
+            entries
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().contains("-manual-"))
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut found = None;
+    // Re-signal until the bundle lands: the handler installs during
+    // assembly and the ring needs ≥1 sample, both after spawn returns.
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        // SAFETY: kill(2) on our own child's pid with a valid signal number.
+        unsafe { libc::kill(pid, libc::SIGUSR2) };
+        if let Some(entry) = manual_bundle() {
+            found = Some(entry.path());
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let bundle = found.expect("a manual incident bundle appeared");
+    assert!(bundle.join("meta.json").exists(), "meta present");
+    assert!(bundle.join("samples.jsonl").exists(), "samples present");
 }

@@ -49,6 +49,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         refresh: tokio::sync::broadcast::channel(16).0,
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
+        metrics: None,
     }
 }
 
@@ -383,6 +384,15 @@ impl Fixture {
     /// runner (the fixture must outlive the returned server task; keep it
     /// in a binding for the test's duration).
     async fn spawn(self: &Arc<Self>, token: &str) -> SocketAddr {
+        self.spawn_with_metrics(token, None).await
+    }
+
+    /// The spawn face with a `/metrics` source bound (REQ-SHADOW-047-SERVE).
+    async fn spawn_with_metrics(
+        self: &Arc<Self>,
+        token: &str,
+        metrics: Option<shadow_server::MetricsSource>,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral");
@@ -414,6 +424,7 @@ impl Fixture {
             refresh: tokio::sync::broadcast::channel(16).0,
             current_submitter: Arc::new(AtomicU64::new(0)),
             next_connection: Arc::new(AtomicU64::new(0)),
+            metrics,
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -550,6 +561,97 @@ async fn test_serve_listens_on_addr() {
         .send()
         .await
         .expect("health check");
+    assert_eq!(health.status(), StatusCode::OK);
+}
+
+// --- REQ-SHADOW-047-SERVE: the /metrics endpoint ---
+
+/// A metrics source returning a fixed snapshot shaped like the CLI
+/// assembly's (the real binding reads the process sampler).
+fn fixed_metrics() -> shadow_server::MetricsSource {
+    shadow_server::MetricsSource(Arc::new(|| {
+        serde_json::json!({
+            "enabled": true,
+            "uptime_secs": 42,
+            "rss_bytes": 50_331_648_u64,
+            "cpu_milli_pct": 3_100,
+            "alert_count": 1,
+        })
+    }))
+}
+
+#[tokio::test]
+async fn test_metrics_requires_token() {
+    // The snapshot carries session runtime data: no token (and a wrong
+    // token) are refused with 401, the same gate as /ws.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn_with_metrics("m", Some(fixed_metrics())).await;
+    let bare = http()
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics answered");
+    assert_eq!(bare.status(), StatusCode::UNAUTHORIZED);
+    let wrong = http()
+        .get(format!("http://{addr}/metrics?token=nope"))
+        .send()
+        .await
+        .expect("metrics answered");
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_metrics_snapshot_shape() {
+    // A valid token yields 200 and the bound source's JSON verbatim.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn_with_metrics("m", Some(fixed_metrics())).await;
+    let response = http()
+        .get(format!("http://{addr}/metrics?token=m"))
+        .send()
+        .await
+        .expect("metrics answered");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.expect("json body");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["rss_bytes"], 50_331_648_u64);
+    assert_eq!(body["cpu_milli_pct"], 3_100);
+    assert_eq!(body["uptime_secs"], 42);
+    assert_eq!(body["alert_count"], 1);
+}
+
+#[tokio::test]
+async fn test_metrics_endpoint_in_contract() {
+    // The endpoint is registered at token-level auth (a 401 rather than a
+    // 404 proves the route exists AND sits behind the gate), and a
+    // diagnostics-off process answers the documented disabled body instead
+    // of erroring.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("m").await;
+    let gated = http()
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics answered");
+    assert_eq!(
+        gated.status(),
+        StatusCode::UNAUTHORIZED,
+        "route exists, token-gated"
+    );
+    let off: serde_json::Value = http()
+        .get(format!("http://{addr}/metrics?token=m"))
+        .send()
+        .await
+        .expect("metrics answered")
+        .json()
+        .await
+        .expect("json body");
+    assert_eq!(off, serde_json::json!({ "enabled": false }));
+    // The unauthenticated faces stay unauthenticated (no gate creep).
+    let health = http()
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .expect("health answered");
     assert_eq!(health.status(), StatusCode::OK);
 }
 
@@ -2702,6 +2804,7 @@ async fn test_minimal_webui_shows_marker() {
         refresh: tokio::sync::broadcast::channel(16).0,
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
+        metrics: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

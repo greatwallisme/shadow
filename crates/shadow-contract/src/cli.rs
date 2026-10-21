@@ -45,13 +45,15 @@ pub struct CliContract {
 /// + the 2026-10-13 revision `audit --format` (HLD §2.4): the audit
 ///   export gains the `jsonl|csv` format selector — the csv arm is the
 ///   rollout summary, the jsonl arm the unchanged contract 165 record
-///   projection).
+///   projection
+/// + the REQ-SHADOW-047 revision `stats` (runtime observability): the
+///   metrics-log summary viewer with `--last` / `--session` filters).
 ///
 /// Two version counters ride this face and they count DIFFERENT things
-/// (review N-3, batch 4b): `snapshot_version` (12) versions THIS snapshot's
+/// (review N-3, batch 4b): `snapshot_version` (13) versions THIS snapshot's
 /// schema — it bumps whenever the captured flag/command set changes shape;
 /// `Surface::Cli` in the shipped changelog versions the user-facing surface
-/// (v10 = the 2026-10-13 `audit --format` revision). Neither derives from
+/// (v11 = the REQ-SHADOW-047 `stats` revision). Neither derives from
 /// the other; both are pinned by guards (the live-surface regression
 /// here, the changelog chain in `tests/contract.rs`).
 ///
@@ -61,7 +63,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 12,
+        snapshot_version: 13,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -110,6 +112,11 @@ pub fn cli_surface() -> CliContract {
             CliCommand {
                 name: "doctor".to_owned(),
                 flags: Vec::new(),
+            },
+            CliCommand {
+                // REQ-SHADOW-047: the metrics-log summary viewer.
+                name: "stats".to_owned(),
+                flags: vec!["--last".to_owned(), "--session".to_owned()],
             },
             CliCommand {
                 name: "gc".to_owned(),

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-server"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028]
+satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE]
 ---
 
 ## 意图
@@ -463,3 +463,32 @@ serve/WS/WebUI/审计的长寿命行为真相库（M2 手工迁移，由 001-034
   假设 审查 shadow-cli serve 装配源
   当 检查 queued_prompt_source 装配点
   那么 闭包携 QueuedPrompts 句柄 drain 注入并逐行喂 note_user_prompt（F-6/F-14 结构守卫）
+
+<!-- 来源: REQ-SHADOW-047-SERVE -->
+### Rule: metrics-endpoint — /metrics 端点
+
+场景: 无 token 拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_metrics_requires_token
+    层级: 集成
+  假设 serve 运行中
+  当 无 token 请求 GET /metrics
+  那么 返回 401
+
+场景: 有 token 返回快照（critical）
+  标签: critical
+  测试:
+    过滤: test_metrics_snapshot_shape
+    层级: 集成
+  假设 serve 运行中且采样器已产出样本
+  当 带合法 token 请求 GET /metrics
+  那么 返回 200 且 JSON 含最新 RSS/CPU/uptime/告警计数
+
+场景: 端点清单契约
+  测试:
+    过滤: test_metrics_endpoint_in_contract
+    层级: 单元
+  假设 serve 端点清单
+  当 契约检查运行
+  那么 /metrics 在册且鉴权级别为 token

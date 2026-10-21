@@ -96,6 +96,9 @@ struct AssembledServe {
     effort: Option<String>,
     cwd: std::path::PathBuf,
     session_end_runner: std::sync::Arc<shadow_hooks::HookRunner>,
+    /// REQ-SHADOW-047-CLI: the diagnostics settings resolved off the SAME
+    /// prechecked config the assembly loaded (no second config read).
+    diag_inputs: crate::diag::DiagInputs,
 }
 
 /// Runs the remote server until interrupted.
@@ -132,7 +135,11 @@ pub async fn run(
         effort: serve_effort,
         cwd: serve_cwd,
         session_end_runner,
+        diag_inputs,
     } = assembled;
+    // REQ-SHADOW-047-CLI: diagnostics bound to the serving session; the
+    // guard lives to the end of `run`.
+    let (_diag_guard, metrics) = crate::diag::assemble_serve(&diag_inputs, &serve_session_id);
     // Contract 174 revision (2026-09-25 review fix F-8): retention is a
     // PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs
     // for months must still retire expired companion stores (other
@@ -197,6 +204,7 @@ pub async fn run(
         refresh: tokio::sync::broadcast::channel(16).0,
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
+        metrics,
     };
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
@@ -396,6 +404,7 @@ async fn assemble_driver(
         Ok(config) => Some(config),
         Err(e) => return Err(e),
     };
+    let diag_inputs = crate::diag::DiagInputs::resolve(config.as_ref())?;
     let provider =
         crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
     let mut registry = if startup_profile.is_minimal() {
@@ -776,6 +785,7 @@ async fn assemble_driver(
         effort: crate::run::resolve_effort(config.as_ref())?.map(|level| level.as_str().to_owned()),
         cwd,
         session_end_runner,
+        diag_inputs,
     })
 }
 

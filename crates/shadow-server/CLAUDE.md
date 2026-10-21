@@ -8,8 +8,11 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 
 - `GET /`、`/app.js`、`/style.css` — 内嵌 Web UI（零构建 Vanilla JS，资产在 `shadow-webui`）
 - `GET /healthz` — 健康检查（无认证）
-- `GET /ws?token=...` — 认证双向事件流（`auth.rs` `TokenAuth`；`ws_auth_middleware` 前置于
+- `GET /ws?token=...` — 认证双向事件流（`auth.rs` `TokenAuth`；`token_auth_middleware` 前置于
   WS upgrade extractor，未认证拿不到升级）
+- `GET /metrics?token=...` — 进程资源快照（REQ-SHADOW-047-SERVE）：与 `/ws` 同一
+  `token_auth_middleware` 门；载荷由装配侧注入的 `MetricsSource` 闭包产出（server 不依赖
+  shadow-diag），仅数值与枚举词；诊断关闭时答 `{"enabled": false}`
 - 传输面只做一类自有决策：忙或驱动（`driver.rs` `ServeRunner` 单飞忙判定）；执行决策全在
   装配侧——`driver.rs` `ServeDriver` trait 之后的 `ServeHarness` 包装 CLI 装配好的
   `shadow_sdk::AgentHarness`（128 嵌入者先例），回合真实驱动（162）、逐事件流式推送、

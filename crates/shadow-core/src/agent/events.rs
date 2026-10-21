@@ -141,6 +141,11 @@ impl AgentLoop {
     /// `user_prompt_submit` face, which `submit_prompt` alone arms through
     /// the pending channel taken at the turn head.
     pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
+        // REQ-SHADOW-047: the process-global event heartbeat — the
+        // diagnostics detector's "hot AND stagnant" spin rule reads its
+        // delta. One relaxed fetch-add in the single anchor covers every
+        // mode with zero per-mode wiring.
+        shadow_diag::bump_event_heartbeat();
         // The live-bus face renders the image SUMMARY (contract 181
         // revision: base64 never reaches the subscribers — TUI timeline, SDK
         // stream, serve WS — the session JSONL is the single on-disk image

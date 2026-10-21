@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI]
 ---
 
 ## 意图
@@ -2661,3 +2661,39 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 事件流先后到达 blocking 与非 blocking 两条 HookRewake 事件
   当 渲染活动行
   Then 两行均含 hook 名与 outcome、blocking 行带唤起标注且几何不遮输入栏
+
+<!-- 来源: REQ-SHADOW-047-TUI -->
+### Rule: resource-readout — 资源读数
+
+场景: footer 资源读数渲染（critical）
+  标签: critical
+  测试:
+    过滤: test_footer_resource_readout
+    层级: 单元
+  假设 UiStats 注入 rss_bytes 与 cpu_milli_pct
+  当 渲染 footer
+  那么 出现 RSS/CPU 段
+
+场景: 默认关闭不重排
+  测试:
+    过滤: test_footer_resource_gate_off_by_default
+    层级: 单元
+  假设 tui_footer 为默认值且采样数据已就绪
+  当 渲染 footer
+  那么 无资源段且版面与 047 前逐字节一致
+
+场景: 数据缺失降级
+  测试:
+    过滤: test_footer_resource_absent_degrades
+    层级: 单元
+  假设 UiStats 资源字段为 None
+  当 渲染 footer
+  那么 无资源段且布局不破
+
+场景: /status 面板资源段
+  测试:
+    过滤: test_status_panel_resource_section
+    层级: 单元
+  假设 资源摘要文本注入状态面板
+  当 渲染
+  那么 面板含 RSS/CPU/loop lag/告警行

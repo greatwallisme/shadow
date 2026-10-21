@@ -11,6 +11,7 @@
 mod add_dir;
 mod cd;
 mod completion;
+pub mod diag;
 pub mod editing;
 pub mod history;
 pub mod interactive;
@@ -360,6 +361,18 @@ pub enum Command {
     },
     /// Run environment / configuration health checks.
     Doctor,
+    /// Print resource-usage summaries from the diagnostics metrics logs
+    /// (REQ-SHADOW-047: `~/.shadow/diagnostics/metrics/`).
+    Stats {
+        /// Show only the N most recent metrics files.
+        #[arg(long)]
+        last: Option<usize>,
+        /// Restrict to one session id. The clap id is distinct from the
+        /// field name: `session` is the id the live-surface guard reserves
+        /// for the inherited top-level session-flag group.
+        #[arg(long = "session", id = "stats_session")]
+        session: Option<String>,
+    },
     /// Sweep the current project's expired sessions and orphaned
     /// checkpoint blobs (contract 193 cleanup, 2026-10-03).
     Gc {
@@ -794,6 +807,12 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 return code;
             }
             doctor_cmd()
+        }
+        Some(Command::Stats { last, session }) => {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "stats", NO_FLAGS) {
+                return code;
+            }
+            diag::stats_cmd(last, session.as_deref())
         }
         Some(Command::Gc { dry_run }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "gc", NO_FLAGS) {
@@ -1352,6 +1371,22 @@ enabled = false
 # enabled = false                  # 用量遥测
 # crash_reports = false            # 崩溃报告
 
+# ---- 运行时诊断（REQ-SHADOW-047：采样/检测/incident，全部本地文件，零外发）----
+# 产物落在 ~/.shadow/diagnostics/{logs,metrics,incidents}；shadow stats 读 metrics，
+# SIGUSR2 手动抓 incident，panic 自动落 crash bundle。
+# [diagnostics]
+# enabled = true                 # 总开关
+# sample_interval_ms = 1000      # 采样间隔
+# log_level = "warn"             # 滚动文件日志级别：off/error/warn/info/debug/trace
+# log_to_stderr = false          # 开发面：同时写 stderr（interactive 永不占屏）
+# tui_footer = false             # TUI footer 显示 RSS/CPU（窄屏会多占一行，/status 随时可看）
+# stall_cpu_milli_pct = 50000    # 自旋判定：单核占用阈值（千分比，50000=半核）
+# stall_secs = 10                # 自旋判定：持续秒数
+# rss_growth_mb_per_min = 50     # 内存增长告警斜率
+# loop_lag_ms = 500              # 事件循环卡顿告警阈值
+# incidents_keep = 20            # incident 保留数
+# metrics_keep_days = 7          # metrics 文件保留天数
+
 # ---- 跨会话记忆（十三键默认全部生效，注释形态即默认值）----
 # 记忆是纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型 read 消费；
 # 回合结束自动 fork 一个受限子代理（只许读项目与只读检索、只许写记忆目录）
@@ -1774,6 +1809,11 @@ fn doctor_cmd() -> ExitCode {
             "upstream baseline: {} pinned `{}` -> {}",
             entry.provider, entry.pinned, entry.owner
         ));
+    }
+    // REQ-SHADOW-047-CLI: the runtime diagnostics face — the incident
+    // bundles left by detector fires / SIGUSR2 / panics, newest first.
+    for line in diag::doctor_diagnostics_lines() {
+        out(line);
     }
     if ok {
         ExitCode::SUCCESS

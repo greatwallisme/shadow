@@ -6137,7 +6137,13 @@ mod tests {
         // `ResponseStreamFailed`): a mid-stream drop is transient and the
         // SAME request re-sends once the backoff elapses.
         let (cwd, _guard) = temp_cwd();
-        let net_error = reqwest::Client::new()
+        // `no_proxy`: an ambient `http_proxy` would route the loopback
+        // request through the proxy, which ANSWERS (502) instead of failing
+        // the connect — the test needs a genuine transport error.
+        let net_error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client builds")
             .post("http://127.0.0.1:1")
             .send()
             .await
@@ -14104,7 +14110,7 @@ mod tests {
         // workspace_dirs_changed kind at v28 / contract 232, and the
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 31);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 32);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -14278,7 +14284,7 @@ mod tests {
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 31);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 32);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

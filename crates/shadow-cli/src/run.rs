@@ -4499,6 +4499,12 @@ pub async fn run(
         Ok(config) => Some(config),
         Err(e) => return fail(json, &e, 2),
     };
+    // REQ-SHADOW-047-CLI: diagnostics settings ride the SAME prechecked
+    // config — a bad [diagnostics] key fails loudly before any assembly.
+    let diag_inputs = match crate::diag::DiagInputs::resolve(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => return fail(json, &e, 2),
+    };
     // The resume TARGET resolves at the top (the 184 F5 fail-fast
     // discipline): `--continue` resolves its latest session before any
     // provider or assembly work, with the same message and exit code the
@@ -4899,6 +4905,14 @@ pub async fn run(
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(2);
     }
+    // REQ-SHADOW-047-CLI: the diagnostics assembly binds the resolved
+    // session (alerts persist into its JSONL); the guard lives to the end
+    // of `run` — its Drop stops the sampler task.
+    let _diag = crate::diag::assemble_headless(
+        &diag_inputs,
+        session_id.clone().map(|sid| (store.clone(), sid)),
+        true,
+    );
     // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
     // and lifecycle sink ride the session identity resolved above (the
     // non-interactive gate keeps both arms off unless

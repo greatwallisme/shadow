@@ -1,0 +1,384 @@
+//! shadow-diag — runtime observability core (REQ-SHADOW-047).
+//!
+//! The single home of the process self-observation machinery:
+//!
+//! - [`sampler`] — periodic process resource sampling (RSS / CPU / threads /
+//!   fds), Linux reading `/proc` in full (including per-thread attribution),
+//!   macOS / Windows on a minimal process-level face with `Option` degrade.
+//! - [`detect`] — threshold rules over the sample window: `spin_suspected`
+//!   (single core hot AND the event stream stagnant), `memory_growth`,
+//!   `loop_lag`.
+//! - [`incident`] — the incident bundle writer: one directory per trigger
+//!   under `<HOME>/.shadow/diagnostics/incidents/`, bundling the sample ring
+//!   tail, the per-thread table, the log ring and a redacted meta record.
+//! - [`metrics`] — the metrics JSONL appender (schema single-sourced in
+//!   `shadow-protocol::metrics_log`): throttled writes, alert windows flush
+//!   every sample, bounded rotation.
+//! - [`panic_hook`] — a panic hook that writes a crash bundle (address-level
+//!   backtrace; release binaries are `strip = "symbols"` by decision, so
+//!   symbolization is an offline step) and then chains to the previous hook.
+//! - [`logring`] — a tracing `Layer` keeping the last N formatted log lines
+//!   in memory for incident bundles.
+//!
+//! Boundary: everything stays local files (zero telemetry); the crate never
+//! emits session events itself — the host (shadow-cli) maps
+//! [`AlertRecord`]s onto `EventKind::ResourceAlert`.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use shadow_protocol::metrics_log::MetricsSampleRecord;
+
+pub mod detect;
+pub mod incident;
+pub mod logring;
+pub mod metrics;
+pub mod panic_hook;
+pub mod ring;
+pub mod sampler;
+
+pub use detect::Detector;
+pub use incident::IncidentWriter;
+pub use logring::LogRing;
+
+/// The default log-ring capacity (lines) when the caller does not supply its
+/// own ring — the host creates one to share between the tracing layer and
+/// the diagnostics assembly.
+pub const DEFAULT_LOG_RING_CAP: usize = 2048;
+pub use metrics::MetricsWriter;
+pub use sampler::Sampler;
+
+/// The diagnostics home root: `<HOME>/.shadow/diagnostics`. `None` when the
+/// platform home is unresolvable — every face degrades to disabled then.
+#[must_use]
+pub fn diagnostics_home() -> Option<PathBuf> {
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("diagnostics"))
+}
+
+/// One detector fire (REQ-SHADOW-047): the payload the host maps onto
+/// `EventKind::ResourceAlert` and the incident bundle's trigger record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertRecord {
+    /// The alert kind — one of `shadow_protocol::event::RESOURCE_ALERT_*`.
+    pub alert: &'static str,
+    /// Single-core CPU reading at fire time (milli-percent), when relevant.
+    pub cpu_milli_pct: Option<u32>,
+    /// RSS at fire time, when relevant.
+    pub rss_bytes: Option<u64>,
+    /// How long the condition held before firing.
+    pub duration_ms: u64,
+    /// The hottest thread's name on a spin alert.
+    pub hot_thread: Option<String>,
+    /// Fire time.
+    pub at: DateTime<Utc>,
+}
+
+/// Diagnostics configuration (the `[diagnostics]` config section's runtime
+/// shape; shadow-config owns the TOML face and the defaults documented on
+/// each field).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagConfig {
+    /// Master switch: when false, [`spawn`] returns `None` and no sampler
+    /// task, metrics file or detector runs.
+    pub enabled: bool,
+    /// Sample cadence (default 1s).
+    pub sample_interval: Duration,
+    /// Single-core CPU threshold for a spin suspicion, milli-percent
+    /// (default 50_000 = half a core).
+    pub stall_cpu_milli_pct: u32,
+    /// How long the hot-and-stagnant condition must hold (default 10s).
+    pub stall_secs: u64,
+    /// RSS growth slope alerting threshold in MiB per minute (default 50).
+    pub rss_growth_mb_per_min: u64,
+    /// Event-loop wake lag alert threshold in milliseconds (default 500).
+    pub loop_lag_ms: u64,
+    /// Incident directories kept (default 20, oldest pruned first).
+    pub incidents_keep: usize,
+    /// Metrics files retention in days (default 7).
+    pub metrics_keep_days: u64,
+    /// Sample ring capacity (default 1800 = 30 minutes at 1s cadence; a full
+    /// ring costs ~0.5MB — the detector needs only max(stall_secs, 60)s and
+    /// a bundle carries the tail, so an hour bought nothing for 2x memory).
+    pub ring_samples: usize,
+    /// Log ring capacity in lines (default 2048).
+    pub ring_logs: usize,
+    /// The diagnostics home root (tests point it at a tempdir).
+    pub home: PathBuf,
+}
+
+impl DiagConfig {
+    /// Builds the runtime shape from plain parts so shadow-config does not
+    /// depend on shadow-diag (dependency direction: cli maps the parsed
+    /// config into this struct).
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per config key keeps the mapping explicit at the single call site"
+    )]
+    pub fn new(
+        enabled: bool,
+        sample_interval_ms: u64,
+        stall_cpu_milli_pct: u32,
+        stall_secs: u64,
+        rss_growth_mb_per_min: u64,
+        loop_lag_ms: u64,
+        incidents_keep: usize,
+        metrics_keep_days: u64,
+        home: PathBuf,
+    ) -> Self {
+        Self {
+            enabled,
+            sample_interval: Duration::from_millis(sample_interval_ms.max(100)),
+            stall_cpu_milli_pct,
+            stall_secs,
+            rss_growth_mb_per_min,
+            loop_lag_ms,
+            incidents_keep,
+            metrics_keep_days,
+            ring_samples: 1800,
+            ring_logs: 2048,
+            home,
+        }
+    }
+}
+
+/// The cloneable diagnostics face every consumer holds: latest sample
+/// snapshot (TUI footer, `/metrics`), the alert ledger, the heartbeat counter
+/// the host bumps on event progress, and the log ring. Cheap to clone (Arc
+/// fields); the [`DiagHandle`] owns the sampler task's lifecycle.
+#[derive(Debug, Clone)]
+pub struct DiagShare {
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl DiagShare {
+    /// The latest sample, when the sampler has produced one.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<MetricsSampleRecord> {
+        self.shared.snapshot.read().ok()?.clone()
+    }
+
+    /// The alert ledger (oldest first, capped).
+    #[must_use]
+    pub fn alerts(&self) -> Vec<AlertRecord> {
+        self.shared
+            .alerts
+            .read()
+            .map(|alerts| alerts.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Current sample-ring depth (the `/metrics` face's buffer gauge).
+    #[must_use]
+    pub fn ring_depth(&self) -> usize {
+        self.shared.ring.lock().map_or(0, |ring| ring.len())
+    }
+
+    /// Number of alerts fired so far (the `/metrics` face's counter).
+    #[must_use]
+    pub fn alert_count(&self) -> usize {
+        self.shared.alerts.read().map_or(0, |alerts| alerts.len())
+    }
+
+    /// The in-memory log ring feeding incident bundles.
+    #[must_use]
+    pub fn log_ring(&self) -> LogRing {
+        self.shared.log_ring.clone()
+    }
+
+    /// Process uptime of this diagnostics assembly.
+    #[must_use]
+    pub fn uptime(&self) -> Duration {
+        self.shared.started.elapsed()
+    }
+
+    /// Binds the effective-config snapshot the incident meta records
+    /// (REQ-SHADOW-047-PROTOCOL). The value is redacted HERE through the
+    /// protocol single source ([`shadow_protocol::redact::redact_sensitive_leaves`])
+    /// on top of whatever the caller already masked, so no caller can land a
+    /// raw credential in a bundle by passing an unredacted tree.
+    pub fn set_config_snapshot(&self, snapshot: &serde_json::Value) {
+        let redacted = shadow_protocol::redact::redact_sensitive_leaves(snapshot);
+        if let Ok(mut slot) = self.shared.config_snapshot.write() {
+            *slot = Some(redacted.to_string());
+        }
+    }
+
+    /// Writes an incident bundle on demand (the SIGUSR2 face's `manual`
+    /// reason), returning the bundle directory.
+    pub fn manual_incident(&self, reason: &str) -> std::io::Result<Option<PathBuf>> {
+        incident::write_bundle(&self.shared, reason, None)
+    }
+}
+
+/// The owning handle: dropping it stops the sampler task. Read/act faces
+/// ride [`DiagHandle::share`].
+#[derive(Debug)]
+pub struct DiagHandle {
+    share: DiagShare,
+    probe: Option<tokio::task::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DiagHandle {
+    /// The cloneable consumer face.
+    #[must_use]
+    pub fn share(&self) -> DiagShare {
+        self.share.clone()
+    }
+
+    /// The cloneable consumer face by reference.
+    #[must_use]
+    pub fn as_share(&self) -> &DiagShare {
+        &self.share
+    }
+}
+
+impl std::ops::Deref for DiagHandle {
+    type Target = DiagShare;
+
+    fn deref(&self) -> &DiagShare {
+        &self.share
+    }
+}
+
+impl Drop for DiagHandle {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            probe.abort();
+        }
+        // Signal, wake and join: the thread checks `stop` right after its
+        // park returns, so the join is bounded by one sample's work.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The shared state the sampler task and the public handle both touch.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    pub(crate) config: DiagConfig,
+    pub(crate) session_id: Option<String>,
+    pub(crate) started: Instant,
+    pub(crate) started_wall: DateTime<Utc>,
+    pub(crate) snapshot: RwLock<Option<MetricsSampleRecord>>,
+    pub(crate) ring: Mutex<ring::SampleRing>,
+    pub(crate) alerts: RwLock<Vec<AlertRecord>>,
+    pub(crate) log_ring: LogRing,
+    pub(crate) metrics: Mutex<Option<MetricsWriter>>,
+    pub(crate) incidents: IncidentWriter,
+    pub(crate) config_snapshot: RwLock<Option<String>>,
+    pub(crate) last_incident_at: Mutex<Option<(/* alert */ &'static str, Instant)>>,
+}
+
+/// Spawns the sampler + detector task and returns the handle, or `None` when
+/// diagnostics are disabled or the home root is unusable. Must be called from
+/// within a tokio runtime.
+///
+/// `on_alert` runs on the sampler task on every detector fire (after the
+/// incident bundle is written) — keep it cheap and non-blocking (the host
+/// typically forwards onto a channel).
+#[must_use]
+pub fn spawn(
+    config: DiagConfig,
+    session_id: Option<String>,
+    log_ring: Option<LogRing>,
+    on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
+) -> Option<DiagHandle> {
+    if !config.enabled {
+        return None;
+    }
+    std::fs::create_dir_all(config.home.join("metrics")).ok()?;
+    std::fs::create_dir_all(config.home.join("incidents")).ok()?;
+    let log_ring = log_ring.unwrap_or_else(|| LogRing::new(config.ring_logs));
+    let metrics = MetricsWriter::open(
+        &config.home.join("metrics"),
+        session_id.as_deref(),
+        config.metrics_keep_days,
+    )
+    .ok();
+    let shared = Arc::new(Shared {
+        incidents: IncidentWriter::new(config.home.join("incidents"), config.incidents_keep),
+        ring: Mutex::new(ring::SampleRing::new(config.ring_samples)),
+        snapshot: RwLock::new(None),
+        alerts: RwLock::new(Vec::new()),
+        log_ring,
+        metrics: Mutex::new(metrics),
+        config_snapshot: RwLock::new(None),
+        last_incident_at: Mutex::new(None),
+        started: Instant::now(),
+        started_wall: Utc::now(),
+        session_id,
+        config,
+    });
+    let lag_ms = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = sampler::spawn_lag_probe(shared.config.sample_interval, Arc::clone(&lag_ms));
+    let Ok(thread) =
+        sampler::spawn_sampler_thread(Arc::clone(&shared), lag_ms, Arc::clone(&stop), on_alert)
+    else {
+        probe.abort();
+        return None;
+    };
+    Some(DiagHandle {
+        share: DiagShare { shared },
+        probe: Some(probe),
+        thread: Some(thread),
+        stop,
+    })
+}
+
+/// Records one alert into the shared ledger (capped at 64) and drives the
+/// incident + callback path. Shared by the detector arm and tests.
+pub(crate) fn fire_alert(
+    shared: &Arc<Shared>,
+    alert: &AlertRecord,
+    on_alert: &(dyn Fn(&AlertRecord) + Send + Sync),
+) {
+    if let Ok(mut alerts) = shared.alerts.write() {
+        if alerts.len() >= 64 {
+            alerts.remove(0);
+        }
+        alerts.push(alert.clone());
+    }
+    // One incident per alert kind per minute: a sustained condition must not
+    // spam the disk, but a recurring one still leaves fresh bundles.
+    let should_bundle = shared.last_incident_at.lock().is_ok_and(|mut last| {
+        let due = match *last {
+            Some((kind, at)) if kind == alert.alert => at.elapsed() >= Duration::from_mins(1),
+            _ => true,
+        };
+        if due {
+            *last = Some((alert.alert, Instant::now()));
+        }
+        due
+    });
+    if should_bundle {
+        let _ = incident::write_bundle(shared, alert.alert, Some(alert));
+    }
+    on_alert(alert);
+}
+
+/// The process-global event heartbeat: shadow-core's emission anchor bumps
+/// it on every emitted event (the single `emit_event_unhooked` body), so the
+/// detector's "hot AND stagnant" rule reads real event-stream progress in
+/// EVERY mode (interactive / run / rpc / serve) with zero per-mode wiring.
+static EVENT_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Bumps the event heartbeat. Called from shadow-core's emission anchor;
+/// cheap (one relaxed fetch-add) and never on a decision path.
+pub fn bump_event_heartbeat() {
+    EVENT_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The heartbeat read helper: the sampler task snapshots and diffs it.
+pub(crate) fn heartbeat_value(_shared: &Shared) -> u64 {
+    EVENT_HEARTBEAT.load(Ordering::Relaxed)
+}

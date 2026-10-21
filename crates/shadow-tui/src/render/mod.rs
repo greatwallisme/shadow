@@ -1265,6 +1265,13 @@ pub struct UiStats {
     pub cache_hit: Option<u32>,
     /// Git branch short name, or the cwd short name outside a repo.
     pub branch: String,
+    /// REQ-SHADOW-047-TUI: the process RSS readout from the diagnostics
+    /// sampler, injected by the interactive loop's tick (never an event —
+    /// the contract-131 snapshot discipline). `None` renders no segment.
+    pub rss_bytes: Option<u64>,
+    /// REQ-SHADOW-047-TUI: the process CPU readout in milli-percent of one
+    /// core (100_000 = one fully busy core), same injection discipline.
+    pub cpu_milli_pct: Option<u32>,
     // The ↑↓ token flow is NOT carried here (178 revision 2026-09-23
     // review): it lives only in the model's TurnUsage accumulator, read
     // through [`Model::usage_flow`]. A second copy on the stats snapshot
@@ -2196,6 +2203,10 @@ pub struct Model {
     pub queued: shadow_core::tools::QueuedPrompts,
     /// Contextual stats (injected every tick by the loop).
     pub stats: UiStats,
+    /// REQ-SHADOW-047-TUI: whether the footer renders the resource readout
+    /// (`[diagnostics] tui_footer`, set once at startup). The readings stay
+    /// on `stats` either way — `/status` reads them on demand.
+    pub show_resource_footer: bool,
     /// Whether the `?` help overlay is open.
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
@@ -3315,6 +3326,7 @@ impl Model {
             prompt_caret: 0,
             queued: shadow_core::tools::QueuedPrompts::default(),
             stats: UiStats::default(),
+            show_resource_footer: false,
             help: false,
             exit_pending: false,
             approval: None,
@@ -4031,6 +4043,29 @@ impl Model {
                 // summary. The persisted CacheBreakAlert keeps its regular
                 // warn row (190); this face is live-only.
                 self.push_notice(Notice::debug_trace(format!("{category} {message}")));
+            }
+            // REQ-SHADOW-047: a resource alert renders as a warning-level
+            // timeline notice — the alert kind plus its readings, nothing
+            // else (the incident bundle carries the full forensics).
+            EventKind::ResourceAlert {
+                alert,
+                cpu_milli_pct,
+                rss_bytes,
+                duration_ms,
+                hot_thread,
+            } => {
+                use std::fmt::Write as _;
+                let mut line = format!("resource alert: {alert} ({duration_ms}ms)");
+                if let Some(cpu) = cpu_milli_pct {
+                    let _ = write!(line, ", cpu {:.1}%", f64::from(cpu) / 1_000.0);
+                }
+                if let Some(rss) = rss_bytes {
+                    let _ = write!(line, ", rss {:.0}MiB", rss as f64 / 1_048_576.0);
+                }
+                if let Some(thread) = hot_thread {
+                    let _ = write!(line, ", hot thread: {thread}");
+                }
+                self.push_notice(Notice::warn(line));
             }
         }
     }
@@ -7928,6 +7963,17 @@ impl Renderer {
                 Some(self.palette.ok),
             ));
         }
+        // REQ-SHADOW-047-TUI: the resource readout segment rides the same
+        // fixed-order stats face — only when the sampler feeds it (the
+        // None degrade keeps pre-diagnostics frames byte-identical).
+        if model.show_resource_footer {
+            if let Some(rss) = model.stats.rss_bytes {
+                segments.push((format!("rss {:.0}M", rss as f64 / 1_048_576.0), None));
+            }
+            if let Some(cpu) = model.stats.cpu_milli_pct {
+                segments.push((format!("cpu {:.1}%", f64::from(cpu) / 1_000.0), None));
+            }
+        }
         let (flow_in, flow_out) = model.usage_flow();
         segments.push((
             format!("↑{} ↓{}", fmt_tokens(flow_in), fmt_tokens(flow_out)),
@@ -8297,6 +8343,8 @@ mod tests {
             ctx_window: 100_000,
             cache_hit: Some(990),
             branch: "main".to_owned(),
+            rss_bytes: None,
+            cpu_milli_pct: None,
         };
         model.usage_in = 12_000;
         model.usage_out = 3_400;
@@ -14284,6 +14332,59 @@ mod tests {
     }
 
     #[test]
+    fn test_footer_resource_readout() {
+        // REQ-SHADOW-047-TUI: with the sampler feeding UiStats, the footer
+        // carries the rss/cpu segment in the fixed order (after `hit`).
+        let mut model = full_footer_model();
+        model.show_resource_footer = true;
+        model.stats.rss_bytes = Some(48 * 1024 * 1024);
+        model.stats.cpu_milli_pct = Some(3_100);
+        let rows = footer_rows(&mut model, 120);
+        let footer = rows.join("\n");
+        assert!(footer.contains("rss 48M"), "rss segment: {footer:?}");
+        assert!(footer.contains("cpu 3.1%"), "cpu segment: {footer:?}");
+        let hit = footer.find("hit 99.0%").expect("hit segment");
+        let rss = footer.find("rss 48M").expect("rss segment");
+        assert!(hit < rss, "resource segment follows hit: {footer:?}");
+    }
+
+    #[test]
+    fn test_footer_resource_gate_off_by_default() {
+        // The readout is opt-in: data present but the gate off renders the
+        // pre-047 footer byte-for-byte (no reflow when a sample lands).
+        let mut model = full_footer_model();
+        model.stats.rss_bytes = Some(48 * 1024 * 1024);
+        model.stats.cpu_milli_pct = Some(3_100);
+        let rows = footer_rows(&mut model, 120);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].contains("rss "), "{rows:?}");
+    }
+
+    #[test]
+    fn test_footer_resource_absent_degrades() {
+        // None degrade: gate on but no data — no segment, no placeholder,
+        // layout byte-identical to the pre-047 wide footer.
+        let mut model = full_footer_model();
+        model.show_resource_footer = true;
+        let rows = footer_rows(&mut model, 120);
+        let footer = rows.join("\n");
+        assert!(!footer.contains("rss "), "{footer:?}");
+        assert!(!footer.contains("cpu "), "{footer:?}");
+        assert_eq!(rows.len(), 1, "layout untouched: {rows:?}");
+    }
+
+    #[test]
+    fn test_status_panel_resource_section() {
+        // REQ-SHADOW-047-TUI: the /status panel renders the resource section
+        // lines the host composes into the status text.
+        let panel = super::StatusPanel::from_status_text(
+            "cache: steady 99.0%\nresources: rss 48M · cpu 3.1% · lag 2ms\nalerts: none",
+        );
+        let text = format!("{panel:?}");
+        assert!(text.contains("resources: rss 48M"), "{text}");
+    }
+
+    #[test]
     fn test_footer_narrow_wraps_all_segments_visible_212() {
         test_footer_narrow_wraps_all_segments_visible();
     }
@@ -14546,6 +14647,8 @@ mod tests {
             ctx_window: 100_000,
             cache_hit: Some(990),
             branch: "main".to_owned(),
+            rss_bytes: None,
+            cpu_milli_pct: None,
         };
         model.usage_in = 12_000;
         model.usage_out = 3_400;
@@ -15109,6 +15212,8 @@ mod tests {
             ctx_window: 100_000,
             cache_hit: Some(990),
             branch: "main".to_owned(),
+            rss_bytes: None,
+            cpu_milli_pct: None,
         };
         model.usage_in = 12_000;
         model.usage_out = 3_400;
@@ -15513,6 +15618,8 @@ mod tests {
             ctx_window: 100_000,
             cache_hit: Some(970),
             branch: "main".to_owned(),
+            rss_bytes: None,
+            cpu_milli_pct: None,
         };
         model.usage_in = 9_000;
         model.usage_out = 1_200;
