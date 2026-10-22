@@ -15,7 +15,7 @@ pub use ask::{
 };
 pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
 pub use park::{ParkResolve, ParkSlot};
-pub use queued_prompts::QueuedPrompts;
+pub use queued_prompts::{QueuedOrigin, QueuedPrompt, QueuedPrompts};
 pub use skillgate::{ActiveSkill, SharedSkillGate, SkillGateEntry, SkillGateState};
 
 use std::path::{Path, PathBuf};

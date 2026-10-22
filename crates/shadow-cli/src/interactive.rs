@@ -2828,6 +2828,28 @@ fn invalidate_history_recall(
     *history_entries_session = None;
 }
 
+/// The 196 history-record ritual for a line reached through a DRAIN (the
+/// 223 turn-end chain, the idle rewake arm): only an OPERATOR line is an
+/// accepted submission. A harness body — a blocking hook rewake or a
+/// detached delegation completion — is delivered as a turn but is not
+/// prompt history, and recording one is exactly the defect behind the
+/// 2026-10-22 user report: multi-KB `<system-reminder>` blocks landed in
+/// `history.jsonl`, so Up recalled them into the input bar as if the
+/// operator had typed them. Single-sourced here so both drain faces (and
+/// any future one) share one judgment instead of restating it.
+fn record_drained_submission(
+    history: Option<&shadow_rollout::HistoryLog>,
+    session_id: Option<&str>,
+    entry: &shadow_core::tools::QueuedPrompt,
+    history_nav: &mut crate::history::HistoryNav,
+    history_entries_session: &mut Option<String>,
+) {
+    if entry.is_user() {
+        crate::history::record(history, &entry.text, session_id, chrono::Utc::now());
+    }
+    invalidate_history_recall(history_nav, history_entries_session);
+}
+
 /// The 224 injection consumption point's memory arms (contracts 160/196,
 /// review F-4/F-5): each injected line spawns ONE task carrying both side
 /// effects (the prompt-history record, the 160 prose gate) so the core
@@ -4764,7 +4786,11 @@ async fn event_loop(
                     continue;
                 }
                 for extra in bodies.iter().skip(1) {
-                    if !model.queued.push(extra.clone()) {
+                    // Every body on this arm is a HARNESS fact (a hook
+                    // rewake notice or a delegation completion): it queues
+                    // as harness origin, so the preview, the interrupt
+                    // restore and prompt history all skip it.
+                    if !model.queued.push_harness(extra.clone()) {
                         model.warn_notice(
                             "background completion dropped: the queued-input queue is full"
                                 .to_owned(),
@@ -4775,18 +4801,32 @@ async fn event_loop(
                     continue;
                 };
                 // The submission sequence, single-source with the submit
-                // arm above: history record, route, then the 223 chain —
-                // a driven turn hands its queued head back through the
-                // same route.
-                let mut pending = Some(first);
-                'rewake: while let Some(line) = pending.take() {
-                    crate::history::record(
+                // arm above: route, then the 223 chain — a driven turn
+                // hands its queued head back through the same route. The
+                // 196 history record is deliberately ABSENT here: a
+                // blocking rewake/completion body is a harness fact
+                // (REQ-SHADOW-041's "来源标注 harness"), and recording it
+                // as an accepted submission put multi-KB reminder blocks
+                // into history.jsonl, from where Up recalled them into the
+                // input bar as if the operator had typed them (the
+                // 2026-10-22 user report).
+                let mut pending = Some(shadow_core::tools::QueuedPrompt {
+                    text: first,
+                    origin: shadow_core::tools::QueuedOrigin::Harness,
+                });
+                'rewake: while let Some(entry) = pending.take() {
+                    let line = entry.text.clone();
+                    // A queued OPERATOR line can also reach this chain (the
+                    // queue's next head after a handled command). It IS an
+                    // accepted submission — record it like the idle Enter
+                    // arm; a harness body records nothing (above).
+                    record_drained_submission(
                         history.as_ref(),
-                        &line,
                         session_id.as_deref(),
-                        chrono::Utc::now(),
+                        &entry,
+                        &mut history_nav,
+                        &mut history_entries_session,
                     );
-                    invalidate_history_recall(&mut history_nav, &mut history_entries_session);
                     // The queue shrank: one Input frame repaints the preview
                     // count before the next turn occupies the loop (176) —
                     // the same parity the 223 chain applies to its own pops.
@@ -4872,6 +4912,7 @@ async fn event_loop(
                         RouteOutcome::Turn(effective) => {
                             match drive_turn(
                                 &effective,
+                                entry.origin,
                                 agent,
                                 model,
                                 &mut terminal,
@@ -5732,7 +5773,7 @@ async fn event_loop(
                         .iter()
                         .map(delegation_completion_body)
                     {
-                        if !model.queued.push(body) {
+                        if !model.queued.push_harness(body) {
                             model.warn_notice(
                                 "background completion dropped: the queued-input queue is full"
                                     .to_owned(),
@@ -5879,9 +5920,14 @@ async fn event_loop(
                         // exit that leaves lines queued carries the next
                         // head as `Queued` instead).
                         let mut effective = effective;
+                        // The operator's own submission (the idle Enter arm
+                        // reaches here) is a USER prompt: history was already
+                        // recorded above and the memory faces run.
+                        let mut chain_origin = shadow_core::tools::QueuedOrigin::User;
                         'chain: loop {
                             match drive_turn(
                                 &effective,
+                                chain_origin,
                                 agent,
                                 model,
                                 &mut terminal,
@@ -5914,20 +5960,24 @@ async fn event_loop(
                                 TurnDrive::Exit => return Ok(()),
                                 TurnDrive::Handled => break,
                                 TurnDrive::Queued(next) => {
-                                    // The drained line is an accepted
+                                    // Only an OPERATOR line is an accepted
                                     // submission: it enters the project
                                     // history exactly like an Enter'd line
                                     // (contract 196), and navigation resets
-                                    // to the draft position.
+                                    // to the draft position. A harness body
+                                    // (blocking rewake / delegation
+                                    // completion) rides the same chain to
+                                    // reach the model but records NOTHING —
+                                    // that record is what put multi-KB
+                                    // `<system-reminder>` blocks into
+                                    // history.jsonl and into Up recall (the
+                                    // 2026-10-22 user report).
                                     let mut next = next;
                                     loop {
-                                        crate::history::record(
+                                        record_drained_submission(
                                             history.as_ref(),
-                                            &next,
                                             session_id.as_deref(),
-                                            chrono::Utc::now(),
-                                        );
-                                        invalidate_history_recall(
+                                            &next,
                                             &mut history_nav,
                                             &mut history_entries_session,
                                         );
@@ -5937,8 +5987,10 @@ async fn event_loop(
                                         if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
                                             terminal.draw(|frame| renderer.draw(frame, model))?;
                                         }
+                                        let line = next.text.clone();
+                                        chain_origin = next.origin;
                                         match submit_route(
-                                            &next,
+                                            &line,
                                             agent,
                                             model,
                                             &mut terminal,
@@ -6021,7 +6073,7 @@ async fn event_loop(
                                                 // takes the same path, empty
                                                 // queue returns to idle.
                                                 match model.queued.pop_first() {
-                                                    Some(line) => next = line,
+                                                    Some(entry) => next = entry,
                                                     None => break 'chain,
                                                 }
                                             }
@@ -7693,10 +7745,13 @@ enum TurnDrive {
     /// The session exits here; the caller returns `Ok(())`.
     Exit,
     /// The turn finished with a queued head line (contract 223): the caller
-    /// runs it through the SAME submit chain (history record + route_submit)
-    /// instead of returning to idle — commands route as commands, prompts
-    /// drive turns.
-    Queued(String),
+    /// runs it through the SAME submit chain (route_submit) instead of
+    /// returning to idle — commands route as commands, prompts drive turns.
+    /// The carried [`QueuedPrompt`] keeps its ORIGIN, so the chain records
+    /// prompt history only for an operator line (contract 196): a harness
+    /// body (hook rewake / delegation completion) is delivered as a turn but
+    /// must never surface in Up recall (the 2026-10-22 user report).
+    Queued(shadow_core::tools::QueuedPrompt),
 }
 
 /// The activity glyph's streaming flag for one event (contract 131
@@ -7739,6 +7794,7 @@ fn streaming_flag_for(kind: &shadow_protocol::EventKind) -> Option<bool> {
 )]
 async fn drive_turn(
     line: &str,
+    origin: shadow_core::tools::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
@@ -7836,12 +7892,21 @@ async fn drive_turn(
                     .lock()
                     .map(|mut slot| std::mem::take(&mut *slot))
                     .unwrap_or_default();
-                let lines =
-                    queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
-                if !lines.is_empty() {
+                let drained = queue
+                    .drain_while(|entry| matches!(route_submit(&entry.text), SubmitRoute::Prompt));
+                // Only an OPERATOR line resets the chain cap and feeds the
+                // 196/160 consumption side effects. A harness entry draining
+                // through this source is possible only if one was parked
+                // here by a host — it is delivered, never recorded.
+                let user_lines: Vec<String> = drained
+                    .iter()
+                    .filter(|entry| entry.is_user())
+                    .map(|entry| entry.text.clone())
+                    .collect();
+                if !user_lines.is_empty() {
                     chain.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
-                for line in &lines {
+                for line in &user_lines {
                     // Contract 224 review F-3: an injected line is an accepted
                     // user prompt — BOTH consumption effects fire at this one
                     // consumption point (the 196 history record and the 160
@@ -7866,7 +7931,7 @@ async fn drive_turn(
                         }
                     }));
                 }
-                injected.extend(lines);
+                injected.extend(drained.into_iter().map(|entry| entry.text));
                 injected
             }
         })));
@@ -7876,12 +7941,25 @@ async fn drive_turn(
     // submission — the selector side-query runs CONCURRENTLY with
     // the turn and is consumed after it (zero-wait: the turn
     // never blocks on the selection).
-    let prefetch = recaller
-        .as_deref()
-        .and_then(|r| r.start_recall_prefetch(agent, line));
+    // A HARNESS body (blocking rewake notice / delegation completion) is
+    // delivered as a turn but is not an operator prompt (REQ-SHADOW-041:
+    // 来源标注 harness). Neither memory face may fire on it: the 160 recall
+    // side-query would run a selector round against a reminder block, and
+    // the prose gate would arm a derivation off harness prose — a body of
+    // >=3 words armed `prose_seen` on every completion, so memory could
+    // derive from text the operator never wrote. The prefetch slot stays
+    // `None` and the turn simply runs without a recall injection.
+    let prefetch = match origin {
+        shadow_core::tools::QueuedOrigin::User => recaller
+            .as_deref()
+            .and_then(|r| r.start_recall_prefetch(agent, line)),
+        shadow_core::tools::QueuedOrigin::Harness => None,
+    };
     // Contract 160 (2026-09-23 revision): the prose gate arms on real user
     // input — a prompt of >=3 words enables the next due derivation.
-    if let Some(r) = recaller.as_deref() {
+    if origin == shadow_core::tools::QueuedOrigin::User
+        && let Some(r) = recaller.as_deref()
+    {
         r.note_user_prompt(line).await;
     }
     // Contract 229: an expansion-product submission enters through
@@ -8249,7 +8327,7 @@ async fn drive_turn(
                 }
                 if let Ok(mut slot) = rewake_bodies.lock() {
                     for body in std::mem::take(&mut *slot) {
-                        if !model.queued.push(body) {
+                        if !model.queued.push_harness(body) {
                             model.warn_notice(
                                 "rewake body dropped: the queued-input queue is full".to_owned(),
                             );
@@ -14713,8 +14791,9 @@ mod tests {
                 .map(|pos| reset + pos)
                 .expect("the submit arm continues to the empty-text guard")];
         assert!(
-            submit.contains("take_completions()") && submit.contains("model.queued.push"),
-            "a real submission drains the deferred completions behind its turn"
+            submit.contains("take_completions()") && submit.contains("model.queued.push_harness"),
+            "a real submission drains the deferred completions behind its turn — as HARNESS \
+             bodies, never as prompt history (the 2026-10-22 user report)"
         );
     }
 
@@ -14745,8 +14824,17 @@ mod tests {
             "every completion persists as a hook_rewake event"
         );
         assert!(
-            arm.contains("crate::history::record(") && arm.contains("submit_route("),
-            "the first blocking body takes the USER submission path (history + route)"
+            arm.contains("push_harness("),
+            "every body this arm queues is a HARNESS body (never Up-recallable)"
+        );
+        assert!(
+            arm.contains("submit_route("),
+            "the first blocking body takes the submission path (route)"
+        );
+        assert!(
+            arm.contains("record_drained_submission("),
+            "the chain records through the origin-gated ritual: OPERATOR lines land in \
+             history.jsonl, harness bodies never do (the 2026-10-22 user report)"
         );
         assert!(
             arm.contains("match drive_turn("),
@@ -14827,13 +14915,23 @@ mod tests {
         // REQ-SHADOW-041 review fix: the mid-turn reset is GATED on a
         // consumed USER line — core consults the injection source at every
         // tool boundary, so an unconditional store would zero the counter
-        // mid-turn and the cap could never trip.
-        let gate = production
-            .find("queue.drain_while")
-            .map(|pos| &production[pos..pos + 220])
+        // mid-turn and the cap could never trip. Since the 2026-10-22
+        // origin split the gate is explicit: the drain's entries are
+        // filtered to `is_user()` FIRST and the reset reads that filtered
+        // set, so a harness body never resets the cap either.
+        // The window ends at the closure's own end marker rather than a
+        // fixed character count: rustfmt re-wraps the block freely, and a
+        // fixed window silently truncated the evidence when it did.
+        let open = production
+            .find("drain_while(|entry| matches!(route_submit(&entry.text)")
+            .expect("the mid-turn drain exists");
+        let gate = production[open..]
+            .split("crate::history::record(")
+            .next()
             .unwrap_or_default();
         assert!(
-            gate.contains("if !lines.is_empty()"),
+            gate.contains(".filter(|entry| entry.is_user())")
+                && gate.contains("if !user_lines.is_empty()"),
             "the mid-turn reset fires only on a consumed USER line: {gate}"
         );
     }
@@ -16333,7 +16431,7 @@ mod tests {
         let install = flat
             .find("queued_prompt_source.set(Some(std::sync::Arc::new(")
             .expect("the turn-entry injection installation");
-        let block = &flat[install..flat.len().min(install + 2000)];
+        let block = &flat[install..flat.len().min(install + 4000)];
         assert!(
             block.contains("model.queued.clone()"),
             "the closure drains the Model's shared queue handle: {block:?}"
@@ -16343,8 +16441,14 @@ mod tests {
             "the drain takes the head prompt run: {block:?}"
         );
         assert!(
-            block.contains("route_submit(line),SubmitRoute::Prompt"),
+            block.contains("route_submit(&entry.text),SubmitRoute::Prompt"),
             "only Prompt-routed lines may inject: {block:?}"
+        );
+        assert!(
+            block.contains("filter(|entry|entry.is_user())"),
+            "only an OPERATOR line feeds the consumption side effects — a \
+             harness body must never enter prompt history (the 2026-10-22 \
+             user report): {block:?}"
         );
         assert!(
             block.contains("crate::history::record("),

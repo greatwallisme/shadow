@@ -536,15 +536,19 @@ async fn assemble_driver(
         move || {
             let lines = steer.drain_while(|_| true);
             if let Some(recaller) = recaller_slot.get() {
-                for line in &lines {
+                // Only operator text feeds the 160 prose gate: serve's
+                // queue receives `user_input` frames only, but the origin
+                // tag is the single source of that judgment (a future
+                // harness producer cannot silently arm memory).
+                for line in lines.iter().filter(|entry| entry.is_user()) {
                     let recaller = std::sync::Arc::clone(recaller);
-                    let line = line.clone();
+                    let line = line.text.clone();
                     steer_runtime.spawn(async move {
                         recaller.note_user_prompt(&line).await;
                     });
                 }
             }
-            lines
+            lines.into_iter().map(|entry| entry.text).collect()
         }
     })));
     // Contract-156 registration rides the resolved context; contract 206

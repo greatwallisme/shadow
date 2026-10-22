@@ -2475,6 +2475,108 @@ async fn test_injected_line_recallable_after_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_harness_rewake_body_never_enters_prompt_history() {
+    // The 2026-10-22 user report, end to end: a blocking `asyncrewake`
+    // completion was delivered through the SAME queued-input FIFO as typed
+    // lines, and the turn-end chain recorded it as an accepted submission —
+    // so multi-KB `<system-reminder>` bodies landed in `.shadow/history.jsonl`
+    // and Up recalled them into the input bar as if the operator had typed
+    // them. The origin tag keeps harness bodies out of history; the body is
+    // still DELIVERED as a turn (asserted through the provider body, so the
+    // test cannot pass by the wake simply never firing).
+    //
+    // The trigger is a blocking `stop` hook: the operator's own turn ends,
+    // the hook completes with a `decision=blocked` announcement, and the
+    // completion wakes the idle loop into a harness turn.
+    let base = std::env::temp_dir().join(format!("shadow-rewake-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".shadow.local")).expect("project dirs create");
+    // Hook commands are a security key, so they live in the trusted local
+    // layer (the `SHADOW_TRUST_PROJECT` spawn switch below) — the same shape
+    // the session_end pty test uses.
+    std::fs::write(
+        base.join(".shadow.local/shadow.toml"),
+        "[hooks.stop]\ncommand = \"echo '{\\\"decision\\\":\\\"blocked\\\",\\\"reason\\\":\\\"probe\\\"}'\"\nmode = \"asyncrewake\"\ntimeout_ms = 30000\n",
+    )
+    .expect("local hook layer writes");
+    let gateway = live_stream_gateway::start().await;
+    let (child, reader) = spawn_shadow_pty(&SpawnPty {
+        port: gateway.port,
+        cols: 132,
+        cwd: Some(&base),
+        extra_envs: &[("SHADOW_TRUST_PROJECT", "1")],
+        log_tag: "rewake-history",
+    });
+    let mut guard = ChildGuard(Some(child));
+    let boot = wait_for(&reader, "default", Duration::from_secs(15));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+
+    // The operator's own turn: it must land in history (the control case).
+    type_line(guard.0.as_mut().expect("child"), "hello there\r");
+    wait_for_async(&reader, "LIVE-DELTA-0", Duration::from_secs(15)).await;
+    release_gateway(gateway.port).await;
+    wait_idle_arrival(&reader, boot.matches("idle").count(), "the operator turn");
+
+    // The stop hook completes in the background and its blocking notice
+    // wakes the idle loop into a harness turn: the provider must see the
+    // reminder body (delivery proof), then that turn completes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let hit = {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .any(|body| body.contains("background hook completion"))
+        };
+        if hit {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the blocking rewake never drove a turn ({} requests)",
+            gateway.bodies.lock().expect("bodies").len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    release_gateway(gateway.port).await;
+    let settled = wait_idle_arrival(&reader, boot.matches("idle").count() + 1, "the rewake turn");
+    let _ = settled;
+
+    // The defect face: the operator's line is in history, and nothing the
+    // harness produced is.
+    let history = std::fs::read_to_string(base.join(".shadow/history.jsonl")).unwrap_or_default();
+    assert!(
+        history.contains("hello there"),
+        "the operator's own submission is still recorded: {history}"
+    );
+    assert!(
+        !history.contains("system-reminder"),
+        "a harness body leaked into prompt history: {history}"
+    );
+    assert!(
+        !history.contains("background hook completion"),
+        "a harness body leaked into prompt history: {history}"
+    );
+
+    // And Up recalls the operator's line — never a rewarder block.
+    let before = reader.snapshot();
+    type_line(guard.0.as_mut().expect("child"), "\x1b[A");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = reader.snapshot();
+    assert!(
+        !after.contains("Contents of"),
+        "Up recalled a harness reminder into the input bar: {after:?}"
+    );
+    assert!(
+        after.len() > before.len()
+            || after.matches("hello").count() > before.matches("hello").count(),
+        "Up recalled the operator's own line"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_queued_command_not_injected_mid_turn() {
     // Contract 224: a queued COMMAND line never rides the running turn —
     // route_submit classifies it out of the injection drain — and it still

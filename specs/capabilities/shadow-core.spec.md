@@ -8364,6 +8364,15 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 子代理上下文构建
   那么 子代理上下文的注入源为空
 
+场景: 队列区分操作者行与 harness 体（2026-10-22 用户报告修复）
+  测试:
+    过滤: test_harness_bodies_never_preview_or_restore
+    层级: 单元
+  假设 队列混有 harness 体（阻塞 rewake 通告 / delegation 完成体）与操作者行
+  当 读预览、中断回填、并排水全队
+  那么 预览只计只显示操作者行、回填只取操作者行，harness 体留在队内按到达序
+  并且 排水结果逐条携带来源标记（User / Harness）
+
 场景: 注入源装自模型队列（结构守卫）
   测试:
     过滤: test_queued_prompt_source_wired_from_model_queue

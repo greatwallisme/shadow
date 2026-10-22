@@ -4816,6 +4816,15 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   那么 输入栏按最新优先逐条回填历史条目（本会话条目先行），
   不再映射为时间线滚动（PageUp/PageDown 与滚轮保持滚动，195）
 
+场景: harness 唤起体不入输入历史（2026-10-22 用户报告修复）
+  测试:
+    过滤: test_harness_rewake_body_never_enters_prompt_history
+    层级: 集成
+  假设 项目本地层挂一个 blocking asyncrewake 的 stop 钩子
+  当 操作者提交一回合且钩子完成以 system-reminder 包络体唤起新回合
+  那么 唤起体作为回合送达模型（请求体含包络）且 history.jsonl 只含操作者原文
+  并且 Up 输入栏不召回任何 <system-reminder> 文本
+
 <!-- 来源: shadow-205-minimal-startup-profile -->
 ### Rule: shadow-205-minimal-startup-profile — 无归组场景收编（M3 全量搬定夺）
 
