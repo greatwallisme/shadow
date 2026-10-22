@@ -66,6 +66,47 @@ const BASELINE_MINIMAL_MD: &str = include_str!("assets/baseline-minimal.md");
 /// The standalone `{{TOOLS}}` marker line the baseline's tools section uses.
 const TOOLS_MARKER: &str = "{{TOOLS}}";
 
+/// The delegation-capability clause marker (2026-10-22): the baseline's
+/// identity sentence advertises "delegating subtasks" only to a face whose
+/// tool table actually carries the `task` tool. A subagent face never does
+/// under the default depth ceiling — the registry filters `task` out
+/// (`SubagentRuntime::child_registry_at_depth`) — so the unconditional
+/// sentence told a delegated child to reach for a capability it cannot
+/// have, and models reasoned about delegation they could not perform. Same
+/// discipline as the bash cwd-reset note below: a sentence about a tool the
+/// model does not have is noise, and the rendered text must never promise
+/// what the tool table cannot deliver.
+const DELEGATION_CLAUSE_MARKER: &str = "{{DELEGATION_CLAUSE}}";
+
+/// What [`DELEGATION_CLAUSE_MARKER] expands to when `task` IS in the tool
+/// table. The leading comma closes the identity sentence's "reading files,
+/// searching code, editing files, running commands" enumeration — the
+/// marker sits where the former hard-coded clause did, so the main agent's
+/// composed bytes are unchanged.
+const DELEGATION_CLAUSE_TEXT: &str = ", delegating subtasks";
+
+/// The task-tool planning bullet marker (2026-10-22): the four contract-174
+/// task tools are `main_agent_only` (`tooling/tasks.rs`), so a subagent face
+/// never sees them either. The bullet rides its own marker because it is a
+/// whole list item: when the tools are absent the marker expands to nothing
+/// AND the marker's own line is dropped, leaving no orphan `- ` row (the
+/// empty-layer omission discipline the composer applies to prompt layers).
+const TASK_TOOLS_BULLET_MARKER: &str = "{{TASK_TOOLS_BULLET}}";
+
+/// What [`TASK_TOOLS_BULLET_MARKER] expands to when the task tools ARE in
+/// the tool table (the main agent's face).
+const TASK_TOOLS_BULLET_TEXT: &str = "Plan multi-step work with the task tools (TaskCreate / TaskUpdate): \
+     meaningful ordered steps, marked complete as you finish them. \
+     Do not use plans for single-step questions.";
+
+/// The task-tool family that gates [`TASK_TOOLS_BULLET_MARKER`]: the
+/// planning bullet names BOTH the create and update faces, so the bullet
+/// renders only when both are present. Spelled here rather than imported
+/// because the composer is dependency-free by design (it takes plain
+/// `(name, description)` pairs, never a registry type); the names are the
+/// contract-174 wire names the tool definitions themselves carry.
+const TASK_PLANNING_TOOLS: [&str; 2] = ["TaskCreate", "TaskUpdate"];
+
 /// Description lines longer than this are cut at the boundary with an
 /// ellipsis (pi keeps each tool to one readable line).
 const TOOL_USAGE_MAX_CHARS: usize = 120;
@@ -225,16 +266,37 @@ fn push_truncation_note(out: &mut String, total: usize, cap: usize, note: &str) 
     }
 }
 
-/// Expands `{{TOOLS}}` in the baseline with the registry's paired listing.
-/// The marker must occur exactly once: zero occurrences would ship the raw
-/// listing nowhere (and a second occurrence would leak a literal marker to
-/// the model) — both are composition errors. An empty listing is equally a
-/// composition error: the marker would vanish into a run of blank lines and
-/// the tools section would promise nothing (an agent without tools is a
-/// misassembly, not a degenerate case). Trailing newlines are trimmed off
-/// the expanded baseline so every appended segment joins on exactly one
-/// blank line, never a run of them.
-fn expand_tools(baseline: &str, listing: &str) -> Result<String, String> {
+/// Expands the capability markers in the baseline: `{{TOOLS}}` with the
+/// registry's paired listing, then the two capability-gated delegation
+/// markers against the SAME tool population.
+///
+/// The `{{TOOLS}}` marker must occur exactly once: zero occurrences would
+/// ship the raw listing nowhere (and a second occurrence would leak a
+/// literal marker to the model) — both are composition errors. An empty
+/// listing is equally a composition error: the marker would vanish into a
+/// run of blank lines and the tools section would promise nothing (an agent
+/// without tools is a misassembly, not a degenerate case). Trailing
+/// newlines are trimmed off the expanded baseline so every appended segment
+/// joins on exactly one blank line, never a run of them.
+///
+/// The delegation markers follow the bash cwd-reset note's rule (see
+/// [`compose_system_prompt`]'s tail): a sentence about a tool the model does
+/// not have is noise, and — the 2026-10-22 defect this closes — a sentence
+/// advertising a capability the model CANNOT have is worse than noise: a
+/// delegated child composed over a `task`-less registry read "delegating
+/// subtasks" and "use the task tools" while the registry had filtered both
+/// away, so models reasoned about delegation they could not perform. The
+/// gate is the tool table itself, not a per-face flag: every dropping arm
+/// (the depth ceiling, a spec allowlist omitting `task`, the
+/// `main_agent_only` filter) already removed the tool, so the sentence
+/// drops with it and the two faces can never disagree.
+///
+/// Marker counts: at most once each. A baseline carrying TWO copies of a
+/// gated marker is a composition error (the second copy would reach the
+/// model as a literal). Zero copies is tolerated — a custom/test baseline
+/// that never advertises delegation has nothing to gate — which keeps
+/// `BaselineSource::Custom` fixtures composable unchanged.
+fn expand_tools(baseline: &str, listing: &str, tools: &[(&str, &str)]) -> Result<String, String> {
     if baseline.matches(TOOLS_MARKER).count() != 1 {
         return Err(format!(
             "baseline must contain the tools marker {TOOLS_MARKER} exactly once"
@@ -247,7 +309,68 @@ fn expand_tools(baseline: &str, listing: &str) -> Result<String, String> {
         );
     }
     let expanded = baseline.replacen(TOOLS_MARKER, listing_trimmed, 1);
+    let expanded = expand_capability_marker(
+        expanded,
+        DELEGATION_CLAUSE_MARKER,
+        DELEGATION_CLAUSE_TEXT,
+        has_tool(tools, crate::subagent::TASK_TOOL_NAME),
+        false,
+    )?;
+    let expanded = expand_capability_marker(
+        expanded,
+        TASK_TOOLS_BULLET_MARKER,
+        TASK_TOOLS_BULLET_TEXT,
+        TASK_PLANNING_TOOLS.iter().all(|name| has_tool(tools, name)),
+        true,
+    )?;
     Ok(expanded.trim_end().to_owned())
+}
+
+/// True when `tools` carries `name` — the one predicate both capability
+/// markers gate on and the bash cwd-reset note already uses.
+fn has_tool(tools: &[(&str, &str)], name: &str) -> bool {
+    tools.iter().any(|(tool, _)| *tool == name)
+}
+
+/// Substitutes one capability marker with either its text (capability
+/// present) or nothing (absent).
+///
+/// `drop_own_line` distinguishes the two marker shapes: the clause marker
+/// sits INLINE inside a sentence, so its absence leaves the surrounding
+/// punctuation intact; the bullet marker owns a whole `- …` list row, so its
+/// absence must remove the row rather than leave an orphan `- ` (the
+/// empty-layer omission discipline). At most one occurrence is allowed for
+/// both — a second copy would survive as a literal marker in the model's
+/// prefix.
+fn expand_capability_marker(
+    baseline: String,
+    marker: &str,
+    text: &str,
+    present: bool,
+    drop_own_line: bool,
+) -> Result<String, String> {
+    let count = baseline.matches(marker).count();
+    if count > 1 {
+        return Err(format!(
+            "baseline must not carry the capability marker {marker} more than once (found {count})"
+        ));
+    }
+    if count == 0 {
+        return Ok(baseline);
+    }
+    let replacement = if present { text } else { "" };
+    if !drop_own_line || present {
+        return Ok(baseline.replacen(marker, replacement, 1));
+    }
+    // Absent + own-line shape: drop the marker's whole line (the leading
+    // "- " the asset put in front of it included) so the bullet list keeps
+    // no blank or orphan row.
+    Ok(baseline
+        .split_inclusive('\n')
+        .filter(|line| !line.contains(marker))
+        .collect::<String>()
+        .trim_end()
+        .to_owned())
 }
 
 /// Composes the full system prompt: baseline with the tool listing expanded,
@@ -275,7 +398,7 @@ pub fn compose_system_prompt(
     tools: &[(&str, &str)],
 ) -> Result<String, String> {
     let listing = render_tool_listing(tools);
-    let mut out = expand_tools(baseline.text(), &listing)?;
+    let mut out = expand_tools(baseline.text(), &listing, tools)?;
 
     // Content layers in fixed order; each empty layer is omitted together
     // with its markers.
@@ -368,7 +491,7 @@ pub fn compose_system_prompt(
     // does not have is noise; the toolset is part of the latched stable
     // prefix, so the condition adds no cache instability. (Review fix: the
     // sentence used to ride unconditionally.)
-    if tools.iter().any(|(name, _)| *name == "bash") {
+    if has_tool(tools, "bash") {
         out.push_str(
             "The bash tool resets the shell working directory to the session \
              directory between calls; cd does not persist, so use absolute file \
@@ -468,9 +591,30 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// The compiled-in baseline text (exposed for the static-compilation guard
 /// and the asset/copy equality guard).
+///
+/// This is the RAW asset: it still carries the `{{TOOLS}}` and capability
+/// markers, which composition substitutes. A guard that compares composed
+/// prompt bytes against this text must substitute the markers the same way
+/// — [`baseline_with_capabilities_open`] is that rendering.
 #[must_use]
 pub fn baseline_text() -> &'static str {
     BASELINE_MD
+}
+
+/// The baseline as it renders for a face carrying EVERY gated capability
+/// (the main agent's builtin registry): `{{TOOLS}}` is left to the caller
+/// (only the caller knows the listing) but both capability markers are
+/// substituted with their open-gate text.
+///
+/// Exposed for the assembly-side wire guards, which reconstruct the expected
+/// system field from the asset and would otherwise have to spell the
+/// capability sentences a second time — the exact duplication the marker
+/// single source exists to prevent (2026-10-22).
+#[must_use]
+pub fn baseline_with_capabilities_open() -> String {
+    BASELINE_MD
+        .replace(DELEGATION_CLAUSE_MARKER, DELEGATION_CLAUSE_TEXT)
+        .replace(TASK_TOOLS_BULLET_MARKER, TASK_TOOLS_BULLET_TEXT)
 }
 
 /// Collects `(name, description)` pairs from a registry in insertion order
@@ -877,6 +1021,108 @@ mod tests {
                 "tool {name} missing from tools section"
             );
         }
+    }
+
+    #[test]
+    fn test_delegation_clause_gated_on_task_tool() {
+        // 2026-10-22 defect: the identity sentence advertised "delegating
+        // subtasks" unconditionally, so a delegated child (whose registry
+        // has `task` filtered out by the depth ceiling) read a capability it
+        // could not have and reasoned about delegation it could not perform.
+        // The gate is the tool table: with `task` present the clause
+        // renders, without it the clause disappears and leaves the sentence's
+        // surrounding punctuation intact.
+        let with_task = vec![
+            ("task", "Run a nested subagent turn."),
+            ("read", "Read a file."),
+        ];
+        let without_task = vec![("read", "Read a file.")];
+        let open = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &with_task)
+            .expect("composes");
+        let closed = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &without_task)
+            .expect("composes");
+        assert!(
+            open.contains("running commands, delegating subtasks, and tracking progress"),
+            "a task-bearing face keeps the delegation clause"
+        );
+        assert!(
+            !closed.contains("delegating subtasks"),
+            "a task-less face must not be told it can delegate: {closed}"
+        );
+        assert!(
+            closed.contains("running commands, and tracking progress"),
+            "the sentence's own punctuation survives the dropped clause"
+        );
+        assert!(
+            !closed.contains(DELEGATION_CLAUSE_MARKER),
+            "no literal marker reaches the model"
+        );
+    }
+
+    #[test]
+    fn test_task_planning_bullet_gated_with_its_whole_line() {
+        // The four contract-174 task tools are `main_agent_only`, so a
+        // subagent face never has them. The bullet names BOTH TaskCreate and
+        // TaskUpdate, so it renders only when both are present; absent, its
+        // whole `- …` row goes — an orphan `- ` row would be a malformed
+        // list item, not a dropped capability.
+        let both = vec![
+            ("TaskCreate", "Create a task."),
+            ("TaskUpdate", "Update a task."),
+            ("read", "Read a file."),
+        ];
+        let half = vec![("TaskCreate", "Create a task."), ("read", "Read a file.")];
+        let none = vec![("read", "Read a file.")];
+        let open = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &both)
+            .expect("composes");
+        let half = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &half)
+            .expect("composes");
+        let closed = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &none)
+            .expect("composes");
+        assert!(
+            open.contains("Plan multi-step work with the task tools (TaskCreate / TaskUpdate)"),
+            "the bullet renders when both planning tools are present"
+        );
+        for (label, prompt) in [("half", &half), ("none", &closed)] {
+            assert!(
+                !prompt.contains("Plan multi-step work"),
+                "the {label} arm must not advertise absent planning tools: {prompt}"
+            );
+            assert!(
+                !prompt.lines().any(|line| line.trim() == "-"),
+                "the {label} arm leaves no orphan bullet row: {prompt}"
+            );
+            assert!(
+                !prompt.contains("\n\n\n"),
+                "the {label} arm leaves no blank-line residue in the list: {prompt}"
+            );
+            assert!(
+                !prompt.contains(TASK_TOOLS_BULLET_MARKER),
+                "the {label} arm carries no literal marker"
+            );
+        }
+        assert!(
+            open.contains("- Before your first tool call"),
+            "the bullet after the dropped row stays in the list"
+        );
+    }
+
+    #[test]
+    fn test_capability_marker_duplicate_is_a_composition_error() {
+        // A baseline carrying the same capability marker twice would leave
+        // the second copy on the wire as a literal marker.
+        let doubled = "# Shadow\n\n## Available tools\n\n{{TOOLS}}\n\n\
+                       - {{TASK_TOOLS_BULLET}}\n- {{TASK_TOOLS_BULLET}}\n";
+        let error = compose_system_prompt(
+            BaselineSource::Custom(doubled),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect_err("a doubled capability marker must fail composition");
+        assert!(
+            error.contains(TASK_TOOLS_BULLET_MARKER),
+            "the error names the offending marker: {error}"
+        );
     }
 
     #[test]
@@ -1446,6 +1692,10 @@ mod tests {
         )
         .expect("composes");
         assert!(!prompt.contains(TOOLS_MARKER), "placeholder replaced");
+        assert!(
+            !prompt.contains(DELEGATION_CLAUSE_MARKER),
+            "a custom baseline without the marker carries no residue"
+        );
         for tag in [
             "user-instructions",
             "project-context",

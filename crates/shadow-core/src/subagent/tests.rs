@@ -5138,6 +5138,33 @@ async fn test_child_prefix_lists_dispatchable_agents() {
         !bare_prefix.contains("available_agents"),
         "the default configuration has no spawnable children: {bare_prefix:?}"
     );
+    // 2026-10-22: the same registry gate now also governs the baseline's
+    // CAPABILITY prose. A child whose registry dropped `task` (the default
+    // max_depth=1 arm) must not read "delegating subtasks"; a child that
+    // KEEPS the tool under an explicit ceiling still sees the clause, so the
+    // sentence can never disagree with the tool table it was composed over.
+    assert!(
+        !bare_prefix.contains("delegating subtasks"),
+        "a child that cannot spawn is not told it can delegate: {bare_prefix:?}"
+    );
+    assert!(
+        prefix.contains("delegating subtasks"),
+        "a child that keeps the task tool is still told it can delegate: {prefix:?}"
+    );
+    // The task-planning bullet names the `main_agent_only` task tools, which
+    // no subagent face ever carries, so the bullet is absent from EVERY
+    // child prefix (spawning and non-spawning alike).
+    for (label, child_prefix) in [
+        ("task-bearing", &prefix),
+        ("ceiling-dropped", &deep_prefix),
+        ("allowlist-dropped", &restricted_prefix),
+        ("default-dropped", &bare_prefix),
+    ] {
+        assert!(
+            !child_prefix.contains("Plan multi-step work with the task tools"),
+            "the {label} arm must not advertise main-agent-only task tools: {child_prefix:?}"
+        );
+    }
 }
 
 #[tokio::test]

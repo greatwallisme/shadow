@@ -644,7 +644,10 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   当 组合该子代理前缀
   那么 前缀含 available_agents 清单段（与父面同一 agents_listing_layer 单源，
     同名同描述）；注册表剔除 task 的各臂（深度越顶、默认 max_depth=1、
-    [2026-09-27 复审 F-3] spec 白名单不含 task）前缀均无该段
+    [2026-09-27 复审 F-3] spec 白名单不含 task）前缀均无该段；[2026-10-22]
+    同一注册表门控也管辖基线的能力措辞——剔除 task 的臂前缀不含
+    「delegating subtasks」，保留 task 的臂仍含；四个 main_agent_only 任务
+    工具的规划条目在所有子前缀缺席
 
 场景: 子代理继承项目指令渲染进子前缀（2026-09-27 用户定夺新增）
   测试:
@@ -9267,6 +9270,36 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 正常装配
   当 定位 `Current working directory` 行
   那么 预防句位于其后且在 `Today's date` 行之前
+
+### Rule: prompt-capability-gate — 能力句随工具表门控
+
+场景: 委派措辞随 task 工具门控
+  测试:
+    过滤: test_delegation_clause_gated_on_task_tool
+    层级: 单元
+  假设 同一份基线分别以「含 task」与「不含 task」的工具表组合
+  当 compose_system_prompt 完成
+  那么 含 task 面保留「delegating subtasks」且身份句逗号句读完整；不含 task 面
+    该措辞消失、周围标点不留残迹、无字面标记泄漏（2026-10-22：默认
+    max_depth=1 下子代理注册表已剔除 task，提示词却仍宣告可委派，子代理
+    据此推理不可能执行的能力）
+
+场景: 任务规划条目随 task 工具族整行门控
+  测试:
+    过滤: test_task_planning_bullet_gated_with_its_whole_line
+    层级: 单元
+  假设 工具表分别含 TaskCreate+TaskUpdate、仅含 TaskCreate、两者皆无
+  当 compose_system_prompt 完成
+  那么 两者俱全时条目渲染；缺任一项时整行移除——无孤儿 `- ` 行、无多余空行、
+    无字面标记残留（四个 task 工具均 main_agent_only，子代理面无此句）
+
+场景: 能力标记重复即组合错误
+  测试:
+    过滤: test_capability_marker_duplicate_is_a_composition_error
+    层级: 单元
+  假设 自定义基线含两份同一能力标记
+  当 组合执行
+  那么 返回错误且错误文本点名该标记（第二份否则会作为字面标记抵达模型）
 
 <!-- 来源: REQ-SHADOW-039-CORE -->
 ### Rule: report-findings-tool — code-review findings 上报工具

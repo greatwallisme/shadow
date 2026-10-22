@@ -183,6 +183,15 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "baseline_text",
         "shadow-158 guard-surface accessor: production composes via BaselineSource::Bundled; the static-compilation and asset-equality guards are the consumers",
     ),
+    // --- 2026-10-22 capability-gate markers: the assembly-side wire guard
+    // reconstructs the expected system field from the asset and must not
+    // spell the capability sentences a second time, so it reads this
+    // open-gate rendering instead. Production composes through
+    // compose_system_prompt, which substitutes the same markers internally.
+    (
+        "baseline_with_capabilities_open",
+        "capability-gate single source: the shadow-cli wire guard reconstructs the expected system field from the asset; production composes via compose_system_prompt",
+    ),
     // --- AgentLoop builder / control-surface methods exposed for embedders
     // (the SDK AgentHarness is the in-tree consumer of the loop's driving
     // surface; these knobs complete that surface and are exercised by tests).
@@ -877,9 +886,13 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        46,
+        47,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
+    // 2026-10-22: 46 → 47 — `baseline_with_capabilities_open`, the
+    // capability-gate markers' single-source accessor the assembly wire guard
+    // reads (the shadow-158 `baseline_text` precedent: production composes
+    // through compose_system_prompt, only guards consume the accessor).
     // 2026-10-06 批4b: 45 → 44 — the `wire_prefix` entry retired with the
     // accessor itself (review CTX-10, batch 4b); the `run_ci_guard` and
     // `current_date` entry wordings were made truthful in the same change

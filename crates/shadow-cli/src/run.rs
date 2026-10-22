@@ -9965,17 +9965,36 @@ mod tests {
         assert_eq!(system.role, "system");
         let system_content = system.content.as_deref().expect("system content");
         let baseline = shadow_core::prompt::baseline_text();
-        // The full baseline with the listing substituted: everything before
-        // the tools marker opens the system field, everything after it
-        // (working principles through the precedence section) is present,
-        // and no literal marker survives. The environment block (the
-        // session-stable facts) rides between the baseline and the tail.
-        let (before_marker, after_marker) = baseline
+        // The full baseline with the listing AND the two capability markers
+        // substituted: everything before the delegation clause opens the
+        // system field, everything after the tools marker (working
+        // principles through the precedence section) is present, and no
+        // literal marker survives. The environment block (the session-stable
+        // facts) rides between the baseline and the tail.
+        //
+        // This face carries the builtin registry, so both capability gates
+        // are OPEN here — the assertions name the rendered sentences the
+        // gates produce. The closed arms (a subagent face with no `task` /
+        // no task tools) are pinned in shadow-core's own composer tests.
+        let (before_delegation, _) = baseline
+            .split_once("{{DELEGATION_CLAUSE}}")
+            .expect("baseline carries the delegation clause marker");
+        let open_baseline = shadow_core::prompt::baseline_with_capabilities_open();
+        let (_, after_marker) = open_baseline
             .split_once("{{TOOLS}}")
             .expect("baseline carries the tools marker");
         assert!(
-            system_content.starts_with(before_marker),
+            system_content.starts_with(before_delegation),
             "first request opens with the baseline head"
+        );
+        assert!(
+            system_content.contains(", delegating subtasks, and tracking progress"),
+            "the delegation clause renders for the builtin (task-bearing) face"
+        );
+        assert!(
+            system_content
+                .contains("Plan multi-step work with the task tools (TaskCreate / TaskUpdate)"),
+            "the task-planning bullet renders for the builtin face"
         );
         assert!(
             system_content.contains(after_marker.trim_start()),
