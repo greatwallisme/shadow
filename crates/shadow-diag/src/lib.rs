@@ -61,8 +61,14 @@ pub fn diagnostics_home() -> Option<PathBuf> {
     shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("diagnostics"))
 }
 
-/// One detector fire (REQ-SHADOW-047): the payload the host maps onto
-/// `EventKind::ResourceAlert` and the incident bundle's trigger record.
+/// One detector fire (REQ-SHADOW-047): the payload behind the diagnostics
+/// log line, the incident bundle's trigger record and the host's TUI notice
+/// (`note_resource_alert`).
+///
+/// Deliberately NOT mapped onto `EventKind::ResourceAlert` (2026-10-21
+/// operator decision, documented on the crate root): an alert never becomes a
+/// session event, so replaying a session shows none. The wire variant survives
+/// only as a readable face for sessions recorded before that decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertRecord {
     /// The alert kind — one of `shadow_protocol::event::RESOURCE_ALERT_*`.
@@ -310,6 +316,9 @@ pub(crate) struct Shared {
     pub(crate) session: SessionCell,
     /// The session id the open metrics file was created for.
     pub(crate) bound_session: Mutex<Option<String>>,
+    /// Consecutive failed metrics re-opens behind the throttled diagnostic in
+    /// [`Shared::follow_session`] (2026-10-22 review fix).
+    pub(crate) session_switch_failures: std::sync::atomic::AtomicU64,
     pub(crate) started: Instant,
     pub(crate) started_wall: DateTime<Utc>,
     pub(crate) snapshot: RwLock<Option<MetricsSampleRecord>>,
@@ -338,6 +347,14 @@ impl Shared {
     /// last tick, so a resumed or cleared session's samples land under its
     /// own id. A failed re-open keeps the previous file for this tick and
     /// leaves the binding untouched, so the next tick retries the switch.
+    ///
+    /// A retry that keeps failing is reported (2026-10-22 review fix): the
+    /// sampler ticks once a second, so an unwritable metrics path — a
+    /// directory squatting on the file name, a read-only mount — would
+    /// otherwise redirect every sample into the PREVIOUS session's file
+    /// forever with nothing in the log. The first failure and every 60th
+    /// after it warn, naming the session the switch target and the one the
+    /// samples keep landing under.
     pub(crate) fn follow_session(&self) {
         let current = self.current_session();
         let Ok(mut bound) = self.bound_session.lock() else {
@@ -346,14 +363,30 @@ impl Shared {
         if *bound == current {
             return;
         }
-        if let Ok(writer) = MetricsWriter::open(
+        match MetricsWriter::open(
             &self.config.home.join("metrics"),
             current.as_deref(),
             self.config.metrics_keep_days,
-        ) && let Ok(mut slot) = self.metrics.lock()
-        {
-            *slot = Some(writer);
-            *bound = current;
+        ) {
+            Ok(writer) => {
+                if let Ok(mut slot) = self.metrics.lock() {
+                    *slot = Some(writer);
+                    *bound = current;
+                }
+            }
+            Err(error) => {
+                let failures = self.session_switch_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures == 1 || failures.is_multiple_of(60) {
+                    tracing::warn!(
+                        failures,
+                        target_session = current.as_deref().unwrap_or("<none>"),
+                        bound_session = bound.as_deref().unwrap_or("<none>"),
+                        %error,
+                        "diagnostics cannot open the switched session's metrics file; \
+                         samples keep landing under the previous session"
+                    );
+                }
+            }
         }
     }
 }
@@ -388,6 +421,12 @@ pub fn spawn(
         config.metrics_keep_days,
     )
     .ok();
+    // The binding mirrors what is ACTUALLY open (2026-10-22 review fix): a
+    // failed initial open used to leave `bound_session` naming the startup
+    // session anyway, so every later `follow_session` short-circuited on
+    // `*bound == current` and metrics stayed disabled for the whole process
+    // even after the cause cleared. `None` asks the next tick to retry.
+    let bound_session = metrics.as_ref().and(session_id);
     let shared = Arc::new(Shared {
         incidents: IncidentWriter::new(config.home.join("incidents"), config.incidents_keep),
         ring: Mutex::new(ring::SampleRing::new(config.ring_samples)),
@@ -400,7 +439,8 @@ pub fn spawn(
         started: Instant::now(),
         started_wall: Utc::now(),
         session,
-        bound_session: Mutex::new(session_id),
+        bound_session: Mutex::new(bound_session),
+        session_switch_failures: std::sync::atomic::AtomicU64::new(0),
         config,
     });
     let lag_ms = Arc::new(AtomicU64::new(0));

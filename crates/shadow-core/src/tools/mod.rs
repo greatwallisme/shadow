@@ -575,6 +575,23 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     fn running_subagents(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Every live delegation with the binding facts a presentation surface
+    /// needs to render it (2026-10-22): id, agent name, spawning `task` call
+    /// id and admission instant.
+    ///
+    /// This is the only reliable live view over a DETACHED child: the
+    /// per-segment live channel drops everything a `background: true` spawn
+    /// produces after its dispatch ack, so a surface that waits for
+    /// `subagent_start` records never shows one. Polling this is the
+    /// authoritative alternative — entries appear at admission and disappear
+    /// on every exit path of the child.
+    ///
+    /// Default empty, matching [`Self::running_subagents`]: a runner with no
+    /// stop table has no live delegation facts to report.
+    fn running_delegations(&self) -> Vec<crate::subagent::RunningDelegation> {
+        Vec::new()
+    }
 }
 
 /// The handle a background delegation returns to its caller (2026-10-19).

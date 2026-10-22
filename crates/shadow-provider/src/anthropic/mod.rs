@@ -215,7 +215,7 @@ pub struct AnthropicProvider {
     /// adapters (contract 100): a sustained failure streak fast-fails without
     /// burning network calls. Permanent client errors (auth / invalid
     /// request) never trip it, matching the sibling adapters' discipline.
-    breaker: std::sync::Mutex<crate::backoff::CircuitBreaker>,
+    breaker: std::sync::Arc<std::sync::Mutex<crate::backoff::CircuitBreaker>>,
     /// Latch + warm-up state behind ONE mutex: the pair updates atomically
     /// (a warm-up failure flips to Failed and releases the latch in a single
     /// critical section — two locks could be observed half-updated).
@@ -313,7 +313,9 @@ impl AnthropicProvider {
             config: Arc::new(config),
             capability: anthropic_capability(),
             client,
-            breaker: std::sync::Mutex::new(crate::backoff::CircuitBreaker::new()),
+            breaker: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::backoff::CircuitBreaker::new(),
+            )),
             state: std::sync::Mutex::new(AdapterState::default()),
             effort_override: RwLock::new(None),
             debug_sink: None,
@@ -421,7 +423,12 @@ impl AnthropicProvider {
         }
     }
 
-    /// Records a success on the circuit breaker, resetting the failure streak.
+    /// Records a success on the circuit breaker. Called by the stream's
+    /// completion wrapper (2026-10-22), never at dispatch time.
+    #[expect(
+        dead_code,
+        reason = "the stream-completion wrapper records the outcome through the breaker handle directly; this method pins the family-uniform no-panic record shape the backoff guard checks"
+    )]
     fn record_breaker_success(&self) {
         if let Ok(mut breaker) = self.breaker.lock() {
             breaker.record_success();
@@ -952,10 +959,15 @@ impl Provider for AnthropicProvider {
                 }
                 match self.attempt_once(&body, &mut retry_after).await {
                     Ok(response) => {
-                        self.record_breaker_success();
+                        // The breaker records this stream's outcome when the
+                        // BODY finishes (2026-10-22 review fix): a 200 whose
+                        // body then fails is a failed cycle, not a success.
                         let bytes = response.bytes_stream();
                         let sse = sse::parse_sse(bytes);
-                        let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let stream = crate::with_breaker_outcome(
+                            crate::with_idle_timeout(sse, self.config.stream_idle_timeout),
+                            std::sync::Arc::clone(&self.breaker),
+                        );
                         let streaming = crate::debug::ReportingStream::box_stream(
                             Box::pin(stream),
                             self.debug_sink.clone(),

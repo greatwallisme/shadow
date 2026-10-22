@@ -4,7 +4,7 @@
 //! the steady state and every sample inside an alert window; bounded by size
 //! rotation plus age garbage collection.
 
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use shadow_protocol::metrics_log::{MetricsLogHeader, MetricsSampleRecord};
@@ -26,6 +26,10 @@ pub struct MetricsWriter {
     file: std::fs::File,
     written: u64,
     seen: u32,
+    /// Set when a rotation could not open its fresh file (2026-10-22 review
+    /// fix): further rotations are suspended so the rename cascade cannot
+    /// unlink the inode this writer is still appending through.
+    rotation_blocked: bool,
 }
 
 impl MetricsWriter {
@@ -49,6 +53,7 @@ impl MetricsWriter {
             file,
             written,
             seen: 0,
+            rotation_blocked: false,
         })
     }
 
@@ -59,7 +64,7 @@ impl MetricsWriter {
         if !alert_window && !self.seen.is_multiple_of(STEADY_FLUSH_EVERY) {
             return;
         }
-        if self.written >= MAX_FILE_BYTES {
+        if self.written >= MAX_FILE_BYTES && !self.rotation_blocked {
             self.rotate();
         }
         let Ok(mut line) = serde_json::to_string(sample) else {
@@ -75,8 +80,19 @@ impl MetricsWriter {
 
     /// Rotates generations: `.2` dropped, `.1` → `.2`, current → `.1`, and a
     /// fresh file (with a new header) opened.
+    ///
+    /// A failure to open the fresh file is terminal for rotation (2026-10-22
+    /// review fix). The former code renamed the base away and returned with
+    /// `self.file` still on the RENAMED inode and `written` still past the
+    /// cap, so every later `maybe_append` re-ran the cascade: `.1` became
+    /// `.2`, and the next pass `remove_file`d `.2` — unlinking the very file
+    /// the writer was appending through. The history and every later sample
+    /// vanished. Now the writer keeps its current inode and stops rotating
+    /// until a later open lands, so the worst case is one oversized file
+    /// instead of silent data loss.
     fn rotate(&mut self) {
         let base = self.path.clone();
+        let previous = self.path.clone();
         for generation in (1..MAX_GENERATIONS).rev() {
             let from = rotated(&base, generation);
             let to = rotated(&base, generation + 1);
@@ -90,23 +106,52 @@ impl MetricsWriter {
         }
         let _ = std::fs::rename(&base, rotated(&base, 1));
         let Ok(file) = open_with_header(&base, self.session_id.as_deref()) else {
+            // The base file is gone (renamed to `.1`) and no new one could be
+            // opened. Keep appending through the CURRENT handle — it is the
+            // live inode — and block further rotations so the cascade cannot
+            // unlink it. `written` is left above the cap on purpose: it is
+            // what makes the block below hold.
+            self.rotation_blocked = true;
+            tracing::warn!(
+                path = %previous.display(),
+                "diagnostics could not open a rotated metrics file; \
+                 keeping the current one and suspending rotation"
+            );
             return;
         };
         self.written = file.metadata().map_or(0, |meta| meta.len());
         self.file = file;
+        self.rotation_blocked = false;
     }
 }
 
 /// Opens `path` for append, writing the `MetricsLogHeader` only when the
-/// file is new or empty: the format is one header line per file, so a
-/// session revisited in one process (A -> B -> A) keeps appending under its
-/// original header, and every rotated-in generation starts with one.
+/// file has no COMPLETE header yet: the format is one header line per file,
+/// so a session revisited in one process (A -> B -> A) keeps appending under
+/// its original header, and every rotated-in generation starts with one.
+///
+/// "No complete header" is not `len() == 0` (2026-10-22 review fix): a crash
+/// or a full disk during the header's `write_all` leaves a non-empty file
+/// whose first line is a fragment, and the next run would append samples onto
+/// it — permanently breaking the first-line-is-a-header format with no way
+/// to recover. The check below parses the first line instead, and terminally
+/// truncates a fragment so exactly one real header lands.
 fn open_with_header(path: &Path, session_id: Option<&str>) -> std::io::Result<std::fs::File> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    if file.metadata()?.len() == 0 {
+    let has_header = first_line_is_header(path)?;
+    let mut file = if has_header {
+        std::fs::OpenOptions::new().append(true).open(path)?
+    } else {
+        // `create + write` truncates any fragment the previous run left, so
+        // the header is written exactly once into an empty file. Truncating
+        // is safe here: a file without a complete header holds no valid
+        // sample either (the first line must be the header).
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?
+    };
+    if !has_header {
         let header = MetricsLogHeader::new(
             session_id.map(str::to_owned),
             std::process::id(),
@@ -119,6 +164,27 @@ fn open_with_header(path: &Path, session_id: Option<&str>) -> std::io::Result<st
         file.write_all(line.as_bytes())?;
     }
     Ok(file)
+}
+
+/// Whether `path`'s FIRST line parses as a [`MetricsLogHeader`] (2026-10-22
+/// review fix). A missing or empty file, or a first line that is a partial
+/// write, all report `false` — the caller then creates a fresh header.
+fn first_line_is_header(path: &Path) -> std::io::Result<bool> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut first = String::new();
+    std::io::BufReader::new(file).read_line(&mut first)?;
+    if first.is_empty() {
+        return Ok(false);
+    }
+    // A partial write has no newline: it cannot be a complete record.
+    if !first.ends_with('\n') {
+        return Ok(false);
+    }
+    Ok(serde_json::from_str::<MetricsLogHeader>(first.trim_end()).is_ok())
 }
 
 /// The rotated generation path (`<name>.jsonl.1`).
@@ -272,6 +338,73 @@ mod tests {
             .filter(|line| serde_json::from_str::<MetricsSampleRecord>(line).is_ok())
             .count();
         assert_eq!(samples, 2, "both visits' samples land under the one header");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_header_fragment_is_repaired_not_appended_to() {
+        // 2026-10-22 review fix: the old `len() == 0` test treated a
+        // crash-truncated header as already present, so the next run appended
+        // samples onto the fragment and the file's first line parsed as
+        // neither header nor sample forever.
+        let dir = temp_dir("partial-header");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("session-p.jsonl");
+        std::fs::write(&path, r#"{"format":"shadow-metrics-lo"#).expect("fragment");
+        let mut writer = MetricsWriter::open(&dir, Some("session-p"), 7).expect("opens");
+        writer.maybe_append(&sample(0), true);
+        let body = std::fs::read_to_string(&path).expect("reads");
+        let first = body.lines().next().expect("has first line");
+        assert!(
+            serde_json::from_str::<MetricsLogHeader>(first).is_ok(),
+            "the fragment is replaced by a real header: {first}"
+        );
+        assert!(
+            !body.contains("shadow-metrics-lo\""),
+            "the partial fragment is gone: {body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_blocked_rotation_keeps_the_live_inode() {
+        // 2026-10-22 review fix: when the fresh file cannot be opened after
+        // the rename, the writer used to keep appending through the RENAMED
+        // inode with `written` still past the cap, so every later append
+        // re-ran the cascade — `.1` became `.2` and the next pass
+        // `remove_file`d `.2`, unlinking the file still being written.
+        //
+        // The reproduction needs rename to succeed while create fails (the
+        // ENOSPC shape), which a test cannot stage portably, so this pins the
+        // GUARD the fix introduced: once rotation is blocked, no further
+        // cascade runs and every sample keeps landing.
+        let dir = temp_dir("blocked-rotation");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut writer = MetricsWriter::open(&dir, Some("session-r"), 7).expect("opens");
+        writer.written = MAX_FILE_BYTES;
+        // Enter the state a failed fresh-open leaves behind: the live inode
+        // has been renamed to `.1` and rotation is suspended.
+        std::fs::rename(dir.join("session-r.jsonl"), dir.join("session-r.jsonl.1"))
+            .expect("rename");
+        writer.rotation_blocked = true;
+        for index in 0..4 {
+            writer.maybe_append(&sample(index), true);
+        }
+        assert!(
+            !dir.join("session-r.jsonl.2").exists(),
+            "a blocked rotation never advances the cascade"
+        );
+        let live = dir.join("session-r.jsonl.1");
+        assert!(live.is_file(), "the live inode survives");
+        let body = std::fs::read_to_string(&live).expect("reads");
+        let samples = body
+            .lines()
+            .filter(|line| serde_json::from_str::<MetricsSampleRecord>(line).is_ok())
+            .count();
+        assert_eq!(
+            samples, 4,
+            "every later sample kept landing in the live inode: {body}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

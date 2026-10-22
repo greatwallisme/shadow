@@ -205,7 +205,7 @@ pub struct OpenAIProvider {
     /// Circuit breaker over consecutive capacity failures, mirroring the
     /// DeepSeek adapter (contract 080: both /chat/completions adapters share
     /// the same reliability constants from the crate-level single source).
-    breaker: std::sync::Mutex<CircuitBreaker>,
+    breaker: std::sync::Arc<std::sync::Mutex<CircuitBreaker>>,
     /// Runtime effort override (contract 182): `None` falls back to the
     /// constructor value. A TUI `/effort` swap lands here between turns and
     /// reaches the wire on the next request — the deliberate session-only
@@ -243,7 +243,7 @@ impl OpenAIProvider {
             config: Arc::new(config),
             capability: ProviderCapability::openai(),
             client,
-            breaker: std::sync::Mutex::new(CircuitBreaker::new()),
+            breaker: std::sync::Arc::new(std::sync::Mutex::new(CircuitBreaker::new())),
             effort_override: RwLock::new(None),
             debug_sink: None,
         }
@@ -374,7 +374,12 @@ impl OpenAIProvider {
         }
     }
 
-    /// Records a success, resetting the failure streak.
+    /// Records a success, resetting the failure streak. Called by the
+    /// stream's completion wrapper (2026-10-22), never at dispatch time.
+    #[expect(
+        dead_code,
+        reason = "the stream-completion wrapper records the outcome through the breaker handle directly; this method pins the family-uniform no-panic record shape the backoff guard checks"
+    )]
     fn record_success(&self) {
         if let Ok(mut breaker) = self.breaker.lock() {
             breaker.record_success();
@@ -512,10 +517,15 @@ impl Provider for OpenAIProvider {
                 }
                 match self.attempt_once(&body, &mut retry_after).await {
                     Ok(resp) => {
-                        self.record_success();
+                        // The breaker records this stream's outcome when the
+                        // BODY finishes (2026-10-22 review fix): a 200 whose
+                        // body then fails is a failed cycle, not a success.
                         let bytes = resp.bytes_stream();
                         let sse = sse::parse_sse(bytes);
-                        let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let stream = crate::with_breaker_outcome(
+                            crate::with_idle_timeout(sse, self.config.stream_idle_timeout),
+                            std::sync::Arc::clone(&self.breaker),
+                        );
                         let streaming = crate::debug::ReportingStream::box_stream(
                             Box::pin(stream),
                             self.debug_sink.clone(),
@@ -1497,6 +1507,91 @@ mod tests {
         assert!(
             matches!(sixth, Err(crate::error::ProviderError::CircuitOpen)),
             "open breaker fails fast"
+        );
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_body_failure_after_200_counts_toward_the_breaker() {
+        // 2026-10-22 review fix: the adapter recorded a breaker SUCCESS as
+        // soon as `attempt_once` yielded a 200, before reading a single SSE
+        // frame. A gateway that answers 200 and then resets the connection
+        // therefore reset the streak on every request: the breaker never
+        // opened, and the "5 genuinely failed cycles" contract was
+        // unreachable for exactly the outage shape it exists for.
+        //
+        // Each call below gets a 200 whose body is a truncated SSE frame with
+        // no terminating [DONE]; the stream surfaces a failure. Five such
+        // cycles must open the circuit.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = read_request(&mut stream);
+                // A 200 whose advertised body is truncated: the headers
+                // promise N bytes and the connection closes early, so the
+                // transport surfaces an error while the body is read — the
+                // real "gateway answers then dies" shape.
+                let partial = "data: {\"choices\":";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\n\r\n{partial}",
+                    partial.len() + 512
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut config = OpenAIProviderConfig::new("gpt-5")
+            .base_url(format!("http://{addr}"))
+            .effort(EffortLevel::High);
+        config.max_retries = 0;
+        let provider = OpenAIProvider::with_credential(config, Secret::new("test-key".to_owned()));
+        for _call in 0..5 {
+            let outcome = provider.stream_chat(mock_request()).await;
+            if let Ok(mut stream) = outcome {
+                // Drive the body: the failure is raised while reading it.
+                while stream.next().await.is_some() {}
+            }
+        }
+        assert!(
+            provider.breaker_is_open(),
+            "five failed bodies must open the circuit"
+        );
+        assert!(
+            matches!(
+                provider.stream_chat(mock_request()).await,
+                Err(crate::error::ProviderError::CircuitOpen)
+            ),
+            "the open breaker fails fast"
+        );
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_clean_body_still_resets_the_breaker() {
+        // The other half: a body that ends cleanly must still count as a
+        // success, or the new accounting would open the breaker on a healthy
+        // endpoint.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let _ = read_request(&mut stream);
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                "data: [DONE]\n\n",
+            );
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let mut stream = provider.stream_chat(mock_request()).await.expect("streams");
+        while stream.next().await.is_some() {}
+        assert!(
+            !provider.breaker_is_open(),
+            "a clean body leaves the circuit closed"
         );
         handle.join().expect("server thread joins");
     }

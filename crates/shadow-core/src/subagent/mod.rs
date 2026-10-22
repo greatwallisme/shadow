@@ -16,8 +16,8 @@
 //! taken, pushes fail silently and the batch drain stays the only face — the
 //! pre-187 shape.
 
-use std::io::Read as _;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt as _;
 
 use shadow_protocol::event::EventOrigin;
 use shadow_protocol::{Event, EventKind};
@@ -340,14 +340,20 @@ pub struct SubagentRuntime {
     /// dropped receiver simply turns later pushes into no-ops (the vec
     /// sink keeps everything).
     live_channel: Arc<std::sync::Mutex<tokio::sync::mpsc::Sender<Event>>>,
-    /// The per-delegation stop table (2026-10-20): `subagent_id -> flag`.
+    /// The per-delegation stop table (2026-10-20): `subagent_id -> entry`.
     /// The runtime's single cancel flag (contract 188) aborts the WHOLE
     /// turn; this one targets ONE child, which is what an operator watching
     /// the live view or a main agent reviewing its own fan-out needs. A child
     /// publishes its entry at admission and removes it on every exit path
     /// (the guard below owns the removal), so a stale id can never resolve
     /// to a flag that a later spawn reused.
-    stops: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    ///
+    /// The entry also carries the binding facts a presentation surface needs
+    /// (2026-10-22). The live channel is TOOL-SEGMENT scoped, so a detached
+    /// child's records are dropped the moment its dispatch ack returns; this
+    /// table is then the only in-process source that still knows the child is
+    /// running and which parent card it belongs to.
+    stops: std::sync::Mutex<std::collections::HashMap<String, StopEntry>>,
     /// The producer-side run-log writer (contract 211 single-writer form,
     /// 2026-10-21): installed by [`Self::with_run_log`], or derived on the
     /// first spawn from the base context (`<task_root>/.shadow` + the
@@ -418,10 +424,10 @@ impl SubagentRuntime {
         let Ok(stops) = self.stops.lock() else {
             return false;
         };
-        let Some(flag) = stops.get(subagent_id) else {
+        let Some(entry) = stops.get(subagent_id) else {
             return false;
         };
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        entry.flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
     }
 
@@ -436,12 +442,60 @@ impl SubagentRuntime {
             .unwrap_or_default()
     }
 
+    /// Every live delegation with the binding facts a presentation surface
+    /// needs (2026-10-22): id, agent name, the spawning `task` call id and
+    /// the admission instant.
+    ///
+    /// This is the authoritative "still running" set for DETACHED children,
+    /// whose records never reach the live channel: the channel is re-armed
+    /// per tool segment, so a `background: true` call loses every record
+    /// after its dispatch ack. Entries are inserted at admission and removed
+    /// by [`StopGuard`], so the set starts and stops the row exactly.
+    ///
+    /// Sorted by admission instant so a caller can render a stable order
+    /// without re-deriving one.
+    #[must_use]
+    pub fn running_delegations(&self) -> Vec<RunningDelegation> {
+        let Ok(stops) = self.stops.lock() else {
+            return Vec::new();
+        };
+        let mut running: Vec<RunningDelegation> = stops
+            .iter()
+            .map(|(subagent_id, entry)| RunningDelegation {
+                subagent_id: subagent_id.clone(),
+                agent_name: entry.agent_name.clone(),
+                parent_call_id: entry.parent_call_id.clone(),
+                started_at: entry.started_at,
+            })
+            .collect();
+        running.sort_by(|left, right| {
+            left.started_at
+                .cmp(&right.started_at)
+                .then_with(|| left.subagent_id.cmp(&right.subagent_id))
+        });
+        running
+    }
+
     /// Registers one delegation's stop flag (2026-10-20) and returns the
     /// flag the drive loop polls. Paired with [`StopGuard`].
-    fn publish_stop(&self, subagent_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    fn publish_stop(
+        &self,
+        subagent_id: &str,
+        agent_name: &str,
+        parent_call_id: Option<&str>,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut stops) = self.stops.lock() {
-            stops.insert(subagent_id.to_owned(), Arc::clone(&flag));
+            stops.insert(
+                subagent_id.to_owned(),
+                StopEntry {
+                    flag: Arc::clone(&flag),
+                    agent_name: agent_name.to_owned(),
+                    parent_call_id: parent_call_id.map(str::to_owned),
+                    started_at,
+                },
+            );
         }
         flag
     }
@@ -455,8 +509,11 @@ impl SubagentRuntime {
     fn arm_stop<'a>(
         &'a self,
         subagent_id: &str,
+        agent_name: &str,
+        parent_call_id: Option<&str>,
+        started_at: chrono::DateTime<chrono::Utc>,
     ) -> (Arc<std::sync::atomic::AtomicBool>, StopGuard<'a>) {
-        let flag = self.publish_stop(subagent_id);
+        let flag = self.publish_stop(subagent_id, agent_name, parent_call_id, started_at);
         let guard = StopGuard {
             runtime: self,
             subagent_id: subagent_id.to_owned(),
@@ -1036,7 +1093,10 @@ impl SubagentRuntime {
             parent_call_id: parent_call_id.map(str::to_owned),
         });
         // The per-delegation stop entry (2026-10-20): see `publish_stop`.
-        let (stop_flag, _stop_guard) = self.arm_stop(&subagent_id);
+        // The binding facts ride along (2026-10-22) — a detached child's
+        // records never reach the live channel, so this table is the only
+        // in-process source that can render its row.
+        let (stop_flag, _stop_guard) = self.arm_stop(&subagent_id, &spec.name, parent_call_id, now);
         let mut events = vec![Event {
             seq: 1,
             ts: now,
@@ -1759,7 +1819,7 @@ impl SubagentRuntime {
                     {
                         saw_text_delta = true;
                     }
-                    if let Some(body) = terminal_delivery(&turn_events, &child) {
+                    if let Some(body) = terminal_delivery(&turn_events, &child).await {
                         delivered = Some(body);
                     }
                     // Field-level attribution (contract 187): every child
@@ -1900,7 +1960,18 @@ impl SubagentRuntime {
             // (the contract-097 independent-budget face): the narration it
             // replaces is never returned, so its charge must not shrink it.
             let mut independent = ResultBudget::with_cap(SUBAGENT_TEXT_TOKEN_CAP);
-            return Ok(independent.cap_string(body));
+            // A cut delivery must SAY it was cut (2026-10-22 review fix,
+            // contract 208's marker clause). This path used to truncate
+            // silently, so an oversized `report_findings` payload reached the
+            // parent as a JSON array broken mid-element, presented as the
+            // delegation's complete product — the parent had no way to know
+            // findings were missing.
+            let (capped, truncated) = independent.take_owned(body);
+            return Ok(if truncated {
+                format!("{capped}{TEXT_TRUNCATION_MARKER}")
+            } else {
+                capped
+            });
         }
         if !saw_text_delta {
             // A tool-only child produced no text deltas: the final text is
@@ -1976,16 +2047,17 @@ impl SubagentRuntime {
 
 /// The result body of the last successful round-terminating call in one
 /// child turn (2026-10-21: the delegated finder's `report_findings`).
-fn terminal_delivery(turn: &[Event], child: &crate::agent::AgentLoop) -> Option<String> {
-    turn.iter().rev().find_map(|event| match &event.kind {
+async fn terminal_delivery(turn: &[Event], child: &crate::agent::AgentLoop) -> Option<String> {
+    let reference = turn.iter().rev().find_map(|event| match &event.kind {
         EventKind::ToolResult {
             ok: true,
             tool_name: Some(tool),
             reference,
             ..
-        } if child.terminates_round(tool) => Some(delivery_text(reference)),
+        } if child.terminates_round(tool) => Some(reference),
         _ => None,
-    })
+    })?;
+    Some(delivery_text(reference).await)
 }
 
 /// The delivered body of a round-terminating result. A report large enough
@@ -1994,7 +2066,21 @@ fn terminal_delivery(turn: &[Event], child: &crate::agent::AgentLoop) -> Option<
 /// above what the caller's `SUBAGENT_TEXT_TOKEN_CAP` budget keeps, so the
 /// read never costs more than the cap can use. An unreadable spill falls
 /// back to the reference face.
-fn delivery_text(reference: &shadow_protocol::ToolResultRef) -> String {
+///
+/// Two properties are load-bearing (2026-10-22 review fixes):
+///
+/// - The read is ASYNC. This runs on the delegation's async loop, and a cold
+///   or network-backed spill path could block a tokio worker for hundreds of
+///   milliseconds on every completion, stalling the parent's streaming and
+///   every sibling child sharing that worker.
+/// - The text is SANITIZED through the same chokepoint every other spill
+///   read-back uses. `raw_spill_outcome` deliberately writes RAW bytes
+///   because the read-back owns the pipeline; skipping it here would inject
+///   untrusted external content at parent privilege, which is the surface
+///   contract 033 exists to close. Today's only round-terminating tool
+///   (`report_findings`) declares `external_output: false`, so the hole is
+///   latent — but nothing is armed to keep a future one out.
+async fn delivery_text(reference: &shadow_protocol::ToolResultRef) -> String {
     let shadow_protocol::ToolResultRef::Spilled { path } = reference else {
         return reference.display_text();
     };
@@ -2004,12 +2090,21 @@ fn delivery_text(reference: &shadow_protocol::ToolResultRef) -> String {
         .unwrap_or(u64::MAX)
         .saturating_mul(16);
     let local = crate::tools::file_url_path(path);
-    let mut bytes = Vec::new();
-    match std::fs::File::open(local.as_ref())
-        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
-    {
-        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => reference.display_text(),
+    let read = async {
+        let file = tokio::fs::File::open(local.as_ref()).await.ok()?;
+        let mut buffer = Vec::new();
+        file.take(limit).read_to_end(&mut buffer).await.ok()?;
+        Some(buffer)
+    }
+    .await;
+    match read {
+        Some(bytes) => {
+            // The canonical pipeline (contract 033): idempotent by the
+            // wrapped-shape guard, so a delivery that is already wrapped is
+            // not wrapped twice.
+            shadow_sanitize::sanitize_for_model_context(&String::from_utf8_lossy(&bytes))
+        }
+        None => reference.display_text(),
     }
 }
 
@@ -2069,6 +2164,38 @@ fn spawn_run_log_ticker(
             }
         }
     }))
+}
+
+/// One live delegation's stop flag plus the binding facts a presentation
+/// surface renders (2026-10-22). Held in the runtime's stop table for the
+/// delegation's whole life.
+#[derive(Debug)]
+struct StopEntry {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    /// The agent definition name the child spawned from (the row's label).
+    agent_name: String,
+    /// The spawning `task` tool call's correlation id: the parent card key.
+    parent_call_id: Option<String>,
+    /// When the child was admitted (the row's elapsed anchor).
+    started_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A still-running delegation, as the operator-facing surfaces read it.
+///
+/// Deliberately its own type rather than a wider `stop flag` tuple: the
+/// presentation layer must never be able to touch the cancel plane, and the
+/// binding facts are exactly what the background band needs to render a row
+/// without any event ever arriving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningDelegation {
+    /// The runtime-minted child id — the key `stop_subagent` accepts.
+    pub subagent_id: String,
+    /// The agent definition name (the row's label).
+    pub agent_name: String,
+    /// The spawning `task` call's id (binds the row to its parent card).
+    pub parent_call_id: Option<String>,
+    /// The admission instant (the row's elapsed anchor).
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Removes one delegation's stop entry when the drive loop leaves, whatever
@@ -2163,6 +2290,15 @@ impl ResultBudget {
         };
         self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
         (kept, truncated)
+    }
+
+    /// Caps an owned string and reports whether anything was dropped
+    /// (2026-10-22 review fix): the delivered-report path must be able to
+    /// append the contract-208 truncation marker, which `cap_string` hid.
+    fn take_owned(&mut self, text: String) -> (String, bool) {
+        let mut owned = text;
+        let truncated = self.take(&mut owned);
+        (owned, truncated)
     }
 
     /// Caps a standalone result string through this budget (used for the
@@ -2507,6 +2643,13 @@ impl SubagentRunner for TaskRunner {
     /// The live delegation ids this runner can stop (2026-10-20).
     fn running_subagents(&self) -> Vec<String> {
         self.runtime.running_subagents()
+    }
+
+    /// The live delegations with their binding facts (2026-10-22) — the
+    /// presentation poll that replaces the segment-scoped live channel for
+    /// detached children.
+    fn running_delegations(&self) -> Vec<RunningDelegation> {
+        self.runtime.running_delegations()
     }
 
     /// The completion wake source (2026-10-19), re-read by hosts per idle

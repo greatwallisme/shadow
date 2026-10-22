@@ -555,6 +555,13 @@ pub enum SubagentState {
     Failed,
     /// Resume replay: no stop record was ever seen for this row.
     Unknown,
+    /// The delegation left the runner's live set and no stop record reached
+    /// this model (2026-10-22). Distinct from [`Self::Unknown`] on purpose:
+    /// `Unknown` reports a LOST record (a defect worth seeing), while this
+    /// state reports only what the poll can actually know — the child is no
+    /// longer running. It is what a polled background row folds to, and it
+    /// claims no outcome, because the poll never observes one.
+    Retired,
     /// The owning `task` call resolved while this row still ran and no stop
     /// record came (2026-10-21: an operator interrupt drops the delegation
     /// before its stop record is written). The child is gone; the elapsed
@@ -1072,6 +1079,25 @@ fn running_background_rows(model: &Model) -> impl Iterator<Item = &SubagentRow> 
 /// How many background delegations are running (the band's title count).
 fn background_running_count(model: &Model) -> usize {
     running_background_rows(model).count()
+}
+
+/// A `Running` row built from the runner's live set (2026-10-22), for a
+/// detached delegation whose `subagent_start` record never reached the
+/// model. Deliberately identical in shape to the event-delivered row in
+/// [`Model::apply_subagent_start`]: the same label rule (agent name alone),
+/// the same admission timestamp as the elapsed anchor, and no live action or
+/// token count — those only exist on the event face, and inventing zeros
+/// would claim measurements the poll never made.
+fn live_row(delegation: &shadow_core::subagent::RunningDelegation) -> SubagentRow {
+    SubagentRow {
+        subagent_id: delegation.subagent_id.clone(),
+        label: delegation.agent_name.clone(),
+        usage: None,
+        state: SubagentState::Running,
+        started_at: Some(delegation.started_at),
+        last_action: String::new(),
+        tokens_live: 0,
+    }
 }
 
 /// The lag notice's stable prefix (2026-10-20): [`Model::note_live_view_lag`]
@@ -2877,6 +2903,7 @@ fn subagent_row_face(row: &SubagentRow) -> String {
             )
         }
         SubagentState::Unknown => format!("{} · unknown outcome (stop record lost)", row.label),
+        SubagentState::Retired => format!("{} · ended (no stop record)", row.label),
         SubagentState::Interrupted { elapsed_ms } => {
             format!(
                 "{} · interrupted after {}",
@@ -2903,14 +2930,16 @@ fn usage_tokens_face(usage: &SubagentUsageFold) -> String {
 
 /// The row's lifecycle glyph (review 187-F26 single source): hourglass while
 /// running, check when the stop record said ok, cross when it said failed,
-/// and a bare marker for the replay-archived unknown terminal.
+/// a bare marker for the replay-archived unknown terminal, and the same bare
+/// marker for a polled row the runner no longer lists (`Retired` claims no
+/// outcome, so it must not borrow the failure cross).
 #[must_use]
 fn subagent_row_glyph(row: &SubagentRow) -> &'static str {
     match row.state {
         SubagentState::Running => "\u{23f3}",
         SubagentState::Finished => "\u{2713}",
         SubagentState::Failed | SubagentState::Interrupted { .. } => "\u{2717}",
-        SubagentState::Unknown => "\u{00b7}",
+        SubagentState::Unknown | SubagentState::Retired => "\u{00b7}",
     }
 }
 
@@ -3849,7 +3878,7 @@ impl Model {
                     return;
                 }
                 if summary {
-                    self.clear_timeline();
+                    self.clear_timeline_for_compaction();
                 }
                 let (reason, strategy, tokens_before, tokens_after) = match &event.kind {
                     EventKind::Compaction {
@@ -4683,6 +4712,98 @@ impl Model {
         }
     }
 
+    /// Reconciles the `task` cards' delegation rows against the runner's
+    /// live set (2026-10-22). Returns whether anything changed.
+    ///
+    /// A DETACHED (`background: true`) delegation cannot be tracked by its
+    /// events: the runtime's live channel is re-armed per tool segment, so
+    /// the dispatch ack ends the segment and every record after it — the
+    /// `subagent_start` that would create the row included — is dropped. The
+    /// pinned background band therefore has to be driven by a POLL of the
+    /// runtime's stop table, which is authoritative for "still running" and
+    /// carries the binding facts the row needs.
+    ///
+    /// Idempotent by construction: a row present in `running` is created once
+    /// and left alone afterwards (so an event-delivered `last_action`, live
+    /// token count or usage rollup survives every tick), and a row whose
+    /// child has left the set is folded to [`SubagentState::Retired`] — the
+    /// only terminal state that does not claim an outcome the poll cannot
+    /// know. That fold is what lets the band disappear; without it a
+    /// background row would stay `Running` forever, since
+    /// [`Self::apply_tool_result`] deliberately skips the `Interrupted`
+    /// freeze for background cards.
+    ///
+    /// Foreground delegations are untouched: their rows are owned by their
+    /// events and their call is still in flight.
+    pub fn sync_running_delegations(
+        &mut self,
+        running: &[shadow_core::subagent::RunningDelegation],
+    ) -> bool {
+        let mut touched = false;
+        for block in &mut self.blocks {
+            let TimelineBlock::Tool { card, height } = block else {
+                continue;
+            };
+            if !card.is_background_delegation() {
+                continue;
+            }
+            // Hoisted out of the borrow: the card's id is all the binding
+            // rule reads, and the rows borrow below is mutable.
+            let call_id = card.call_id.clone();
+            let bound: Vec<&shadow_core::subagent::RunningDelegation> = running
+                .iter()
+                .filter(|delegation| delegation.parent_call_id.as_deref() == Some(&call_id))
+                .collect();
+            let Some(rows) = card.subagent_rows.as_mut() else {
+                // A detached card with no rows yet is the normal case: the
+                // start record never arrives. Seed it from the live set.
+                if bound.is_empty() {
+                    continue;
+                }
+                let live: Vec<SubagentRow> = bound
+                    .iter()
+                    .map(|delegation| live_row(delegation))
+                    .collect();
+                card.subagent_rows = Some(Box::new(live));
+                height.invalidate();
+                touched = true;
+                continue;
+            };
+            for delegation in &bound {
+                if rows
+                    .iter()
+                    .any(|row| row.subagent_id == delegation.subagent_id)
+                {
+                    continue;
+                }
+                rows.push(live_row(delegation));
+                height.invalidate();
+                touched = true;
+            }
+            // A row the poll no longer reports as running has no record
+            // coming: fold it to the honest retired terminal. A row already
+            // terminal (an event-delivered stop won the race) is left as is.
+            for row in rows.iter_mut() {
+                if row.state != SubagentState::Running {
+                    continue;
+                }
+                if running
+                    .iter()
+                    .any(|delegation| delegation.subagent_id == row.subagent_id)
+                {
+                    continue;
+                }
+                row.state = SubagentState::Retired;
+                height.invalidate();
+                touched = true;
+            }
+        }
+        if touched {
+            self.invalidate_wrapped_height();
+        }
+        touched
+    }
+
     /// Archives the replay state of the subagent rows (review 187-F15):
     /// after a resumed session's event replay, every row still `Running`
     /// has lost its stop record — the delegation crashed mid-run. Folding
@@ -5263,6 +5384,25 @@ impl Model {
         self.invalidate_wrapped_height();
     }
 
+    /// The compaction clear (2026-10-22 review fix).
+    ///
+    /// A full-summary compaction drops the transcript it summarized — but a
+    /// DETACHED delegation's `task` card is not transcript, it is live state:
+    /// wiping it erased the rows the pinned background band derives from, so
+    /// the band vanished mid-run while the child kept working, and the
+    /// child's eventual `SubagentStop` had no owning row left to fold into.
+    /// The anchor cards are carried across the clear for the same reason the
+    /// timeline budget never evicts them (see [`is_live_delegation_anchor`]).
+    fn clear_timeline_for_compaction(&mut self) {
+        let live: Vec<TimelineBlock> = std::mem::take(&mut self.blocks)
+            .into_iter()
+            .filter(is_live_delegation_anchor)
+            .collect();
+        self.clear_timeline();
+        self.blocks.extend(live);
+        self.invalidate_wrapped_height();
+    }
+
     /// Zeroes the per-session counters (`/clear` semantics, claude-code
     /// parity): a cleared conversation is a new session, so the turn count
     /// and the usage flow restart from zero.
@@ -5796,6 +5936,26 @@ impl Renderer {
             // degenerate-frame rule: a borders-only card reads as garbage).
             return dock;
         }
+        // The background band is reserved FIRST (2026-10-22 review fix).
+        // It used to be appended last and share the shrinking budget, so any
+        // peek panel large enough to exhaust `remaining` silently dropped it
+        // — precisely when a detached fan-out was running and the operator
+        // needed it. The panels are operator-opened and closeable (so losing
+        // one is recoverable); the band is not opened by anyone and has no
+        // key to bring it back. Reserving it first inverts that: the band
+        // always fits, and a squeezed panel is the one that yields.
+        let background = self.background_band_rows(model);
+        if !background.is_empty() {
+            let height =
+                usize::from(u16::try_from(background.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+            if height >= 2 {
+                dock.cards.push((
+                    DockedCard::Background,
+                    u16::try_from(height).unwrap_or(u16::MAX),
+                ));
+                remaining -= height;
+            }
+        }
         if model.tasks_panel_open {
             let rows = self.task_panel_rows(model, area.height, u16::MAX);
             if !rows.is_empty() {
@@ -5837,18 +5997,6 @@ impl Renderer {
             if height >= 2 {
                 dock.cards
                     .push((DockedCard::Vault, u16::try_from(height).unwrap_or(u16::MAX)));
-                remaining -= height;
-            }
-        }
-        let background = self.background_band_rows(model);
-        if !background.is_empty() {
-            let height =
-                usize::from(u16::try_from(background.len() + 2).unwrap_or(u16::MAX)).min(remaining);
-            if height >= 2 {
-                dock.cards.push((
-                    DockedCard::Background,
-                    u16::try_from(height).unwrap_or(u16::MAX),
-                ));
             }
         }
         dock.height = u16::try_from(
@@ -5900,7 +6048,12 @@ impl Renderer {
                     }
                 }
                 DockedCard::Background => {
-                    let rows = self.background_band_rows(model);
+                    // Fold to the rows this band can actually show, so a
+                    // clipped band still ends with its `+N more` marker
+                    // (2026-10-22 review fix) instead of silently dropping
+                    // both trailing names and the marker.
+                    let inner = usize::from(zone.height).saturating_sub(2);
+                    let rows = self.background_band_rows_within(model, inner);
                     let running = background_running_count(model);
                     let title = format!(" background ({running}) ");
                     self.draw_floating_card(frame, zone, rows, title, None);
@@ -5914,10 +6067,37 @@ impl Renderer {
     /// [`BACKGROUND_BAND_MAX_ROWS`], then a `+N more` row. Measure and paint
     /// both call this, so the band height and its content cannot disagree.
     fn background_band_rows(&self, model: &Model) -> Vec<Line<'static>> {
+        // The unclipped band: up to `BACKGROUND_BAND_MAX_ROWS` names AND the
+        // fold marker, so the folding budget is one more than the name cap.
+        self.background_band_rows_within(model, BACKGROUND_BAND_MAX_ROWS + 1)
+    }
+
+    /// The band's rows folded to fit `inner` content rows (2026-10-22 review
+    /// fix).
+    ///
+    /// The measured height can be clipped by the dock budget, and the paint
+    /// half used to draw the unclipped row set into that smaller zone: the
+    /// trailing names AND the `+N more` marker were silently cut, so an
+    /// operator seeing `background (7)` over two names had no hint that five
+    /// were hidden. Folding to the rows that will actually be painted keeps
+    /// the count honest — when the budget is tight the marker is what
+    /// survives, because it is the row that explains the truncation.
+    fn background_band_rows_within(&self, model: &Model, inner: usize) -> Vec<Line<'static>> {
         let mut rows = Vec::new();
         let mut hidden = 0usize;
+        // One row is owed to the `+N more` marker when anything is hidden,
+        // so the visible names get `inner` rows only when nothing is left
+        // over, and `inner - 1` when a marker is needed.
+        let total = running_background_rows(model).count();
+        let names = total.min(BACKGROUND_BAND_MAX_ROWS);
+        let will_hide = total > names;
+        let allowance = if will_hide {
+            inner.saturating_sub(1).min(names)
+        } else {
+            inner.min(names)
+        };
         for row in running_background_rows(model) {
-            if rows.len() < BACKGROUND_BAND_MAX_ROWS {
+            if rows.len() < allowance {
                 rows.push(Line::from(vec![
                     self.span(
                         format!("{} ", subagent_row_glyph(row)),
@@ -17816,6 +17996,151 @@ mod dream_tests {
             .collect()
     }
 
+    /// Spawns one background `task` card and lands its dispatch
+    /// acknowledgement, WITHOUT any `SubagentStart`: this is the production
+    /// shape (the live channel is torn down before the child is polled), so
+    /// the rows must come from the runner poll.
+    fn background_dispatch_only(model: &mut Model) {
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-bg".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({
+                    "description": "review",
+                    "prompt": "p",
+                    "background": true
+                }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::ToolResult {
+                notice: None,
+                duration_ms: None,
+                call_id: "call-bg".to_owned(),
+                ok: true,
+                tool_name: Some("task".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline(
+                    "delegation started in the background: d-1".to_owned(),
+                ),
+            },
+        ));
+    }
+
+    fn live(
+        id: &str,
+        label: &str,
+        started_offset_secs: i64,
+    ) -> shadow_core::subagent::RunningDelegation {
+        shadow_core::subagent::RunningDelegation {
+            subagent_id: id.to_owned(),
+            agent_name: label.to_owned(),
+            parent_call_id: Some("call-bg".to_owned()),
+            started_at: chrono::DateTime::from_timestamp(1_000 + started_offset_secs, 0)
+                .expect("fixed epoch"),
+        }
+    }
+
+    #[test]
+    fn test_band_renders_from_the_runner_poll_alone() {
+        // 2026-10-22 root cause: a detached child's records never reach the
+        // model, so the band must be drivable by the runner poll with ZERO
+        // SubagentStart events. The former tests all injected the start
+        // record, which is exactly what production drops.
+        let mut model = Model::new();
+        background_dispatch_only(&mut model);
+        assert!(
+            tool_card_of(&model).subagent_rows().is_empty(),
+            "the ack alone creates no rows"
+        );
+        assert!(model.sync_running_delegations(&[live("sub-0", "finder-0", 0)]));
+        let lines = render_lines(&mut model, 80, 30);
+        let title = lines
+            .iter()
+            .position(|line| line.contains("background (1)"))
+            .unwrap_or_else(|| panic!("the band renders from the poll alone: {lines:#?}"));
+        assert!(lines[title + 1].contains("finder-0"), "{lines:#?}");
+    }
+
+    #[test]
+    fn test_runner_poll_is_idempotent_and_preserves_event_data() {
+        // Every tick re-polls: a second sync must not duplicate the row, and
+        // a live action/usage an event did deliver must survive the poll.
+        let mut model = Model::new();
+        background_dispatch_only(&mut model);
+        let running = [live("sub-0", "finder-0", 0)];
+        assert!(model.sync_running_delegations(&running));
+        assert!(
+            !model.sync_running_delegations(&running),
+            "the second poll changes nothing"
+        );
+        assert_eq!(tool_card_of(&model).subagent_rows().len(), 1);
+        // An event-delivered action lands, then another poll keeps it.
+        model.apply(typed_event(
+            3,
+            EventKind::ToolCall {
+                call_id: "inner".to_owned(),
+                tool_name: "grep".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+        ));
+        model.sync_running_delegations(&running);
+        assert_eq!(tool_card_of(&model).subagent_rows().len(), 1);
+    }
+
+    #[test]
+    fn test_retired_delegation_leaves_the_band() {
+        // The poll is what makes the band disappear: the runtime removes the
+        // stop entry on every exit, and a row with no event-recorded stop
+        // must fold to Retired rather than tick `Running` forever.
+        let mut model = Model::new();
+        background_dispatch_only(&mut model);
+        model.sync_running_delegations(&[live("sub-0", "finder-0", 0)]);
+        assert!(model.sync_running_delegations(&[]));
+        let row = &tool_card_of(&model).subagent_rows()[0];
+        assert_eq!(
+            row.state,
+            SubagentState::Retired,
+            "a child the runner no longer lists is retired, not a lost diagnosis"
+        );
+        let lines = render_lines(&mut model, 80, 30);
+        assert!(
+            !lines.iter().any(|line| line.contains("background (")),
+            "no running child, no band: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn test_runner_poll_leaves_foreground_cards_alone() {
+        // A blocking `task` owns its rows through its events; the poll must
+        // not seed or retire them (its call is still in flight).
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-fg".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "description": "review", "prompt": "p" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-fg".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        assert!(!model.sync_running_delegations(&[]));
+        assert_eq!(
+            tool_card_of(&model).subagent_rows()[0].state,
+            SubagentState::Running
+        );
+    }
+
     /// Spawns one background `task` card with `children` running rows and
     /// lands its dispatch acknowledgement (the detached call resolves at
     /// once while the children keep running).
@@ -17933,6 +18258,83 @@ mod dream_tests {
         assert!(
             !lines.iter().any(|line| line.contains("background (")),
             "no running background child, no band: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn test_clipped_band_keeps_its_fold_marker() {
+        // 2026-10-22 review fix: when the dock budget clipped the band, the
+        // paint half used to render the unclipped row set into a smaller
+        // zone, silently cutting the trailing names AND the `+N more`
+        // marker — `background (7)` over two names with no hint about five.
+        let mut model = Model::new();
+        background_fanout(&mut model, 7);
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        // Two inner rows: one name plus the fold marker must survive.
+        let rows = renderer.background_band_rows_within(&model, 2);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.last()
+                .is_some_and(|row| row.to_string().contains("more")),
+            "the marker is what explains the cut: {rows:?}"
+        );
+        // A one-row budget still keeps the marker rather than a bare name.
+        let rows = renderer.background_band_rows_within(&model, 1);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].to_string().contains("more"), "{rows:?}");
+    }
+
+    #[test]
+    fn test_background_band_survives_a_full_compaction_clear() {
+        // 2026-10-22 review fix: a full-summary compaction's clear_timeline
+        // wiped the live delegation's card, so the band vanished while the
+        // child was still working and the eventual stop had no owning row.
+        let mut model = Model::new();
+        model.sync_running_delegations(&[]); // no-op, just keep the type honest
+        background_dispatch_only(&mut model);
+        let live = [live("sub-0", "finder-0", 0)];
+        model.sync_running_delegations(&live);
+        assert!(!model.blocks.is_empty());
+        model.clear_timeline_for_compaction();
+        let lines = render_lines(&mut model, 80, 30);
+        assert!(
+            lines.iter().any(|line| line.contains("background (1)")),
+            "the band survives the compaction clear: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn test_band_is_reserved_before_the_dock_panels() {
+        // 2026-10-22 review fix: the band used to be appended LAST and share
+        // the shrinking budget, so an open `/status` big enough to exhaust
+        // `remaining` dropped it entirely — exactly while a fan-out ran.
+        let mut model = Model::new();
+        background_dispatch_only(&mut model);
+        model.sync_running_delegations(&[live("sub-0", "finder-0", 0)]);
+        // A tall /status: many lines, so its measured height alone would
+        // exhaust a 12-row terminal's dock budget.
+        model.status_panel = Some(StatusPanel::from_status_text(
+            &(0..30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).expect("terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            text.contains("background (1)"),
+            "the band outranks a closeable panel: {text}"
         );
     }
 

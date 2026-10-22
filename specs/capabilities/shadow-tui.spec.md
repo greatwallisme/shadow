@@ -2424,6 +2424,38 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 构造条带行
   那么 条带为空
 
+场景: 后台条带由运行时轮询驱动、不依赖子代理事件（2026-10-22 根因修订）
+  测试:
+    过滤: test_band_renders_from_the_runner_poll_alone
+    层级: 单元
+  假设 一张 background 为 true 的 task 卡只有派发确认、没有任何 subagent_start 记录（生产真实形态：活通道按工具段重建，确认返回与段结束之间的记录全部丢弃）
+  当 按运行时仍在运行集合轮询同步一次
+  那么 条带标题含运行数并列出该子代理行
+
+场景: 轮询同步幂等且不覆盖事件带来的实时数据
+  测试:
+    过滤: test_runner_poll_is_idempotent_and_preserves_event_data
+    层级: 单元
+  假设 同一子代理连续两次出现在仍在运行集合中，其间有一条 tool_call 事件落到该行
+  当 再同步一次
+  那么 行数为 1（不重复建行），且第二次同步报告无变化
+
+场景: 子代理退出运行集合后离开条带并不再假装运行
+  测试:
+    过滤: test_retired_delegation_leaves_the_band
+    层级: 单元
+  假设 后台行由轮询建立、且该子代理的 stop 记录从未到达
+  当 运行时仍在运行集合变空并同步
+  那么 行折叠为未知结局、条带消失（不再以 Running 无限计时）
+
+场景: 轮询同步不触碰前台 task 的行
+  测试:
+    过滤: test_runner_poll_leaves_foreground_cards_alone
+    层级: 单元
+  假设 前台 task 卡带一行运行中子代理，运行时仍在运行集合为空
+  当 同步
+  那么 该行仍为运行中、同步报告无变化
+
 <!-- 来源: shadow-214-tui-narrow-table-adaptive -->
 ### Rule: shadow-214-tui-narrow-table-adaptive — 无归组场景收编（M3 全量搬定夺）
 

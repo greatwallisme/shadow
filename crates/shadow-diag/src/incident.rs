@@ -376,6 +376,88 @@ mod tests {
     }
 
     #[test]
+    fn test_failed_initial_metrics_open_is_retried() {
+        // 2026-10-22 review fix: `spawn` used to seed `bound_session` with the
+        // startup session even when the initial `MetricsWriter::open` failed,
+        // so `follow_session` short-circuited on `*bound == current` forever
+        // and metrics stayed off for the whole process. The binding must
+        // describe what is ACTUALLY open.
+        let home = std::env::temp_dir().join(format!(
+            "shadow-diag-test-initial-open-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let blocker = home.join("metrics").join("first.jsonl");
+        std::fs::create_dir_all(&blocker).expect("blocker dir");
+        let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
+        let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let handle = crate::spawn(config, std::sync::Arc::clone(&session), None, |_alert| {})
+                .expect("spawn");
+            let shared = &handle.as_share().shared;
+            assert_eq!(
+                shared.bound_session.lock().expect("bound").as_deref(),
+                None,
+                "a failed initial open must leave the binding empty, not claim the session"
+            );
+            std::fs::remove_dir(&blocker).expect("blocker removed");
+            shared.follow_session();
+            assert_eq!(
+                shared.bound_session.lock().expect("bound").as_deref(),
+                Some("first"),
+                "the next tick retries and binds"
+            );
+        });
+        assert!(home.join("metrics").join("first.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_repeated_session_switch_failure_is_counted() {
+        // The failure counter behind the throttled warn: a switch that keeps
+        // failing must be visible as a growing count, not silently retried.
+        let home = std::env::temp_dir().join(format!(
+            "shadow-diag-test-switch-failures-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let blocker = home.join("metrics").join("resumed.jsonl");
+        std::fs::create_dir_all(&blocker).expect("blocker dir");
+        let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
+        let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let handle = crate::spawn(config, std::sync::Arc::clone(&session), None, |_alert| {})
+                .expect("spawn");
+            let shared = &handle.as_share().shared;
+            *session.write().expect("cell") = Some("resumed".to_owned());
+            for _ in 0..3 {
+                shared.follow_session();
+            }
+            assert_eq!(
+                shared
+                    .session_switch_failures
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                3,
+                "every failed switch is counted (the warn is throttled, the count is not)"
+            );
+            assert_eq!(
+                shared.bound_session.lock().expect("bound").as_deref(),
+                Some("first"),
+                "the binding still names the session actually being written"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn test_incident_meta_redacted() {
         // The full path: a snapshot carrying credential leaves is bound
         // through the diag face, a bundle is written, and meta.json carries

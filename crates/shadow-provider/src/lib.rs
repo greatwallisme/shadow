@@ -102,6 +102,62 @@ where
     )
 }
 
+/// Records the breaker outcome when the RESPONSE BODY finishes, not when the
+/// HTTP 200 arrives (2026-10-22 review fix).
+///
+/// The adapters used to call `record_success()` the instant `attempt_once`
+/// yielded a 200 — before a single SSE frame was read. A gateway that answers
+/// 200 and then resets the connection (or sends an error frame) therefore
+/// reset the failure streak on every request, so the breaker never opened and
+/// the "5 genuinely failed cycles" contract was unreachable for exactly the
+/// outage shape it exists for. The core loop's mid-stream retry re-dispatches
+/// through this same adapter, so nothing else counted the failure either.
+///
+/// Success is recorded only when the stream ends WITHOUT an error. A failed
+/// body records a failure, but only for the classes that mean the upstream is
+/// unhealthy ([`is_retryable`]) — a client-side defect must not open the
+/// circuit, the same discipline the dispatch-time arms used.
+///
+/// It owns the breaker handle because the adapters' own record methods take
+/// `&self` and cannot outlive the returned stream; the no-panic `if let Ok`
+/// policy is the same shape those methods use.
+pub fn with_breaker_outcome<S>(
+    stream: S,
+    breaker: std::sync::Arc<std::sync::Mutex<CircuitBreaker>>,
+) -> impl futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send
+where
+    S: futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send + 'static,
+{
+    futures::stream::unfold(
+        (Box::pin(stream), breaker, false),
+        |(mut stream, breaker, seen_error)| async move {
+            match stream.next().await {
+                Some(Ok(chunk)) => Some((Ok(chunk), (stream, breaker, seen_error))),
+                Some(Err(error)) => {
+                    // Count the unhealthy classes once per stream; a later
+                    // frame cannot retract it, and the flag stops a second
+                    // count.
+                    if !seen_error
+                        && is_retryable(&error)
+                        && let Ok(mut guard) = breaker.lock()
+                    {
+                        guard.record_failure();
+                    }
+                    Some((Err(error), (stream, breaker, true)))
+                }
+                None => {
+                    // Clean end of body: THIS is the success the breaker
+                    // counts.
+                    if !seen_error && let Ok(mut guard) = breaker.lock() {
+                        guard.record_success();
+                    }
+                    None
+                }
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     //! Shared structural-scan helpers for the adapter-family guards. Family

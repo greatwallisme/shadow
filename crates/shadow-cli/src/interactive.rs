@@ -3667,6 +3667,10 @@ enum IdleWake {
     Event(Result<Option<Event>, tokio::time::error::Elapsed>),
     /// The completion debounce deadline elapsed.
     Debounce,
+    /// The background-band poll elapsed while a detached delegation runs
+    /// (2026-10-22): the idle arm re-renders so the pinned band can appear,
+    /// age and disappear without an operator keystroke.
+    BandTick,
     /// A park-driven dialog signal arrived while idle (contract 169
     /// revision): a late park whose turn died right after — the idle arm
     /// consumes (drains) it so the stale signal can never linger into the
@@ -4170,6 +4174,14 @@ async fn event_loop(
             .subagent
             .as_ref()
             .and_then(|runner| runner.completion_notify_internal());
+        // Whether a DETACHED delegation is live right now (2026-10-22). Gates
+        // the band's idle clock below: with no detached child the arm retires
+        // entirely, so an idle session pays no wake and no extra paint.
+        let band_running = agent
+            .tool_context()
+            .subagent
+            .as_ref()
+            .is_some_and(|runner| !runner.running_delegations().is_empty());
         let idle = tokio::select! {
             () = async {
                 let _ = shutdown_rx.changed().await;
@@ -4438,9 +4450,29 @@ async fn event_loop(
             }, if delegation_notify.is_some() => {
                 IdleWake::Rewake
             }
+            // The background-delegation band's idle clock (2026-10-22): the
+            // idle loop otherwise draws only on keys, so without a wake the
+            // pinned band would freeze (its elapsed clock and its very
+            // existence) until the operator typed something. The relay is
+            // hooked to no event — a detached child's records never reach
+            // this process's model — so a slow poll is the only way the band
+            // can appear, age and disappear while the session sits idle.
+            // Armed ONLY while a background delegation is live (the same
+            // gated-arm discipline as the debounce above): no children, no
+            // wake, no wasted paint.
+            () = tokio::time::sleep(BACKGROUND_BAND_TICK), if band_running => {
+                IdleWake::BandTick
+            }
         };
         let event = match idle {
             IdleWake::Debounce => {
+                continue;
+            }
+            IdleWake::BandTick => {
+                // The select arm above re-polled the runner through the next
+                // loop head's `refresh_stats`; this wake exists only so the
+                // frame repaints while the session sits idle. `continue`
+                // re-enters the head-of-loop draw with the fresh row set.
                 continue;
             }
             IdleWake::Memory => {
@@ -5589,11 +5621,20 @@ async fn event_loop(
             }
             UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
             UiAction::OpenSubagentView => {
-                // Open over the newest card's latest row, inert when nothing
-                // owns rows. Only reachable with the view CLOSED: while it
-                // is open, Ctrl-R classifies as Close in the modal dispatch
-                // before this router (contract 213).
-                model.open_subagent_view();
+                // Open over the newest card's latest row. Only reachable
+                // with the view CLOSED: while it is open, Ctrl-R classifies
+                // as Close in the modal dispatch before this router
+                // (contract 213).
+                //
+                // A refused open is REPORTED (2026-10-22 review fix): the
+                // boolean used to be discarded, so a press that opened
+                // nothing looked identical to a broken key — which is exactly
+                // how this read during the background-band diagnosis.
+                if !model.open_subagent_view() {
+                    model.info_notice(
+                        "no delegation to show (Ctrl-R lists running subagents)".to_owned(),
+                    );
+                }
                 hydrate_subagent_view_logs(model, store.as_ref(), session_id.as_deref());
             }
             UiAction::CycleMode => {
@@ -7343,7 +7384,12 @@ async fn submit_route(
                                 // reaches this between command batches, and
                                 // only with the view closed (an open view
                                 // closes in the modal dispatch above).
-                                model.open_subagent_view();
+                                if !model.open_subagent_view() {
+                                    model.info_notice(
+                                        "no delegation to show (Ctrl-R lists running subagents)"
+                                            .to_owned(),
+                                    );
+                                }
                                 hydrate_subagent_view_logs(model, store, session_id.as_deref());
                             }
                             UiAction::CaretLeft => prompt.left(),
@@ -7413,6 +7459,15 @@ async fn submit_route(
 /// the session. Any real user submission resets the count (the shared
 /// atomic the submit faces store zero into).
 const REWAKE_CHAIN_CAP: u32 = 3;
+
+/// How often the idle loop re-polls the runner for live background
+/// delegations (2026-10-22). The pinned band's rows come from a poll, not
+/// from events (a detached child's records never reach this process's
+/// model), so the idle loop needs a clock of its own to re-render: without
+/// it the band would appear, age and vanish only when the operator happened
+/// to press a key. One second matches the band's visible elapsed
+/// granularity, so a faster poll would repaint for nothing.
+const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Builds the reminder bodies for the BLOCKING notices, enforcing the chain
 /// cap (REQ-SHADOW-041): past [`REWAKE_CHAIN_CAP`] consecutive chain turns
@@ -8370,6 +8425,21 @@ async fn drive_turn(
                 let (used, window) = ctx_snapshot.get();
                 model.stats.ctx_used = used;
                 model.stats.ctx_window = window;
+                // The background-delegation band's mid-turn data source
+                // (2026-10-22): a detached child's records never reach the
+                // model, so the row set is POLLED here — the same reconcile
+                // `refresh_stats` runs for the idle loop. This arm is the
+                // one mid-turn sync point that may touch the runner: the
+                // run future holds `&mut agent`, but the runner handle was
+                // cloned before it was pinned. A change flips the frame
+                // dirty so the same tick's paint decision below catches it.
+                let running = subagent_runner
+                    .as_ref()
+                    .map(|runner| runner.running_delegations())
+                    .unwrap_or_default();
+                if model.sync_running_delegations(&running) {
+                    frame_dirty = true;
+                }
                 // The hit rate refreshes mid-turn too (2026-09-10 revision
                 // of contract 176): the snapshot handle publishes after
                 // every usage chunk, so the footer follows within one tick
@@ -8830,7 +8900,12 @@ async fn drive_turn(
                         // (contract 213): watch the delegation run. Only
                         // reachable with the view closed — the modal
                         // dispatch above owns Ctrl-R while it is open.
-                        model.open_subagent_view();
+                        if !model.open_subagent_view() {
+                            model.info_notice(
+                                "no delegation to show (Ctrl-R lists running subagents)"
+                                    .to_owned(),
+                            );
+                        }
                         hydrate_subagent_view_logs(model, store, session_id);
                     }
                     UiAction::HelpToggle => model.help = !model.help,
@@ -10611,6 +10686,21 @@ fn refresh_stats(
         rss_bytes,
         cpu_milli_pct,
     };
+    // The background-delegation band's data source (2026-10-22): a detached
+    // child's records never reach the model (the runtime's live channel is
+    // re-armed per tool segment, and a `background: true` call ends its
+    // segment at the dispatch ack), so the band is POLLED here instead of
+    // driven by events. This is the sync point BOTH the idle loop and the
+    // turn loop pass through, which is what keeps a band row correct whether
+    // the child runs during a turn or after it. Idempotent, and cheap when
+    // nothing is running: one lock, one empty vec, no disk IO.
+    let running = agent
+        .tool_context()
+        .subagent
+        .as_ref()
+        .map(|runner| runner.running_delegations())
+        .unwrap_or_default();
+    model.sync_running_delegations(&running);
 }
 
 /// The refresh decision for one mid-turn wake (contract 176, pure). Each
@@ -14745,6 +14835,43 @@ mod tests {
         assert!(
             gate.contains("if !lines.is_empty()"),
             "the mid-turn reset fires only on a consumed USER line: {gate}"
+        );
+    }
+
+    #[test]
+    fn test_background_band_is_polled_in_both_loops() {
+        // 2026-10-22 root-cause guard: the pinned background band's rows
+        // cannot come from events (a detached child's records never reach
+        // the model — the runtime re-arms its live channel per tool
+        // segment), so BOTH loops must poll the runner. The idle loop polls
+        // through `refresh_stats`; the turn loop cannot (the run future pins
+        // `&mut agent`) and polls the pre-cloned runner handle on its tick.
+        // Removing either call leaves the band frozen for that loop's whole
+        // mode, which is exactly the field defect this pins.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let polls = production.matches("running_delegations()").count();
+        assert_eq!(
+            polls, 3,
+            "three poll sites expected (idle gate, idle refresh_stats, turn tick): {polls}"
+        );
+        assert!(
+            production.contains("model.sync_running_delegations(&running)"),
+            "the idle face feeds the model from the poll"
+        );
+        assert!(
+            production.contains("sync_running_delegations(&running)"),
+            "the model sync is the single reconcile face"
+        );
+        // The idle clock gates on a live delegation: an idle session with no
+        // detached child must not wake or repaint for the band.
+        assert!(
+            production.contains("if band_running"),
+            "the band's idle clock is gated on a live delegation"
         );
     }
 

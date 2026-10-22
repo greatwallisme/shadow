@@ -3598,11 +3598,17 @@ impl Tool for TaskTool {
                 return match runner.spawn_background(ctx.call_id.as_deref(), payload) {
                     // The handle names the DISPATCH, not the child: the
                     // runtime mints the real subagent id at admission, so
-                    // this id is not a `TaskStop` key — the completion
-                    // message carries the runtime id.
+                    // this id is not a `TaskStop` key.
+                    //
+                    // The text says so AND points at what works (2026-10-22
+                    // review fix): the former wording printed the dispatch id
+                    // as though it were actionable, so an operator who copied
+                    // it into `TaskStop` or the live view's `x` got "not
+                    // running" for a child that was running.
                     Some(handle) => Ok(ToolOutput::ok(format!(
-                        "delegation started in the background: {} (dispatch handle; the \
-                         completion message carries the runtime id a stop or lookup needs)",
+                        "delegation started in the background (dispatch id {} — NOT the subagent \
+                         id; list running delegations with TaskStop and no argument, or use the \
+                         background band / Ctrl-R). The completion message carries the runtime id.",
                         handle.subagent_id
                     ))),
                     // A runner without detached support falls back to the

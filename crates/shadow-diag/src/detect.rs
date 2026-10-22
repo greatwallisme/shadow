@@ -225,8 +225,21 @@ impl Detector {
 
     /// cpu_sustained: the process CPU averaged over the trailing
     /// `cpu_sustained_secs` window sits at/above the threshold — no
-    /// stagnation requirement (2026-10-21). The window must be fully covered
-    /// by samples, so a short burst at startup cannot fire it.
+    /// stagnation requirement (2026-10-21). The window must be covered by
+    /// samples, so a short burst at startup cannot fire it.
+    ///
+    /// Coverage is measured in MILLISECONDS (2026-10-22 field fix). The
+    /// former whole-second comparison (`span_secs >= cpu_sustained_secs`)
+    /// made the rule unfirable in production: the slice starts at the first
+    /// sample at/after the cutoff, and a real `Utc::now()` sequence carries
+    /// arbitrary sub-second scheduler delay, so that sample always sits after
+    /// the cutoff and the truncated span read one second short (29 < 30) on
+    /// every tick. A 400-run probe over independently jittered hot rings
+    /// fired 0 times.
+    ///
+    /// The fix belongs in [`tail_span`], which now keeps the sample that
+    /// straddles the cutoff: the slice then spans the whole window by
+    /// construction, and the millisecond comparison needs no fudge factor.
     fn check_cpu_sustained(
         &mut self,
         window: &[MetricsSampleRecord],
@@ -234,7 +247,8 @@ impl Detector {
         spinning: bool,
     ) -> Option<AlertRecord> {
         let span = tail_span(window, self.cpu_sustained_secs);
-        let covered = span_secs(span) >= self.cpu_sustained_secs;
+        let required_ms = self.cpu_sustained_secs.saturating_mul(1000);
+        let covered = span_ms(span) >= required_ms;
         let average = if span.is_empty() {
             0
         } else {
@@ -302,6 +316,18 @@ impl Detector {
 const GROWTH_REFIRE_WINDOWS: u64 = 2;
 
 /// The trailing slice covering the last `secs`, by record timestamps.
+///
+/// The slice starts one sample BEFORE the cutoff when one exists (2026-10-22
+/// field fix). Starting at the first sample at/after the cutoff looks
+/// equivalent but is not: a real `Utc::now()` cadence carries arbitrary
+/// sub-second scheduler delay, so that sample always lands strictly after
+/// the cutoff and the slice spans slightly LESS than `secs` — which made a
+/// coverage gate of `span >= secs` unsatisfiable on every tick (see
+/// [`Detector::check_cpu_sustained`]). Including the straddling sample makes
+/// the slice cover the window by construction. Every caller measures
+/// coverage, a slope or a run length over the slice, so one extra leading
+/// observation is inside their meaning — and dropping it would be the one
+/// loss of information that cannot be recovered.
 fn tail_span(window: &[MetricsSampleRecord], secs: u64) -> &[MetricsSampleRecord] {
     let Some(latest) = window.last() else {
         return &[];
@@ -310,7 +336,8 @@ fn tail_span(window: &[MetricsSampleRecord], secs: u64) -> &[MetricsSampleRecord
     let start = window
         .iter()
         .position(|sample| sample.ts >= cutoff)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .saturating_sub(1);
     &window[start..]
 }
 
@@ -504,6 +531,74 @@ mod tests {
         assert!(
             detector.evaluate(&window, 5, now).is_empty(),
             "a sustained episode fires once"
+        );
+    }
+
+    #[test]
+    fn test_cpu_sustained_fires_on_non_periodic_timestamps() {
+        // 2026-10-22 field fix (review_tmp #1): the `covered` gate used to
+        // compare WHOLE seconds, so a real `Utc::now()` cadence — whose
+        // sub-second delay is arbitrary, never periodic — always read one
+        // second short and the rule never fired in production (measured:
+        // 0 fires over 400 independently jittered hot rings).
+        //
+        // The fixture below is deliberately NOT periodic, unlike `jittered`
+        // whose `37 * (i % 3)` period divides 30 and therefore places a
+        // sample exactly on the cutoff — the accident that kept the older
+        // test green while the feature was inert.
+        let mut fired = 0;
+        let mut seed: u64 = 0x5eed;
+        for _ in 0..64 {
+            let config = config();
+            let mut ring = crate::ring::SampleRing::new(config.ring_samples);
+            for index in 0..90i64 {
+                // A cheap LCG stands in for the scheduler: a different
+                // sub-second offset on every sample, with no repeating
+                // period to align on.
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let delay_ns = i64::try_from((seed >> 33) % 1_000_000_000).expect("fits in i64");
+                let mut record = sample(0, 99_000, 1000, Some(1));
+                record.ts += Duration::seconds(index) + Duration::nanoseconds(delay_ns);
+                ring.push(record);
+            }
+            let window = ring.window(Duration::seconds(
+                i64::try_from(config.detect_window_secs()).expect("fits"),
+            ));
+            let now = window.last().expect("window").ts;
+            let mut detector = Detector::new(&config);
+            if detector
+                .evaluate(&window, 5, now)
+                .iter()
+                .any(|alert| alert.alert == RESOURCE_ALERT_CPU_SUSTAINED)
+            {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 64, "every fully hot non-periodic run must fire");
+    }
+
+    #[test]
+    fn test_cpu_sustained_still_ignores_a_short_window() {
+        // The gap tolerance must not become a free pass: a hot run clearly
+        // shorter than the rule's span still has to stay quiet (the "short
+        // burst at startup" guard the coverage gate exists for).
+        let config = config();
+        let mut ring = crate::ring::SampleRing::new(config.ring_samples);
+        // 20 samples at a 1s cadence = a 19s run, well under 30s.
+        for index in 0..20 {
+            ring.push(sample(index, 99_000, 1000, Some(1)));
+        }
+        let window = ring.window(Duration::seconds(200));
+        let now = window.last().expect("window").ts;
+        let mut detector = Detector::new(&config);
+        assert!(
+            detector
+                .evaluate(&window, 5, now)
+                .iter()
+                .all(|alert| alert.alert != RESOURCE_ALERT_CPU_SUSTAINED),
+            "a 19s hot run must not satisfy a 30s window"
         );
     }
 

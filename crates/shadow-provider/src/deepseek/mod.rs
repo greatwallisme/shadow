@@ -83,7 +83,7 @@ pub struct DeepSeekProvider {
     config: Arc<DeepSeekConfig>,
     capability: ProviderCapability,
     client: reqwest::Client,
-    breaker: std::sync::Mutex<CircuitBreaker>,
+    breaker: std::sync::Arc<std::sync::Mutex<CircuitBreaker>>,
     /// Runtime effort override (contract 182): `None` falls back to the
     /// constructor value. A TUI `/effort` swap lands here between turns and
     /// reaches the wire on the next request — the deliberate session-only
@@ -118,7 +118,7 @@ impl DeepSeekProvider {
             config: Arc::new(config),
             capability: ProviderCapability::deepseek(),
             client,
-            breaker: std::sync::Mutex::new(CircuitBreaker::new()),
+            breaker: std::sync::Arc::new(std::sync::Mutex::new(CircuitBreaker::new())),
             effort_override: RwLock::new(None),
             debug_sink: None,
         }
@@ -194,7 +194,12 @@ impl DeepSeekProvider {
         }
     }
 
-    /// Records a success on the circuit breaker.
+    /// Records a success on the circuit breaker. Called by the stream's
+    /// completion wrapper (2026-10-22), never at dispatch time.
+    #[expect(
+        dead_code,
+        reason = "the stream-completion wrapper records the outcome through the breaker handle directly; this method pins the family-uniform no-panic record shape the backoff guard checks"
+    )]
     fn record_success(&self) {
         if let Ok(mut breaker) = self.breaker.lock() {
             breaker.record_success();
@@ -347,10 +352,15 @@ impl Provider for DeepSeekProvider {
                 }
                 match self.attempt_once(&body, &mut retry_after).await {
                     Ok(resp) => {
-                        self.record_success();
+                        // The breaker records this stream's outcome when the
+                        // BODY finishes (2026-10-22 review fix): a 200 whose
+                        // body then fails is a failed cycle, not a success.
                         let bytes = resp.bytes_stream();
                         let sse = sse::parse_sse(bytes);
-                        let stream = with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let stream = crate::with_breaker_outcome(
+                            with_idle_timeout(sse, self.config.stream_idle_timeout),
+                            std::sync::Arc::clone(&self.breaker),
+                        );
                         let streaming = crate::debug::ReportingStream::box_stream(
                             Box::pin(stream),
                             self.debug_sink.clone(),

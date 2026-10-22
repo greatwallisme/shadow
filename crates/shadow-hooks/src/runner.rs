@@ -246,6 +246,23 @@ pub const REWAKE_RECORD_CAP: usize = 256;
 /// completion anyway.
 pub const IN_FLIGHT_CAP: usize = 256;
 
+/// How many background hook PROCESSES may run at once (2026-10-22 fix).
+///
+/// `dispatch_async` used to `tokio::spawn` unconditionally, so a batch of N
+/// hooks forked N children simultaneously. Each child holds three pipes
+/// (stdin/stdout/stderr), so a wide asyncrewake batch multiplies the
+/// process's open-file descriptors by 3N and, past the default `ulimit -n`
+/// of 1024, every further `spawn()` fails with EMFILE. That is not
+/// hypothetical: `test_rewake_notices_bounded_drop_oldest` dispatches 260
+/// hooks and reliably lost 7 of them, because 260 x 3 = 780 descriptors plus
+/// the test binary's own were enough to exhaust the budget.
+///
+/// The cap is a semaphore, not a drop: a dispatch past it WAITS, so a hook
+/// is delayed under load instead of vanishing. 32 keeps the fd footprint of
+/// the hook face (32 x 3 = 96) comfortably inside any sane limit while still
+/// covering a realistic fan-out without serializing it.
+pub const MAX_CONCURRENT_BACKGROUND_HOOKS: usize = 32;
+
 /// Appends `item` to the shared bounded queue, dropping the oldest entries
 /// past `cap` — the one degradation discipline the runner's bounded trails
 /// share ([`REWAKE_RECORD_CAP`] / [`REWAKE_NOTICE_CAP`]: oldest first, FIFO
@@ -456,6 +473,11 @@ pub struct HookRunner {
     /// the queue drain is authoritative (a wake with an empty queue is a
     /// spurious tick, drained for nothing).
     rewake_notify: Arc<tokio::sync::Notify>,
+    /// Bounds how many background hook PROCESSES run at once (2026-10-22):
+    /// each child holds three pipes, so an unbounded fan-out exhausts the
+    /// file-descriptor budget and `spawn()` starts failing with EMFILE.
+    /// See [`MAX_CONCURRENT_BACKGROUND_HOOKS`].
+    background_gate: Arc<tokio::sync::Semaphore>,
 }
 
 /// One in-flight background hook dispatch (contract 184 F4 revision).
@@ -490,6 +512,7 @@ impl HookRunner {
             in_flight: Arc::new(std::sync::Mutex::new(Vec::new())),
             rewake_notices: Arc::new(std::sync::Mutex::new(Vec::new())),
             rewake_notify: Arc::new(tokio::sync::Notify::new()),
+            background_gate: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BACKGROUND_HOOKS)),
         }
     }
 
@@ -754,7 +777,16 @@ impl HookRunner {
                 flights.drain(..overflow);
             }
         }
+        let gate = Arc::clone(&self.background_gate);
         tokio::spawn(async move {
+            // Take a slot BEFORE forking (2026-10-22 fix): each child holds
+            // three pipes, so an unbounded fan-out exhausts the descriptor
+            // budget and `spawn()` fails with EMFILE — silently losing that
+            // hook. A permit is held for the child's whole life, so the
+            // limit is on concurrent PROCESSES, not on queued tasks.
+            // `_slot` is dropped only when this task ends, i.e. after the
+            // child has exited — the permit must outlive `task.run`.
+            let _slot = gate.acquire_owned().await.ok();
             let (outcome, blocking, output_tail) =
                 match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
                     Ok(Ok((exit_code, stdout, stderr))) => {
