@@ -2391,6 +2391,39 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 渲染该行并相隔一秒再次渲染
   那么 行状态为已中断、两次渲染文本完全相同且含 interrupted after
 
+场景: 后台委派的派发确认不冻结运行行（复审修订 2026-10-22）
+  测试:
+    过滤: test_background_task_ack_keeps_rows_running
+    层级: 单元
+  假设 background 为 true 的 task 调用以派发确认出结果、子代理仍在运行
+  当 task 结果落地，随后子代理 stop 到达
+  那么 结果落地后行仍为运行中，stop 到达后行为已完成
+
+场景: 运行中的后台委派固定在输入栏上方的条带（2026-10-22 用户定案）
+  测试:
+    过滤: test_background_band_pinned_above_input
+    层级: 单元
+  假设 两个后台子代理运行中且其后又流入数十行时间线输出
+  当 渲染一帧
+  那么 条带标题含运行数，两行子代理紧随其后，条带下方紧接活动行，时间线被让出空间而非被覆盖
+  并且 子代理全部结束后条带消失
+
+场景: 后台条带行数封顶并折叠余量
+  测试:
+    过滤: test_background_band_caps_rows
+    层级: 单元
+  假设 运行中的后台子代理多于条带行数上限
+  当 构造条带行
+  那么 仅列出上限行数并附一行 +N more
+
+场景: 前台 task 的行不进入后台条带
+  测试:
+    过滤: test_foreground_task_rows_stay_off_background_band
+    层级: 单元
+  假设 非 background 的 task 卡带一行运行中子代理
+  当 构造条带行
+  那么 条带为空
+
 <!-- 来源: shadow-214-tui-narrow-table-adaptive -->
 ### Rule: shadow-214-tui-narrow-table-adaptive — 无归组场景收编（M3 全量搬定夺）
 

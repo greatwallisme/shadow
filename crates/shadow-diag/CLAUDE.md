@@ -24,8 +24,9 @@
 
 ## 边界
 
-- 纯本地文件，零外发（PRD §12.6 零遥测）；不自产会话事件——宿主（shadow-cli）把
-  `AlertRecord` 映射为 `EventKind::ResourceAlert`
+- 纯本地文件，零外发（PRD §12.6 零遥测）；不自产会话事件。告警**有意不入会话**：
+  `AlertRecord` 只落诊断日志、incident bundle 与宿主 TUI notice（`note_resource_alert`），
+  会话重放看不到告警；`EventKind::ResourceAlert` 仅作旧会话可读的 wire 变体保留
 - 观测者不得成为问题：所有缓冲固定上界；采样默认 1s，开销远低于单核 4% / RSS 60MB 预算
 - 采样是**进程级**：同一测试二进制里的另一个测试线程会被（正确地）观测到——需要「空闲」前提的
   测试放独立 test binary（`tests/idle_e2e.rs` 与 `tests/spin_e2e.rs` 分开即此原因）

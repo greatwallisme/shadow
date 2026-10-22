@@ -4,6 +4,7 @@
 //! the sample ring tail, the per-thread attribution table, the log ring and,
 //! for panics, the crash record.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -198,7 +199,6 @@ pub(crate) fn write_bundle(
 /// The per-thread attribution table for `threads.txt`: name, per-interval
 /// CPU reading, hottest first (the latest sample's attribution).
 fn render_thread_table(latest: Option<&MetricsSampleRecord>) -> String {
-    use std::fmt::Write as _;
     let mut out = String::from("# thread cpu_milli_pct (latest interval, hottest first)\n");
     if let Some(sample) = latest {
         for thread in &sample.hot_threads {
@@ -329,6 +329,49 @@ mod tests {
         );
         let meta = std::fs::read_to_string(dir.join("meta.json")).expect("meta reads");
         assert!(meta.contains("\"session_id\": \"resumed\""), "{meta}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_failed_session_follow_is_retried() {
+        // review_tmp #5: a re-open that fails must not mark the new session
+        // bound, or every later tick short-circuits and the samples stay in
+        // the old session's file for the rest of the process.
+        let home = std::env::temp_dir().join(format!(
+            "shadow-diag-test-follow-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
+        let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let handle = crate::spawn(config, std::sync::Arc::clone(&session), None, |_alert| {})
+                .expect("spawn");
+            let shared = &handle.as_share().shared;
+            // A directory squatting on the target file name makes the
+            // append-open fail exactly like an unwritable metrics path.
+            let blocker = home.join("metrics").join("resumed.jsonl");
+            std::fs::create_dir_all(&blocker).expect("blocker dir");
+            *session.write().expect("cell") = Some("resumed".to_owned());
+            shared.follow_session();
+            assert_eq!(
+                shared.bound_session.lock().expect("bound").as_deref(),
+                Some("first"),
+                "a failed re-open leaves the binding on the old session"
+            );
+            std::fs::remove_dir(&blocker).expect("blocker removed");
+            shared.follow_session();
+            assert_eq!(
+                shared.bound_session.lock().expect("bound").as_deref(),
+                Some("resumed"),
+                "the next tick retries and binds"
+            );
+        });
+        assert!(home.join("metrics").join("resumed.jsonl").is_file());
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -964,7 +964,9 @@ impl Provider for AnthropicProvider {
                     }
                     Err(e) => {
                         if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
-                            self.record_breaker_failure();
+                            // A retried attempt is not a breaker failure: the
+                            // breaker counts failed dispatch CYCLES (see
+                            // `CircuitBreaker`), recorded once below.
                             let wait = retry_after
                                 .take()
                                 .unwrap_or_else(|| backoff.next_interval());

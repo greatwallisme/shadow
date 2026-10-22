@@ -200,6 +200,16 @@ fn retry_error_class(error: &crate::ProviderError) -> &'static str {
 }
 
 /// Consecutive-failure circuit breaker with a cooling period.
+///
+/// The unit of failure is one failed dispatch CYCLE (a `stream_chat` call
+/// whose retry budget is exhausted, or whose error is not retryable), never
+/// a single retried attempt. One adapter instance — and so one breaker — is
+/// shared by the parent loop and every delegated child; counting attempts
+/// let N concurrent streams riding the same short upstream blip reach the
+/// threshold within one backoff ladder and open the circuit under all of
+/// them at once (2026-10-22 field report: a ~10s gateway 503 killed three
+/// parallel subagents together). Counting cycles keeps the HLD §7 rule
+/// "5 consecutive failures → open" meaning 5 requests that genuinely failed.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     /// Failures after which the breaker opens.

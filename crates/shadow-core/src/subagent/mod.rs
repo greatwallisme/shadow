@@ -16,6 +16,7 @@
 //! taken, pushes fail silently and the batch drain stays the only face — the
 //! pre-187 shape.
 
+use std::io::Read as _;
 use std::sync::Arc;
 
 use shadow_protocol::event::EventOrigin;
@@ -1810,6 +1811,14 @@ impl SubagentRuntime {
                     // id, seq) pair.
                     Self::renumber_tail(&mut turn_events, events);
                     events.extend(turn_events);
+                    // A successful round-terminating delivery IS the
+                    // delegation's product: driving the remaining max_turns
+                    // would re-send a finished history and let a later
+                    // turn's error (an EmptyResponse after text) discard the
+                    // delivered report as a failure.
+                    if delivered.is_some() {
+                        break;
+                    }
                 }
                 Err(LoopError::Cancelled) => {
                     // The child loop observed the interrupt between its own
@@ -1974,9 +1983,34 @@ fn terminal_delivery(turn: &[Event], child: &crate::agent::AgentLoop) -> Option<
             tool_name: Some(tool),
             reference,
             ..
-        } if child.terminates_round(tool) => Some(reference.display_text()),
+        } if child.terminates_round(tool) => Some(delivery_text(reference)),
         _ => None,
     })
+}
+
+/// The delivered body of a round-terminating result. A report large enough
+/// to spill must reach the parent as its content, not as the
+/// `[result spilled to …]` face: the spill file is read back, bounded well
+/// above what the caller's `SUBAGENT_TEXT_TOKEN_CAP` budget keeps, so the
+/// read never costs more than the cap can use. An unreadable spill falls
+/// back to the reference face.
+fn delivery_text(reference: &shadow_protocol::ToolResultRef) -> String {
+    let shadow_protocol::ToolResultRef::Spilled { path } = reference else {
+        return reference.display_text();
+    };
+    // 4 bytes per char covers any UTF-8 scalar; 4 chars per token is the
+    // pipeline's Latin estimate, so this bound always exceeds the cap.
+    let limit = u64::try_from(SUBAGENT_TEXT_TOKEN_CAP)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(16);
+    let local = crate::tools::file_url_path(path);
+    let mut bytes = Vec::new();
+    match std::fs::File::open(local.as_ref())
+        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+    {
+        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => reference.display_text(),
+    }
 }
 
 /// Lands everything an interrupted child's mirror still holds — the open

@@ -359,7 +359,9 @@ impl Provider for DeepSeekProvider {
                     }
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
-                            self.record_failure();
+                            // A retried attempt is not a breaker failure: the
+                            // breaker counts failed dispatch CYCLES (see
+                            // `CircuitBreaker`), recorded once below.
                             let wait = retry_after
                                 .take()
                                 .unwrap_or_else(|| backoff.next_interval());

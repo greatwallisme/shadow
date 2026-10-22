@@ -541,7 +541,9 @@ impl Provider for OpenAIProvider {
                     }
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
-                            self.record_failure();
+                            // A retried attempt is not a breaker failure: the
+                            // breaker counts failed dispatch CYCLES (see
+                            // `CircuitBreaker`), recorded once below.
                             let wait = retry_after
                                 .take()
                                 .unwrap_or_else(|| backoff.next_interval());
@@ -1463,8 +1465,8 @@ mod tests {
     async fn test_openai_circuit_breaker_opens_on_sustained_5xx() {
         // Sustained 503s open the breaker; further calls fail fast with
         // CircuitOpen instead of hammering the endpoint every turn (contract
-        // 080). Each stream_chat makes up to 4 attempts (1 + 3 retries), all
-        // counting toward the threshold of 5.
+        // 080). The breaker counts failed dispatch cycles: with a zero retry
+        // budget each call is one cycle, so five failed calls open it.
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("address");
         let handle = std::thread::spawn(move || {
@@ -1474,17 +1476,72 @@ mod tests {
                 respond(&mut stream, "HTTP/1.1 503 Service Unavailable", "");
             }
         });
-        let provider = provider_at(format!("http://{addr}"));
-        // First call: 4 attempts (initial + 3 retries), all 503 → breaker
-        // opens at the 5th failure mid-loop.
-        let first = provider.stream_chat(mock_request()).await;
-        assert!(first.is_err(), "sustained 503 fails");
+        let mut config = OpenAIProviderConfig::new("gpt-5")
+            .base_url(format!("http://{addr}"))
+            .effort(EffortLevel::High);
+        config.max_retries = 0;
+        let provider = OpenAIProvider::with_credential(config, Secret::new("test-key".to_owned()));
+        for call in 0..5 {
+            let outcome = provider.stream_chat(mock_request()).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Err(crate::error::ProviderError::RateLimited { .. })
+                ),
+                "call {call} surfaces the real 503"
+            );
+        }
         // The breaker is open now: the next call is rejected up front, before
         // any connection (the test server only serves 5 connections).
-        let second = provider.stream_chat(mock_request()).await;
+        let sixth = provider.stream_chat(mock_request()).await;
         assert!(
-            matches!(second, Err(crate::error::ProviderError::CircuitOpen)),
+            matches!(sixth, Err(crate::error::ProviderError::CircuitOpen)),
             "open breaker fails fast"
+        );
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_concurrent_transient_503_does_not_trip_breaker() {
+        // 2026-10-22 field report: a parent plus three delegated children
+        // share ONE adapter (one breaker). A short gateway 503 blip hit every
+        // in-flight stream; counting each retried attempt reached the
+        // threshold of 5 inside one backoff ladder and failed all of them
+        // with CircuitOpen at once. Retried attempts must not count: four
+        // concurrent streams whose first two attempts each draw a 503 (eight
+        // failed attempts in total) all recover once the endpoint does.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for served in 0..12 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                if served < 8 {
+                    respond(&mut stream, "HTTP/1.1 503 Service Unavailable", "");
+                } else {
+                    respond(
+                        &mut stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                        "data: [DONE]\n\n",
+                    );
+                }
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let outcomes =
+            futures::future::join_all((0..4).map(|_| provider.stream_chat(mock_request()))).await;
+        // Assert before joining: a regressed breaker stops the streams short
+        // of the server's twelve connections, and the join would block.
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert!(
+                outcome.is_ok(),
+                "stream {index} recovers after the blip: {:?}",
+                outcome.as_ref().err()
+            );
+        }
+        assert!(
+            !provider.breaker_is_open(),
+            "a recovered blip leaves the circuit closed"
         );
         handle.join().expect("server thread joins");
     }

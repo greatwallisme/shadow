@@ -21,8 +21,11 @@
 //!   in memory for incident bundles.
 //!
 //! Boundary: everything stays local files (zero telemetry); the crate never
-//! emits session events itself — the host (shadow-cli) maps
-//! [`AlertRecord`]s onto `EventKind::ResourceAlert`.
+//! emits session events. Alerts are deliberately NOT session events either:
+//! an [`AlertRecord`] lands in the diagnostics log, the incident bundle and
+//! the host's TUI notice only, so replaying a session never shows it.
+//! `EventKind::ResourceAlert` survives solely as a readable wire variant for
+//! sessions recorded before that decision.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -159,6 +162,24 @@ impl DiagConfig {
     pub fn with_cpu_sustained_secs(mut self, secs: u64) -> Self {
         self.cpu_sustained_secs = secs.max(1);
         self
+    }
+
+    /// The trailing span the sampler hands the detector each tick: long
+    /// enough for every rule's own window (spin `stall_secs`, the 60s memory
+    /// slope, the `cpu_sustained_secs` average) plus a margin, so a rule
+    /// whose window exceeds the others can still reach its `covered` gate
+    /// on a jittered cadence. Bounded by what the sample ring can hold.
+    #[must_use]
+    pub fn detect_window_secs(&self) -> u64 {
+        let ring_secs = u64::try_from(self.ring_samples)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(self.sample_interval.as_millis()).unwrap_or(u64::MAX))
+            / 1000;
+        self.stall_secs
+            .max(60)
+            .max(self.cpu_sustained_secs)
+            .saturating_add(5)
+            .min(ring_secs.max(60))
     }
 }
 
@@ -315,7 +336,8 @@ impl Shared {
 
     /// Re-opens the metrics file when the host switched sessions since the
     /// last tick, so a resumed or cleared session's samples land under its
-    /// own id. A failed re-open keeps the previous file (best-effort).
+    /// own id. A failed re-open keeps the previous file for this tick and
+    /// leaves the binding untouched, so the next tick retries the switch.
     pub(crate) fn follow_session(&self) {
         let current = self.current_session();
         let Ok(mut bound) = self.bound_session.lock() else {
@@ -331,8 +353,8 @@ impl Shared {
         ) && let Ok(mut slot) = self.metrics.lock()
         {
             *slot = Some(writer);
+            *bound = current;
         }
-        *bound = current;
     }
 }
 

@@ -8412,3 +8412,109 @@ async fn test_terminal_delivery_is_the_product_even_after_narration() {
         "the delivered payload reaches the parent: {result:?}"
     );
 }
+
+/// Narrates and delivers on its first round, then answers every later
+/// request with an empty stream (usage only) — what a model with nothing
+/// left to add does when a finished history is re-sent.
+#[derive(Debug, Default)]
+struct DeliverThenSilentProvider {
+    rounds_served: AtomicU32,
+}
+
+impl Provider for DeliverThenSilentProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "deliver-then-silent"
+    }
+
+    fn name(&self) -> &'static str {
+        "deliver-then-silent"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let round = self.rounds_served.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let mut chunks = Vec::new();
+            if round == 0 {
+                chunks.push(Ok(ProviderChunk::Text {
+                    text: "Let me report.".to_owned(),
+                }));
+                chunks.push(Ok(ProviderChunk::ToolCall {
+                    call_id: "c0".to_owned(),
+                    tool_name: "static".to_owned(),
+                    arguments: serde_json::json!({}),
+                }));
+            }
+            chunks.push(Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 1,
+                completion_tokens: 1,
+            }));
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_delivered_report_survives_multi_turn_agent() {
+    // review_tmp #4: with `max_turns > 1` the loop re-entered the provider
+    // after a successful delivery; the silent follow-up turn ended in
+    // EmptyResponse (text had streamed, so no soft completion) and the
+    // generic error arm returned Failed — discarding the delivered report.
+    let concrete = Arc::new(DeliverThenSilentProvider::default());
+    let provider: Arc<dyn Provider> = Arc::clone(&concrete) as Arc<dyn Provider>;
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(DeliveringTool));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                allowed_tools: vec!["static".to_owned()],
+                max_turns: Some(3),
+                ..SubagentSpec::new("general-purpose")
+            },
+        ]),
+    );
+    let (_events, result) = delegation_outcome(runtime.run("general-purpose", "review").await);
+    assert!(
+        result.contains("delivered"),
+        "the delivered report is the product, not a later-turn failure: {result:?}"
+    );
+    assert_eq!(
+        concrete.rounds_served.load(Ordering::SeqCst),
+        1,
+        "no further turn runs after a successful delivery"
+    );
+}
+
+#[test]
+fn test_spilled_delivery_reads_the_report_back() {
+    // review_tmp #3: a delivery over the single-result limit is stored as a
+    // `Spilled` reference; the parent must receive the report text, not the
+    // `[result spilled to ...]` marker.
+    let dir = std::env::temp_dir().join(format!("shadow-spill-delivery-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("report.txt");
+    std::fs::write(&file, "finding one\nfinding two").expect("spill file");
+    let reference = shadow_protocol::ToolResultRef::Spilled {
+        path: file.to_string_lossy().into_owned(),
+    };
+    let text = super::delivery_text(&reference);
+    assert_eq!(text, "finding one\nfinding two");
+
+    let missing = shadow_protocol::ToolResultRef::Spilled {
+        path: dir.join("gone.txt").to_string_lossy().into_owned(),
+    };
+    assert!(
+        super::delivery_text(&missing).starts_with("[result spilled to"),
+        "an unreadable spill falls back to the reference face"
+    );
+    let inline = shadow_protocol::ToolResultRef::Inline("plain".to_owned());
+    assert_eq!(super::delivery_text(&inline), "plain");
+    let _ = std::fs::remove_dir_all(&dir);
+}

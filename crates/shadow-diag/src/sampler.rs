@@ -217,7 +217,7 @@ pub(crate) fn spawn_sampler_thread(
                     };
                     ring.push(sample.clone());
                     ring.window(chrono::Duration::seconds(
-                        i64::try_from(shared.config.stall_secs.max(60)).unwrap_or(60),
+                        i64::try_from(shared.config.detect_window_secs()).unwrap_or(60),
                     ))
                 };
                 if let Ok(mut snapshot) = shared.snapshot.write() {
@@ -365,7 +365,7 @@ mod macos {
         // no pointers) through its out-pointer. The C signature takes the
         // STRUCT's address typed `rusage_info_t *` (libc binds it as
         // `*mut *mut c_void`), so the struct address is cast directly — never
-        // the address of a temporary pointer slot, which the kernel would
+        // the address of a local pointer variable, which the kernel would
         // overwrite with the whole struct. getpid targets this process.
         let resident = unsafe {
             let mut info: libc::rusage_info_v4 = std::mem::zeroed();

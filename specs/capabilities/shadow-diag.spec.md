@@ -138,6 +138,14 @@ satisfies: [REQ-SHADOW-047-DIAG]
   当 检测器评估
   那么 无任何判定产出
 
+场景: 持续高 CPU 窗口超过 60 秒时仍可触发（复审修订 2026-10-22）
+  测试:
+    过滤: test_cpu_sustained_beyond_60s_fires_through_sampler_window
+    层级: 单元
+  假设 cpu_sustained_secs 配为 120、采样环持续满核样本且节拍带抖动
+  当 按采样器实际交给检测器的窗口跨度评估
+  那么 产出 cpu_sustained 判定（窗口跨度不小于该配置值）
+
 场景: 内存增长判定携带 CPU 且具滞回（2026-10-21 现场修订）
   测试:
     过滤: test_detector_memory_alert_carries_cpu_and_hysteresis
@@ -210,6 +218,22 @@ satisfies: [REQ-SHADOW-047-DIAG]
   假设 诊断以宿主会话单元启动于会话 first，随后单元被改指向 resumed
   当 采样器下一个 tick 跟随会话并写一次 incident
   那么 metrics 文件以 resumed 重新打开，incident 的 meta.json 记 session_id 为 resumed
+
+场景: 会话跟随的重开失败不标记已绑定、下个 tick 重试（复审修订 2026-10-22）
+  测试:
+    过滤: test_failed_session_follow_is_retried
+    层级: 单元
+  假设 目标 metrics 文件名被目录占位致重开失败，宿主会话单元已改指向 resumed
+  当 采样器跟随会话两次（第二次前移除占位）
+  那么 第一次后绑定仍为旧会话，第二次后绑定为 resumed 且文件已建
+
+场景: 同一进程内重访会话不产生第二个头行（复审修订 2026-10-22）
+  测试:
+    过滤: test_metrics_revisited_session_keeps_one_header
+    层级: 单元
+  假设 会话依次为 A、B、A 各打开写者并各写一个样本
+  当 读取 A 的 metrics 文件
+  那么 恰有一个头行，且两次访问的样本均在该头行之下
 
 <!-- 来源: REQ-SHADOW-047-DIAG -->
 ### Rule: diag-panic — panic 捕获

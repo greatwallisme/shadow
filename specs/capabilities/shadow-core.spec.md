@@ -683,6 +683,31 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   当 委派返回
   那么 运行日志此刻已完整落盘：首行 subagent_start、末行 subagent_stop、推理与文本各恰一行、seq 自 1 稠密、全部行归属该 spawn
 
+场景: 多轮子代理成功交付后不再续轮、交付不被后续轮错误推翻（复审修订 2026-10-22）
+  测试:
+    过滤: test_delivered_report_survives_multi_turn_agent
+    层级: 单元
+  假设 max_turns 为 3 的子代理首轮先流出文本再成功调用终结轮工具，其后任何请求都回空流
+  当 委派运行
+  那么 父收到交付内容而非失败，且 provider 仅被调用一次
+
+场景: 溢出落盘的交付以内容而非溢出标记送达（复审修订 2026-10-22）
+  测试:
+    过滤: test_spilled_delivery_reads_the_report_back
+    层级: 单元
+  假设 终结轮工具结果为 Spilled 引用且文件可读
+  当 取交付正文
+  那么 返回文件内容；文件不可读时回退为溢出引用文本；内联结果原样返回
+
+场景: 运行日志写者队列有界、积压时丢批并计数而完成屏障不丢（复审修订 2026-10-22）
+  测试:
+    过滤: test_stalled_writer_sheds_batches_instead_of_growing
+    层级: 单元
+  假设 写者停滞、队列容量为 2，连续送入 5 批
+  当 送入完成
+  那么 队列至多 2 批、其余 3 批被计数丢弃
+  并且 完成屏障在队列腾出空间后仍被送达并确认（test_flush_barrier_waits_for_room_instead_of_dropping）
+
 场景: 三路扇出峰值内存不随片段数增长（2026-10-21 内存回归基准）
   测试:
     包: shadow-core

@@ -21,6 +21,8 @@ const STEADY_FLUSH_EVERY: u32 = 5;
 #[derive(Debug)]
 pub struct MetricsWriter {
     path: PathBuf,
+    /// The session the file is named after (re-stamped on rotated headers).
+    session_id: Option<String>,
     file: std::fs::File,
     written: u64,
     seen: u32,
@@ -38,23 +40,12 @@ impl MetricsWriter {
             |id| format!("{id}.jsonl"),
         );
         let path = dir.join(name);
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        let header = MetricsLogHeader::new(
-            session_id.map(str::to_owned),
-            std::process::id(),
-            chrono::Utc::now(),
-            env!("CARGO_PKG_VERSION").to_owned(),
-            crate::incident::platform_word(),
-        );
-        let mut line = serde_json::to_string(&header)?;
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
+        let session_id = session_id.map(str::to_owned);
+        let file = open_with_header(&path, session_id.as_deref())?;
         let written = file.metadata().map_or(0, |meta| meta.len());
         Ok(Self {
             path,
+            session_id,
             file,
             written,
             seen: 0,
@@ -98,16 +89,36 @@ impl MetricsWriter {
             }
         }
         let _ = std::fs::rename(&base, rotated(&base, 1));
-        let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&base)
-        else {
+        let Ok(file) = open_with_header(&base, self.session_id.as_deref()) else {
             return;
         };
+        self.written = file.metadata().map_or(0, |meta| meta.len());
         self.file = file;
-        self.written = 0;
     }
+}
+
+/// Opens `path` for append, writing the `MetricsLogHeader` only when the
+/// file is new or empty: the format is one header line per file, so a
+/// session revisited in one process (A -> B -> A) keeps appending under its
+/// original header, and every rotated-in generation starts with one.
+fn open_with_header(path: &Path, session_id: Option<&str>) -> std::io::Result<std::fs::File> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() == 0 {
+        let header = MetricsLogHeader::new(
+            session_id.map(str::to_owned),
+            std::process::id(),
+            chrono::Utc::now(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            crate::incident::platform_word(),
+        );
+        let mut line = serde_json::to_string(&header)?;
+        line.push('\n');
+        file.write_all(line.as_bytes())?;
+    }
+    Ok(file)
 }
 
 /// The rotated generation path (`<name>.jsonl.1`).
@@ -231,6 +242,36 @@ mod tests {
             "generations stay capped: {files:?}"
         );
         assert!(files.contains(&"session-z.jsonl".to_owned()));
+        let body = std::fs::read_to_string(dir.join("session-z.jsonl")).expect("reads");
+        let first = body.lines().next().expect("rotated file has a first line");
+        assert!(
+            serde_json::from_str::<MetricsLogHeader>(first).is_ok(),
+            "a rotated-in generation starts with its header: {first}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_metrics_revisited_session_keeps_one_header() {
+        // review_tmp #6: A -> B -> A in one process re-opens A's file; the
+        // format is one header line per file, every later line a sample.
+        let dir = temp_dir("revisit");
+        for session in ["session-a", "session-b", "session-a"] {
+            let mut writer = MetricsWriter::open(&dir, Some(session), 7).expect("opens");
+            writer.maybe_append(&sample(0), true);
+        }
+        let body = std::fs::read_to_string(dir.join("session-a.jsonl")).expect("reads");
+        let headers = body
+            .lines()
+            .filter(|line| serde_json::from_str::<MetricsLogHeader>(line).is_ok())
+            .count();
+        assert_eq!(headers, 1, "{body}");
+        let samples = body
+            .lines()
+            .skip(1)
+            .filter(|line| serde_json::from_str::<MetricsSampleRecord>(line).is_ok())
+            .count();
+        assert_eq!(samples, 2, "both visits' samples land under the one header");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -508,6 +508,32 @@ mod tests {
     }
 
     #[test]
+    fn test_cpu_sustained_beyond_60s_fires_through_sampler_window() {
+        // review_tmp #1: `cpu_sustained_secs = 120` is accepted config, but
+        // the sampler used to hand the detector only max(stall_secs, 60)s,
+        // so the `covered` gate could never pass. Drive the real ring and
+        // the sampler's window span with a jittered 1s cadence pinned hot.
+        let config = config().with_cpu_sustained_secs(120);
+        assert!(config.detect_window_secs() >= 120);
+        let mut ring = crate::ring::SampleRing::new(config.ring_samples);
+        for index in 0..200 {
+            ring.push(jittered(index, 99_000));
+        }
+        let window = ring.window(Duration::seconds(
+            i64::try_from(config.detect_window_secs()).expect("fits"),
+        ));
+        let now = window.last().expect("window").ts;
+        let mut detector = Detector::new(&config);
+        let alerts = detector.evaluate(&window, 5, now);
+        assert!(
+            alerts
+                .iter()
+                .any(|alert| alert.alert == RESOURCE_ALERT_CPU_SUSTAINED),
+            "{alerts:?}"
+        );
+    }
+
+    #[test]
     fn test_detector_cpu_sustained_ignores_short_bursts() {
         // Short bursts are expected (a big render, a parse): a window whose
         // AVERAGE stays under the threshold never fires.

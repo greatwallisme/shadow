@@ -611,6 +611,19 @@ impl ToolCard {
         self.subagent_rows.as_deref().map_or(&[][..], Vec::as_slice)
     }
 
+    /// True for a detached `task` call (`"background": true`): its tool
+    /// result is the dispatch acknowledgement, so its rows outlive the
+    /// result and only the stop record ends them.
+    #[must_use]
+    pub fn is_background_delegation(&self) -> bool {
+        self.tool_name == "task"
+            && self
+                .arguments
+                .get("background")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+    }
+
     /// The one-line readable summary (contract 131), computed once and
     /// cached like the argument lines.
     pub fn summary(&self) -> &str {
@@ -1037,6 +1050,28 @@ fn is_live_delegation_anchor(block: &TimelineBlock) -> bool {
             .subagent_rows
             .as_deref()
             .is_some_and(|rows| rows.iter().any(|row| row.state == SubagentState::Running))
+}
+
+/// Every still-running row owned by a background `task` card, in timeline
+/// order. The anchors this walks are exactly the live-delegation cards the
+/// eviction budget never drops, so a long-running child stays listed.
+fn running_background_rows(model: &Model) -> impl Iterator<Item = &SubagentRow> {
+    model
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            TimelineBlock::Tool { card, .. } if card.is_background_delegation() => {
+                Some(card.subagent_rows())
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter(|row| row.state == SubagentState::Running)
+}
+
+/// How many background delegations are running (the band's title count).
+fn background_running_count(model: &Model) -> usize {
+    running_background_rows(model).count()
 }
 
 /// The lag notice's stable prefix (2026-10-20): [`Model::note_live_view_lag`]
@@ -2503,7 +2538,17 @@ enum DockedCard {
     Status,
     /// The `/vault` panel.
     Vault,
+    /// The running background delegations (2026-10-22 operator ruling):
+    /// not a toggled panel — present exactly while a detached `task` child
+    /// runs, docked last so it sits directly above the activity row and the
+    /// input band instead of scrolling away with the timeline.
+    Background,
 }
+
+/// Most background delegations the pinned band lists before folding the
+/// rest into a `+N more` row: the band is chrome and must not crowd out the
+/// timeline on a wide fan-out.
+const BACKGROUND_BAND_MAX_ROWS: usize = 4;
 
 /// The dock layout's measure face: every open peek card's band height, in
 /// paint order, plus the total the content pane shrinks by.
@@ -4801,8 +4846,13 @@ impl Model {
                 card.live = false;
                 // A delegation still Running when its own call resolved will
                 // never send a stop record: freeze its elapsed time instead
-                // of letting the row tick on a wall clock forever.
-                if let Some(rows) = card.subagent_rows.as_deref_mut() {
+                // of letting the row tick on a wall clock forever. A
+                // background call resolves with its dispatch acknowledgement
+                // while the child keeps running, so its rows are left for
+                // the stop record to end.
+                if !card.is_background_delegation()
+                    && let Some(rows) = card.subagent_rows.as_deref_mut()
+                {
                     let now = chrono::Utc::now();
                     for row in rows
                         .iter_mut()
@@ -5787,6 +5837,18 @@ impl Renderer {
             if height >= 2 {
                 dock.cards
                     .push((DockedCard::Vault, u16::try_from(height).unwrap_or(u16::MAX)));
+                remaining -= height;
+            }
+        }
+        let background = self.background_band_rows(model);
+        if !background.is_empty() {
+            let height =
+                usize::from(u16::try_from(background.len() + 2).unwrap_or(u16::MAX)).min(remaining);
+            if height >= 2 {
+                dock.cards.push((
+                    DockedCard::Background,
+                    u16::try_from(height).unwrap_or(u16::MAX),
+                ));
             }
         }
         dock.height = u16::try_from(
@@ -5837,8 +5899,42 @@ impl Renderer {
                         self.draw_vault_panel_overlay(frame, panel, zone);
                     }
                 }
+                DockedCard::Background => {
+                    let rows = self.background_band_rows(model);
+                    let running = background_running_count(model);
+                    let title = format!(" background ({running}) ");
+                    self.draw_floating_card(frame, zone, rows, title, None);
+                }
             }
         }
+    }
+
+    /// The pinned background band's rows: one per running detached
+    /// delegation (oldest first, the timeline order), at most
+    /// [`BACKGROUND_BAND_MAX_ROWS`], then a `+N more` row. Measure and paint
+    /// both call this, so the band height and its content cannot disagree.
+    fn background_band_rows(&self, model: &Model) -> Vec<Line<'static>> {
+        let mut rows = Vec::new();
+        let mut hidden = 0usize;
+        for row in running_background_rows(model) {
+            if rows.len() < BACKGROUND_BAND_MAX_ROWS {
+                rows.push(Line::from(vec![
+                    self.span(
+                        format!("{} ", subagent_row_glyph(row)),
+                        Some(self.palette.accent),
+                    ),
+                    self.span(subagent_row_face(row), None),
+                ]));
+            } else {
+                hidden += 1;
+            }
+        }
+        if hidden > 0 {
+            rows.push(Line::from(
+                self.span(format!("+{hidden} more"), Some(self.palette.dim)),
+            ));
+        }
+        rows
     }
 
     /// The modal overlay dispatch (contracts 153/169/183/189/190/213):
@@ -17701,6 +17797,185 @@ mod dream_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert_eq!(subagent_row_face(row), first, "the elapsed time is frozen");
         assert!(first.contains("interrupted after"), "{first}");
+    }
+
+    /// Draws one frame through the real `Renderer::draw` and returns its rows.
+    fn render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, model))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
+            .collect()
+    }
+
+    /// Spawns one background `task` card with `children` running rows and
+    /// lands its dispatch acknowledgement (the detached call resolves at
+    /// once while the children keep running).
+    fn background_fanout(model: &mut Model, children: usize) {
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-bg".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({
+                    "description": "review",
+                    "prompt": "p",
+                    "background": true
+                }),
+            },
+        ));
+        for index in 0..children {
+            model.apply(typed_event(
+                2 + u64::try_from(index).unwrap_or_default(),
+                EventKind::SubagentStart {
+                    agent_name: format!("finder-{index}"),
+                    subagent_id: format!("sub-{index}"),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+            ));
+        }
+        model.apply(typed_event(
+            100,
+            EventKind::ToolResult {
+                notice: None,
+                duration_ms: None,
+                call_id: "call-bg".to_owned(),
+                ok: true,
+                tool_name: Some("task".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline(
+                    "delegation started in the background: d-1".to_owned(),
+                ),
+            },
+        ));
+    }
+
+    #[test]
+    fn test_background_task_ack_keeps_rows_running() {
+        // review_tmp #2: the detach acknowledgement is the call's result, not
+        // the child's end. Freezing on it rendered `interrupted after 0s` for
+        // the whole real run; only the stop record may end the row.
+        let mut model = Model::new();
+        background_fanout(&mut model, 1);
+        let card = tool_card_of(&model);
+        assert_eq!(
+            card.subagent_rows()[0].state,
+            SubagentState::Running,
+            "the ack leaves the detached child running"
+        );
+        model.apply(typed_event(
+            101,
+            EventKind::SubagentStop {
+                subagent_id: "sub-0".to_owned(),
+                ok: true,
+            },
+        ));
+        assert_eq!(
+            tool_card_of(&model).subagent_rows()[0].state,
+            SubagentState::Finished,
+            "the stop record ends the row"
+        );
+    }
+
+    #[test]
+    fn test_background_band_pinned_above_input() {
+        // 2026-10-22 operator ruling: running background delegations stay in
+        // a fixed band directly above the activity row / input band, however
+        // much timeline output follows them.
+        let mut model = Model::new();
+        background_fanout(&mut model, 2);
+        for seq in 200..260 {
+            model.apply(typed_event(
+                seq,
+                EventKind::TextDelta {
+                    text: format!("line {seq}\n"),
+                    index: 0,
+                },
+            ));
+        }
+        let lines = render_lines(&mut model, 80, 30);
+        let title = lines
+            .iter()
+            .position(|line| line.contains("background (2)"))
+            .unwrap_or_else(|| panic!("the band renders: {lines:#?}"));
+        assert!(lines[title + 1].contains("finder-0"), "{lines:#?}");
+        assert!(lines[title + 2].contains("finder-1"), "{lines:#?}");
+        // Band = title + 2 rows + bottom border; the activity row follows.
+        let activity = title + 4;
+        assert!(
+            lines[activity].starts_with("idle"),
+            "the activity row sits right under the band: {lines:#?}"
+        );
+        assert!(
+            lines[title - 1].contains("line 259"),
+            "the band shrinks the timeline instead of covering it: {lines:#?}"
+        );
+        // A finished child leaves the band; the last one closes it.
+        for id in ["sub-0", "sub-1"] {
+            model.apply(typed_event(
+                300,
+                EventKind::SubagentStop {
+                    subagent_id: id.to_owned(),
+                    ok: true,
+                },
+            ));
+        }
+        let lines = render_lines(&mut model, 80, 30);
+        assert!(
+            !lines.iter().any(|line| line.contains("background (")),
+            "no running background child, no band: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn test_background_band_caps_rows() {
+        // The band is chrome: a wide fan-out lists the first rows and folds
+        // the rest into one `+N more` row instead of eating the timeline.
+        let mut model = Model::new();
+        background_fanout(&mut model, BACKGROUND_BAND_MAX_ROWS + 3);
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let rows = renderer.background_band_rows(&model);
+        assert_eq!(rows.len(), BACKGROUND_BAND_MAX_ROWS + 1);
+        assert!(
+            rows.last()
+                .is_some_and(|row| row.to_string().contains("+3 more")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_foreground_task_rows_stay_off_background_band() {
+        // Operator ruling: the band lists background delegations only; a
+        // blocking `task` keeps its rows on its own card.
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-fg".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "description": "review", "prompt": "p" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-fg".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        assert!(renderer.background_band_rows(&model).is_empty());
     }
 
     // Contract 187: the task card renders one live row per running

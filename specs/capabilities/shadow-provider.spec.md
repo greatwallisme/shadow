@@ -927,6 +927,14 @@ Provider 适配（DeepSeek/OpenAI/Anthropic）的长寿命行为真相库（M2 �
   当 连续 `stream_chat` 超过熔断阈值
   那么 熔断器打开、后续调用快速失败（不再每 turn 全额打挂端点）
 
+场景: 并发流的重试尝试不累计熔断（2026-10-22 现场修订：10 秒 503 抖动同时杀死三个子代理）
+  测试:
+    过滤: test_openai_concurrent_transient_503_does_not_trip_breaker
+    层级: 单元
+  假设 四路并发 stream_chat 共享同一适配器，端点前八次回 503、之后回 200 流
+  当 各路按退避重试
+  那么 四路均恢复成功、熔断器保持关闭（熔断只计最终失败的派发周期，不计被重试的尝试）
+
 场景: 401 不重试不开闸、404 不开闸（负例，对齐 DeepSeek 纪律）
   测试:
     过滤: test_openai_auth_and_404_do_not_trip_circuit
