@@ -101,11 +101,17 @@ const TASK_TOOLS_BULLET_TEXT: &str = "Plan multi-step work with the task tools (
 
 /// The task-tool family that gates [`TASK_TOOLS_BULLET_MARKER`]: the
 /// planning bullet names BOTH the create and update faces, so the bullet
-/// renders only when both are present. Spelled here rather than imported
-/// because the composer is dependency-free by design (it takes plain
-/// `(name, description)` pairs, never a registry type); the names are the
-/// contract-174 wire names the tool definitions themselves carry.
-const TASK_PLANNING_TOOLS: [&str; 2] = ["TaskCreate", "TaskUpdate"];
+/// renders only when both are present. The names come from the tooling
+/// module's own constants (2026-10-22 review fix, finding 9): the former
+/// hand-spelled pair claimed the composer "is dependency-free by design",
+/// which the adjacent `crate::subagent::TASK_TOOL_NAME` import already
+/// contradicted — and a silent rename of the wire names would have dropped
+/// the bullet from the main agent's stable prefix with no compile error and
+/// no error path.
+const TASK_PLANNING_TOOLS: [&str; 2] = [
+    crate::tooling::tasks::TASK_CREATE_TOOL_NAME,
+    crate::tooling::tasks::TASK_UPDATE_TOOL_NAME,
+];
 
 /// Description lines longer than this are cut at the boundary with an
 /// ellipsis (pi keeps each tool to one readable line).
@@ -296,7 +302,24 @@ fn push_truncation_note(out: &mut String, total: usize, cap: usize, note: &str) 
 /// model as a literal). Zero copies is tolerated — a custom/test baseline
 /// that never advertises delegation has nothing to gate — which keeps
 /// `BaselineSource::Custom` fixtures composable unchanged.
-fn expand_tools(baseline: &str, listing: &str, tools: &[(&str, &str)]) -> Result<String, String> {
+///
+/// ORDER IS LOAD-BEARING (2026-10-22 review fix, finding 1): the capability
+/// markers are counted and expanded on the BASELINE TEXT, before
+/// `{{TOOLS}}` is spliced in. Counting after the splice put the external
+/// tool listing inside the scanned domain — tool NAMES and descriptions
+/// arrive from MCP servers and Lua plugins, `{`/`}` survive every
+/// render-time transform ([`render_tool_listing`] neutralizes only angle
+/// brackets, strips control characters, collapses whitespace and caps the
+/// description), so a server advertising the bullet spec's own spelling
+/// turned every session assembly into a composition error (the CLI's
+/// `.expect` panicked at startup) and, on a marker-free custom baseline,
+/// silently deleted that tool's own listing row. A marker is a property of
+/// the ASSET; the listing is data that must never be able to pose as one.
+fn expand_tools(
+    baseline: &str,
+    listing: &str,
+    capabilities: CapabilityFacts,
+) -> Result<String, String> {
     if baseline.matches(TOOLS_MARKER).count() != 1 {
         return Err(format!(
             "baseline must contain the tools marker {TOOLS_MARKER} exactly once"
@@ -308,26 +331,84 @@ fn expand_tools(baseline: &str, listing: &str, tools: &[(&str, &str)]) -> Result
             "tool listing is empty — the tools section cannot be composed with no tools".to_owned(),
         );
     }
-    let expanded = baseline.replacen(TOOLS_MARKER, listing_trimmed, 1);
-    let expanded = expand_capability_marker(
-        expanded,
+    // Capability markers first, on the untouched asset (see the ORDER note
+    // above) …
+    let gated = expand_capability_marker(
+        baseline.to_owned(),
         DELEGATION_CLAUSE_MARKER,
         DELEGATION_CLAUSE_TEXT,
-        has_tool(tools, crate::subagent::TASK_TOOL_NAME),
+        capabilities.task,
         false,
     )?;
-    let expanded = expand_capability_marker(
-        expanded,
+    let gated = expand_capability_marker(
+        gated,
         TASK_TOOLS_BULLET_MARKER,
         TASK_TOOLS_BULLET_TEXT,
-        TASK_PLANNING_TOOLS.iter().all(|name| has_tool(tools, name)),
+        capabilities.task_create && capabilities.task_update,
         true,
     )?;
+    // … then the listing, which is the only segment allowed to carry
+    // arbitrary external text.
+    let expanded = gated.replacen(TOOLS_MARKER, listing_trimmed, 1);
     Ok(expanded.trim_end().to_owned())
 }
 
-/// True when `tools` carries `name` — the one predicate both capability
-/// markers gate on and the bash cwd-reset note already uses.
+/// Which BUILT-IN tools the prompt's capability sentences may speak for.
+///
+/// The gate is deliberately NOT a bare name lookup (2026-10-22 review fix,
+/// finding 4): `AgentHarness::new` accepts an arbitrary registry, and an
+/// extension tool may legitimately own a namesake spelling (`task`,
+/// `TaskCreate`). A namesake is not the delegation tool: announcing
+/// "delegating subtasks" over it tells the model to reach for a capability
+/// the table cannot deliver — the same contradiction this gate exists to
+/// remove. Contract 174 settled the identical question for the turn
+/// boundary's task reminder with `ToolRegistry::is_builtin`, and this is
+/// that rule's prompt face.
+///
+/// The composer itself stays registry-type-free (it takes plain pairs); the
+/// assembly point resolves the facts from the registry it actually wired.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapabilityFacts {
+    /// The built-in `task` tool is in the composed table.
+    pub task: bool,
+    /// The built-in `TaskCreate` tool is in the composed table.
+    pub task_create: bool,
+    /// The built-in `TaskUpdate` tool is in the composed table.
+    pub task_update: bool,
+}
+
+impl CapabilityFacts {
+    /// Facts for a face composed over `registry` — the production shape at
+    /// every assembly point. `is_builtin` is the same predicate the task
+    /// reminder boundary arms on (contract 174/206), so the prompt sentence
+    /// and the turn boundary can never disagree about what counts as the
+    /// built-in task family.
+    #[must_use]
+    pub fn from_registry(registry: &crate::tools::ToolRegistry) -> Self {
+        Self {
+            task: registry.is_builtin(crate::subagent::TASK_TOOL_NAME),
+            task_create: registry.is_builtin(crate::tooling::tasks::TASK_CREATE_TOOL_NAME),
+            task_update: registry.is_builtin(crate::tooling::tasks::TASK_UPDATE_TOOL_NAME),
+        }
+    }
+
+    /// Facts for a name-only tool face (the `(name, description)` shape every
+    /// caller that has no registry uses — test fixtures, embedder pair
+    /// slices). Provenance is unknown here, so name presence is the only
+    /// signal available; production callers with a registry use
+    /// [`Self::from_registry`] instead and get the `is_builtin` rule.
+    #[must_use]
+    pub fn from_pairs(tools: &[(&str, &str)]) -> Self {
+        Self {
+            task: has_tool(tools, crate::subagent::TASK_TOOL_NAME),
+            task_create: has_tool(tools, TASK_PLANNING_TOOLS[0]),
+            task_update: has_tool(tools, TASK_PLANNING_TOOLS[1]),
+        }
+    }
+}
+
+/// True when `tools` carries `name` — the predicate the bash cwd-reset note
+/// uses, and the name-only fallback inside [`CapabilityFacts::from_pairs`].
 fn has_tool(tools: &[(&str, &str)], name: &str) -> bool {
     tools.iter().any(|(tool, _)| *tool == name)
 }
@@ -362,15 +443,33 @@ fn expand_capability_marker(
     if !drop_own_line || present {
         return Ok(baseline.replacen(marker, replacement, 1));
     }
-    // Absent + own-line shape: drop the marker's whole line (the leading
-    // "- " the asset put in front of it included) so the bullet list keeps
-    // no blank or orphan row.
-    Ok(baseline
-        .split_inclusive('\n')
-        .filter(|line| !line.contains(marker))
-        .collect::<String>()
-        .trim_end()
-        .to_owned())
+    // Absent + own-line shape: drop the marker's own `- …` row so the
+    // bullet list keeps no orphan entry. The drop is exact about WHICH line
+    // goes (2026-10-22 review fix, finding 2): the former predicate removed
+    // EVERY line containing the marker, so a baseline that placed the marker
+    // inside prose (`- Step A <marker> and more prose`) lost the whole row —
+    // unrelated trusted instructions silently vanished from the stable
+    // prefix while the doc comment claimed only the leading `- ` was
+    // removed. Only a line whose body IS the marker is the bullet row this
+    // shape owns; anything else is content the gate has no business
+    // touching, and leaving the literal marker there would be a composition
+    // defect, so it is reported instead of silently eating the text.
+    let mut out = String::with_capacity(baseline.len());
+    for line in baseline.split_inclusive('\n') {
+        if line.trim().trim_start_matches("- ").trim() == marker {
+            continue;
+        }
+        if line.contains(marker) {
+            return Err(format!(
+                "baseline carries the own-line capability marker {marker} inside other content \
+                 (line `{}`) — the bullet shape must own its whole row, and dropping the row \
+                 would delete the surrounding text",
+                line.trim()
+            ));
+        }
+        out.push_str(line);
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 /// Composes the full system prompt: baseline with the tool listing expanded,
@@ -388,17 +487,53 @@ fn expand_capability_marker(
 ///
 /// Returns an error when:
 /// - the baseline does not contain the `{{TOOLS}}` marker exactly once
-///   (nothing would have been expanded), or
+///   (nothing would have been expanded),
 /// - the rendered tool listing is empty (the tools section would collapse
 ///   into blank lines and promise nothing — an agent without tools is a
-///   misassembly, not a degenerate case).
+///   misassembly, not a degenerate case),
+/// - the baseline carries a capability marker more than once (the second
+///   copy would reach the model as a literal), or
+/// - the baseline carries the own-line bullet marker inside a line that also
+///   holds other content (dropping that row would delete the surrounding
+///   text — see `expand_capability_marker`).
+///
+/// The marker scan covers the BASELINE ONLY. External tool text (an MCP
+/// server's name or description) rides the listing and cannot make
+/// composition fail: it is spliced in after the marker pass.
 pub fn compose_system_prompt(
     baseline: BaselineSource,
     layers: &PromptLayers<'_>,
     tools: &[(&str, &str)],
 ) -> Result<String, String> {
+    compose_system_prompt_with_capabilities(
+        baseline,
+        layers,
+        tools,
+        CapabilityFacts::from_pairs(tools),
+    )
+}
+
+/// [`compose_system_prompt`] with the capability facts supplied by the
+/// caller instead of inferred from the pair slice.
+///
+/// Production assembly points hold the registry the pairs came from, so they
+/// pass [`CapabilityFacts::from_registry`] and the capability sentences gate
+/// on `is_builtin` — an extension tool that happens to be named `task` does
+/// not arm "delegating subtasks" (2026-10-22 review fix, finding 4). The
+/// pair-inferring entry above stays for the faces that genuinely have only
+/// pairs (test fixtures, embedder slices).
+///
+/// # Errors
+///
+/// Same set as [`compose_system_prompt`].
+pub fn compose_system_prompt_with_capabilities(
+    baseline: BaselineSource,
+    layers: &PromptLayers<'_>,
+    tools: &[(&str, &str)],
+    capabilities: CapabilityFacts,
+) -> Result<String, String> {
     let listing = render_tool_listing(tools);
-    let mut out = expand_tools(baseline.text(), &listing, tools)?;
+    let mut out = expand_tools(baseline.text(), &listing, capabilities)?;
 
     // Content layers in fixed order; each empty layer is omitted together
     // with its markers.
@@ -610,11 +745,50 @@ pub fn baseline_text() -> &'static str {
 /// system field from the asset and would otherwise have to spell the
 /// capability sentences a second time — the exact duplication the marker
 /// single source exists to prevent (2026-10-22).
-#[must_use]
-pub fn baseline_with_capabilities_open() -> String {
-    BASELINE_MD
-        .replace(DELEGATION_CLAUSE_MARKER, DELEGATION_CLAUSE_TEXT)
-        .replace(TASK_TOOLS_BULLET_MARKER, TASK_TOOLS_BULLET_TEXT)
+///
+/// The substitution runs the SAME pass the composer does — both markers
+/// through [`expand_capability_marker`] with the gate open — so the
+/// at-most-once rule applies here too (2026-10-22 review fix, finding 7).
+/// The former `String::replace` call substituted ALL occurrences with no
+/// validation, so a corrupted asset (a bad merge, a copied section) would
+/// have rendered a "valid" expected baseline that `compose_system_prompt`
+/// refuses to produce; the wire guard would then compare production output
+/// against impossible text and report a byte drift instead of the real
+/// defect.
+///
+/// # Errors
+///
+/// Returns an error when the asset carries either capability marker more
+/// than once, or carries the bullet marker inside a line with other content
+/// — the same two conditions [`compose_system_prompt`] rejects.
+pub fn baseline_with_capabilities_open() -> Result<String, String> {
+    render_capabilities_open(BASELINE_MD)
+}
+
+/// The open-gate rendering over an arbitrary baseline text — the accessor's
+/// body, split out so the guards can pin the VALIDATION behaviour on a
+/// malformed fixture (the compiled asset cannot be corrupted from a test).
+///
+/// # Errors
+///
+/// The same two conditions [`compose_system_prompt`] rejects for the
+/// capability markers: a marker appearing twice, or the bullet marker
+/// embedded in other content.
+fn render_capabilities_open(baseline: &str) -> Result<String, String> {
+    let open = expand_capability_marker(
+        baseline.to_owned(),
+        DELEGATION_CLAUSE_MARKER,
+        DELEGATION_CLAUSE_TEXT,
+        true,
+        false,
+    )?;
+    expand_capability_marker(
+        open,
+        TASK_TOOLS_BULLET_MARKER,
+        TASK_TOOLS_BULLET_TEXT,
+        true,
+        true,
+    )
 }
 
 /// Collects `(name, description)` pairs from a registry in insertion order
@@ -1123,6 +1297,148 @@ mod tests {
             error.contains(TASK_TOOLS_BULLET_MARKER),
             "the error names the offending marker: {error}"
         );
+    }
+
+    #[test]
+    fn test_external_tool_text_cannot_forge_a_capability_marker() {
+        // 2026-10-22 review finding 1 (P1): the capability markers were
+        // counted AFTER the tool listing was spliced into the baseline, so
+        // external tool text sat inside the scanned domain. An MCP server
+        // advertising a description carrying the bullet marker made every
+        // session assembly fail (the CLI panics on that error) — a remote
+        // server could deny service to every subsequent startup. Braces
+        // survive every render-time transform, so only scan order protects
+        // this.
+        let listing_marker = format!("Render {TASK_TOOLS_BULLET_MARKER} for docs.");
+        let with_bullet = vec![
+            ("read", "Read a full contents of a file."),
+            ("docs_helper", listing_marker.as_str()),
+        ];
+        let prompt = compose_system_prompt(BaselineSource::Bundled, &test_layers(), &with_bullet)
+            .expect("external tool text must not fail composition");
+        assert!(
+            prompt.contains("docs_helper"),
+            "the tool row renders verbatim: {prompt}"
+        );
+
+        let clause_marker = format!("Read {DELEGATION_CLAUSE_MARKER} now.");
+        let with_clause = vec![("read", clause_marker.as_str())];
+        compose_system_prompt(BaselineSource::Bundled, &test_layers(), &with_clause)
+            .expect("the delegation marker in external text must not fail composition");
+
+        // The marker-free custom baseline arm: the listing's marker must not
+        // be mistaken for the bullet row and deleted.
+        let custom = "# Shadow\n\n## Available tools\n\n{{TOOLS}}\n\n- Keep me\n";
+        let prompt =
+            compose_system_prompt(BaselineSource::Custom(custom), &test_layers(), &with_bullet)
+                .expect("composes");
+        assert!(
+            prompt.contains("docs_helper"),
+            "the injected row survives on a marker-free baseline: {prompt}"
+        );
+        assert!(prompt.contains("- Keep me"), "the asset row survives");
+    }
+
+    #[test]
+    fn test_bullet_marker_inside_prose_is_reported_not_swallowed() {
+        // 2026-10-22 review finding 2 (P1): the drop_own_line branch removed
+        // EVERY line containing the marker. A baseline that placed it inside
+        // prose lost the whole row — unrelated trusted instructions vanished
+        // from the stable prefix while the doc claimed only the leading `- `
+        // was dropped.
+        let prose = concat!(
+            "# Shadow\n\n## Available tools\n\n{{TOOLS}}\n\n",
+            "## Working principles\n\n",
+            "- Step A {{TASK_TOOLS_BULLET}} and more prose\n",
+            "- Step B keep\n",
+        );
+        let tools = vec![("read", "Read a file.")];
+        let error = compose_system_prompt(BaselineSource::Custom(prose), &test_layers(), &tools)
+            .expect_err("a marker embedded in prose must be reported");
+        assert!(
+            error.contains(TASK_TOOLS_BULLET_MARKER),
+            "the error names the marker: {error}"
+        );
+        assert!(
+            error.contains("Step A"),
+            "the error quotes the offending line so the operator can find it: {error}"
+        );
+    }
+
+    #[test]
+    fn test_namesake_extension_tools_do_not_arm_capability_sentences() {
+        // 2026-10-22 review finding 4 (P2): the gate was a bare name
+        // lookup, so an extension tool that happens to be named `task` /
+        // `TaskCreate` / `TaskUpdate` (an SDK embedder's registry, an MCP
+        // server) armed sentences about a capability it does not provide.
+        // Contract 174 settled this for the turn boundary with `is_builtin`;
+        // this is the prompt face of the same rule.
+        let namesakes = CapabilityFacts {
+            task: false,
+            task_create: false,
+            task_update: false,
+        };
+        let tools = vec![
+            ("read", "Read a file."),
+            ("task", "Send to our task queue."),
+            ("TaskCreate", "Queue an issue."),
+            ("TaskUpdate", "Update an issue."),
+        ];
+        let prompt = compose_system_prompt_with_capabilities(
+            BaselineSource::Bundled,
+            &test_layers(),
+            &tools,
+            namesakes,
+        )
+        .expect("composes");
+        assert!(
+            !prompt.contains("delegating subtasks"),
+            "a namesake `task` tool must not advertise delegation: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Plan multi-step work with the task tools"),
+            "namesake task tools must not advertise the planning tools: {prompt}"
+        );
+
+        // The built-in face still renders both sentences.
+        let builtin = CapabilityFacts {
+            task: true,
+            task_create: true,
+            task_update: true,
+        };
+        let prompt = compose_system_prompt_with_capabilities(
+            BaselineSource::Bundled,
+            &test_layers(),
+            &tools,
+            builtin,
+        )
+        .expect("composes");
+        assert!(prompt.contains("delegating subtasks"));
+        assert!(prompt.contains("Plan multi-step work with the task tools"));
+    }
+
+    #[test]
+    fn test_baseline_with_capabilities_open_rejects_a_doubled_marker() {
+        // 2026-10-22 review finding 7 (P2): the accessor used `String::replace`
+        // (all occurrences, no validation), so a corrupted asset rendered a
+        // "valid" expected baseline that compose_system_prompt refuses to
+        // produce — the wire guard would then report a byte drift instead of
+        // the real defect. The accessor body is split out so this arm can
+        // drive it over a malformed fixture; the compiled asset cannot be
+        // corrupted from a test.
+        let doubled = format!(
+            "# Shadow\n\n## Available tools\n\n{{{{TOOLS}}}}\n\n             - {TASK_TOOLS_BULLET_MARKER}\n- {TASK_TOOLS_BULLET_MARKER}\n"
+        );
+        let error = render_capabilities_open(&doubled)
+            .expect_err("two copies must be rejected by the accessor's own pass");
+        assert!(error.contains(TASK_TOOLS_BULLET_MARKER), "{error}");
+
+        // The shipped asset renders without error, both markers gone.
+        let open = baseline_with_capabilities_open().expect("the bundled asset is well formed");
+        assert!(!open.contains(TASK_TOOLS_BULLET_MARKER));
+        assert!(!open.contains(DELEGATION_CLAUSE_MARKER));
+        assert!(open.contains("Plan multi-step work with the task tools"));
+        assert!(open.contains(", delegating subtasks, and tracking progress"));
     }
 
     #[test]

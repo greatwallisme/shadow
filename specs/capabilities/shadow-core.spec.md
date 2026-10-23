@@ -9271,6 +9271,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 定位 `Current working directory` 行
   那么 预防句位于其后且在 `Today's date` 行之前
 
+<!-- 来源: shadow-026-subagents -->
 ### Rule: prompt-capability-gate — 能力句随工具表门控
 
 场景: 委派措辞随 task 工具门控
@@ -9300,6 +9301,42 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 自定义基线含两份同一能力标记
   当 组合执行
   那么 返回错误且错误文本点名该标记（第二份否则会作为字面标记抵达模型）
+
+场景: 外部工具文本不得伪造能力标记（2026-10-22 复审 F-1）
+  测试:
+    过滤: test_external_tool_text_cannot_forge_a_capability_marker
+    层级: 单元
+  假设 MCP / Lua 工具的 name 或 description 含能力标记字面拼写
+  当 compose_system_prompt 完成
+  那么 组合照常成功、该工具行原样渲染；标记计数与替换只作用于基线原文，
+    注入的工具清单不参与扫描（原实现先拼清单再计数，任一 server 的描述
+    即可让每次会话装配 panic；无标记的自定义基线上还会删掉该工具的行）
+
+场景: 条目标记夹在正文中被报错而非吞行（2026-10-22 复审 F-2）
+  测试:
+    过滤: test_bullet_marker_inside_prose_is_reported_not_swallowed
+    层级: 单元
+  假设 自定义基线把整行标记写在一行散文中间
+  当 组合执行
+  那么 返回错误且错误文本引用该行；不得删除整行而丢失同行无关内容
+    （原 drop_own_line 谓词删除所有含标记的行）
+
+场景: 同名扩展工具不点亮能力句（2026-10-22 复审 F-4）
+  测试:
+    过滤: test_namesake_extension_tools_do_not_arm_capability_sentences
+    层级: 单元
+  假设 注册表含名为 task / TaskCreate / TaskUpdate 的扩展工具但无内建同族工具
+  当 以该注册表的 is_builtin 事实组合系统提示
+  那么 两句能力措辞均不出现；内建工具齐备的面两句均出现
+    （门控语义与 contract 174 turn boundary 的 is_builtin 同源）
+
+场景: 开闸访问器与组合器同一套校验（2026-10-22 复审 F-7）
+  测试:
+    过滤: test_baseline_with_capabilities_open_rejects_a_doubled_marker
+    层级: 单元
+  假设 传入含两份同一能力标记的基线文本
+  当 开闸渲染执行
+  那么 返回错误；不得以全量替换产出组合器拒绝生成的期望文本
 
 <!-- 来源: REQ-SHADOW-039-CORE -->
 ### Rule: report-findings-tool — code-review findings 上报工具

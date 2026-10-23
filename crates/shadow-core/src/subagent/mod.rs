@@ -1571,23 +1571,30 @@ impl SubagentRuntime {
             date: self.frozen_session_date(),
             environment: None,
         };
-        // With a non-empty listing the bundled baseline always composes;
-        // the degraded arm survives only for the empty-registry +
-        // custom-identity shape above, where the raw identity IS the
-        // promised prefix (observability stays available via the warning).
-        Ok(crate::prompt::compose_system_prompt(
+        // With a non-empty listing the bundled baseline composes. The
+        // degraded arm exists for the shapes where the promised prefix does
+        // not depend on composition at all: the empty-registry +
+        // custom-identity face above, where the raw identity IS that prefix.
+        //
+        // It must NEVER hand back an EMPTY prefix (2026-10-22 review fix,
+        // finding 3). A composition error on a non-empty registry with the
+        // bundled baseline used to fall through here with
+        // `identity == ""` (the default spec carries no `system_prompt`,
+        // `SubagentSpec::new`), so `run_child`'s
+        // `if !composed_prefix.is_empty()` skipped `set_system_prompt` and
+        // the child ran its whole turn with a full tool table and NO system
+        // prompt at all — the 158-forbidden prompt-less form, reached
+        // silently and visible only as a `tracing::warn`. An identity-less
+        // child whose composition failed now FAILS the spawn with the
+        // composition error instead, the same typed shape the empty-registry
+        // arm above already uses.
+        let composed = crate::prompt::compose_system_prompt_with_capabilities(
             crate::prompt::BaselineSource::Bundled,
             &layers,
             &refs,
-        )
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                agent = %spec.name,
-                %error,
-                "child prefix composition degraded to the identity layer"
-            );
-            identity.clone()
-        }))
+            crate::prompt::CapabilityFacts::from_registry(&child_registry),
+        );
+        degrade_prefix_on_composition_error(&spec.name, composed, &identity)
     }
 
     /// The SINGLE child-loop construction path (shadow-148; the 2026-09-26
@@ -3418,6 +3425,45 @@ pub fn wire_runtime_capabilities_tuned(
 mod run_log;
 use run_log::ChildRunLog;
 pub use run_log::RunLogSink;
+
+/// Resolves a failed child-prefix composition: degrade to the spec's own
+/// identity, or refuse the spawn.
+///
+/// The degradation is legitimate ONLY when the identity is non-empty, because
+/// then the raw identity really is the promised prefix (the empty-registry +
+/// custom-identity shape `compose_child_prefix` documents). With an EMPTY
+/// identity there is nothing to degrade to, and returning `Ok("")` would put
+/// the child in the 158-forbidden prompt-less form — `run_child` skips
+/// `set_system_prompt` for an empty prefix, so the child would run a whole
+/// turn with a full tool table and no system prompt at all, silently
+/// (2026-10-22 review fix, finding 3). That arm now fails the spawn with a
+/// typed error naming the composition failure.
+///
+/// Split out as a free function so the decision is reachable from a test: the
+/// trigger (a malformed bundled asset) cannot be produced through the public
+/// composition path, so pinning the invariant through `compose_child_prefix`
+/// alone would be pinning something the test can never drive red.
+fn degrade_prefix_on_composition_error(
+    agent_name: &str,
+    composed: Result<String, String>,
+    identity: &str,
+) -> Result<String, SubagentError> {
+    match composed {
+        Ok(prefix) => Ok(prefix),
+        Err(error) if identity.is_empty() => Err(SubagentError::Failed(format!(
+            "agent `{agent_name}` prefix composition failed and the spec carries no system \
+             prompt to degrade to: {error}"
+        ))),
+        Err(error) => {
+            tracing::warn!(
+                agent = %agent_name,
+                %error,
+                "child prefix composition degraded to the identity layer"
+            );
+            Ok(identity.to_owned())
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

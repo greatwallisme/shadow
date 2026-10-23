@@ -37,6 +37,17 @@ pub const TASK_CLEAR_DWELL: chrono::Duration = chrono::Duration::seconds(5);
 /// assembly; session transcripts are never candidates.
 pub const TASK_RETENTION: chrono::Duration = chrono::Duration::days(30);
 
+/// The `TaskCreate` wire name (contract 174 revision) — the single source
+/// for every face that keys on the tool: the prompt's capability gate
+/// (`prompt::TASK_PLANNING_TOOLS`), the registry lookup, and the tests that
+/// pin the tool table. A rename must fail to compile here rather than
+/// silently stop matching at a string literal.
+pub const TASK_CREATE_TOOL_NAME: &str = "TaskCreate";
+
+/// The `TaskUpdate` wire name (contract 174 revision). See
+/// [`TASK_CREATE_TOOL_NAME`].
+pub const TASK_UPDATE_TOOL_NAME: &str = "TaskUpdate";
+
 /// Session task-list lifecycle states (contract 174 revision). Not
 /// enforced toward a single `in_progress` — the CC soft discipline (the
 /// tool prompt nudges one-at-a-time, the store accepts parallel progress).

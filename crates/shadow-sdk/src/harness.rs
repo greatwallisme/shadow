@@ -228,16 +228,20 @@ impl AgentHarness {
             date,
             environment: Some(&environment),
         };
-        let prompt = shadow_core::prompt::compose_system_prompt(
+        let prompt = shadow_core::prompt::compose_system_prompt_with_capabilities(
             shadow_core::prompt::BaselineSource::Bundled,
             &layers,
             &tool_refs,
+            shadow_core::prompt::CapabilityFacts::from_registry(agent.registry()),
         )
-        // The message names the REAL failure face (review fix PR-6/D5a):
-        // the former "baseline asset contains the tools marker exactly
-        // once" asserted a face that never fails on the bundled asset,
-        // while the actual error is an empty tool listing.
-        .expect("the SDK harness cannot assemble a baseline without tools (tool listing is empty)");
+        // The message names the REAL failure faces (review fix PR-6/D5a,
+        // extended 2026-10-22): the empty-listing arm is the one an
+        // embedder's own registry can produce; the bundled asset's marker
+        // arms are internal breakage, not a caller mistake.
+        .expect(
+            "the SDK harness cannot assemble a baseline without tools (tool listing is empty); \
+             the bundled asset's capability markers are likewise rejected on this path",
+        );
         agent.set_system_prompt(prompt);
     }
 

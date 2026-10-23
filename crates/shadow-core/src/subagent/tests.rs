@@ -5167,6 +5167,42 @@ async fn test_child_prefix_lists_dispatchable_agents() {
     }
 }
 
+#[test]
+fn test_composition_failure_never_degrades_to_an_empty_prefix() {
+    // 2026-10-22 review finding 3 (P1): compose_child_prefix's degradation
+    // arm caught every composition error and returned `identity.clone()`. For
+    // the default spec — `system_prompt: None`, so identity is "" — that
+    // handed back an EMPTY prefix, and `run_child`'s
+    // `if !composed_prefix.is_empty()` then skipped set_system_prompt: the
+    // child ran its whole turn with a full tool table and NO system prompt
+    // (the 158-forbidden prompt-less form), visible only as a tracing::warn.
+    //
+    // Driven through the decision function directly: the trigger is a
+    // malformed bundled asset, which the public composition path cannot
+    // produce, so a test anchored on compose_child_prefix could never go red
+    // for this arm.
+    let failure = || Err("baseline must not carry the capability marker twice".to_owned());
+
+    // Empty identity + composition error => typed refusal, never Ok("").
+    let refused = super::degrade_prefix_on_composition_error("worker", failure(), "");
+    let error = refused.expect_err("an identity-less child must not degrade to an empty prefix");
+    assert!(
+        error.to_string().contains("no system prompt"),
+        "the refusal names why it cannot degrade: {error}"
+    );
+
+    // Non-empty identity + composition error => the identity IS the prefix.
+    let degraded =
+        super::degrade_prefix_on_composition_error("worker", failure(), "You are worker.")
+            .expect("a custom identity is a legitimate degraded prefix");
+    assert_eq!(degraded, "You are worker.");
+
+    // Success passes through untouched.
+    let ok = super::degrade_prefix_on_composition_error("worker", Ok("composed".to_owned()), "id")
+        .expect("success passes through");
+    assert_eq!(ok, "composed");
+}
+
 #[tokio::test]
 async fn test_child_prefix_carries_project_context() {
     // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): the child prefix

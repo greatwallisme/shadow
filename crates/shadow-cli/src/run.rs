@@ -4018,9 +4018,16 @@ fn compose_session_prompt(
         date,
         environment,
     };
-    shadow_core::prompt::compose_system_prompt(baseline, &layers, &tool_refs).expect(
-        "the session baseline cannot assemble without tools (tool listing is empty; \
-         the bundled asset's tools marker cannot fail)",
+    shadow_core::prompt::compose_system_prompt_with_capabilities(
+        baseline,
+        &layers,
+        &tool_refs,
+        shadow_core::prompt::CapabilityFacts::from_registry(agent.registry()),
+    )
+    .expect(
+        "the session baseline cannot assemble: the bundled asset's capability markers are \
+         malformed (duplicated, or the bullet marker sits inside other content) — the error text \
+         names the offending marker; an empty tool listing cannot reach this point",
     )
 }
 
@@ -9979,7 +9986,8 @@ mod tests {
         let (before_delegation, _) = baseline
             .split_once("{{DELEGATION_CLAUSE}}")
             .expect("baseline carries the delegation clause marker");
-        let open_baseline = shadow_core::prompt::baseline_with_capabilities_open();
+        let open_baseline = shadow_core::prompt::baseline_with_capabilities_open()
+            .expect("the bundled asset's capability markers are well formed");
         let (_, after_marker) = open_baseline
             .split_once("{{TOOLS}}")
             .expect("baseline carries the tools marker");
