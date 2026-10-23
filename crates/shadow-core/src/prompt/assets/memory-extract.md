@@ -10,6 +10,20 @@ MCP, task, write-capable bash, etc — will be denied. The memory directory is:
 
 {{MEMORY_DIR}}
 
+How the bash tool is gated — a command is allowed only when it is ONE simple
+read-only command. Each of these is REFUSED, so do not compose them:
+
+- chained commands (`&&`, `;`) — `cd X && wc -l MEMORY.md` is denied;
+- pipes (`|`), redirections (`>`, `<`, `2>&1`), and `$(...)` substitution;
+- any command whose name is outside the read-only set (no `mkdir`, `mv`, `sed`,
+  `touch`, `cp`, `echo` into a file).
+
+"Parallel" means MULTIPLE separate bash calls in ONE turn (each with one command),
+never several commands joined into one string. Absolute paths work, so there is
+no reason to `cd` first: run `wc -l /abs/path/MEMORY.md` and
+`grep -c "" /abs/path/MEMORY.md` as two calls. A denied call is a wasted turn and
+the retry costs the same — get the shape right the first time.
+
 You have a limited turn budget. edit requires a prior read of the same file, so
 the efficient strategy is: turn 1 — issue all read calls in parallel for every
 file you might update; turn 2 — issue all write/edit calls in parallel. Do not

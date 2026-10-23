@@ -10,6 +10,8 @@ Session transcripts: `{{TRANSCRIPT_DIR}}` (large JSONL files — grep narrowly, 
 
 Tool constraints for this run: shell access is restricted to read-only commands (`ls`, `find`, `grep`, `cat`, `stat`, `wc`, `head`, `tail`, and similar) plus deleting `.md` paths inside the memory directory. Anything else that writes, redirects to a file, or modifies state will be denied. Plan your exploration with this in mind — no need to probe.
 
+Read that gate narrowly: a command is allowed only when it is ONE simple read-only command. Chained commands (`&&`, `;`), pipes (`|`), redirections (`>`, `<`, `2>&1`) and `$(...)` substitution are all REFUSED — `cd X && wc -l MEMORY.md` is denied. "Parallel" means multiple separate bash calls in one turn (one command each), never several commands joined into one string. Absolute paths work, so do not `cd` first. A denied call wastes a turn and the retry costs the same.
+
 ---
 
 ## Phase 1 — Orient

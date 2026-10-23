@@ -35,6 +35,7 @@
 //! write/edit to the store directory — bash and everything else never enter
 //! the child's tool table.
 
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -122,6 +123,16 @@ const MARKER_INSTRUCTIONS: &str = "{{INSTRUCTIONS}}";
 // The `<memory>` layer directory header now lives in the prompt texts
 // single source (contract 160).
 use crate::prompt::texts::MEMORY_DIR_HEADER;
+
+/// The single memory-content hygiene face (see [`sanitize_memory_text`]),
+/// exported for the entry points that render a memory diagnostic on stderr
+/// (the extraction trail). A trail line can carry the model's own tool-call
+/// text — arbitrary control characters and tag shapes — so the stderr face
+/// must run the same neutralization the injection faces do.
+#[must_use]
+pub fn sanitize_trail_text(text: &str) -> String {
+    sanitize_memory_text(text)
+}
 
 /// The memory channel's injection hygiene (contract 160 revision, review
 /// MEM-2): memory text derives from external content and re-enters the model
@@ -616,6 +627,39 @@ fn path_within(target: &str, root: &Path) -> bool {
     shadow_protocol::pathing::path_within(&resolved, &root)
 }
 
+/// One line of the exit drain's diagnostic trail, TYPED (operator report
+/// 2026-10-23). The two kinds are not the same operator problem and must not
+/// share a label:
+///
+/// - [`Self::Denied`] — the extraction gate refused a tool call (the
+///   contract-160 "denials leave a trace" promise). Something the model
+///   tried to do was blocked.
+/// - [`Self::Settled`] — the post-run index settle reported something about
+///   the store (a file kept-but-not-indexed, an index-cap eviction). No
+///   permission was involved; the store was adjusted or a file was refused.
+///
+/// The pre-typing shape carried both in one `Vec<String>` and the CLI printed
+/// every entry as `memory extraction denied: <line>`, so a perfectly
+/// legitimate settle diagnostic ("this file has no frontmatter block") read
+/// as a permission denial the operator could not act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryTrailLine {
+    /// A gate-denied tool request, verbatim evaluation text.
+    Denied(String),
+    /// One settle diagnostic about the store's index rebuild.
+    Settled(String),
+}
+
+impl MemoryTrailLine {
+    /// The line body, without its kind's label.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Denied(text) | Self::Settled(text) => text,
+        }
+    }
+}
+
 /// The outcome of one extraction run: the topic files created or changed and
 /// the gate denials observed (the diagnostic trail).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -879,6 +923,78 @@ pub fn extraction_settle(
     store: &MemoryStore,
 ) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
     settle_core(store, None, false)
+}
+
+/// The STARTUP index repair (operator report 2026-10-23): re-derives
+/// `MEMORY.md` from the topic files before any session reads it, so a store
+/// left mid-write by an abandoned pass is repaired on the next launch.
+///
+/// Why this exists — the measured defect: the dream pass's reflection can be
+/// cut off by its OUTER backstop (`dream_timeout_secs` + settle grace), and
+/// that arm drops the pass future mid-flight, so [`dream_settle`] never runs
+/// while the reflection has ALREADY written topic files. The result on disk
+/// is a store whose files exist and whose index does not list them — the
+/// operator's store held `project_git_history_rewrite.md` on disk with no
+/// `MEMORY.md` line for it, invisible to the layer injected into the main
+/// agent's system prompt. 16 of the 18 recorded dream attempts had ended
+/// exactly that way.
+///
+/// This face is [`extraction_settle`]'s (index-only, topic files never
+/// rewritten) plus a startup-appropriate error posture: a failure is
+/// reported by the caller as one stderr warning and NEVER blocks the
+/// session — a memory index is not worth refusing to start over. Pure
+/// directory scan and parse, zero LLM calls, and the write is skipped
+/// entirely when the index already matches (see
+/// `MemoryStore::write_index_capped`), so a healthy store pays one scan and
+/// no write.
+///
+/// The consolidate lock is deliberately NOT taken: this face writes only
+/// the index derivation, and blocking session start on another process's
+/// dream pass would be a worse failure than a stale index for one session.
+/// [`repair_index_after_backstop`] is the second caller — same mechanism,
+/// the abort-time face.
+///
+/// # Errors
+///
+/// Returns the classifyable store error (an unreadable directory degrades to
+/// an empty scan inside the store itself) so the caller can name the cause
+/// on stderr.
+pub fn repair_index_on_startup(
+    store: &MemoryStore,
+) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
+    settle_core(store, None, false)
+}
+
+/// The backstop arm's index repair, as a fragment appended to the dream
+/// report text: when the outer `timeout_at` discarded a pass mid-flight its
+/// own settle never ran, while the reflection may already have written
+/// topic files ([`repair_index_on_startup`] documents the measured shape).
+/// Called by the turn-end arm and the exit arm — the two faces that wrap
+/// [`run_dream`] in that outer timeout.
+///
+/// Index-only, never a topic-file rewrite: the pass was CUT OFF, not
+/// consolidated, and normalization is the completed pass's semantics. A
+/// failure is reported in the fragment (the abort already happened; there is
+/// nothing left to fail).
+#[must_use]
+pub fn repair_index_after_backstop(store: &MemoryStore) -> String {
+    match repair_index_on_startup(store) {
+        Ok(report) => {
+            let mut fragment = String::from("; index repaired from the topic files");
+            if report.index_pruned > 0 {
+                let _ = write!(
+                    fragment,
+                    "; index cap evicted {} oldest line(s) (topic files remain)",
+                    report.index_pruned
+                );
+            }
+            for diagnostic in &report.diagnostics {
+                let _ = write!(fragment, "\n  dream: {diagnostic}");
+            }
+            fragment
+        }
+        Err(error) => format!("; index repair failed after the abort ({error})"),
+    }
 }
 
 /// The settle's shared mechanics (contract 180; keep-and-diagnose): parse
@@ -1294,8 +1410,23 @@ async fn run_turn_end_dream(
     if should_write_stamp_after_backstop(&outcome) {
         write_consolidation_stamp(&store);
     }
+    // The BACKSTOP arm's index repair (operator report 2026-10-23): an
+    // `Elapsed` here means the outer `timeout_at` DROPPED the pass future,
+    // so `dream_settle` never ran — while the reflection before the drop may
+    // already have written topic files. Without this the store keeps files
+    // whose index lines were never written, and the injected layer (the
+    // index) hides them for every later session. Index-only: the pass was
+    // cut off, not consolidated.
+    let backstop_repair = match &outcome {
+        Err(_elapsed) => Some(repair_index_after_backstop(&store)),
+        Ok(_) => None,
+    };
     drop(lock);
     let (ok, text) = dream_report_text(&outcome);
+    let text = match backstop_repair {
+        Some(fragment) => format!("{text}{fragment}"),
+        None => text,
+    };
     let topics = outcome
         .iter()
         .flat_map(Result::iter)
@@ -1901,10 +2032,11 @@ pub struct MemoryRecaller {
     /// mutate together under one lock so `observe` is single-logical-threaded
     /// even when the entry points drive it from a select loop.
     state: Mutex<RecallState>,
-    /// Shared with spawned extraction tasks so they can push their gate
-    /// denials back without borrowing the recaller (spawned futures must be
-    /// 'static).
-    denials: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Shared with spawned extraction tasks so they can push their typed
+    /// diagnostic trail back without borrowing the recaller (spawned futures
+    /// must be 'static). Each line carries its KIND (gate denial vs settle
+    /// diagnostic) so the CLI face can label them differently.
+    denials: Arc<std::sync::Mutex<Vec<MemoryTrailLine>>>,
     /// Stashed trailing-run markers (the due turn's id, set when a
     /// derivation lands while one is already in flight; the exit drain runs
     /// one merged pass over a fresh fork when any marker exists).
@@ -2306,9 +2438,17 @@ impl MemoryRecaller {
                 }
             }
             if let Ok(mut log) = denials.lock() {
-                let settle_trail = extraction_settle_trail(&outcome);
-                log.extend(outcome.denials);
-                log.extend(settle_trail);
+                log.extend(
+                    outcome
+                        .denials
+                        .iter()
+                        .map(|line| MemoryTrailLine::Denied(line.clone())),
+                );
+                log.extend(
+                    extraction_settle_trail(&outcome)
+                        .into_iter()
+                        .map(MemoryTrailLine::Settled),
+                );
             }
         }));
         None
@@ -2535,9 +2675,10 @@ impl MemoryRecaller {
     /// dropped detached and outlive the drain — and the dream close-out
     /// pairs a dangling DreamStarted with `DreamFinished{ok:false}` so the
     /// session file never keeps an unpaired half. Returns the session's
-    /// accumulated gate-denial diagnostics (the contract's diagnostic
-    /// trail — the entry points surface them on stderr).
-    pub async fn drain(&self, agent: Option<&AgentLoop>) -> Vec<String> {
+    /// accumulated diagnostic trail, TYPED (gate denials vs settle
+    /// diagnostics — see [`MemoryTrailLine`]); the entry points surface it
+    /// on stderr under each kind's own label.
+    pub async fn drain(&self, agent: Option<&AgentLoop>) -> Vec<MemoryTrailLine> {
         if !self.settings.enabled {
             return Vec::new();
         }
@@ -2625,9 +2766,17 @@ impl MemoryRecaller {
             if let Ok(outcome) = outcome
                 && let Ok(mut log) = self.denials.lock()
             {
-                let settle_trail = extraction_settle_trail(&outcome);
-                log.extend(outcome.denials);
-                log.extend(settle_trail);
+                log.extend(
+                    outcome
+                        .denials
+                        .iter()
+                        .map(|line| MemoryTrailLine::Denied(line.clone())),
+                );
+                log.extend(
+                    extraction_settle_trail(&outcome)
+                        .into_iter()
+                        .map(MemoryTrailLine::Settled),
+                );
             }
         }
         self.pending.lock().await.clear();
@@ -3294,21 +3443,19 @@ fn segment_wrote_memory(events: &[Event], store_dir: &Path) -> bool {
 /// The settle lines one extraction outcome contributes to the drain trail
 /// (single source for the spawned-run and trailing-run arms): the eviction
 /// count when it fired, then one line per refused file. Empty on a clean
-/// settle.
+/// settle. The lines are BARE (no prefix): the trail is typed, so the entry
+/// point's label names the kind ("memory store settled with a diagnostic") —
+/// a second in-line `extraction settle:` prefix would read as a doubled
+/// label on the same stderr line.
 fn extraction_settle_trail(outcome: &ExtractionOutcome) -> Vec<String> {
     let mut trail = Vec::new();
     if outcome.index_pruned > 0 {
         trail.push(format!(
-            "extraction settle: index cap evicted {} oldest line(s)",
+            "index cap evicted {} oldest line(s) (topic files remain)",
             outcome.index_pruned
         ));
     }
-    trail.extend(
-        outcome
-            .diagnostics
-            .iter()
-            .map(|line| format!("extraction settle: {line}")),
-    );
+    trail.extend(outcome.diagnostics.iter().cloned());
     trail
 }
 

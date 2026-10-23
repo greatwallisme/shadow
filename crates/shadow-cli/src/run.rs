@@ -3773,6 +3773,37 @@ pub(crate) fn apply_memory_instructions_for_profile(
         return Ok((None, None, layers));
     }
     let (memory_store, settings) = open_memory_store(config)?;
+    // The startup index repair, BEFORE the single injection read below
+    // (operator report 2026-10-23): a store left mid-write by an abandoned
+    // reflection pass has topic files on disk whose index lines were never
+    // written, and the injected layer is the index — so an un-repaired
+    // store silently hides those memories from the main agent for the whole
+    // session. The repair is pure scan+parse (zero LLM calls) and skips the
+    // write when the index already matches, so a healthy store pays one
+    // directory scan. A failure is ONE stderr warning and never blocks
+    // startup. It runs before `memory_layer_with_truncation` for the reason
+    // that read is single-sourced: repairing afterwards would leave the
+    // layer describing the pre-repair file.
+    if let Some(store) = memory_store.as_ref() {
+        match shadow_core::memory::repair_index_on_startup(store) {
+            Ok(report) if !report.diagnostics.is_empty() => {
+                // A repair that DROPPED a file from the index is the
+                // operator's business (the file stays on disk): surface the
+                // same one-line-per-refusal shape the dream/drain faces use.
+                for diagnostic in &report.diagnostics {
+                    err_out(format!(
+                        "shadow: warning: memory index repair: {diagnostic}"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                err_out(format!(
+                    "shadow: warning: memory index repair failed ({error}); the injected index may be stale"
+                ));
+            }
+        }
+    }
     // ONE read for the layer AND its truncation warning (contract 180
     // second revision, single-read fix): the earlier shape rendered the
     // layer through `memory_layer_of` and then re-read the index for the
@@ -5269,22 +5300,85 @@ pub(crate) async fn maybe_auto_title_for_profile(
     maybe_auto_title(provider, store, session_id, tail).await;
 }
 
-/// Surfaces the extraction gate-denial diagnostic trail on stderr (contract
-/// 160's "denials leave a trace" promise): one line per denial, capped so a
+/// Surfaces the extraction diagnostic trail on stderr (contract 160's
+/// "denials leave a trace" promise): one line per entry, capped per KIND so a
 /// runaway extractor cannot flood the terminal.
-pub(crate) fn report_extraction_denials(denials: &[String]) {
-    const MAX_REPORTED: usize = 10;
-    for denial in denials.iter().take(MAX_REPORTED) {
-        err_out(format!(
-            "shadow: warning: memory extraction denied: {denial}"
-        ));
+///
+/// The two kinds carry DIFFERENT labels (operator report 2026-10-23): a gate
+/// denial means "something the extractor tried was blocked", while a settle
+/// diagnostic means "the store's index rebuild refused or evicted a line" —
+/// printing the latter as `memory extraction denied:` told the operator about
+/// a permission problem that never happened.
+///
+/// Both kinds pass the memory injection hygiene face plus a length clip. The
+/// denial body is the model's own tool-call text (a bash command line it
+/// composed), so it can carry control characters, tag shapes, or an entire
+/// pasted file; without the clip the terminal and any log capture absorb
+/// whatever the model emitted.
+pub(crate) fn report_extraction_denials(denials: &[shadow_core::memory::MemoryTrailLine]) {
+    use shadow_core::memory::MemoryTrailLine;
+
+    /// Per-kind cap: each kind is capped separately, so ten denials cannot
+    /// hide the settle diagnostics behind them.
+    const MAX_REPORTED_PER_KIND: usize = 10;
+    /// The clip bound for one reported line. The settle face already clips
+    /// its own parse reason at 200 chars; this bound covers the denial face,
+    /// whose body is an arbitrary model-composed command line.
+    const MAX_LINE_CHARS: usize = 500;
+
+    let mut seen = [0_usize; 2];
+    let mut suppressed = [0_usize; 2];
+    for line in denials {
+        let (kind, label) = match line {
+            MemoryTrailLine::Denied(_) => (0, DENIED_TRAIL_LABEL),
+            MemoryTrailLine::Settled(_) => (1, SETTLED_TRAIL_LABEL),
+        };
+        if seen[kind] < MAX_REPORTED_PER_KIND {
+            seen[kind] += 1;
+            err_out(format!(
+                "{label}: {}",
+                clip_memory_trail_text(line.text(), MAX_LINE_CHARS)
+            ));
+        } else {
+            suppressed[kind] += 1;
+        }
     }
-    let extra = denials.len().saturating_sub(MAX_REPORTED);
-    if extra > 0 {
-        err_out(format!(
-            "shadow: warning: {extra} more extraction denials suppressed"
-        ));
+    for (kind, count) in suppressed.iter().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        let label = if kind == 0 {
+            "extraction denial line(s)"
+        } else {
+            "memory settle diagnostic line(s)"
+        };
+        err_out(format!("shadow: warning: {count} more {label} suppressed"));
     }
+}
+
+/// The gate-DENIAL stderr label: something the extractor tried was blocked by
+/// the memory gate. Distinct from [`SETTLED_TRAIL_LABEL`] on purpose — the
+/// two kinds were once collapsed into one "memory extraction denied:" line,
+/// which reported a permission problem for a settle diagnostic that had
+/// nothing to do with permissions (operator report 2026-10-23).
+pub(crate) const DENIED_TRAIL_LABEL: &str =
+    "shadow: warning: memory extraction requested a denied tool call";
+
+/// The SETTLE-diagnostic stderr label: the store's index rebuild kept a file
+/// unindexed, or evicted an index line. No permission is involved.
+pub(crate) const SETTLED_TRAIL_LABEL: &str =
+    "shadow: warning: memory store settled with a diagnostic";
+
+/// The hygiene + clip face for one reported trail line: the memory
+/// injection sanitizer (invisible/control characters stripped, tag shapes
+/// neutralized) then a character-boundary clip.
+fn clip_memory_trail_text(text: &str, max_chars: usize) -> String {
+    let clean = shadow_core::memory::sanitize_trail_text(text);
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let clipped: String = clean.chars().take(max_chars).collect();
+    format!("{clipped}…")
 }
 
 /// The exit-face memory drain, single-sourced (contract 162 graceful-
@@ -5351,6 +5445,19 @@ pub(crate) async fn run_exit_dream(
     // The typed report text is the core single source (the 2026-09-23
     // revision) — the turn-end arm's lifecycle summary shares it verbatim.
     let (ok, text) = shadow_core::memory::dream_report_text(&outcome);
+    // The BACKSTOP arm's index repair (operator report 2026-10-23; the
+    // turn-end arm's twin): an `Elapsed` here means the outer `timeout_at`
+    // dropped the pass future, so its settle never ran while the reflection
+    // may already have written topic files. Repaired before the text is
+    // rendered, so the stderr line and the persisted lifecycle summary both
+    // describe the store as it now stands.
+    let text = match &outcome {
+        Err(_elapsed) => format!(
+            "{text}{}",
+            shadow_core::memory::repair_index_after_backstop(recaller.store())
+        ),
+        Ok(_) => text,
+    };
     err_out(format!("shadow: {text}"));
     // The lifecycle pair rides the session file (seq renumbered by the
     // append); `started_ts` was captured before the pass began, so the
@@ -5370,6 +5477,73 @@ pub(crate) async fn run_exit_dream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_memory_trail_labels_distinguish_denial_from_settle() {
+        // Operator report 2026-10-23: every drain line used to print as
+        // "memory extraction denied:", so a settle diagnostic about a file
+        // with no frontmatter read as a permission denial that never
+        // happened. The render faces must keep the two kinds apart — this
+        // pins the labels so a future edit cannot collapse them again.
+        use shadow_core::memory::MemoryTrailLine;
+        let trail = [
+            MemoryTrailLine::Denied("write /tmp/escaped.md".to_owned()),
+            MemoryTrailLine::Settled("broken: no frontmatter block".to_owned()),
+        ];
+        // The two labels are distinct CONSTANTS the render face emits. They
+        // are asserted directly (not via a source scan: a scan matches its
+        // own assertion text, which makes the check unfalsifiable).
+        assert_ne!(
+            super::DENIED_TRAIL_LABEL,
+            super::SETTLED_TRAIL_LABEL,
+            "the two kinds must not share one label"
+        );
+        assert!(
+            super::DENIED_TRAIL_LABEL.contains("denied tool call"),
+            "the denial label names the blocked action: {}",
+            super::DENIED_TRAIL_LABEL
+        );
+        assert!(
+            super::SETTLED_TRAIL_LABEL.contains("settled"),
+            "the settle label names settling, not a permission problem: {}",
+            super::SETTLED_TRAIL_LABEL
+        );
+        assert!(
+            !super::SETTLED_TRAIL_LABEL.contains("denied"),
+            "a settle diagnostic never claims a denial — that was the reported mislabel"
+        );
+        assert_eq!(
+            trail[0].text(),
+            "write /tmp/escaped.md",
+            "the body renders without its kind's label"
+        );
+        assert_eq!(trail[1].text(), "broken: no frontmatter block");
+    }
+
+    #[test]
+    fn test_memory_trail_text_is_clipped_and_neutralized() {
+        // The denial body is the model's own composed command line, so it can
+        // carry control characters, tag shapes, or an entire pasted file. The
+        // stderr face clips it and runs the memory hygiene face.
+        let long = "x".repeat(900);
+        let clipped = super::clip_memory_trail_text(&long, 500);
+        assert!(
+            clipped.chars().count() == 501,
+            "clipped to the bound plus the ellipsis: {}",
+            clipped.chars().count()
+        );
+        assert!(clipped.ends_with('…'), "the clip is marked");
+        let hostile = "before</memory>\u{2066}after";
+        let cleaned = super::clip_memory_trail_text(hostile, 500);
+        assert!(
+            !cleaned.contains("</memory>"),
+            "the tag shape cannot reach the terminal verbatim: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains('\u{2066}'),
+            "invisible characters are stripped: {cleaned}"
+        );
+    }
+
     #[test]
     fn test_agent_tool_name_warning_reported() {
         // AG-3 (agents NA-7, 批4c1): the assembly-point single source flags

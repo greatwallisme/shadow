@@ -649,6 +649,20 @@ async fn test_extraction_prompt_contains_all_markers_filled() {
         prompt.contains("PROJECT RULE: never mock the database"),
         "the instruction layer rides the prompt verbatim: {prompt}"
     );
+    // The shell-gate rule must survive ASSEMBLY (operator report 2026-10-23):
+    // asserting it on the template alone would leave the marker-fill pass
+    // free to drop the section that actually reaches the child. The source
+    // markdown wraps these sentences, so the check runs on the
+    // whitespace-collapsed text — the same form the other prompt guards use.
+    let flat = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("ONE simple read-only command"),
+        "the assembled prompt carries the single-command shell rule"
+    );
+    assert!(
+        flat.contains("MULTIPLE separate bash calls in ONE turn"),
+        "the assembled prompt defines parallel as several calls"
+    );
 }
 
 #[tokio::test]
@@ -1381,8 +1395,12 @@ async fn test_drain_surfaces_accumulated_denials() {
         .await;
     let denials = recaller.drain(Some(&agent)).await;
     assert!(
-        denials.len() == 1 && denials[0].contains("escaped.md"),
-        "the drain returns the gate denial verbatim: {denials:?}"
+        denials.len() == 1
+            && matches!(
+                &denials[0],
+                super::MemoryTrailLine::Denied(text) if text.contains("escaped.md")
+            ),
+        "the drain returns the gate denial verbatim, TYPED as a denial: {denials:?}"
     );
 }
 
@@ -3042,10 +3060,11 @@ async fn test_extraction_run_settles_fork_writes() {
         "the malformed file is kept on disk"
     );
     assert!(
-        trail
-            .iter()
-            .any(|line| line.contains("extraction settle:") && line.contains("broken")),
-        "the settle trail reaches the drain surface: {trail:?}"
+        trail.iter().any(|line| matches!(
+            line,
+            super::MemoryTrailLine::Settled(text) if text.contains("broken")
+        )),
+        "the settle trail reaches the drain surface, TYPED as a settle diagnostic: {trail:?}"
     );
 }
 
@@ -3086,11 +3105,13 @@ async fn test_extraction_settle_leaves_topic_files_untouched() {
 }
 
 /// True when the drain trail carries no settle-diagnostic line (a clean
-/// settle renders nothing — the denial face has its own scenarios).
-fn trail_is_clean(trail: &[String]) -> bool {
+/// settle renders nothing — the denial face has its own scenarios). The
+/// trail is typed since the operator report of 2026-10-23, so the check is
+/// on the KIND, not on a string prefix.
+fn trail_is_clean(trail: &[super::MemoryTrailLine]) -> bool {
     trail
         .iter()
-        .all(|line| !line.contains("extraction settle:"))
+        .all(|line| !matches!(line, super::MemoryTrailLine::Settled(_)))
 }
 
 #[tokio::test]
@@ -4397,5 +4418,254 @@ async fn test_extraction_saved_banner_emitted() {
             EventKind::MemorySaved { verb, .. } if verb == "saved"
         )),
         "the saved banner event lands: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Operator report 2026-10-23: the memory store could keep files whose index
+// lines were never written, the settle trail was labelled as a permission
+// denial, and the extraction prompt never stated the shell gate's shape.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_startup_repair_indexes_orphan_topic_file() {
+    // The measured defect: an abandoned reflection pass writes topic files
+    // and is then dropped by the outer backstop, so `dream_settle` never
+    // runs. The store is left with files on disk and no index line for them
+    // — and the injected layer IS the index, so those memories are invisible
+    // to the main agent for the whole session. The startup repair re-derives
+    // the index before any read.
+    //
+    // Red without the fix: `repair_index_on_startup` does not exist at all,
+    // and the index stays empty.
+    let (store, _guard) = guarded_store("startup-repair-orphan");
+    std::fs::write(
+        store.dir().join("project_orphan.md"),
+        "---\nname: project_orphan\ndescription: written but never indexed\ntype: project\n---\nbody\n",
+    )
+    .expect("plant orphan topic");
+    assert!(
+        store.read_index().is_empty(),
+        "precondition: the planted file has no index line yet"
+    );
+    let report = super::repair_index_on_startup(&store).expect("repair succeeds");
+    let index = store.read_index();
+    assert!(
+        index
+            .iter()
+            .any(|line| line.contains("(project_orphan.md)")),
+        "the repair derives the missing index line: {index:?}"
+    );
+    assert!(
+        report.diagnostics.is_empty(),
+        "a parsable orphan is a clean repair: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        store.dir().join("project_orphan.md").exists(),
+        "the repair never deletes a topic file"
+    );
+}
+
+#[test]
+fn test_startup_repair_leaves_a_healthy_store_byte_identical() {
+    // The repair runs on EVERY launch, so an already-correct store must not
+    // pay a rewrite: mtime churn on a watched file, and a rename per start.
+    // `write_index_capped` skips the write when the bytes already match.
+    let (store, _guard) = guarded_store("startup-repair-idempotent");
+    std::fs::write(
+        store.dir().join("user_role.md"),
+        "---\nname: user_role\ndescription: a hook\ntype: user\n---\nbody\n",
+    )
+    .expect("plant topic");
+    super::repair_index_on_startup(&store).expect("first repair");
+    let first = std::fs::read(store.index_path()).expect("index readable");
+    let first_mtime = std::fs::metadata(store.index_path())
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    super::repair_index_on_startup(&store).expect("second repair");
+    let second = std::fs::read(store.index_path()).expect("index readable");
+    let second_mtime = std::fs::metadata(store.index_path())
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    assert_eq!(first, second, "the derived index is unchanged");
+    assert_eq!(
+        first_mtime, second_mtime,
+        "an unchanged index is never rewritten (no mtime churn on every launch)"
+    );
+}
+
+#[test]
+fn test_startup_repair_diagnoses_without_deleting() {
+    // Keep-and-diagnose carries over to the startup face: an unparsable file
+    // is reported and kept, never removed, and the healthy neighbours still
+    // get their lines.
+    let (store, _guard) = guarded_store("startup-repair-unparsable");
+    std::fs::write(store.dir().join("broken.md"), "no frontmatter at all\n").expect("plant broken");
+    std::fs::write(
+        store.dir().join("user_role.md"),
+        "---\nname: user_role\ndescription: a hook\ntype: user\n---\nbody\n",
+    )
+    .expect("plant healthy");
+    let report = super::repair_index_on_startup(&store).expect("repair succeeds");
+    assert!(
+        store.dir().join("broken.md").exists(),
+        "the refused file is kept on disk"
+    );
+    assert_eq!(
+        report.diagnostics.len(),
+        1,
+        "one diagnostic for the one refused file: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report.diagnostics[0].contains("no frontmatter block"),
+        "the diagnostic names the real cause (a missing BLOCK, not a missing field named `frontmatter`): {:?}",
+        report.diagnostics[0]
+    );
+    assert!(
+        store
+            .read_index()
+            .iter()
+            .any(|line| line.contains("(user_role.md)")),
+        "the healthy neighbour still earns its line"
+    );
+}
+
+#[test]
+fn test_backstop_repair_fragment_is_appended_and_indexes_files() {
+    // The backstop arm (both the turn-end and exit faces) appends this
+    // fragment to the dream report text. Its contract: it repairs the index
+    // AND says so, so the operator sees that the aborted pass still left the
+    // store consistent.
+    let (store, _guard) = guarded_store("backstop-repair");
+    std::fs::write(
+        store.dir().join("project_orphan.md"),
+        "---\nname: project_orphan\ndescription: orphan\ntype: project\n---\nbody\n",
+    )
+    .expect("plant orphan");
+    let fragment = super::repair_index_after_backstop(&store);
+    assert!(
+        fragment.contains("index repaired from the topic files"),
+        "the fragment states what happened: {fragment}"
+    );
+    assert!(
+        store
+            .read_index()
+            .iter()
+            .any(|line| line.contains("(project_orphan.md)")),
+        "the aborted pass's files are indexed after the repair"
+    );
+}
+
+#[tokio::test]
+async fn test_drain_trail_kinds_are_distinct() {
+    // The operator-reported mislabel: the CLI printed every drain line as
+    // "memory extraction denied:", so a settle diagnostic about a file with
+    // no frontmatter read as a permission denial that never happened. The
+    // trail is typed now, and one run produces BOTH kinds so the face can be
+    // shown to distinguish them.
+    let (recaller, agent, _guard) = recaller_over("trail-kinds", 1, |dir| {
+        let dir = dir.to_path_buf();
+        vec![
+            vec![
+                ProviderChunk::ToolCall {
+                    call_id: "denied".to_owned(),
+                    tool_name: "write".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": dir.join("../escaped.md").to_string_lossy(),
+                        "content": "---\nname: escaped\ndescription: d\ntype: user\n---\n",
+                    }),
+                },
+                terminal_usage(),
+            ],
+            vec![
+                ProviderChunk::ToolCall {
+                    call_id: "broken".to_owned(),
+                    tool_name: "write".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": dir.join("broken.md").to_string_lossy(),
+                        "content": "no frontmatter block here\n",
+                    }),
+                },
+                terminal_usage(),
+            ],
+            Scripted::quiet("saved"),
+        ]
+    });
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
+    let trail = recaller.drain(Some(&agent)).await;
+    let denied = trail.iter().any(
+        |line| matches!(line, super::MemoryTrailLine::Denied(text) if text.contains("escaped.md")),
+    );
+    let settled = trail.iter().any(
+        |line| matches!(line, super::MemoryTrailLine::Settled(text) if text.contains("broken")),
+    );
+    assert!(
+        denied,
+        "the out-of-store write is a gate DENIAL (a blocked action): {trail:?}"
+    );
+    assert!(
+        settled,
+        "the unparsable file is a SETTLE diagnostic (no permission involved): {trail:?}"
+    );
+}
+
+#[test]
+fn test_extract_prompt_states_the_single_command_shell_rule() {
+    // The operator report's second half: the extractor composed
+    // `cd ... && wc -l ... && grep -c ...`, which the gate correctly refuses,
+    // and the prompt never said so. A refusal is not a neutral signal — the
+    // model retried variants and burned its turn budget. The prompt must
+    // state (a) one command per bash call, (b) what "parallel" means, and
+    // (c) that absolute paths remove the need to `cd`.
+    let prompt = EXTRACT_PROMPT_TEMPLATE;
+    // The statements below wrap across source lines in the markdown, so the
+    // assertions run against the whitespace-collapsed text — that is also
+    // how the claim reads to the model.
+    let flat = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("ONE simple read-only command"),
+        "the prompt names the gate's shape"
+    );
+    assert!(
+        prompt.contains("`&&`") && prompt.contains(';'),
+        "the prompt names the chaining forms the gate refuses"
+    );
+    assert!(
+        flat.contains("MULTIPLE separate bash calls in ONE turn"),
+        "the prompt defines \"parallel\" as several calls, so the model cannot read it as one chained string"
+    );
+    assert!(
+        flat.contains("Absolute paths work"),
+        "the prompt removes the reason to `cd`"
+    );
+    assert!(
+        prompt.contains("A denied call is a wasted turn"),
+        "the prompt states the consequence, matching this repo's prompt-consequence discipline"
+    );
+}
+
+#[test]
+fn test_dream_prompt_states_the_single_command_shell_rule() {
+    // The dream child runs under the SAME gate, so the same rule must reach
+    // its prompt — a rule present in one of the two children would leave the
+    // other composing denied shapes.
+    let prompt = DREAM_PROMPT_TEMPLATE;
+    assert!(
+        prompt.contains("ONE simple read-only command"),
+        "the dream prompt names the gate's shape too"
+    );
+    assert!(
+        prompt.contains("`&&`"),
+        "the dream prompt names the chaining form"
+    );
+    assert!(
+        prompt.contains("multiple separate bash calls"),
+        "the dream prompt defines \"parallel\" the same way"
     );
 }

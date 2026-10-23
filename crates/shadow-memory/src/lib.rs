@@ -71,6 +71,14 @@ pub enum MemoryError {
     Io(#[from] io::Error),
     #[error("memory frontmatter missing field `{0}`")]
     MissingField(String),
+    /// The file carries no `---`-delimited frontmatter block at all — a
+    /// distinct cause from [`Self::MissingField`], whose wording named a
+    /// "field" for what is a missing BLOCK (operator report 2026-10-23: a
+    /// file written without frontmatter was diagnosed as
+    /// "missing field `frontmatter`", which reads as an instruction to add
+    /// a field named `frontmatter` rather than a block header).
+    #[error("memory file has no frontmatter block (the file must start with a `---` line)")]
+    NoFrontmatterBlock,
     #[error("memory frontmatter malformed line `{0}` (expected `key: value`)")]
     MalformedLine(String),
     #[error("memory type invalid: {0} — expected one of: user, feedback, project, reference")]
@@ -160,8 +168,8 @@ impl MemoryEntry {
     /// Returns an error when the frontmatter lacks `name` / `description` /
     /// `type` or the type value is unknown.
     pub fn from_markdown(content: &str) -> Result<Self, MemoryError> {
-        let (frontmatter, body) = shadow_frontmatter::split(content)
-            .ok_or_else(|| MemoryError::MissingField("frontmatter".to_owned()))?;
+        let (frontmatter, body) =
+            shadow_frontmatter::split(content).ok_or(MemoryError::NoFrontmatterBlock)?;
         let mut name = None;
         let mut description = None;
         let mut kind = None;
@@ -442,6 +450,18 @@ impl MemoryStore {
         let mut content = lines.join("\n");
         if !content.is_empty() {
             content.push('\n');
+        }
+        // Byte-identical content skips the write entirely. The settle faces
+        // rebuild the index from the topic files on EVERY invocation —
+        // including the startup repair (`repair_index_on_startup` in
+        // shadow-core), which would otherwise rewrite an already-correct
+        // `MEMORY.md` on every session start: mtime churn on a file the
+        // operator/tools may watch, and a needless rename per launch.
+        // Skipping is observationally free (the file already holds exactly
+        // these bytes) and keeps the "never touched unless the derived value
+        // changed" property the topic-file normalization already has.
+        if std::fs::read(self.index_path()).is_ok_and(|existing| existing == content.as_bytes()) {
+            return Ok(pruned);
         }
         atomic_write(&self.index_path(), content.as_bytes())?;
         Ok(pruned)
