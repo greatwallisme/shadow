@@ -37,13 +37,15 @@ pub struct Skill {
     /// `version`, rendered into the listing row (metadata for the model and
     /// the operator; no runtime behavior reads it).
     pub version: Option<String>,
-    /// `allowed-tools`: the tool whitelist a skill activation narrows to.
-    /// ENFORCED since contract 217: while the skill is activated (the model
-    /// reads its `SKILL.md` source path, or the operator submits its slash
-    /// form) the orchestrator refuses non-whitelisted tool calls. Entries
-    /// match runtime registry tool names exactly; a missing or empty field
-    /// narrows nothing. Discovery itself stays advisory: without an
-    /// activation this list constrains nothing.
+    /// `allowed-tools`: a DECLARATIVE list of the tools the skill's own
+    /// procedure relies on. Contract 234 retired the enforcement contract
+    /// 217 had built on it, so **no runtime path gates a tool call on this
+    /// field**: the activation record carries it for the timeline and audit,
+    /// and the skill body's instructions are followed by the model, not
+    /// enforced by the harness. A missing or empty field is simply "no
+    /// declaration". (Subagent tool surfaces are a different mechanism —
+    /// `SubagentSpec::allowed_tools` in shadow-agents, contract 018 — and
+    /// remain enforced.)
     pub allowed_tools: Vec<String>,
     /// `paths`: conditional-activation path scopes. A skill with a non-empty
     /// scope activates only when the project tree holds a matching entry

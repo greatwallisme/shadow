@@ -10609,26 +10609,27 @@ pub fn bash_exec_event(
     }
 }
 
-/// The contract-217 slash activation: the operator's explicit `/skill-name`
-/// submit is the activation face every skill shares (the ONLY face a
-/// `disable-model-invocation` skill has — its model read face is closed).
-/// Resolves the line's command token against the assembly-time gate
-/// snapshot; returns the transition event to persist and render, `None`
-/// when the line carries no slash token, the session has no skills face,
-/// or the slot did not change (re-submitting the active skill, an unknown
-/// or opted-out name). `seq` is a placeholder — the store assigns the real
-/// append order on persist.
+/// The contract-234 slash activation RECORD: the operator's explicit
+/// `/skill-name` submit is one of the two face every skill shares (the
+/// ONLY face a `disable-model-invocation` skill has — its model read face
+/// is closed). Resolves the line's command token against the assembly-time
+/// snapshot; returns the record event to persist and render, `None` when
+/// the line carries no slash token, the session has no skills face, or the
+/// skill was already activated (re-submitting an active skill, an unknown
+/// or opted-out name). Observation only — no tool call is gated on it.
+/// `seq` is a placeholder — the store assigns the real append order on
+/// persist.
 #[must_use]
 fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
     let name = shadow_commands::parse_command_line(line)?.0;
-    let gate = agent.tool_context().skill_gate.get()?;
-    let mut state = gate
+    let record = agent.tool_context().skill_activations.get()?;
+    let mut state = record
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let active = state.activate_by_slash(name)?;
-    // The slot destructures by value: the event takes the fields without a
-    // second copy of each.
-    let shadow_core::tools::ActiveSkill {
+    let active = state.record_by_slash(name)?;
+    // The record destructures by value: the event takes the fields without
+    // a second copy of each.
+    let shadow_core::tools::RecordedActivation {
         name: skill,
         allowed_tools,
     } = active;
@@ -23929,14 +23930,19 @@ mod tests {
 
     #[test]
     fn test_skill_activation_on_slash_submit() {
-        // Contract 217: the operator's explicit submit is the activation
-        // face every skill shares — the ONLY face a
-        // `disable-model-invocation` skill has. A re-submit of the already
-        // active skill is not a new transition; an unknown name and an
-        // opted-out (`user-invocable: false`) name activate nothing.
-        use shadow_core::tools::{SkillGateEntry, SkillGateState};
-        fn entry(name: &str, tools: &[&str], model_ok: bool, user_ok: bool) -> SkillGateEntry {
-            SkillGateEntry {
+        // Contract 234: the operator's explicit submit records the
+        // activation — one of the two face every skill shares, and the ONLY
+        // face a `disable-model-invocation` skill has. A re-submit of the
+        // already activated skill records nothing new; an unknown name and
+        // an opted-out (`user-invocable: false`) name record nothing.
+        use shadow_core::tools::{SkillActivationEntry, SkillActivationState};
+        fn entry(
+            name: &str,
+            tools: &[&str],
+            model_ok: bool,
+            user_ok: bool,
+        ) -> SkillActivationEntry {
+            SkillActivationEntry {
                 name: name.to_owned(),
                 source_path: std::env::temp_dir()
                     .join("no-such-skills")
@@ -23947,8 +23953,8 @@ mod tests {
                 user_activatable: user_ok,
             }
         }
-        let gate: shadow_core::tools::SharedSkillGate =
-            Arc::new(std::sync::Mutex::new(SkillGateState::new(vec![
+        let record: shadow_core::tools::SharedSkillActivations =
+            Arc::new(std::sync::Mutex::new(SkillActivationState::new(vec![
                 entry("deploy", &["read", "grep"], true, true),
                 entry("locked", &[], false, true),
                 entry("hidden", &[], true, false),
@@ -23956,7 +23962,7 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new("skill-slash", vec![vec![]]));
         let context = Arc::new(
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
-                .with_skill_gate(Arc::clone(&gate)),
+                .with_skill_activations(Arc::clone(&record)),
         );
         let agent = AgentLoop::new(provider, Arc::new(builtin_registry()), context);
         let event =
@@ -23975,7 +23981,7 @@ mod tests {
         }
         assert!(
             super::skill_slash_activation_event(&agent, "/deploy").is_none(),
-            "re-submitting the active skill is not a transition"
+            "re-submitting an activated skill records nothing new"
         );
         let locked = super::skill_slash_activation_event(&agent, "/locked")
             .expect("a disable-model-invocation skill activates via slash");

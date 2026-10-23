@@ -423,7 +423,56 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "runtime observability: resource_alert kind",
             "header unchanged; event lines gain the additive resource_alert kind",
         ),
+        // v32 -> v33 is the FIRST destructive event step (contract 234): the
+        // `skill_tool_denied` kind is removed from the vocabulary. The row is
+        // REWRITTEN into a neutral `debug_trace` rather than dropped: seq
+        // continuity is a load-time invariant (the store numbers appends by
+        // row count), so a retired kind must leave the row count unchanged.
+        // `skill_activated` — the other contract-217 kind — survives as an
+        // observation record and is untouched.
+        event_step(
+            33,
+            "skill whitelist retirement: skill_tool_denied kind removed",
+            "event lines carrying skill_tool_denied become debug_trace rows (seq preserved)",
+            rewrite_retired_skill_tool_denied,
+        ),
     ]
+}
+
+/// v32 -> v33 (contract 234): rewrites a retired `skill_tool_denied` event
+/// into a neutral `debug_trace` row.
+///
+/// Why a rewrite instead of a drop: the session store allocates the next
+/// `seq` from the file's event COUNT (contract 052), so removing a row would
+/// renumber every later append and break the strict continuity the store
+/// asserts. Keeping the row count and swapping only the `kind` object leaves
+/// `seq`/`ts`/`turn_id` intact.
+///
+/// The transform is byte-safe by construction: it only fires when the line
+/// carries the exact kind tag, and it replaces the whole `kind` object —
+/// user-controlled strings are never rewritten. It is idempotent (a line
+/// without the tag returns `None`, keeping the caller's borrowed bytes).
+fn rewrite_retired_skill_tool_denied(line: &str) -> Option<String> {
+    const RETIRED: &str = r#""type":"skill_tool_denied""#;
+    if !line.contains(RETIRED) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(line).ok()?;
+    let kind = value.get_mut("kind")?.as_object_mut()?;
+    // The payload's identifiers are folded into the trace message so the
+    // historical fact stays greppable without resurrecting the variant.
+    let skill = kind.get("skill").and_then(Value::as_str).unwrap_or("");
+    let tool_name = kind.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let call_id = kind.get("call_id").and_then(Value::as_str).unwrap_or("");
+    let replacement = serde_json::json!({
+        "type": "debug_trace",
+        "category": "skill_tool_denied",
+        "message": format!(
+            "retired contract-217 refusal record: skill {skill} refused {tool_name} (call {call_id})"
+        ),
+    });
+    kind.clone_from(replacement.as_object()?);
+    serde_json::to_string(&value).ok()
 }
 
 /// Outcome of migrating a header line.

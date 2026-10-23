@@ -415,14 +415,14 @@ fn test_queued_prompt_source_absent_in_subagent_contexts() {
 
 #[test]
 fn test_subagent_does_not_inherit_activation() {
-    // Contract 217: the parent's skill activation whitelist is a MAIN-LOOP
-    // face — the child context builder deliberately skips `skill_gate`, so
-    // a spawned subagent neither inherits the whitelist nor can activate a
-    // skill of its own (its tool surface is the SubagentSpec's, 018). With
-    // the field structurally absent, the orchestrator's single filter point
-    // reads `None` and every SubagentSpec-admitted call passes.
-    let gate: crate::tools::SharedSkillGate = Arc::new(std::sync::Mutex::new(
-        crate::tools::SkillGateState::new(vec![crate::tools::SkillGateEntry {
+    // Contract 234: the parent's skill activation RECORD is a MAIN-LOOP
+    // face — the child context builder deliberately skips
+    // `skill_activations`, so a spawned subagent neither inherits the
+    // record nor writes to it (its tool surface is the SubagentSpec's,
+    // 018). With the field structurally absent, nothing of the parent's
+    // skills face reaches the child.
+    let record: crate::tools::SharedSkillActivations = Arc::new(std::sync::Mutex::new(
+        crate::tools::SkillActivationState::new(vec![crate::tools::SkillActivationEntry {
             name: "refactor".to_owned(),
             source_path: std::env::temp_dir().join("never").join("SKILL.md"),
             allowed_tools: vec!["read".to_owned()],
@@ -430,9 +430,10 @@ fn test_subagent_does_not_inherit_activation() {
             user_activatable: true,
         }]),
     ));
-    gate.lock()
-        .expect("gate locks")
-        .activate_by_model_read(
+    record
+        .lock()
+        .expect("record locks")
+        .record_by_model_read(
             &std::env::temp_dir()
                 .join("never")
                 .join("SKILL.md")
@@ -440,19 +441,19 @@ fn test_subagent_does_not_inherit_activation() {
                 .to_string(),
             &std::env::temp_dir(),
         )
-        .expect("the parent slot engages");
+        .expect("the parent record engages");
     let parent = ToolContext::new(
         std::env::temp_dir().join("shadow-subagent-skill"),
         std::env::temp_dir(),
     )
-    .with_skill_gate(gate);
+    .with_skill_activations(record);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.skill_gate.get().is_none(),
-        "the child context never carries the skill gate"
+        child.skill_activations.get().is_none(),
+        "the child context never carries the skill activation record"
     );
 }
 
@@ -2578,8 +2579,8 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
         "the turn-boundary diagnostics face stays main-loop-only (204)"
     );
     assert!(
-        child.skill_gate.get().is_none(),
-        "the skill gate stays structurally absent (217)"
+        child.skill_activations.get().is_none(),
+        "the skill activation record stays structurally absent (234)"
     );
 }
 

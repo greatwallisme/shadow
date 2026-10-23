@@ -6,7 +6,7 @@ pub mod orchestrator;
 pub mod park;
 pub mod queued_prompts;
 pub mod read_state;
-pub mod skillgate;
+pub mod skill_activation;
 
 pub use approval_park::{ParkApprovalGate, ParkedApproval};
 pub use ask::{
@@ -16,7 +16,9 @@ pub use ask::{
 pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
 pub use park::{ParkResolve, ParkSlot};
 pub use queued_prompts::{QueuedOrigin, QueuedPrompt, QueuedPrompts};
-pub use skillgate::{ActiveSkill, SharedSkillGate, SkillGateEntry, SkillGateState};
+pub use skill_activation::{
+    RecordedActivation, SharedSkillActivations, SkillActivationEntry, SkillActivationState,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1008,16 +1010,17 @@ pub struct ToolContext {
     /// the session id for prompt-history recording, and an in-session
     /// `/resume` fork must never leave a stale one behind.
     pub queued_prompt_source: QueuedPromptSourceSlot,
-    /// The skill activation boundary (contract 217): the discovered-skills
-    /// snapshot plus the single activation slot, shared with the turn loop
-    /// (activation detection) and the orchestrator (whitelist enforcement —
-    /// the single filter point). Set ONCE by the host at assembly time (the
-    /// same late-attach discipline as `cancel`) and never on a subagent
-    /// child context (a child neither inherits the whitelist nor can
-    /// activate — its tool surface is the `SubagentSpec`'s, 018); unset on
-    /// headless embedders and bare test contexts, which simply have no
-    /// skills face.
-    pub skill_gate: std::sync::OnceLock<crate::tools::skillgate::SharedSkillGate>,
+    /// The skill activation RECORD (contract 234, superseding 217's
+    /// boundary): the discovered-skills snapshot plus the set of skills
+    /// activated this session, shared with the turn loop (the recording
+    /// face). OBSERVATION ONLY — no tool call is ever admitted or refused
+    /// on it; `allowed-tools` is a declarative field. Set ONCE by the host
+    /// at assembly time (the same late-attach discipline as `cancel`) and
+    /// never on a subagent child context (a child neither inherits the
+    /// record nor writes to it); unset on headless embedders and bare test
+    /// contexts, which simply have no skills face.
+    pub skill_activations:
+        std::sync::OnceLock<crate::tools::skill_activation::SharedSkillActivations>,
     /// The read-before-write freshness ledger (contract 225): the
     /// `read` tool records observations, the `edit` / `write` /
     /// `apply_patch` tools gate writes through it and refresh the entry
@@ -1245,7 +1248,7 @@ impl ToolContext {
             lsp_edit: None,
             lsp_diagnostics: None,
             queued_prompt_source: QueuedPromptSourceSlot::default(),
-            skill_gate: std::sync::OnceLock::new(),
+            skill_activations: std::sync::OnceLock::new(),
             project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
             effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -1484,37 +1487,43 @@ impl ToolContext {
         self
     }
 
-    /// Attaches the skill activation boundary (contract 217): the host
-    /// bridges its discovered skills into [`SkillGateEntry`] records at
-    /// construction time (the 171 snapshot discipline — mid-session disk
-    /// changes reach the next session, never this gate). Single-attach by
-    /// discipline: a second call on the same context is builder misuse, so
-    /// debug builds fail loudly (review fix TS-9) instead of the host
+    /// Attaches the skill activation record (contract 234): the host
+    /// bridges its discovered skills into [`SkillActivationEntry`] records
+    /// at construction time (the 171 snapshot discipline — mid-session disk
+    /// changes reach the next session, never this snapshot). Single-attach
+    /// by discipline: a second call on the same context is builder misuse,
+    /// so debug builds fail loudly (review fix TS-9) instead of the host
     /// keeping the FIRST snapshot without knowing it.
     #[must_use]
-    pub fn with_skill_gate(self, gate: crate::tools::skillgate::SharedSkillGate) -> Self {
-        let attached = self.skill_gate.set(gate);
+    pub fn with_skill_activations(
+        self,
+        activations: crate::tools::skill_activation::SharedSkillActivations,
+    ) -> Self {
+        let attached = self.skill_activations.set(activations);
         debug_assert!(
             attached.is_ok(),
-            "with_skill_gate attached twice: the assembly-time skill snapshot (contract 217) \
-             must be set exactly once; the second gate was silently discarded"
+            "with_skill_activations attached twice: the assembly-time skill snapshot (contract \
+             234) must be set exactly once; the second record was silently discarded"
         );
         self
     }
 
     /// Attaches the skill snapshot in place on an already-shared context —
     /// the face the CLI assembly drives (review fix V-7: the raw
-    /// `skill_gate.set` call became this named, documented method so the
-    /// two attach faces cannot drift).
+    /// `skill_activations.set` call became this named, documented method so
+    /// the two attach faces cannot drift).
     ///
-    /// IDEMPOTENT BY CONTRACT, unlike [`Self::with_skill_gate`]: the
+    /// IDEMPOTENT BY CONTRACT, unlike [`Self::with_skill_activations`]: the
     /// assembly may re-run (a late prompt recompose, the snapshot-freeze
     /// tests), and the FIRST snapshot stays — mid-session discovery
-    /// changes never re-flow into the assembled session (contract 171/217).
+    /// changes never re-flow into the assembled session (contract 171).
     /// The ignored `Err` here is the designed freeze outcome, not a silent
     /// loss; the loud assert lives only on the builder face.
-    pub fn attach_skill_gate(&self, gate: crate::tools::skillgate::SharedSkillGate) {
-        let _ = self.skill_gate.set(gate);
+    pub fn attach_skill_activations(
+        &self,
+        activations: crate::tools::skill_activation::SharedSkillActivations,
+    ) {
+        let _ = self.skill_activations.set(activations);
     }
 
     /// Freezes the session's project-instruction snapshot for the subagent
@@ -1524,7 +1533,7 @@ impl ToolContext {
     /// and every child prefix render the SAME composed bytes. First set
     /// wins: a later assembly on the same loop keeps the original snapshot
     /// (the 158/171 freeze; the ignored `Err` here is the designed freeze
-    /// outcome, same shape as [`Self::attach_skill_gate`]). Returns whether
+    /// outcome, same shape as [`Self::attach_skill_activations`]). Returns whether
     /// THIS call won the freeze.
     ///
     /// Host pairing obligation (review fix F-7): the CLI assembly calls
@@ -2036,13 +2045,6 @@ pub struct ToolCallOutcome {
     /// permission refusal carries the (near-zero) elapsed time of the
     /// refused attempt — the call did start, the gate just ended it.
     pub duration: Option<std::time::Duration>,
-    /// The call was refused by the active skill's `allowed-tools`
-    /// whitelist (contract 217): the named skill's activation narrowed the
-    /// toolset and the orchestrator denied the call BEFORE any execution —
-    /// no start record, no duration. Structured (like `refused_by_gate`)
-    /// so the turn loop can emit the `skill_tool_denied` record without
-    /// sniffing error text.
-    pub denied_by_skill: Option<String>,
     /// The drained Lua sandbox run report (contract 227): `Some` only when
     /// the executed tool dropped a report into the context slot — the turn
     /// loop emits it as the `lua_run_report` wire event. `None` for every
@@ -2751,19 +2753,19 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    fn test_with_skill_gate_double_attach_asserts() {
-        // Review fix TS-9: a second `with_skill_gate` used to be silently
-        // discarded (the host would keep the FIRST snapshot unknowingly);
-        // debug builds now fail loudly at the attach site. Release keeps the
-        // OnceLock ignore (this test is cfg'd out there, where the assert
-        // compiles to nothing).
-        let gate: crate::tools::SharedSkillGate = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::tools::skillgate::SkillGateState::default(),
-        ));
+    fn test_with_skill_activations_double_attach_asserts() {
+        // Review fix TS-9: a second `with_skill_activations` used to be
+        // silently discarded (the host would keep the FIRST snapshot
+        // unknowingly); debug builds now fail loudly at the attach site.
+        // Release keeps the OnceLock ignore (this test is cfg'd out there,
+        // where the assert compiles to nothing).
+        let record: crate::tools::SharedSkillActivations = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::tools::skill_activation::SkillActivationState::default()),
+        );
         let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ctx.with_skill_gate(std::sync::Arc::clone(&gate))
-                .with_skill_gate(gate)
+            ctx.with_skill_activations(std::sync::Arc::clone(&record))
+                .with_skill_activations(record)
         }));
         assert!(
             second.is_err(),

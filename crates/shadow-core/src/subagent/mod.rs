@@ -828,14 +828,13 @@ impl SubagentRuntime {
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.
         child_context.accepts_images = self.context.accepts_images;
-        // Contract 217: `skill_gate` is deliberately NOT cloned — the
-        // subagent neither inherits the parent's skill activation whitelist
-        // nor can activate one (its tool surface is the SubagentSpec's, 018;
-        // the parent's skill boundary is a main-loop face). A fresh
-        // context's `OnceLock` is unset, so the orchestrator's filter point
-        // reads no gate at all — the same structural absence as
+        // Contract 234: `skill_activations` is deliberately NOT cloned —
+        // the subagent neither inherits the parent's skill activation
+        // RECORD nor writes to it (its tool surface is the SubagentSpec's,
+        // 018; the parent's skill record is a main-loop face). A fresh
+        // context's `OnceLock` is unset — the same structural absence as
         // `lsp_diagnostics` above.
-        debug_assert!(child_context.skill_gate.get().is_none());
+        debug_assert!(child_context.skill_activations.get().is_none());
         child_context.timeout = self.context.timeout;
         // Real nesting (review fix 188-F5 / 187-F4): the child's `task` tool
         // reaches a live runner — the SAME runtime one generation deeper
@@ -3364,7 +3363,7 @@ pub fn wire_runtime_capabilities_tuned(
     // defaults to "inherit", matching contracts 124 R7 / 156 / 193 / 169.
     // The intentionally non-inherited faces stay structural:
     // `child_context_for` clones only its documented field list (question /
-    // skill_gate / lsp_diagnostics remain absent on a child context) and
+    // skill_activations / lsp_diagnostics remain absent on a child context) and
     // the `subagent` slot is wired per-depth by `child_runner_for`.
     let base = (**context).clone();
     let runner = Arc::new(cli_runtime_tuned(

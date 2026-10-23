@@ -196,7 +196,13 @@ pub use uri::{file_path, file_url};
 /// activation boundary and its whitelist refusal face (their snake_case
 /// serde tags are the wire words). The HEADER is untouched and every
 /// v1..=22 file reads unchanged (older files simply never contain the
-/// kinds). The step is registered in shadow-contract's ledger and migration
+/// kinds). Note (contract 234): the refusal face is RETIRED — the kinds
+/// stay in the vocabulary for old-file parsing, but only `skill_activated`
+/// is still emitted (as an observation record), and no tool call is gated
+/// on a skill declaration. No version bump accompanies the retirement: the
+/// wire shape is unchanged, so a v23..=32 file with either kind still
+/// loads.
+/// The step is registered in shadow-contract's ledger and migration
 /// chain (header identity), so an older reader refuses a v23 file as
 /// version-too-new — a classified rejection, never a mid-stream deserialize
 /// failure.
@@ -279,7 +285,14 @@ pub use uri::{file_path, file_url};
 /// shadow-contract's ledger and migration chain (header identity), so an
 /// older reader refuses a v32 file as version-too-new — a classified
 /// rejection, never a mid-stream deserialize failure.
-pub const CURRENT_SESSION_VERSION: u32 = 32;
+///
+/// v32 -> v33 (contract 234) is DESTRUCTIVE: the `skill_tool_denied` EVENT
+/// kind leaves the vocabulary (the skill `allowed-tools` whitelist was
+/// retired, so nothing can produce it). A v32-or-older file that carries
+/// such a line is migrated on load by rewriting the row into a neutral
+/// `debug_trace` — the row COUNT is preserved because seq continuity is a
+/// load-time invariant. `skill_activated` survives (observation record).
+pub const CURRENT_SESSION_VERSION: u32 = 33;
 
 /// The wire version that introduced the runtime resource-alert kind
 /// (REQ-SHADOW-047): `resource_alert`. NEW vocabulary, not an additive

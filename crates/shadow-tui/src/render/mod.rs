@@ -3794,11 +3794,6 @@ impl Model {
             // Contract 193 rides the same group: a file checkpoint is
             // recoverability bookkeeping — the rewind picker reads the
             // mapping through the store, the timeline never renders it.
-            // Contract 217: a whitelist refusal renders through its paired
-            // tool_result card (the error text names the skill and the
-            // whitelist) — a second timeline block would duplicate the card.
-            // The event itself persists the structured enforcement fact
-            // (audit-in).
             EventKind::TodoUpdated { ref tasks } => {
                 self.apply_task_snapshot(tasks);
             }
@@ -3812,8 +3807,7 @@ impl Model {
             // through the store, and the operator-visible confirmation is
             // the apply face's notice line, never a timeline fold of the
             // wire record.
-            | EventKind::WorkspaceDirsChanged { .. }
-            | EventKind::SkillToolDenied { .. } => {
+            | EventKind::WorkspaceDirsChanged { .. } => {
                 // Harness/audit surfaces with no render-side fold.
             }
             EventKind::PermissionDenied {
@@ -3821,22 +3815,17 @@ impl Model {
                 ref tool,
                 ref reason,
             } => self.apply_permission_denied(permission_kind, tool, reason),
-            // Contract 217: the activation boundary is operator-visible state
-            // — the notice names the skill, the entry face, and the whitelist
-            // now in force (an empty whitelist narrows nothing, and the
-            // notice says so instead of implying a constraint).
+            // Contract 234: activation is an operator-visible RECORD — the
+            // notice names the skill and the entry face, and NOTHING else.
+            // `allowed_tools` is deliberately not rendered: it carries no
+            // effect any more, so mentioning it would imply a toolset is in
+            // play (the exact confusion the removal exists to end). The
+            // field stays on the event as historical metadata.
             EventKind::SkillActivated {
-                ref skill,
-                ref source,
-                ref allowed_tools,
+                ref skill, ref source, ..
             } => {
-                let constraint = if allowed_tools.is_empty() {
-                    "no tool whitelist (advisory activation)".to_owned()
-                } else {
-                    format!("tool whitelist: {}", allowed_tools.join(", "))
-                };
                 self.push_notice(Notice::info(format!(
-                    "skill '{skill}' activated via {source} — {constraint}"
+                    "skill '{skill}' activated via {source}"
                 )));
             }
             EventKind::UserPrompt { text, images } => {
@@ -12595,12 +12584,11 @@ mod tests {
 
     #[test]
     fn test_skill_activation_events_on_wire() {
-        // Contract 217: the activation boundary renders from the WIRE form —
-        // the notice names the skill, the entry face, and the whitelist now
-        // in force; an empty whitelist renders as advisory instead of
-        // implying a constraint. A whitelist denial rides its paired
-        // tool_result card (the error text names the constraint), so the
-        // denial kind adds no second timeline block.
+        // Contract 234: activation renders from the WIRE form as a RECORD —
+        // the notice names the skill and the entry face only. The `allowed_tools`
+        // field rides the event as historical metadata but never reaches the
+        // timeline: printing a toolset with no effect is the exact confusion
+        // the removal exists to end.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(event(
@@ -12611,31 +12599,29 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("skill 'refactor' activated via read")
-                    && l.contains("tool whitelist: read, grep")),
-            "activation notice renders skill, face and whitelist: {lines:?}"
+                .any(|l| l.contains("skill 'refactor' activated via read")),
+            "activation notice names skill and face: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("allowed-tools")),
+            "the retracted declaration never reaches the timeline: {lines:?}"
         );
         model.apply(event(
             10,
             r#"{"type":"skill_activated","skill":"advisory","source":"slash","allowed_tools":[]}"#,
         ));
-        model.apply(event(
-            11,
-            r#"{"type":"skill_tool_denied","call_id":"c1","tool_name":"bash","skill":"advisory"}"#,
-        ));
         let lines = render_lines(&mut model, 120, 30);
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("'advisory' activated via slash")
-                    && l.contains("no tool whitelist (advisory activation)")),
-            "empty whitelist renders as advisory: {lines:?}"
+                .any(|l| l.contains("'advisory' activated via slash")),
+            "a declaration-less skill renders the bare record: {lines:?}"
         );
         assert!(
             !lines
                 .iter()
                 .any(|l| l.contains("skill_tool_denied") || l.contains("denied")),
-            "the denial renders only through its tool_result card: {lines:?}"
+            "the retired denial kind renders no timeline block: {lines:?}"
         );
     }
 

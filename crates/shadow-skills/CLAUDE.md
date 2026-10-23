@@ -26,10 +26,12 @@
   模型面清单由 `shadow-core::prompt::skill_listing_layer` 渲染，行带 when_to_use/
   version/load 路径；本 crate 只产出 resolved 列表，任何消费面不得绕过
   `discover()` 自行拼清单。
-- **`allowed-tools` 解析 + 施加**（skills NEW-5，批4c1 归真）：解析在本 crate；
-  激活边界收窄已由 spec 217 实现并接线（core 工具编排按激活 skill 的
-  `allowed_tools` 过滤可调用面，`shadow-core/src/tools/orchestrator.rs` 消费）——
-  「施加前是咨询性文本」的旧状态作废。
+- **`allowed-tools` 仅解析、声明性**（contract 234 撤回 217 的执行期强制）：本 crate
+  负责解析与 resolved 列表携带；**任何工具准入都不得读它**。217 曾把激活期白名单接线到
+  `shadow-core/src/tools/orchestrator.rs` 单点过滤，已因「执行期收窄而可见面不收窄、
+  无解除路径、空白名单=放开全部、单槽覆盖」四条实测缺陷整体撤除，见
+  `specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`。子代理工具面
+  （`SubagentSpec.allowed_tools`/`disallowed_tools`，018）是独立机制，**仍然强制**。
 
 ## 边界
 

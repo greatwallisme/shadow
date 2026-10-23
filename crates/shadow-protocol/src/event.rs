@@ -343,40 +343,25 @@ pub enum EventKind {
         #[serde(default)]
         text: String,
     },
-    /// A skill activation boundary engaged (contract 217): the model read a
-    /// discovered skill's `SKILL.md` path (normalized byte equality), or the
-    /// operator submitted the skill's slash form — from this point the
-    /// orchestrator narrows tool calls to the skill's `allowed-tools`
-    /// whitelist (an empty or missing whitelist narrows nothing, and the
-    /// activation is still recorded). `source` is `read` (model-initiated)
-    /// or `slash` (operator-initiated, the only entry a
-    /// `disable-model-invocation` skill has). Session-memory state: the
-    /// activation never survives a resume — a rebuilt session re-activates
-    /// by re-reading or re-submitting.
+    /// A skill activation was RECORDED (contract 234, superseding contract
+    /// 217's enforcement boundary): the model read a discovered skill's
+    /// `SKILL.md` path (normalized byte equality), or the operator submitted
+    /// the skill's slash form. **Observation only** — no tool call is
+    /// admitted, refused or reordered on it, and any number of skills may be
+    /// active at once (the old single-slot whitelist is gone, so there is
+    /// nothing to merge). `source` is `read` (model-initiated) or `slash`
+    /// (operator-initiated, the only entry a `disable-model-invocation`
+    /// skill has). Session-memory state: the record never survives a resume.
     SkillActivated {
         /// The activated skill's frontmatter name.
         skill: String,
         /// How the activation happened: `read` or `slash`.
         source: String,
-        /// The whitelist now in force, verbatim frontmatter order. Entries
-        /// match runtime registry tool names exactly; pattern-shaped entries
-        /// (`Bash(git:*)`) never match anything. Empty = no narrowing.
+        /// The skill's DECLARED `allowed-tools`, verbatim frontmatter
+        /// order, carried for display and audit. **Declarative since
+        /// contract 234**: nothing gates on it, and an empty list simply
+        /// means no declaration.
         allowed_tools: Vec<String>,
-    },
-    /// A tool call was refused by the active skill's `allowed-tools`
-    /// whitelist (contract 217): the orchestrator denied the call before any
-    /// execution, the call's tool result is an error naming the constraint,
-    /// and this record persists the enforcement fact. Audit-in — the same
-    /// operator-facing face as [`EventKind::PermissionDenied`]: a harness
-    /// boundary refused an execution and the model was told.
-    SkillToolDenied {
-        /// The refused call's correlation id (pairs with its error
-        /// `tool_result` line).
-        call_id: String,
-        /// The tool name that was refused.
-        tool_name: String,
-        /// The skill whose activation narrowed the toolset.
-        skill: String,
     },
     /// A permission request was granted by the operator (contract 153):
     /// emitted when an ask-gated call is approved and proceeds.
@@ -1050,7 +1035,6 @@ impl EventKind {
             Self::ToolResult { .. } => "tool_result",
             Self::ToolCallStarted { .. } => "tool_call_started",
             Self::SkillActivated { .. } => "skill_activated",
-            Self::SkillToolDenied { .. } => "skill_tool_denied",
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
             Self::PermissionGranted { .. } => "permission_granted",
@@ -1285,14 +1269,13 @@ impl EventKind {
             // version — a v21 reader deserializes the line with the field
             // defaulting to absent.
             Self::ToolCallStarted { .. } => 22,
-            // Skill activation and whitelist-refusal records are v23
-            // vocabulary (contract 217): the kinds appear only when a skill
-            // activation boundary engaged or the orchestrator refused a call
-            // under it. Writing into a pre-v23 header file OMITS the line
-            // (the established downgrade discipline — a bounded
-            // observability loss) instead of emitting a shape an older
-            // reader would reject.
-            Self::SkillActivated { .. } | Self::SkillToolDenied { .. } => 23,
+            // The skill activation record is v23 vocabulary (contract 217,
+            // narrowed to observation by contract 234): the kind appears
+            // only when a skill activation was recorded. Writing into a
+            // pre-v23 header file OMITS the line (the established downgrade
+            // discipline — a bounded observability loss) instead of emitting
+            // a shape an older reader would reject.
+            Self::SkillActivated { .. } => 23,
             // A task-panel snapshot is v25 vocabulary (contract 174, the
             // 2026-09-24 audit revision): the kind appears only after a
             // successful task mutation or a dwell clear. Writing into a
@@ -1491,14 +1474,6 @@ impl EventKind {
                 // arm; the audit-in set was missing it, leaving the arm
                 // unreachable behind this filter).
                 | Self::MemorySaved { .. }
-                // A skill-whitelist refusal is an operator-facing
-                // enforcement fact (contract 217): a harness boundary
-                // refused an execution under the active skill's
-                // `allowed-tools` and the model was told — the same face as
-                // a permission denial. The activation record itself is a
-                // state transition, not an enforcement action, and rides
-                // the permission-granted side (absent here).
-                | Self::SkillToolDenied { .. }
                 // A hook runtime failure is an operator-facing execution fact
                 // outside the permission gate and the sandbox: which hook
                 // failed and why is audit-relevant (contract 184 F4).
@@ -3391,7 +3366,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
@@ -3664,7 +3639,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the
@@ -4764,7 +4739,7 @@ mod tests {
         assert_eq!(kind.type_name(), "resource_alert");
         assert_eq!(kind.min_session_version(), 32);
         assert_eq!(crate::SESSION_VERSION_RESOURCE_ALERT, 32);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 32);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
         assert!(!kind.is_audit_event(), "self-observation is not audited");
         assert!(kind.persists_mid_turn(None), "a parent alert persists");
         let EventKind::ResourceAlert { alert, .. } = &kind else {

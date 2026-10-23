@@ -4092,15 +4092,16 @@ pub(crate) fn apply_project_instructions_with_globals(
     for warning in &skill_warnings {
         err_out(warning);
     }
-    // Contract 217: the SAME single discovery snapshot bridges into the
-    // skill activation gate — listing and gate can never disagree about
+    // Contract 234: the SAME single discovery snapshot bridges into the
+    // skill activation RECORD — listing and record can never disagree about
     // what exists (the trust semantics ride the loader: an untrusted
-    // project tree contributes no entries, so its SKILL.md paths produce
-    // no activation evidence). Attached once per session; a late prompt
-    // recompose (background MCP landing) keeps the assembly-time snapshot.
-    let gate_entries: Vec<shadow_core::tools::SkillGateEntry> = discovered
+    // project tree contributes no entries, so its SKILL.md paths produce no
+    // activation record). Observation only: nothing is enforced from it.
+    // Attached once per session; a late prompt recompose (background MCP
+    // landing) keeps the assembly-time snapshot.
+    let activation_entries: Vec<shadow_core::tools::SkillActivationEntry> = discovered
         .iter()
-        .map(|skill| shadow_core::tools::SkillGateEntry {
+        .map(|skill| shadow_core::tools::SkillActivationEntry {
             name: skill.name.clone(),
             source_path: skill.source_path.clone(),
             allowed_tools: skill.allowed_tools.clone(),
@@ -4109,14 +4110,14 @@ pub(crate) fn apply_project_instructions_with_globals(
         })
         .collect();
     // Attached through the named face (review fix V-7): the raw
-    // `skill_gate.set` became `attach_skill_gate` — idempotent by contract
-    // (a re-run assembly keeps the FIRST snapshot: the 171 freeze), with
-    // the freeze semantics documented at the method instead of buried in
-    // a `let _unused`.
+    // `skill_activations.set` became `attach_skill_activations` — idempotent
+    // by contract (a re-run assembly keeps the FIRST snapshot: the 171
+    // freeze), with the freeze semantics documented at the method instead of
+    // buried in a `let _unused`.
     agent
         .tool_context()
-        .attach_skill_gate(Arc::new(std::sync::Mutex::new(
-            shadow_core::tools::SkillGateState::new(gate_entries),
+        .attach_skill_activations(Arc::new(std::sync::Mutex::new(
+            shadow_core::tools::SkillActivationState::new(activation_entries),
         )));
     let agents = agents_listing_layer(agent);
     let prompt = compose_session_prompt(
@@ -10964,10 +10965,10 @@ mod tests {
 
     #[test]
     fn test_untrusted_project_no_skill_activation() {
-        // Contract 217 (the 017 trust family): the untrusted PROJECT tree
-        // produces no activation evidence — its skills never enter the gate
-        // snapshot, so reading its SKILL.md path cannot activate anything.
-        // The operator's GLOBAL tier still loads and stays activatable, the
+        // Contract 234 (the 017 trust family): the untrusted PROJECT tree
+        // produces no activation evidence — its skills never enter the
+        // activation snapshot, so reading its SKILL.md path records nothing.
+        // The operator's GLOBAL tier still loads and stays recordable, the
         // same exemption the listing layer grants.
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
@@ -10987,12 +10988,12 @@ mod tests {
             Some(dir.join("global-skills")),
             shadow_protocol::StartupProfile::Full,
         );
-        let gate = agent
+        let record = agent
             .tool_context()
-            .skill_gate
+            .skill_activations
             .get()
-            .expect("the assembly seeded the gate");
-        let mut state = gate.lock().expect("gate locks");
+            .expect("the assembly seeded the record");
+        let mut state = record.lock().expect("record locks");
         let project_skill_path = dir
             .join(".shadow")
             .join("skills")
@@ -11000,7 +11001,7 @@ mod tests {
             .join("SKILL.md");
         assert!(
             state
-                .activate_by_model_read(&project_skill_path.display().to_string(), &dir)
+                .record_by_model_read(&project_skill_path.display().to_string(), &dir)
                 .is_none(),
             "the untrusted project skill produces no activation evidence"
         );
@@ -11009,8 +11010,8 @@ mod tests {
             .join("global-one")
             .join("SKILL.md");
         let activated = state
-            .activate_by_model_read(&global_skill_path.display().to_string(), &dir)
-            .expect("the operator's global tier stays activatable");
+            .record_by_model_read(&global_skill_path.display().to_string(), &dir)
+            .expect("the operator's global tier stays recordable");
         assert_eq!(activated.name, "global-one");
     }
 

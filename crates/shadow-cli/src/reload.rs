@@ -344,10 +344,12 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         );
     }
     outcome.applied_skills = (skills_changed).then(|| discovered_skills.clone());
-    if skills_changed && let Some(gate) = face.tool_context.skill_gate.get() {
-        let entries: Vec<shadow_core::tools::SkillGateEntry> = discovered_skills
+    // Contract 234: the reload refreshes the activation RECORD's discovered
+    // snapshot (never the recorded names — what was loaded stays loaded).
+    if skills_changed && let Some(record) = face.tool_context.skill_activations.get() {
+        let entries: Vec<shadow_core::tools::SkillActivationEntry> = discovered_skills
             .iter()
-            .map(|skill| shadow_core::tools::SkillGateEntry {
+            .map(|skill| shadow_core::tools::SkillActivationEntry {
                 name: skill.name.clone(),
                 source_path: skill.source_path.clone(),
                 allowed_tools: skill.allowed_tools.clone(),
@@ -355,7 +357,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                 user_activatable: skill.user_invocable,
             })
             .collect();
-        match gate.lock() {
+        match record.lock() {
             Ok(mut state) => state.refresh_entries(entries),
             Err(poisoned) => poisoned.into_inner().refresh_entries(entries),
         }

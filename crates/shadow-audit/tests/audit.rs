@@ -335,30 +335,6 @@ fn test_permission_denied_reason_sanitized() {
 }
 
 #[test]
-fn test_skill_tool_denied_projects_fields() {
-    // Contract 217 (review fix): the whitelist refusal is audited WITH its
-    // structured fields — kind membership alone would land the catch-all's
-    // empty summary and lose which tool was refused under which skill.
-    let denied = event(
-        6,
-        EventKind::SkillToolDenied {
-            call_id: "c1".to_owned(),
-            tool_name: "bash".to_owned(),
-            skill: "refactor".to_owned(),
-        },
-    );
-    let record = project(&denied).expect("the refusal is audited");
-    assert_eq!(record.kind, "skill_tool_denied");
-    assert!(
-        record.summary.contains("refactor")
-            && record.summary.contains("bash")
-            && record.summary.contains("c1"),
-        "the summary names skill, tool and call: {}",
-        record.summary
-    );
-}
-
-#[test]
 fn test_audit_rollout_projection_same_set() {
     // The audit and rollout projection predicates agree on every event kind
     // (single source, contract 049): includes `error`, excludes `tool_result`.
@@ -1340,16 +1316,6 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
                 topics: vec!["topic-audit".to_owned()],
             },
             "topic-audit",
-            WitnessExpect::RoundTrip,
-        ),
-        (
-            "SkillToolDenied",
-            EventKind::SkillToolDenied {
-                call_id: "c-deny".to_owned(),
-                tool_name: "bash".to_owned(),
-                skill: "audit-skill".to_owned(),
-            },
-            "audit-skill",
             WitnessExpect::RoundTrip,
         ),
     ]

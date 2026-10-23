@@ -169,6 +169,51 @@ impl ChangeLog {
         Ok(())
     }
 
+    /// Registers an EVENT-REWRITE step (contract 234, the first destructive
+    /// session step): the ledger's `kind` must match the migration table's,
+    /// and the table's step carries a real transform — the mirror guard
+    /// `test_shipped_changelog_matches_migration_registry` compares the
+    /// `(version, kind, description)` triples, so this face exists precisely
+    /// so a rewriting step can be declared honestly instead of being forced
+    /// through [`Self::register`]'s header-identity constant.
+    ///
+    /// The transform itself lives on the migration table's step (that is the
+    /// executable side); this registration records the SURFACE FACT.
+    pub fn register_event_step(
+        &mut self,
+        change: BreakingChange,
+        automatic: &str,
+    ) -> Result<(), VersioningError> {
+        if automatic.trim().is_empty() {
+            return Err(VersioningError::MissingMigration {
+                surface: change.surface.as_str().to_owned(),
+                description: change.description.clone(),
+            });
+        }
+        let last = self
+            .steps
+            .iter()
+            .map(|s| &s.change)
+            .filter(|c| c.surface == change.surface)
+            .map(|c| c.version)
+            .max()
+            .unwrap_or_default();
+        if change.version <= last {
+            return Err(VersioningError::VersionRegression {
+                surface: change.surface.as_str().to_owned(),
+                attempted: change.version,
+                last,
+            });
+        }
+        self.steps.push(MigrationStep {
+            change,
+            automatic: automatic.to_owned(),
+            kind: crate::migration::StepKind::EventRewrite,
+            event_transform: None,
+        });
+        Ok(())
+    }
+
     /// All registered migration steps, in registration order.
     #[must_use]
     pub fn steps(&self) -> &[MigrationStep] {
@@ -768,6 +813,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v32 migration registers");
+    // Contract 234: the `skill_tool_denied` event kind is REMOVED (the skill
+    // `allowed-tools` whitelist was retired — nothing can emit it). This is
+    // the first destructive event step: old lines are rewritten into a
+    // neutral `debug_trace` row, preserving the row count so seq continuity
+    // holds. `skill_activated` survives as an observation record.
+    log.register_event_step(
+        BreakingChange {
+            version: 33,
+            surface: Surface::Session,
+            description: "skill whitelist retirement: skill_tool_denied kind removed".to_owned(),
+        },
+        "session: destructive event step — skill_tool_denied rows rewrite to debug_trace (seq preserved)",
+    )
+    .expect("shipped session v33 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

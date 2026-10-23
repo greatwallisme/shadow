@@ -1835,8 +1835,8 @@ mod tests {
     use super::{AgentLoop, FixedClock, LoopError, SystemClock};
     use crate::tooling::builtin_registry;
     use crate::tools::{
-        InterruptBehavior, SharedSkillGate, SkillGateEntry, SkillGateState, Tool, ToolContext,
-        ToolDefinition, ToolError, ToolOutput, ToolRegistry,
+        InterruptBehavior, SharedSkillActivations, SkillActivationEntry, SkillActivationState,
+        Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
     };
     use shadow_protocol::{Event, EventKind};
 
@@ -5722,6 +5722,34 @@ mod tests {
             assert!(
                 !non_test.contains(vendor_marker),
                 "agent loop must not reference vendor marker `{vendor_marker}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_skill_admission_filter_in_orchestrator() {
+        // Contract 234: skill `allowed-tools` is DECLARATIVE again — the
+        // orchestrator must never read it to admit or refuse a call. This
+        // scan pins the removal: the pre-234 filter was
+        // `skill_refusal_outcome` reading `ActiveSkill::allows`. Any
+        // re-introduction belongs in a new contract, with the enforcement
+        // point back at the orchestration layer only (217's single-point
+        // discipline), never inside an individual tool.
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/tools/orchestrator.rs"
+        ))
+        .expect("orchestrator source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        for banned in [
+            "skill_refusal_outcome",
+            "skill_activations",
+            "allowed_tools",
+            "denied_by_skill",
+        ] {
+            assert!(
+                !non_test.contains(banned),
+                "the orchestrator must not consult the skill declaration (`{banned}`)"
             );
         }
     }
@@ -14214,7 +14242,7 @@ mod tests {
         // workspace_dirs_changed kind at v28 / contract 232, and the
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 32);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 33);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -14388,7 +14416,7 @@ mod tests {
         // tool_result notice field at v29 / REQ-SHADOW-036, and the
         // hook_rewake completion kind at v30 / REQ-SHADOW-041). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 32);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 33);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -19520,26 +19548,28 @@ mod tests {
         );
     }
 
-    // --- contract 217: skill activation boundary --------------------------
+    // --- contract 234: skill activation record (observation only) ---------
 
-    /// A loop whose context carries a skill gate over `entries`; the shared
-    /// handle comes back so a test can inspect the slot after the turn.
-    fn skill_gate_loop(
+    /// A loop whose context carries a skill activation record over
+    /// `entries`; the shared handle comes back so a test can inspect the
+    /// recorded names after the turn.
+    fn skill_record_loop(
         cwd: &std::path::Path,
-        entries: Vec<SkillGateEntry>,
+        entries: Vec<SkillActivationEntry>,
         turns: Vec<Vec<ProviderChunk>>,
-    ) -> (AgentLoop, SharedSkillGate) {
+    ) -> (AgentLoop, SharedSkillActivations) {
         let provider = Arc::new(super::ScriptedProvider::new("skill-spec", turns));
         let registry = Arc::new(builtin_registry());
-        let gate: SharedSkillGate = Arc::new(std::sync::Mutex::new(SkillGateState::new(entries)));
+        let record: SharedSkillActivations =
+            Arc::new(std::sync::Mutex::new(SkillActivationState::new(entries)));
         let context = Arc::new(
             ToolContext::new(cwd.to_path_buf(), std::env::temp_dir())
-                .with_skill_gate(Arc::clone(&gate)),
+                .with_skill_activations(Arc::clone(&record)),
         );
-        (AgentLoop::new(provider, registry, context), gate)
+        (AgentLoop::new(provider, registry, context), record)
     }
 
-    /// A discovered-skill gate entry rooted at `cwd` with a real fixture
+    /// A discovered-skill record entry rooted at `cwd` with a real fixture
     /// file (activation matches the path; the read itself must also
     /// succeed so the scenario mirrors production).
     fn skill_entry(
@@ -19547,7 +19577,7 @@ mod tests {
         name: &str,
         tools: &[&str],
         model_activatable: bool,
-    ) -> SkillGateEntry {
+    ) -> SkillActivationEntry {
         let dir = cwd.join(".shadow").join("skills").join(name);
         std::fs::create_dir_all(&dir).expect("skill dir creates");
         std::fs::write(
@@ -19555,7 +19585,7 @@ mod tests {
             format!("---\nname: {name}\ndescription: d\n---\nbody\n"),
         )
         .expect("skill fixture writes");
-        SkillGateEntry {
+        SkillActivationEntry {
             name: name.to_owned(),
             source_path: dir.join("SKILL.md"),
             allowed_tools: tools.iter().map(|t| (*t).to_owned()).collect(),
@@ -19588,23 +19618,25 @@ mod tests {
         }
     }
 
+    fn skill_path(cwd: &std::path::Path, name: &str) -> String {
+        cwd.join(".shadow")
+            .join("skills")
+            .join(name)
+            .join("SKILL.md")
+            .display()
+            .to_string()
+    }
+
     #[tokio::test]
     async fn test_skill_activation_on_read() {
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
         let entry = skill_entry(&cwd, "refactor", &["read", "grep"], true);
-        let rel = cwd
-            .join(".shadow")
-            .join("skills")
-            .join("refactor")
-            .join("SKILL.md");
-        let (mut loop_, gate) = skill_gate_loop(
+        let rel = skill_path(&cwd, "refactor");
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![entry],
-            vec![
-                vec![read_path_call("c1", &rel.display().to_string())],
-                vec![text_chunk("done")],
-            ],
+            vec![vec![read_path_call("c1", &rel)], vec![text_chunk("done")]],
         );
         loop_.inject("load the skill").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
@@ -19613,7 +19645,7 @@ mod tests {
             .iter()
             .position(|k| matches!(k, EventKind::SkillActivated { skill, source, .. } if skill == "refactor" && source == "read"))
             .expect("activation event on the wire");
-        // Order: the activation is announced while the batch is admitted —
+        // Order: the record is announced while the batch is admitted —
         // after the read's ToolCall, before its ToolResult.
         assert!(
             matches!(kinds[..idx].last(), Some(EventKind::ToolCall { tool_name, .. }) if tool_name == "read"),
@@ -19626,31 +19658,31 @@ mod tests {
                 .any(|k| matches!(k, EventKind::ToolResult { .. })),
             "the read still completes"
         );
-        let state = gate.lock().expect("gate locks");
-        assert_eq!(state.active().map(|a| a.name.as_str()), Some("refactor"));
+        let state = record.lock().expect("record locks");
+        assert_eq!(state.activated(), &["refactor".to_owned()]);
+        // The declared list still rides the record for the timeline — it is
+        // informational now, never enforced.
+        let carried = events.iter().find_map(|e| match &e.kind {
+            EventKind::SkillActivated { allowed_tools, .. } => Some(allowed_tools.clone()),
+            _ => None,
+        });
         assert_eq!(
-            state.active().map(|a| a.allowed_tools.as_slice()),
-            Some(&["read".to_owned(), "grep".to_owned()][..])
+            carried,
+            Some(vec!["read".to_owned(), "grep".to_owned()]),
+            "the declared allowed-tools is carried verbatim"
         );
     }
 
     #[tokio::test]
-    async fn test_gated_skill_not_activatable_by_model() {
+    async fn test_gated_skill_not_recorded_by_model() {
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
         let entry = skill_entry(&cwd, "locked", &[], false);
-        let rel = cwd
-            .join(".shadow")
-            .join("skills")
-            .join("locked")
-            .join("SKILL.md");
-        let (mut loop_, gate) = skill_gate_loop(
+        let rel = skill_path(&cwd, "locked");
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![entry],
-            vec![
-                vec![read_path_call("c1", &rel.display().to_string())],
-                vec![text_chunk("done")],
-            ],
+            vec![vec![read_path_call("c1", &rel)], vec![text_chunk("done")]],
         );
         loop_.inject("try to load").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
@@ -19660,200 +19692,65 @@ mod tests {
                 .any(|e| matches!(e.kind, EventKind::SkillActivated { .. })),
             "disable-model-invocation closes the read face"
         );
-        assert!(gate.lock().expect("gate locks").active().is_none());
+        assert!(record.lock().expect("record locks").activated().is_empty());
     }
 
     #[tokio::test]
-    async fn test_allowed_tools_narrow_orchestration() {
+    async fn test_activation_records_never_deny_a_tool_call() {
+        // Contract 234's headline: a skill's declared `allowed-tools` no
+        // longer gates anything. Activate a skill declaring ONLY `read`,
+        // then run `bash` — it must complete, and no denial may appear.
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
-        let entry = skill_entry(&cwd, "refactor", &["read", "grep"], true);
-        // Activate first, then a same-turn batch mixing an out-of-whitelist
-        // call with an in-whitelist one.
-        let (mut loop_, _gate) = skill_gate_loop(
+        let entry = skill_entry(&cwd, "refactor", &["read"], true);
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![entry],
             vec![
-                vec![read_path_call(
-                    "c0",
-                    &cwd.join(".shadow")
-                        .join("skills")
-                        .join("refactor")
-                        .join("SKILL.md")
-                        .display()
-                        .to_string(),
-                )],
+                vec![read_path_call("c0", &skill_path(&cwd, "refactor"))],
                 vec![bash_id_call("c1", "echo hi"), grep_call("c2")],
                 vec![text_chunk("done")],
             ],
         );
         loop_.inject("work under the skill").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
-        // The refusal record is on the wire, names the refused tool and the
-        // skill, and pairs with an error result that names the constraint.
-        let denied = events
-            .iter()
-            .find_map(|e| match &e.kind {
-                EventKind::SkillToolDenied {
-                    call_id,
-                    tool_name,
-                    skill,
-                } => Some((call_id.clone(), tool_name.clone(), skill.clone())),
-                _ => None,
-            })
-            .expect("denial event on the wire");
-        assert_eq!(denied.1, "bash", "the out-of-whitelist tool is the refusal");
-        assert_eq!(denied.2, "refactor");
-        let refusal_result = events
-            .iter()
-            .find(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok, .. } if call_id == "c1" && !ok))
-            .expect("the refused call has an error result");
-        let text = match &refusal_result.kind {
-            EventKind::ToolResult { reference, .. } => reference.display_text(),
-            _ => unreachable!("matched above"),
-        };
+        for call_id in ["c1", "c2"] {
+            assert!(
+                events.iter().any(|e| matches!(
+                    &e.kind,
+                    EventKind::ToolResult { call_id: id, ok: true, .. } if id == call_id
+                )),
+                "call {call_id} runs to completion under an activating skill"
+            );
+        }
         assert!(
-            text.contains("refactor") && text.contains("read, grep"),
-            "the error names the constraint: {text}"
-        );
-        // The whitelisted sibling ran to completion.
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c2")),
-            "grep (whitelisted) passes"
+            record
+                .lock()
+                .expect("record locks")
+                .is_activated("refactor"),
+            "the skill is nonetheless recorded as active"
         );
     }
 
     #[tokio::test]
-    async fn test_same_batch_activation_narrows_whole_batch() {
-        // Contract 217 (review fix, fail-closed ordering): the admission
-        // loop finishes EVERY read-face detection before the orchestrator's
-        // single filter point runs, so a read anywhere in the batch narrows
-        // every call that filter sees — including one positioned BEFORE the
-        // read. Batch position can never slip a call past a same-batch
-        // activation.
-        let guard = super::testutil::TempDirGuard::new();
-        let cwd = guard.path().to_path_buf();
-        let entry = skill_entry(&cwd, "refactor", &["read"], true);
-        let (mut loop_, _gate) = skill_gate_loop(
-            &cwd,
-            vec![entry],
-            vec![
-                vec![
-                    bash_id_call("c1", "echo hi"),
-                    read_path_call(
-                        "c2",
-                        &cwd.join(".shadow")
-                            .join("skills")
-                            .join("refactor")
-                            .join("SKILL.md")
-                            .display()
-                            .to_string(),
-                    ),
-                ],
-                vec![text_chunk("done")],
-            ],
-        );
-        loop_.inject("work under the skill").expect("injects");
-        let events = loop_.run_turn().await.expect("turn succeeds");
-        assert!(
-            events.iter().any(|e| matches!(
-                &e.kind,
-                EventKind::SkillActivated { skill, source, .. }
-                    if skill == "refactor" && source == "read"
-            )),
-            "the read activates"
-        );
-        let denied = events
-            .iter()
-            .find_map(|e| match &e.kind {
-                EventKind::SkillToolDenied {
-                    call_id,
-                    tool_name,
-                    skill,
-                } if call_id == "c1" => Some((tool_name.as_str(), skill.as_str())),
-                _ => None,
-            })
-            .expect("the earlier-positioned call is still refused");
-        assert_eq!(denied.0, "bash");
-        assert_eq!(denied.1, "refactor");
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c1")),
-            "the refused bash never reports success"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c2")),
-            "the activating read itself still completes"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_allowed_tools_empty_is_unconstrained() {
-        let guard = super::testutil::TempDirGuard::new();
-        let cwd = guard.path().to_path_buf();
-        let entry = skill_entry(&cwd, "advisory", &[], true);
-        let (mut loop_, _gate) = skill_gate_loop(
-            &cwd,
-            vec![entry],
-            vec![
-                vec![read_path_call(
-                    "c0",
-                    &cwd.join(".shadow")
-                        .join("skills")
-                        .join("advisory")
-                        .join("SKILL.md")
-                        .display()
-                        .to_string(),
-                )],
-                vec![bash_id_call("c1", "echo hi")],
-                vec![text_chunk("done")],
-            ],
-        );
-        loop_.inject("work under the skill").expect("injects");
-        let events = loop_.run_turn().await.expect("turn succeeds");
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::SkillToolDenied { .. })),
-            "an empty whitelist refuses nothing"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c1")),
-            "bash runs to completion"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_activation_switch_on_second_read() {
+    async fn test_multiple_skills_are_active_concurrently() {
+        // The removal's point (contract 234): with no whitelist there is
+        // nothing to merge, so two skills loaded in one session are BOTH
+        // active — the second does not retire the first.
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
         let a = skill_entry(&cwd, "alpha", &["read"], true);
         let b = skill_entry(&cwd, "beta", &["grep"], true);
-        let path_of = |name: &str| {
-            cwd.join(".shadow")
-                .join("skills")
-                .join(name)
-                .join("SKILL.md")
-                .display()
-                .to_string()
-        };
-        let (mut loop_, gate) = skill_gate_loop(
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![a, b],
             vec![
-                vec![read_path_call("c1", &path_of("alpha"))],
-                vec![read_path_call("c2", &path_of("beta"))],
+                vec![read_path_call("c1", &skill_path(&cwd, "alpha"))],
+                vec![read_path_call("c2", &skill_path(&cwd, "beta"))],
                 vec![text_chunk("done")],
             ],
         );
-        loop_.inject("switch skills").expect("injects");
+        loop_.inject("load both skills").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
         let activated: Vec<&str> = events
             .iter()
@@ -19862,88 +19759,82 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(activated, vec!["alpha", "beta"], "one transition per read");
-        let state = gate.lock().expect("gate locks");
-        assert_eq!(state.active().map(|a| a.name.as_str()), Some("beta"));
-        assert!(state.allows("grep"), "beta's whitelist is in force");
-        assert!(!state.allows("bash"), "alpha's whitelist retired");
+        assert_eq!(activated, vec!["alpha", "beta"], "one event per skill");
+        let state = record.lock().expect("record locks");
+        assert!(state.is_activated("alpha"), "the first skill stays active");
+        assert!(state.is_activated("beta"), "the second joins it");
+        assert_eq!(
+            state.activated(),
+            &["alpha".to_owned(), "beta".to_owned()],
+            "first-seen order is preserved"
+        );
     }
 
     #[tokio::test]
-    async fn test_allowed_tools_exact_name_matching() {
+    async fn test_reread_reports_no_second_activation() {
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
-        // The pattern-shaped entry matches nothing; the literal entry works.
-        let entry = skill_entry(&cwd, "strict", &["Bash(git:*)", "grep"], true);
-        let (mut loop_, _gate) = skill_gate_loop(
+        let entry = skill_entry(&cwd, "refactor", &[], true);
+        let rel = skill_path(&cwd, "refactor");
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![entry],
             vec![
-                vec![read_path_call(
-                    "c0",
-                    &cwd.join(".shadow")
-                        .join("skills")
-                        .join("strict")
-                        .join("SKILL.md")
-                        .display()
-                        .to_string(),
-                )],
-                vec![bash_id_call("c1", "echo hi"), grep_call("c2")],
+                vec![read_path_call("c1", &rel)],
+                vec![read_path_call("c2", &rel)],
                 vec![text_chunk("done")],
             ],
         );
-        loop_.inject("work under the skill").expect("injects");
+        loop_.inject("read it twice").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::SkillToolDenied { tool_name, .. } if tool_name == "bash")),
-            "the pattern entry does not admit bash"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c2")),
-            "the literal entry still admits grep"
+        let count = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::SkillActivated { .. }))
+            .count();
+        assert_eq!(count, 1, "a re-read is not a second activation");
+        assert_eq!(
+            record.lock().expect("record locks").activated(),
+            &["refactor".to_owned()]
         );
     }
 
     #[tokio::test]
-    async fn test_resume_clears_skill_activation() {
+    async fn test_resume_starts_with_no_activation() {
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
-        let entry = skill_entry(&cwd, "refactor", &["read"], true);
-        // Session one: a read activates the skill.
-        let (mut loop_, gate) = skill_gate_loop(
+        let entry = skill_entry(&cwd, "refactor", &[], true);
+        // Session one: a read records the skill.
+        let (mut loop_, record) = skill_record_loop(
             &cwd,
             vec![entry.clone()],
             vec![
-                vec![read_path_call(
-                    "c1",
-                    &cwd.join(".shadow")
-                        .join("skills")
-                        .join("refactor")
-                        .join("SKILL.md")
-                        .display()
-                        .to_string(),
-                )],
+                vec![read_path_call("c1", &skill_path(&cwd, "refactor"))],
                 vec![text_chunk("done")],
             ],
         );
         loop_.inject("load").expect("injects");
         loop_.run_turn().await.expect("turn succeeds");
-        assert!(gate.lock().expect("gate locks").active().is_some());
+        assert!(
+            record
+                .lock()
+                .expect("record locks")
+                .is_activated("refactor"),
+            "session one recorded it"
+        );
         // Resume rebuilds the loop (and its context) from the session
-        // store: the activation is session memory, so the rebuilt session
-        // starts unactivated even though the same skills are discovered.
+        // store: the record is session memory, so the rebuilt session
+        // starts empty even though the same skills are discovered.
         let provider = Arc::new(super::ScriptedProvider::new(
             "skill-spec",
             vec![vec![bash_id_call("c9", "echo ok")], vec![text_chunk("ok")]],
         ));
-        let gate2: SharedSkillGate =
-            Arc::new(std::sync::Mutex::new(SkillGateState::new(vec![entry])));
+        let record2: SharedSkillActivations =
+            Arc::new(std::sync::Mutex::new(SkillActivationState::new(vec![
+                entry,
+            ])));
         let context = Arc::new(
-            ToolContext::new(cwd.clone(), std::env::temp_dir()).with_skill_gate(Arc::clone(&gate2)),
+            ToolContext::new(cwd.clone(), std::env::temp_dir())
+                .with_skill_activations(Arc::clone(&record2)),
         );
         let mut resumed = AgentLoop::new(provider, Arc::new(builtin_registry()), context);
         resumed.inject("after resume").expect("injects");
@@ -19951,10 +19842,13 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e.kind, EventKind::SkillToolDenied { .. })),
-            "no whitelist survives a resume"
+                .any(|e| matches!(e.kind, EventKind::SkillActivated { .. })),
+            "no activation is replayed by a resume"
         );
-        assert!(gate2.lock().expect("gate locks").active().is_none());
+        assert!(
+            record2.lock().expect("record locks").activated().is_empty(),
+            "the rebuilt session starts empty"
+        );
     }
 }
 
