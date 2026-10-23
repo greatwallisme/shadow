@@ -243,16 +243,21 @@ pub trait QuestionGate: Send + Sync + std::fmt::Debug {
 /// orchestrator's dispatch point).
 pub type QuestionNotify = Box<dyn Fn(&QuestionPayload, &str) + Send + Sync>;
 
-/// The shared park-slot gate every face composes (contract 189): the
-/// [`ParkSlot`] single-slot discipline (stale replace declines, dropped
-/// resolver declines) plus the park callback. The orchestrator serializes
-/// question calls behind the `is_concurrency_safe = false` barrier, so at
-/// most one park exists at any instant; the correlation id is the call_id
-/// passed to [`QuestionGate::ask`] — exactly the id the serve WebUI
-/// (rendering from the `ToolCall` frame) answers with. The bus-sniffing id
+/// The shared park-queue gate every face composes (contract 189, queue
+/// revision 2026-10-23): the [`ParkSlot`] FIFO discipline (live askers queue
+/// and are served in order; a dropped receiver is pruned) plus the park
+/// callback. The correlation id is the call_id passed to [`QuestionGate::ask`]
+/// — exactly the id the serve WebUI (rendering from the `ToolCall` frame)
+/// answers with, and the id-matched resolve lets a transport client answer
+/// out of order without stealing another ask's turn. The bus-sniffing id
 /// learning this type shipped with (and its fallback tokens) was removed in
 /// the 2026-09-11 review fix: the dispatch point hands the id over directly,
 /// so bus lag or batched ToolCall events can never mis-attribute it.
+///
+/// The orchestrator's `is_concurrency_safe = false` barrier still serializes
+/// question calls against each other, but it is NOT what keeps the queue
+/// coherent: a `task` child can park alongside a parent ask, which is why the
+/// primitive is a queue rather than a single slot.
 pub struct ParkQuestionGate {
     slot: super::park::ParkSlot<QuestionPayload, QuestionOutcome>,
     notify: QuestionNotify,
@@ -278,9 +283,10 @@ impl ParkQuestionGate {
         }
     }
 
-    /// Resolves whatever is parked, whatever its id (the TUI face: the open
-    /// dialog is the single routing source). Returns the resolved park's
-    /// payload, or `None` when nothing was parked.
+    /// Resolves the FRONT ask, whatever its id (the TUI face: the displayed
+    /// question is the single routing source). Returns the resolved ask's
+    /// payload, or `None` when nothing live is parked — the dialog then
+    /// closes, because the queue and the display move together.
     pub fn resolve(&self, outcome: QuestionOutcome) -> Option<QuestionPayload> {
         self.slot.resolve(outcome)
     }
@@ -321,13 +327,26 @@ impl ParkQuestionGate {
         }
     }
 
-    /// The session-state snapshot face (contract 231): the parked ask's
+    /// The session-state snapshot face (contract 231): the FRONT ask's
     /// correlation id and payload, if any, WITHOUT resolving it — the serve
     /// session-state summary reads this so a reconnecting client re-opens
     /// the question dialog from the same data the park holds.
     #[must_use]
     pub fn pending(&self) -> Option<(String, QuestionPayload)> {
         self.slot.pending()
+    }
+
+    /// How many live questions are queued (the front included) — the
+    /// session-state frame's queue depth (queue revision 2026-10-23).
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.slot.pending_count()
+    }
+
+    /// Drops every question whose asker is gone. Live questions survive,
+    /// including one parked by a detached child outliving its parent turn.
+    pub fn prune(&self) {
+        self.slot.prune();
     }
 }
 
@@ -345,13 +364,11 @@ impl QuestionGate for ParkQuestionGate {
         payload: &'a QuestionPayload,
     ) -> BoxFuture<'a, QuestionOutcome> {
         Box::pin(async move {
-            // ParkSlot owns the stale-replace and dropped-resolver discipline
-            // (declining with `Declined`); the callback fires only after the
-            // slot exists — the same critical section from the face's
-            // viewpoint.
-            let rx = self
-                .slot
-                .park(call_id, payload.clone(), QuestionOutcome::Declined);
+            // ParkSlot owns the queue and liveness discipline: the question
+            // joins the BACK of the queue and keeps its place while its
+            // receiver lives. The callback fires only after the entry exists
+            // — the same critical section from the face's viewpoint.
+            let rx = self.slot.park(call_id, payload.clone());
             (self.notify)(payload, call_id);
             rx.await.unwrap_or(QuestionOutcome::Declined)
         })
@@ -696,10 +713,59 @@ mod tests {
 
     #[tokio::test]
     async fn test_gate_dropped_park_declines() {
-        // A park whose resolver goes away resolves as Declined — the refusal
-        // a question gets when nobody can answer it anymore. Two paths: the
-        // slot being replaced by a newer park declines the stale one, and a
-        // Declined outcome maps onto the CC refusal constant.
+        // The contract scenario: a turn cancelled while an ask is parked DROPS
+        // the park's receiver, and the tool maps that to the refusal constant.
+        //
+        // Queue revision (2026-10-23): the drop is what makes the entry DEAD
+        // for the queue — it is pruned rather than left as a ghost, so it can
+        // neither block a later asker nor be advertised by a snapshot.
+        let parked: Arc<std::sync::Mutex<Vec<QuestionPayload>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&parked);
+        let gate = ParkQuestionGate::new(Box::new(move |payload, _| {
+            recorded.lock().expect("parked list").push(payload.clone());
+        }));
+        let payload = QuestionPayload::parse(&payload_json(1)).expect("valid");
+        let mut ask = Box::pin(gate.ask("call-1", &payload));
+        drive_until_parked(&mut ask, &parked).await;
+        // The turn dies: the ask future is dropped, closing its receiver.
+        drop(ask);
+        assert!(
+            gate.pending().is_none(),
+            "the dropped park is pruned from the queue"
+        );
+        assert_eq!(
+            gate.pending_count(),
+            0,
+            "and the depth reports nothing live"
+        );
+        // The tool maps a Declined outcome onto the refusal constant.
+        let double = ParkedGate::new();
+        let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+            .with_question(Arc::clone(&double.gate) as Arc<dyn QuestionGate>);
+        let handle =
+            tokio::spawn(
+                async move { Tool::run(&AskUserQuestionTool, &ctx, payload_json(1)).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while double.parked.lock().expect("parked list").is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("park fires");
+        let _resolved = double.gate.resolve(QuestionOutcome::Declined);
+        let output = handle.await.expect("task joins").expect("tool completes");
+        assert!(output.is_error);
+        assert_eq!(output.text, QUESTION_DECLINED_TEXT);
+    }
+
+    #[tokio::test]
+    async fn test_gate_concurrent_asks_queue_and_resolve_in_order() {
+        // Queue revision (2026-10-23): a second live ask QUEUES instead of
+        // displacing the first. The old replace discipline declined ask-1 the
+        // instant ask-2 parked — a silent refusal of a question nobody had
+        // been shown. Both now get their own answer.
         use futures::FutureExt as _;
 
         let parked: Arc<std::sync::Mutex<Vec<QuestionPayload>>> =
@@ -709,27 +775,35 @@ mod tests {
             recorded.lock().expect("parked list").push(payload.clone());
         }));
         let payload = QuestionPayload::parse(&payload_json(1)).expect("valid");
-        let mut stale_ask = Box::pin(gate.ask("call-1", &payload));
-        drive_until_parked(&mut stale_ask, &parked).await;
-        // The second park replaces the first slot: the stale sender receives
-        // Declined (the defensive replace discipline the approval gate uses).
+        let mut first_ask = Box::pin(gate.ask("call-1", &payload));
+        drive_until_parked(&mut first_ask, &parked).await;
         let mut second_ask = Box::pin(gate.ask("call-2", &payload));
         assert!(
             second_ask.as_mut().now_or_never().is_none(),
-            "the second ask parks (pending) after replacing the stale slot"
+            "the second ask parks alongside the first"
         );
+        assert!(
+            first_ask.as_mut().now_or_never().is_none(),
+            "the first ask is still waiting — it was NOT displaced"
+        );
+        assert_eq!(gate.pending_count(), 2, "both asks are queued");
+        // The front (ask-1) answers first, in queue order.
         let _resolved = gate.resolve(QuestionOutcome::Answered {
             answers: vec![answered("Question 0?", "beta")],
             annotations: Vec::new(),
         });
-        assert_eq!(
-            stale_ask.await,
-            QuestionOutcome::Declined,
-            "the replaced park declines"
+        assert!(
+            matches!(first_ask.await, QuestionOutcome::Answered { .. }),
+            "the front ask resolves with the answer"
         );
+        assert_eq!(gate.pending_count(), 1, "the second ask is promoted");
+        let _resolved = gate.resolve(QuestionOutcome::Answered {
+            answers: vec![answered("Question 0?", "gamma")],
+            annotations: Vec::new(),
+        });
         assert!(
             matches!(second_ask.await, QuestionOutcome::Answered { .. }),
-            "the live park resolves with its own outcome"
+            "the queued ask gets its own answer"
         );
         // And the tool maps a Declined outcome onto the refusal constant.
         let double = ParkedGate::new();

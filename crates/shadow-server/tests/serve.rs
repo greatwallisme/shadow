@@ -3430,13 +3430,14 @@ async fn test_serve_post_completion_input_runs_as_turn() {
 
 #[tokio::test]
 async fn test_serve_turn_death_releases_ghost_parks() {
-    // Contract 231 revision (2026-10-03 F-4): a turn that dies without
-    // walking a cancel/disconnect release path (the timeout unwind's
-    // shape) leaves its ask parked in the slot — the driver task's tail
-    // releases it, so no ghost is advertised by a reconnect summary or
-    // silently consumed by a later approval frame. The test plants the
-    // ghost exactly the way a dead resolver leaves one (park, then drop
-    // the awaiter) and lets a plain turn's tail sweep it.
+    // Contract 231 revision (2026-10-03 F-4), queue revision (2026-10-23): a
+    // turn that dies without walking a cancel/disconnect release path (the
+    // timeout unwind's shape) used to leave its ask parked in the slot, and
+    // the driver task's tail had to sweep it. Liveness makes the ghost
+    // impossible in the first place: a park whose awaiter was dropped holds a
+    // CLOSED sender, so the queue prunes it instead of advertising it. This
+    // pins both halves — the ghost is never advertised, and the tail release
+    // stays a harmless no-op.
     use shadow_core::tools::ApprovalGate as _;
     let gate = Arc::new(shadow_core::tools::ParkApprovalGate::new());
     let turns = vec![vec![ProviderChunk::Text {
@@ -3452,11 +3453,21 @@ async fn test_serve_turn_death_releases_ghost_parks() {
     let parked =
         tokio::spawn(async move { parked_gate.approve("command", "bash", "rm -rf /").await });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    parked.abort();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert!(
         gate.pending().is_some(),
-        "the ghost sits in the slot exactly as a dead turn leaves it"
+        "the live ask is advertised while its awaiter runs"
+    );
+    parked.abort();
+    let _dead = parked.await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        gate.pending().is_none(),
+        "the dead asker's park is pruned — no ghost is ever advertised"
+    );
+    assert_eq!(
+        gate.pending_count(),
+        0,
+        "and it does not inflate the queue depth the summary reports"
     );
     let addr = fixture.spawn("ghost").await;
     let mut ws = connect(addr, "ghost").await;
@@ -3468,7 +3479,7 @@ async fn test_serve_turn_death_releases_ghost_parks() {
     );
     assert!(
         gate.pending().is_none(),
-        "the tail release swept the ghost — the slot is empty"
+        "the tail release stays a no-op over an already-clean queue"
     );
 }
 

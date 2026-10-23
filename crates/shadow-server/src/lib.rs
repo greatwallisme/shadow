@@ -597,12 +597,20 @@ fn session_state_summary(state: &ServeState) -> serde_json::Value {
                 "text": ask.text,
             })
         }),
+        // Queue revision (2026-10-23): how many asks are waiting, the
+        // advertised front included. A client renders `1/N` from it, so the
+        // operator knows answering will not end the queue — `pending_approval`
+        // alone cannot express a backlog.
+        "pending_approval_count": state.approvals.pending_count(),
         "pending_question": state.questions.pending().map(|(call_id, payload)| {
             serde_json::json!({
                 "call_id": call_id,
                 "questions": payload.questions,
             })
         }),
+        // The question queue twin: a serve session can hold more than one
+        // parked question once a `task` child parks alongside the parent.
+        "pending_question_count": state.questions.pending_count(),
     })
 }
 
@@ -975,9 +983,14 @@ enum QueuedSubmission {
 /// and the single-flight lease releases. Without this, a disconnect during
 /// a park wedges the session Busy until process restart.
 fn decline_parked_question(state: &ServeState) {
-    let _resolved = state
+    // Queue revision (2026-10-23): drain every parked question, not just the
+    // front — a queued ask left behind would keep the session Busy and be
+    // advertised to the next reconnecting client.
+    while state
         .questions
-        .resolve(shadow_protocol::QuestionOutcome::Declined);
+        .resolve(shadow_protocol::QuestionOutcome::Declined)
+        .is_some()
+    {}
 }
 
 /// The cancel face single-sourced for both read loops (2026-10-03 review

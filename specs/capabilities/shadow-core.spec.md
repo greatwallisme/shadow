@@ -7950,13 +7950,13 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 显式提交解析到已发现 skill
   那么 置激活态——`disable-model-invocation` skill 仅此路径可达
 
-场景: 模型不可激活被门控 skill（2026-09-21 复核补）
+场景: 模型不可激活被门控 skill（2026-09-21 复核补；234 改名）
   测试:
-    过滤: test_gated_skill_not_activatable_by_model
+    过滤: test_model_locked_skill_not_recorded_by_read
     层级: 单元
   假设 skill 声明 `disable-model-invocation: true`
   当 模型 read 其 SKILL.md
-  那么 不进入激活态（仅斜杠路径可激活）
+  那么 不记录激活（仅斜杠路径可记录；234 起为观测记录，无准入门）
 
 场景: 未受信项目无激活证据（2026-09-21 复核补）
   测试:
@@ -7966,66 +7966,58 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 模型 read 该路径
   那么 不进入激活态（项目树不产生激活证据，017 信任语义族）
 
-场景: resume 清零激活态（2026-09-21 复核补）
+场景: resume 不重放激活记录（2026-09-21 复核补；234 改名）
   测试:
-    过滤: test_resume_clears_skill_activation
-    层级: 单元
-  假设 会话存在激活态后 resume
-  当 会话重建
-  那么 激活态清零，白名单不再生效，重新读取后才复激活
+    过滤: test_resume_starts_with_no_activation
+    层级: 集成
+  假设 会话一记录了激活
+  当 会话重建（resume）
+  那么 激活集合为空，且不发射激活事件，重新读取后才复激活
 
-<!-- 来源: shadow-217-skill-allowed-tools-enforcement -->
-### Rule: enforcement — 白名单收窄
+<!-- 来源: shadow-217-skill-allowed-tools-enforcement，已由 shadow-234 退役 -->
+### Rule: enforcement-retired — 白名单收窄已退役（2026-10-22 由 234 废止）
 
-场景: 白名单收窄编排（critical）
+`allowed-tools` 执行期白名单（217）已整体撤除。本节保留为**历史指针**：它描述的
+「调用被拒」语义**不再存在**，对应测试与实现均随 `skill_tool_denied` 事件变体一起
+删除（见 `specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`）。
+现行为是：`allowed-tools` 仍解析、仍进入 `skill_activated` 事件与时间线 notice
+（运营者可见），但**任何工具准入都不得读取它**。
+
+场景: 声明 allowed-tools 不再拒绝任何工具调用（critical）
   标签: critical
   测试:
-    过滤: test_allowed_tools_narrow_orchestration
-    层级: 单元
-  假设 激活 skill 声明 `allowed-tools: [read, grep]`
-  当 模型调用白名单外工具
-  那么 调用被拒、错误回报点名约束、拒绝事件上 wire；白名单内工具照常
+    过滤: test_activation_records_never_deny_a_tool_call
+    层级: 集成
+  假设 一个 skill 只声明 `allowed-tools: [read]` 且已激活
+  当 模型调用 `bash` 与 `grep`
+  那么 两个调用都执行完成，不产生 `skill_tool_denied` 事件，该 skill 仍被记录为激活
 
-场景: 空白名单不收窄
+场景: 编排层不再有 skill 准入过滤
   测试:
-    过滤: test_allowed_tools_empty_is_unconstrained
+    过滤: test_no_skill_admission_filter_in_orchestrator
     层级: 单元
-  假设 激活 skill 未声明或声明空 `allowed-tools`
-  当 模型调用任意内建工具
-  那么 全部照常放行
+  假设 全仓编排器源码
+  当 扫描生产代码
+  那么 不存在读取 `allowed_tools` 做准入判定的代码路径
 
-场景: 二次读取切换激活
-  测试:
-    过滤: test_activation_switch_on_second_read
-    层级: 单元
-  假设 激活 skill A 后模型读取 skill B 的 SKILL.md
-  当 B 路径命中
-  那么 激活态切换为 B，A 的白名单不再生效
-
-场景: 工具名精确匹配与模式条目不命中（2026-09-21 复核补）
-  测试:
-    过滤: test_allowed_tools_exact_name_matching
-    层级: 单元
-  假设 激活 skill 声明含 `Bash(git:*)` 形态条目的 `allowed-tools`
-  当 模型调用任意工具
-  那么 该条目按字面名匹配永不命中（模式语法 v1 不支持），注册表工具名
-  （内建与 MCP 工具）逐一精确比对
-
-场景: 激活与拒绝事件上 wire（2026-09-21 复核补）
+场景: 激活与退役事件上 wire（2026-09-21 复核补；234 修订）
   测试:
     过滤: test_skill_activation_events_on_wire
     层级: 单元
-  假设 skill 激活与白名单拒绝先后发生
+  假设 skill 激活发生
   当 事件落会话流
-  那么 激活/拒绝新事件词汇按 wire 版本 +1 出现且 TUI 呈现激活态
+  那么 `skill_activated` 仍按 wire 词汇出现且 TUI 呈现激活态；
+    拒绝侧词汇 `skill_tool_denied` 已从 `EventKind` 闭集移除（v33 迁移重写为
+    `debug_trace` 并保全 seq/行数）
 
-场景: 子代理不继承激活（2026-09-21 复核补）
+场景: 子代理不继承激活记录（2026-09-21 复核补；234 修订）
   测试:
     过滤: test_subagent_does_not_inherit_activation
     层级: 单元
-  假设 父会话存在 skill 激活态时经 `task` 工具 spawn 子代理
-  当 子代理调用其 `SubagentSpec` 工具面内的任意工具
-  那么 照常放行（子代理工具面由 SubagentSpec 管辖，018，不继承白名单）
+  假设 父上下文携带激活记录
+  当 `child_context_for` 构建子上下文
+  那么 子上下文的 `skill_activations` 为 `None`（子代理工具面由 SubagentSpec
+    管辖，018，与激活记录无关）
 
 <!-- 来源: shadow-218-glob-ignore-semantics -->
 ### Rule: shadow-218-glob-ignore-semantics — 无归组场景收编（M3 全量搬定夺）

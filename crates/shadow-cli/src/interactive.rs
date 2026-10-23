@@ -25,44 +25,56 @@ use shadow_tui::render::{Activity, Model, Palette, QuestionKey, Renderer};
 use crate::{err_out, out};
 
 /// Runs the interactive mode.
-/// The dialog-backed approval gate (contract 153, revised 2026-08-30): the
-/// dialog's source of truth is the PARK, not the event stream. `approve`
-/// opens a single slot and notifies the interactive loop over an unbounded
-/// mpsc in the same critical section; the loop renders the dialog from that
-/// signal and clears it the moment a decision is delivered. The
+/// The dialog-backed approval gate (contract 153, revised 2026-08-30; queue
+/// revision 2026-10-23): the dialog's source of truth is the PARK QUEUE, not
+/// the event stream. `approve` appends the ask and notifies the interactive
+/// loop over an unbounded mpsc in the same critical section; the loop renders
+/// the FRONT ask and clears it the moment a decision is delivered. The
 /// PermissionRequest / Granted / Denied EVENTS stay on the wire for audit
-/// (JSONL, hooks, serve) but no longer drive the dialog.
+/// (JSONL, hooks, serve) but never drive the dialog.
 ///
-/// WHY A SINGLE SLOT: every ask-capable tool (bash / ssh / task) is
-/// `is_concurrency_safe = false`, and the orchestrator serializes
-/// state-changing calls behind a barrier — at most one ask can be parked at
-/// any instant (contract 169 revision). The v1 gate's three patch states
-/// (`pending` HashMap + `pre_decided` single-slot + `just_resolved` latch)
-/// existed to paper over event/park timing windows; with the park as the
-/// dialog source those windows cannot exist and the states are gone.
+/// WHY A QUEUE (2026-10-23): the original comment here claimed every
+/// ask-capable tool is `is_concurrency_safe = false`, so the orchestrator's
+/// barrier kept the slot to one occupant. That is false for `task`, which is
+/// declared concurrency-safe and deliberately runs its children in parallel
+/// segments (contract 188) — and every child inherits this very gate through
+/// `child_context_for`. Two concurrent delegations could therefore park at
+/// once, and the single slot REPLACED and DENIED the first, silently
+/// refusing a delegation the operator never saw. A detached child parking
+/// after its parent turn ended hit the same shape from the other side.
+///
+/// The queue is the fix for both: everyone who asks waits their turn and is
+/// answered in arrival order, and an ask whose asker is GONE (dropped
+/// receiver — see `ParkSlot`) is pruned instead of being mistaken for a live
+/// one or displacing it.
 #[derive(Debug)]
 struct DialogApprovalGate {
-    /// The parked ask awaiting a decision (the core `ParkSlot` primitive,
-    /// 2026-09-11 review fix: the single-slot park discipline — stale
-    /// replace denies, dropped resolver denies — is single-sourced in
-    /// shadow-core and composed by both operator gates; the payload is the
-    /// evaluated operation text). Empty = nothing to decide (the dialog is
-    /// closed too — the loop and this slot move together).
-    slot: shadow_core::tools::ParkSlot<String, shadow_core::tools::Approval>,
-    /// park -> loop notification (dialog-open signal). Unbounded on purpose:
-    /// park/resolve happen at human cadence and `send` must not await --
-    /// `approve` polls inside an orchestrator JoinSet task.
+    /// The parked asks awaiting decisions (the core `ParkSlot` FIFO
+    /// primitive, 2026-10-23 queue revision: live askers queue in arrival
+    /// order, a dropped receiver is pruned, and the FRONT is the ask on
+    /// screen). The payload is the full dialog data — rendering from the
+    /// queue front is what keeps "what you see" and "what you decide" the
+    /// same ask when more than one is waiting.
+    slot: shadow_core::tools::ParkSlot<
+        shadow_tui::render::ApprovalDialog,
+        shadow_core::tools::Approval,
+    >,
+    /// park -> loop notification ("the queue changed — resync the dialog").
+    /// Deliberately payload-free: the queue is the single source of truth, so
+    /// a stale or reordered signal can never paint a different ask than the
+    /// one a decision will resolve. Unbounded on purpose: park/resolve happen
+    /// at human cadence and `send` must not await -- `approve` polls inside
+    /// an orchestrator JoinSet task.
     notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>,
 }
 
-/// The loop-directed signal: a new ask parked and the dialog must open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The loop-directed signal: the ask queue changed and the dialog must
+/// resync from its front (2026-10-23 queue revision — it carries no payload,
+/// so the rendered ask and the resolvable ask cannot diverge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApprovalSignal {
-    Opened {
-        permission_kind: String,
-        tool: String,
-        text: String,
-    },
+    /// An ask parked: resync the dialog from the queue front.
+    Changed,
 }
 
 /// The loop-directed question signal (contract 189): a question parked on
@@ -98,25 +110,29 @@ impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
         text: &'a str,
     ) -> futures::future::BoxFuture<'a, shadow_core::tools::Approval> {
         Box::pin(async move {
-            // ParkSlot owns the discipline (2026-09-11 review fix): stale
-            // replace denies the old ask, the callback fires only after the
-            // slot exists (this send never blocks — unbounded channel), and
-            // a dropped sender (turn death) resolves to Deny.
-            let rx = self
-                .slot
-                .park("", text.to_owned(), shadow_core::tools::Approval::Deny);
-            let _unused = self.notify.send(ApprovalSignal::Opened {
-                permission_kind: permission_kind.to_owned(),
-                tool: tool.to_owned(),
-                text: text.to_owned(),
-            });
+            // ParkSlot owns the queue discipline (2026-10-23 queue revision):
+            // the ask joins the BACK of the queue and keeps its place — a
+            // later ask never displaces it. The payload is the full dialog
+            // data, so the loop renders the queue front and a decision always
+            // resolves exactly what the operator saw. The callback fires only
+            // after the entry exists (this send never blocks — unbounded
+            // channel); a dropped receiver resolves to Deny.
+            let rx = self.slot.park(
+                "",
+                shadow_tui::render::ApprovalDialog {
+                    permission_kind: permission_kind.to_owned(),
+                    tool: tool.to_owned(),
+                    text: text.to_owned(),
+                },
+            );
+            let _unused = self.notify.send(ApprovalSignal::Changed);
             rx.await.unwrap_or(shadow_core::tools::Approval::Deny)
         })
     }
 }
 
 impl DialogApprovalGate {
-    /// Creates an empty gate whose dialog-open signals land on `notify`.
+    /// Creates an empty gate whose queue-change signals land on `notify`.
     fn new(notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>) -> Self {
         Self {
             slot: shadow_core::tools::ParkSlot::new(),
@@ -124,20 +140,41 @@ impl DialogApprovalGate {
         }
     }
 
-    /// Delivers the operator's decision to the parked ask, if one is still
-    /// parked. Returns the resolved request's evaluated text (the same string
-    /// `approve` parked with) so the caller can apply decision side effects
-    /// (the `a` key's session-allow entry) against EXACTLY what was judged --
-    /// `None` when nothing was parked. The caller clears `model.approval` in
-    /// the same key-handling step -- dialog and slot move together, no second
-    /// source of truth.
-    fn resolve(&self, decision: shadow_core::tools::Approval) -> Option<String> {
+    /// The snapshot face (2026-10-23 queue revision): the FRONT ask, i.e.
+    /// exactly what the dialog shows and what a decision resolves, plus the
+    /// live queue depth for the pane's `1/N` marker. `None` closes the
+    /// dialog.
+    fn front(&self) -> Option<(shadow_tui::render::ApprovalDialog, usize)> {
+        let depth = self.slot.pending_count();
+        if depth == 0 {
+            return None;
+        }
+        let (_id, dialog) = self.slot.pending()?;
+        // The two reads are separate lock acquisitions, so the depth may have
+        // grown between them; it can never shrink below the front, because a
+        // resolve that empties the front also rebuilds the dialog through the
+        // same caller. Taking `depth.max(1)` keeps the marker honest either
+        // way — a stale-low depth would render `1/0`.
+        Some((dialog, depth.max(1)))
+    }
+
+    /// Delivers the operator's decision to the FRONT ask, if one is live.
+    /// Returns the resolved ask's payload so the caller can apply decision
+    /// side effects (the `a` key's session-allow entry) against EXACTLY what
+    /// was judged -- `None` when nothing live was parked. The caller resyncs
+    /// `model.approval` in the same key-handling step: the dialog and the
+    /// queue front move together, no second source of truth.
+    fn resolve(
+        &self,
+        decision: shadow_core::tools::Approval,
+    ) -> Option<shadow_tui::render::ApprovalDialog> {
         self.slot.resolve(decision)
     }
 
-    /// Loop/test visibility into the slot (contract 169 revision): true when
-    /// nothing is parked. The loop's dialog state is the user-facing mirror
-    /// of this; tests use it to assert the dialog-slot synchronization.
+    /// Loop/test visibility into the queue (contract 169 revision): true when
+    /// no LIVE ask is parked. The loop's dialog state is the user-facing
+    /// mirror of this; tests use it to assert the dialog-slot
+    /// synchronization.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "slot peek is exercised by the gate tests only")
@@ -146,24 +183,32 @@ impl DialogApprovalGate {
         self.slot.is_empty()
     }
 
-    /// Cancel path (contract 153): settles a parked ask as Deny. NO
-    /// pre-decision injection -- an ask that has emitted its event but not
-    /// yet parked is settled by the cancel-flag poll inside
-    /// `approve_or_cancelled` (<=50ms), which the 169 revision restored as
-    /// the sole owner of that window (the v1 injection made `has_inflight`
-    /// lie and ate keystrokes after Ctrl-C).
+    /// Cancel path (contract 153): settles EVERY live ask as Deny. Queue
+    /// revision (2026-10-23): one resolve used to suffice because the slot
+    /// held one ask; with a queue, leaving the rest parked would strand a
+    /// delegation on a turn that is already unwinding. NO pre-decision
+    /// injection -- an ask that has emitted its event but not yet parked is
+    /// settled by the cancel-flag poll inside `approve_or_cancelled`
+    /// (<=50ms), which the 169 revision restored as the sole owner of that
+    /// window (the v1 injection made `has_inflight` lie and ate keystrokes
+    /// after Ctrl-C).
     fn cancel_all_deny(&self) {
-        let _resolved_text = self.resolve(shadow_core::tools::Approval::Deny);
+        while self.resolve(shadow_core::tools::Approval::Deny).is_some() {}
     }
 
     /// Clears residue when a NEW turn starts (contract 153): drains any
-    /// late-arriving dialog-open signal left over from a dead turn so the
-    /// next turn cannot inherit a stale dialog. The slot itself is expected
-    /// to be empty already (a dropped future's receiver resolved to Deny);
-    /// defensively deny a leftover park too.
+    /// late-arriving queue-change signal left over from a dead turn so the
+    /// next turn cannot inherit a stale dialog, then prunes DEAD asks.
+    ///
+    /// Queue revision (2026-10-23): this used to deny the leftover park
+    /// unconditionally, which silently refused a detached child's live ask
+    /// the moment the operator typed anything. Liveness — not turn identity
+    /// — decides now: a live ask survives the boundary (that is the whole
+    /// point of a detached delegation), and only asks whose asker is gone
+    /// are dropped.
     fn reset(&self, notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>) {
         while notify_rx.try_recv().is_ok() {}
-        let _resolved_text = self.resolve(shadow_core::tools::Approval::Deny);
+        self.slot.prune();
     }
 }
 
@@ -4508,18 +4553,26 @@ async fn event_loop(
                 continue;
             }
             IdleWake::Approval => {
-                // A dialog opened with no turn to answer it: clear any stale
-                // render state and wait for the next turn's reset (which
-                // drains the slot as Deny). Drawing nothing here keeps the
-                // idle frame unchanged.
-                model.approval = None;
+                // Queue revision (2026-10-23) — the D2 fix. This arm used to
+                // CLEAR the dialog and wait for the next turn's reset to deny
+                // the park. That was written when "no turn owns the gate
+                // while idle" was true; since detached delegations landed
+                // (2026-10-19) a background child DOES own it while idle, so
+                // the old shape hung the child silently until the operator's
+                // next keystroke denied it.
+                //
+                // The decision itself lives in `idle_approval_wake` so it is
+                // reachable from a test: the defect was invisible precisely
+                // because the arm was inline in a 16k-line loop.
+                idle_approval_wake(approval_gate, model);
                 continue;
             }
             IdleWake::Question => {
-                // The question twin of the approval arm (contract 189): a
-                // park whose turn already died resolves Declined on the next
-                // reset; the dialog never survives into the idle frame.
-                model.question = None;
+                // The question twin, same revision: render the front question
+                // instead of dropping the signal. A dead parker's entry is
+                // pruned by the gate, so this cannot resurrect a stale
+                // dialog.
+                sync_question_dialog(question_gate, model);
                 continue;
             }
             IdleWake::AutoReload => {
@@ -5579,7 +5632,10 @@ async fn event_loop(
                     }
                     ApprovalKey::CancelRequest => {
                         let _resolved = approval_gate.resolve(shadow_core::tools::Approval::Deny);
-                        model.approval = None;
+                        // Queue revision (2026-10-23): retiring one ask
+                        // promotes the next from the same resync (closing the
+                        // pane only when the queue is empty).
+                        sync_approval_dialog(approval_gate, model);
                     }
                     other => {
                         apply_approval_key(approval_gate, tool_context, model, other);
@@ -8107,14 +8163,20 @@ async fn drive_turn(
                     streaming: false,
                     ..model.activity
                 };
-                // A finished turn cannot still be asking (contract
-                // 153): any unresolved dialog is stale.
-                model.approval = None;
-                // The question twin (contract 189): a finished turn's
-                // leftover park declines and its dialog closes.
-                let _resolved =
-                    question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
-                model.question = None;
+                // Queue revision (2026-10-23): a finished turn cannot still
+                // be asking FROM ITSELF, but a detached child may still be
+                // parked on this same gate — that ask must survive its parent
+                // turn (that is what "detached" means). Liveness decides, not
+                // turn identity: prune the dead and resync from the front, so
+                // the pane closes when the queue is empty and keeps showing a
+                // live child's ask otherwise.
+                approval_gate.reset(&mut *notify_rx);
+                sync_approval_dialog(approval_gate, model);
+                // The question twin (contract 189): questions never cross a
+                // delegation boundary (a child context carries no question
+                // gate), so anything left here is dead residue.
+                question_gate.prune();
+                sync_question_dialog(question_gate, model);
                 // Contract 223 2026-09-29b revision (review F-2): the
                 // failure face is tracked so the tail can hand the queue
                 // back to the editor instead of draining it.
@@ -8368,30 +8430,19 @@ async fn drive_turn(
                 .await;
                 return TurnDrive::Exit;
             }
-            // Park-driven dialog (contract 169 revision): an ask
-            // parked on the shared gate — open the dialog from the
-            // signal, not from the audit event stream. Biased
-            // BEFORE the ticker/event arms so a parked ask's
-            // dialog paints ahead of any delta backlog.
+            // Park-driven dialog (contract 169 revision, queue revision
+            // 2026-10-23): the signal carries no payload — it means "the ask
+            // queue changed". The gate's FRONT is the single source, so the
+            // rendered ask and the resolvable ask cannot diverge even with
+            // several queued. Biased BEFORE the ticker/event arms so a parked
+            // ask's dialog paints ahead of any delta backlog.
             signal = notify_rx.recv() => {
-                match signal {
-                    Some(ApprovalSignal::Opened { permission_kind, tool, text }) => {
-                        model.approval = Some(shadow_tui::render::ApprovalDialog {
-                            permission_kind,
-                            tool,
-                            text,
-                        });
-                        // A fresh ask always highlights Yes.
-                        model.approval_selected = 0;
-                        model.activity.streaming = false;
-                    }
-                    None => {
-                        // The gate's sender is gone (session
-                        // teardown): nothing can park anymore.
-                        // Keep the loop alive; the shutdown /
-                        // completion arms remain the exits.
-                    }
+                if signal.is_none() {
+                    // The gate's sender is gone (session teardown): nothing
+                    // can park anymore. Keep the loop alive; the shutdown /
+                    // completion arms remain the exits.
                 }
+                sync_approval_dialog(approval_gate, model);
                 // Approval notify is an immediate wake (contract
                 // 176): the dialog opening paints the same frame
                 // (169's same-frame visibility, now explicit).
@@ -8791,7 +8842,8 @@ async fn drive_turn(
                             ApprovalKey::CancelRequest => {
                                 let _resolved = approval_gate
                                     .resolve(shadow_core::tools::Approval::Deny);
-                                model.approval = None;
+                                // Same promotion rule as the idle arm.
+                                sync_approval_dialog(approval_gate, model);
                             }
                             other => {
                                 apply_approval_key(
@@ -8929,13 +8981,17 @@ async fn drive_turn(
                         // cancel-flag poll (≤50ms, contract 169
                         // revision).
                         approval_gate.cancel_all_deny();
-                        model.approval = None;
+                        // Every ask was just denied, so this necessarily
+                        // clears the pane — but the resync is the single
+                        // writer, which keeps the invariant true by
+                        // construction rather than by assumption.
+                        sync_approval_dialog(approval_gate, model);
                         // The cancelled turn's parked question declines
                         // (contract 189): the turn unwinds with the refusal
                         // backfilled, never hangs on the dialog.
                         let _resolved = question_gate
                             .resolve(shadow_protocol::QuestionOutcome::Declined);
-                        model.question = None;
+                        sync_question_dialog(question_gate, model);
                         // Contract 223: the interrupt restores every queued
                         // line into the editor (the CC cancel shape). The
                         // 2026-09-29b revision (review F-5) keeps an
@@ -9431,15 +9487,18 @@ fn apply_approval_key(
                 ApprovalKey::Deny => shadow_core::tools::Approval::Deny,
                 _ => shadow_core::tools::Approval::Allow,
             };
-            let resolved_text = approval_gate.resolve(decision);
+            // The resolved payload IS the ask the operator judged (the gate
+            // returns the front it took), so the side effects and the notice
+            // below cannot be applied to a neighbouring ask in the queue.
+            let resolved = approval_gate.resolve(decision);
             let session_allow = key == ApprovalKey::AllowSession;
-            if session_allow && let Some(text) = resolved_text.as_deref() {
+            if session_allow && let Some(dialog) = resolved.as_ref() {
                 context
                     .permission
                     .as_ref()
-                    .inspect(|gate| gate.approve_for_session(text));
+                    .inspect(|gate| gate.approve_for_session(&dialog.text));
             }
-            if let Some(dialog) = model.approval.take() {
+            if let Some(dialog) = resolved {
                 // Verdict marks are contract-literal (169 revision 决策留痕):
                 // `✔ approved: …` / `✔ approved (session): …` / `✘ denied: …`.
                 let verdict = match (decision, session_allow) {
@@ -9463,12 +9522,73 @@ fn apply_approval_key(
                     shadow_tui::render::command_digest(&dialog.text)
                 ));
             }
+            // Queue revision (2026-10-23): promoting the next ask is part of
+            // the SAME key-handling step — the pane closes only when nothing
+            // is left, otherwise it re-opens on the next front. This is what
+            // makes a queued delegation answerable without waiting for a
+            // fresh park signal.
+            sync_approval_dialog(approval_gate, model);
         }
         // Handled by the caller before reaching here; unreachable arms stay
         // unrepresentable by construction (caller matches Navigate/Confirm
         // first).
         ApprovalKey::Confirm | ApprovalKey::CancelRequest | ApprovalKey::Navigate(_) => {}
     }
+}
+
+/// The idle loop's answer to `IdleWake::Approval` (2026-10-23 queue revision).
+///
+/// This is the D2 fix in one function. The defect was: a detached child parks
+/// while no turn is running, the idle arm CLEARED the dialog and returned, and
+/// the child hung silently until the operator's next keystroke denied it at
+/// the next turn's reset.
+///
+/// The invariant the fix encodes — and the one line a growth-minded edit must
+/// not undo — is that the idle wake renders the queue front. A background
+/// ask is a live ask: "no turn owns the gate while idle" stopped being true
+/// when detached delegations landed (2026-10-19).
+fn idle_approval_wake(approval_gate: &DialogApprovalGate, model: &mut Model) {
+    sync_approval_dialog(approval_gate, model);
+}
+
+/// Resyncs the approval dialog from the gate's queue FRONT (2026-10-23 queue
+/// revision). ONE helper for both loops: the turn arm and the idle arm must
+/// never disagree about what is on screen, or a decision could resolve an ask
+/// the operator was not looking at.
+///
+/// `model.approval` is the render source and the decision target at once —
+/// this function is the only writer besides the direct `None` cleanup paths,
+/// and it always derives both from the same snapshot. When it closes the
+/// dialog it also resets the row highlight, so the next ask starts on Yes
+/// rather than inheriting the previous ask's row.
+fn sync_approval_dialog(approval_gate: &DialogApprovalGate, model: &mut Model) {
+    let Some((dialog, queued)) = approval_gate.front() else {
+        model.approval = None;
+        model.approval_selected = 0;
+        model.approval_queued = 0;
+        return;
+    };
+    let was_open = model.approval.is_some();
+    model.approval = Some(dialog);
+    model.approval_queued = queued;
+    if !was_open {
+        // A fresh ask always highlights Yes (the same rule the old open path
+        // applied); an already-open pane keeps the row the operator moved to.
+        model.approval_selected = 0;
+    }
+    // A parked ask owns the frame: stop the activity animation from implying
+    // the turn is streaming while the operator decides.
+    model.activity.streaming = false;
+}
+
+/// The question twin of [`sync_approval_dialog`] (contract 189, queue revision
+/// 2026-10-23): renders the front question from the gate and closes the pane
+/// when nothing live is parked. The question pane carries its own payload, so
+/// it needs no depth marker — the dialog itself renders every sub-question.
+fn sync_question_dialog(question_gate: &shadow_core::tools::ParkQuestionGate, model: &mut Model) {
+    model.question = question_gate
+        .pending()
+        .map(|(_call_id, payload)| shadow_tui::render::QuestionView::new(payload));
 }
 
 /// One key's meaning inside the open approval view (contract 169 revision).
@@ -15601,12 +15721,133 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_park_emits_opened_signal_with_dialog_data() {
+    /// Parks one real ask on a fresh gate and returns a model whose dialog is
+    /// synced from the queue front — the shape the loop produces, plus the
+    /// task handle the caller must keep alive (dropping its receiver would
+    /// close the sender and the queue would prune the entry).
+    ///
+    /// Queue revision (2026-10-23): `apply_approval_key` builds its notice
+    /// from the RESOLVED payload, so a test that hand-sets `model.approval`
+    /// without parking would exercise a path production cannot reach.
+    async fn park_ask_for_test(
+        permission_kind: &str,
+        tool: &str,
+        text: &str,
+    ) -> (
+        std::sync::Arc<super::DialogApprovalGate>,
+        shadow_tui::render::Model,
+        tokio::task::JoinHandle<shadow_core::tools::Approval>,
+    ) {
         use shadow_core::tools::ApprovalGate as _;
-        // Contract 169 revision, "park 即弹": the park's critical section
-        // opens the slot AND signals the loop — the dialog data is exactly
-        // the approve() argument tuple, never an audit-event echo.
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            let permission_kind = permission_kind.to_owned();
+            let tool = tool.to_owned();
+            let text = text.to_owned();
+            tokio::spawn(async move { gate.approve(&permission_kind, &tool, &text).await })
+        };
+        // Wait on the signal rather than a sleep: the park and its notify are
+        // one critical section, so the signal means the entry is queued.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("park signal");
+        let mut model = shadow_tui::render::Model::new();
+        super::sync_approval_dialog(&gate, &mut model);
+        (gate, model, parked)
+    }
+
+    /// The timeline's notice texts (the operator-visible verdict surface).
+    fn notices_of(model: &shadow_tui::render::Model) -> Vec<String> {
+        model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_idle_approval_wake_renders_the_front() {
+        // Queue revision (2026-10-23) — the D2 GUARD. A detached child parks
+        // while no turn runs; the idle wake must RENDER that ask. The defect
+        // this replaces cleared the dialog instead, so the child hung with no
+        // UI until the operator's next keystroke denied it. Rolling the wake
+        // back to `model.approval = None` must turn this red.
+        let (gate, mut model, parked) =
+            park_ask_for_test("shell", "bash", "detached-child-cmd").await;
+        // The helper already synced one frame (the park path renders
+        // immediately); clear it so this test measures what the IDLE WAKE
+        // alone does — the D2 shape is "the dialog is not on screen yet".
+        model.approval = None;
+        model.approval_queued = 0;
+        super::idle_approval_wake(&gate, &mut model);
+        let dialog = model
+            .approval
+            .as_ref()
+            .expect("the idle wake renders the parked ask");
+        assert_eq!(dialog.tool, "bash");
+        assert_eq!(dialog.text, "detached-child-cmd");
+        assert_eq!(
+            model.approval_queued, 1,
+            "the depth is synced from the queue"
+        );
+        assert_eq!(model.approval_selected, 0, "a fresh ask highlights Yes");
+        // The ask is answerable from the idle frame: a decision resolves it.
+        super::apply_approval_key(
+            &gate,
+            &std::sync::Arc::new(shadow_core::ToolContext::new(
+                std::env::temp_dir(),
+                std::env::temp_dir(),
+            )),
+            &mut model,
+            ApprovalKey::Allow,
+        );
+        assert_eq!(
+            parked.await.expect("the detached ask resolves"),
+            shadow_core::tools::Approval::Allow,
+            "the operator's idle-frame decision reaches the child"
+        );
+        assert!(
+            model.approval.is_none(),
+            "the pane closes after the decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_idle_approval_wake_closes_on_an_empty_queue() {
+        // The other half: with nothing live parked the wake must CLOSE the
+        // pane, or a stale dialog would linger after the last ask is answered
+        // (and a key would then resolve nothing).
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = super::DialogApprovalGate::new(notify_tx);
+        let mut model = shadow_tui::render::Model::new();
+        model.approval = Some(shadow_tui::render::ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "stale".to_owned(),
+        });
+        model.approval_queued = 1;
+        super::idle_approval_wake(&gate, &mut model);
+        assert!(
+            model.approval.is_none(),
+            "an empty queue closes the pane — the wake derives it, it does not preserve it"
+        );
+        assert_eq!(model.approval_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn test_park_signals_and_front_carries_dialog_data() {
+        use shadow_core::tools::ApprovalGate as _;
+        // Contract 169 revision, "park 即弹" + queue revision 2026-10-23:
+        // the park's critical section appends to the queue AND wakes the
+        // loop, and the loop renders the queue FRONT — so the dialog data is
+        // exactly the approve() argument tuple, never an audit-event echo and
+        // never a payload riding the signal (a payload could go stale or
+        // arrive out of order).
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let parked = {
@@ -15619,13 +15860,14 @@ mod tests {
             .expect("channel open");
         assert_eq!(
             signal,
-            super::ApprovalSignal::Opened {
-                permission_kind: "shell".to_owned(),
-                tool: "bash".to_owned(),
-                text: "rm -rf /tmp/x".to_owned(),
-            },
-            "the park signal carries the approve() tuple verbatim"
+            super::ApprovalSignal::Changed,
+            "the signal only says the queue moved"
         );
+        let (dialog, queued) = gate.front().expect("the front is the parked ask");
+        assert_eq!(dialog.permission_kind, "shell");
+        assert_eq!(dialog.tool, "bash");
+        assert_eq!(dialog.text, "rm -rf /tmp/x");
+        assert_eq!(queued, 1, "one ask queued, no backlog marker");
         gate.resolve(shadow_core::tools::Approval::Allow);
         assert_eq!(
             parked.await.expect("parked resolves"),
@@ -15649,12 +15891,16 @@ mod tests {
             .await
             .expect("park signal")
             .expect("channel open");
-        // Resolve returns the judged text (the a-key side effect's target).
+        // Resolve returns the judged ask (the a-key side effect's target).
         let resolved = gate.resolve(shadow_core::tools::Approval::Allow);
-        assert_eq!(resolved.as_deref(), Some("cmd"), "judged text returned");
+        assert_eq!(
+            resolved.map(|dialog| dialog.text),
+            Some("cmd".to_owned()),
+            "the judged ask is returned"
+        );
         assert!(
             gate.slot_is_empty(),
-            "the slot is empty right after resolve: the dialog closed with it"
+            "the queue is empty right after resolve: the dialog closed with it"
         );
         assert_eq!(
             parked.await.expect("resolves"),
@@ -15707,13 +15953,11 @@ mod tests {
             .await
             .expect("second park")
             .expect("channel open");
+        assert_eq!(signal, super::ApprovalSignal::Changed);
         assert_eq!(
-            signal,
-            super::ApprovalSignal::Opened {
-                permission_kind: "shell".to_owned(),
-                tool: "bash".to_owned(),
-                text: "two".to_owned(),
-            }
+            gate.front().map(|(dialog, queued)| (dialog.text, queued)),
+            Some(("two".to_owned(), 1)),
+            "the new front is ask2 with no backlog"
         );
         let still_parked = tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
             .await
@@ -15739,13 +15983,12 @@ mod tests {
             .await
             .expect("signal regardless of caller")
             .expect("channel open");
+        assert_eq!(signal, super::ApprovalSignal::Changed);
         assert_eq!(
-            signal,
-            super::ApprovalSignal::Opened {
-                permission_kind: "shell".to_owned(),
-                tool: "bash".to_owned(),
-                text: "from-subagent".to_owned(),
-            }
+            gate.front().map(|(dialog, _queued)| dialog.text),
+            Some("from-subagent".to_owned()),
+            "a child's ask reaches the same queue front — the gate does not \
+             care which loop called approve()"
         );
         gate.resolve(shadow_core::tools::Approval::Allow);
         parked.await.expect("resolves");
@@ -15753,18 +15996,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_reset_drains_stale_signals() {
-        // Contract 169 revision: a park signal queued by a turn that died
-        // before the loop consumed it must not open a stale dialog in the
-        // NEXT turn — reset drains the channel (and defensively denies any
-        // leftover park).
+        // Contract 169 revision: a queue-change signal left over from a dead
+        // turn must not open a stale dialog in the NEXT turn — reset drains
+        // the channel.
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let signal_tx = notify_tx.clone();
         let gate = super::DialogApprovalGate::new(notify_tx);
-        let _unused = signal_tx.send(super::ApprovalSignal::Opened {
-            permission_kind: "shell".to_owned(),
-            tool: "bash".to_owned(),
-            text: "late".to_owned(),
-        });
+        let _unused = signal_tx.send(super::ApprovalSignal::Changed);
         gate.reset(&mut notify_rx);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), notify_rx.recv())
@@ -15772,7 +16010,153 @@ mod tests {
                 .is_err(),
             "the channel is drained: no stale signal survives reset"
         );
-        assert!(gate.slot_is_empty(), "no park survives reset");
+        assert!(gate.slot_is_empty(), "no dead park survives reset");
+    }
+
+    #[tokio::test]
+    async fn test_reset_keeps_a_live_detached_ask() {
+        // Queue revision (2026-10-23) — the D2 fix, guard. A detached
+        // child's ask outlives its parent turn BY DESIGN. The old reset
+        // denied it unconditionally, so the operator's next keystroke
+        // silently refused a delegation still waiting on them. Liveness
+        // decides: the live ask stays queued and stays on screen.
+        use shadow_core::tools::ApprovalGate as _;
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "detached").await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("park signal")
+            .expect("channel open");
+        gate.reset(&mut notify_rx);
+        assert!(
+            !gate.slot_is_empty(),
+            "a LIVE ask survives the turn boundary"
+        );
+        assert_eq!(
+            gate.front().map(|(dialog, _queued)| dialog.text),
+            Some("detached".to_owned()),
+            "the operator still sees what the child is waiting on"
+        );
+        assert!(
+            !parked.is_finished(),
+            "the detached ask was NOT denied by the boundary"
+        );
+        gate.resolve(shadow_core::tools::Approval::Allow);
+        assert_eq!(
+            parked.await.expect("resolves"),
+            shadow_core::tools::Approval::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn test_two_live_asks_queue_and_promote() {
+        // Queue revision (2026-10-23) — the D1 fix, guard. Two concurrent
+        // delegations inherit one gate; the old single slot DENIED the first
+        // the moment the second parked. Both must now be answerable, in
+        // order, with the pane promoting to the next ask.
+        use shadow_core::tools::ApprovalGate as _;
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let first = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "child-a").await })
+        };
+        let second = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "child-b").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            gate.front().map(|(dialog, queued)| (dialog.text, queued)),
+            Some(("child-a".to_owned(), 2)),
+            "the first asker is the front and the depth names the backlog"
+        );
+        assert!(
+            !first.is_finished() && !second.is_finished(),
+            "neither delegation was denied — both wait their turn"
+        );
+        gate.resolve(shadow_core::tools::Approval::Allow);
+        assert_eq!(
+            first.await.expect("first joins"),
+            shadow_core::tools::Approval::Allow
+        );
+        assert_eq!(
+            gate.front().map(|(dialog, queued)| (dialog.text, queued)),
+            Some(("child-b".to_owned(), 1)),
+            "answering promotes the second ask with the backlog gone"
+        );
+        gate.resolve(shadow_core::tools::Approval::Deny);
+        assert_eq!(
+            second.await.expect("second joins"),
+            shadow_core::tools::Approval::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn test_key_decision_promotes_the_next_ask_into_the_pane() {
+        // Queue revision (2026-10-23) — the PROMOTION guard. Answering the
+        // front ask from the KEYBOARD must leave the pane showing the next
+        // queued ask in the SAME key-handling step. Without the sync inside
+        // `apply_approval_key` the pane would close while a delegation stayed
+        // parked with no UI — the operator would have to submit something
+        // before seeing it again (the pre-fix shape).
+        use shadow_core::tools::ApprovalGate as _;
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let first = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "child-a").await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("first park signal");
+        let second = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "child-b").await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("second park signal");
+        let mut model = shadow_tui::render::Model::new();
+        super::sync_approval_dialog(&gate, &mut model);
+        assert_eq!(
+            model.approval.as_ref().map(|dialog| dialog.text.as_str()),
+            Some("child-a")
+        );
+        assert_eq!(model.approval_queued, 2, "the pane names the backlog");
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
+        assert_eq!(
+            first.await.expect("first joins"),
+            shadow_core::tools::Approval::Allow
+        );
+        assert_eq!(
+            model.approval.as_ref().map(|dialog| dialog.text.as_str()),
+            Some("child-b"),
+            "the pane promoted to the next queued ask in the same step"
+        );
+        assert_eq!(model.approval_queued, 1, "the backlog shrank");
+        assert_eq!(
+            model.approval_selected, 0,
+            "the promoted ask starts on Yes, not on the previous row"
+        );
+        super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Deny);
+        assert_eq!(
+            second.await.expect("second joins"),
+            shadow_core::tools::Approval::Deny
+        );
+        assert!(
+            model.approval.is_none(),
+            "the pane closes once the queue is empty"
+        );
+        assert_eq!(model.approval_queued, 0);
     }
 
     #[tokio::test]
@@ -16018,36 +16402,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_approval_verdict_notice_first_line_digest() {
+    #[tokio::test]
+    async fn test_approval_verdict_notice_first_line_digest() {
         // Contract 177: the verdict notice carries the single-line command
         // digest — a 10-line heredoc lands as first line + elision count,
         // never the newline-stripped full text (the shadow6.png text wall).
-        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = super::DialogApprovalGate::new(notify_tx);
-        let mut model = shadow_tui::render::Model::new();
+        //
+        // Queue revision (2026-10-23): the notice is built from the RESOLVED
+        // payload, not from `model.approval`, so the test must park a real
+        // ask — that is also the invariant that keeps the notice describing
+        // the ask that was actually judged.
         let command = (0..10)
             .map(|i| format!("echo line-{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        model.approval = Some(shadow_tui::render::ApprovalDialog {
-            permission_kind: "shell".to_owned(),
-            tool: "bash".to_owned(),
-            text: command.clone(),
-        });
+        let (gate, mut model, parked) = park_ask_for_test("shell", "bash", &command).await;
         let context = std::sync::Arc::new(shadow_core::ToolContext::new(
             std::env::temp_dir(),
             std::env::temp_dir(),
         ));
         super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
-        let notices: Vec<String> = model
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
-                _ => None,
-            })
-            .collect();
+        let notices = notices_of(&model);
         let notice = notices
             .iter()
             .find(|m| m.contains("✔ approved: bash"))
@@ -16058,52 +16433,50 @@ mod tests {
             !notice.contains("echo line-5"),
             "later lines withheld: {notice}"
         );
+        assert_eq!(
+            parked.await.expect("the parked ask resolves"),
+            shadow_core::tools::Approval::Allow
+        );
     }
 
-    #[test]
-    fn test_decision_notice_inserted_immediately() {
+    #[tokio::test]
+    async fn test_decision_notice_inserted_immediately() {
         // Contract 169 revision: apply_approval_key leaves the decision on
         // the timeline as a notice IN THE SAME STEP (the structure holds the
         // approved tool + text; the codex-shape verdict line). Verified at
         // the model surface: an Allow decision on an open dialog pushes an
         // "approved:" notice without any event round-trip.
-        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = super::DialogApprovalGate::new(notify_tx);
-        let mut model = shadow_tui::render::Model::new();
-        model.approval = Some(shadow_tui::render::ApprovalDialog {
-            permission_kind: "shell".to_owned(),
-            tool: "bash".to_owned(),
-            text: "rm -rf /tmp/x".to_owned(),
-        });
+        let (gate, mut model, parked) = park_ask_for_test("shell", "bash", "rm -rf /tmp/x").await;
         let context = std::sync::Arc::new(shadow_core::ToolContext::new(
             std::env::temp_dir(),
             std::env::temp_dir(),
         ));
         apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
         assert!(model.approval.is_none(), "dialog closed with the decision");
-        let notices: Vec<String> = model
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
-                _ => None,
-            })
-            .collect();
+        let notices = notices_of(&model);
         assert!(
             notices
                 .iter()
                 .any(|m| m.contains("✔ approved: bash") && m.contains("rm -rf /tmp/x")),
             "the decision notice landed immediately: {notices:?}"
         );
+        assert_eq!(
+            parked.await.expect("the parked ask resolves"),
+            shadow_core::tools::Approval::Allow
+        );
     }
 
     #[test]
-    fn test_turn_completion_clears_stale_dialog() {
-        // Contract 169 revision (failure path): the completion arm's
-        // `model.approval = None` is the last-resort cleanup for a dialog
-        // still open when the turn settles (a dropped future's park). The
-        // arm site is structurally pinned: the completion arm must contain
-        // the clear.
+    fn test_turn_completion_settles_the_ask_boundary() {
+        // Contract 169 revision (failure path), queue revision 2026-10-23:
+        // when a turn settles, its ask boundary must be settled too — but the
+        // cleanup is now LIVENESS-based, not "clear the dialog": the arm
+        // prunes dead asks (`approval_gate.reset`) and resyncs the pane from
+        // the queue front (`sync_approval_dialog`). A blanket
+        // `model.approval = None` here would silently hide a detached child's
+        // live ask, which is exactly the D2 defect this replaced. The arm
+        // site is structurally pinned: it must contain both calls, and must
+        // NOT contain the bare dialog clear.
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
@@ -16113,8 +16486,17 @@ mod tests {
             .expect("the completion arm exists");
         let body = &arm[..arm.find("_ = shutdown_rx.changed()").expect("next arm")];
         assert!(
-            body.contains("model.approval = None"),
-            "the completion arm clears a stale dialog"
+            body.contains("approval_gate.reset(&mut *notify_rx)"),
+            "the completion arm prunes dead asks at the boundary"
+        );
+        assert!(
+            body.contains("sync_approval_dialog(approval_gate, model)"),
+            "the completion arm resyncs the pane from the queue front"
+        );
+        assert!(
+            !body.contains("model.approval = None"),
+            "the boundary must not blindly close the pane: a detached \
+             child's live ask outlives its parent turn"
         );
     }
 
@@ -16174,27 +16556,27 @@ mod tests {
             err.to_string().contains("denied by approval"),
             "the failure is the approval denial, not an execution error: {err}"
         );
-        // NB: the flag-poll settle path does NOT clear the gate slot — the
-        // abandoned park's sender stays until the NEXT park's slot.replace
-        // denies it (the defensive branch in approve()), or the next turn's
-        // reset() denies it. Assert the residue is exactly one stale park and
-        // that a fresh park still proceeds normally over it.
+        // Queue revision (2026-10-23): the flag-poll settle path leaves the
+        // abandoned park's receiver dropped, so the entry is DEAD and the
+        // queue prunes it — no residue survives to shadow the next asker
+        // (the old single slot kept it until the next park's replace denied
+        // it, which is a ghost this revision removes).
         assert!(
-            !gate.slot_is_empty(),
-            "the abandoned park's sender lingers in the slot (documented residue)"
+            gate.slot_is_empty(),
+            "the abandoned park is pruned as dead, not left as residue"
         );
         let mut fresh = {
             use shadow_core::tools::ApprovalGate as _;
             let gate = std::sync::Arc::clone(&gate);
             tokio::spawn(async move { gate.approve("shell", "bash", "fresh").await })
         };
-        // The fresh park replaces the stale slot; its own resolution requires
-        // a live answer (the stale Deny must NOT auto-answer it).
+        // A fresh park joins the (now empty) queue and waits for a real
+        // answer.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut fresh)
                 .await
                 .is_err(),
-            "the fresh park waits for a live answer over the residue"
+            "the fresh park waits for a live answer"
         );
         gate.resolve(shadow_core::tools::Approval::Deny);
         fresh.await.expect("fresh park resolves after live deny");

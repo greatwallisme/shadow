@@ -686,7 +686,13 @@ impl ServeDriver for ServeHarness {
                     gate.deny_pending();
                 }
                 if let Some(gate) = &question_gate {
-                    let _resolved = gate.resolve(shadow_protocol::QuestionOutcome::Declined);
+                    // Queue revision (2026-10-23): drain the whole queue —
+                    // one resolve would leave a second parked question
+                    // advertised to reconnecting clients forever.
+                    while gate
+                        .resolve(shadow_protocol::QuestionOutcome::Declined)
+                        .is_some()
+                    {}
                 }
                 // Drop the sender LAST so an exhausted stream implies the
                 // persistence settle above already happened (the reader's

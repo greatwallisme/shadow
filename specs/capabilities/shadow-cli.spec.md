@@ -3109,11 +3109,14 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
 场景: park 即弹（critical）
   标签: critical
   测试:
-    过滤: test_park_emits_opened_signal_with_dialog_data
+    过滤: test_park_signals_and_front_carries_dialog_data
     层级: 单元
   假设 ask 工具在回合内于 gate park
   当 park 临界区执行
-  那么 通知通道收到 Opened 且弹窗数据 (kind, tool, text) 与 approve 三参数一致
+  那么 通知通道收到队列变更信号，且队列首项携带 (kind, tool, text) 与
+    approve 三参数一致（2026-10-23 队列修订：信号只报「队列变了」不载荷；
+    渲染源改为队列首项——载荷随信号走则多个 ask 排队时会画出与实际裁决
+    对象不同的那个）
   并且 弹窗在下一帧渲染（不依赖 PermissionRequest 事件到达）
 
 场景: 决策即关（critical）
@@ -3280,13 +3283,91 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 该 ask park
   那么 approve_or_cancelled 轮询在 1 秒内结算 Deny
 
-场景: 回合完成兜底清弹窗（失败路径）
+场景: 回合完成时的 ask 边界收口（失败路径，2026-10-23 队列修订）
   测试:
-    过滤: test_turn_completion_clears_stale_dialog
+    过滤: test_turn_completion_settles_the_ask_boundary
+    层级: 守卫
+  假设 极端时序下弹窗在回合完成时仍开，或空闲态有后台子代理挂着 ask
+  当 run future 完成（回合边界）
+  那么 死掉的 ask 被剔除（approval_gate.reset 的 prune）且弹窗按队列首项重绘
+    （sync_approval_dialog）
+  并且 活着的后台 ask 跨回合存活——回合归属不是判死依据，活性才是
+    （旧语义「无条件 model.approval = None」被本修订废止：它会把仍在等你的
+    后台子代理静默藏起来，随后在下次输入时判 Deny）
+
+<!-- 来源: shadow-169-m4-approval-dialog-reliability -->
+### Rule: approval-ask-queue — ask 队列（2026-10-23 队列修订）
+
+单个 ask 时行为与 169 原地一致；本 Rule 只钉「不止一个 ask」的形状。
+
+场景: 并发子代理的两个 ask 都排队且依序可答（critical）
+  标签: critical
+  测试:
+    过滤: test_two_live_asks_queue_and_promote
     层级: 单元
-  假设 极端时序下弹窗在回合完成时仍开
-  当 run future 完成
-  那么 model.approval 被清（既有兜底保留）
+  假设 两个并发 task 子代理（task 声明 is_concurrency_safe，编排层并行
+    跑它们）各自 park 到同一个共享 DialogApprovalGate
+  当 两次 park 先后完成
+  那么 队列深度为 2、首项是第一个 ask、两个 await 都仍未完成（旧单槽语义
+    会用第二个 park 顶掉并 Deny 第一个，静默拒掉一次无人看见的委派）
+  当 裁决首项
+  那么 它拿到该裁决，第二项自动提升为首项，深度降为 1
+
+场景: 键盘裁决后弹窗同帧提升下一个（critical）
+  标签: critical
+  测试:
+    过滤: test_key_decision_promotes_the_next_ask_into_the_pane
+    层级: 单元
+  假设 队列有两项且弹窗显示首项
+  当 按 y 裁决
+  那么 首项收到 Allow、弹窗在同一步改为第二项、行高亮复位到 Yes、深度降为 1
+  当 再裁决第二项
+  那么 队列空、弹窗关闭、深度归 0
+
+场景: 空闲态的后台 ask 必须弹窗（critical）
+  标签: critical
+  测试:
+    过滤: test_idle_approval_wake_renders_the_front
+    层级: 单元
+  假设 后台（detached）子代理在无回合运行时 park —— D2 缺陷的原始场景
+  当 空闲循环收到队列变更唤醒
+  那么 弹窗渲染队列首项（工具/命令/深度），操作者可在空闲帧直接裁决
+  并且 裁决能到达子代理
+  说明 修复前该臂只做 model.approval = None，子代理静默挂到下次输入被判 Deny
+
+场景: 空闲态空队列关闭弹窗
+  测试:
+    过滤: test_idle_approval_wake_closes_on_an_empty_queue
+    层级: 单元
+  假设 弹窗残留但队列无活项
+  当 空闲唤醒
+  那么 弹窗关闭、深度归 0（弹窗由队列派生，不独立保存）
+
+场景: 回合边界不清活 ask（critical）
+  标签: critical
+  测试:
+    过滤: test_reset_keeps_a_live_detached_ask
+    层级: 单元
+  假设 后台子代理的 ask 仍活着，父回合先结束
+  当 新回合开始（reset）
+  那么 活 ask 仍在队列、仍在弹窗、其 await 未被 Deny
+  并且 reset 只剔除 receiver 已 drop 的死项
+
+场景: 死 ask 不挡后来者
+  测试:
+    过滤: test_dead_asker_does_not_block_the_queue
+    层级: 单元
+  假设 某个 park 的 receiver 被 drop（子代理被取消）
+  当 新的 ask park
+  那么 死项被剔除、新 ask 进入队列并正常等待，深度只计活项
+
+场景: 队列深度进入弹窗标题
+  测试:
+    过滤: test_pending_count_counts_only_live_askers
+    层级: 单元
+  假设 队列有 1 死项 + 2 活项
+  当 读取深度
+  那么 深度为 2（死项不计），弹窗标题在深度 >1 时显示 `1/N`
 
 <!-- 来源: shadow-171-m4-skills-model-visibility -->
 ### Rule: listing-inject — 清单注入与形态

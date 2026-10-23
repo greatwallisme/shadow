@@ -2310,12 +2310,19 @@ pub struct Model {
     /// Whether a Ctrl-C exit confirmation is pending.
     pub exit_pending: bool,
     /// The open approval dialog (contract 153, 169 revision): set by the
-    /// CLI loop from the gate's park signal, cleared by the loop the moment
-    /// a decision is delivered — the audit events never touch it.
+    /// CLI loop from the gate's queue FRONT, cleared by the loop the moment a
+    /// decision is delivered — the audit events never touch it.
     pub approval: Option<ApprovalDialog>,
     /// The highlighted option row of the open approval view (contract 169
     /// revision): CLI-owned state injected for rendering, `0` = Yes.
     pub approval_selected: usize,
+    /// How many asks are queued behind the open dialog, the displayed one
+    /// included (2026-10-23 queue revision). Display-only: `1` renders the
+    /// bare title, `>1` adds a `1/N` marker so the operator knows answering
+    /// will not end the queue and that the next ask promotes into this same
+    /// pane. It lives on the MODEL rather than on [`ApprovalDialog`] because
+    /// the queue changes between asks while the judged payload does not.
+    pub approval_queued: usize,
     /// The open completion menu (contract 142): candidates and selection are
     /// injected by the interactive loop — the model carries display state
     /// only, matching stays pure in [`crate::complete`].
@@ -3449,6 +3456,7 @@ impl Model {
             exit_pending: false,
             approval: None,
             approval_selected: 0,
+            approval_queued: 0,
             completion: None,
             mcp_panel: None,
             vault_panel: None,
@@ -6133,7 +6141,13 @@ impl Renderer {
             self.draw_subagent_view_overlay(frame, model, area);
         }
         if let Some(dialog) = &model.approval {
-            self.draw_approval_overlay(frame, dialog, model.approval_selected, card_zone);
+            self.draw_approval_overlay(
+                frame,
+                dialog,
+                model.approval_selected,
+                model.approval_queued,
+                card_zone,
+            );
         }
         if let Some(picker) = &model.resume_picker {
             self.draw_resume_picker_overlay(frame, picker, area);
@@ -7396,6 +7410,7 @@ impl Renderer {
         frame: &mut Frame,
         dialog: &ApprovalDialog,
         selected: usize,
+        queued: usize,
         card_zone: Rect,
     ) {
         // Capacity discipline (contract 169 2026-09-29b revision): the card
@@ -7407,7 +7422,17 @@ impl Renderer {
         // its head and names its clipped tail in an explicit marker.
         const META_ROWS: usize = 2;
         const DECISION_ROWS: usize = 4;
-        let title = format!(" {} ({}) ", dialog.tool, dialog.permission_kind);
+        // Queue revision (2026-10-23): when more than one ask is queued the
+        // title names the depth, so the operator knows the queue continues
+        // past this pane. A single ask keeps the original bare title.
+        let title = if queued > 1 {
+            format!(
+                " {} ({}) · 1/{} ",
+                dialog.tool, dialog.permission_kind, queued
+            )
+        } else {
+            format!(" {} ({}) ", dialog.tool, dialog.permission_kind)
+        };
         // The command text is pre-split into display rows HERE (single wrap
         // source: the same [`wrap_cells_prefix`] the input line uses, contract
         // 152) for two reasons the renderer cannot do for us: ratatui drops

@@ -1,11 +1,17 @@
 //! The serve-hosted parked approval gate (contract 231): the transport
 //! operator decides an ask through WS frames instead of an in-process
 //! dialog, so the gate parks on a slot the session loop resolves — the
-//! same [`super::park::ParkSlot`] discipline `DialogApprovalGate` (the
+//! same [`super::park::ParkSlot`] FIFO discipline `DialogApprovalGate` (the
 //! TUI) and [`super::ParkQuestionGate`] compose, with one hard difference:
 //! every fallback arm resolves `Deny` (the contract-153 red line — a
 //! cancelled turn, a stale ask or a vanished resolver must never silently
 //! allow).
+//!
+//! Queue revision (2026-10-23): concurrent delegations can ask at the same
+//! instant (the `task` tool runs children in parallel and every child
+//! inherits the parent's gate), so asks queue FIFO instead of displacing one
+//! another. The front is the ask advertised to the client; resolving it
+//! promotes the next.
 
 use futures::future::BoxFuture;
 
@@ -27,8 +33,8 @@ pub struct ParkedApproval {
 
 /// The serve face's approval gate (contract 231): parks the ask and waits
 /// for the session loop's resolve. The parked id is empty on purpose — the
-/// approval face routes by the open ask (the single-flight invariant means
-/// at most one), never by id (the same shape the TUI gate parks with).
+/// approval face routes by the queue FRONT (the ask on screen), never by id
+/// (the same shape the TUI gate parks with).
 pub struct ParkApprovalGate {
     slot: super::park::ParkSlot<ParkedApproval, Approval>,
 }
@@ -57,26 +63,38 @@ impl ParkApprovalGate {
         }
     }
 
-    /// Resolves whatever is parked with the operator's decision. Returns
-    /// the resolved ask's payload, or `None` when nothing is parked — the
+    /// Resolves the FRONT ask with the operator's decision. Returns the
+    /// resolved ask's payload, or `None` when nothing live is parked — the
     /// caller (the session loop) turns that into the approval error frame
-    /// instead of disturbing a concurrent ask.
+    /// instead of disturbing a concurrent ask. The next ask, if any, becomes
+    /// the front and is advertised by the next session-state frame.
     pub fn resolve(&self, decision: Approval) -> Option<ParkedApproval> {
         self.slot.resolve(decision)
     }
 
     /// The fallback arm (contract 231): a cancelled turn or a dead last
-    /// connection resolves the pending ask as [`Approval::Deny`] — never a
-    /// silent allow, never a wedge. No-op when nothing is parked.
+    /// connection resolves EVERY pending ask as [`Approval::Deny`] — never a
+    /// silent allow, never a wedge. Queue revision (2026-10-23): this used to
+    /// resolve one ask; with a queue, leaving the rest parked would strand a
+    /// delegation on a turn that is already gone, so the whole queue is
+    /// drained. No-op when nothing is parked.
     pub fn deny_pending(&self) {
-        let _resolved = self.slot.resolve(Approval::Deny);
+        while self.slot.resolve(Approval::Deny).is_some() {}
     }
 
-    /// The session-state snapshot face: the parked ask, if any, WITHOUT
+    /// The session-state snapshot face: the front ask, if any, WITHOUT
     /// resolving it (the reconnect re-render reads this).
     #[must_use]
     pub fn pending(&self) -> Option<ParkedApproval> {
         self.slot.pending().map(|(_id, ask)| ask)
+    }
+
+    /// How many live asks are queued (the front included). The session-state
+    /// frame surfaces this so a client knows answering will not end the
+    /// queue.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.slot.pending_count()
     }
 }
 
@@ -88,9 +106,10 @@ impl ApprovalGate for ParkApprovalGate {
         text: &'a str,
     ) -> BoxFuture<'a, Approval> {
         Box::pin(async move {
-            // ParkSlot owns the stale-replace and dropped-resolver
-            // discipline, declining with `Deny` on both (the 153 red line:
-            // a dead ask never allows).
+            // ParkSlot owns the queue and liveness discipline: the ask joins
+            // the BACK of the queue and keeps its place until resolved or
+            // until its receiver is dropped (which resolves `Deny` — the 153
+            // red line: a dead ask never allows).
             let rx = self.slot.park(
                 "",
                 ParkedApproval {
@@ -98,7 +117,6 @@ impl ApprovalGate for ParkApprovalGate {
                     tool: tool.to_owned(),
                     text: text.to_owned(),
                 },
-                Approval::Deny,
             );
             rx.await.unwrap_or(Approval::Deny)
         })
@@ -159,25 +177,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_park_approval_gate_stale_replace_denies() {
-        // A second park declines the stale occupant with Deny (the
-        // ParkSlot discipline composed with the gate's decline value) and
-        // proceeds; the operator's resolve answers the live ask.
+    async fn test_park_approval_gate_concurrent_asks_queue_and_both_resolve() {
+        // Queue revision (2026-10-23): two live asks — the shape two
+        // concurrent `task` children produce, since every child inherits the
+        // parent's gate — must BOTH be answered. The old single-slot shape
+        // denied the first one silently, which is the defect this replaces.
         let gate = Arc::new(ParkApprovalGate::new());
-        let stale = park(&gate);
+        let first = park(&gate);
         settle_parked().await;
-        let live = park(&gate);
+        let second = park(&gate);
+        settle_parked().await;
+        assert_eq!(gate.pending_count(), 2, "both asks are queued");
         assert_eq!(
-            stale.await.expect("the stale park task joins"),
-            Approval::Deny,
-            "the stale ask denies"
+            gate.pending().map(|ask| ask.text),
+            Some(ASK_TEXT.to_owned()),
+            "the front ask is what the operator is shown"
         );
-        settle_parked().await;
-        gate.resolve(Approval::Allow);
+        assert!(
+            !first.is_finished() && !second.is_finished(),
+            "neither ask was displaced or refused"
+        );
+        assert!(gate.resolve(Approval::Allow).is_some());
         assert_eq!(
-            live.await.expect("the live park task joins"),
+            first.await.expect("the first park task joins"),
             Approval::Allow
         );
+        assert_eq!(
+            gate.pending_count(),
+            1,
+            "answering the front promotes the next ask"
+        );
+        assert!(gate.resolve(Approval::Allow).is_some());
+        assert_eq!(
+            second.await.expect("the second park task joins"),
+            Approval::Allow,
+            "the second ask gets its own decision — it inherits nothing"
+        );
+        assert_eq!(gate.pending(), None);
+    }
+
+    #[tokio::test]
+    async fn test_deny_pending_drains_the_whole_queue() {
+        // The fallback arm must not leave a queued ask stranded on a turn
+        // that is already gone: every pending ask denies, none is allowed.
+        let gate = Arc::new(ParkApprovalGate::new());
+        let first = park(&gate);
+        settle_parked().await;
+        let second = park(&gate);
+        settle_parked().await;
+        assert_eq!(gate.pending_count(), 2);
+        gate.deny_pending();
+        assert_eq!(first.await.expect("joins"), Approval::Deny);
+        assert_eq!(second.await.expect("joins"), Approval::Deny);
+        assert_eq!(gate.pending(), None, "the queue is fully drained");
+    }
+
+    #[tokio::test]
+    async fn test_dead_asker_does_not_block_the_queue() {
+        // A dropped receiver (a cancelled delegation) leaves no obstacle: its
+        // entry is pruned and the next asker is served from the front.
+        let gate = Arc::new(ParkApprovalGate::new());
+        let dead = park(&gate);
+        settle_parked().await;
+        dead.abort();
+        let _dead_joined = dead.await;
+        let live = park(&gate);
+        settle_parked().await;
+        assert_eq!(gate.pending_count(), 1, "only the live ask counts");
+        assert!(gate.resolve(Approval::Allow).is_some());
+        assert_eq!(live.await.expect("joins"), Approval::Allow);
     }
 
     #[test]
