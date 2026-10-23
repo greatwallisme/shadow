@@ -30,7 +30,7 @@
   负责解析与 resolved 列表携带；**任何工具准入都不得读它**。217 曾把激活期白名单接线到
   `shadow-core/src/tools/orchestrator.rs` 单点过滤，已因「执行期收窄而可见面不收窄、
   无解除路径、空白名单=放开全部、单槽覆盖」四条实测缺陷整体撤除，见
-  `specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`。子代理工具面
+  `.agent-spec/archive/specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`。子代理工具面
   （`SubagentSpec.allowed_tools`/`disallowed_tools`，018）是独立机制，**仍然强制**。
 
 ## 边界

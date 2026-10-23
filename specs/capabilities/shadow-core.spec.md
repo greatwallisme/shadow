@@ -7979,7 +7979,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
 
 `allowed-tools` 执行期白名单（217）已整体撤除。本节保留为**历史指针**：它描述的
 「调用被拒」语义**不再存在**，对应测试与实现均随 `skill_tool_denied` 事件变体一起
-删除（见 `specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`）。
+删除（见 `.agent-spec/archive/specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`）。
 现行为是：`allowed-tools` 仍解析、仍进入 `skill_activated` 事件与时间线 notice
 （运营者可见），但**任何工具准入都不得读取它**。
 

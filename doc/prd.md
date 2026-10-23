@@ -674,7 +674,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **清单**（2026-09-21 修订，171 定案 pi 形）：`<available_skills>` 清单作为静态 system prompt 快照层，行形态 `- {name}: {description} (when to use: …; version: …; load: {SKILL.md 路径})` 缺席段省略——模型拿到可解析的读入路径；启动装配发现一次，会话中期磁盘变更下会话生效。
 - **调用**：`/skill-name` 显式 + 清单 description 供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
 - **条件 skill**：`paths`（gitignore 式子集：裸前缀 + `**` 递归跨分量 glob，单 `*` 锁单目录分量；前导 `/` 按根相对归一、平台分隔符归一；点路径不作证据盲区、`.git` 元数据剪枝、gitignore 忽略文件不作证据；无效 glob 拒绝于解析；不支持 `!` 否定与大小写折叠）使 skill 成为条件式——受信项目装配时一次走树，文件匹配才激活（2026-09-21 接线；同名解析在激活过滤之后：未激活的条件影子不锁全局同名 skill）。
-- **allowed-tools**：**仅解析、声明性**（contract 234，2026-10-23 定夺撤回执行期强制）。历史：017 定为咨询性文本 → 217 建成激活边界并在 core 编排单点过滤 → 234 整体撤除。撤除依据为四条实测缺陷：①执行期收窄而发给模型的 tool schema/系统提示不收窄，模型被告知去用后被拒；②无解除路径（`clear` 零生产调用方、无 `/skill off`），一次激活收窄整个会话；③空白名单=`allows()` 视为不收窄，读一个 advisory skill 即可静默解除另一 skill 的约束；④单槽覆盖使约束随阅读顺序漂移，而多 skill 的并集/交集语义 217 明确延后未定义。移除后无待合并的白名单，故**多 skill 可同时激活**（记为名字集合，无准入效果）。子代理工具面（`SubagentSpec.allowed_tools`/`disallowed_tools`，018）是构建期注册表过滤，属独立机制，**仍然强制**。详见 `specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`。
+- **allowed-tools**：**仅解析、声明性**（contract 234，2026-10-23 定夺撤回执行期强制）。历史：017 定为咨询性文本 → 217 建成激活边界并在 core 编排单点过滤 → 234 整体撤除。撤除依据为四条实测缺陷：①执行期收窄而发给模型的 tool schema/系统提示不收窄，模型被告知去用后被拒；②无解除路径（`clear` 零生产调用方、无 `/skill off`），一次激活收窄整个会话；③空白名单=`allows()` 视为不收窄，读一个 advisory skill 即可静默解除另一 skill 的约束；④单槽覆盖使约束随阅读顺序漂移，而多 skill 的并集/交集语义 217 明确延后未定义。移除后无待合并的白名单，故**多 skill 可同时激活**（记为名字集合，无准入效果）。子代理工具面（`SubagentSpec.allowed_tools`/`disallowed_tools`，018）是构建期注册表过滤，属独立机制，**仍然强制**。详见 `.agent-spec/archive/specs/shadow-234-retire-skill-allowed-tools-enforcement.spec.md`。
 - 附带脚本可为 Lua（与 8.1/8.2 贯通）。
 
 ### 8.4 Agents（子代理 / 角色定义）

@@ -19,8 +19,9 @@ cargo test -p shadow-core test_name          # 单个测试（lib 内联与集�
 cargo clippy --workspace --all-targets        # 零警告是硬性标准（pedantic/cargo/restriction 组）
 cargo fmt                                     # 提交前必跑
 cargo test -p shadow-cli --test cli_contract  # 改 CLI 表面后必跑（冻结表面回归）
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md        # project.spec.md 无场景，排除属正常
-agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md
+agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 活合约；project.spec.md 无场景，排除属正常
+agent-spec lifecycle --code . specs/capabilities/<crate>.spec.md
+# 归档的 task 合约（.agent-spec/archive/specs/）如需复核，显式给路径即可——它们不在活集内
 ```
 
 - 信任门陷阱：`SHADOW_TRUST_PROJECT` 会被 spawn 的子进程继承，trust 语义集成测试（默认未受信）必须显式 `env_remove`，否则产生机器相关假失败
@@ -42,7 +43,13 @@ agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md
 
 ## 合约工作流（先文档后代码）
 
-- 每个功能对应 `specs/shadow-NNN-*.spec.md` 合约；**动合约代码前先读其 `边界` 区，「禁止做」是绝对规则**
+- **活合约只有两种落点**，新建合约必须择一，不得在 `specs/` 顶层造 `shadow-NNN-*.spec.md`：
+  - `specs/capabilities/<crate>.spec.md` —— **新增场景/Rule 的落点**（M2 起，场景按能力归组）
+  - `.agent-spec/archive/specs/shadow-NNN-*.spec.md` —— **task 合约的最终归宿**（M3 起 232 份已归档）
+  临时工作的新建 task 合约先写进 `specs/shadow-NNN-*.spec.md` 再随 `done` 标签 `git mv` 归档**是被
+  M3 废止的旧形态**（2026-10-08 `246e4c8`）；守卫面（`invariant_guards` / `add_dir` / `subagent/tests`）
+  用 `["specs", ".agent-spec/archive/specs"]` 双位兜底，所以历史位置仍可读，但不作新落点。
+- **动合约代码前先读其 `边界` 区，「禁止做」是绝对规则**
 - 改动合约代码后必须重跑 `agent-spec lifecycle --code . specs/<对应 spec>` 验证再提交（跨 crate 合约必须 `--code .`，单 crate 射程会漏测）
 - CLI 改 flags/子命令语义 → 同步 `shadow-contract/src/cli.rs` 冻结快照；provider 上游 API 变更 → 同步 `shadow-contract/src/upstream.rs` 基线
 - 需求追溯：`knowledge/requirements/req-*.md`（KLL/EARS），`agent-spec trace <req-id>` 可查链路
