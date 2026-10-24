@@ -93,6 +93,38 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 经 `shadow.fs` 写文件再读回
   那么 内容一致且清理临时目录
 
+场景: shadow.fs.stat 报出元数据（2026-10-24 新增）
+  测试:
+    过滤: test_fs_stat_reports_mtime_and_size
+    层级: 单元
+  假设 访问根内有 5 字节文件
+  当 调用 `shadow.fs.stat`
+  那么 返回 `kind=file`、`size=5`、`mtime` 为 epoch 秒（含小数）、`mtime_ns` 为亚秒部分
+
+场景: shadow.fs.stat 识别目录
+  测试:
+    过滤: test_fs_stat_reports_dir_kind
+    层级: 单元
+  假设 访问根内有子目录
+  当 调用 `shadow.fs.stat`
+  那么 `kind=dir`
+
+场景: shadow.fs.stat 与读面同边界（无存在性 oracle）
+  测试:
+    过滤: test_fs_stat_rejects_out_of_root_paths
+    层级: 单元
+  假设 目标为 `..` 穿越路径或根内不存在的名字
+  当 调用 `shadow.fs.stat`
+  那么 前者返回含 `escapes the sandbox root` 的错误、后者返回 not-found 错误，
+    都不是 nil
+
+场景: shadow.hashing.sha256 命中标准向量
+  测试:
+    过滤: test_hashing_sha256_matches_known_vector
+    层级: 单元
+  当 对字符串 `abc` 调用 `shadow.hashing.sha256`
+  那么 结果为 `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`
+
 场景: shadow.http 无头调用形态（评审清偿）
   测试:
     过滤: test_http_headers_absent_accepted
@@ -819,3 +851,277 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   假设 Lua 函数抛错
   当 适配器调用
   Then 结果为失败且消息含错误事实（输出：失败消息）
+
+场景: 字符串返回的 lua hook 具备注入面资格
+  测试:
+    过滤: test_lua_hook_string_return_is_a_prompt_face_injector
+    层级: 单元
+  假设 脚本 `register_hook("user_prompt_submit", …)` 且返回字符串
+  当 装载该模块并从 binding 构建 spec 与适配器
+  Then spec 的 command kind 为 `lua`（注入门的匹配标签）且适配器调用得
+    退出码 0 + 该文本作 stdout（输出：kind 标签、退出码与 stdout）
+
+场景: 决策表返回的 lua hook 不具注入面资格
+  测试:
+    过滤: test_lua_hook_block_table_is_not_a_prompt_face_injector
+    层级: 单元
+  假设 Lua 函数返回 `decision = "block"` 的表
+  当 适配器调用
+  Then 退出码非 0（注入门只认 exit 0 的 run，故不注入）（输出：退出码）
+
+<!-- 来源: REQ-SHADOW-043-LUA（planning 示例插件：CC planning-with-files 的 lua 移植，2026-10-24） -->
+### Rule: planning-example — planning 插件的注入与计划维护
+
+场景: 插件装载面齐全
+  测试:
+    过滤: test_planning_plugin_loads_clean
+    层级: 集成
+  假设 把 `examples/planning/` 装进 lua 根并带一个项目根
+  当 loader 装载该目录
+  Then 零诊断，且注册出 `user_prompt_submit` / `post_tool_use` / `stop` 三条 hook
+    与 `plan` 命令（输出：hook 事件集与命令名）
+
+场景: 回合起始注入计划视图
+  测试:
+    过滤: test_planning_injects_plan_on_prompt_face
+    层级: 集成
+  假设 项目有 `.planning/<日期-slug>/task_plan.md` 且 `.active_plan` 指向它
+  当 `user_prompt_submit` 触发
+  Then 输出含定界包裹的计划视图（Goal / Next Step / Current Phase / 阶段计数 /
+    首个 in_progress 阶段），且不整段转储原文（输出：注入正文）
+
+场景: 视图未变则不重复注入（缓存纪律）
+  测试:
+    过滤: test_planning_view_suppression_skips_unchanged_plan
+    层级: 集成
+  假设 连续两次触发 `user_prompt_submit` 且计划文件未变
+  当 第二次触发
+  Then 输出为空（不注入），保持 provider 前缀稳定（输出：注入正文字节）
+
+场景: 计划变更后重新注入
+  测试:
+    过滤: test_planning_changed_plan_reinjects
+    层级: 集成
+  假设 首次注入后把一个阶段状态改为 complete
+  当 `user_prompt_submit` 再次触发
+  Then 重新注入且携带更新后的阶段计数（输出：注入正文）
+
+场景: .active_plan 指针优先于字典序最新
+  测试:
+    过滤: test_planning_active_plan_pointer_wins
+    层级: 集成
+  假设 存在两个计划目录，且 `.active_plan` 指向字典序较小的那个
+  当 解析执行
+  Then 选中指针指向的计划而非字典序最新（输出：selected_by 与目录名）
+
+场景: 无指针时选中字典序最新计划
+  测试:
+    过滤: test_planning_newest_plan_by_name_when_no_pointer
+    层级: 集成
+  假设 存在两个日期命名的计划目录且无 `.active_plan`
+  当 解析执行
+  Then 选中字典序最大的那个（日期序等价 mtime 序）（输出：selected_by 与目录名）
+
+场景: 无计划时零注入
+  测试:
+    过滤: test_planning_no_plan_injects_nothing
+    层级: 集成
+  假设 项目无计划文件
+  当 `user_prompt_submit` 触发
+  Then 输出为空，绝不伪造计划视图（输出：注入正文）
+
+场景: 项目根旧式布局仍可读
+  测试:
+    过滤: test_planning_legacy_root_plan_is_read
+    层级: 集成
+  假设 项目根直接有 `task_plan.md`（无 `.planning/`）
+  当 `user_prompt_submit` 触发
+  Then 以 `scope=root` / `selected_by=legacy_root` 注入（输出：注入头字段）
+
+场景: progress 时间戳归一
+  测试:
+    过滤: test_planning_progress_timestamps_are_normalized
+    层级: 集成
+  假设 `progress.md` 含带毫秒与时区偏移的 ISO 时间戳
+  当 注入体组装
+  Then 时间戳折叠为固定占位，实时时钟值不进入注入字节（输出：注入正文）
+
+场景: 非 gated 模式 stop 面静默
+  测试:
+    过滤: test_planning_stop_gate_silent_without_gate_mode
+    层级: 集成
+  假设 计划无 `.mode` 文件
+  当 `stop` 触发
+  Then 输出为空（不阻断也不公告）（输出：stdout）
+
+场景: gated 模式阻断未完成计划
+  测试:
+    过滤: test_planning_stop_gate_blocks_incomplete_gated_plan
+    层级: 集成
+  假设 `.mode` 含 `gate` 且存在 in_progress 阶段
+  当 `stop` 触发
+  Then 输出 block 决策，reason 只带阶段名不带计划正文（输出：决策 JSON）
+
+场景: gated 模式放行已完成计划
+  测试:
+    过滤: test_planning_stop_gate_allows_complete_plan
+    层级: 集成
+  假设 `.mode` 含 `gate` 且全部阶段 complete
+  当 `stop` 触发
+  Then 输出为空（允许停止）（输出：stdout）
+
+场景: 停滞时放行避免钉死回合
+  测试:
+    过滤: test_planning_stop_gate_stall_detection_allows_stop
+    层级: 集成
+  假设 gated 计划已阻断一次且期间零进展
+  当 `stop` 再次触发
+  Then 输出改为停滞通知（不再阻断）（输出：决策 JSON 的 reason）
+
+场景: 写计划文件才提醒
+  测试:
+    过滤: test_planning_post_tool_nudge_only_for_plan_files
+    层级: 集成
+  假设 `post_tool_use` 分别收到非计划文件写与 `progress.md` 写
+  当 两个事件派发
+  Then 前者零输出、后者出同步提醒（输出：stdout）
+
+场景: 并行写守卫报告进度倒退
+  测试:
+    过滤: test_planning_regression_guard_reports_lost_progress
+    层级: 集成
+  假设 计划曾有 2 个完成阶段，随后被改写为 1 个
+  当 `user_prompt_submit` 再次触发
+  Then 输出含 PLAN REGRESSED 且声明 advisory 不阻断（输出：注入正文）
+
+场景: /plan 命令不受视图抑制
+  测试:
+    过滤: test_planning_plan_command_expands_without_suppression
+    层级: 集成
+  假设 计划已注入过一次
+  当 操作员两次执行 `/plan`
+  Then 两次都返回计划视图并点出计划目录（操作员显式请求不被抑制）
+    （输出：命令返回文本）
+
+场景: /plan 无计划时解释空状态
+  测试:
+    过滤: test_planning_plan_command_without_plan_explains
+    层级: 集成
+  假设 项目无计划
+  当 执行 `/plan`
+  Then 返回"未找到计划"并指路，而非空输出（输出：命令返回文本）
+
+场景: plan_update 工具注册
+  测试:
+    过滤: test_planning_registers_plan_update_tool
+    层级: 集成
+  当 loader 装载插件目录
+  Then registry 含 `plan_update`（输出：注册名集合）
+
+场景: plan_update 保留列表标记（回归）
+  测试:
+    过滤: test_planning_plan_update_preserves_list_marker
+    层级: 集成
+  假设 `task_plan.md` 的阶段状态行形如 `- **Status:** pending`
+  当 `plan_update` 改该阶段状态
+  Then 只替换状态字面量、行首 `- ` 保留，且其余字节原样（输出：改后文件内容）
+
+场景: plan_update 替换 Next Step 段
+  测试:
+    过滤: test_planning_plan_update_replaces_next_step
+    层级: 集成
+  假设 计划已有 `## Next Step` 段
+  当 `plan_update` 传 `next_step`
+  Then 该段正文被替换、后续小节原样存续（输出：改后文件内容）
+
+<!-- 来源: REQ-SHADOW-043-LUA（planning 插件会话补课：CC session-catchup.py 的 lua 移植，2026-10-24） -->
+### Rule: planning-session-catchup — 跨会话补课的隐私分级
+
+场景: 默认模式零读取
+  测试:
+    过滤: test_catchup_no_history_mode_reads_nothing
+    层级: 集成
+  假设 项目存在会话库
+  当 不带参数执行 `/session-catchup`
+  那么 输出声明未读取任何内容且不产出补课报文（输出：命令返回文本）
+
+场景: metadata 只出计数不出正文
+  测试:
+    过滤: test_catchup_metadata_discloses_counts_only
+    层级: 集成
+  假设 会话库含带敏感正文的历史会话
+  当 以 `metadata` 执行
+  那么 输出含 `Unsynced entries:` 与排除声明，且正文串不出现（输出：返回文本）
+
+场景: replay 逐条定界且隐藏会话 id
+  测试:
+    过滤: test_catchup_replay_frames_each_message_and_hides_ids
+    层级: 集成
+  假设 三个会话：当前（最新）、中间、含锚点的最旧
+  当 以 `replay` 执行
+  那么 每条消息各带一个 nonce 定界块、锚点前内容不回放、中间会话内容被回放、
+    当前会话被排除、原始 session id 不出现在输出中而仅呈 `session-<hex>` 标签、
+    结尾含四步 RECOMMENDED（输出：返回文本）
+
+场景: 单会话拒绝补课
+  测试:
+    过滤: test_catchup_needs_two_sessions
+    层级: 集成
+  假设 会话库只有一个会话
+  当 以 `metadata` 执行
+  那么 输出说明没有更旧的会话可补（输出：返回文本）
+
+场景: 归属不明的转录被隔离并点名
+  测试:
+    过滤: test_catchup_quarantines_foreign_session_identity
+    层级: 集成
+  假设 一个会话文件的 header session_id 与文件名不一致
+  当 以 `metadata` 执行
+  那么 输出点名 quarantined 转录数（输出：返回文本）
+
+场景: 无锚点时说明补救方式
+  测试:
+    过滤: test_catchup_no_anchor_is_explained
+    层级: 集成
+  假设 多个历史会话但都没有写计划文件
+  当 以 `metadata` 执行
+  那么 输出说明无锚点并指出用 plan_update 建锚（输出：返回文本）
+
+场景: 未知模式被拒
+  测试:
+    过滤: test_catchup_rejects_unknown_mode
+    层级: 集成
+  当 以未定义的模式执行
+  那么 输出含 `unknown session-catchup option`（输出：返回文本）
+
+场景: 计划文件名必须精确匹配
+  测试:
+    过滤: test_catchup_planning_basename_must_be_exact
+    层级: 集成
+  假设 有会话写了 `notes/draft_task_plan.md`（伪名）
+  当 以 `metadata` 执行
+  那么 该写入不作锚点（输出：返回文本）
+
+场景: 计划目录按真实 mtime 取最新
+  测试:
+    过滤: test_planning_newest_uses_real_mtime_not_lexicographic
+    层级: 集成
+  假设 两个计划目录，日期名较小的那个最近被写入
+  当 解析执行
+  那么 选中最近写入的那个而非字典序更大者（输出：注入头的 dir）
+
+场景: progress.md 的 mtime 计入计划活跃度
+  测试:
+    过滤: test_planning_progress_mtime_counts_as_recent_activity
+    层级: 集成
+  假设 一个计划只有 progress.md 最近被写
+  当 解析执行
+  那么 该计划被选中（输出：注入头的 dir）
+
+场景: 视图抑制按会话隔离
+  测试:
+    过滤: test_planning_view_suppression_is_per_session
+    层级: 集成
+  假设 同一项目的两个会话订阅同一份计划
+  当 会话 A 已注入过、会话 B 首次触发
+  那么 A 被抑制而 B 仍获得自己的注入（输出：两次注入正文）

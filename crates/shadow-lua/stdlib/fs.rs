@@ -146,7 +146,60 @@ pub(super) fn install(
             Ok(names)
         })?,
     )?;
+    // Metadata probe (2026-10-24, the planning plugin's mtime need).
+    let stat_roots = Arc::clone(roots);
+    fs.set(
+        "stat",
+        lua.create_function(move |lua, path: String| {
+            stat_entry(lua, &stat_roots, &path, sandbox_timeout)
+        })?,
+    )?;
     Ok(fs)
+}
+
+/// The `shadow.fs.stat` body: one metadata probe under the read-root order.
+///
+/// A target outside every root is the same not-found error the read face
+/// produces — never an existence oracle. `mtime` is epoch SECONDS (fractional),
+/// the unit every caller compares against; `mtime_ns` carries the nanosecond
+/// part so two writes inside one second can still be ordered.
+fn stat_entry(
+    lua: &Lua,
+    roots: &[PathBuf],
+    path: &str,
+    sandbox_timeout: Duration,
+) -> Result<Table, mlua::Error> {
+    let target = resolve_read(roots, path)?;
+    let deadline = Deadline::new(sandbox_timeout);
+    deadline.check()?;
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
+    let file_type = meta.file_type();
+    let kind = if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_file() {
+        "file"
+    } else {
+        "other"
+    };
+    let epoch = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let table = lua.create_table()?;
+    table.set("kind", kind)?;
+    table.set("size", meta.len())?;
+    table.set(
+        "mtime",
+        epoch.as_ref().map_or(0.0, std::time::Duration::as_secs_f64),
+    )?;
+    table.set(
+        "mtime_ns",
+        epoch.as_ref().map_or(0, std::time::Duration::subsec_nanos),
+    )?;
+    Ok(table)
 }
 
 /// Resolves a script-supplied path against the ordered root sequence,

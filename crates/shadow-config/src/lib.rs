@@ -3401,6 +3401,14 @@ fn hooks_reachable_event_names() -> String {
 /// expanded turn prompt (contract 184 F6). Every other event's prompt form
 /// has no consumer — its stdout would be read and discarded, so declaring it
 /// there is a classified startup error rather than a silent no-op.
+///
+/// Scope note (REQ-SHADOW-043-LUA revision, 2026-10-24): this constant
+/// constrains the CONFIGURED `prompt` form only. The prompt face also admits
+/// a host-injected `lua` hook as an injector kind (shadow-core's dispatch
+/// gate matches `"prompt" | "lua"`), but a Lua hook never travels through
+/// `[hooks.<event>]` — it is registered from a script at load time — so no
+/// configuration path can declare one here and no check below needs to know
+/// about them.
 const HOOKS_PROMPT_FORM_EVENT: &str = "user_prompt_submit";
 
 /// Resolves one `[hooks.<event>]` section.

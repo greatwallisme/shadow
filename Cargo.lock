@@ -3817,6 +3817,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "shadow-core",
  "shadow-hooks",
  "shadow-protocol",

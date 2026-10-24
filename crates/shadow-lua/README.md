@@ -100,6 +100,21 @@ snake_case 名（如 `post_tool_use`），处理函数收一参
 （block 公告）投递——`post_tool_use` 的 block+reason 由 runner 解析为
 `HookDecision::Feedback`，反馈文本附加进模型可见的工具结果（contract 229）。
 
+**`user_prompt_submit` 是注入面（REQ-SHADOW-043-LUA 2026-10-24 修订）**：与该事件上
+的 `prompt` 形配置 hook 一样，`lua` hook 的 stdout 会经受信清洗后以 system-reminder
+包裹、追加在提交原文之后进入回合上下文（原文不被替换），落 `HookContextInjected`
+事件。三条作者规约：
+
+- **注入面返回字符串**。返回 table 会被序列化成 JSON 当正文注入（`continue` 表也是
+  如此）；想表达 block 请回 `{ decision = "block", reason = … }`——该形状投影
+  exit 2，而注入面没有 block 杠杆，run 归类为失败、**不注入**。所以"想拦"与
+  "想注入"在这个事件上是互斥的两种返回。
+- **每回合只有一条注入**。同一事件上的多个注入者按注册顺序取首个非空 stdout，其余
+  静默丢弃——这与 184 F6 的单槽语义一致，不要指望多个 hook 的输出拼接。
+- 注入正文每回合都可能变化，但它位于回合尾部（append 面），不影响稳定前缀；把时间戳
+  之类每次必变的字节写进注入体仍会推高后续回合的 miss，建议注入前做归一或按状态
+  指纹去重。
+
 ### 示例插件：code-quality
 
 [`examples/code-quality/`](examples/code-quality/) 是 CC `code-quality.sh`
@@ -126,13 +141,55 @@ Global 级免的只有项目信任门——不需要 `SHADOW_TRUST_PROJECT=1`。
 规则行为由 `crates/shadow-lua/src/tests.rs` 的 `test_code_quality_*` 钉住
 （与 CC 原脚本八夹具对照同判）。
 
+### 示例插件：planning
+
+[`examples/planning/`](examples/planning/) 是 CC/Codex 等宿主共用的
+`planning-with-files` 插件的 shadow lua 移植（2026-10-24）：持久化 markdown 计划
+（`task_plan.md` / `findings.md` / `progress.md`）作为"磁盘上的工作记忆"。
+
+注册面与对应 CC 机制：
+
+| 面 | 对应 CC | 行为 |
+| --- | --- | --- |
+| `user_prompt_submit` hook | UserPromptSubmit 注入 | 回合起始注入计划视图 |
+| `post_tool_use` hook | PostToolUse 提醒 | 计划文件写后同步提醒 + 并行写守卫 |
+| `stop` hook | Stop 完成门 | **仅 `.mode` 含 `gate` 时**阻断 |
+| `/plan` 命令 | `/plan` | 操作员显式拉取，不受视图抑制 |
+| `plan_update` 工具 | 模型编辑 task_plan.md | 语义化改阶段状态 / Next Step，原地逐行替换 |
+| `/session-catchup` 命令 | `session-catchup.py` | 跨会话补课：no-history / metadata / replay |
+
+**格式与 CC 逐字节兼容**：`### Phase` 标题、`**Status:** complete` 字面量、
+`- [ ]` 勾选框沿用 CC 拼写。`.planning/` 已 gitignore，CC 与 shadow 共读同一份计划。
+
+**视图抑制是强制的**（CC 为可选）：注入体位于回合内提交之后，每次都变会从该点
+切断 provider 前缀缓存。插件按"会话 + 计划路径 + 视图正文"的指纹记状态，未变则
+不注入。实测连续两回合计划未变时第二回合零注入，`hit` 保持 93-97%。
+
+**会话补课**三模式（对应 CC 的 `--no-history` / `--metadata` / `--replay`）：
+默认 `no-history` 完全不读会话库；`metadata` 只给聚合计数；`replay` 输出有界正文，
+**每条消息单独 nonce 定界**并声明为不可信数据。原始 session id 经域分离 SHA-256
+压成不透明标签（`session-<12hex>`），从不原样输出；归属无法确认的转录被隔离并
+点名。跳过当前会话、至少 2 个会话、只显示最近 100 条、锚点前的消息不回放——
+这些都与 CC 一致。
+
+安装：
+
+```bash
+cp -r crates/shadow-lua/examples/planning ~/.shadow/lua/     # 全局
+cp -r crates/shadow-lua/examples/planning <项目>/.shadow/lua/  # 项目级（需 SHADOW_TRUST_PROJECT=1）
+```
+
+行为由 `crates/shadow-lua/src/tests.rs` 的 `test_planning_*` 23 条与
+`test_catchup_*` 8 条钉住，另经 tmux + 真实模型冒烟（注入、mtime 排序、
+会话级抑制、`/plan`、`plan_update`、gated stop 门、catchup 三模式）。
+
 ## 3. 标准库（`shadow.*` 全 14 模块）
 
 前 12 个所有级别可用；`process` 与 `http` 是特权模块，**仅 Global 级（`~/.shadow/lua/`）**。
 
 | 模块 | 函数 | 说明 |
 | --- | --- | --- |
-| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 模块目录 + 当前项目根**（`[lua] fs_roots` 可再追加，见 §4），读面依序试根取首个存在者，写已有文件就地写、新文件落模块目录；`..`/绝对路径/盘符前缀被具名拒绝，symlink 逐根走查防逃逸；目标不存在时 `read_file` 报错而非返回 nil |
+| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` / `stat(path)` | 文件读写、列目录与元数据（`stat` 返回 `kind`/`size`/`mtime`（epoch 秒，含小数）/`mtime_ns`）；**访问根 = 模块目录 + 当前项目根**（`[lua] fs_roots` 可再追加，见 §4），读面依序试根取首个存在者，写已有文件就地写、新文件落模块目录；`..`/绝对路径/盘符前缀被具名拒绝，symlink 逐根走查防逃逸；目标不存在时 `read_file` 报错而非返回 nil |
 | `shadow.path` | `join(a, b)` / `basename(p)` / `dirname(p)` | 跨平台路径拼接与拆分 |
 | `shadow.json` | `encode(value)` / `decode(text)` | JSON 序列化与解析 |
 | `shadow.regex` | `is_match(pattern, text)` / `find(pattern, text)` | 正则匹配与查找 |
@@ -140,7 +197,7 @@ Global 级免的只有项目信任门——不需要 `SHADOW_TRUST_PROJECT=1`。
 | `shadow.time` | `now()` / `epoch()` | 当前时间 / Unix 秒 |
 | `shadow.env` | `get(name)` | 环境变量读取，默认拒绝、凭据名单永拒、白名单放行 |
 | `shadow.terminal` | `write(text)` | 输出通道：交互会话走进程 stdout；协议/TUI 会话被收进运行报告 |
-| `shadow.hashing` | `fnv1a(text)` | FNV-1a 哈希，返回 16 位十六进制 |
+| `shadow.hashing` | `fnv1a(text)` / `sha256(text)` | FNV-1a（16 位十六进制）与 SHA-256（64 位十六进制） |
 | `shadow.strings` | `upper` / `lower` / `trim` / `split` / `join` | 字符串工具 |
 | `shadow.compression` | `gzip_compress(data)` / `gzip_decompress(data)` | gzip 压缩与解压 |
 | `shadow.os` | `platform()` | 平台名 |

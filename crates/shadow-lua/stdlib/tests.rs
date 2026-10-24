@@ -1256,3 +1256,83 @@ fn test_lua_vault_http_header_sink_resolves() {
         "the resolved value rides the outbound header: {captured}"
     );
 }
+
+#[test]
+fn test_hashing_sha256_matches_known_vector() {
+    // The planning plugin's attestation and frame nonces ride this face; a
+    // wrong digest silently breaks tamper detection, so pin a known vector.
+    let (root, _guard) = temp_root();
+    let sandbox = sandbox_with_roots(root, Vec::new());
+    let digest = sandbox
+        .eval(r#"shadow.hashing.sha256("abc")"#)
+        .expect("eval");
+    let text = digest.to_string().expect("string");
+    assert_eq!(
+        text, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA-256 of \"abc\" is the canonical vector"
+    );
+}
+
+#[test]
+fn test_fs_stat_reports_mtime_and_size() {
+    // The planning plugin's session ordering and mtime-aware resolution ride
+    // this face; before it existed the only ordering available was the
+    // filename, which is a proxy, not the real write time.
+    let (root, _guard) = temp_root();
+    let (project, project_guard) = temp_root();
+    std::fs::write(project.join("probe.txt"), b"hello").expect("file writes");
+    let sandbox = sandbox_with_roots(root, vec![project]);
+    sandbox
+        .exec(
+            r#"
+            local meta = shadow.fs.stat("probe.txt")
+            assert(meta.kind == "file", "kind is file, got " .. tostring(meta.kind))
+            assert(meta.size == 5, "size is 5, got " .. tostring(meta.size))
+            assert(type(meta.mtime) == "number" and meta.mtime > 1e9,
+                "mtime is epoch seconds, got " .. tostring(meta.mtime))
+            assert(type(meta.mtime_ns) == "number", "mtime_ns is a number")
+            assert(meta.mtime_ns >= 0 and meta.mtime_ns < 1e9, "mtime_ns is the sub-second part")
+        "#,
+        )
+        .expect("stat works");
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_stat_reports_dir_kind() {
+    let (root, _guard) = temp_root();
+    let (project, project_guard) = temp_root();
+    std::fs::create_dir_all(project.join("sub")).expect("dir creates");
+    let sandbox = sandbox_with_roots(root, vec![project]);
+    sandbox
+        .exec(
+            r#"
+            local meta = shadow.fs.stat("sub")
+            assert(meta.kind == "dir", "kind is dir, got " .. tostring(meta.kind))
+        "#,
+        )
+        .expect("stat sees dirs");
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_stat_rejects_out_of_root_paths() {
+    // Same boundary as the read face: an out-of-root target is a named error,
+    // never an existence oracle.
+    let (root, _guard) = temp_root();
+    let sandbox = sandbox_with_roots(root, Vec::new());
+    let error = sandbox
+        .eval(r#"shadow.fs.stat("../escape.txt")"#)
+        .expect_err("traversal is refused");
+    assert!(
+        error.to_string().contains("escapes the sandbox root"),
+        "the refusal names the boundary: {error}"
+    );
+    let missing = sandbox
+        .eval(r#"shadow.fs.stat("nope.txt")"#)
+        .expect_err("missing target is an error");
+    assert!(
+        missing.to_string().contains("not found"),
+        "a missing target is not-found, not a nil: {missing}"
+    );
+}

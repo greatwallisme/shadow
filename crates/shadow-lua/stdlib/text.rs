@@ -141,13 +141,31 @@ pub(super) fn install_glob(
     Ok(glob)
 }
 
-/// Installs the `shadow.hashing` module table (FNV-1a hex digests).
+/// Installs the `shadow.hashing` module table (FNV-1a and SHA-256 hex digests).
 pub(super) fn install_hashing(lua: &Lua) -> Result<Table, SandboxError> {
     let hashing = lua.create_table()?;
     hashing.set(
         "fnv1a",
         lua.create_function(|_lua, text: String| {
             Ok(format!("{:016x}", shadow_protocol::fnv1a(text.as_bytes())))
+        })?,
+    )?;
+    // SHA-256 (2026-10-24): the planning plugin needs it for two faces — plan
+    // attestation (a human-approved digest the hooks compare against) and
+    // cache-stable frame nonces. FNV-1a was the only digest before this, so a
+    // faithful port of CC's `frame_file` / `attest-plan.sh` was impossible.
+    hashing.set(
+        "sha256",
+        lua.create_function(|_lua, text: String| {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(text.as_bytes());
+            Ok(digest
+                .iter()
+                .fold(String::with_capacity(64), |mut out, byte| {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{byte:02x}");
+                    out
+                }))
         })?,
     )?;
     Ok(hashing)

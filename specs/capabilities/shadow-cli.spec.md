@@ -4508,6 +4508,24 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 回合运行
   那么 图片消息保持原样且其后紧跟钩子上下文消息
 
+场景: lua hook 在注入面同样注入（REQ-SHADOW-043-LUA 2026-10-24 修订）
+  测试:
+    过滤: test_lua_hook_injects_context_on_prompt_face
+    层级: 单元
+  假设 user_prompt_submit 装一条 `lua` 型 hook，其调用投影 exit 0 且 stdout 为固定文本
+  当 提交任意用户消息
+  那么 进入回合的 prompt 保持提交原文，其后紧跟包裹该文本的钩子上下文消息，且
+    `HookContextInjected` 事件的 hook 字段为该 Lua 脚本标签
+
+场景: lua hook 决策表在注入面不注入（REQ-SHADOW-043-LUA 2026-10-24 修订）
+  测试:
+    过滤: test_lua_hook_decision_table_does_not_inject_on_prompt_face
+    层级: 单元
+  假设 user_prompt_submit 装的 `lua` 型 hook 投递 `{"decision":"block","reason":…}`
+    （投影 exit 2，而注入面无 block 杠杆）
+  当 提交任意用户消息
+  那么 run 归类为失败、零 `HookContextInjected` 事件，且消息存储只有提交原文一条
+
 场景: prompt 形式挂到其他事件被拒绝
   测试:
     过滤: test_hook_prompt_form_restricted_to_user_prompt_submit

@@ -1965,6 +1965,74 @@ fn test_lua_hook_callable_returns_text_shape() {
 }
 
 #[test]
+fn test_lua_hook_string_return_is_a_prompt_face_injector() {
+    // REQ-SHADOW-043-LUA revision (2026-10-24): the prompt face admits a
+    // `lua` hook as an injector kind, which rests on TWO facts this test
+    // pins together — the binding's command kind reads `lua`, and a string
+    // return projects the exit-0 + stdout shape the injection gate filters
+    // on. Break either half and the injector silently stops injecting (no
+    // error, no event), which is exactly the failure class this guards.
+    let (root, _guard) = temp_root();
+    let module = root.join("probe");
+    std::fs::create_dir_all(&module).expect("module dir creates");
+    std::fs::write(
+        module.join("init.lua"),
+        r#"shadow.register_hook("user_prompt_submit", function() return "plan context" end)"#,
+    )
+    .expect("script writes");
+    let binding = crate::register_user_tools_ext(
+        &mut ToolRegistry::new(),
+        &root,
+        &[],
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    )
+    .hooks
+    .into_iter()
+    .next()
+    .expect("one hook binding");
+    // Half one: the spec the host builds from this binding carries the
+    // `lua` kind label the injection gate matches on.
+    let spec = shadow_hooks::HookSpec::new(
+        shadow_hooks::HookEvent::UserPromptSubmit,
+        shadow_hooks::HookCommand::Lua(std::sync::Arc::new(crate::LuaHookCallable::new(
+            std::sync::Arc::clone(&binding.sandbox),
+            std::sync::Arc::clone(&binding.function),
+        ))),
+    );
+    assert_eq!(
+        spec.command.kind(),
+        "lua",
+        "the injection gate filters on this label"
+    );
+    // Half two: the callable projects a clean exit with the text as stdout.
+    let callable = crate::LuaHookCallable::new(binding.sandbox, binding.function);
+    let outcome = callable
+        .call(r#"{"event":"user_prompt_submit"}"#)
+        .expect("string return projects");
+    assert_eq!(outcome.exit_code, 0, "a string return is a clean run");
+    assert_eq!(
+        outcome.stdout, "plan context",
+        "trimmed stdout is the injected body"
+    );
+}
+
+#[test]
+fn test_lua_hook_block_table_is_not_a_prompt_face_injector() {
+    // The reverse half of the injector rule: a decision table projects exit
+    // 2, and the prompt face has no block lever, so the runner classifies it
+    // `Failed` — nothing is injected. Authoring guidance is "return a string
+    // on an injector face"; this pins the consequence of not doing so.
+    let outcome =
+        callable_outcome(r#"{ decision = "block", reason = "guarded" }"#).expect("table return");
+    assert_ne!(
+        outcome.exit_code, 0,
+        "a decision table must not project a clean run on an injector face"
+    );
+}
+
+#[test]
 fn test_lua_hook_callable_block_table() {
     let outcome =
         callable_outcome(r#"{ decision = "block", reason = "guarded" }"#).expect("table return");
@@ -2386,5 +2454,997 @@ fn test_code_quality_struct_gate_stays_conservative_for_tabs() {
             .contains("use statement inside function body (move to file top)"),
         "the tab-separated use fires through the open gate: {:?}",
         decision["reason"]
+    );
+}
+
+// --- planning example plugin (examples/planning) -----------------------------
+
+fn planning_module_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("planning")
+}
+
+/// Loads the shipped planning plugin into a fresh project and returns the
+/// loaded payloads plus the project root (the plugin's fs primary root is the
+/// module dir; the project root rides as an extra root, the production wiring).
+fn planning_load() -> (crate::UserToolsLoad, PathBuf, TempRootGuard) {
+    let (load, project, guard, _registry) = planning_load_with_registry();
+    (load, project, guard)
+}
+
+/// [`planning_load`] keeping the registry, so a test can CALL a registered
+/// tool through the real tool face (not by re-parsing the Lua source).
+fn planning_load_with_registry() -> (crate::UserToolsLoad, PathBuf, TempRootGuard, ToolRegistry) {
+    let (root, guard) = temp_root();
+    let lua_root = root.join("lua");
+    std::fs::create_dir_all(&lua_root).expect("lua root creates");
+    copy_dir(&planning_module_dir(), &lua_root.join("planning"));
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join(".planning")).expect("planning dir creates");
+    let mut registry = ToolRegistry::new();
+    let load = crate::register_user_tools_ext(
+        &mut registry,
+        &lua_root,
+        std::slice::from_ref(&project),
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    );
+    (load, project, guard, registry)
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("dest creates");
+    for entry in std::fs::read_dir(from).expect("source reads") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("file copies");
+        }
+    }
+}
+
+#[test]
+fn test_planning_plugin_loads_clean() {
+    let (load, _project, _guard) = planning_load();
+    assert!(
+        load.warnings.is_empty(),
+        "the planning plugin loads without diagnostics: {:?}",
+        load.warnings
+    );
+    let events: Vec<&str> = load.hooks.iter().map(|h| h.event.as_str()).collect();
+    assert!(events.contains(&"user_prompt_submit"), "got {events:?}");
+    assert!(events.contains(&"post_tool_use"), "got {events:?}");
+    assert!(events.contains(&"stop"), "got {events:?}");
+    let commands: Vec<&str> = load.commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(commands, vec!["plan", "session-catchup"]);
+}
+
+/// Writes a plan into `project` and returns nothing; `slug` empty = legacy root.
+fn seed_plan(project: &std::path::Path, slug: &str, body: &str) {
+    let dir = if slug.is_empty() {
+        project.to_path_buf()
+    } else {
+        let dir = project.join(".planning").join(slug);
+        std::fs::create_dir_all(&dir).expect("plan dir creates");
+        dir
+    };
+    std::fs::write(dir.join("task_plan.md"), body).expect("plan writes");
+}
+
+/// Calls one hook binding with a context document and returns the projected
+/// stdout (empty = no injection).
+fn call_hook(binding: &crate::LuaHookBinding, context: &str) -> String {
+    let callable = crate::LuaHookCallable::new(
+        std::sync::Arc::clone(&binding.sandbox),
+        std::sync::Arc::clone(&binding.function),
+    );
+    callable.call(context).map(|o| o.stdout).unwrap_or_default()
+}
+
+fn hook_for<'a>(load: &'a crate::UserToolsLoad, event: &str) -> &'a crate::LuaHookBinding {
+    load.hooks
+        .iter()
+        .find(|h| h.event == event)
+        .unwrap_or_else(|| panic!("no binding for {event}"))
+}
+
+const SAMPLE_PLAN: &str = "# Task Plan: probe\n\n\
+## Goal\n\nShip the thing.\n\n\
+## Next Step\n\nWrite the parser.\n\n\
+## Current Phase\n\nPhase 2\n\n\
+## Phases\n\n\
+### Phase 1: Discovery\n\n- [x] look around\n- **Status:** complete\n\n\
+### Phase 2: Build\n\n- [ ] write it\n- **Status:** in_progress\n\n\
+### Phase 3: Ship\n\n- [ ] hand over\n- **Status:** pending\n";
+
+#[test]
+fn test_planning_injects_plan_on_prompt_face() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(!out.is_empty(), "the plan view is injected");
+    assert!(out.contains("ACTIVE PLAN"), "got: {out}");
+    assert!(
+        out.contains("===BEGIN-PWF-DATA==="),
+        "framed as data: {out}"
+    );
+    assert!(out.contains("===END-PWF-DATA==="), "framed as data: {out}");
+    assert!(
+        out.contains("phases: 1/3 complete"),
+        "phase counts ride the view: {out}"
+    );
+    assert!(
+        out.contains("Phase 2: Build"),
+        "the in_progress phase section is carried: {out}"
+    );
+    assert!(out.contains("## Next Step"), "next step is carried: {out}");
+    assert!(
+        !out.contains("Ship the thing.\n\n## Next Step\n\nWrite the parser.\n\n## Current Phase\n\nPhase 2\n\n## Phases"),
+        "the raw full body is not dumped verbatim"
+    );
+}
+
+#[test]
+fn test_planning_view_suppression_skips_unchanged_plan() {
+    // The cache discipline: the second fire with an unchanged plan injects
+    // nothing. This is what keeps the tail-anchored injection from breaking
+    // the provider prefix on every turn.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let first = call_hook(binding, &context);
+    assert!(!first.is_empty(), "the first fire injects");
+    let second = call_hook(binding, &context);
+    assert!(
+        second.is_empty(),
+        "an unchanged plan injects nothing on the next fire: {second}"
+    );
+}
+
+#[test]
+fn test_planning_changed_plan_reinjects() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let first = call_hook(binding, &context);
+    assert!(!first.is_empty());
+    // Flip Phase 2 to complete → counts change → the view must refresh.
+    let changed = SAMPLE_PLAN.replace("- **Status:** in_progress", "- **Status:** complete");
+    seed_plan(&project, "2026-10-24-probe", &changed);
+    let second = call_hook(binding, &context);
+    assert!(!second.is_empty(), "a changed plan re-injects");
+    assert!(
+        second.contains("phases: 2/3 complete"),
+        "the refreshed view carries the new count: {second}"
+    );
+}
+
+#[test]
+fn test_planning_active_plan_pointer_wins() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-first", SAMPLE_PLAN);
+    seed_plan(
+        &project,
+        "2026-10-24-second",
+        &SAMPLE_PLAN.replace("probe", "second"),
+    );
+    // Lexicographic-newest would pick "second"; the pointer overrides it.
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        "2026-10-24-first\n",
+    )
+    .expect("pointer writes");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("selected_by=active_plan"),
+        "the pointer selects the plan: {out}"
+    );
+    assert!(
+        out.contains("2026-10-24-first"),
+        "the pointer's target is used, not the lexicographic newest: {out}"
+    );
+}
+
+#[test]
+fn test_planning_newest_plan_by_name_when_no_pointer() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-first", SAMPLE_PLAN);
+    seed_plan(&project, "2026-10-25-second", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("selected_by=newest") && out.contains("2026-10-25-second"),
+        "the lexicographic newest (date-named) plan wins: {out}"
+    );
+}
+
+#[test]
+fn test_planning_no_plan_injects_nothing() {
+    let (load, project, _guard) = planning_load();
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    assert!(
+        call_hook(binding, &context).is_empty(),
+        "no plan → no injection, never a fabricated view"
+    );
+}
+
+#[test]
+fn test_planning_legacy_root_plan_is_read() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("selected_by=legacy_root") && out.contains("scope=root"),
+        "the project-root layout still works: {out}"
+    );
+}
+
+#[test]
+fn test_planning_progress_timestamps_are_normalized() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join("progress.md"),
+        "# Progress\n\n- 2026-10-24T11:22:33.456Z phase 1 done\n- 2026-10-24T12:00:00+08:00 started\n",
+    )
+    .expect("progress writes");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("T00:00:00Z"),
+        "the timestamp is normalized for byte stability: {out}"
+    );
+    assert!(
+        !out.contains("11:22:33"),
+        "the live clock value does not leak into the injected bytes: {out}"
+    );
+}
+
+#[test]
+fn test_planning_stop_gate_silent_without_gate_mode() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "stop");
+    let context = json!({ "event": "stop", "cwd": project }).to_string();
+    assert!(
+        call_hook(binding, &context).is_empty(),
+        "no .mode gate → the stop face stays silent"
+    );
+}
+
+#[test]
+fn test_planning_stop_gate_blocks_incomplete_gated_plan() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join(".mode"),
+        "autonomous gate\n",
+    )
+    .expect("mode writes");
+    let binding = hook_for(&load, "stop");
+    let context = json!({ "event": "stop", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("\"decision\":\"block\""),
+        "gated plan blocks: {out}"
+    );
+    assert!(
+        out.contains("Phase 2: Build"),
+        "the reason names the in_progress phase: {out}"
+    );
+    assert!(
+        !out.contains("Write the parser"),
+        "the reason never carries plan body text: {out}"
+    );
+}
+
+#[test]
+fn test_planning_stop_gate_allows_complete_plan() {
+    let (load, project, _guard) = planning_load();
+    let all_done = SAMPLE_PLAN
+        .replace("- **Status:** in_progress", "- **Status:** complete")
+        .replace("- **Status:** pending", "- **Status:** complete");
+    seed_plan(&project, "2026-10-24-probe", &all_done);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join(".mode"),
+        "autonomous gate\n",
+    )
+    .expect("mode writes");
+    let binding = hook_for(&load, "stop");
+    let context = json!({ "event": "stop", "cwd": project }).to_string();
+    assert!(
+        call_hook(binding, &context).is_empty(),
+        "a fully complete plan allows the stop silently"
+    );
+}
+
+#[test]
+fn test_planning_stop_gate_stall_detection_allows_stop() {
+    // Guard 5 (CC issue #178 lesson): when nothing progressed since the last
+    // block, the gate lets go instead of pinning the turn.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join(".mode"),
+        "gate\n",
+    )
+    .expect("mode writes");
+    let binding = hook_for(&load, "stop");
+    let context = json!({ "event": "stop", "cwd": project }).to_string();
+    let first = call_hook(binding, &context);
+    assert!(
+        first.contains("Gated plan incomplete"),
+        "first fire blocks: {first}"
+    );
+    let second = call_hook(binding, &context);
+    assert!(
+        second.contains("no progress since the last gate block"),
+        "an unchanged plan does not block twice: {second}"
+    );
+}
+
+#[test]
+fn test_planning_post_tool_nudge_only_for_plan_files() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "post_tool_use");
+    let unrelated = json!({
+        "event": "post_tool_use",
+        "tool_name": "write",
+        "tool_input": { "path": "/tmp/somewhere/main.rs" },
+        "cwd": project,
+    })
+    .to_string();
+    assert!(
+        call_hook(binding, &unrelated).is_empty(),
+        "a write outside the planning files is not nudged"
+    );
+    let progress_write = json!({
+        "event": "post_tool_use",
+        "tool_name": "write",
+        "tool_input": { "path": "/tmp/somewhere/progress.md" },
+        "cwd": project,
+    })
+    .to_string();
+    let out = call_hook(binding, &progress_write);
+    assert!(
+        out.contains("progress.md updated"),
+        "a progress.md write draws the sync reminder: {out}"
+    );
+}
+
+#[test]
+fn test_planning_regression_guard_reports_lost_progress() {
+    // The parallel-write guard: a DECREASE in completed phases between reads
+    // means work that was on disk is gone.
+    let (load, project, _guard) = planning_load();
+    let two_done = SAMPLE_PLAN.replace("- **Status:** in_progress", "- **Status:** complete");
+    seed_plan(&project, "2026-10-24-probe", &two_done);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let first = call_hook(binding, &context);
+    assert!(!first.is_empty(), "first fire seeds the marker");
+    // Clobber it back to a single completed phase.
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let second = call_hook(binding, &context);
+    assert!(
+        second.contains("PLAN REGRESSED"),
+        "losing a completed phase is reported: {second}"
+    );
+    assert!(
+        second.contains("Advisory only, nothing blocked"),
+        "the guard never blocks: {second}"
+    );
+}
+
+#[test]
+fn test_planning_plan_command_expands_without_suppression() {
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = load
+        .commands
+        .iter()
+        .find(|c| c.name == "plan")
+        .expect("the /plan command registered");
+    let callable = |args: &str| {
+        let sandbox = std::sync::Arc::clone(&binding.sandbox);
+        let function = std::sync::Arc::clone(&binding.function);
+        let payload = json!({ "args": args });
+        let lua_args = sandbox.json_to_lua(&payload).expect("args convert");
+        let value = sandbox.call(&function, lua_args).expect("command runs");
+        sandbox.value_to_json(value).ok()
+    };
+    let first = callable("").expect("first call");
+    let first_text = first.as_str().unwrap_or_default().to_owned();
+    assert!(first_text.contains("ACTIVE PLAN"), "got: {first_text}");
+    assert!(
+        first_text.contains("Plan directory:"),
+        "the command names the resolved directory: {first_text}"
+    );
+    // Unlike the hook face, an explicit /plan always shows the plan.
+    let second = callable("").expect("second call");
+    let second_text = second.as_str().unwrap_or_default().to_owned();
+    assert!(
+        second_text.contains("ACTIVE PLAN"),
+        "the operator's explicit request is never suppressed: {second_text}"
+    );
+}
+
+#[test]
+fn test_planning_plan_command_without_plan_explains() {
+    let (load, project, _guard) = planning_load();
+    let binding = load
+        .commands
+        .iter()
+        .find(|c| c.name == "plan")
+        .expect("the /plan command registered");
+    let payload = json!({ "args": "" });
+    let lua_args = binding.sandbox.json_to_lua(&payload).expect("args convert");
+    let value = binding
+        .sandbox
+        .call(&binding.function, lua_args)
+        .expect("command runs");
+    let text = binding
+        .sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(
+        text.contains("No active plan found"),
+        "the empty state is explained, not silent: {text}"
+    );
+    let _ = project;
+}
+
+#[test]
+fn test_planning_registers_plan_update_tool() {
+    // Tools enter the REGISTRY directly (the load carries only the command and
+    // hook payloads), so the presence check reads the registry.
+    let (_load, _project, _guard, registry) = planning_load_with_registry();
+    assert!(
+        registry.contains("plan_update"),
+        "the plan_update tool registers: {:?}",
+        registry.names()
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_update_preserves_list_marker() {
+    // Regression from the 2026-10-24 tmux smoke: the status rewrite replaced
+    // the WHOLE line, so `- **Status:** pending` became a bare
+    // `**Status:** complete` — the markdown list broke and the CC side's
+    // `grep -F` status count would drift. Only the status literal may change.
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let plan_path = project
+        .join(".planning")
+        .join("2026-10-24-probe")
+        .join("task_plan.md");
+
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_update")
+        .map(|(_, tool)| tool)
+        .expect("plan_update registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    let output = tool
+        .run(
+            &ctx,
+            json!({ "phase": "Phase 3: Ship", "status": "complete" }),
+        )
+        .await
+        .expect("the tool runs");
+    let text = output.text;
+    assert!(
+        text.contains("2/3 complete"),
+        "the tool reports the resulting counts: {text}"
+    );
+
+    let written = std::fs::read_to_string(&plan_path).expect("plan readable");
+    assert!(
+        written.contains("- **Status:** complete"),
+        "the list marker survives the rewrite:\n{written}"
+    );
+    assert!(
+        !written.contains("\n**Status:** complete"),
+        "no bare status line without its list marker:\n{written}"
+    );
+    // The rest of the file is byte-preserved.
+    assert!(
+        written.contains("## Phases"),
+        "structure intact:\n{written}"
+    );
+    assert!(
+        written.contains("- [ ] hand over"),
+        "untouched items keep their bytes:\n{written}"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_update_replaces_next_step() {
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let plan_path = project
+        .join(".planning")
+        .join("2026-10-24-probe")
+        .join("task_plan.md");
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_update")
+        .map(|(_, tool)| tool)
+        .expect("plan_update registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    tool.run(&ctx, json!({ "next_step": "Run the smoke." }))
+        .await
+        .expect("the tool runs");
+    let written = std::fs::read_to_string(&plan_path).expect("plan readable");
+    assert!(
+        written.contains("## Next Step\n\nRun the smoke."),
+        "the next step body is replaced:\n{written}"
+    );
+    assert!(
+        !written.contains("Write the parser."),
+        "the old body is gone:\n{written}"
+    );
+    assert!(
+        written.contains("## Current Phase"),
+        "the following section survives:\n{written}"
+    );
+}
+
+// --- planning plugin: session catchup ---------------------------------------
+
+/// Writes one shadow-format session file under `<project>/.shadow/sessions/`.
+/// `events` are `(kind_json, ts)` pairs; the header carries `session_id`.
+fn seed_session(project: &std::path::Path, session_id: &str, events: &[(&str, &str)]) {
+    let dir = project.join(".shadow").join("sessions");
+    std::fs::create_dir_all(&dir).expect("sessions dir creates");
+    let mut text = format!(
+        "{{\"format\":\"shadow-session\",\"version\":33,\"session_id\":\"{session_id}\",\
+         \"created_at\":\"2026-10-20T00:00:00Z\",\"parent_id\":null,\
+         \"model\":\"probe\",\"startup_profile\":\"full\"}}\n"
+    );
+    for (seq, (kind, ts)) in events.iter().enumerate() {
+        // `writeln!` into the existing String (the `Write` trait is already
+        // imported for the other test helpers).
+        writeln!(
+            text,
+            "{{\"seq\":{},\"ts\":\"{ts}\",\"turn_id\":\"turn-1\",\"kind\":{}}}",
+            seq + 1,
+            kind
+        )
+        .expect("string write");
+    }
+    std::fs::write(dir.join(format!("{session_id}.jsonl")), text).expect("session writes");
+}
+
+fn catchup_command(load: &crate::UserToolsLoad) -> crate::LuaCommandBinding {
+    load.commands
+        .iter()
+        .find(|c| c.name == "session-catchup")
+        .cloned()
+        .expect("session-catchup registered")
+}
+
+fn call_command(binding: &crate::LuaCommandBinding, args: &str) -> String {
+    let payload = json!({ "args": args });
+    let lua_args = binding.sandbox.json_to_lua(&payload).expect("args convert");
+    let value = binding
+        .sandbox
+        .call(&binding.function, lua_args)
+        .expect("command runs");
+    binding
+        .sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The user-prompt event kind for a session fixture.
+fn user_kind(text: &str) -> String {
+    format!(r#"{{"type":"user_prompt","text":{}}}"#, json!(text))
+}
+
+/// A planning-file write event kind (the catchup anchor).
+fn plan_write_kind(file: &str) -> String {
+    format!(
+        r#"{{"type":"tool_call","call_id":"c1","tool_name":"write","arguments":{{"path":{}}}}}"#,
+        json!(file)
+    )
+}
+
+#[test]
+fn test_catchup_no_history_mode_reads_nothing() {
+    // The default mode must not touch the store at all — CC pins its
+    // SessionStart caller to the same zero-access posture.
+    let (load, project, _guard) = planning_load();
+    seed_session(&project, "01a00000-0000-7000-8000-000000000001", &[]);
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "");
+    assert!(
+        out.contains("Nothing was read"),
+        "the default mode declares its zero-access posture: {out}"
+    );
+    assert!(
+        !out.contains("SESSION CATCHUP AVAILABLE"),
+        "no report is produced without an explicit mode: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_metadata_discloses_counts_only() {
+    let (load, project, _guard) = planning_load();
+    let old = "01a00000-0000-7000-8000-000000000001";
+    let new = "01a00000-0000-7000-8000-000000000002";
+    let secret = "SECRET-TRANSCRIPT-BODY-DO-NOT-LEAK";
+    seed_session(
+        &project,
+        old,
+        &[
+            (&user_kind(secret), "2026-10-20T00:00:01Z"),
+            (
+                &plan_write_kind(".planning/p/task_plan.md"),
+                "2026-10-20T00:00:02Z",
+            ),
+        ],
+    );
+    seed_session(
+        &project,
+        new,
+        &[(&user_kind(secret), "2026-10-21T00:00:01Z")],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "metadata");
+    assert!(
+        out.contains("SESSION CATCHUP AVAILABLE"),
+        "the metadata report is produced: {out}"
+    );
+    assert!(
+        out.contains("Unsynced entries:"),
+        "counts are carried: {out}"
+    );
+    assert!(
+        out.contains("Transcript excerpts are excluded"),
+        "the mode declares the exclusion: {out}"
+    );
+    assert!(
+        !out.contains(secret),
+        "metadata mode leaks no transcript bytes: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_replay_frames_each_message_and_hides_ids() {
+    let (load, project, _guard) = planning_load();
+    // Three sessions, the shape CC handles: the NEWEST is the current session
+    // (excluded), the anchor lives in the oldest, and one intermediate session
+    // sits between them (its content must be replayed).
+    let anchor = "01a00000-0000-7000-8000-000000000001";
+    let middle = "01a00000-0000-7000-8000-000000000002";
+    let current = "01a00000-0000-7000-8000-000000000003";
+    seed_session(
+        &project,
+        anchor,
+        &[
+            (
+                &user_kind("an old prompt long enough to qualify"),
+                "2026-10-20T00:00:01Z",
+            ),
+            (
+                &plan_write_kind(".planning/p/task_plan.md"),
+                "2026-10-20T00:00:02Z",
+            ),
+            (
+                &user_kind("the anchor-surviving prompt body"),
+                "2026-10-20T00:00:03Z",
+            ),
+        ],
+    );
+    seed_session(
+        &project,
+        middle,
+        &[(
+            &user_kind("the intermediate session prompt body"),
+            "2026-10-20T12:00:01Z",
+        )],
+    );
+    seed_session(
+        &project,
+        current,
+        &[(
+            &user_kind("the current session prompt body, excluded"),
+            "2026-10-21T00:00:01Z",
+        )],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "replay");
+    assert!(out.contains("SESSION CATCHUP DETECTED"), "got: {out}");
+    assert!(
+        out.contains("--- UNSYNCED CONTEXT ---"),
+        "the section header is present: {out}"
+    );
+    assert!(
+        out.contains("--- RECOMMENDED ---") && out.contains("git diff --stat"),
+        "the four-step recommendation closes the report: {out}"
+    );
+    // Each message is framed on its own (CC frames per message, not per blob).
+    let frames = out.matches("===BEGIN-PWF-DATA kind=transcript").count();
+    assert!(
+        frames >= 2,
+        "every message carries its own frame (got {frames}): {out}"
+    );
+    // The pre-anchor prompt is excluded; post-anchor content is included.
+    assert!(
+        !out.contains("an old prompt long enough"),
+        "content before the anchor is not replayed: {out}"
+    );
+    assert!(
+        out.contains("the anchor-surviving prompt body"),
+        "content after the anchor in the same session is replayed: {out}"
+    );
+    assert!(
+        out.contains("the intermediate session prompt body"),
+        "content from the sessions between the anchor and now is replayed: {out}"
+    );
+    assert!(
+        !out.contains("the current session prompt body"),
+        "the current session is excluded (CC skips sessions[0]): {out}"
+    );
+    // Raw session ids never reach the output.
+    assert!(
+        !out.contains(anchor) && !out.contains(middle) && !out.contains(current),
+        "session ids are hashed into opaque labels: {out}"
+    );
+    assert!(
+        out.contains("session-"),
+        "opaque session labels are present instead: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_needs_two_sessions() {
+    // CC: len(sessions) < 2 → return. One session means nothing older to
+    // catch up from, even if it wrote a plan.
+    let (load, project, _guard) = planning_load();
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000001",
+        &[
+            (
+                &plan_write_kind(".planning/p/task_plan.md"),
+                "2026-10-20T00:00:01Z",
+            ),
+            (
+                &user_kind("a prompt body after the anchor"),
+                "2026-10-20T00:00:02Z",
+            ),
+        ],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "metadata");
+    assert!(
+        out.contains("usable session(s) recorded"),
+        "a single session is reported as nothing to catch up from: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_quarantines_foreign_session_identity() {
+    // A file whose header names a different session than its filename is not
+    // this project's transcript; it is quarantined instead of replayed.
+    let (load, project, _guard) = planning_load();
+    let dir = project.join(".shadow").join("sessions");
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    // Filename A, header B — a copied or spliced transcript.
+    std::fs::write(
+        dir.join("01a00000-0000-7000-8000-00000000000a.jsonl"),
+        "{\"format\":\"shadow-session\",\"version\":33,\
+         \"session_id\":\"01a00000-0000-7000-8000-00000000000b\",\
+         \"created_at\":\"2026-10-20T00:00:00Z\"}\n",
+    )
+    .expect("splice writes");
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000001",
+        &[(
+            &user_kind("a legitimate prompt body"),
+            "2026-10-20T00:00:01Z",
+        )],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "metadata");
+    assert!(
+        out.contains("quarantined 1 transcript"),
+        "the foreign transcript is named as quarantined: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_no_anchor_is_explained() {
+    let (load, project, _guard) = planning_load();
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000001",
+        &[(
+            &user_kind("a probe prompt body long enough"),
+            "2026-10-20T00:00:01Z",
+        )],
+    );
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000002",
+        &[(
+            &user_kind("another prompt body long enough"),
+            "2026-10-21T00:00:01Z",
+        )],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "metadata");
+    assert!(
+        out.contains("none wrote a planning file"),
+        "a missing anchor is explained with the fix: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_rejects_unknown_mode() {
+    let (load, _project, _guard) = planning_load();
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "everything");
+    assert!(
+        out.contains("unknown session-catchup option"),
+        "an unknown mode is refused rather than silently defaulting: {out}"
+    );
+}
+
+#[test]
+fn test_catchup_planning_basename_must_be_exact() {
+    // A suffix match would treat `draft_task_plan.md` as a planning update and
+    // anchor the catch-up at unrelated content (CC's exact-basename rule).
+    let (load, project, _guard) = planning_load();
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000001",
+        &[
+            (
+                &plan_write_kind("notes/draft_task_plan.md"),
+                "2026-10-20T00:00:01Z",
+            ),
+            (
+                &user_kind("a prompt body after the decoy"),
+                "2026-10-20T00:00:02Z",
+            ),
+        ],
+    );
+    seed_session(
+        &project,
+        "01a00000-0000-7000-8000-000000000002",
+        &[(
+            &user_kind("a newer prompt body long enough"),
+            "2026-10-21T00:00:01Z",
+        )],
+    );
+    let binding = catchup_command(&load);
+    let out = call_command(&binding, "metadata");
+    assert!(
+        out.contains("none wrote a planning file"),
+        "the lookalike name is not an anchor: {out}"
+    );
+}
+
+#[test]
+fn test_planning_newest_uses_real_mtime_not_lexicographic() {
+    // The mtime face (shadow.fs.stat) replaced the filename proxy: a plan named
+    // with an EARLIER date but written LATER must win. Without a real stat the
+    // resolver would pick the lexicographically greatest name.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-09-01-older-name", SAMPLE_PLAN);
+    seed_plan(&project, "2026-12-31-newer-name", SAMPLE_PLAN);
+    // Touch the OLDER-named plan so its mtime becomes the newest.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let touched = project
+        .join(".planning")
+        .join("2026-09-01-older-name")
+        .join("task_plan.md");
+    let body = std::fs::read_to_string(&touched).expect("plan readable");
+    std::fs::write(&touched, body).expect("plan rewrites");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("2026-09-01-older-name"),
+        "the most recently WRITTEN plan wins, not the greatest name: {out}"
+    );
+}
+
+#[test]
+fn test_planning_progress_mtime_counts_as_recent_activity() {
+    // CC sorts by directory mtime; a directory's mtime does not move when only
+    // a file's CONTENT changes, so plan_mtime takes the newest of task_plan.md
+    // and progress.md. A plan whose progress.md is the newest must win even
+    // though its task_plan.md is older.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-12-31-name-wins-by-name", SAMPLE_PLAN);
+    seed_plan(&project, "2026-09-01-name-loses-but-active", SAMPLE_PLAN);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-09-01-name-loses-but-active")
+            .join("progress.md"),
+        "# Progress\n\n- worked here\n",
+    )
+    .expect("progress writes");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("2026-09-01-name-loses-but-active"),
+        "a fresh progress.md makes its plan the newest: {out}"
+    );
+}
+
+#[test]
+fn test_planning_view_suppression_is_per_session() {
+    // session_id is now visible to Lua hooks (context document, 2026-10-24).
+    // Two concurrent sessions in one project must not swallow each other's
+    // injection: session A's "already seen" mark must not suppress session B.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let session_a = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-00000000000a",
+    })
+    .to_string();
+    let session_b = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-00000000000b",
+    })
+    .to_string();
+    let first = call_hook(binding, &session_a);
+    assert!(!first.is_empty(), "session A injects on its first turn");
+    let repeated = call_hook(binding, &session_a);
+    assert!(
+        repeated.is_empty(),
+        "session A is suppressed on repeat (cache discipline)"
+    );
+    let other = call_hook(binding, &session_b);
+    assert!(
+        !other.is_empty(),
+        "session B still gets its own injection: {other}"
     );
 }

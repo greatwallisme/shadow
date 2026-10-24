@@ -77,6 +77,15 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   2026-09-25 修订）。stdout 为空时
   无注入。其余事件配 prompt 形式为启动错误，该限制在单形式与跨层合并
   优先级两条解析路径上同等生效（检查下沉到形式解析单点）
+  【REQ-SHADOW-043-LUA 修订 2026-10-24】注入资格从「仅 prompt 形式」扩为
+  「prompt 形式或 `lua` 型 hook」。促因：`LuaHookCallable` 早已把字符串返回投影为
+  exit 0 + stdout，字节通路完整，只差 core 的这一道资格门，导致宿主侧插件运行时
+  （如 planning 类插件）在 prompt 面结构性无法投递回合起始上下文。判定点单源为
+  shadow-core `agent/hooks.rs` 的 kind 匹配 `"prompt" | "lua"`；单槽语义**不变**
+  （首个非空 stdout 胜，聚合非本次修订内容）。Lua 决策表在注入面投影 exit 2，而
+  该面无 block 杠杆，run 归类 `Failed` 故不注入——「想拦」与「想注入」在此事件上
+  互斥，作者规约见 `crates/shadow-lua/README.md`。配置侧 `HOOKS_PROMPT_FORM_EVENT`
+  约束不随之变化：Lua hook 不经 `[hooks.<event>]`，配置面仍只有 prompt 形式可声明。
 - F7 agent 钩子事件回流：`HookSubagentBridge` spawn 后 drain 子代理生命周期事件，
   经 `dispatch_hooks`/事件总线进入会话事件流（与 `task` 工具路径同语义）
 - F8 数组语法指引：`[[hooks.x]]` 数组形态的报错消息补「每个事件只允许一个

@@ -1314,6 +1314,13 @@ fn parse_rewrite(stdout: &str) -> Option<serde_json::Value> {
 /// The context document every hook face receives: the stdin JSON of a
 /// command hook and the one argument of a `Lua` callable (REQ-SHADOW-043-HOOKS
 /// — one document, no second serialization drifting between the faces).
+///
+/// `session_id` / `effort` / `subagent` ride here too (2026-10-24): a command
+/// hook already got them as `SHADOW_SESSION_ID` / `SHADOW_EFFORT` /
+/// `SHADOW_SUBAGENT`, but a `Lua` callable has NO environment at all, so the
+/// identity face was structurally unreachable for every host-side plugin —
+/// no session-scoped state, no log correlation. Same values, same presence
+/// discipline: absent fields stay `null`, never an empty string.
 fn context_document(event: HookEvent, context: &HookContext) -> serde_json::Value {
     serde_json::json!({
         "event": event.as_str(),
@@ -1326,6 +1333,9 @@ fn context_document(event: HookEvent, context: &HookContext) -> serde_json::Valu
         "new_cwd": context.new_cwd,
         "added_dir": context.added_dir,
         "dirs": context.dirs,
+        "session_id": context.session_id,
+        "effort": context.effort,
+        "subagent": context.subagent,
     })
 }
 

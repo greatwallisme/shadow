@@ -739,10 +739,28 @@ impl AgentLoop {
         // revision, claude-code parity): a prompt-form hook's trimmed
         // stdout rides the tail-reminder channel after the submitted
         // prompt — it never replaces the prompt text. The runner ran every
-        // hook; the FIRST prompt-form `Ran` execution with non-empty
+        // hook; the FIRST injector-kind `Ran` execution with non-empty
         // stdout wins — later hooks in the same face still ran, but their
         // output cannot compose a single message, and empty output means
         // nothing to inject.
+        //
+        // REQ-SHADOW-043-LUA revision (2026-10-24): a `lua` hook is an
+        // injector kind too. Its adapter already projects a string return as
+        // `exit 0` + stdout (`LuaHookCallable`), so the byte path was always
+        // complete — only this eligibility gate excluded it, which made the
+        // whole prompt-face injection surface unreachable for host-side
+        // plugin runtimes. A Lua hook returning a `block`/`blocked` table
+        // projects exit 2, and this face has no block or feedback lever, so
+        // it classifies as `Failed` and injects nothing. A `continue` table
+        // (or any non-decision table) projects exit 0 with the JSON as
+        // stdout and IS injected as text — the author-facing rule is
+        // "return a string on an injector face", documented on the Lua
+        // registration surface.
+        //
+        // The single-slot rule is unchanged and deliberate: one injected
+        // message per turn, first injector wins. Aggregating every hook's
+        // stdout into one message is a semantic change to 184 F6, not a
+        // consequence of widening the kind set.
         if face == HookFace::UserPromptSubmit {
             let run = runner.run(hook_event, &context, matcher.as_deref()).await;
             let injection = match &run {
@@ -754,7 +772,7 @@ impl AgentLoop {
                         .executions
                         .iter()
                         .find(|execution| {
-                            execution.kind == "prompt"
+                            matches!(execution.kind, "prompt" | "lua")
                                 && matches!(
                                     execution.status,
                                     shadow_hooks::HookStatus::Ran {

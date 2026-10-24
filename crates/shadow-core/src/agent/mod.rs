@@ -16774,6 +16774,110 @@ mod tests {
         );
     }
 
+    /// Test hook callable with a fixed projected outcome: the Lua adapter's
+    /// two shapes (a string return → exit 0 + text; a decision table → exit
+    /// 2 + JSON) without needing a VM for the core-side gate tests.
+    struct FixedHookCallable {
+        exit_code: i32,
+        stdout: &'static str,
+    }
+
+    impl shadow_hooks::HookCallable for FixedHookCallable {
+        fn call(&self, _context_json: &str) -> Result<shadow_hooks::HookCallableOutcome, String> {
+            Ok(shadow_hooks::HookCallableOutcome {
+                exit_code: self.exit_code,
+                stdout: self.stdout.to_owned(),
+            })
+        }
+    }
+
+    /// Builds a `lua`-kind UserPromptSubmit spec projecting `outcome` — the
+    /// host-side shape `lua_hook_specs` builds from a `register_hook` binding.
+    fn lua_prompt_spec(exit_code: i32, stdout: &'static str) -> shadow_hooks::HookSpec {
+        shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::UserPromptSubmit,
+            shadow_hooks::HookCommand::Lua(Arc::new(FixedHookCallable { exit_code, stdout })),
+        )
+        .labeled("lua:probe/init.lua")
+    }
+
+    #[tokio::test]
+    async fn test_lua_hook_injects_context_on_prompt_face() {
+        // REQ-SHADOW-043-LUA revision (2026-10-24): a `lua` hook is an
+        // injector kind on the prompt face — its stdout rides the
+        // tail-reminder channel exactly like a `prompt`-form hook's. Before
+        // the widening this face was structurally unreachable for Lua
+        // plugins, so a host-side planning plugin could never deliver
+        // turn-start context.
+        let (mut agent, _guard) =
+            hooked_agent(lua_prompt_spec(0, "plan: Phase 1 in_progress"), vec![]);
+        agent.submit_prompt("original").expect("submits");
+        let events = agent.run_turn().await.expect("turn runs");
+        let users: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == "user")
+            .collect();
+        assert_eq!(
+            users.len(),
+            2,
+            "prompt + injected context, not one replaced message"
+        );
+        assert_eq!(
+            users[0].content.as_deref(),
+            Some("original"),
+            "the submitted prompt text is untouched"
+        );
+        let injected = users[1].content.as_deref().expect("context body");
+        assert!(
+            injected.starts_with(shadow_instructions::REMINDER_OPEN)
+                && injected.ends_with(shadow_instructions::REMINDER_CLOSE),
+            "the context rides the system-reminder channel: {injected}"
+        );
+        assert!(
+            injected.contains("plan: Phase 1 in_progress"),
+            "the lua hook's stdout is the context body"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e.kind, EventKind::HookContextInjected { ref hook, .. }
+                    if hook == "lua:probe/init.lua")
+            ),
+            "the injection is recorded under the lua script's label"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lua_hook_decision_table_does_not_inject_on_prompt_face() {
+        // The reverse of the injector rule: a Lua hook returning a decision
+        // table projects exit 2, and the prompt face holds no block lever,
+        // so the run classifies `Failed` — no context is injected and the
+        // submitted prompt stands alone.
+        let (mut agent, _guard) = hooked_agent(
+            lua_prompt_spec(2, r#"{"decision":"block","reason":"guarded"}"#),
+            vec![],
+        );
+        agent.submit_prompt("original").expect("submits");
+        let events = agent.run_turn().await.expect("turn runs");
+        let users: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == "user")
+            .collect();
+        assert_eq!(
+            users.len(),
+            1,
+            "a non-clean lua run injects nothing: {:?}",
+            users.iter().map(|m| m.content.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::HookContextInjected { .. })),
+            "no hook_context_injected record for a failed run"
+        );
+    }
+
     #[test]
     fn test_hook_stdout_sanitized_before_injection_184() {
         test_hook_stdout_sanitized_before_injection();

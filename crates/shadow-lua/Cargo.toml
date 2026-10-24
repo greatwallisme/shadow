@@ -34,6 +34,9 @@ flate2 = { workspace = true }
 mlua = { workspace = true }
 shadow-hooks = { path = "../shadow-hooks" }
 zeroize = { workspace = true }
+# SHA-256 for `shadow.hashing.sha256` (the planning plugin's attestation and
+# cache-stable frame digests; CC's frame_file uses sha256 for both).
+sha2 = { workspace = true }
 # The tool-channel blocking discipline (contract 227): `LuaTool::run` runs
 # the whole VM face on the blocking pool via `spawn_blocking`.
 tokio = { workspace = true }
