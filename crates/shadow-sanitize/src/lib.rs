@@ -38,7 +38,12 @@ pub use unicode::{Finding, Report, strip_invisible};
 /// content read from disk, command output or MCP results enters the model
 /// context as data, never as instructions. One marker for every source —
 /// the model's defense directives key on this exact spelling.
-pub const EXTERNAL_DATA_BOUNDARY: &str = "<external-data>";
+///
+/// The VALUE is single-sourced in `shadow-protocol` (next to the event
+/// vocabulary) because the display projections that must recognize and strip
+/// the envelope cannot depend on this crate; re-exported here so the wrap
+/// pipeline's own spelling has one home.
+pub use shadow_protocol::EXTERNAL_DATA_BOUNDARY;
 
 /// Findings-prefix stem shared by every face that labels stripped content
 /// over a wrapped block (contract 033): the canonical pipeline writes
@@ -48,7 +53,10 @@ pub const EXTERNAL_DATA_BOUNDARY: &str = "<external-data>";
 /// the producers and the guard cannot drift apart — a wording change here
 /// moves both together. The former separate `from mcp:<server>]` line is
 /// retired (it stacked over the canonical prefix and broke the guard).
-pub const SUSPICIOUS_CONTENT_PREFIX: &str = "[suspicious content ";
+///
+/// Single-sourced in `shadow-protocol` alongside the marker; re-exported
+/// here for the same reason.
+pub use shadow_protocol::SUSPICIOUS_CONTENT_PREFIX;
 
 /// Sanitizes untrusted external content for the model context (contract 033
 /// 工具输出防劫持). Single canonical pipeline shared by every entry path

@@ -8752,6 +8752,67 @@ mod tests {
         );
     }
 
+    /// The operator-facing projection over a REAL bash result whose harness
+    /// notice rides outside the envelope (the shape that made the display
+    /// ugly): a real `BashTool` + real `ToolOrchestrator` run, then the
+    /// display projection. This is the end-to-end guard for the three
+    /// faces' shared rule (TUI view / server frame / session preview):
+    /// the envelope is addressed to the MODEL and never reaches the screen.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_cwd_reset_result_displays_without_envelope() {
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir(dir.join("sub")).expect("sub dir");
+        let registry = Arc::new(builtin_registry());
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::clone(&registry),
+            crate::tools::ResultLimits::default(),
+        );
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let call = crate::tools::ToolCallRequest {
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "cd sub && pwd" }),
+            original_order: 0,
+            call_id: "c0".to_owned(),
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        let raw = outcomes[0]
+            .reference
+            .as_inline()
+            .map(str::to_owned)
+            .expect("an under-limit result stays inline");
+        // The model-facing text keeps its envelope (contract 033) — this
+        // test must not accidentally assert the sanitize pipeline away.
+        assert!(
+            raw.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "the model-facing body keeps the envelope: {raw}"
+        );
+        assert!(
+            raw.contains("Shell cwd was reset"),
+            "the notice rides the model-facing body: {raw}"
+        );
+        let display = shadow_protocol::display_result_body(&raw);
+        assert!(
+            !display.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "the operator-facing projection carries no envelope: {display}"
+        );
+        assert!(
+            display.contains("Shell cwd was reset"),
+            "the notice survives the projection: {display}"
+        );
+        assert!(
+            display.contains("sub"),
+            "the command's own output survives the projection: {display}"
+        );
+        assert!(
+            display
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("sub")),
+            "the projection's first line is real output, never a marker: {display}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_bash_cwd_no_message_when_sentinel_missing() {

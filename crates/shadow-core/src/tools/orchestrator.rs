@@ -717,11 +717,37 @@ fn finish_outcome(
             ) {
                 return outcome;
             }
-            let text = if external {
-                shadow_sanitize::sanitize_for_model_context(&output.text)
-            } else {
-                output.text
+            // The harness NOTICE twin rides after the envelope, never inside
+            // it (REQ-SHADOW-036 + contract 033): the tool appends the twin
+            // to its body, which would put harness text past the closing
+            // marker — the wrapped-shape guard reads that as "not
+            // enveloped" and wraps the whole thing a second time, stamping
+            // the inner pair as `[content-embedded boundary marker
+            // neutralized]`. One `cd` then rendered four marker lines. The
+            // split is driven by the STRUCTURED notice field (never by
+            // guessing at text shape): the exact twin suffix comes off the
+            // body first, the body is wrapped once, and the twin is
+            // re-appended after the closing marker.
+            let (body, notice_twin) = match &output.notice {
+                Some(notice) => {
+                    let twin = notice.display_text();
+                    let head = output.text.strip_suffix(&twin);
+                    let trimmed = head.map_or(output.text.as_str(), |head| {
+                        head.strip_suffix('\n').unwrap_or(head)
+                    });
+                    (trimmed, Some(twin))
+                }
+                None => (output.text.as_str(), None),
             };
+            let mut text = if external {
+                shadow_sanitize::sanitize_for_model_context(body)
+            } else {
+                body.to_owned()
+            };
+            if let Some(twin) = &notice_twin {
+                text.push('\n');
+                text.push_str(twin);
+            }
             match materialize_result_counted(&ctx.spill_dir, call_id, &text, single_limit) {
                 Ok((reference, result_chars)) => {
                     let budget_kind = if reference.is_spilled() {

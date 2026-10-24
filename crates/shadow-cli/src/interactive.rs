@@ -2973,7 +2973,12 @@ pub(crate) fn session_preview_lines(
                 ),
                 shadow_protocol::EventKind::ToolResult { reference, .. } => {
                     let text = match reference {
-                        shadow_protocol::ToolResultRef::Inline(text) => text.clone(),
+                        // Operator-facing preview: strip the contract-033
+                        // envelope (addressed to the model) so the collapsed
+                        // preview line never reads `<external-data>`.
+                        shadow_protocol::ToolResultRef::Inline(text) => {
+                            shadow_protocol::display_result_body(text)
+                        }
                         _ => String::new(),
                     };
                     format!("result: {text}")

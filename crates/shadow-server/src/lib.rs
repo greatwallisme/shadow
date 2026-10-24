@@ -928,6 +928,13 @@ async fn ws_session(socket: WebSocket, state: ServeState) {
 /// carrier is stripped from the frame at this boundary (contract 181
 /// revision: the frame face renders summaries, the raw bytes stay on the
 /// session JSONL face — the single on-disk image face).
+///
+/// The same frame-face rule strips the contract-033 data-boundary envelope
+/// from an inline tool result: the envelope is addressed to the MODEL, and
+/// the browser is an operator surface — rendering it there showed a plain
+/// `ls` as `<external-data>`. The persisted event is untouched (this
+/// projection runs on the outbound frame only), so the model-facing body the
+/// session JSONL carries keeps its envelope.
 fn renumber(mut event: Event, state: &ServeState) -> Event {
     event.seq = state.next_seq();
     match &mut event.kind {
@@ -937,6 +944,12 @@ fn renumber(mut event: Event, state: &ServeState) -> Event {
         } => {
             let summary = reference.display_text();
             *reference = shadow_protocol::ToolResultRef::Inline(summary);
+        }
+        EventKind::ToolResult {
+            reference: shadow_protocol::ToolResultRef::Inline(text),
+            ..
+        } => {
+            *text = shadow_protocol::display_result_body(text);
         }
         EventKind::UserPrompt { images, .. } if !images.is_empty() => {
             images.clear();

@@ -956,6 +956,14 @@ async fn test_serve_tool_call_executes_and_streams_result() {
                     content.contains("shadow-server fixture note"),
                     "tool result carries the REAL file content, got: {content}"
                 );
+                // The frame face is an OPERATOR surface: the contract-033
+                // envelope (addressed to the model) is stripped at this
+                // boundary, and `read` is an external-output tool whose
+                // body arrives wrapped.
+                assert!(
+                    !content.contains(shadow_protocol::EXTERNAL_DATA_BOUNDARY),
+                    "the outbound frame carries no data-boundary envelope: {content}"
+                );
                 saw_tool_result = true;
             }
             "turn_completed" => {

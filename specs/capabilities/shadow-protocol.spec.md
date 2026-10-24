@@ -10,6 +10,51 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
 
 ## 完成条件
 
+<!-- 来源: 2026-10-24 显示投影修订 -->
+### Rule: result-display-projection — 结果显示投影
+
+场景: 模型侧信封不出现在操作者显示面（critical）
+  标签: critical
+  测试:
+    过滤: test_display_result_body_strips_envelope
+    层级: 单元
+  假设 一段以 `<external-data>` 首尾包裹的工具结果正文
+  当 经 `display_result_body` 投影为操作者视图
+  那么 首尾两行标记被移除且正文逐字保留
+
+场景: 归因前缀与内容自带标记保留
+  测试:
+    过滤: test_display_result_body_keeps_findings_prefix
+    层级: 单元
+  假设 包裹块带 `[suspicious content stripped: …]` 前缀行，或正文含被中和的
+    标记行（带 `[content-embedded boundary marker neutralized]` 后缀）
+  当 投影
+  那么 前缀行与被中和行原样保留（它们是真实事件与真实输出），只有信封对消失
+
+场景: 非法定 envelope 的文本不被改动
+  测试:
+    过滤: test_display_result_body_passes_through_unwrapped_text
+    层级: 单元
+  假设 一条非外部输出工具的结果正文中间含标记行，或纯文本、空文本
+  当 投影
+  那么 文本逐字返回（不以形状猜测去改动无头信封的内容）
+
+场景: 信封之后的可信尾部行保留
+  测试:
+    过滤: test_display_result_body_strips_envelope_with_trailing_notice
+    层级: 单元
+  假设 信封闭合标记之后跟着 harness 通知行（bash cwd 重置孪生）
+  当 投影
+  那么 信封对被移除且通知行作为正文保留在尾部
+
+场景: 真实 bash 结果投影无信封（端到端）
+  测试:
+    过滤: test_bash_cwd_reset_result_displays_without_envelope
+    层级: 集成
+  假设 真实 `bash` 执行 `cd <子目录> && pwd`，经 `ToolOrchestrator` 完整编排
+  当 模型侧正文经显示投影
+  那么 模型侧正文仍含信封与通知，投影结果不含任何信封标记、且首行是真实输出
+
 <!-- 来源: shadow-022-sdk -->
 ### Rule: wire-single-source — wire 单源
 

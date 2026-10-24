@@ -729,20 +729,28 @@ impl ToolResultView {
                 notice,
             },
             ToolResultRef::Inline(text) => {
+                // Operator-facing projection: the contract-033 envelope is
+                // addressed to the MODEL. Rendering it verbatim made a plain
+                // `ls` summarize as `<external-data>` (the summary row is the
+                // body's first line) and show four marker lines when
+                // expanded. Strip only the envelope's own two marker lines —
+                // the findings prefix and any content-borne marker line stay
+                // (see `display_result_body`).
+                let body = shadow_protocol::display_result_body(&text);
                 // Edit/write summaries carry the line-delta counts (2026-09-01
                 // user-selected CC parity): the collapsed result row renders
                 // "Added N lines, removed M lines" instead of the raw
                 // "edited path (+N -M)" text the model sees.
-                let summary = edit_write_count_summary(&text).unwrap_or_else(|| {
-                    let first = text.lines().next().unwrap_or_default();
+                let summary = edit_write_count_summary(&body).unwrap_or_else(|| {
+                    let first = body.lines().next().unwrap_or_default();
                     truncate(first, MAX_SUMMARY_CHARS)
                 });
-                let diff = parse_unified_diff(&text);
+                let diff = parse_unified_diff(&body);
                 Self {
                     ok,
                     summary,
                     diff,
-                    full_text: text,
+                    full_text: body,
                     spilled: None,
                     duration_ms,
                     notice,
@@ -8582,6 +8590,80 @@ mod tier_underflow_regression {
             None,
         );
         assert_eq!(view.tier_rows(), vec!["out"], "no notice row without one");
+    }
+
+    #[test]
+    fn test_wrapped_result_summary_never_shows_the_envelope() {
+        // The operator-facing projection strips the contract-033 envelope:
+        // a wrapped `ls` must summarize as its FIRST BODY LINE, never as
+        // `<external-data>` (the pre-fix summary row).
+        let marker = shadow_protocol::EXTERNAL_DATA_BOUNDARY;
+        let wrapped = format!("{marker}\nsrc/lib.rs\nCargo.toml\n{marker}");
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(wrapped),
+            None,
+            None,
+        );
+        assert_eq!(
+            view.summary, "src/lib.rs",
+            "the summary is the first body line, not the envelope"
+        );
+        assert_eq!(
+            view.full_text, "src/lib.rs\nCargo.toml",
+            "the expanded body carries no envelope lines"
+        );
+        for row in view.tier_rows() {
+            assert!(
+                !row.contains(marker),
+                "no tier row may render the envelope: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wrapped_result_with_notice_strips_envelope_and_keeps_every_row_once() {
+        // The real bash cwd-reset shape: the harness notice rides after the
+        // closing marker. The projection strips the envelope pair and keeps
+        // BOTH the body and the notice, and the structured notice row still
+        // closes the tier set exactly once (the twin strip keeps working).
+        let marker = shadow_protocol::EXTERNAL_DATA_BOUNDARY;
+        let dir = "/tmp/proj";
+        let twin = format!("Shell cwd was reset to {dir}");
+        let wrapped = format!("{marker}\n/tmp/proj/sub\n{marker}\n{twin}");
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(wrapped),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: dir.to_owned(),
+            }),
+        );
+        assert_eq!(view.summary, "/tmp/proj/sub", "summary is the body");
+        assert_eq!(
+            view.tier_rows(),
+            vec!["/tmp/proj/sub".to_owned(), twin],
+            "body plus exactly one notice row, no envelope"
+        );
+    }
+
+    #[test]
+    fn test_wrapped_result_keeps_the_suspicious_findings_prefix() {
+        // The findings prefix reports a real neutralization; the projection
+        // removes only the envelope, so the operator still sees it.
+        let marker = shadow_protocol::EXTERNAL_DATA_BOUNDARY;
+        let wrapped =
+            format!("[suspicious content stripped: bidi_override(x1)]\n{marker}\nbody\n{marker}");
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(wrapped),
+            None,
+            None,
+        );
+        assert_eq!(
+            view.full_text, "[suspicious content stripped: bidi_override(x1)]\nbody",
+            "the prefix line survives the projection"
+        );
     }
 }
 
