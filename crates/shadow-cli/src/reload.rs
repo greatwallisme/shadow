@@ -11,6 +11,20 @@
 //! permission model, settings, hooks and commands only move through the
 //! operator's explicit `/reload`.
 
+/// The Lua payloads one `/reload` re-scan produced (REQ-SHADOW-043-CLI).
+///
+/// Tools are deliberately absent: a tool-table change would alter the
+/// provider `tools` schema mid-session and break the cache prefix, so tools
+/// stay as assembled at boot. Commands and hooks are the two faces a reload
+/// can safely swap.
+#[derive(Debug)]
+pub(crate) struct RescannedLua {
+    /// Fresh command bindings, in declaration order.
+    pub commands: Vec<shadow_lua::LuaCommandBinding>,
+    /// Fresh hook specs, in declaration order.
+    pub hooks: Vec<shadow_hooks::HookSpec>,
+}
+
 /// The reload outcome: operator-facing lines split by severity, the change
 /// summary headline and whether the system prompt moved (the warm-up gate).
 #[derive(Debug, Default)]
@@ -38,6 +52,17 @@ pub(crate) struct ReloadOutcome {
     pub applied_config_text: Option<String>,
     /// The local-layer twin of [`Self::applied_config_text`].
     pub applied_local_config_text: Option<String>,
+    /// The re-scanned Lua command bindings + hook specs (REQ-SHADOW-043-CLI,
+    /// 2026-10-24): `Some` when the MANUAL face cleanly re-read
+    /// `.shadow/lua/`, so the caller replaces its boot snapshot. `None` keeps
+    /// the previous bindings (auto face, disabled channel, or a broken
+    /// script — a failed rescan must not silently drop the loaded commands).
+    ///
+    /// Before this field existed the reload re-registered the SAME boot
+    /// bindings (`swap_command_table(&lua_commands)`), so a Lua script edit
+    /// was detected by the watcher and then applied to nothing — the gap was
+    /// half closed (detection yes, consumer no).
+    pub rescanned_lua: Option<RescannedLua>,
     /// The drift text the auto face just HINTED about (2026-10-02 smoke
     /// fix): the caller latches it so the SAME drift text hints at most
     /// once — a latch separate from the diff baseline, which must keep
@@ -110,8 +135,15 @@ pub(crate) struct ReloadFace<'a> {
     /// (no command face at all) pass empty.
     pub reserved_command_names: Vec<String>,
     /// The startup Lua hook specs (REQ-SHADOW-043-CLI): the hook runner
-    /// rebuild rides the SAME resolved specs.
+    /// rebuild rides these when no rescan ran (`rescanned_lua` wins when it
+    /// did).
     pub lua_hooks: Vec<shadow_hooks::HookSpec>,
+    /// The session flag state (REQ-SHADOW-043-CLI, 2026-10-24): the manual
+    /// face needs it to re-evaluate the `experimental_lua` switch during a
+    /// rescan — a channel the operator turned off mid-session must not be
+    /// revived by a reload. `None` (headless faces with no flag latch) skips
+    /// the rescan and keeps the boot bindings.
+    pub flags: Option<&'a shadow_flags::FlagState>,
     /// The command fingerprint baseline (REQ-SHADOW-043-CONFIG): the diff
     /// input; the caller adopts the new baseline on a clean apply round.
     pub commands_baseline: Vec<(String, u64)>,
@@ -439,6 +471,48 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         }
     }
 
+    // ---- rescan: Lua modules (REQ-SHADOW-043-CLI, 2026-10-24) ----------
+    // The MANUAL face re-reads `.shadow/lua/` so an edited `init.lua` actually
+    // takes effect. Without this the watcher detected the edit, the allowlist
+    // admitted the path, and the reload then re-registered the SAME boot
+    // bindings — a signal with nothing to apply it to.
+    //
+    // The AUTO face never rescans: a Lua module is executable content, and the
+    // security gate keeps every executable class on the operator's explicit
+    // `/reload` (the same rule hooks and permissions follow). Tools are never
+    // re-registered on either face — a changed tool table would move the
+    // provider `tools` schema and break the cache prefix mid-session.
+    let mut rescanned_lua: Option<RescannedLua> = None;
+    if !face.auto
+        && let Some(config) = fresh_config.as_ref()
+        && let Some(flags) = face.flags
+    {
+        match crate::run::rescan_lua_payloads_for_reload(flags, Some(config), &cwd).await {
+            Ok(load) => {
+                if !load.warnings.is_empty() {
+                    // A script that failed to load keeps the PREVIOUS bindings
+                    // (the rescan is all-or-nothing per the loader's own
+                    // per-module blast radius): surface it instead of silently
+                    // reverting behaviour the operator was already running.
+                    for warning in &load.warnings {
+                        outcome.warnings.push(format!("lua rescan: {warning}"));
+                    }
+                }
+                let specs = crate::run::lua_hook_specs(&load);
+                for warning in &specs.1 {
+                    outcome.warnings.push(format!("lua hook: {warning}"));
+                }
+                rescanned_lua = Some(RescannedLua {
+                    commands: load.commands,
+                    hooks: specs.0,
+                });
+            }
+            Err(error) => outcome
+                .warnings
+                .push(format!("lua rescan failed; previous scripts kept: {error}")),
+        }
+    }
+
     // ---- apply: hooks snapshot + config_change fire gate ----------------
     // The fire gate is the ACTUAL SWAP (2026-10-02 review fix): the event
     // fires from the runner that was just installed — never from the stale
@@ -599,6 +673,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         }
     }
     // ---- operator-facing summary + baseline adoption --------------------
+    outcome.rescanned_lua = rescanned_lua;
     outcome.infos.insert(0, report.summary_text());
     let restarts = report.restart_keys();
     if !restarts.is_empty() {
@@ -856,10 +931,21 @@ pub(crate) fn spawn_extension_reload_watcher_tuned(
                 std::sync::Arc::new(|events: u64, dropped: u64| {
                     shadow_diag::record_watcher_events(events, dropped);
                 });
-            let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch_with_observer(
+            // The phase face (2026-10-24): the watcher reports which step it
+            // is in, so a spin alert names the LOOP and not just the thread —
+            // the 2026-10-23 incident's largest gap. `PhaseMark::enter` is one
+            // mutex-guarded static store per phase transition: no allocation,
+            // no I/O, and it keeps `shadow-config` free of a diag dependency
+            // (the closure travels down, the mark lives here).
+            let phase: shadow_config::reload::watcher::PhaseObserver =
+                std::sync::Arc::new(|label: &'static str| {
+                    shadow_diag::WATCHER_PHASE.enter(label);
+                });
+            let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch_with_phase_observer(
                 &roots,
                 std::time::Duration::from_millis(300),
                 Some(observer),
+                Some(phase),
             ) else {
                 return;
             };
@@ -1127,6 +1213,9 @@ mod tests {
             global_commands_dir: None,
             reserved_command_names: Vec::new(),
             lua_hooks: Vec::new(),
+            // Test faces never rescan Lua (the assertions are about the
+            // non-Lua classes), so the flag latch stays absent.
+            flags: None,
             commands_baseline: Vec::new(),
             auto: false,
         };
@@ -1164,6 +1253,9 @@ mod tests {
             global_commands_dir: None,
             reserved_command_names: Vec::new(),
             lua_hooks: Vec::new(),
+            // Test faces never rescan Lua (the assertions are about the
+            // non-Lua classes), so the flag latch stays absent.
+            flags: None,
             commands_baseline: Vec::new(),
             auto,
         }
@@ -2707,6 +2799,126 @@ mod tests {
         assert!(
             swapped.iter().any(|spec| spec.name == "bad"),
             "the swap still landed: {swapped:?}"
+        );
+    }
+
+    // --- Lua rescan (REQ-SHADOW-043-CLI, 2026-10-24) ----------------------
+    //
+    // Before this, a `/reload` re-registered the SAME boot bindings: the
+    // watcher detected a `.shadow/lua/` edit, the allowlist admitted the path,
+    // and the reload then applied the change to nothing. These pin the
+    // consumer.
+
+    /// A project whose Lua channel is on, with one module registering a
+    /// command whose returned text names `label`.
+    fn project_with_lua_module(root: &Path, label: &str) {
+        write(
+            root.join("shadow.toml").as_path(),
+            "[lua]\nenabled = true\n\n[flags]\nexperimental_lua = true\n",
+        );
+        write(
+            root.join(".git").join("HEAD").as_path(),
+            "ref: refs/heads/main\n",
+        );
+        write(
+            root.join(".shadow")
+                .join("lua")
+                .join("probe")
+                .join("init.lua")
+                .as_path(),
+            &format!(
+                "shadow.register_command(\"probe-cmd\", function(args) return \"{label}\" end)"
+            ),
+        );
+    }
+
+    fn flags_with_lua() -> shadow_flags::FlagState {
+        let (state, warnings) = shadow_flags::FlagState::from_overrides_report(vec![(
+            "experimental_lua".to_owned(),
+            true,
+        )]);
+        assert!(warnings.is_empty(), "the flag seeds clean: {warnings:?}");
+        state
+    }
+
+    #[tokio::test]
+    async fn test_reload_rescans_lua_commands() {
+        let (root, _guard) = temp_root();
+        project_with_lua_module(&root, "version-one");
+        let config = crate::run::load_config_for_dir(root.clone(), true).expect("config loads");
+        let flags = flags_with_lua();
+
+        let first = crate::run::rescan_lua_payloads_for_reload(&flags, Some(&config), &root)
+            .await
+            .expect("rescan runs");
+        assert_eq!(first.commands.len(), 1, "one lua command registers");
+        assert_eq!(first.commands[0].name, "probe-cmd");
+
+        write(
+            root.join(".shadow")
+                .join("lua")
+                .join("probe")
+                .join("init.lua")
+                .as_path(),
+            "shadow.register_command(\"probe-cmd\", function(args) return \"version-two\" end)\nshadow.register_command(\"second-cmd\", function(args) return \"extra\" end)",
+        );
+        let second = crate::run::rescan_lua_payloads_for_reload(&flags, Some(&config), &root)
+            .await
+            .expect("rescan runs");
+        let names: Vec<&str> = second
+            .commands
+            .iter()
+            .map(|binding| binding.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["probe-cmd", "second-cmd"],
+            "the rescan sees the edited module, not a cached boot snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_rescan_skips_when_lua_channel_disabled() {
+        let (root, _guard) = temp_root();
+        write(
+            root.join("shadow.toml").as_path(),
+            "[lua]\nenabled = false\n\n[flags]\nexperimental_lua = true\n",
+        );
+        write(
+            root.join(".git").join("HEAD").as_path(),
+            "ref: refs/heads/main\n",
+        );
+        write(
+            root.join(".shadow")
+                .join("lua")
+                .join("probe")
+                .join("init.lua")
+                .as_path(),
+            "shadow.register_command(\"probe-cmd\", function(args) return \"x\" end)",
+        );
+        let config = crate::run::load_config_for_dir(root.clone(), true).expect("config loads");
+        let flags = flags_with_lua();
+        let load = crate::run::rescan_lua_payloads_for_reload(&flags, Some(&config), &root)
+            .await
+            .expect("rescan runs");
+        assert!(
+            load.commands.is_empty(),
+            "the disabled channel yields no bindings"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_rescan_skips_without_experimental_flag() {
+        let (root, _guard) = temp_root();
+        project_with_lua_module(&root, "ignored");
+        let config = crate::run::load_config_for_dir(root.clone(), true).expect("config loads");
+        let (flags, _warnings) = shadow_flags::FlagState::from_overrides_report(Vec::new());
+        let load = crate::run::rescan_lua_payloads_for_reload(&flags, Some(&config), &root)
+            .await
+            .expect("rescan runs");
+        assert!(
+            load.commands.is_empty(),
+            "a channel with the flag off yields no bindings"
         );
     }
 }

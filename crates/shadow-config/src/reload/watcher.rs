@@ -71,6 +71,22 @@ fn is_write_family(kind: notify::EventKind) -> bool {
 /// way.
 pub type EventObserver = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
+/// Receives the watcher's CURRENT PHASE label as the loop enters each step
+/// (`opt.md` 4.2(2), 2026-10-24).
+///
+/// This is the code-attribution face the 2026-10-23 incident lacked: the
+/// bundle could name a thread and its CPU, never the loop it was spinning in.
+/// Stack capture was rejected as the mechanism — `/proc/<tid>/stack` needs
+/// CAP_SYS_ADMIN even for one's own process (measured: Permission denied), the
+/// `backtrace` crate only unwinds the CALLING thread, and signal-based
+/// sampling is not async-signal-safe while Windows has no signal equivalent.
+/// A `&'static str` handed to a closure costs one store, allocates nothing, and
+/// is the same code on all three platforms.
+///
+/// The closure shape keeps `shadow-config` free of a `shadow-diag`
+/// dependency, exactly like [`EventObserver`].
+pub type PhaseObserver = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+
 /// A debounced watcher over one or more directory roots.
 #[derive(Debug)]
 pub struct DebouncedWatcher {
@@ -176,6 +192,21 @@ impl DebouncedWatcher {
         debounce: Duration,
         observer: Option<EventObserver>,
     ) -> Result<Self, String> {
+        Self::watch_with_phase_observer(roots, debounce, observer, None)
+    }
+
+    /// [`Self::watch_with_observer`] plus the phase face (2026-10-24): the
+    /// loop reports which step it is in, so an alert can name it.
+    ///
+    /// # Errors
+    ///
+    /// Same face as [`Self::watch`].
+    pub fn watch_with_phase_observer(
+        roots: &[(PathBuf, bool)],
+        debounce: Duration,
+        observer: Option<EventObserver>,
+        phase: Option<PhaseObserver>,
+    ) -> Result<Self, String> {
         // `notify` only ships an `EventHandler` impl for the UNBOUNDED
         // `mpsc::Sender`, so the bound lives in this closure: a full queue
         // drops the event instead of growing without limit (see
@@ -275,7 +306,15 @@ impl DebouncedWatcher {
                             // 113 zero-change rounds).
                             total_events += 1;
                             if is_write_family(event.kind) {
+                                // Phase mark: this is the loop the incident's
+                                // quadratic `pending.contains` scan lived in.
+                                if let Some(mark) = phase.as_ref() {
+                                    mark("watcher.debounce.insert");
+                                }
                                 core.on_event(started.elapsed(), event.paths);
+                                if let Some(mark) = phase.as_ref() {
+                                    mark("watcher.idle");
+                                }
                             }
                         }
                         Ok(Err(_)) => {}
@@ -284,10 +323,16 @@ impl DebouncedWatcher {
                             // decides whether the silence has lasted the full
                             // window. A send failure means the receiver went
                             // away: stop watching.
+                            if let Some(mark) = phase.as_ref() {
+                                mark("watcher.flush");
+                            }
                             for path in core.on_quiet_tick(started.elapsed(), debounce) {
                                 if out_tx.send(path).is_err() {
                                     return;
                                 }
+                            }
+                            if let Some(mark) = phase.as_ref() {
+                                mark("watcher.idle");
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -358,6 +403,46 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "40k distinct paths took {elapsed:?} (quadratic dedupe is back)"
+        );
+    }
+
+    /// The phase face (2026-10-24): the loop reports which step it is in, so
+    /// an alert can name the loop rather than only the thread.
+    #[test]
+    fn test_phase_observer_reports_the_watcher_step() {
+        let (dir, _guard) = temp_dir();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let phase: super::PhaseObserver = std::sync::Arc::new(move |label: &'static str| {
+            sink.lock().expect("phase lock").push(label);
+        });
+        let _watcher = DebouncedWatcher::watch_with_phase_observer(
+            &[(dir.clone(), true)],
+            Duration::from_millis(80),
+            None,
+            Some(phase),
+        )
+        .expect("watches");
+        // One write drives the debounce-insert mark; the quiet tick that
+        // follows drives the flush mark.
+        std::fs::write(dir.join("probe.txt"), b"x").expect("writes");
+        let deadline = std::time::Instant::now() + Duration::from_millis(1_500);
+        while std::time::Instant::now() < deadline {
+            let marked = seen.lock().expect("phase lock").clone();
+            if marked.contains(&"watcher.flush") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let marked = seen.lock().expect("phase lock").clone();
+        assert!(
+            marked.contains(&"watcher.debounce.insert"),
+            "the debounce step is marked: {marked:?}"
+        );
+        assert!(
+            marked.contains(&"watcher.flush"),
+            "the flush step is marked: {marked:?}"
         );
     }
 

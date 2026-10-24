@@ -8653,6 +8653,42 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 压缩回合完成
   那么 台账为空（压缩逐出 read 结果后台账不再承认旧观察）
 
+场景: mtime 相等但内容不同被拒（2026-10-24 整改）
+  测试:
+    过滤: test_equal_mtime_with_changed_content_is_refused
+    层级: 单元
+    替身: 真实临时目录
+  假设 read 已记录目标文件
+  当 盘面在同一 mtime tick 内被原地改写（formatter / `sed -i` / 原地重写编辑器）
+  那么 write 被拒——mtime 不是内容身份的代理，"mtime 相等 ⇒ 未变更"是洞，
+    门必须确证磁盘字节就是模型观察到的那些
+
+场景: 被跟踪路径消失被拒而非当创建面（2026-10-24 整改）
+  测试:
+    过滤: test_tracked_path_that_vanished_is_refused
+    层级: 单元
+    替身: 真实临时目录
+  假设 台账已跟踪某路径
+  当 该路径在磁盘上消失（原子保存的 write-temp→rename 窗口、`git checkout`、
+    格式化器保存）
+  那么 write 被拒并携带 `VANISHED_MESSAGE`——放行会覆盖模型从未见过的内容
+
+场景: 观测窗口只比对自身窗口
+  测试:
+    过滤: test_windowed_observation_compares_its_own_window
+    层级: 单元
+  假设 read 只取了文件的一个行窗口
+  当 写门确证内容
+  那么 只比对那条窗口，不把窗口外内容当作已观察
+
+场景: 窗口观测捕获上方插入导致的位移
+  测试:
+    过滤: test_windowed_observation_catches_lines_shifted_above
+    层级: 单元
+  假设 读窗口上方被插入了新行，窗口内文本因此位移
+  当 写门确证内容
+  那么 位移被识别为变更并拒绝
+
 场景: mtime 严格回退被拒
   测试:
     过滤: test_rollback_mtime_refused_when_content_differs

@@ -26,6 +26,8 @@ use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 use shadow_protocol::StartupProfile;
@@ -360,7 +362,17 @@ pub enum Command {
         init: bool,
     },
     /// Run environment / configuration health checks.
-    Doctor,
+    Doctor {
+        /// Offline symbolization for a diagnostics bundle's captured stack
+        /// (REQ-SHADOW-047). Release artifacts are stripped, so a bundle
+        /// records `module+0xoffset` coordinates; this resolves them against a
+        /// build that carries line tables.
+        ///
+        /// Build the matching artifact with:
+        /// `cargo build --profile symbolized -p shadow-cli`
+        #[command(subcommand)]
+        action: Option<DoctorCommand>,
+    },
     /// Print resource-usage summaries from the diagnostics metrics logs
     /// (REQ-SHADOW-047: `~/.shadow/diagnostics/metrics/`).
     Stats {
@@ -408,6 +420,26 @@ pub enum Command {
         /// The subcommand: set / get / list / remove / passwd / run.
         #[command(subcommand)]
         action: VaultAction,
+    },
+}
+
+/// `shadow doctor`'s optional sub-actions.
+#[derive(Debug, Subcommand)]
+pub enum DoctorCommand {
+    /// Resolve a bundle's captured-stack offsets into function names and lines.
+    ///
+    /// Bundles record `module+0xoffset` (release artifacts are stripped), so
+    /// resolution needs the build that produced them WITH line tables:
+    /// `cargo build --profile symbolized -p shadow-cli`.
+    Symbols {
+        /// The incident bundle directory (its `crash.txt` is read). Defaults to
+        /// the most recent bundle under `~/.shadow/diagnostics/incidents/`.
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// The artifact to resolve against. Defaults to each frame's own
+        /// recorded module path.
+        #[arg(long)]
+        binary: Option<PathBuf>,
     },
 }
 
@@ -802,11 +834,16 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             config_cmd(init)
         }
-        Some(Command::Doctor) => {
+        Some(Command::Doctor { action }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "doctor", NO_FLAGS) {
                 return code;
             }
-            doctor_cmd()
+            match action {
+                None => doctor_cmd(),
+                Some(DoctorCommand::Symbols { bundle, binary }) => {
+                    diag::symbols_cmd(bundle.as_deref(), binary.as_deref())
+                }
+            }
         }
         Some(Command::Stats { last, session }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "stats", NO_FLAGS) {

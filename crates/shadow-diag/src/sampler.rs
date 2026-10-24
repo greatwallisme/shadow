@@ -443,15 +443,138 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::RawSample;
+    use super::{RawSample, RawThread};
 
-    /// Minimal macOS face: resident size from `proc_pid_rusage`, cumulative
-    /// CPU from `getrusage(RUSAGE_SELF)`. The CPU source is deliberate: the
-    /// `rusage_info` `ri_user_time` / `ri_system_time` counters are Mach
-    /// absolute-time units, which equal nanoseconds only on Intel — on Apple
-    /// Silicon (timebase 125/3) reading them as ns under-reports CPU ~41x.
-    /// `getrusage` returns plain microsecond `timeval`s on every Mac.
-    /// Threads/fds stay `None` (no cheap stable face; documented degrade,
+    /// Reads every thread's cumulative CPU through Mach.
+    ///
+    /// `task_threads` hands back a port right for EACH thread plus one array
+    /// allocation. Both are kernel resources: at the 1 s sampling cadence an
+    /// un-deallocated port leaks a kernel object per thread per second. Every
+    /// path below therefore deallocates, including the early `continue`s.
+    ///
+    /// Time source: `thread_basic_info.user_time` / `system_time` are
+    /// `time_value_t` (seconds + microseconds), NOT Mach absolute ticks — so
+    /// unlike `rusage_info`'s `ri_user_time` they need no timebase scaling and
+    /// are correct on Apple Silicon.
+    /// The task port of THIS process.
+    ///
+    /// Mach's `mach_task_self()` is a macro over this global; `libc`'s
+    /// function form is deprecated in favour of the `mach2` crate, which this
+    /// crate does not depend on. Reading the global keeps the dependency list
+    /// unchanged: libSystem installs it at process start and never rewrites
+    /// it, so a volatile read is both correct and what tells LLVM not to cache
+    /// the value across the calls below.
+    fn task_self() -> libc::mach_port_t {
+        unsafe extern "C" {
+            static mach_task_self_: libc::mach_port_t;
+        }
+        // SAFETY: the symbol is a plain initialized global in libSystem.
+        unsafe { std::ptr::read_volatile(&raw const mach_task_self_) }
+    }
+
+    fn read_threads() -> Option<Vec<RawThread>> {
+        let mut list: *mut libc::mach_port_t = std::ptr::null_mut();
+        let mut count: libc::mach_msg_type_number_t = 0;
+        // mach_port_deallocate is not re-exported by `libc`; both parameters
+        // are Mach's 32-bit `natural_t` on every 64-bit Apple ABI.
+        unsafe extern "C" {
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        }
+        // SAFETY: task_threads fills a caller-owned array pointer + count; on
+        // success both are ours to free (vm_deallocate + one port right each).
+        let kr = unsafe { libc::task_threads(task_self(), &mut list, &mut count) };
+        if kr != 0 || list.is_null() {
+            return None;
+        }
+        let mut threads = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            // SAFETY: `count` entries were written by task_threads.
+            let port = unsafe { *list.add(index) };
+            let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+            let mut info_count = libc::THREAD_BASIC_INFO_COUNT;
+            // SAFETY: thread_info writes at most THREAD_BASIC_INFO_COUNT ints
+            // into `info`, whose size is exactly that struct.
+            let info_kr = unsafe {
+                libc::thread_info(
+                    port,
+                    libc::THREAD_BASIC_INFO as u32,
+                    std::ptr::from_mut(&mut info).cast(),
+                    &mut info_count,
+                )
+            };
+            if info_kr == 0 {
+                let user = time_value_ns(info.user_time);
+                let system = time_value_ns(info.system_time);
+                // A Mach port maps to a pthread handle for the NAME lookup
+                // only; the sampler's own attribution key stays the port id.
+                let pthread = unsafe { libc::pthread_from_mach_thread_np(port) };
+                threads.push(RawThread {
+                    tid: u64::from(port),
+                    name: thread_name(pthread).unwrap_or_else(|| port.to_string()),
+                    cpu_time_ns: user + system,
+                });
+            }
+            // SAFETY: releasing the right we were just granted; done for every
+            // port including the ones whose info read failed.
+            unsafe {
+                mach_port_deallocate(task_self(), port);
+            }
+        }
+        // SAFETY: frees the array task_threads allocated via vm_allocate;
+        // `vm_address_t` is a plain integer address, not a pointer.
+        unsafe {
+            libc::vm_deallocate(
+                task_self(),
+                list as libc::vm_address_t,
+                count as usize * std::mem::size_of::<libc::mach_port_t>(),
+            );
+        }
+        Some(threads)
+    }
+
+    /// A `time_value_t` as nanoseconds.
+    fn time_value_ns(value: libc::time_value_t) -> u128 {
+        let seconds = u128::try_from(value.seconds).unwrap_or(0);
+        let micros = u128::try_from(value.microseconds).unwrap_or(0);
+        seconds * 1_000_000_000 + micros * 1_000
+    }
+
+    /// The pthread's name, when the kernel carries one.
+    ///
+    /// macOS seeds every pthread with the PROCESS name, so an unnamed thread
+    /// reports "shadow" exactly like Linux's `comm` collision — the diag
+    /// reader must still use the port id to tell threads apart.
+    fn thread_name(pthread: libc::pthread_t) -> Option<String> {
+        if pthread == 0 {
+            return None;
+        }
+        let mut buffer = [0 as libc::c_char; 64];
+        // SAFETY: pthread_getname_np writes at most `len` bytes into a
+        // caller-owned buffer and NUL-terminates.
+        let code = unsafe { libc::pthread_getname_np(pthread, buffer.as_mut_ptr(), buffer.len()) };
+        if code != 0 {
+            return None;
+        }
+        let text: Vec<u8> = buffer
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .map(|byte| *byte as u8)
+            .collect();
+        String::from_utf8(text).ok().filter(|name| !name.is_empty())
+    }
+
+    /// The macOS face: resident size from `proc_pid_rusage`, cumulative CPU
+    /// from `getrusage(RUSAGE_SELF)`, plus PER-THREAD CPU from Mach.
+    ///
+    /// The process CPU source is deliberate: the `rusage_info`
+    /// `ri_user_time` / `ri_system_time` counters are Mach absolute-time
+    /// units, which equal nanoseconds only on Intel — on Apple Silicon
+    /// (timebase 125/3) reading them as ns under-reports CPU ~41x.
+    /// `getrusage` returns plain microsecond `timeval`s on every Mac. The
+    /// per-thread path does not share that trap: `thread_basic_info` is
+    /// already in seconds + microseconds.
+    ///
+    /// fds stay `None` (no cheap stable face; documented degrade,
     /// REQ-SHADOW-047-DIAG).
     pub(super) fn read() -> RawSample {
         let mut raw = RawSample::default();
@@ -481,6 +604,7 @@ mod macos {
         if let Some(usage) = usage {
             raw.cpu_time_ns = Some(timeval_ns(usage.ru_utime) + timeval_ns(usage.ru_stime));
         }
+        raw.per_thread = read_threads();
         raw
     }
 
@@ -494,14 +618,143 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::RawSample;
+    use super::{RawSample, RawThread};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetThreadDescription,
+        GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
 
-    /// Minimal Windows face via psapi + kernel32 times: working set as RSS
-    /// and cumulative CPU. Threads/fds stay `None` (documented degrade).
+    /// Reads every thread's cumulative CPU through a Toolhelp snapshot.
+    ///
+    /// `CreateToolhelp32Snapshot` enumerates threads SYSTEM-WIDE on Windows;
+    /// `th32OwnerProcessID` is what narrows it to this process. Each opened
+    /// thread handle is closed on every path.
+    ///
+    /// Time split: `GetThreadTimes` reports kernel and user time as separate
+    /// FILETIMEs, which this sums — the same shape Linux's `utime + stime`
+    /// produces, so the delta math downstream stays platform-blind.
+    fn read_threads() -> Option<Vec<RawThread>> {
+        // SAFETY: returns an owned snapshot handle (or a null / INVALID
+        // sentinel); closed exactly once below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: no pointers involved; returns the calling process id.
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let mut threads = Vec::new();
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap_or(u32::MAX);
+        // SAFETY: the snapshot handle is live until CloseHandle below; the
+        // entry struct is caller-owned and sized as the API requires.
+        let mut walking = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while walking {
+            if entry.th32OwnerProcessID == own_pid
+                && let Some(thread) = read_one(entry.th32ThreadID)
+            {
+                threads.push(thread);
+            }
+            // SAFETY: same live snapshot handle; Thread32Next advances `entry`.
+            walking = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: the handle came from CreateToolhelp32Snapshot and is closed
+        // exactly once.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        Some(threads)
+    }
+
+    /// One thread's cumulative CPU and name, by kernel thread id.
+    fn read_one(tid: u32) -> Option<RawThread> {
+        // SAFETY: OpenThread returns an owned handle (or null); the desired
+        // access is the minimum that permits the two queries below.
+        let handle: HANDLE = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: four caller-owned FILETIME out-pointers; the handle is live.
+        let ok = unsafe {
+            GetThreadTimes(
+                handle,
+                std::ptr::from_mut(&mut creation),
+                std::ptr::from_mut(&mut exit),
+                std::ptr::from_mut(&mut kernel),
+                std::ptr::from_mut(&mut user),
+            )
+        } != 0;
+        let name = thread_name(handle).unwrap_or_else(|| tid.to_string());
+        // SAFETY: the handle is closed exactly once, on both outcomes.
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok.then(|| RawThread {
+            tid: u64::from(tid),
+            name,
+            cpu_time_ns: filetime_ns(kernel) + filetime_ns(user),
+        })
+    }
+
+    /// The thread's description, which Rust's `std` sets from
+    /// `thread::Builder::name`.
+    ///
+    /// Windows need not give an unnamed thread the process name (Linux's
+    /// `comm` fallback), so an unnamed thread reports its tid instead — still
+    /// an identity, which is what the diag reader needs.
+    fn thread_name(handle: HANDLE) -> Option<String> {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        // SAFETY: GetThreadDescription hands ownership of a NUL-terminated
+        // wide string allocated with the process allocator; released below.
+        let hr = unsafe { GetThreadDescription(handle, &mut raw) };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        // SAFETY: the API guarantees a NUL-terminated wide string.
+        let name = unsafe { wide_to_string(raw) };
+        // SAFETY: releasing the buffer the API just allocated; LocalFree is
+        // its documented counterpart.
+        unsafe {
+            windows_sys::Win32::Foundation::LocalFree(raw.cast());
+        }
+        name
+    }
+
+    /// Reads a NUL-terminated wide string allocated by Windows.
+    ///
+    /// # Safety
+    /// `text` must point to a valid NUL-terminated UTF-16 sequence.
+    unsafe fn wide_to_string(text: *const u16) -> Option<String> {
+        let mut length = 0usize;
+        loop {
+            // SAFETY: guaranteed by the caller's contract.
+            if unsafe { *text.add(length) } == 0 {
+                break;
+            }
+            length += 1;
+            if length > 1024 {
+                return None;
+            }
+        }
+        // SAFETY: the length was measured immediately above.
+        let slice = unsafe { std::slice::from_raw_parts(text, length) };
+        let value = String::from_utf16_lossy(slice);
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// The Windows face: psapi working set / pagefile as RSS / VMS,
+    /// cumulative process CPU from `GetProcessTimes`, plus PER-THREAD CPU from
+    /// a Toolhelp snapshot. fds stay `None` (documented degrade).
     pub(super) fn read() -> RawSample {
         let mut raw = RawSample::default();
         // SAFETY: GetCurrentProcess returns a pseudo-handle that never needs
@@ -533,11 +786,12 @@ mod windows {
                 raw.cpu_time_ns = Some(kernel_ns + user_ns);
             }
         }
+        raw.per_thread = read_threads();
         raw
     }
 
     /// A FILETIME is 100-ns ticks since 1601; only deltas are used.
-    fn filetime_ns(time: windows_sys::Win32::Foundation::FILETIME) -> u128 {
+    fn filetime_ns(time: FILETIME) -> u128 {
         let ticks = (u128::from(time.dwHighDateTime) << 32) | u128::from(time.dwLowDateTime);
         ticks * 100
     }

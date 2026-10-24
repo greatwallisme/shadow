@@ -2913,6 +2913,33 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 双闸任一关闭时组装注册表
   那么 全局目录零扫描零注册（与项目层同一零开销红线）
 
+场景: /reload 重扫 Lua 命令表（REQ-SHADOW-043-CLI 2026-10-24 修订）
+  测试:
+    过滤: test_reload_rescans_lua_commands
+    层级: 集成
+  假设 项目 `.shadow/lua/probe/init.lua` 注册一条命令，双闸全开
+  当 重扫载荷（同一入口 `/reload` 用），随后编辑脚本再重扫一次
+  那么 首次重扫得该命令绑定；编辑后重扫得更新后的命令集合（新命令出现）
+    ——重扫读的是磁盘现状而非启动快照。修订诱因：此前 `/reload` 重注册的是
+    **同一批启动绑定**，watcher 检出 `.shadow/lua` 编辑、白名单也放行了，但
+    reload 把它应用到空处（检有、消费者无）
+
+场景: Lua 通道关闭时重扫不复活
+  测试:
+    过滤: test_reload_rescan_skips_when_lua_channel_disabled
+    层级: 集成
+  假设 `[lua] enabled = false` 且脚本存在
+  当 重扫载荷
+  那么 零命令绑定——操作员关掉的通道不得被一次重载复活（同一开关，同一门）
+
+场景: experimental_lua 旗标关闭时重扫不复活
+  测试:
+    过滤: test_reload_rescan_skips_without_experimental_flag
+    层级: 集成
+  假设 `[lua] enabled = true` 但 `flags.experimental_lua` 未开
+  当 重扫载荷
+  那么 零命令绑定（双闸语义在重扫面同样成立）
+
 <!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
 ### Rule: closure-guards — 暗坑排除守卫
 

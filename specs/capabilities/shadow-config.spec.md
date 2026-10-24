@@ -652,6 +652,60 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   当 检查 watcher 武装点
   那么 rpc 与 interactive 走同一武装函数且不受 debug 门控
 
+<!-- 来源: opt.md 2026-10-23 CPU/内存整改（watcher 面，63110e3 + 2026-10-24 lua 消费者） -->
+### Rule: watcher-bounds — 事件批处理的有界与去重
+
+场景: 去重集合不是二次方
+  测试:
+    过滤: test_distinct_path_batch_is_not_quadratic
+    层级: 单元
+  假设 一个连续写入批次携带大量不同路径
+  当 去重累积该批次
+  那么 全批处理耗时随路径数线性增长（旧 `Vec::contains` 线性扫描在只增不减的
+    pending 上是二次方：实测 10k/20k/40k = 4.0/16.3/66.5 s，1:4:16）
+
+场景: 重复路径按首见序去重
+  测试:
+    过滤: test_duplicate_batch_dedupes_in_first_seen_order
+    层级: 单元
+  假设 同一路径在一个批次内重复出现
+  当 批次 flush
+  那么 该路径只出现一次且顺序为首次出现序（确定性，不依赖哈希序）
+
+场景: 原始事件通道有界
+  测试:
+    过滤: test_event_queue_is_bounded
+    层级: 单元
+  当 检查原始事件通道容量
+  那么 通道为有界（`EVENT_QUEUE_CAP`，且常量断言 ≤4096）——无界通道曾让
+    生产快于消费时 RSS 从 84 MB 涨到 2.49 GB
+
+场景: 监视根缺失被跳过
+  测试:
+    过滤: test_missing_root_is_skipped
+    层级: 单元
+  假设 白名单里的某个路径类在磁盘上不存在（如可选树 `.shadow/agents`）
+  当 武装 watcher
+  那么 该根被跳过，其余存在根照常监视（一个可选树缺失不得禁用整个 watcher）
+
+场景: 阶段观察器上报 watcher 步骤
+  测试:
+    过滤: test_phase_observer_reports_the_watcher_step
+    层级: 单元
+  假设 武装了阶段观察器的 watcher
+  当 一次写入驱动去抖插入与随后的静默 flush
+  那么 观察器收到 `watcher.debounce.insert` 与 `watcher.flush`（闭包注入，
+    使 shadow-config 不依赖 shadow-diag——分层是 diag 在 config 之上）
+
+场景: 持续写入下观测者仍上报计数
+  测试:
+    过滤: test_observer_reports_events_under_continuous_writes
+    层级: 单元
+  假设 一个持续写入流（从不让防抖窗安静）
+  当 越过上报间隔
+  那么 观测者仍发布事件计数——上报由时间驱动而非空闲驱动，因为写风暴永远
+    不会空闲，而那正是计数存在的状态
+
 <!-- 来源: shadow-228-hot-reload-wiring -->
 ### Rule: reload-hook — config_change 生产者
 

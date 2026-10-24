@@ -162,6 +162,8 @@ impl Detector {
                 rss_bytes: Some(latest.rss_bytes),
                 duration_ms: stagnant_ms,
                 hot_thread: latest.hot_threads.first().map(|thread| thread.name.clone()),
+                watcher_phase: crate::watcher_phase(),
+                hot_stack: crate::capture_hot_stack(latest),
                 at: now,
             });
         }
@@ -228,6 +230,8 @@ impl Detector {
             rss_bytes: Some(latest.rss_bytes),
             duration_ms: span_ms(slope_window),
             hot_thread: latest.hot_threads.first().map(|thread| thread.name.clone()),
+            watcher_phase: crate::watcher_phase(),
+            hot_stack: crate::capture_hot_stack(latest),
             at: now,
         })
     }
@@ -283,6 +287,8 @@ impl Detector {
             rss_bytes: Some(latest.rss_bytes),
             duration_ms: span_ms(span),
             hot_thread: latest.hot_threads.first().map(|thread| thread.name.clone()),
+            watcher_phase: crate::watcher_phase(),
+            hot_stack: crate::capture_hot_stack(latest),
             at: now,
         })
     }
@@ -309,6 +315,8 @@ impl Detector {
                     rss_bytes: Some(latest.rss_bytes),
                     duration_ms: lag,
                     hot_thread: None,
+                    watcher_phase: crate::watcher_phase(),
+                    hot_stack: None,
                     at: now,
                 })
             }
@@ -504,6 +512,49 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].alert, RESOURCE_ALERT_MEMORY_GROWTH);
         assert_eq!(alerts[0].rss_bytes, Some(199_999_960));
+    }
+
+    #[test]
+    fn test_memory_growth_needs_minimum_window() {
+        // Baseline gate (2026-10-23): a slope shorter than
+        // MIN_GROWTH_WINDOW_SECS is not evidence of growth. The pre-fix rule
+        // fired at 2 s uptime / 34 MB RSS because two adjacent samples plus
+        // `max(1)` turned warm-up allocator churn into "hundreds of MB/min".
+        let mut detector = Detector::new(&config());
+        // Two samples 5 s apart, RSS climbing fast enough that the naive
+        // slope would clear the budget — but the span is below the window.
+        let window = vec![
+            sample(0, 100, 34_000_000, Some(1)),
+            sample(5, 100, 74_000_000, Some(1)),
+        ];
+        let now = window.last().expect("window").ts;
+        let alerts = detector.evaluate(&window, 10, now);
+        assert!(
+            alerts.is_empty(),
+            "a sub-window slope must not alert: {alerts:?}"
+        );
+
+        // The same growth over a long-enough span DOES alert, so the test
+        // proves the threshold rather than pinning "never alerts".
+        let mut detector = Detector::new(&config());
+        let long: Vec<_> = (0..=60)
+            .map(|i| {
+                sample(
+                    i,
+                    100,
+                    100_000_000 + u64::try_from(i).unwrap_or(0) * 1_666_666,
+                    Some(1),
+                )
+            })
+            .collect();
+        let now = long.last().expect("window").ts;
+        let alerts = detector.evaluate(&long, 10, now);
+        assert_eq!(
+            alerts.len(),
+            1,
+            "the same slope over a full window alerts: {alerts:?}"
+        );
+        assert_eq!(alerts[0].alert, RESOURCE_ALERT_MEMORY_GROWTH);
     }
 
     #[test]

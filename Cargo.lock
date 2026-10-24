@@ -3725,6 +3725,7 @@ dependencies = [
 name = "shadow-diag"
 version = "0.1.0"
 dependencies = [
+ "backtrace",
  "chrono",
  "libc",
  "serde",

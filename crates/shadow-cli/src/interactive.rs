@@ -3932,8 +3932,8 @@ async fn event_loop(
         mut local_config_text,
         no_approve,
         project_trusted,
-        lua_commands,
-        lua_hooks,
+        mut lua_commands,
+        mut lua_hooks,
         mut reload_signal_rx,
         mut reload_watcher_stop,
         additional_signal_tx,
@@ -4607,6 +4607,10 @@ async fn event_loop(
                     global_commands_dir: None,
                     reserved_command_names: Vec::new(),
                     lua_hooks: lua_hooks.clone(),
+                    // The auto face never rescans Lua (an executable class
+                    // stays on the operator's explicit /reload), so it needs
+                    // no flag latch.
+                    flags: None,
                     commands_baseline: Vec::new(),
                     auto: true,
                 };
@@ -4945,18 +4949,30 @@ async fn event_loop(
                             }
                             return Ok(());
                         }
-                        RouteOutcome::Reloaded => {
-                            commands_baseline = swap_command_table(
-                                &mut dispatcher,
-                                &agent.tool_context().cwd.get(),
-                                project_trusted,
-                                &lua_commands,
-                                &skills,
-                                command_profile,
-                                model,
-                                &mut sources,
-                                crate::run::global_commands_dir().as_deref(),
-                            );
+                        RouteOutcome::Reloaded(rescanned) => {
+                            {
+                                // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
+                                // `.shadow/lua/`, so an edited script finally reaches the command
+                                // table and the hook runner. `None` keeps the boot bindings (auto
+                                // face, disabled channel, or a broken script already warned).
+                                if let Some(fresh) = rescanned {
+                                    {
+                                        lua_commands = fresh.commands;
+                                        lua_hooks = fresh.hooks;
+                                    }
+                                }
+                                commands_baseline = swap_command_table(
+                                    &mut dispatcher,
+                                    &agent.tool_context().cwd.get(),
+                                    project_trusted,
+                                    &lua_commands,
+                                    &skills,
+                                    command_profile,
+                                    model,
+                                    &mut sources,
+                                    crate::run::global_commands_dir().as_deref(),
+                                );
+                            }
                         }
                         RouteOutcome::Handled => match model.queued.pop_first() {
                             Some(next) => pending = Some(next),
@@ -5939,18 +5955,30 @@ async fn event_loop(
                     // command's own text was re-submitted through
                     // `drive_turn` — the shape is pinned by
                     // test_handled_route_never_reaches_drive_turn.
-                    RouteOutcome::Reloaded => {
-                        commands_baseline = swap_command_table(
-                            &mut dispatcher,
-                            &agent.tool_context().cwd.get(),
-                            project_trusted,
-                            &lua_commands,
-                            &skills,
-                            command_profile,
-                            model,
-                            &mut sources,
-                            crate::run::global_commands_dir().as_deref(),
-                        );
+                    RouteOutcome::Reloaded(rescanned) => {
+                        {
+                            // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
+                            // `.shadow/lua/`, so an edited script finally reaches the command
+                            // table and the hook runner. `None` keeps the boot bindings (auto
+                            // face, disabled channel, or a broken script already warned).
+                            if let Some(fresh) = rescanned {
+                                {
+                                    lua_commands = fresh.commands;
+                                    lua_hooks = fresh.hooks;
+                                }
+                            }
+                            commands_baseline = swap_command_table(
+                                &mut dispatcher,
+                                &agent.tool_context().cwd.get(),
+                                project_trusted,
+                                &lua_commands,
+                                &skills,
+                                command_profile,
+                                model,
+                                &mut sources,
+                                crate::run::global_commands_dir().as_deref(),
+                            );
+                        }
                     }
                     RouteOutcome::Handled => {}
                     // Only a genuine Prompt route drives a turn: submission,
@@ -6107,7 +6135,15 @@ async fn event_loop(
                                                 }
                                                 return Ok(());
                                             }
-                                            RouteOutcome::Reloaded => {
+                                            RouteOutcome::Reloaded(rescanned) => {
+                                                // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
+                                                // `.shadow/lua/`, so an edited script finally reaches the command
+                                                // table and the hook runner. `None` keeps the boot bindings (auto
+                                                // face, disabled channel, or a broken script already warned).
+                                                if let Some(fresh) = rescanned {
+                                                    lua_commands = fresh.commands;
+                                                    lua_hooks = fresh.hooks;
+                                                }
                                                 commands_baseline = swap_command_table(
                                                     &mut dispatcher,
                                                     &agent.tool_context().cwd.get(),
@@ -6196,7 +6232,13 @@ enum RouteOutcome {
     /// A manual `/reload` applied (REQ-SHADOW-043-CLI): the caller swaps
     /// the command table (the dispatcher, the Lua bindings and the diff
     /// baseline live in the caller's scope) and rebuilds the menu sources.
-    Reloaded,
+    ///
+    /// The payload is the re-scanned Lua binding set (`None` when the face
+    /// kept the boot scripts: auto face, disabled channel, or a broken
+    /// script). Carrying it here is what makes a Lua edit actually take
+    /// effect — the caller adopts it into its own `lua_commands` /
+    /// `lua_hooks` slots before swapping.
+    Reloaded(Option<crate::reload::RescannedLua>),
     /// The session exits here; the caller returns `Ok(())`.
     Exit,
 }
@@ -6945,6 +6987,7 @@ async fn submit_route(
                 global_commands_dir: crate::run::global_commands_dir(),
                 reserved_command_names,
                 lua_hooks: lua_hooks.to_vec(),
+                flags,
                 commands_baseline: commands_baseline.clone(),
                 auto: false,
             };
@@ -6986,7 +7029,7 @@ async fn submit_route(
             // REQ-SHADOW-043-CLI: the command table swap belongs to the
             // caller (it owns the mutable dispatcher, the Lua bindings and
             // the diff baseline) — the variant carries the signal.
-            return RouteOutcome::Reloaded;
+            return RouteOutcome::Reloaded(outcome.rescanned_lua);
         }
         // Contract 230: the /cd apply face. Validation and the move run
         // inline (a stat and an in-process slot swap; the awaited hook fire

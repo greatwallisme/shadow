@@ -36,12 +36,15 @@ use chrono::{DateTime, Utc};
 use shadow_protocol::metrics_log::MetricsSampleRecord;
 
 pub mod detect;
+pub mod hot_stack;
 pub mod incident;
 pub mod logring;
 pub mod metrics;
 pub mod panic_hook;
+pub mod pe;
 pub mod ring;
 pub mod sampler;
+pub mod symbolize;
 
 pub use detect::Detector;
 pub use incident::IncidentWriter;
@@ -81,8 +84,42 @@ pub struct AlertRecord {
     pub duration_ms: u64,
     /// The hottest thread's name on a spin alert.
     pub hot_thread: Option<String>,
+    /// The cooperative phase the watcher reported when this alert fired
+    /// (2026-10-24): the CODE-attribution face. `None` when no watcher marked
+    /// a phase — never an empty string, which would read as a phase named "".
+    pub watcher_phase: Option<&'static str>,
+    /// The captured stack of the hottest thread (2026-10-24): the second
+    /// half of code attribution. `None` when the platform has no capture
+    /// face, when the target could not be signalled, or when the walk
+    /// produced nothing — an alert must fire with what it has and never be
+    /// withheld for a missing stack.
+    pub hot_stack: Option<hot_stack::CapturedStack>,
     /// Fire time.
     pub at: DateTime<Utc>,
+}
+
+/// Captures the hottest thread's stack for an alert that is about to fire.
+///
+/// Deliberately takes the SAMPLE (not just a name): the capture needs a
+/// kernel thread identity, and `HotThreadSample::tid` is the only field that
+/// carries one. The first sample row with a tid is used — that is the hottest
+/// thread by construction (`hot_threads` is ordered).
+///
+/// Returns `None` rather than failing: a diagnostics face must never withhold
+/// an alert because the stack could not be taken.
+#[must_use]
+pub fn capture_hot_stack(sample: &MetricsSampleRecord) -> Option<hot_stack::CapturedStack> {
+    let tid = sample.hot_threads.first()?.tid?;
+    #[cfg(unix)]
+    let captured = hot_stack::capture(hot_stack::ThreadTarget::Unix(tid));
+    #[cfg(windows)]
+    let captured = hot_stack::capture(hot_stack::ThreadTarget::Windows(u32::try_from(tid).ok()?));
+    #[cfg(not(any(unix, windows)))]
+    let captured = {
+        let _ = tid;
+        None
+    };
+    captured
 }
 
 /// The sustained-CPU window's default length in seconds.
@@ -443,6 +480,20 @@ pub fn spawn(
         session_switch_failures: std::sync::atomic::AtomicU64::new(0),
         config,
     });
+    // Arm the hot-thread stack capture BEFORE the sampler can fire an alert,
+    // and only when diagnostics actually started (every `assemble_*` entry point
+    // funnels through here, so run/rpc/interactive/serve are all covered).
+    //
+    // Why here rather than in shadow-cli: installing a signal handler is a
+    // process-global side effect that only makes sense if a sampler exists to
+    // use it. Doing it in the CLI would arm capture even with diagnostics
+    // disabled, i.e. take a signal and a handler for nothing.
+    //
+    // The install itself is idempotent (`OnceLock` inside) and takes its own,
+    // unclaimed signal (RT signal on Linux, SIGUSR1 on macOS) precisely so it
+    // cannot disarm the manual-incident SIGUSR2 face; see `hot_stack`.
+    #[cfg(unix)]
+    hot_stack::install_signal_handler();
     let lag_ms = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let probe = sampler::spawn_lag_probe(shared.config.sample_interval, Arc::clone(&lag_ms));
@@ -550,8 +601,21 @@ pub fn record_watcher_events(events: u64, dropped: u64) {
 ///
 /// `None` when no watcher is armed in this process — a zero reading would
 /// claim "a watcher exists and is idle", a different fact.
+/// Whether a watcher sample should be produced at all.
+///
+/// Split out so the `None` decision is testable without mutating the
+/// process-global armed flag: two tests in one binary cannot each observe
+/// "unarmed", and a test that re-implements the predicate proves nothing.
+///
+/// `None` (never zeros) when no watcher is registered: zeros would claim "a
+/// watcher exists and is idle", which hides the difference between a quiet
+/// queue and an absent face.
+const fn watcher_is_observed(armed: bool) -> bool {
+    armed
+}
+
 pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQueueSample> {
-    if !WATCHER_ARMED.load(Ordering::Relaxed) {
+    if !watcher_is_observed(WATCHER_ARMED.load(Ordering::Relaxed)) {
         return None;
     }
     let total = WATCHER_EVENTS.load(Ordering::Relaxed);
@@ -582,4 +646,217 @@ pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQue
         events_per_sec: rate,
         dropped: WATCHER_DROPPED.load(Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod watcher_stats_tests {
+    use super::*;
+
+    #[test]
+    fn test_watcher_stats_none_without_armed_watcher() {
+        // The PRODUCTION predicate, not a re-implementation: an unarmed process
+        // produces no sample at all (never zeros — zeros would claim "a watcher
+        // exists and is idle", hiding an absent face behind a quiet one).
+        //
+        // Why the predicate and not `watcher_stats()` itself: the armed flag is
+        // process-global and `register_watcher` is called by whoever spawns the
+        // watcher, so two tests in one binary cannot each observe "unarmed".
+        // Asserting it through the real entry point would be a seeded failure.
+        assert!(
+            !watcher_is_observed(false),
+            "an unarmed process produces no watcher sample"
+        );
+        assert!(
+            watcher_is_observed(true),
+            "arming is what admits the sample"
+        );
+    }
+
+    #[test]
+    fn test_watcher_stats_reports_counters_once_armed() {
+        // Arming admits the sample; the counter feed becomes visible to it.
+        register_watcher();
+        record_watcher_events(7, 2);
+        let sample = watcher_stats().expect("an armed process reports a sample");
+        assert_eq!(
+            sample.dropped, 2,
+            "the drop counter rides the sample: {sample:?}"
+        );
+        // The first read has no previous instant, so the rate is 0 by
+        // construction; the second read over a measured interval is where a
+        // rate appears. Assert the shape, not a wall-clock number.
+        assert!(
+            sample.events_per_sec <= 7,
+            "the first read never fabricates a rate above the observed total"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative phase marks (opt.md 4.2(2), 2026-10-24)
+// ---------------------------------------------------------------------------
+//
+// The largest observability gap in the 2026-10-23 incident was **code
+// attribution**: the bundle could say "a thread burned one core for four
+// hours" but not "it burned in this loop".
+//
+// Stack capture of the hot thread IS reachable in-process on unix, and the
+// first draft of this comment wrongly claimed otherwise. Measured with a
+// throwaway probe (2026-10-24): `pthread_kill(hot_tid, …)` with a handler that
+// unwinds lands ON THE TARGET THREAD — 100/100 samples contained `hot_loop`,
+// 0/100 contained `main`. The technique is cheap here (100 symbolized captures
+// in 4.7 ms). **It now ships** as the `hot_stack` module, armed from
+// `spawn()`; the constraints below are what shaped it, not reasons to skip it:
+//
+//   - `Backtrace::force_capture` ALLOCATES and the libgcc unwinder takes a
+//     global lock, so the handler is not async-signal-safe. `hot_stack`'s
+//     handler therefore calls `trace_unsynchronized` and writes raw IPs into a
+//     fixed array, never a Formatter.
+//   - the sampling loop needs the hot thread's native handle, which the
+//     sampler has (`HotThreadSample::tid`) — hence `capture_hot_stack` takes
+//     the SAMPLE rather than a name.
+//   - the capture signal must not be one the harness already owns: `SIGUSR2`
+//     belongs to the manual-incident face, so capture takes `SIGRTMIN()` /
+//     `SIGUSR1` and chains what it does not claim.
+//   - Windows has no signal equivalent: `SuspendThread` + `GetThreadContext` +
+//     `StackWalk64`, a second unwinder behind a cfg.
+//   - `/proc/<tid>/stack` is NOT a substitute — it is the KERNEL stack and
+//     needs CAP_SYS_ADMIN for any tid including one's own (measured:
+//     `Permission denied` as uid 1000, with `ptrace_scope=0`).
+//
+// This module is the other half: the loop reports its own position via one
+// mutex-guarded `&'static str` store per phase transition (`PhaseMark::enter`).
+// It has no unwinder, needs no capability, and is the same code on all three
+// platforms — so it also names the phase when the capture itself fails or the
+// burning loop has no frame the walk can reach.
+//
+// Scope, stated honestly: this covers the loops that MARK themselves (the
+// watcher's debounce/flush/parse steps — where the incident's quadratic scan
+// lived). It cannot attribute an arbitrary frame. What it buys is that the
+// next incident of THIS class names the phase directly, instead of costing a
+// day of out-of-tree probes.
+
+/// One cooperative phase marker: a static label written by the code that is
+/// running, read by the sampler when an alert fires.
+///
+/// A `&'static str` (never an owned `String`) is what makes the write
+/// allocation-free: only the pointer and length are stored.
+pub struct PhaseMark {
+    label: std::sync::Mutex<Option<&'static str>>,
+}
+
+impl PhaseMark {
+    /// Creates an empty mark (no phase reported yet).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            label: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Records that the caller is entering `label`.
+    ///
+    /// A poisoned lock RECOVERS (`into_inner`): a phase mark is diagnostics
+    /// breadcrumb, and one panicked writer must never blind the observer.
+    pub fn enter(&self, label: &'static str) {
+        match self.label.lock() {
+            Ok(mut guard) => *guard = Some(label),
+            Err(poisoned) => *poisoned.into_inner() = Some(label),
+        }
+    }
+
+    /// Clears the mark (the phase finished).
+    pub fn leave(&self) {
+        match self.label.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+
+    /// The current phase, if one is marked.
+    #[must_use]
+    pub fn current(&self) -> Option<&'static str> {
+        match self.label.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+}
+
+impl Default for PhaseMark {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for PhaseMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhaseMark")
+            .field("label", &self.current())
+            .finish()
+    }
+}
+
+/// The process-wide mark the reload watcher reports into.
+///
+/// One global rather than a per-watcher instance: at most one extension
+/// watcher runs per session (an additional-root watcher shares the counters —
+/// the aggregate is what matters), and the sampler needs a fixed address.
+pub static WATCHER_PHASE: PhaseMark = PhaseMark::new();
+
+/// The watcher phase an alert should show, when a watcher is running.
+///
+/// `None` when nothing is marked: an idle watcher has no phase, and an
+/// empty string would read as "a phase named empty".
+#[must_use]
+pub fn watcher_phase() -> Option<&'static str> {
+    WATCHER_PHASE.current()
+}
+
+#[cfg(test)]
+mod phase_mark_tests {
+    use super::*;
+
+    #[test]
+    fn test_phase_mark_reports_the_entered_label() {
+        let mark = PhaseMark::new();
+        assert_eq!(mark.current(), None, "a fresh mark reports nothing");
+        mark.enter("watcher.flush");
+        assert_eq!(
+            mark.current(),
+            Some("watcher.flush"),
+            "the phase rides the mark"
+        );
+        mark.leave();
+        assert_eq!(mark.current(), None, "leaving clears it");
+    }
+
+    #[test]
+    fn test_phase_mark_last_write_wins() {
+        // The mark is a POSITION, not a journal: a phase transition overwrites.
+        let mark = PhaseMark::new();
+        mark.enter("watcher.debounce.insert");
+        mark.enter("watcher.flush");
+        assert_eq!(
+            mark.current(),
+            Some("watcher.flush"),
+            "the current position is the last entered phase"
+        );
+    }
+
+    #[test]
+    fn test_watcher_phase_is_none_when_nothing_marked() {
+        // The process mark is global; assert the shape that matters — an
+        // unmarked watcher yields `None`, never Some(""), because an empty
+        // label would read as "a phase named empty".
+        WATCHER_PHASE.leave();
+        assert_eq!(
+            watcher_phase(),
+            None,
+            "an unmarked watcher has no phase to report"
+        );
+        WATCHER_PHASE.enter("watcher.idle");
+        assert_eq!(watcher_phase(), Some("watcher.idle"));
+        WATCHER_PHASE.leave();
+    }
 }

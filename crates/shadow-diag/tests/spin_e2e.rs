@@ -11,6 +11,11 @@ use std::time::Duration;
 use shadow_diag::{AlertRecord, DiagConfig};
 use shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED;
 
+/// The burner publishes its own kernel tid here (a process-wide atomic, not a
+/// `thread_local`: the test thread reads it, and a thread_local set on the
+/// burner is invisible to every other thread).
+static BURNER_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_live_spin_detected_and_attributed() {
@@ -35,6 +40,10 @@ async fn test_live_spin_detected_and_attributed() {
     let burner = std::thread::Builder::new()
         .name("spin-burner".to_owned())
         .spawn(move || {
+            // SAFETY: gettid takes no arguments and reports this thread's own
+            // kernel id.
+            let own = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+            BURNER_TID.store(own, Ordering::SeqCst);
             let mut x: u64 = 0;
             while !burner_stop.load(Ordering::Relaxed) {
                 x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
@@ -85,6 +94,45 @@ async fn test_live_spin_detected_and_attributed() {
         .expect("a spin bundle was written");
     let threads = std::fs::read_to_string(bundle.path().join("threads.txt")).expect("thread table");
     assert!(threads.contains("spin-burner"), "{threads}");
+
+    // The CODE-attribution half: `spawn()` armed the capture handler, so the
+    // alert carries the burner's stack and the bundle renders it as
+    // module-relative coordinates.
+    let stack = alert
+        .hot_stack
+        .as_ref()
+        .expect("a spin alert carries the hot thread's captured stack");
+    assert!(
+        !stack.frames.is_empty(),
+        "the burner was running, so its stack has frames: {stack:?}"
+    );
+    // `handler_tid` is the PROCESS's burner tid — evidence the signal reached
+    // the thread the alert named, not merely that some handler ran.
+    let burner_tid = stack
+        .handler_tid
+        .expect("the unix capture reports which thread its handler ran on");
+    let named_tid = BURNER_TID.load(Ordering::SeqCst);
+    assert_ne!(named_tid, 0, "the burner published its tid");
+    assert_eq!(
+        burner_tid, named_tid,
+        "the captured stack belongs to the thread the alert named"
+    );
+    let crash = std::fs::read_to_string(bundle.path().join("crash.txt")).expect("crash record");
+    assert!(
+        crash.contains("hot thread stack"),
+        "the bundle must carry the captured stack block: {crash}"
+    );
+    assert!(
+        crash.contains("+0x"),
+        "every frame is a module-relative coordinate, not a bare runtime address: {crash}"
+    );
+    // And the offline symbolizer must be able to read that block back.
+    let coordinates = shadow_diag::symbolize::parse_coordinates(&crash);
+    assert_eq!(
+        coordinates.len(),
+        stack.frames.len(),
+        "the rendered block round-trips through the symbolizer's parser"
+    );
     assert!(handle.alert_count() >= 1);
     drop(handle);
     let _ = std::fs::remove_dir_all(&home);

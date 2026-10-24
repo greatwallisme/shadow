@@ -252,6 +252,48 @@ pub fn alert_summary(alert: &AlertRecord) -> String {
     line
 }
 
+/// `shadow doctor symbols`: resolve a bundle's stack offsets to names.
+///
+/// Reads `crash.txt` from the bundle (the file the alert face writes the
+/// captured stack into) and hands the block to `shadow_diag::symbolize`. With
+/// no `--bundle`, the most recent incident bundle is used — the common case
+/// right after an alert.
+#[must_use]
+pub fn symbols_cmd(bundle: Option<&std::path::Path>, binary: Option<&std::path::Path>) -> ExitCode {
+    let bundle_dir = if let Some(dir) = bundle {
+        dir.to_path_buf()
+    } else {
+        let Some(diagnostics) = shadow_diag::diagnostics_home() else {
+            eprintln!("shadow doctor symbols: cannot resolve the diagnostics home");
+            return ExitCode::FAILURE;
+        };
+        let Some((name, _)) = list_incidents(&diagnostics).into_iter().next() else {
+            eprintln!(
+                "shadow doctor symbols: no incident bundles under {}",
+                diagnostics.join("incidents").display()
+            );
+            return ExitCode::FAILURE;
+        };
+        diagnostics.join("incidents").join(name)
+    };
+    let crash = bundle_dir.join("crash.txt");
+    let text = match std::fs::read_to_string(&crash) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!(
+                "shadow doctor symbols: cannot read {}: {error}",
+                crash.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    print!(
+        "{}",
+        shadow_diag::symbolize::render_symbolized(&text, binary)
+    );
+    ExitCode::SUCCESS
+}
+
 /// The SIGUSR2 face (unix): each signal writes a `manual` incident bundle;
 /// with the `profiling` feature and `SHADOW_PPROF=1` it additionally captures
 /// a ~10s CPU flamegraph next to the bundle. Non-unix: a documented no-op

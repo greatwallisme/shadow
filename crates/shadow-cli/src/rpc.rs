@@ -608,6 +608,9 @@ pub async fn run(
                 global_commands_dir: None,
                 reserved_command_names: Vec::new(),
                 lua_hooks: Vec::new(),
+                // This is the auto face (never rescans Lua), so no flag
+                // latch is needed.
+                flags: None,
                 commands_baseline: Vec::new(),
                 auto: true,
             };

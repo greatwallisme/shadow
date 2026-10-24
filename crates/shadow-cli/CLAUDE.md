@@ -25,6 +25,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   启动装配检测未 ignore 项目库即 stderr 告警——子集匹配：精确行/`.shadow` 目录行/`*.enc`/
   `.shadow/.gitignore` 嵌套）+ `install_vault_source` 挂 precheck_hooks 单点
   覆盖 run/rpc/interactive/serve 四入口
+- `reload.rs` — 会话内 `/reload`（合约 228）：配置差异计算 + 五类热重载的应用面。**Lua 面在
+  2026-10-24 补齐消费者**：手工面（`auto == false`）重扫 `.shadow/lua/` 得
+  `RescannedLua { commands, hooks }` 挂 `ReloadOutcome.rescanned_lua`，调用方换入后重建命令表
+  （`RouteOutcome::Reloaded(Option<RescannedLua>)`）；自动面永不重扫（Lua 模块是可执行内容，
+  与 hooks/权限同一道显式闸），`ReloadFace.flags` 让重扫重判 `lua.enabled` 与
+  `flags.experimental_lua`（关掉的通道不得被一次重载复活）。**工具永不重注册**——改工具表会
+  移动 provider `tools` schema 并断缓存前缀
+- `diag.rs` — 诊断面的 CLI 侧：告警摘要、手动事故信号（`SIGUSR2`）、pprof 抓取，以及
+  `shadow doctor symbols [--bundle DIR] [--binary PATH]`（读 bundle 的 `crash.txt`，把
+  `module+0xoffset` 交给 `shadow_diag::symbolize` 还原函数名；`symbols` 是嵌套子命令，
+  故 `doctor` 的冻结 flag 列表仍为空）
 - 另有两个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查 + 034 冻结面版本/上游基线可见面）；
   v1 曾有独立 `reload` 子命令，合约 228 退役（cli ledger v5）——会话内 `/reload` 接管五类热重载；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
 

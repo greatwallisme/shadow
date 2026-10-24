@@ -172,9 +172,24 @@ pub(crate) fn write_bundle(
     };
     let mut crash: Option<String> = None;
     if let Some(alert) = trigger {
+        // The code attribution comes in two halves (2026-10-24): the phase the
+        // cooperative mark reported, and the hot thread's captured stack. The
+        // stack renders into the same crash record; symbolization happens here
+        // (never in the signal handler) because the target has resumed by now.
+        let stack_section = alert.hot_stack.as_ref().map_or_else(String::new, |stack| {
+            let mut section = String::from("\n");
+            section.push_str(&stack.render("hot thread stack (innermost first):"));
+            section
+        });
         crash = Some(format!(
-            "alert: {}\ncpu_milli_pct: {:?}\nrss_bytes: {:?}\nduration_ms: {}\nhot_thread: {:?}\n",
-            alert.alert, alert.cpu_milli_pct, alert.rss_bytes, alert.duration_ms, alert.hot_thread
+            "alert: {}\ncpu_milli_pct: {:?}\nrss_bytes: {:?}\nduration_ms: {}\n\
+             hot_thread: {:?}\nwatcher_phase: {:?}\n{stack_section}",
+            alert.alert,
+            alert.cpu_milli_pct,
+            alert.rss_bytes,
+            alert.duration_ms,
+            alert.hot_thread,
+            alert.watcher_phase
         ));
     }
     let dir = shared.incidents.write(

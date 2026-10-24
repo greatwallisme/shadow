@@ -2099,6 +2099,30 @@ pub(crate) async fn wire_lua_into_registry(
     wire_lua_into_registry_with_global_dir(registry, flags, config, cwd, global_lua_dir()).await
 }
 
+/// Re-runs the Lua module scan for a `/reload` WITHOUT touching the live
+/// tool registry (REQ-SHADOW-043-CLI, 2026-10-24).
+///
+/// The command/hook payloads a reload needs are independent of the registry
+/// they were bridged into — every binding carries its own sandbox arc plus
+/// the registry key into that sandbox, so a throwaway registry is enough to
+/// run the loader and drain them. Registering TOOLS again is deliberately not
+/// done here: a tool swap would change the provider `tools` schema mid-session
+/// and break the cache prefix, so tools stay as they were assembled at boot
+/// and only the command table / hook runner ride the reload.
+///
+/// The loader's tool registrations land in the throwaway registry and are
+/// dropped with it; only `commands` and `hooks` are returned. Warnings are
+/// returned verbatim so the caller can surface a broken script instead of
+/// silently keeping the previous bindings.
+pub(crate) async fn rescan_lua_payloads_for_reload(
+    flags: &shadow_flags::FlagState,
+    config: Option<&shadow_config::Config>,
+    cwd: &std::path::Path,
+) -> Result<shadow_lua::UserToolsLoad, String> {
+    let mut throwaway = shadow_core::tools::ToolRegistry::new();
+    wire_lua_into_registry(&mut throwaway, flags, config, cwd).await
+}
+
 /// [`wire_lua_into_registry`] with the global directory injected — the
 /// hermetic core the entry points wrap (tests pin behavior against fixture
 /// directories instead of the process HOME, which parallel tests must not
