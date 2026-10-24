@@ -54,8 +54,8 @@ fn test_watch_auto_reload() {
         "SKILL.md",
         "---\nname: a\ndescription: v1\n---\nbody\n",
     );
-    let watcher =
-        DebouncedWatcher::watch(&root, Duration::from_millis(500)).expect("watcher starts");
+    let watcher = DebouncedWatcher::watch(&[(root.clone(), true)], Duration::from_millis(500))
+        .expect("watcher starts");
     // Modify the file twice with an explicit within-window separation.
     write(
         &root,

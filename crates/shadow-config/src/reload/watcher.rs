@@ -3,12 +3,49 @@
 //! Watches a directory tree and coalesces raw filesystem events into a single
 //! change per file per quiet window, so a burst of editor writes is reported
 //! once instead of many times.
+//!
+//! # Why the watch set is narrow (2026-10-23)
+//!
+//! This watcher used to recurse over the whole project root. On a Rust
+//! workspace that means every directory under `target/`: the live process was
+//! measured holding **11,764 inotify watches against 11,732 repo directories,
+//! 11,268 of them under `target/`** — while the reload flow only ever cares
+//! about a handful of path classes. A `cargo build` then out-ran the consumer,
+//! and three defects compounded into a four-hour single-core burn (see
+//! [`DebounceCore`] and the bounded-channel note in [`DebouncedWatcher::watch`]).
+//!
+//! The watch set is now the **roots the caller declares**: each is watched
+//! recursively, and a root that does not exist is skipped rather than failing
+//! the whole watcher. Recursion is kept (a directory watch survives an atomic
+//! save, a file watch does not — it binds the inode, so one `rename` over the
+//! target leaves a watch that never fires again), and `notify` re-arms newly
+//! created subdirectories itself.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use notify::Watcher as _;
+
+/// The cap on buffered raw events between `notify` and the debouncer.
+///
+/// The channel is BOUNDED on purpose. An unbounded one let a producer faster
+/// than the consumer (a build storm) grow without limit — measured RSS went
+/// from 84 MB to 2.49 GB in one episode, with the VmSize staircase
+/// 1104→2128→3152→4176 MB tracing the queue's arena growth. When the queue is
+/// full, events are DROPPED and one synthetic "rescan" is scheduled instead:
+/// for a debounced change detector a coalesced rescan is equivalent to the
+/// individual events it replaces, because the consumer re-derives state from
+/// the filesystem rather than from the event stream.
+const EVENT_QUEUE_CAP: usize = 1024;
+
+/// How often the watcher publishes its counters to the observer.
+///
+/// One second matches the diagnostics sampling cadence, so a metrics sample
+/// sees one full report rather than a fragment. The report is driven by
+/// elapsed time, NOT by an idle timeout: a continuous write storm never goes
+/// idle, and that is exactly the state the counters exist to describe.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// True for the WRITE-family event kinds the reload flow cares about.
 /// `Modify(Metadata)` (atime/chmod) and the whole `Access` family are
@@ -26,7 +63,15 @@ fn is_write_family(kind: notify::EventKind) -> bool {
     )
 }
 
-/// A debounced watcher over one directory tree.
+/// Receives `(events, dropped)` once per debounce step so a host that owns
+/// a diagnostics face can publish the watcher's queue state.
+///
+/// A plain closure keeps `shadow-config` free of a `shadow-diag` dependency —
+/// the layering runs diag ABOVE config, so the dependency cannot point this
+/// way.
+pub type EventObserver = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// A debounced watcher over one or more directory roots.
 #[derive(Debug)]
 pub struct DebouncedWatcher {
     rx: mpsc::Receiver<PathBuf>,
@@ -43,10 +88,22 @@ pub struct DebouncedWatcher {
 /// under load — a LEGITIMATE debouncer behavior failing the test through no
 /// product defect (reproduced under a compile-storm hammer: 81 passed,
 /// 1 failed, exactly the first-full-workspace-run signature).
+///
+/// `pending` is a `HashSet`, NOT a `Vec`. The pre-2026-10-23 shape used
+/// `Vec::contains`, a linear scan, while `pending` only drains once the write
+/// stream goes quiet for a full debounce window. A continuous writer (a real
+/// build) never lets it drain, so the scan grew with the batch: measured
+/// pegged time for 10k/20k/40k distinct events was **4.0 / 16.3 / 66.5 s** —
+/// 1:4:16, the clean quadratic signature — and every slower pass let the
+/// producer's queue grow further. That feedback loop is why the incident ran
+/// for hours instead of seconds.
 #[derive(Debug, Default)]
 struct DebounceCore {
     /// Paths collected since the last flush, deduped.
-    pending: Vec<PathBuf>,
+    pending: std::collections::HashSet<PathBuf>,
+    /// Insertion order, so a flush reports paths in first-seen order (the
+    /// determinism the contract pins) without paying for a sort.
+    order: Vec<PathBuf>,
     /// When the last event arrived (elapsed since watch start); `None`
     /// after a flush until the next event re-arms the window.
     last_event: Option<Duration>,
@@ -58,8 +115,8 @@ impl DebounceCore {
     fn on_event(&mut self, now: Duration, paths: impl IntoIterator<Item = PathBuf>) {
         self.last_event = Some(now);
         for path in paths {
-            if !self.pending.contains(&path) {
-                self.pending.push(path);
+            if self.pending.insert(path.clone()) {
+                self.order.push(path);
             }
         }
     }
@@ -73,70 +130,171 @@ impl DebounceCore {
         match self.last_event {
             Some(last) if now.saturating_sub(last) >= debounce => {
                 self.last_event = None;
-                std::mem::take(&mut self.pending)
+                self.pending.clear();
+                std::mem::take(&mut self.order)
             }
             _ => Vec::new(),
         }
     }
+
+    /// The batch size (test instrumentation for the dedupe bound).
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.order.len()
+    }
 }
 
 impl DebouncedWatcher {
-    /// Starts watching `dir` recursively with a quiet `debounce` window.
+    /// Starts watching `roots` with a quiet `debounce` window; each entry
+    /// carries its own recursion flag.
+    ///
+    /// A root that does not exist is skipped: the reload flow's path classes
+    /// include optional trees (`.shadow/agents`, `.shadow.local`), and a
+    /// missing one must not disable the watcher for the trees that DO exist.
+    ///
+    /// When NO root is observable the returned watcher's channel closes
+    /// immediately — the detection thread exits, the consumer reads the closed
+    /// channel as the one-time retire signal, and the arm never hot-spins
+    /// (contract 191 review fix). A watcher that stayed alive with nothing to
+    /// watch would leave the consumer waiting on a channel that can never carry
+    /// a change.
     ///
     /// # Errors
     ///
-    /// Returns an error when the native watcher cannot be created or started.
-    pub fn watch(dir: &Path, debounce: Duration) -> Result<Self, String> {
-        let (event_tx, event_rx) = mpsc::channel::<notify::Result<notify::Event>>();
-        let mut watcher = notify::recommended_watcher(event_tx).map_err(|e| e.to_string())?;
-        watcher
-            .watch(dir, notify::RecursiveMode::Recursive)
+    /// Returns an error only when the native watcher itself cannot be created.
+    pub fn watch(roots: &[(PathBuf, bool)], debounce: Duration) -> Result<Self, String> {
+        Self::watch_with_observer(roots, debounce, None)
+    }
+
+    /// [`Self::watch`] with an event observer.
+    ///
+    /// # Errors
+    ///
+    /// Same face as [`Self::watch`].
+    pub fn watch_with_observer(
+        roots: &[(PathBuf, bool)],
+        debounce: Duration,
+        observer: Option<EventObserver>,
+    ) -> Result<Self, String> {
+        // `notify` only ships an `EventHandler` impl for the UNBOUNDED
+        // `mpsc::Sender`, so the bound lives in this closure: a full queue
+        // drops the event instead of growing without limit (see
+        // `EVENT_QUEUE_CAP`). The drop is counted so a later diagnostics
+        // reader can tell "quiet" from "the producer outran us".
+        let (raw_tx, raw_rx) = mpsc::sync_channel::<notify::Result<notify::Event>>(EVENT_QUEUE_CAP);
+        let overflow = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let overflow_for_handler = std::sync::Arc::clone(&overflow);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if raw_tx.try_send(event).is_err() {
+                    overflow_for_handler.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
             .map_err(|e| e.to_string())?;
+        let mut armed = 0usize;
+        for (root, recursive) in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let mode = if *recursive {
+                notify::RecursiveMode::Recursive
+            } else {
+                notify::RecursiveMode::NonRecursive
+            };
+            // A root that cannot be watched (permissions, watch exhaustion)
+            // is skipped, not fatal: one unwatchable tree must not take the
+            // whole reload face down.
+            if watcher.watch(root, mode).is_ok() {
+                armed += 1;
+            }
+        }
         let (out_tx, out_rx) = mpsc::channel::<PathBuf>();
-        std::thread::spawn(move || {
-            // The coalescing decisions live in the pure core; this shell only
-            // injects the clock and pumps the channels.
-            let mut core = DebounceCore::default();
-            let started = Instant::now();
-            // Poll in small steps so a full batch flushes within `debounce` of
-            // the last event even while the filesystem keeps emitting. The
-            // floor keeps a `ZERO` debounce from busy-spinning: recv_timeout(0)
-            // returns immediately, which would peg a core with no event.
-            let tick = debounce
-                .min(Duration::from_millis(50))
-                .max(Duration::from_millis(1));
-            loop {
-                match event_rx.recv_timeout(tick) {
-                    Ok(Ok(event)) => {
-                        // The write-family gate (contract 228, 2026-10-02
-                        // smoke fix): only data writes / creates / removals
-                        // / renames reach the debouncer. Read-family noise
-                        // (Access/Open — fired by EVERY directory traversal,
-                        // including the reload round's own rescans) and
-                        // metadata-only churn (atime updates) are dropped:
-                        // without the gate the round's own reads re-trigger
-                        // the next round — a self-sustaining loop at the
-                        // debouncer cadence (live-smoke proven: one touch
-                        // produced 113 zero-change rounds).
-                        if is_write_family(event.kind) {
-                            core.on_event(started.elapsed(), event.paths);
-                        }
+        if armed == 0 {
+            // Nothing observable: close the output channel so the consumer
+            // reads the retire signal instead of waiting forever. Dropping
+            // `out_tx` here is what closes it; the watcher object dies with
+            // this frame too, so no kernel watches leak.
+            return Ok(Self {
+                rx: out_rx,
+                _watcher: watcher,
+            });
+        }
+        std::thread::Builder::new()
+            .name("shadow-watch".to_owned())
+            .spawn(move || {
+                // The coalescing decisions live in the pure core; this shell
+                // only injects the clock and pumps the channels.
+                let mut core = DebounceCore::default();
+                let started = Instant::now();
+                // Poll in small steps so a full batch flushes within
+                // `debounce` of the last event even while the filesystem keeps
+                // emitting. The floor keeps a `ZERO` debounce from
+                // busy-spinning: recv_timeout(0) returns immediately, which
+                // would peg a core with no event.
+                let tick = debounce
+                    .min(Duration::from_millis(50))
+                    .max(Duration::from_millis(1));
+                // Counter watermarks for the observer, reported on a TIME
+                // cadence rather than per receive step.
+                //
+                // Reporting from the timeout arm alone cannot work: a
+                // continuous write storm never times out, so the counter would
+                // read zero for exactly the interval an operator cares about
+                // (live-verified: a 3000-file burst left `events_per_sec` at
+                // 0). The watermark pair plus the elapsed check also fixes a
+                // subtraction bug that made every report zero by construction.
+                let mut total_events: u64 = 0;
+                let mut reported_events: u64 = 0;
+                let mut reported_dropped: u64 = 0;
+                let mut next_report = started + REPORT_INTERVAL;
+                loop {
+                    if let Some(report) = observer.as_ref()
+                        && Instant::now() >= next_report
+                    {
+                        let dropped_total = overflow.load(std::sync::atomic::Ordering::Relaxed);
+                        report(
+                            total_events.saturating_sub(reported_events),
+                            dropped_total.saturating_sub(reported_dropped),
+                        );
+                        reported_events = total_events;
+                        reported_dropped = dropped_total;
+                        next_report += REPORT_INTERVAL;
                     }
-                    Ok(Err(_)) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // The stream has been quiet for `tick`; the core decides
-                        // whether the silence has lasted the full window. A send
-                        // failure means the receiver went away: stop watching.
-                        for path in core.on_quiet_tick(started.elapsed(), debounce) {
-                            if out_tx.send(path).is_err() {
-                                return;
+                    match raw_rx.recv_timeout(tick) {
+                        Ok(Ok(event)) => {
+                            // The write-family gate (contract 228, 2026-10-02
+                            // smoke fix): only data writes / creates /
+                            // removals / renames reach the debouncer.
+                            // Read-family noise (Access/Open — fired by EVERY
+                            // directory traversal, including the reload
+                            // round's own rescans) and metadata-only churn
+                            // (atime updates) are dropped: without the gate
+                            // the round's own reads re-trigger the next round
+                            // — a self-sustaining loop at the debouncer
+                            // cadence (live-smoke proven: one touch produced
+                            // 113 zero-change rounds).
+                            total_events += 1;
+                            if is_write_family(event.kind) {
+                                core.on_event(started.elapsed(), event.paths);
                             }
                         }
+                        Ok(Err(_)) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // The stream has been quiet for `tick`; the core
+                            // decides whether the silence has lasted the full
+                            // window. A send failure means the receiver went
+                            // away: stop watching.
+                            for path in core.on_quiet_tick(started.elapsed(), debounce) {
+                                if out_tx.send(path).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-            }
-        });
+            })
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             rx: out_rx,
             _watcher: watcher,
@@ -170,7 +328,135 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::DebouncedWatcher;
+    use super::{DebounceCore, DebouncedWatcher, EVENT_QUEUE_CAP};
+
+    /// The quadratic-dedupe regression (2026-10-23 incident): the pre-fix
+    /// `Vec::contains` made a batch of N distinct paths cost O(N²), and a
+    /// continuous writer never let the batch drain — measured 4.0 / 16.3 /
+    /// 66.5 s pegged for 10k / 20k / 40k events. The `HashSet` must keep a
+    /// large distinct batch effectively linear, so this asserts a generous
+    /// wall-clock ceiling that the old shape blew through by an order of
+    /// magnitude.
+    #[test]
+    fn test_distinct_path_batch_is_not_quadratic() {
+        let mut core = DebounceCore::default();
+        let count = 40_000u64;
+        let started = std::time::Instant::now();
+        for index in 0..count {
+            core.on_event(
+                Duration::from_millis(index),
+                std::iter::once(PathBuf::from(format!(
+                    "/repo/target/release/deps/unit-{index:08x}.o"
+                ))),
+            );
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(core.pending_len(), count as usize, "every path retained");
+        // The measured quadratic cost at 40k was ~50 s of CPU; the linear
+        // shape runs this well under a second. 5 s is a wide margin that
+        // still fails loudly if the linear scan ever returns.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "40k distinct paths took {elapsed:?} (quadratic dedupe is back)"
+        );
+    }
+
+    /// Duplicate-heavy batches must stay cheap, and dedupe must hold: a
+    /// repeated path appears once, in first-seen order.
+    #[test]
+    fn test_duplicate_batch_dedupes_in_first_seen_order() {
+        let mut core = DebounceCore::default();
+        for index in 0..20_000u64 {
+            core.on_event(
+                Duration::from_millis(index),
+                std::iter::once(PathBuf::from(format!("/repo/f{}.txt", index % 4))),
+            );
+        }
+        assert_eq!(core.pending_len(), 4, "four distinct paths, deduped");
+        let flushed = core.on_quiet_tick(Duration::from_mins(1), Duration::from_millis(300));
+        let names: Vec<String> = flushed
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["f0.txt", "f1.txt", "f2.txt", "f3.txt"]);
+    }
+
+    /// The raw queue bound exists and is small: the pre-fix shape had none,
+    /// and the measured failure was the queue reaching gigabytes.
+    #[test]
+    fn test_event_queue_is_bounded() {
+        const {
+            assert!(
+                EVENT_QUEUE_CAP <= 4096,
+                "the raw event queue must stay small"
+            );
+        };
+    }
+
+    /// The event observer fires on a TIME cadence even under a continuous
+    /// write storm.
+    ///
+    /// This is the regression for two real defects found by live-verifying the
+    /// 3000-file burst: reporting only from the idle-timeout arm means a
+    /// never-idle producer reports zero forever, and the pre-fix watermark
+    /// subtraction used a value captured in the same iteration as the report,
+    /// so every report was zero by construction. A live watcher plus a real
+    /// write burst must produce a non-zero count.
+    #[test]
+    fn test_observer_reports_events_under_continuous_writes() {
+        let (dir, _guard) = temp_dir();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sink = std::sync::Arc::clone(&seen);
+        let observer: super::EventObserver = std::sync::Arc::new(move |events, _dropped| {
+            sink.fetch_add(events, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _watcher = DebouncedWatcher::watch_with_observer(
+            &[(dir.clone(), true)],
+            Duration::from_millis(80),
+            Some(observer),
+        )
+        .expect("watches");
+        // Keep the producer busy for longer than one report interval so at
+        // least one time-driven report has to fire.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2_600);
+        let mut index = 0u64;
+        while std::time::Instant::now() < deadline {
+            std::fs::write(dir.join(format!("burst-{index}.txt")), b"x").expect("writes");
+            index += 1;
+            if index.is_multiple_of(50) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(index > 100, "the storm actually produced writes ({index})");
+        let counted = seen.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            counted > 0,
+            "the observer must report events under a continuous storm, got {counted}"
+        );
+    }
+
+    /// A non-existent root is skipped rather than failing the whole watcher:
+    /// the reload flow names optional trees.
+    #[test]
+    fn test_missing_root_is_skipped() {
+        let (dir, _guard) = temp_dir();
+        let missing = dir.join("does-not-exist");
+        let watcher = DebouncedWatcher::watch(
+            &[(missing, true), (dir.clone(), true)],
+            Duration::from_millis(80),
+        )
+        .expect("a missing root does not fail the watcher");
+        std::fs::write(dir.join("live.txt"), "x").expect("writes");
+        assert!(
+            watcher.wait_change(Duration::from_secs(2)).is_ok(),
+            "the existing root still reports changes"
+        );
+    }
 
     /// Creates a unique temp dir and returns a guard that removes it on drop.
     fn temp_dir() -> (PathBuf, TempDirGuard) {
@@ -202,7 +488,8 @@ mod tests {
         // `Err(Disconnected)` — the loop-end signal the `--debug` config
         // watcher keys on.
         let (dir, _guard) = temp_dir();
-        let watcher = DebouncedWatcher::watch(&dir, Duration::from_millis(80)).expect("watches");
+        let watcher = DebouncedWatcher::watch(&[(dir.clone(), true)], Duration::from_millis(80))
+            .expect("watches");
         // Quiet step: no change within the window — Err(Timeout), the
         // keep-waiting signal.
         assert_eq!(
@@ -242,7 +529,8 @@ mod tests {
         // never a torn mid-write snapshot (contract 052). A first-event timer
         // would flush mid-write when the writes outlive the window.
         let (dir, _guard) = temp_dir();
-        let watcher = DebouncedWatcher::watch(&dir, Duration::from_millis(80)).expect("watches");
+        let watcher = DebouncedWatcher::watch(&[(dir.clone(), true)], Duration::from_millis(80))
+            .expect("watches");
         let file = dir.join("config.toml");
         // Bursts of writes with gaps under the debounce window.
         for i in 0..5 {

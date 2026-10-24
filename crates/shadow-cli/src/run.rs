@@ -4475,39 +4475,47 @@ pub(crate) fn spawn_config_reload_debug_watcher_for_profile(
     if startup_profile.is_minimal() {
         return;
     }
-    std::thread::spawn(move || {
-        let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
-            &cwd,
-            std::time::Duration::from_millis(300),
-        ) else {
-            return;
-        };
-        let config_path = cwd.join("shadow.toml");
-        let mut last = std::fs::read_to_string(&config_path).ok();
-        // Long-lived wait (review fix): `wait_change` keeps quiet and death
-        // apart — a plain timeout re-arms the wait, only a gone watcher
-        // ends the thread. The first cut read `next_change(..).is_some()`,
-        // which collapses the two into one `None` and killed the loop
-        // after the first silent second, taking the config-reload face
-        // with it.
-        loop {
-            let changed = match watcher.wait_change(CONFIG_WATCH_WAIT_STEP) {
-                Ok(path) => path,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+    let _ = std::thread::Builder::new()
+        .name("shadow-watch-cfg".to_owned())
+        .spawn(move || {
+            // This watcher exists for the config file alone, so it arms exactly
+            // that file's directory, NON-recursively. Arming the whole project
+            // root (the pre-2026-10-23 shape) put every `target/` directory under
+            // a kernel watch for a face that only ever reads `shadow.toml`.
+            let roots = vec![(cwd.clone(), false)];
+            let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
+                &roots,
+                std::time::Duration::from_millis(300),
+            ) else {
+                return;
             };
-            // Only the project file's own changes re-read (review fix):
-            // the watch root is the whole cwd, so without the filter every
-            // target/ or .git/ churn would pay a read+parse+diff for a
-            // no-op summary.
-            if changed != config_path {
-                continue;
+            let config_path = cwd.join("shadow.toml");
+            let mut last = std::fs::read_to_string(&config_path).ok();
+            // Long-lived wait (review fix): `wait_change` keeps quiet and death
+            // apart — a plain timeout re-arms the wait, only a gone watcher
+            // ends the thread. The first cut read `next_change(..).is_some()`,
+            // which collapses the two into one `None` and killed the loop
+            // after the first silent second, taking the config-reload face
+            // with it.
+            loop {
+                let changed = match watcher.wait_change(CONFIG_WATCH_WAIT_STEP) {
+                    Ok(path) => path,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                };
+                // Only the project file's own changes re-read (review fix):
+                // the watch root is the whole cwd, so without the filter every
+                // target/ or .git/ churn would pay a read+parse+diff for a
+                // no-op summary.
+                if changed != config_path {
+                    continue;
+                }
+                let current = std::fs::read_to_string(&config_path).unwrap_or_default();
+                forward_config_reload_trace(&tx, last.as_deref(), &current);
+                last = Some(current);
             }
-            let current = std::fs::read_to_string(&config_path).unwrap_or_default();
-            forward_config_reload_trace(&tx, last.as_deref(), &current);
-            last = Some(current);
-        }
-    });
+        })
+        .ok();
 }
 
 #[allow(

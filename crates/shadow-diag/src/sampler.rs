@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use shadow_protocol::metrics_log::{HotThreadSample, MetricsSampleRecord};
+use shadow_protocol::metrics_log::{
+    HotThreadSample, MemoryBreakdown, MetricsSampleRecord, ThreadRoles, WatcherQueueSample,
+};
 
 use crate::{AlertRecord, Shared, detect::Detector, fire_alert, heartbeat_value};
 
@@ -28,6 +30,9 @@ pub struct RawSample {
     pub fds: Option<u32>,
     /// Per-thread cumulative CPU reads (Linux only).
     pub per_thread: Option<Vec<RawThread>>,
+    /// The memory split (`VmData`/`VmStk`/`VmExe`), when the platform
+    /// backend reads it in the same pass.
+    pub memory: Option<MemoryBreakdown>,
 }
 
 /// One thread's cumulative CPU read.
@@ -81,6 +86,10 @@ impl Sampler {
             }
             None => (0, Vec::new()),
         };
+        let thread_roles = self.previous.as_ref().and_then(|(previous, at)| {
+            let wall_ns = now.saturating_duration_since(*at).as_nanos();
+            thread_roles(previous, &raw, wall_ns)
+        });
         let record = MetricsSampleRecord {
             ts: Utc::now(),
             rss_bytes: raw.rss_bytes.unwrap_or(0),
@@ -90,10 +99,65 @@ impl Sampler {
             fds: raw.fds,
             loop_lag_ms,
             hot_threads,
+            thread_roles,
+            memory: raw.memory,
+            watcher: watcher_snapshot(),
         };
         self.previous = Some((raw, now));
         record
     }
+}
+
+/// The per-role CPU split over one interval.
+///
+/// Roles are matched on the thread name the harness assigns. The `unnamed`
+/// bucket is whatever is left after the known prefixes — and, critically, it
+/// is where threads whose `comm` equals the process name land. That bucket is
+/// what the 2026-10-23 incident needed and did not have: a helper thread
+/// spawned without a name inherits the process `comm`, so it appeared in
+/// `hot_threads` as `shadow` and read as the main loop.
+fn thread_roles(previous: &RawSample, current: &RawSample, wall_ns: u128) -> Option<ThreadRoles> {
+    let before = previous.per_thread.as_ref()?;
+    let after = current.per_thread.as_ref()?;
+    if wall_ns == 0 {
+        return None;
+    }
+    let mut roles = ThreadRoles::default();
+    for thread in after {
+        let Some(prior) = before.iter().find(|candidate| candidate.tid == thread.tid) else {
+            continue;
+        };
+        let milli = cpu_milli_pct(Some(prior.cpu_time_ns), Some(thread.cpu_time_ns), wall_ns);
+        if milli == 0 {
+            continue;
+        }
+        let bucket = if thread.name.starts_with("tokio-rt") {
+            &mut roles.runtime_milli_pct
+        } else if thread.name == "shadow-diag" {
+            &mut roles.diagnostics_milli_pct
+        } else if thread.name.starts_with("shadow-watch") || thread.name.starts_with("notify-rs") {
+            &mut roles.watcher_milli_pct
+        } else if thread.name == "shadow-runlog" {
+            &mut roles.runlog_milli_pct
+        } else {
+            // The comm-name collision lands here: an unnamed
+            // `std::thread::spawn` thread wears the process name, so the
+            // `unnamed` bucket is exactly where it must be counted instead of
+            // being read as the main loop.
+            &mut roles.unnamed_milli_pct
+        };
+        *bucket = bucket.saturating_add(milli);
+    }
+    Some(roles)
+}
+
+/// The armed watcher's queue counters, when this process carries one.
+///
+/// `None` (rather than zeros) when no watcher is registered: zeroes would read
+/// as "a watcher exists and is idle", which hides the difference between a
+/// quiet queue and an absent face.
+fn watcher_snapshot() -> Option<WatcherQueueSample> {
+    crate::watcher_stats()
 }
 
 /// Converts cumulative CPU counter deltas into milli-percent of one core
@@ -131,6 +195,7 @@ pub fn hot_threads(
                 cpu_milli_pct(Some(prior.cpu_time_ns), Some(thread.cpu_time_ns), wall_ns);
             (delta > 0).then(|| HotThreadSample {
                 name: thread.name.clone(),
+                tid: Some(thread.tid),
                 cpu_milli_pct,
             })
         })
@@ -243,7 +308,7 @@ pub(crate) fn spawn_sampler_thread(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{RawSample, RawThread};
+    use super::{MemoryBreakdown, RawSample, RawThread};
 
     /// Linux clock ticks per second (`CLK_TCK`): the fixed 100 on every
     /// supported kernel config shadow targets (USER_HZ is not user-visible).
@@ -258,6 +323,7 @@ mod linux {
             raw.rss_bytes = rss_kb.map(|kb| kb * 1024);
             raw.vms_bytes = vms_kb.map(|kb| kb * 1024);
             raw.threads = threads;
+            raw.memory = parse_memory(&text);
         }
         if let Ok(text) = std::fs::read_to_string("/proc/self/stat") {
             let (utime, stime) = parse_stat(&text);
@@ -305,6 +371,34 @@ mod linux {
         let utime = tokens.get(11).and_then(|token| token.parse().ok());
         let stime = tokens.get(12).and_then(|token| token.parse().ok());
         (utime, stime)
+    }
+
+    /// Parses the memory split out of the SAME `/proc/self/status` text
+    /// `parse_status` already walked — `VmData` / `VmStk` / `VmExe`, all in kB
+    /// and converted here.
+    ///
+    /// `None` when none of the three is present (an unusual or restricted
+    /// procfs): reporting zeros would read as "these segments are empty",
+    /// which is a different claim from "this platform does not say".
+    #[must_use]
+    pub(crate) fn parse_memory(text: &str) -> Option<MemoryBreakdown> {
+        let mut data_kb = None;
+        let mut stack_kb = None;
+        let mut exe_kb = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmData:") {
+                data_kb = first_number(rest);
+            } else if let Some(rest) = line.strip_prefix("VmStk:") {
+                stack_kb = first_number(rest);
+            } else if let Some(rest) = line.strip_prefix("VmExe:") {
+                exe_kb = first_number(rest);
+            }
+        }
+        (data_kb.is_some() || stack_kb.is_some() || exe_kb.is_some()).then(|| MemoryBreakdown {
+            data_bytes: data_kb.unwrap_or(0) * 1024,
+            stack_bytes: stack_kb.unwrap_or(0) * 1024,
+            exe_bytes: exe_kb.unwrap_or(0) * 1024,
+        })
     }
 
     /// Parses the comm name out of a stat line (between the first `(` and
@@ -499,6 +593,146 @@ mod tests {
         assert_eq!(threads, Some(12));
         let (rss_kb, vms_kb, threads) = linux::parse_status("garbage without keys");
         assert_eq!((rss_kb, vms_kb, threads), (None, None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_proc_memory_breakdown_parse() {
+        // VmData / VmStk / VmExe are read from the SAME status text; the split
+        // is what distinguishes an allocator-held heap from a thread leak from
+        // a flat text segment after a burst.
+        let fixture = "VmPeak:\t  120000 kB\n\
+            VmSize:\t  100000 kB\n\
+            VmRSS:\t   48000 kB\n\
+            VmData:\t   30000 kB\n\
+            VmStk:\t    132 kB\n\
+            VmExe:\t    400 kB\n";
+        let memory = linux::parse_memory(fixture).expect("the split parses");
+        assert_eq!(memory.data_bytes, 30_000 * 1024);
+        assert_eq!(memory.stack_bytes, 132 * 1024);
+        assert_eq!(memory.exe_bytes, 400 * 1024);
+        // A status text without the three keys yields None, never zeros.
+        assert!(
+            linux::parse_memory("VmRSS:\t 1 kB\n").is_none(),
+            "absent keys are unknown, not empty"
+        );
+    }
+
+    #[test]
+    fn test_thread_roles_separate_the_unnamed_bucket() {
+        // The comm-name collision: three threads share the process name, and
+        // the roles split must put them in `unnamed` while the named harness
+        // threads land in their own buckets. Without this the 2026-10-23
+        // incident read a helper as the main loop.
+        let before = RawSample {
+            per_thread: Some(vec![
+                RawThread {
+                    tid: 1,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 0,
+                },
+                RawThread {
+                    tid: 2,
+                    name: "tokio-rt-worker".to_owned(),
+                    cpu_time_ns: 0,
+                },
+                RawThread {
+                    tid: 3,
+                    name: "shadow-watch".to_owned(),
+                    cpu_time_ns: 0,
+                },
+                RawThread {
+                    tid: 4,
+                    name: "shadow-diag".to_owned(),
+                    cpu_time_ns: 0,
+                },
+                RawThread {
+                    tid: 5,
+                    name: "shadow-runlog".to_owned(),
+                    cpu_time_ns: 0,
+                },
+            ]),
+            ..RawSample::default()
+        };
+        let after = RawSample {
+            per_thread: Some(vec![
+                RawThread {
+                    tid: 1,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 900_000_000,
+                },
+                RawThread {
+                    tid: 2,
+                    name: "tokio-rt-worker".to_owned(),
+                    cpu_time_ns: 100_000_000,
+                },
+                RawThread {
+                    tid: 3,
+                    name: "shadow-watch".to_owned(),
+                    cpu_time_ns: 200_000_000,
+                },
+                RawThread {
+                    tid: 4,
+                    name: "shadow-diag".to_owned(),
+                    cpu_time_ns: 10_000_000,
+                },
+                RawThread {
+                    tid: 5,
+                    name: "shadow-runlog".to_owned(),
+                    cpu_time_ns: 20_000_000,
+                },
+            ]),
+            ..RawSample::default()
+        };
+        let roles = thread_roles(&before, &after, 1_000_000_000).expect("roles computed");
+        assert_eq!(roles.unnamed_milli_pct, 90_000, "the process-named thread");
+        assert_eq!(roles.runtime_milli_pct, 10_000);
+        assert_eq!(roles.watcher_milli_pct, 20_000);
+        assert_eq!(roles.diagnostics_milli_pct, 1_000);
+        assert_eq!(roles.runlog_milli_pct, 2_000);
+    }
+
+    #[test]
+    fn test_hot_threads_carry_tid_identity() {
+        // `name` is not an identity (two threads can share a comm); `tid` is.
+        let before = RawSample {
+            per_thread: Some(vec![
+                RawThread {
+                    tid: 11,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 0,
+                },
+                RawThread {
+                    tid: 12,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 0,
+                },
+            ]),
+            ..RawSample::default()
+        };
+        let after = RawSample {
+            per_thread: Some(vec![
+                RawThread {
+                    tid: 11,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 500_000_000,
+                },
+                RawThread {
+                    tid: 12,
+                    name: "shadow".to_owned(),
+                    cpu_time_ns: 300_000_000,
+                },
+            ]),
+            ..RawSample::default()
+        };
+        let hot = hot_threads(&before, &after, 1_000_000_000);
+        assert_eq!(hot.len(), 2, "both same-named threads are reported");
+        assert_eq!(hot[0].tid, Some(11));
+        assert_eq!(hot[1].tid, Some(12));
+        assert_eq!(
+            hot[0].name, hot[1].name,
+            "the names collide by construction"
+        );
     }
 
     #[test]

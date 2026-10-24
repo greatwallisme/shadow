@@ -196,16 +196,72 @@ pub(crate) fn write_bundle(
     Ok(Some(dir))
 }
 
-/// The per-thread attribution table for `threads.txt`: name, per-interval
-/// CPU reading, hottest first (the latest sample's attribution).
+/// The per-thread attribution table for `threads.txt`: tid, name,
+/// per-interval CPU reading and (Linux) the kernel wait channel, hottest
+/// first.
+///
+/// The tid is what makes the table usable: `comm` is inherited from the
+/// process for an unnamed thread, so the 2026-10-23 bundle listed three rows
+/// called `shadow` and the reader could not tell the main loop from a helper.
+/// The wait channel answers the next question — a thread at 100% CPU with
+/// `wchan` showing `0` (running) is spinning, while one parked on
+/// `futex_wait_queue` is blocked and its CPU came from somewhere else.
 fn render_thread_table(latest: Option<&MetricsSampleRecord>) -> String {
-    let mut out = String::from("# thread cpu_milli_pct (latest interval, hottest first)\n");
+    let mut out = String::from(concat!(
+        "# tid name cpu_milli_pct wchan state\n",
+        "# wchan: the kernel wait channel (Linux). `-` means the thread is ",
+        "running or the platform cannot say; a symbol means it is blocked.\n",
+    ));
     if let Some(sample) = latest {
         for thread in &sample.hot_threads {
-            let _ = writeln!(out, "{} {}", thread.name, thread.cpu_milli_pct);
+            let tid = thread
+                .tid
+                .map_or_else(|| "-".to_owned(), |tid| tid.to_string());
+            let (wchan, state) = thread
+                .tid
+                .and_then(thread_kernel_state)
+                .unwrap_or_else(|| ("-".to_owned(), "-".to_owned()));
+            let _ = writeln!(
+                out,
+                "{tid} {} {} {wchan} {state}",
+                thread.name, thread.cpu_milli_pct
+            );
         }
     }
     out
+}
+
+/// Reads `/proc/self/task/<tid>/{wchan,stat}` for one thread: its wait
+/// channel and single-letter state.
+///
+/// `None` off Linux (no such files) — the table then shows `-`, which reads
+/// as "unknown", never as "running".
+#[cfg(target_os = "linux")]
+fn thread_kernel_state(tid: u64) -> Option<(String, String)> {
+    let base = format!("/proc/self/task/{tid}");
+    let wchan = std::fs::read_to_string(format!("{base}/wchan")).ok()?;
+    let wchan = wchan.trim();
+    let stat = std::fs::read_to_string(format!("{base}/stat")).ok()?;
+    // The state is the first token after the parenthesized comm.
+    let state = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .next()?
+        .to_owned();
+    Some((
+        if wchan.is_empty() {
+            "running".to_owned()
+        } else {
+            wchan.to_owned()
+        },
+        state,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_kernel_state(_tid: u64) -> Option<(String, String)> {
+    None
 }
 
 /// The platform word for meta records (`linux-x86_64` shape).
@@ -245,8 +301,12 @@ mod tests {
             loop_lag_ms: Some(1),
             hot_threads: vec![shadow_protocol::metrics_log::HotThreadSample {
                 name: "hot-worker".to_owned(),
+                tid: Some(7),
                 cpu_milli_pct: 2_500,
             }],
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         }
     }
 

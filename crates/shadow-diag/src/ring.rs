@@ -83,6 +83,9 @@ mod tests {
             fds: None,
             loop_lag_ms: None,
             hot_threads: Vec::new(),
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         }
     }
 

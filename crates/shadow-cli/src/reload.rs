@@ -675,6 +675,14 @@ pub(crate) fn watcher_relevant_path(
     if relative.starts_with(std::path::Path::new(".shadow").join("agents")) {
         return relative.extension().is_some_and(|ext| ext == "md");
     }
+    // Lua command modules (`.shadow/lua/<name>/init.lua`) and any plain
+    // `<name>.lua` sibling. These are behavior definitions in the same class
+    // as skills and agents: an edit was previously invisible for the whole
+    // session because NEITHER the watch set NOR this predicate carried them,
+    // and `/reload` rescans only the hook specs (not the command table).
+    if relative.starts_with(std::path::Path::new(".shadow").join("lua")) {
+        return relative.extension().is_some_and(|ext| ext == "lua");
+    }
     // EP-4 (batch 4c2, third-party review): the explicit rules files are
     // reload inputs too — a direct `shadow.rules` (or a configured
     // `permissions.rules_files` entry) edit must reach the watcher, or the
@@ -711,6 +719,114 @@ impl WatcherStop {
     }
 }
 
+/// The directory trees one project root's reload watcher must ARM.
+///
+/// This is the counterpart of [`watcher_relevant_path`], and the two are
+/// deliberately separate: this decides what the kernel watches, the predicate
+/// decides which of those events is a reload input.
+///
+/// Arming the whole project root (the pre-2026-10-23 shape) made the kernel
+/// watch every directory under `target/` — measured 11,268 of 11,732, i.e.
+/// 11,764 inotify watches for a face that reads a handful of path classes.
+/// A build storm then outran the consumer while nearly every event was
+/// discarded by the predicate.
+///
+/// The set is therefore an ALLOW-LIST, not "everything minus". Excluding by
+/// `.gitignore` falls out of that: `target/`, `.git/`, `node_modules/` and the
+/// rest are simply never named here, so they never reach the kernel. The
+/// allow-list itself is `.gitignore`-aware in spirit — it re-admits exactly the
+/// paths the project `.gitignore` hides by directory (`.shadow/`), which the
+/// operator called out as the ones that DO need watching.
+///
+/// Entries:
+/// - the root, NON-recursive — `shadow.toml`, the default `shadow.rules` and
+///   (for an additional root) `AGENTS.md`/`CLAUDE.md`. Non-recursive is the
+///   whole point: recursing here is what pulled `target/` in;
+/// - `.shadow/skills`, `.shadow/agents`, `.shadow/lua` — behavior definitions
+///   the reload flow auto-applies. `lua` was previously in NEITHER this list
+///   nor the predicate, and `/reload` rescans only hook specs, so a Lua edit
+///   was invisible for the whole session while its siblings hot-applied;
+/// - `.shadow.local` — the local config overlay;
+/// - the parent directory of every configured `permissions.rules_files` entry,
+///   so a rules file in a subdirectory is still watched (the root entry only
+///   covers the default depth-zero `shadow.rules`).
+///
+/// `.shadow/sessions`, `.shadow/file-history`, `.shadow/memory` and the rest of
+/// the runtime state are excluded even though they live under `.shadow/`:
+/// shadow itself writes them constantly (50 MB of session logs, 77 MB of file
+/// history on the reference checkout), so watching them would make the process
+/// its own event source.
+#[must_use]
+pub(crate) fn reload_watch_roots(cwd: &std::path::Path) -> Vec<(std::path::PathBuf, bool)> {
+    let shadow = cwd.join(".shadow");
+    let mut roots = vec![
+        (cwd.to_path_buf(), false),
+        (shadow.join("skills"), true),
+        (shadow.join("agents"), true),
+        (shadow.join("lua"), true),
+        (cwd.join(".shadow.local"), true),
+    ];
+    for parent in rules_file_parents(cwd) {
+        if parent != cwd && !roots.iter().any(|(root, _)| *root == parent) {
+            roots.push((parent, false));
+        }
+    }
+    roots
+}
+
+/// The distinct parent directories of the configured rules files.
+///
+/// Reads `permissions.rules_files` straight out of the two config files rather
+/// than through `ConfigLoader`: the watcher only needs the path list, and a
+/// full layered load would pull credentials, vault references and trust
+/// resolution into a background thread that must not fail the session. A config
+/// that cannot be read or parsed yields no extra directories — the loader
+/// reports that on its own face, and a watcher must not fail because of a
+/// config the session is about to reject anyway.
+fn rules_file_parents(cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut names: Vec<String> = Vec::new();
+    for config_path in [
+        cwd.join("shadow.toml"),
+        cwd.join(".shadow.local").join("shadow.toml"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&config_path) else {
+            continue;
+        };
+        let Ok(value) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        let Some(entries) = value
+            .get("permissions")
+            .and_then(|permissions| permissions.get("rules_files"))
+            .and_then(|files| files.as_array())
+        else {
+            continue;
+        };
+        names.extend(
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned)),
+        );
+    }
+    if names.is_empty() {
+        // The historical default; it lives at depth zero and the root entry
+        // already covers it.
+        return Vec::new();
+    }
+    let mut parents: Vec<std::path::PathBuf> = names
+        .iter()
+        .map(|name| {
+            let path = cwd.join(name);
+            path.parent()
+                .map_or_else(|| cwd.to_path_buf(), std::path::Path::to_path_buf)
+        })
+        .filter(|parent| parent.is_dir())
+        .collect();
+    parents.sort();
+    parents.dedup();
+    parents
+}
+
 pub(crate) fn spawn_extension_reload_watcher(
     cwd: std::path::PathBuf,
 ) -> (tokio::sync::mpsc::UnboundedReceiver<()>, WatcherStop) {
@@ -728,35 +844,49 @@ pub(crate) fn spawn_extension_reload_watcher_tuned(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = WatcherStop::default();
     let flag = std::sync::Arc::clone(&stop.0);
-    std::thread::spawn(move || {
-        let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
-            &cwd,
-            std::time::Duration::from_millis(300),
-        ) else {
-            return;
-        };
-        loop {
-            // The retire check rides the same wait-tick cadence as the
-            // send-failure exit: one thread, one exit discipline.
-            if flag.load(std::sync::atomic::Ordering::Relaxed) {
+    let _ = std::thread::Builder::new()
+        .name("shadow-watch-ext".to_owned())
+        .spawn(move || {
+            let roots = reload_watch_roots(&cwd);
+            // Publish the watcher's queue state into the diagnostics face so
+            // the NEXT incident of this class is legible from the metrics log
+            // instead of requiring an attach to the live process.
+            shadow_diag::register_watcher();
+            let observer: shadow_config::reload::watcher::EventObserver =
+                std::sync::Arc::new(|events: u64, dropped: u64| {
+                    shadow_diag::record_watcher_events(events, dropped);
+                });
+            let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch_with_observer(
+                &roots,
+                std::time::Duration::from_millis(300),
+                Some(observer),
+            ) else {
                 return;
-            }
-            match watcher.wait_change(std::time::Duration::from_secs(30)) {
-                Ok(path) => {
-                    if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    if watcher_relevant_path(&cwd, &path, admit_root_docs) && tx.send(()).is_err() {
-                        return;
-                    }
+            };
+            loop {
+                // The retire check rides the same wait-tick cadence as the
+                // send-failure exit: one thread, one exit discipline.
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
                 }
-                // A timeout re-arms the wait: the loop falls through to the
-                // next `wait_change` call.
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                match watcher.wait_change(std::time::Duration::from_secs(30)) {
+                    Ok(path) => {
+                        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if watcher_relevant_path(&cwd, &path, admit_root_docs)
+                            && tx.send(()).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    // A timeout re-arms the wait: the loop falls through to
+                    // the next `wait_change` call.
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             }
-        }
-    });
+        });
     (rx, stop)
 }
 

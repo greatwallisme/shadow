@@ -187,6 +187,15 @@ impl Detector {
             return None;
         };
         let secs = span_secs(slope_window).max(1);
+        // Baseline gate (2026-10-23): the slope needs a window long enough for
+        // a rate to MEAN anything. Without it the rule fired on process
+        // start-up — measured: 2 s uptime, 34 MB RSS, `memory_growth` alert —
+        // because two adjacent samples and `max(1)` turn normal warm-up
+        // allocator churn into "hundreds of MB per minute". A slope over fewer
+        // than `MIN_GROWTH_WINDOW_SECS` is not evidence of growth.
+        if secs < MIN_GROWTH_WINDOW_SECS {
+            return None;
+        }
         let growing = latest.rss_bytes > oldest.rss_bytes
             && (latest.rss_bytes - oldest.rss_bytes) * 60 / secs > self.rss_growth_bytes_per_min;
         let step = self
@@ -315,6 +324,14 @@ impl Detector {
 /// memory-growth fire before the same episode fires again.
 const GROWTH_REFIRE_WINDOWS: u64 = 2;
 
+/// The minimum covered span before a memory slope is trusted.
+///
+/// 30 s is three times the sampling cadence's worth of drift and long enough
+/// that process warm-up (allocator arena setup, first-request buffers) has
+/// settled. Below it, two samples can differ by megabytes for reasons that have
+/// nothing to do with a leak.
+const MIN_GROWTH_WINDOW_SECS: u64 = 30;
+
 /// The trailing slice covering the last `secs`, by record timestamps.
 ///
 /// The slice starts one sample BEFORE the cutoff when one exists (2026-10-22
@@ -393,8 +410,12 @@ mod tests {
             loop_lag_ms: lag,
             hot_threads: vec![shadow_protocol::metrics_log::HotThreadSample {
                 name: "hot-worker".to_owned(),
+                tid: Some(7),
                 cpu_milli_pct,
             }],
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         }
     }
 

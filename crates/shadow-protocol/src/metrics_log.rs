@@ -94,6 +94,16 @@ pub struct MetricsSampleRecord {
     /// (omitted on the wire).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_threads: Vec<HotThreadSample>,
+    /// The per-role CPU split (omitted when the platform carries no
+    /// per-thread face).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_roles: Option<ThreadRoles>,
+    /// The memory split (omitted on platforms that cannot read it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryBreakdown>,
+    /// The armed watcher's queue state (omitted when no watcher runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher: Option<WatcherQueueSample>,
 }
 
 /// One thread's CPU attribution within a [`MetricsSampleRecord`].
@@ -101,10 +111,79 @@ pub struct MetricsSampleRecord {
 pub struct HotThreadSample {
     /// The thread name (`comm` on Linux) — the attribution key a spin
     /// investigation correlates with the harness's named threads.
+    ///
+    /// NOT an identity. `comm` is inherited from the PROCESS for a thread
+    /// started with a bare `std::thread::spawn`, so every unnamed helper
+    /// thread reports the binary name and one sample can carry several
+    /// identically named rows. The 2026-10-23 incident read exactly that way
+    /// and was initially misattributed to the main thread; use
+    /// [`HotThreadSample::tid`] to tell them apart.
     pub name: String,
+    /// Kernel thread id — the identity `name` cannot supply. Stable across
+    /// samples, so one thread's curve can be followed even when several share
+    /// a name; resolvable against `/proc/<pid>/task/<tid>/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u64>,
     /// The thread's CPU usage over the sample interval in milli-percent of
     /// one core.
     pub cpu_milli_pct: u32,
+}
+
+/// The process memory split, when the platform backend can report it.
+///
+/// The total (`rss_bytes`) cannot distinguish a real leak from growth the
+/// allocator is holding after a burst — the 2026-10-23 incident grew 84 MB →
+/// 2.49 GB and the curve alone could not say which. The `/proc/self/status`
+/// fields behind these split the answer: `VmData` tracks the heap/arenas the
+/// allocator requested, `VmStk` the thread stacks (a thread leak shows here),
+/// and `VmExe` the text segment (never grows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemoryBreakdown {
+    /// `VmData`: the data segment — heap, arenas, thread-local allocations.
+    pub data_bytes: u64,
+    /// `VmStk`: total thread-stack virtual size.
+    pub stack_bytes: u64,
+    /// `VmExe`: the executable text mapping.
+    pub exe_bytes: u64,
+}
+
+/// The file-watcher queue state, when one is armed in this process.
+///
+/// A debounced watcher under a write storm used to grow an UNBOUNDED queue
+/// silently — the operator saw a core at 100% and multi-gigabyte RSS with
+/// nothing naming the cause. These two counters make the mechanism legible
+/// from the metrics log alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WatcherQueueSample {
+    /// Raw filesystem events the watcher pumped over the last interval.
+    pub events_per_sec: u32,
+    /// Events dropped because the bounded raw queue was full. A non-zero
+    /// value means the producer is outrunning the consumer.
+    pub dropped: u64,
+}
+
+/// The per-thread CPU grouped by ROLE, so an unnamed helper that burns a core
+/// stops masquerading as the main thread.
+///
+/// The 2026-10-23 diagnosis lost hours to exactly this: `hot_threads` showed
+/// `shadow` at 100% and every reader assumed the main thread. Grouping by the
+/// thread NAME PREFIX the harness assigns (tokio workers, the diagnostics
+/// sampler, the watchers, the run-log writer) leaves the remainder as an
+/// explicit `unnamed` bucket — a number that cannot be mistaken for the main
+/// loop.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThreadRoles {
+    /// Sum of CPU (milli-percent) on tokio runtime workers.
+    pub runtime_milli_pct: u32,
+    /// Sum on the diagnostics sampler thread.
+    pub diagnostics_milli_pct: u32,
+    /// Sum on the reload / config watcher threads.
+    pub watcher_milli_pct: u32,
+    /// Sum on the subagent run-log writer.
+    pub runlog_milli_pct: u32,
+    /// Sum on threads whose `comm` equals the process name — the bucket that
+    /// would otherwise be read as "the main thread".
+    pub unnamed_milli_pct: u32,
 }
 
 #[cfg(test)]
@@ -157,8 +236,12 @@ mod tests {
             loop_lag_ms: Some(2),
             hot_threads: vec![HotThreadSample {
                 name: "tokio-runtime-worker".to_owned(),
+                tid: Some(4321),
                 cpu_milli_pct: 2_100,
             }],
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         };
         let bare = MetricsSampleRecord {
             ts: epoch(),
@@ -169,6 +252,9 @@ mod tests {
             fds: None,
             loop_lag_ms: None,
             hot_threads: Vec::new(),
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         };
         let bare_line = serde_json::to_string(&bare).expect("bare serializes");
         assert!(

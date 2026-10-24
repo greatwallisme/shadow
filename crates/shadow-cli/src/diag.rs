@@ -536,8 +536,12 @@ mod tests {
                 loop_lag_ms: Some(3),
                 hot_threads: vec![shadow_protocol::metrics_log::HotThreadSample {
                     name: "tokio-runtime-worker".to_owned(),
+                    tid: Some(99),
                     cpu_milli_pct: 1_800,
                 }],
+                thread_roles: None,
+                memory: None,
+                watcher: None,
             };
             body.push_str(&serde_json::to_string(&record).expect("record"));
             body.push('\n');

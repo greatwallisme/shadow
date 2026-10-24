@@ -507,3 +507,79 @@ pub fn bump_event_heartbeat() {
 pub(crate) fn heartbeat_value(_shared: &Shared) -> u64 {
     EVENT_HEARTBEAT.load(Ordering::Relaxed)
 }
+
+/// The process-global file-watcher counters: a running watcher registers its
+/// event-rate and drop counters here so the sampler can put them in the
+/// metrics log.
+///
+/// Without this the 2026-10-23 incident could only be reconstructed by
+/// attaching to the live process and reading `/proc/<pid>/fdinfo/<fd>` by hand.
+/// The counters are plain atomics bumped from the watcher thread (one relaxed
+/// fetch-add per event batch), so the observer stays far inside its CPU budget.
+static WATCHER_EVENTS: AtomicU64 = AtomicU64::new(0);
+static WATCHER_DROPPED: AtomicU64 = AtomicU64::new(0);
+static WATCHER_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The previous event total and the instant it was read, so the sampler can
+/// turn a cumulative counter into a rate.
+static WATCHER_LAST_READ: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+
+/// Registers that a watcher is armed in this process.
+///
+/// Called once at watcher spawn. The registration is process-wide because at
+/// most one extension watcher runs per session (an additional-root watcher
+/// shares the same counters — the aggregate is what matters for "is the
+/// watcher the thing eating the core").
+pub fn register_watcher() {
+    WATCHER_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Adds `events` raw filesystem events and `dropped` queue-overflow drops to
+/// the process-wide watcher counters.
+pub fn record_watcher_events(events: u64, dropped: u64) {
+    if events > 0 {
+        WATCHER_EVENTS.fetch_add(events, Ordering::Relaxed);
+    }
+    if dropped > 0 {
+        WATCHER_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+    }
+}
+
+/// The watcher queue face read by the sampler: events-per-second over the
+/// interval since the previous read, plus the cumulative drop count.
+///
+/// `None` when no watcher is armed in this process — a zero reading would
+/// claim "a watcher exists and is idle", a different fact.
+pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQueueSample> {
+    if !WATCHER_ARMED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let total = WATCHER_EVENTS.load(Ordering::Relaxed);
+    // Diagnostic breadcrumb: without this a zero rate is ambiguous between
+    // "no events reached the watcher" and "the observer never fired".
+    tracing::trace!(
+        target: "shadow_diag::watcher",
+        total,
+        dropped = WATCHER_DROPPED.load(Ordering::Relaxed),
+        "watcher counters read"
+    );
+    let now = Instant::now();
+    let mut slot = WATCHER_LAST_READ.lock().ok()?;
+    let rate = match *slot {
+        Some((previous_total, previous_at)) => {
+            let delta = total.saturating_sub(previous_total);
+            let secs = now.saturating_duration_since(previous_at).as_secs_f64();
+            if secs > 0.0 {
+                u32::try_from((delta as f64 / secs) as u64).unwrap_or(u32::MAX)
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    *slot = Some((total, now));
+    Some(shadow_protocol::metrics_log::WatcherQueueSample {
+        events_per_sec: rate,
+        dropped: WATCHER_DROPPED.load(Ordering::Relaxed),
+    })
+}

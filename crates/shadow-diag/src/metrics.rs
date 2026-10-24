@@ -229,6 +229,9 @@ mod tests {
             fds: Some(30),
             loop_lag_ms: Some(1),
             hot_threads: Vec::new(),
+            thread_roles: None,
+            memory: None,
+            watcher: None,
         }
     }
 
