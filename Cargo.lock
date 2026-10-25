@@ -3756,6 +3756,7 @@ name = "shadow-flags"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "shadow-protocol",
  "thiserror 1.0.69",
 ]
 

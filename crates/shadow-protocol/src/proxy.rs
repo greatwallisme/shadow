@@ -1548,20 +1548,14 @@ static ACTIVE_PLAN: std::sync::OnceLock<std::sync::RwLock<Option<ProxyPlan>>> =
 /// changes it — `proxy.*` requires a restart).
 pub fn install_plan(plan: Option<ProxyPlan>) {
     let slot = ACTIVE_PLAN.get_or_init(|| std::sync::RwLock::new(None));
-    match slot.write() {
-        Ok(mut guard) => *guard = plan,
-        Err(poisoned) => *poisoned.into_inner() = plan,
-    }
+    *crate::lock::write(slot) = plan;
 }
 
 /// The currently installed plan, if any.
 #[must_use]
 pub fn active_plan() -> Option<ProxyPlan> {
     let slot = ACTIVE_PLAN.get_or_init(|| std::sync::RwLock::new(None));
-    match slot.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+    crate::lock::read(slot).clone()
 }
 
 /// The endpoint that applies to `host` under the installed plan, or `None`

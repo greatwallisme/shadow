@@ -496,7 +496,7 @@ impl InFlightHook {
     /// The classified completion reason, when done.
     #[must_use]
     pub fn reason(&self) -> Option<String> {
-        self.done.lock().ok().and_then(|slot| slot.clone())
+        shadow_protocol::lock::lock(&self.done).clone()
     }
 }
 
@@ -882,10 +882,7 @@ impl HookRunner {
     /// registry is observable without exposing the entries.
     #[must_use]
     pub fn in_flight_len(&self) -> usize {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        shadow_protocol::lock::lock(&self.in_flight).len()
     }
 
     /// The mid-session harvest reaper: drains every dispatch whose

@@ -164,6 +164,183 @@ enum RecoveryCompaction {
     Exhausted(bool),
 }
 
+/// Why one compaction round is running (contract 027 / 104 / 111 / 198 / 199).
+///
+/// This is the loop's dispatch vocabulary, deliberately distinct from the
+/// wire's [`crate::compaction::CompactionReason`]: the wire enum carries only
+/// the three labels the event schema allows (`threshold` / `manual` / `time`),
+/// while the loop has to tell a whole-round manual request, an overflow
+/// recovery, and a direction-bounded partial round apart internally — they
+/// differ in which store slice they read, whether the unsent tail is preserved,
+/// whether recent files are restored, and which counters they advance.
+///
+/// Distinct from `CompactionReason` on purpose: folding the extra arms into
+/// the wire enum would either extend the event schema (a protocol change) or
+/// collapse two behaviours into one label (a behaviour change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionTrigger {
+    /// Operator-invoked whole round (`/compact`, `agent.compact`, SDK).
+    Manual,
+    /// Auto threshold round at the turn start.
+    Threshold,
+    /// Time-based micro housekeeping (idle past `TIME_BASED_IDLE`).
+    Time,
+    /// Reactive overflow recovery (contract 198).
+    OverflowRecovery,
+    /// Direction-bounded partial round around a pivot (contract 199).
+    Partial {
+        direction: crate::compaction::PartialDirection,
+        pivot_seq: u64,
+    },
+}
+
+/// Everything one compaction round needs before it executes: what triggered
+/// it and the round inputs the finalizer reads back.
+///
+/// The round's compactor and file state are NOT here — they are caller
+/// inputs on the two public faces (`compact_session` / `compact_partial_session`
+/// take them by reference; the auto driver reads the installed one), and the
+/// CLI derives `file_state` from the session directory. Carrying them in the
+/// plan would silently shadow the caller's values.
+#[derive(Debug, Clone)]
+pub(super) struct CompactionPlan {
+    /// Why this round runs.
+    pub(super) trigger: CompactionTrigger,
+    /// Re-append the unsent tail after the rebuild (contract 104).
+    pub(super) preserve_unsent: bool,
+    /// Restore the session's recent file bodies into the rebuilt tail
+    /// (contract 179).
+    pub(super) restore_files: bool,
+    /// The on-disk session summary the round may reuse (contract 027).
+    pub(super) session_summary_path: Option<std::path::PathBuf>,
+    /// The operator's focus text for the manual round (contract 027 revision).
+    pub(super) instructions: Option<String>,
+    /// An outcome the decider already produced.
+    ///
+    /// The micro stage both decides and works (`micro_compact` drains stale
+    /// spans), so a `Time` plan carries its result here and the executor hands
+    /// it back instead of running the stage a second time — a second drain would
+    /// compact the same spans twice. Every other trigger leaves this `None` and
+    /// the executor does the work.
+    pub(super) outcome: Option<crate::compaction::CompactionOutcome>,
+}
+
+impl CompactionPlan {
+    /// A manual whole round: no unsent preservation (the operator asked for a
+    /// whole-conversation rewrite), file restore on (contract 179 b5a00b6 C5).
+    pub(super) fn manual(
+        session_summary_path: Option<std::path::PathBuf>,
+        instructions: Option<&str>,
+    ) -> Self {
+        Self {
+            trigger: CompactionTrigger::Manual,
+            preserve_unsent: false,
+            restore_files: true,
+            session_summary_path,
+            instructions: instructions.map(str::to_owned),
+            outcome: None,
+        }
+    }
+
+    /// The auto threshold round: sent prefix only, unsent tail preserved, file
+    /// restore on (contract 104 + 179).
+    pub(super) fn threshold(session_summary_path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            trigger: CompactionTrigger::Threshold,
+            preserve_unsent: true,
+            restore_files: true,
+            session_summary_path,
+            instructions: None,
+            outcome: None,
+        }
+    }
+
+    /// Time-based micro housekeeping: sent prefix only, unsent preserved, NO
+    /// file restore — a micro round drains staged spans in place and the
+    /// conversation still carries its own read results (contract 111 + 225).
+    pub(super) fn time(session_summary_path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            trigger: CompactionTrigger::Time,
+            preserve_unsent: true,
+            restore_files: false,
+            session_summary_path,
+            instructions: None,
+            outcome: None,
+        }
+    }
+
+    /// Reactive overflow recovery: the WHOLE store goes in (the overflowed
+    /// request carried the unsent live prompt too, and its retry face is
+    /// 「边界+摘要+恢复段」 — the prompt folds into the summary exactly as the
+    /// query does), file restore on (contract 198 + 179). No separate unsent
+    /// tail is re-appended: there is none left to preserve, the store itself
+    /// was the round's input.
+    pub(super) fn overflow_recovery(session_summary_path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            trigger: CompactionTrigger::OverflowRecovery,
+            preserve_unsent: false,
+            restore_files: true,
+            session_summary_path,
+            instructions: None,
+            outcome: None,
+        }
+    }
+
+    /// Attaches the outcome the decider already produced.
+    ///
+    /// Only the micro stage needs this: `micro_compact` both decides and drains,
+    /// so its result must travel with the plan rather than being recomputed.
+    pub(super) fn with_outcome(mut self, outcome: crate::compaction::CompactionOutcome) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+
+    /// A direction-bounded partial round (contract 199): the caller supplies
+    /// the conversation view and pivot, so the plan carries only the trigger
+    /// identity; file restore follows the manual grade (the round rebuilds).
+    pub(super) fn partial(direction: crate::compaction::PartialDirection, pivot_seq: u64) -> Self {
+        Self {
+            trigger: CompactionTrigger::Partial {
+                direction,
+                pivot_seq,
+            },
+            preserve_unsent: false,
+            restore_files: true,
+            session_summary_path: None,
+            instructions: None,
+            outcome: None,
+        }
+    }
+}
+
+/// Where a round's recent-file restore reads its records from (contract 179).
+///
+/// The two shapes are genuinely different and must not be unified: the auto
+/// driver restores from the state the loop has accumulated, while the public
+/// faces restore from the state their caller derived from the session
+/// directory — that caller state is authoritative for the conversation the
+/// round is about to install.
+#[derive(Clone, Copy)]
+pub(super) enum RestoreFrom<'a> {
+    /// The loop's own installed file state.
+    Loop,
+    /// A caller-supplied state.
+    Caller(&'a crate::compaction::FileState),
+}
+
+/// How a round's file state merges back into the loop (contract 114).
+#[derive(Clone, Copy)]
+pub(super) enum FileStateMerge<'a> {
+    /// Adopt the caller's state wholesale: the public manual faces replace the
+    /// conversation, so the caller's view of what it read is the one the loop
+    /// must carry afterwards.
+    Adopt(&'a crate::compaction::FileState),
+    /// Adopt the outcome's state only when it carries records. A micro round
+    /// carries none, and erasing the loop's earlier announcements would make
+    /// the loop and the conversation disagree about what was read.
+    OutcomeWhenRecorded,
+}
+
 impl AgentLoop {
     /// The installed auto-compaction driver's window (`None` without a
     /// compactor): embedders and tests verify it shares the resolved
@@ -269,39 +446,24 @@ impl AgentLoop {
                 instructions,
             ) => outcome.map_err(|e| LoopError::CompactionFailed(e.to_string()))?,
         };
-        // Replace the conversation with the compacted result and freeze it:
-        // the summary is the new wire prefix base. The fresh store's revision
-        // starts from zero and the request memo is dropped, so the next phase
-        // builds from the compacted base (contract 066 / 068).
-        self.messages = crate::context::MessageStore::new();
-        for message in &outcome.messages {
-            self.messages.push(message.clone());
-        }
-        // Post-compact file restore (contract 179, b5a00b6 review C5): the
-        // manual round applies the same rebuild-shape restore as the auto
-        // driver below — micro rounds are unreachable on this path (compact()
-        // never returns them).
-        if outcome.strategy != crate::compaction::CompactionStrategy::Micro {
-            let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
-                Arc::new(crate::compaction::restore::FsRestoreReader);
-            for message in crate::compaction::restore::restore_messages(file_state, &reader) {
-                self.messages.push(message);
-            }
-        }
-        // Head length AFTER the restore so the head boundary covers the
-        // restored messages too (same rule as apply_compaction_outcome).
-        let head_len = self.messages.get().len();
-        // 2026-09-25 review revision AG-3: the rebuild's finalization runs
-        // through the shared tail — the former hand-rolled copy here omitted
-        // the collapse-store clear, so staged spans survived the `/compact`
-        // rebuild and the next request projected stale coordinates over the
-        // rebuilt store (silently dropped keep segment, or an out-of-range
-        // panic past the shortened store).
-        self.finish_store_replacement(Some(head_len), true);
-        // The round's file state merges into the loop (contract 114): the
-        // caller-provided state is what the restore read from — the loop must
-        // agree with what the conversation now carries.
-        self.file_state = file_state.clone();
+        // Apply through the SHARED finalizer (2026-09-25 review revision AG-3:
+        // the former hand-rolled copy here omitted the collapse-store clear, so
+        // staged spans survived the `/compact` rebuild and the next request
+        // projected stale coordinates over the rebuilt store — silently
+        // dropped keep segment, or an out-of-range panic past the shortened
+        // store). The plan carries the manual grade's bits; the restore reads
+        // the CALLER's file state (that is what this conversation is about to
+        // carry) and the merge adopts it wholesale (contract 114).
+        let plan = CompactionPlan::manual(
+            session_summary_path.map(std::path::Path::to_path_buf),
+            instructions,
+        );
+        self.finalize_compaction_store(
+            &plan,
+            &outcome,
+            RestoreFrom::Caller(file_state),
+            FileStateMerge::Adopt(file_state),
+        );
         // The Compaction event carries a dedicated `compact-<n>` turn id, not
         // the next real turn's id (contract 075). Its seq comes from the
         // event-stream allocation: this round's returned stream starts empty,
@@ -321,8 +483,10 @@ impl AgentLoop {
             crate::compaction::CompactionReason::Manual,
         );
         // The next recorded turn is the post-compaction cold-cache re-warm
-        // (excluded from the steady-state window, contract 062).
-        self.end_session_compact(false);
+        // (excluded from the steady-state window, contract 062). Counters run
+        // through the shared arm so the manual grade cannot advance a
+        // different set than the auto grade.
+        self.apply_compaction_counters(&plan);
         self.publish_ctx_snapshot();
         Ok(events)
     }
@@ -474,24 +638,31 @@ impl AgentLoop {
             .compact_partial(&messages, direction, pivot_index)
             .await
             .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
-        // Manual-grade application (compact_session same-weight): replace
-        // the store with the rebuild, restore recent files AFTER it, count
-        // the head boundary over the whole output. The rebuild invalidates
-        // every staged span's coordinate (contract 200) — finalized through
-        // the shared [`Self::finish_store_replacement`] tail.
-        self.messages = crate::context::MessageStore::new();
-        for message in &outcome.messages {
-            self.messages.push(message.clone());
-        }
-        let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
-            Arc::new(crate::compaction::restore::FsRestoreReader);
-        for message in crate::compaction::restore::restore_messages(file_state, &reader) {
-            self.messages.push(message);
-        }
-        let head_len = self.messages.get().len();
-        self.finish_store_replacement(Some(head_len), true);
-        self.file_state = file_state.clone();
-        self.end_session_compact(false);
+        // Manual-grade application (compact_session same-weight): the rebuild
+        // goes through the shared finalizer, so the partial face cannot drift
+        // from the other store-replacing paths (contract 200: every staged
+        // span's coordinate dies with the replaced store).
+        //
+        // `compact_partial` returns its own outcome type (it has no strategy
+        // and no head segment — the whole output IS the rebuilt view), so it is
+        // lifted into the shared shape here rather than teaching the finalizer
+        // two outcome vocabularies.
+        let lifted = crate::compaction::CompactionOutcome {
+            strategy: crate::compaction::CompactionStrategy::Full,
+            tokens_before: outcome.tokens_before,
+            tokens_after: outcome.tokens_after,
+            head_len: outcome.messages.len(),
+            messages: outcome.messages.clone(),
+            file_state: file_state.clone(),
+        };
+        let plan = CompactionPlan::partial(direction, pivot_seq);
+        self.finalize_compaction_store(
+            &plan,
+            &lifted,
+            RestoreFrom::Caller(file_state),
+            FileStateMerge::Adopt(file_state),
+        );
+        self.apply_compaction_counters(&plan);
         self.publish_ctx_snapshot();
         let turn_id = self.compaction_turn_id();
         Ok(vec![Event {
@@ -527,6 +698,123 @@ impl AgentLoop {
     /// survives verbatim as the final user turn. Folding it into the summary
     /// would both cut it (the truncating generator keeps the OLDEST prefix)
     /// and leave a system-only request — a hard 400 on the Messages API.
+    /// The DECIDE layer (contracts 102 / 111 / 027 revision): answers "should a
+    /// round run, and which one" without touching any state.
+    ///
+    /// Runs the round probes in the contract's arm order — micro housekeeping,
+    /// then the threshold — and returns the plan for the first that fires. It
+    /// mutates nothing: no counter, no idle anchor, no store, no event.
+    ///
+    /// The probes borrow `&self` in their own scoped blocks, so the no-trigger
+    /// path (the common case) never deep-copies the store (contract 115 — a
+    /// per-turn full `ChatMessage` clone is the R8-confirmed efficiency class).
+    ///
+    /// Returns `None` when no round should run: no compactor installed, no
+    /// trigger fired, or the breaker is open. The breaker case is NOT a plan —
+    /// the caller emits the open-breaker notice instead, which is an
+    /// observability act, not a compaction one.
+    pub(super) async fn decide_compaction_trigger(&mut self) -> Option<CompactionPlan> {
+        self.compactor.as_ref()?;
+        // Micro housekeeping first, per the contract's arm order. The probe is
+        // `micro_compact` itself — it both decides (the idle window) and does
+        // the work (drains stale spans), returning `None` for an identity round.
+        // It is called EXACTLY once per turn: running it again in the executor
+        // would drain the same spans twice.
+        let micro_fired = {
+            let compactor = self.compactor.clone()?;
+            let sent = &self.messages.get()[..self.messages.sent_count()];
+            compactor
+                .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
+                .await
+        };
+        // An identity round (nothing cullable) and a Busy skip both fall through
+        // to the threshold probe — the micro stage neither consumed the round
+        // nor barred the next stage.
+        if let Ok(Some(outcome)) = micro_fired {
+            return Some(
+                CompactionPlan::time(self.session_summary_path.clone()).with_outcome(outcome),
+            );
+        }
+        // Then the auto threshold. The judgement reads the SAME projected usage
+        // total the ctx snapshot publishes (contract 181 + 200 revision): any
+        // other metering would resurrect the old dual-track drift through the
+        // trigger side. Only the sent prefix is compacted.
+        let compactor = self.compactor.clone()?;
+        if !compactor.should_compact(self.projected_used_tokens()) {
+            return None;
+        }
+        Some(CompactionPlan::threshold(self.session_summary_path.clone()))
+    }
+
+    /// The EXECUTE layer (contracts 027 revision / 104 / 111 / 198): produces
+    /// the outcome for one planned round.
+    ///
+    /// It touches no loop state — no counter, no store, no cache, no event. The
+    /// compactor's own mutex is what makes a concurrent round `Busy`, which
+    /// every caller treats as a skip rather than a failure.
+    ///
+    /// A `Time` plan that already carries its outcome (the decider ran the stage
+    /// and kept the result) returns it untouched — the round must not re-run.
+    ///
+    /// The `Threshold` arm reads the sent prefix; `Manual` and
+    /// `OverflowRecovery` read the whole store (the operator asked for a whole
+    /// round, and an overflowed request carried the unsent tail too).
+    pub(super) async fn execute_compaction_plan(
+        &mut self,
+        plan: &CompactionPlan,
+    ) -> Result<crate::compaction::CompactionOutcome, crate::compaction::CompactionError> {
+        if let Some(outcome) = plan.outcome.clone() {
+            return Ok(outcome);
+        }
+        let Some(compactor) = self.compactor.clone() else {
+            // No driver wired: nothing can run. `Busy` is the honest class (a
+            // skip, never a breaker-advancing failure), and it is what the
+            // recovery arm already maps a missing driver onto.
+            return Err(crate::compaction::CompactionError::Busy);
+        };
+        let outcome = match plan.trigger {
+            CompactionTrigger::Time => {
+                // Unreachable in practice: the decider always attaches the
+                // outcome a `Time` plan describes. Defensive because a future
+                // caller could build the plan directly.
+                let sent = &self.messages.get()[..self.messages.sent_count()];
+                compactor
+                    .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
+                    .await?
+                    .ok_or(crate::compaction::CompactionError::Busy)?
+            }
+            CompactionTrigger::Threshold => {
+                let sent = &self.messages.get()[..self.messages.sent_count()];
+                compactor
+                    .compact(
+                        sent,
+                        &self.file_state,
+                        plan.session_summary_path.as_deref(),
+                        None,
+                    )
+                    .await?
+            }
+            CompactionTrigger::Manual | CompactionTrigger::OverflowRecovery => {
+                compactor
+                    .compact(
+                        self.messages.get(),
+                        &self.file_state,
+                        plan.session_summary_path.as_deref(),
+                        plan.instructions.as_deref(),
+                    )
+                    .await?
+            }
+            CompactionTrigger::Partial { .. } => {
+                // Partial keeps its own executor: `compact_partial` owns the
+                // pivot/span semantics and its own outcome type, and folding it
+                // in here would either duplicate that arithmetic or flatten a
+                // half-range round into a whole-range one.
+                return Err(crate::compaction::CompactionError::Busy);
+            }
+        };
+        Ok(outcome)
+    }
+
     /// The Compaction event's `seq` comes from the turn stream's own
     /// allocation and its `turn_id` from the dedicated `compact-<n>` family
     /// (contract 106).
@@ -536,28 +824,33 @@ impl AgentLoop {
     // SessionMemory arm removal (contract 027 批3b修订 C-11) — keep the
     // ordering rationale here regardless of the line count.
     pub(super) async fn compact_for_turn(&mut self, events: &mut Vec<Event>) {
-        let Some(compactor) = self.compactor.clone() else {
-            return;
-        };
         // The triggers consume BORROWED slices, scoped inside their own
         // blocks: the no-trigger path (the common case) never deep-copies
         // the store — a per-turn full `ChatMessage` clone would be the
-        // R8-confirmed efficiency class (contract 115). The borrow ends
-        // before the `&mut self` outcome application below; only the
-        // restore path clones the unsent tail once, after a round fired.
+        // R8-confirmed efficiency class (contract 115). Only the restore path
+        // clones the unsent tail once, after a round fired.
         //
-        // Time-based micro-compaction runs first and short-circuits the
-        // threshold round when it fires.
-        let micro = {
-            let sent = &self.messages.get()[..self.messages.sent_count()];
-            compactor
-                .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
-                .await
+        // The decide layer runs the micro stage EXACTLY ONCE and carries its
+        // outcome on the plan: `micro_compact` both decides (the idle window)
+        // and drains stale spans, so re-running it in the executor would
+        // compact the same spans twice.
+        let Some(plan) = self.decide_compaction_trigger().await else {
+            return;
         };
-        if let Ok(Some(outcome)) = micro {
-            let unsent = self.messages.unsent().to_vec();
-            self.apply_compaction_outcome(&outcome);
-            self.restore_unsent(unsent);
+        // Time-based micro-compaction short-circuits the threshold round when
+        // it fires (the decide layer already encoded that order).
+        if matches!(plan.trigger, CompactionTrigger::Time) {
+            // An identity round or a concurrent holder: the micro stage neither
+            // consumed the round nor bars the next turn.
+            let Ok(outcome) = self.execute_compaction_plan(&plan).await else {
+                return;
+            };
+            self.finalize_compaction_store(
+                &plan,
+                &outcome,
+                RestoreFrom::Loop,
+                FileStateMerge::OutcomeWhenRecorded,
+            );
             for event in crate::compaction::compaction_events(
                 next_seq(events),
                 &self.compaction_turn_id(),
@@ -567,21 +860,14 @@ impl AgentLoop {
             ) {
                 self.emit_event(events, event).await;
             }
-            self.end_session_compact(false);
-            // A round just compacted the session: reset the idle anchor so a
-            // now-small session is not re-triggered by the OLD pre-compaction
-            // timestamp on the next long idle (contract 118).
-            self.last_assistant_at = Some(self.clock.now());
-            // Micro-compaction fired: short-circuit the threshold round.
+            // Counters last: `end_session_compact` marks the post-compact
+            // re-warm AND resets the idle anchor (contract 118), so a
+            // now-small session is not re-triggered by the OLD timestamp.
+            self.apply_compaction_counters(&plan);
             return;
         }
         // Auto-compaction threshold: at most ONE round per turn. A Busy mutex
         // or a summary failure is best-effort skipped (never aborts the turn).
-        // The threshold judgement reads the SAME projected usage total the ctx
-        // snapshot publishes (contract 181 + 200 revision): the next request
-        // face is the projected view, and any other metering would resurrect
-        // the old dual-track drift through the trigger side. Only the sent
-        // prefix is compacted.
         //
         // Consecutive-failure circuit breaker (contract 027 revision
         // 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
@@ -590,10 +876,6 @@ impl AgentLoop {
         // without it a sustained provider outage turns every turn into one
         // wasted summary request). A manual `/compact` never consults the
         // breaker; any successful auto round resets the count.
-        let used_tokens = self.projected_used_tokens();
-        if !compactor.should_compact(used_tokens) {
-            return;
-        }
         if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
             self.notice_breaker_open(events).await;
             return;
@@ -615,35 +897,28 @@ impl AgentLoop {
             self.fire_face_awaited(super::hooks::HookFace::PreCompact, context, events, &turn)
                 .await;
         }
-        let round = {
-            // The live feedback face (contract 027 revision 2026-09-29b):
-            // the flag is lit for exactly the summary request's duration —
-            // the TUI ticker reads it mid-turn and shows the dedicated
-            // `compacting` word instead of the bare `run` one.
-            self.compaction_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let raced = self.auto_round_racing_cancel(compactor.as_ref()).await;
-            // Cleared on EVERY arm below (the match never diverges): success,
-            // breaker-advancing failures and the Busy skip alike — a stuck
-            // flag would freeze the word after the round. The cancel arm of
-            // the race cleared it already.
-            self.compaction_active
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            match raced {
-                Some(round) => round,
-                None => return,
-            }
-        };
-        // Cleared on EVERY arm below (the match never diverges): success,
-        // breaker-advancing failures and the Busy skip alike — a stuck flag
-        // would freeze the word after the round.
+        // The live feedback face (contract 027 revision 2026-09-29b): the flag
+        // is lit for exactly the summary request's duration — the TUI ticker
+        // reads it mid-turn and shows the dedicated `compacting` word instead
+        // of the bare `run` one. Cleared on EVERY arm below (the match never
+        // diverges): success, breaker-advancing failures and the Busy skip
+        // alike — a stuck flag would freeze the word after the round.
+        self.compaction_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let round = self.race_plan_with_cancel(&plan).await;
         self.compaction_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        let Some(round) = round else {
+            return;
+        };
         match round {
             Ok(outcome) => {
-                let unsent = self.messages.unsent().to_vec();
-                self.apply_compaction_outcome(&outcome);
-                self.restore_unsent(unsent);
+                self.finalize_compaction_store(
+                    &plan,
+                    &outcome,
+                    RestoreFrom::Loop,
+                    FileStateMerge::OutcomeWhenRecorded,
+                );
                 // Contract 229 review fix: consume the announced id — the
                 // pre_compact face and the Compaction events share it.
                 let turn_id = self
@@ -659,14 +934,10 @@ impl AgentLoop {
                 ) {
                     self.emit_event(events, event).await;
                 }
-                self.end_session_compact(false);
-                // Same idle-anchor reset as the micro arm (contract 118).
-                self.last_assistant_at = Some(self.clock.now());
-                // A successful auto round resets the breaker (contract 027
-                // revision 2026-09-02): the next failure streak restarts
-                // from zero, and a future re-trip re-notices.
-                self.auto_compact_failures = 0;
-                self.auto_compact_breaker_notice_sent = false;
+                // Counters last: a successful auto round resets the breaker
+                // (contract 027 revision 2026-09-02) so the next failure streak
+                // restarts from zero and a future re-trip re-notices.
+                self.apply_compaction_counters(&plan);
             }
             // A failed AUTO round must stay observable (contract 173 review
             // fix + b5a00b6 review C4): the store is left untouched and the
@@ -696,35 +967,33 @@ impl AgentLoop {
         }
     }
 
-    /// Races the AUTO driver's summary round against the cancel flag (the
-    /// connect-hang closure shared with `compact_session`): connect, stream
-    /// and typed retries are one boxed future inside `compact` — a hung
-    /// endpoint must not hold the turn hostage until the OS-level error.
+    /// Races one planned round against the cancel flag (the connect-hang
+    /// closure shared with `compact_session`): connect, stream and typed
+    /// retries are one boxed future inside `compact` — a hung endpoint must not
+    /// hold the turn hostage until the OS-level error.
+    ///
     /// The cancel arm clears the live-feedback word and the pending
     /// announcement, counts neither success nor breaker failure, and returns
-    /// `None` — the turn's next checkpoint aborts.
-    async fn auto_round_racing_cancel(
+    /// `None` — the turn's next checkpoint aborts. The mutations live OUTSIDE
+    /// the `select!` because the executor future holds `&mut self` for the race
+    /// duration.
+    async fn race_plan_with_cancel(
         &mut self,
-        compactor: &crate::compaction::Compactor,
+        plan: &CompactionPlan,
     ) -> Option<Result<crate::compaction::CompactionOutcome, crate::compaction::CompactionError>>
     {
-        let sent = &self.messages.get()[..self.messages.sent_count()];
         let cancel_flag = self.cancel.flag();
-        tokio::select! {
+        let raced = tokio::select! {
             biased;
-            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
-                self.compaction_active
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                self.pending_compaction_turn = None;
-                None
-            }
-            round = compactor.compact(
-                sent,
-                &self.file_state,
-                self.session_summary_path.as_deref(),
-                None,
-            ) => Some(round),
+            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => None,
+            round = self.execute_compaction_plan(plan) => Some(round),
+        };
+        if raced.is_none() {
+            self.compaction_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.pending_compaction_turn = None;
         }
+        raced
     }
 
     /// The give-up state stays OBSERVABLE (b5a00b6 review C4): one Error
@@ -1168,7 +1437,17 @@ impl AgentLoop {
         };
         match round {
             Ok(outcome) => {
-                self.apply_compaction_outcome(&outcome);
+                // The recovery round goes through the SAME finalizer as the
+                // other store-replacing faces. Its plan carries the overflow
+                // grade: whole-store input (already folded into the outcome) and
+                // file restore on (contract 198 + 179).
+                let plan = CompactionPlan::overflow_recovery(self.session_summary_path.clone());
+                self.finalize_compaction_store(
+                    &plan,
+                    &outcome,
+                    RestoreFrom::Loop,
+                    FileStateMerge::OutcomeWhenRecorded,
+                );
                 for event in crate::compaction::compaction_events(
                     next_seq(events),
                     &turn_id,
@@ -1178,8 +1457,7 @@ impl AgentLoop {
                 ) {
                     self.emit_event(events, event).await;
                 }
-                self.end_session_compact(false);
-                self.last_assistant_at = Some(self.clock.now());
+                self.apply_compaction_counters(&plan);
                 RecoveryCompaction::Retried
             }
             // A concurrent round holds the compaction mutex: the recovery
@@ -1310,56 +1588,134 @@ impl AgentLoop {
         }
     }
 
-    fn apply_compaction_outcome(&mut self, outcome: &crate::compaction::CompactionOutcome) {
-        // The rebuild invalidates every staged span's coordinate (contract
-        // 200): the shared [`Self::finish_store_replacement`] tail clears the
-        // memory-only store together with the derived metering.
+    /// The single state write-back point of every compaction path (contracts
+    /// 102 / 104 / 111 / 173 / 179 / 198 / 199 / 225).
+    ///
+    /// Every face that replaces the conversation — auto threshold, micro
+    /// housekeeping, manual whole round, partial round and overflow recovery —
+    /// runs its state mutation through here. The layers around it never write:
+    /// the decider returns a [`CompactionPlan`], the executor only calls the
+    /// compactor, and the emitter only produces events. Keeping the writes in
+    /// one place is what stops one branch from forgetting one of the fields
+    /// (the `/compact` copy that omitted the collapse-store clear is the
+    /// recorded instance of exactly that failure).
+    ///
+    /// `restore` names where recent-file records come from and `merge` how the
+    /// round's file state comes back; both are genuine caller differences, not
+    /// redundancy (see their own docs).
+    pub(super) fn finalize_compaction_store(
+        &mut self,
+        plan: &CompactionPlan,
+        outcome: &crate::compaction::CompactionOutcome,
+        restore: RestoreFrom<'_>,
+        merge: FileStateMerge<'_>,
+    ) {
+        // 0) Capture the unsent tail BEFORE the store is replaced: the tail
+        //    lives in the OLD store, and a fresh store carries none. Captured
+        //    here so every preserving face gets it (contract 104).
+        let unsent_tail = if plan.preserve_unsent {
+            self.messages.unsent().to_vec()
+        } else {
+            Vec::new()
+        };
+        // 1) Rebuild the store from the outcome. A fresh store resets the
+        //    revision, so the next phase builds from the compacted base
+        //    (contract 066 / 068).
         self.messages = crate::context::MessageStore::new();
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
-        // Post-compact file restore (contract 179): rebuild rounds (full /
-        // session-memory) re-read the session's recent files into the tail
-        // so the model continues from real bodies, not the summary's
-        // retelling. Micro rounds skip — their tail was dropped, never
-        // rebuilt. Restored bodies pass the canonical sanitize pipeline
-        // inside `restore_messages` (contract 033); each message is an
-        // ordinary user message of the rebuilt conversation.
+        // 2) Post-compact file restore (contract 179): rebuild rounds re-read
+        //    the session's recent files into the tail so the model continues
+        //    from real bodies, not the summary's retelling. Micro rounds skip —
+        //    their tail was dropped, never rebuilt. Bodies pass the canonical
+        //    sanitize pipeline inside `restore_messages` (contract 033).
+        //
+        //    The messages are collected BEFORE pushing: `restore` may borrow
+        //    `self.file_state`, which the push loop would otherwise conflict
+        //    with.
         let mut restored = 0usize;
-        if outcome.strategy != crate::compaction::CompactionStrategy::Micro {
+        if plan.restore_files && outcome.strategy != crate::compaction::CompactionStrategy::Micro {
+            let records = match restore {
+                RestoreFrom::Loop => &self.file_state,
+                RestoreFrom::Caller(file_state) => file_state,
+            };
             let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
                 Arc::new(crate::compaction::restore::FsRestoreReader);
-            for message in crate::compaction::restore::restore_messages(&self.file_state, &reader) {
+            let restored_messages: Vec<ChatMessage> =
+                crate::compaction::restore::restore_messages(records, &reader);
+            restored = restored_messages.len();
+            for message in restored_messages {
                 self.messages.push(message);
-                restored += 1;
             }
         }
-        self.publish_ctx_snapshot();
-        // Record the head boundary the outcome itself carries: the head
-        // SEGMENT of the output (contract 173 review fix). The whole output
-        // is the head only for rebuild rounds — a micro round's output is
-        // head block + tail window, and recording its full length used to
-        // strip the boundary of head semantics so the alternation shift
-        // could drag it into appended territory (production 400,
-        // 2026-10-15). Post-compact file restore messages extend the
-        // protected head the same rule as before.
+        // 3) Record the head boundary the outcome carries: the head SEGMENT of
+        //    the output (contract 173 review fix). The whole output is the head
+        //    only for rebuild rounds — a micro round's output is head block +
+        //    tail window, and recording its full length used to strip the
+        //    boundary of head semantics so the alternation shift could drag it
+        //    into appended territory (production 400). Restored bodies extend
+        //    the protected head by the same rule.
         let head_len = outcome.head_len + restored;
-        // The rebuild REPLACES the conversation the anchor priced (contract
-        // 181 revision): the shared finalization tail drops the anchor, the
-        // request memo and the staged-span coordinates together. The memo
-        // voiding (`request_cache = None`) lives INSIDE
-        // `finish_store_replacement` — it is deliberately not repeated here
-        // (review N7, batch 4b: the duplicated set was a second source of
-        // truth about when the memo dies).
         self.finish_store_replacement(Some(head_len), true);
-        // The round's file state merges back into the loop (contract 114): a
-        // round that carried file records (full / session-memory rebuilds)
-        // replaces the loop's state; a round without records (micro) leaves
-        // the current state intact, so the file announcement a previous
-        // round placed survives in the loop too — `self` and the outcome can
-        // never disagree on what the conversation has read.
-        if !outcome.file_state.read.is_empty() || !outcome.file_state.modified.is_empty() {
-            self.file_state = outcome.file_state.clone();
+        // 4) Merge the round's file state (contract 114) — see
+        //    [`FileStateMerge`] for why the two shapes stay distinct.
+        match merge {
+            FileStateMerge::Adopt(file_state) => self.file_state = file_state.clone(),
+            FileStateMerge::OutcomeWhenRecorded => {
+                if !outcome.file_state.read.is_empty() || !outcome.file_state.modified.is_empty() {
+                    self.file_state = outcome.file_state.clone();
+                }
+            }
+        }
+        // 5) Re-append the unsent tail when the plan preserves it (contract
+        //    104). Pushed AFTER the head boundary is recorded: the tail is
+        //    ordinary unsent conversation, never part of the head. The helper
+        //    is the pre-existing one (contract 115 pins its signature and its
+        //    publish) — it re-publishes the ctx snapshot, so the tail path needs
+        //    no second publish of its own.
+        if unsent_tail.is_empty() {
+            // 6) Publish once, last: the snapshot reports the post-replacement
+            //    total, so a reader never sees the pre-compaction metering
+            //    against the compacted store.
+            self.publish_ctx_snapshot();
+        } else {
+            self.restore_unsent(unsent_tail);
+        }
+    }
+
+    /// Advances the round's counters (contracts 027 revision / 111 / 118 /
+    /// 198). Separate from [`Self::finalize_compaction_store`] because the
+    /// auto driver advances counters on the SUCCESS arm only, after its own
+    /// event emission, while the public faces count immediately.
+    ///
+    /// `end_session_compact` also marks the post-compact re-warm and clears the
+    /// lazy dedup set — which is why no arm calls `mark_post_compact` again.
+    pub(super) fn apply_compaction_counters(&mut self, plan: &CompactionPlan) {
+        match plan.trigger {
+            CompactionTrigger::Manual | CompactionTrigger::Partial { .. } => {
+                self.end_session_compact(false);
+            }
+            CompactionTrigger::Threshold => {
+                // A successful auto round resets the breaker (contract 027
+                // revision 2026-09-02): the next failure streak restarts from
+                // zero, and a future re-trip re-notices.
+                self.auto_compact_failures = 0;
+                self.auto_compact_breaker_notice_sent = false;
+                self.last_assistant_at = Some(self.clock.now());
+                self.end_session_compact(false);
+            }
+            CompactionTrigger::Time => {
+                // Reset the idle anchor: a now-small session must not be
+                // re-triggered by the OLD pre-compaction timestamp (contract
+                // 118).
+                self.last_assistant_at = Some(self.clock.now());
+                self.end_session_compact(false);
+            }
+            CompactionTrigger::OverflowRecovery => {
+                self.last_assistant_at = Some(self.clock.now());
+                self.end_session_compact(false);
+            }
         }
     }
 

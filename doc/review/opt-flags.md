@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 生产 LOC | 484 |
+| 生产 LOC | 449 |
 | 生产段 `expect` | **8**（10.3/k，全仓最密） |
 | 其中锁中毒 panic | **4** |
 | 依赖 | `chrono`、`thiserror`（零内部依赖） |
@@ -46,8 +46,8 @@ pub struct FlagState {
 
 ### 2.2 与全仓立场矛盾
 
-同类的锁在 4,732 行的 `shadow-config` 里是 0 个 panic，在 44,506 行的
-`shadow-core` 里是 0 个生产 panic。一个 484 行的小 crate 有 4 个，
+同类的锁在 4,481 行的 `shadow-config` 里是 0 个 panic，在 32,912 行的
+`shadow-core` 里是 0 个生产 panic。一个 449 行的小 crate 有 4 个，
 纯粹是因为它没有跟随全仓的 `into_inner` 默认。
 
 **这正是 [opt-lock-policy.md](opt-lock-policy.md) 要解决的东西**，本文是它在

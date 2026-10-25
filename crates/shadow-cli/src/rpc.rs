@@ -59,10 +59,7 @@ impl LineSink {
 
     /// Writes one line under the lane lock.
     fn write_line(&self, line: &str) {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = shadow_protocol::lock::lock(&self.lock);
         (self.writer)(line);
     }
 }
@@ -576,10 +573,7 @@ pub async fn run(
     let reload_trusted = rpc_project_trusted;
     tokio::spawn(async move {
         while let Some(()) = reload_rx.recv().await {
-            let baseline = reload_baseline
-                .read()
-                .expect("reload baseline lock")
-                .clone();
+            let baseline = shadow_protocol::lock::read(&reload_baseline).clone();
             let guard = reload_shared.lock().await;
             let face = crate::reload::ReloadFace {
                 agent: &guard,
@@ -587,10 +581,7 @@ pub async fn run(
                 // The rpc assembly awaits the MCP aggregate before the loop:
                 // the registry is final here.
                 final_registry: Some(guard.registry().as_ref()),
-                layers: Some(match reload_layers.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                }),
+                layers: Some(shadow_protocol::lock::lock(&reload_layers).clone()),
                 baseline_skills: &baseline.skills,
                 // The auto face never applies the config classes — the
                 // real texts only feed the drift hint (once per edit).
@@ -617,7 +608,7 @@ pub async fn run(
             let outcome = crate::reload::apply_session_reload(face).await;
             drop(guard);
             {
-                let mut baseline = reload_baseline.write().expect("reload baseline lock");
+                let mut baseline = shadow_protocol::lock::write(&reload_baseline);
                 if let Some(applied) = outcome.applied_skills {
                     baseline.skills = applied;
                 }
@@ -631,10 +622,7 @@ pub async fn run(
                     baseline.hinted_config_text = Some(text);
                 }
                 if let Some(layers) = outcome.applied_layers {
-                    match reload_layers.lock() {
-                        Ok(mut guard) => *guard = layers,
-                        Err(poisoned) => *poisoned.into_inner() = layers,
-                    }
+                    *shadow_protocol::lock::lock(&reload_layers) = layers;
                 }
             }
             for line in outcome.warnings {

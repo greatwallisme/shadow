@@ -39,7 +39,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 use similar::{ChangeTag, TextDiff};
@@ -180,7 +180,7 @@ impl ReadStateTracker {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        shadow_protocol::lock::lock(&self.inner)
     }
 
     /// True when nothing is tracked (the turn-loop change scan

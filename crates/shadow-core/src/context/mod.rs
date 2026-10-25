@@ -159,7 +159,7 @@ impl Latch {
         if key.is_empty() {
             return value.to_owned();
         }
-        let mut values = self.values.write().expect("latch lock not poisoned");
+        let mut values = shadow_protocol::lock::write_verified(&self.values);
         values
             .entry(key.to_owned())
             .or_insert_with(|| value.to_owned())
@@ -176,18 +176,14 @@ impl Latch {
         if key.is_empty() {
             return;
         }
-        self.values
-            .write()
-            .expect("latch lock not poisoned")
+        shadow_protocol::lock::write_verified(&self.values)
             .insert(key.to_owned(), value.to_owned());
     }
 
     /// The current value for `key`, if latched.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<String> {
-        self.values
-            .read()
-            .expect("latch lock not poisoned")
+        shadow_protocol::lock::write_verified(&self.values)
             .get(key)
             .cloned()
     }
@@ -199,7 +195,7 @@ impl Latch {
     /// contract).
     #[must_use]
     pub fn values_hash(&self) -> u64 {
-        let values = self.values.read().expect("latch lock not poisoned");
+        let values = shadow_protocol::lock::write_verified(&self.values);
         // A BTreeMap<String, String> cannot fail to serialize; failing loud
         // (not into an empty-set hash) keeps every latch flip attributable.
         let bytes = serde_json::to_vec(&*values).expect("latch table serializes");
@@ -210,10 +206,7 @@ impl Latch {
     /// ONLY — `/compact` deliberately RETAINS the table (contract 190); see
     /// [`ContextManager::reset_latches`].
     pub fn reset(&self) {
-        self.values
-            .write()
-            .expect("latch lock not poisoned")
-            .clear();
+        shadow_protocol::lock::write_verified(&self.values).clear();
     }
 }
 
@@ -531,10 +524,7 @@ impl ContextManager {
     /// Freezes the system prompt. A second call is a no-op: the prompt is
     /// session-frozen (contract 005).
     pub fn set_system_prompt(&self, prompt: String) {
-        let mut slot = self
-            .system_prompt
-            .write()
-            .expect("prompt lock not poisoned");
+        let mut slot = shadow_protocol::lock::write_verified_shared(&self.system_prompt);
         if slot.is_none() {
             *slot = Some(prompt);
         }
@@ -542,19 +532,13 @@ impl ContextManager {
 
     /// Rebuilds the system prompt after a toolset change, replacing it.
     pub fn rebuild_system_prompt(&self, prompt: String) {
-        *self
-            .system_prompt
-            .write()
-            .expect("prompt lock not poisoned") = Some(prompt);
+        *shadow_protocol::lock::write_verified_shared(&self.system_prompt) = Some(prompt);
     }
 
     /// The frozen system prompt, if set.
     #[must_use]
     pub fn system_prompt(&self) -> Option<String> {
-        self.system_prompt
-            .read()
-            .expect("prompt lock not poisoned")
-            .clone()
+        shadow_protocol::lock::read_verified_shared(&self.system_prompt).clone()
     }
 
     /// The session-frozen current date; never drifts across turns.
@@ -577,7 +561,7 @@ impl ContextManager {
     /// production request is built from a ContextManager-side concatenation.
     #[must_use]
     pub fn tool_schema(&self, schema: &[u8]) -> Vec<u8> {
-        let mut cache = self.schema_cache.write().expect("schema lock not poisoned");
+        let mut cache = shadow_protocol::lock::write_verified_shared(&self.schema_cache);
         match cache.as_deref() {
             Some(cached) if cached == schema => cached.to_vec(),
             _ => {

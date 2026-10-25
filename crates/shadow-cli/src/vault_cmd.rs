@@ -243,9 +243,7 @@ impl VaultSource for FileVaultSource {
 /// hook slot and the subagent spec table use): one panicked holder must
 /// never permanently lock the whole vault face.
 fn poisoned_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    shadow_protocol::lock::lock(mutex)
 }
 
 /// Reads one secret line with echo disabled. The prompt goes to stderr.

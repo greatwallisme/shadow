@@ -386,7 +386,7 @@ fn test_frame_hub_insert_shares_close_lock_order_structural() {
         .find("self.closed.lock()")
         .expect("insert takes closed");
     let insert_pending = insert_body
-        .find("self.pending.lock()")
+        .find("self.pending")
         .expect("insert takes pending");
     assert!(
         insert_closed < insert_pending,
@@ -397,7 +397,7 @@ fn test_frame_hub_insert_shares_close_lock_order_structural() {
         .find("self.closed.lock()")
         .expect("close takes closed");
     let close_pending = close_body
-        .find("self.pending.lock()")
+        .find("self.pending")
         .expect("close takes pending");
     assert!(
         close_closed < close_pending,

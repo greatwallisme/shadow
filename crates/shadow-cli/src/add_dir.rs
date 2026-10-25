@@ -258,7 +258,7 @@ pub(crate) fn join_seed_entry(
     let cwd = context.cwd.get();
     let held = context.additional_dirs.get();
     let target = resolve_add_dir_target(&cwd, &held, raw).map_err(|e| e.message())?;
-    context.additional_dirs.insert(target.clone());
+    let _ = context.additional_dirs.insert(target.clone());
     Ok(target)
 }
 
@@ -333,7 +333,7 @@ pub(crate) fn restore_additional_dirs_ctx(
 ) -> Vec<String> {
     let (dirs, mut warnings) = restore_workspace_dirs(events);
     // The boundary reads the same slot (F-8) — no paired gate write.
-    context.additional_dirs.replace(dirs.clone());
+    let _ = context.additional_dirs.replace(dirs.clone());
     if compose_layer {
         let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
         warnings.extend(layer_warnings);
@@ -684,7 +684,7 @@ mod tests {
                     .is_err(),
                 "before the join the additional tree is outside the mounts"
             );
-            context
+            let _ = context
                 .additional_dirs
                 .insert(additional.path().to_path_buf());
             assert!(
@@ -882,7 +882,7 @@ mod tests {
         // and the layer.
         let context = shadow_core::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         let previous = std::env::temp_dir().join("shadow-switch-previous");
-        context.additional_dirs.insert(previous.clone());
+        let _ = context.additional_dirs.insert(previous.clone());
         context.additional_context.set("STALE LAYER".to_owned());
         let (kept, _guard) = temp_root("switch");
         let target = kept.join("target-tree");
@@ -906,7 +906,7 @@ mod tests {
         );
         // The empty recorded set clears BOTH faces — the stale layer cannot
         // survive a switch into a snapshot-less session.
-        context.additional_dirs.insert(previous.clone());
+        let _ = context.additional_dirs.insert(previous.clone());
         context.additional_context.set("STALE LAYER".to_owned());
         let warnings = restore_additional_dirs_ctx(&context, &[], true, true);
         assert!(warnings.is_empty(), "{warnings:?}");

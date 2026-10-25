@@ -10,22 +10,28 @@
 | 策略 | 语义 | 生产出现次数 |
 | --- | --- | --- |
 | `PoisonError::into_inner()` | **恢复**：忽略中毒，继续用崩坏前的数据 | **72** |
-| `.expect("... not poisoned")` | **崩溃**：直接 panic | **13** |
-| `.lock().ok()` / `.map_or(...)` | **降级**：返回 `None` / 取默认分支 | **25** |
+| `.expect("... poison...")` | **崩溃**：直接 panic | **13** |
+| `.lock().ok()` | **降级**：返回 `None` | **14** |
+| `.lock().map_or(...)` | **降级**：取默认分支 | **9** |
 
-精确分布（按文件，仅生产段）：
+「降级」一类的 23 处（14 + 9）在语义上并不同质，第 4.1 节要求逐处判定。
+
+精确分布（按文件，仅生产段，词法掩码排除注释/字符串与 `#[cfg(test)]` 整段）：
 
 ```
-into_inner= 23  expect= 0  silent= 0   crates/shadow-core/src/tools/mod.rs
-into_inner= 11  expect= 0  silent= 7   crates/shadow-core/src/memory/mod.rs
-into_inner=  0  expect= 9  silent= 0   crates/shadow-core/src/context/mod.rs
-into_inner=  5  expect= 0  silent= 2   crates/shadow-diag/src/lib.rs
-into_inner=  6  expect= 0  silent= 0   crates/shadow-core/src/agent/hooks.rs
-into_inner=  5  expect= 0  silent= 0   crates/shadow-cli/src/interactive.rs
-into_inner=  3  expect= 0  silent= 1   crates/shadow-provider/src/openai/mod.rs
-into_inner=  0  expect= 4  silent= 0   crates/shadow-flags/src/registry.rs
-into_inner=  0  expect= 0  silent= 4   crates/shadow-core/src/filehistory/mod.rs
-into_inner=  1  expect= 0  silent= 3   crates/shadow-mcp/src/transport.rs
+into_inner= 23  map_or= 1                          crates/shadow-core/src/tools/mod.rs
+into_inner= 11  silent= 4                          crates/shadow-core/src/memory/mod.rs
+expect= 9                                          crates/shadow-core/src/context/mod.rs
+into_inner=  5  silent= 2  map_or= 2               crates/shadow-diag/src/lib.rs
+into_inner=  6  map_or= 2                          crates/shadow-core/src/agent/hooks.rs
+into_inner=  5                                     crates/shadow-cli/src/interactive.rs
+expect=      4                                     crates/shadow-flags/src/registry.rs
+into_inner=  3                                     crates/shadow-provider/src/openai/mod.rs
+into_inner=  2  silent= 2                          crates/shadow-core/src/subagent/mod.rs
+into_inner=  2  map_or= 2                          crates/shadow-core/src/filehistory/mod.rs
+into_inner=  1  silent= 1                          crates/shadow-mcp/src/transport.rs
+into_inner=  1  silent= 1  map_or= 1               crates/shadow-hooks/src/runner.rs
+into_inner=  1  silent= 2                          crates/shadow-commands/src/commands.rs
 ...
 ```
 
@@ -47,26 +53,32 @@ into_inner=  1  expect= 0  silent= 3   crates/shadow-mcp/src/transport.rs
 ### 2.2 有一处已经在生产路径上有 panic 风险
 
 `crates/shadow-flags/src/registry.rs` 有 4 处
-`.expect("flag values lock not poisoned")`。这个 crate 的生产 LOC 只有 484 行，
+`.expect("flag values lock not poisoned")`。这个 crate 的生产 LOC 只有 449 行，
 4 处占 8.3/k，是全仓最密的。
 
 `/experimental` 命令的旗标读写走这条路径。虽然 `shadow-flags` 的锁只保护一个小
-map、实际中毒概率极低，但「一个 484 行的 crate 里有 4 个 panic 面，而隔壁
-4,732 行的 config 里是 0 个」这个对比本身就说明没有统一立场。
+map、实际中毒概率极低，但「一个 449 行的 crate 里有 4 个 panic 面，而隔壁
+4,481 行的 config 里是 0 个」这个对比本身就说明没有统一立场。
 
 ### 2.3 已经有正确示范，但没有被推广
 
-`crates/shadow-lsp` 在三个文件里各自定义了一个本地 helper：
+`crates/shadow-lsp` 在**四个**文件里各自定义了一份逐字相同的本地 helper：
 
 ```rust
 // crates/shadow-lsp/src/connection.rs:153、manager.rs:36、client.rs:155
+// crates/shadow-lsp/src/bin/mock_server.rs:160
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 ```
 
-三份完全相同的代码（同一 crate 内三处复制），实现的是一个**正确的、单源的**
-策略。这个模式应该成为全仓的答案，而现在它只是 `shadow-lsp` 一个 crate 的私有选择。
+四份完全相同的代码（同一 crate 内四处复制，含一个测试用 `bin` 目标），实现的
+是一个**正确的、单源的**策略。这个模式应该成为全仓的答案，而现在它只是
+`shadow-lsp` 一个 crate 的私有选择。
+
+`crates/shadow-core/src/tools/read_state.rs:183` 还有第五处同形实现
+（`self.inner.lock().unwrap_or_else(PoisonError::into_inner)`），但它是方法体而不是
+自由函数，归入第 4 节的迁移而非本节。
 
 ### 2.4 特殊情形确实存在，必须区别对待
 

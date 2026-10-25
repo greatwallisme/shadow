@@ -534,10 +534,7 @@ mod unix {
         // One capture at a time across all calling threads (see CAPTURE_LOCK).
         // A poisoned lock RECOVERS: a panic elsewhere must not disable the
         // diagnostics face for the rest of the process.
-        let _turn = match CAPTURE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _turn = shadow_protocol::lock::lock(&CAPTURE_LOCK);
         let expected = CAPTURE_GENERATION.load(Ordering::SeqCst) + 1;
         EXPECTED.store(expected, Ordering::SeqCst);
         CAPTURE_DONE.store(0, Ordering::SeqCst);

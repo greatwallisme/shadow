@@ -6,22 +6,28 @@
 
 | 项 | 值 |
 | --- | --- |
-| `crates/shadow-core/src/agent/mod.rs` 生产段 | 11,584 行 |
-| 同 crate `agent/` 目录生产段合计 | 约 21,400 行 |
+| `crates/shadow-core/src/agent/mod.rs` 生产段 | **1,675 行**（全文件 20,001 行，其中测试段 17,558 行 / 405 个 `#[test]`） |
+| 同 crate `agent/` 目录生产段合计 | **8,344 行** |
 | `AgentLoop` 字段数 | **70** |
 | `impl AgentLoop` 分布 | **5 个文件** |
-| `mod.rs` 生产段 `fn` 数 | 690 |
+| `mod.rs` 生产段 `fn` 数 | **90**（其中 `pub fn` 68） |
 
-`impl AgentLoop` 的分裂现状：
+`impl AgentLoop` 的分裂现状（行数为生产非空行）：
 
-| 文件 | 行数 | 触碰的 `AgentLoop` 字段 | 职责 |
+| 文件 | 生产行 | 触碰的 `AgentLoop` 字段 | 职责 |
 | --- | --- | --- | --- |
-| `agent/mod.rs` | 11,584 | 34 / 70 | 构造 + 查询 + 配置 setter |
-| `agent/turn.rs` | 3,363 | **48 / 70** | 回合主循环 |
-| `agent/compaction.rs` | 1,385 | 28 / 70 | 压缩 |
-| `agent/events.rs` | 741 | 16 / 70 | 事件发射 |
-| `agent/hooks.rs` | 1,237 | 9 / 70 | hook 平面 |
-| `agent/title.rs` | 183 | 0 / 70 | 纯函数（健康） |
+| `agent/mod.rs` | 1,675 | 34 / 70 | 构造 + 查询 + 配置 setter |
+| `agent/turn.rs` | 3,303 | **48 / 70** | 回合主循环 |
+| `agent/compaction.rs` | 1,346 | 28 / 70 | 压缩 |
+| `agent/events.rs` | 700 | 16 / 70 | 事件发射 |
+| `agent/hooks.rs` | 1,184 | 9 / 70 | hook 平面 |
+| `agent/title.rs` | 136 | 0 / 70 | 纯函数（健康） |
+
+`mod.rs` 的体积问题不在生产代码，而在**测试内联**：17,558 行测试直接写在
+`mod.rs` 里，而同 crate 的 `compaction/`、`memory/`、`subagent/` 三个模块都已采用
+独立 `tests.rs`，`agent/` 是唯一没有跟随该约定的模块。测试外迁属于
+[opt-plan.md](opt-plan.md) 的 B0 批，与本节的分簇无关但仍需先做——否则后续每一次
+改动都要在 2 万行里定位。
 
 字段分裂本身不是问题——`turn.rs` 触碰 48 个字段是回合主循环的正常需求。问题是
 **没有任何簇的边界被类型系统表达出来**：`turn.rs`、`compaction.rs`、`hooks.rs`
@@ -653,20 +659,24 @@ round → outcome match）仍是契约边界序列。
 ## 九、风险
 
 **风险 1：簇内字段私有化会打破测试。**
-`agent/` 下的测试（`mod.rs` 里 2,000+ 行 `#[cfg(test)]`）直接构造/读写字段。
-对治：`#[cfg(test)] pub(crate)` accessor，或测试与被测类型同模块（`tests` 已在
-`agent/mod.rs` 内，可访问私有字段）。**不允许**为了测试把字段改回 `pub`。
+`agent/mod.rs` 里有 405 个测试、17,558 行，直接构造/读写字段。
+对治：先做 [opt-plan.md](opt-plan.md) 的 B0（测试外迁到 `agent/tests.rs`，`mod testutil`
+留在 `mod.rs` 供 5 处跨模块引用）；外迁后簇内字段私有化，测试通过同模块
+`#[cfg(test)]` 访问器读取。**不允许**为了测试把字段改回 `pub`。
 
 **风险 2：内嵌导致 `self.x.y` 链变长，影响可读性。**
 这是真实代价。对治：对高频路径提供 `#[inline]` 的转发方法（如
 `fn emit(&mut self, e: Event)` 而不是 `self.events.emit(...)` 出现在 200 处），
 让调用点保持单层。
 
-**风险 3：`agent/mod.rs` 本身 11,584 行不会因为分簇而变小。**
-所以第 4 步之后**必须接着做**行数拆分：`mod.rs` 只留 `AgentLoop` 定义、
-`new()` 与跨簇查询，各簇的 `impl` 与类型定义移到 `agent/planes/{events,hooks,policy,reminders}.rs`。
+**风险 3：分簇不会让 `mod.rs` 的生产代码变小——它本来就只有 1,675 行。**
+前序版本把 11,584 当成生产行数是测量错误（那 17,558 行是测试）。因此本节的目标
+不是「拆小一个巨型生产文件」，而是：
 
-这不是可选项。字段内嵌解决的是「跨簇越界写」，行数拆分解决的是「单文件 11,584 行
-导致每次改动都要在 20,001 行里定位」——两个问题独立，都要解决。
-拆分后 `mod.rs` 的目标规模是 1,500 行以内（定义 + 构造 + 跨簇查询），
-其余按簇平行分布，与现有 `turn.rs` / `compaction.rs` / `events.rs` 的粒度对齐。
+1. 把测试迁出去（B0），让 `mod.rs` 的 20,001 行降到约 1,700 行；
+2. 把 70 个字段收进 10 个簇（第三节），让跨簇越界写不可能；
+3. 各簇的 `impl` 与类型定义移到 `agent/planes/{events,hooks,policy,reminders}.rs`，
+   与现有 `turn.rs` / `compaction.rs` / `events.rs` 的粒度对齐。
+
+外迁之后 `mod.rs` 的目标就是「定义 + 构造 + 跨簇查询」约 1,000-1,500 行——
+这个目标在迁移测试后**已经基本达成**，不再需要额外的拆文件动作。

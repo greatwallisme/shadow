@@ -239,7 +239,7 @@ impl DiagShare {
     /// The latest sample, when the sampler has produced one.
     #[must_use]
     pub fn snapshot(&self) -> Option<MetricsSampleRecord> {
-        self.shared.snapshot.read().ok()?.clone()
+        shadow_protocol::lock::read(&self.shared.snapshot).clone()
     }
 
     /// The alert ledger (oldest first, capped).
@@ -374,10 +374,7 @@ pub type SessionCell = Arc<RwLock<Option<String>>>;
 impl Shared {
     /// The session id the host is writing right now.
     pub(crate) fn current_session(&self) -> Option<String> {
-        match self.session.read() {
-            Ok(slot) => slot.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.session).clone()
     }
 
     /// Re-opens the metrics file when the host switched sessions since the
@@ -448,10 +445,7 @@ pub fn spawn(
     std::fs::create_dir_all(config.home.join("metrics")).ok()?;
     std::fs::create_dir_all(config.home.join("incidents")).ok()?;
     let log_ring = log_ring.unwrap_or_else(|| LogRing::new(config.ring_logs));
-    let session_id = match session.read() {
-        Ok(slot) => slot.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
+    let session_id = shadow_protocol::lock::read(&session).clone();
     let metrics = MetricsWriter::open(
         &config.home.join("metrics"),
         session_id.as_deref(),
@@ -628,7 +622,7 @@ pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQue
         "watcher counters read"
     );
     let now = Instant::now();
-    let mut slot = WATCHER_LAST_READ.lock().ok()?;
+    let mut slot = shadow_protocol::lock::lock(&WATCHER_LAST_READ);
     let rate = match *slot {
         Some((previous_total, previous_at)) => {
             let delta = total.saturating_sub(previous_total);
@@ -759,27 +753,18 @@ impl PhaseMark {
     /// A poisoned lock RECOVERS (`into_inner`): a phase mark is diagnostics
     /// breadcrumb, and one panicked writer must never blind the observer.
     pub fn enter(&self, label: &'static str) {
-        match self.label.lock() {
-            Ok(mut guard) => *guard = Some(label),
-            Err(poisoned) => *poisoned.into_inner() = Some(label),
-        }
+        *shadow_protocol::lock::lock(&self.label) = Some(label);
     }
 
     /// Clears the mark (the phase finished).
     pub fn leave(&self) {
-        match self.label.lock() {
-            Ok(mut guard) => *guard = None,
-            Err(poisoned) => *poisoned.into_inner() = None,
-        }
+        *shadow_protocol::lock::lock(&self.label) = None;
     }
 
     /// The current phase, if one is marked.
     #[must_use]
     pub fn current(&self) -> Option<&'static str> {
-        match self.label.lock() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+        *shadow_protocol::lock::lock(&self.label)
     }
 }
 

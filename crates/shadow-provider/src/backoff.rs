@@ -397,48 +397,95 @@ mod tests {
     #[test]
     fn test_breaker_predicate_single_source() {
         // The permanent-client-error predicate is ONE source in backoff.rs:
-        // neither the DeepSeek nor the OpenAI adapter may keep a private copy
-        // (contract 108 — reintroducing one makes this red).
-        let deepseek = include_str!("deepseek/mod.rs");
-        let openai = include_str!("openai/mod.rs");
-        for (name, source) in [("deepseek/mod.rs", deepseek), ("openai/mod.rs", openai)] {
+        // no adapter may keep a private copy (contract 108 — reintroducing one
+        // makes this red).
+        //
+        // The shape of this guard FLIPPED with the B1/B3 reliability work. It
+        // used to assert that EACH of the three adapters consulted the shared
+        // predicate and carried its own fail-closed breaker reads; the envelope
+        // then lived three times, once per adapter, and that was the invariant.
+        // It is now one algorithm in `reliability.rs`, so the invariant is the
+        // opposite: the adapters must NOT consult or re-implement any of it —
+        // only the envelope may. Asserting per-adapter copies again would pin
+        // the triplication this work removed.
+        let reliability = include_str!("reliability.rs");
+        let adapters = [
+            ("deepseek/mod.rs", include_str!("deepseek/mod.rs")),
+            ("openai/mod.rs", include_str!("openai/mod.rs")),
+            ("anthropic/mod.rs", include_str!("anthropic/mod.rs")),
+        ];
+
+        // 1. The predicate has exactly one definition, and it lives here.
+        assert!(
+            include_str!("backoff.rs").contains("pub fn is_permanent_client_error"),
+            "the shared predicate stays defined in backoff.rs"
+        );
+        for (name, source) in adapters {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
             assert!(
-                !source.contains("fn is_permanent_client_error"),
+                !production.contains("fn is_permanent_client_error"),
                 "{name} must not define a private predicate"
             );
+            // 2. No adapter consults the predicate any more: only the envelope
+            //    decides whether an error counts toward the breaker. A hit here
+            //    means the adapter grew a second copy of the accounting.
             assert!(
-                source.contains("crate::backoff::is_permanent_client_error"),
-                "{name} must consult the shared source"
+                !production.contains("crate::backoff::is_permanent_client_error"),
+                "{name} must not re-implement the breaker accounting the envelope owns"
             );
-        }
-        // Poisoned-lock policy (review 2026-09-25 PR-5): all three adapters
-        // read the breaker fail-CLOSED on a poisoned lock (the DeepSeek
-        // `map_or` form) — a `.expect` panic or a fail-open `is_ok_and`
-        // breaks the family-unified reliability envelope this guard pins.
-        // The WRITE paths are pinned by the same guard (review 2026-09-25
-        // F-2): both breaker record arms in every adapter keep the no-panic
-        // `if let Ok` form, so a regression to the retired `.expect` record
-        // shape cannot reintroduce the poisoned-lock panic silently.
-        let anthropic = include_str!("anthropic/mod.rs");
-        for (name, source) in [
-            ("deepseek/mod.rs", deepseek),
-            ("openai/mod.rs", openai),
-            ("anthropic/mod.rs", anthropic),
-        ] {
-            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
-            // Whitespace-collapsed needle: rustfmt may wrap the method chain,
-            // the call SHAPE is the invariant under guard.
+            // 3. The fail-closed poisoned-lock policy is the envelope's, once.
             let collapsed: String = production.split_whitespace().collect();
             assert!(
-                collapsed.contains("breaker.lock().map_or(true,"),
-                "{name} must read the breaker fail-closed on a poisoned lock"
+                !collapsed.contains("breaker.lock().map_or(true,"),
+                "{name} must not read the breaker itself — that livelock is the envelope's"
+            );
+        }
+
+        // The envelope carries the family-uniform poisoned-lock policy: reads
+        // fail CLOSED, writes use the no-panic `if let Ok` form. Both appear
+        // exactly once, which is the whole point of the consolidation.
+        let envelope: String = reliability
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(reliability)
+            .split_whitespace()
+            .collect();
+        assert!(
+            envelope.contains("breaker.lock().map_or(true,|breaker|breaker.is_open())"),
+            "the envelope reads the breaker fail-closed on a poisoned lock"
+        );
+        assert_eq!(
+            envelope
+                .matches("ifletOk(mutbreaker)=breaker.lock(){")
+                .count(),
+            1,
+            "the envelope records the FAILURE arm with the no-panic `if let Ok` shape"
+        );
+        // The SUCCESS arm is the stream-completion wrapper's (`lib.rs`,
+        // `with_breaker_outcome`): the breaker counts a cycle when its body
+        // finishes, which is a different place from the dispatch loop. Both
+        // arms must keep the no-panic shape — the guard checks each where it
+        // actually lives rather than assuming they sit together.
+        let wrapper: String = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert!(
+            wrapper.contains("letOk(mutguard)=breaker.lock(){"),
+            "the success arm keeps the no-panic `if let Ok` shape: {wrapper}"
+        );
+        // 4. Every adapter implements the envelope rather than its own loop.
+        for (name, source) in adapters {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            assert!(
+                production.contains("crate::reliability::ReliableAdapter"),
+                "{name} must hand its dispatch to the shared envelope"
             );
             assert!(
-                collapsed
-                    .matches("ifletOk(mutbreaker)=self.breaker.lock(){")
-                    .count()
-                    >= 2,
-                "{name} must record breaker outcomes with the no-panic `if let Ok` form on BOTH arms"
+                production.contains("crate::reliability::run_reliable_dispatch("),
+                "{name} must run the shared envelope"
             );
         }
     }

@@ -17,16 +17,17 @@
 
 pub mod sse;
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
+use crate::backoff::CircuitBreaker;
 use crate::capability::ProviderCapability;
 use crate::credential::{CredentialResolver, Secret};
+pub use crate::effort::EffortLevel;
+
 use crate::error::ProviderError;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
@@ -37,71 +38,6 @@ pub const CACHE_KEY_MAX_CHARS: usize = 64;
 /// Minimum cacheable prefix tokens for the exact full-auto cache (shared
 /// reliability constant).
 pub use crate::capability::MIN_CACHEABLE_TOKENS;
-
-/// Shadow's reasoning effort levels (contract 021 inference control).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EffortLevel {
-    Low,
-    #[default]
-    Medium,
-    High,
-    Max,
-}
-
-impl EffortLevel {
-    /// The tier's canonical name (contract 190 single source): the session
-    /// latch slot value, log lines and display surfaces share this spelling,
-    /// so an effort flip hashes identically everywhere it is observed.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
-    }
-
-    /// The provider reasoning parameter value for this level. `Max` saturates
-    /// to `high` — OpenAI chat-completions only accepts the low/medium/high
-    /// family, so wiring `max` verbatim got every effort=max request
-    /// rejected with a 400 (contract 080). `FromStr` still accepts `max`, so
-    /// the CLI surface is unchanged; only the wire value is clamped.
-    #[must_use]
-    pub fn reasoning_effort(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High | Self::Max => "high",
-        }
-    }
-
-    /// The verbatim wire value without the compatibility clamp (contract
-    /// 135): endpoints whose thinking mode accepts `max` natively (DeepSeek)
-    /// receive the configured tier as-is instead of the saturated `high`.
-    /// Shares the one spelling table with [`Self::as_str`] so the wire face
-    /// and the latch/display face can never drift apart (contract 190).
-    #[must_use]
-    pub fn reasoning_effort_verbatim(self) -> &'static str {
-        self.as_str()
-    }
-}
-
-impl FromStr for EffortLevel {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "max" => Ok(Self::Max),
-            other => Err(format!(
-                "invalid effort level `{other}` (expected low/medium/high/max)"
-            )),
-        }
-    }
-}
 
 /// OpenAI adapter configuration.
 #[derive(Debug, Clone)]
@@ -264,20 +200,14 @@ impl OpenAIProvider {
         // Poisoned locks recover, never silently drop (the `PolicyGate`
         // convention): a silent no-op would report success while doing
         // nothing (review C6).
-        *self
-            .effort_override
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
+        *shadow_protocol::lock::write(&self.effort_override) = Some(effort);
     }
 
     /// The effort the NEXT request will carry: the runtime override when set,
     /// else the constructor value (contract 182 single read path).
     #[must_use]
     pub fn effort(&self) -> EffortLevel {
-        match self.effort_override.read() {
-            Ok(slot) => slot.unwrap_or(self.config.effort),
-            Err(poisoned) => poisoned.into_inner().unwrap_or(self.config.effort),
-        }
+        shadow_protocol::lock::read(&self.effort_override).unwrap_or(self.config.effort)
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -355,25 +285,10 @@ impl OpenAIProvider {
         }
         body
     }
-
-    /// True when the circuit breaker is open (requests fail fast).
-    fn breaker_is_open(&self) -> bool {
-        // Poisoned-lock policy is family-unified on the DeepSeek form
-        // (review 2026-09-25 PR-5): a poisoned lock fails CLOSED — the
-        // breaker reads as tripped and the request is rejected with a
-        // visible `CircuitOpen`, never a panic.
-        self.breaker
-            .lock()
-            .map_or(true, |breaker| breaker.is_open())
-    }
-
     /// Records a capacity failure toward the breaker threshold.
-    fn record_failure(&self) {
-        if let Ok(mut breaker) = self.breaker.lock() {
-            breaker.record_failure();
-        }
-    }
-
+    // The envelope owns breaker accounting now: this accessor is the
+    // adapter's own test/observability face over the same handle, so it
+    // is compiled only for tests rather than kept as dead production code.
     /// Records a success, resetting the failure streak. Called by the
     /// stream's completion wrapper (2026-10-22), never at dispatch time.
     #[expect(
@@ -463,7 +378,7 @@ impl OpenAIProvider {
 impl Provider for OpenAIProvider {
     /// Routes the trait-level effort swap to the inherent setter (contract 182):
     /// dynamic-dispatch callers reach the runtime override through here.
-    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+    fn set_effort(&self, effort: EffortLevel) {
         Self::set_effort(self, effort);
     }
 
@@ -484,105 +399,63 @@ impl Provider for OpenAIProvider {
         request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         Box::pin(async move {
-            // Same reliability envelope as the DeepSeek adapter (contract
-            // 080): breaker gate → bounded retries with backoff on transient
-            // errors → success/failure recording. Auth and other permanent
-            // client errors neither retry nor count toward the breaker.
-            if self.breaker_is_open() {
-                return Err(ProviderError::CircuitOpen);
-            }
-            let mut backoff = ExponentialBackoff::new();
-            // `max_retries` is the number of RETRIES after the first attempt
-            // (default 3 → 1 initial + 3 retries), matching DeepSeek.
+            // The reliability envelope is the crate's shared one
+            // (`crate::reliability`): this adapter keeps only what is actually
+            // OpenAI-shaped — the body builder, the single dispatch and the
+            // capability-discovery arm inside it.
             //
-            // Loop shape (contract 095): both exits RETURN — `Ok` records the
-            // success, builds and returns the stream, and the last attempt's
-            // real error is returned as-is. Loop exhaustion therefore surfaces
-            // the LAST REAL error; the `loop` form makes a synthetic
-            // post-loop fallback branch structurally impossible (there is no
-            // code after the loop).
-            let attempts = self.config.max_retries + 1;
-            let mut attempt = 0;
-            // A server `Retry-After` directive from the latest 429/503
-            // replaces the ladder for that one retry (contract 216).
-            let mut retry_after: Option<Duration> = None;
-            // Contract 191: one redacted request summary per dispatch cycle
-            // (the body is fixed across retry attempts) — build it once
-            // instead of re-serializing the message history per attempt.
+            // Contract 191: one redacted request summary per dispatch cycle (the
+            // body is fixed across retry attempts) — build it once instead of
+            // re-serializing the message history per attempt.
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
             let body = self.build_body(&request);
-            loop {
-                if self.breaker_is_open() {
-                    return Err(ProviderError::CircuitOpen);
-                }
-                match self.attempt_once(&body, &mut retry_after).await {
-                    Ok(resp) => {
-                        // The breaker records this stream's outcome when the
-                        // BODY finishes (2026-10-22 review fix): a 200 whose
-                        // body then fails is a failed cycle, not a success.
-                        let bytes = resp.bytes_stream();
-                        let sse = sse::parse_sse(bytes);
-                        let stream = crate::with_breaker_outcome(
-                            crate::with_idle_timeout(sse, self.config.stream_idle_timeout),
-                            std::sync::Arc::clone(&self.breaker),
-                        );
-                        let streaming = crate::debug::ReportingStream::box_stream(
-                            Box::pin(stream),
-                            self.debug_sink.clone(),
-                        );
-                        return Ok(streaming);
-                    }
-                    // Zero-config endpoint tolerance: the capability was just
-                    // recorded, so the NEXT stream_chat call builds its body
-                    // without the rejected param. The typed error hands the
-                    // discovery to the dispatch layer — it retries the same
-                    // request immediately (no retry budget spent) and emits
-                    // the operator-facing provider_adapted record.
-                    Err(ProviderError::ParamRejected { param }) => {
-                        crate::debug::report(&self.debug_sink, || {
-                            let message =
-                                format!("endpoint rejected optional param {param}; stripped");
-                            crate::debug::DebugTraceReport {
-                                category: "param_adapted",
-                                message,
-                            }
-                        });
-                        return Err(ProviderError::ParamRejected { param });
-                    }
-                    Err(e) => {
-                        if is_retryable(&e) && attempt + 1 < attempts {
-                            // A retried attempt is not a breaker failure: the
-                            // breaker counts failed dispatch CYCLES (see
-                            // `CircuitBreaker`), recorded once below.
-                            let wait = retry_after
-                                .take()
-                                .unwrap_or_else(|| backoff.next_interval());
-                            crate::debug::report(&self.debug_sink, || {
-                                crate::backoff::retry_backoff_report(attempt, wait, &e)
-                            });
-                            tracing::warn!(
-                                provider = "openai",
-                                attempt,
-                                retry_in_ms = wait.as_millis(),
-                                error = %e,
-                                "retrying provider request"
-                            );
-                            tokio::time::sleep(wait).await;
-                            attempt += 1;
-                        } else {
-                            // A permanent client error (auth, bad request,
-                            // 404) is not a capacity failure and must not
-                            // open the circuit (same discipline as DeepSeek /
-                            // contract 045: only network / 5xx / 429 count).
-                            if !crate::backoff::is_permanent_client_error(&e) {
-                                self.record_failure();
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            }
+            crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
+    }
+}
+
+impl crate::reliability::ReliableAdapter for OpenAIProvider {
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+
+    fn max_retries(&self) -> u32 {
+        self.config.max_retries
+    }
+
+    fn stream_idle_timeout(&self) -> Duration {
+        self.config.stream_idle_timeout
+    }
+
+    fn breaker(&self) -> &std::sync::Arc<std::sync::Mutex<CircuitBreaker>> {
+        &self.breaker
+    }
+
+    fn debug_sink(&self) -> &Option<crate::debug::DebugSink> {
+        &self.debug_sink
+    }
+
+    fn attempt<'a>(
+        &'a self,
+        body: &'a Value,
+        retry_after: &'a mut Option<Duration>,
+    ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
+        Box::pin(async move {
+            let result = self.attempt_once(body, retry_after).await;
+            if let Err(ProviderError::ParamRejected { param }) = &result {
+                // The adapter's discovery arm already recorded the capability;
+                // the operator-facing trace records the adaptation itself.
+                crate::debug::report(&self.debug_sink, || crate::debug::DebugTraceReport {
+                    category: "param_adapted",
+                    message: format!("endpoint rejected optional param {param}; stripped"),
+                });
+            }
+            result
+        })
+    }
+
+    fn parse_stream(&self, response: reqwest::Response) -> crate::reliability::RawChunkStream {
+        Box::pin(sse::parse_sse(response.bytes_stream()))
     }
 }
 
@@ -630,10 +503,7 @@ fn capability_ledger() -> &'static ParamCapabilityLedger {
 fn rejected_params(endpoint: &str, model: &str) -> std::collections::BTreeSet<String> {
     // Poisoned locks recover, never silently drop (the `PolicyGate`
     // convention): the panic that poisoned it already recorded the fact.
-    let guard = match capability_ledger().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let guard = shadow_protocol::lock::lock(capability_ledger());
     // The overwhelmingly common healthy-endpoint shape: an empty ledger must
     // not pay key construction plus a set clone on the per-request hot path.
     if guard.is_empty() {
@@ -647,10 +517,7 @@ fn rejected_params(endpoint: &str, model: &str) -> std::collections::BTreeSet<St
 
 /// Records that the (endpoint, model) pair rejected `param` by name.
 fn record_rejected_param(endpoint: &str, model: &str, param: &str) {
-    let mut guard = match capability_ledger().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = shadow_protocol::lock::lock(capability_ledger());
     guard
         .entry((endpoint.to_owned(), model.to_owned()))
         .or_default()
@@ -770,6 +637,15 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
 
 #[cfg(test)]
 mod tests {
+
+    /// The breaker's read face for tests: the envelope owns dispatch now, so
+    /// production never reads the breaker outside `crate::reliability`. The
+    /// integration tests still assert the breaker's state through this shape.
+    impl OpenAIProvider {
+        fn breaker_is_open(&self) -> bool {
+            crate::reliability::breaker_is_open(&self.breaker)
+        }
+    }
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;

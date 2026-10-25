@@ -1243,7 +1243,7 @@ async fn test_sandbox_check_path_admits_additional_root() {
             gate.check_path(&extra.path().join("f")).is_err(),
             "before the join the additional root is outside the mounts"
         );
-        additional.insert(extra.path().to_path_buf());
+        let _ = additional.insert(extra.path().to_path_buf());
         assert!(
             gate.check_path(&extra.path().join("f")).is_ok(),
             "the added root admits its own paths"
@@ -1273,7 +1273,7 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
-        additional.insert(extra.path().to_path_buf());
+        let _ = additional.insert(extra.path().to_path_buf());
         let note = extra.path().join("note.txt");
         let outcome = gate
             .exec_with_mounts(
@@ -1310,7 +1310,7 @@ async fn test_sandbox_exec_rides_additional_root_mounts() {
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
-        additional.insert(extra.path().to_path_buf());
+        let _ = additional.insert(extra.path().to_path_buf());
         let note = extra.path().join("note.txt");
         let outcome = gate
             .exec(
@@ -1345,7 +1345,7 @@ async fn test_exec_skips_additional_root_deleted_mid_session() {
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
-        additional.insert(extra_path.clone());
+        let _ = additional.insert(extra_path.clone());
         drop(extra); // The root is deleted out from under the live session.
         assert!(
             !extra_path.is_dir(),
@@ -1387,7 +1387,7 @@ async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
     let gate = CoreSandboxGate::new(sandbox, additional.clone());
     gate.check_path(Path::new("/etc/passwd"))
         .expect("the pass-through face admits");
-    additional.insert(tempfile::tempdir().expect("root").path().to_path_buf());
+    let _ = additional.insert(tempfile::tempdir().expect("root").path().to_path_buf());
     gate.check_path(Path::new("/"))
         .expect("the pass-through face admits");
 }

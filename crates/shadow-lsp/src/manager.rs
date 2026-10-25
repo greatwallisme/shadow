@@ -19,7 +19,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
+
+use shadow_protocol::lock::lock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -31,11 +33,6 @@ use crate::error::LspError;
 /// The file-size guard (contract 203 已定决策): opening a file larger than
 /// this refuses BEFORE any `didOpen` is sent.
 pub const MAX_FILE_BYTES: u64 = 10_000_000;
-
-/// Locks a std mutex, recovering from poisoning (codebase-wide discipline).
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Per-server configuration at the manager layer (mapped from
 /// `shadow_config::LspServerEntry` by the CLI wiring face, or built directly

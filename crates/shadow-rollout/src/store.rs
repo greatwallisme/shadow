@@ -1012,10 +1012,7 @@ impl SessionStore {
         // the write and the count-cache bump must not interleave with the
         // same store's other writer (the memory sink vs the turn loop), or
         // both allocate the same start_seq on platforms without flock.
-        let _append_lock = self
-            .append_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _append_lock = shadow_protocol::lock::lock(&self.append_lock);
         let _lock = FlockGuard::lock_creatable(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -1152,10 +1149,7 @@ impl SessionStore {
         // same start_seq on platforms without flock. The all-live-only
         // divert above takes this same mutex for its own child-log section
         // (review RO-6); the two paths never nest, so no ordering hazard.
-        let _append_lock = self
-            .append_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _append_lock = shadow_protocol::lock::lock(&self.append_lock);
         let _lock = FlockGuard::lock_creatable(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -1261,10 +1255,7 @@ impl SessionStore {
                 session_id: session_id.to_owned(),
             });
         }
-        let _append_lock = self
-            .append_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _append_lock = shadow_protocol::lock::lock(&self.append_lock);
         self.persist_subagent_logs(session_id, events);
         Ok(())
     }
@@ -6041,9 +6032,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_warm_cache_appends_do_not_reread_file() {
-        let _guard = RCHAR_PROBE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = shadow_protocol::lock::lock(&RCHAR_PROBE_LOCK);
         // Review F-4: the O(1) hot path (contract 046/057) finally has a
         // real witness. /proc/self/io's rchar counts EVERY read() byte —
         // page-cache hits included, so a per-append full recount cannot

@@ -410,13 +410,9 @@ impl CommandDispatcher {
                         // lock still yields the CURRENT value (recovered via
                         // the guard), never an empty path rendered in place
                         // of the operator's text.
-                        let project_dir = match cells.project_dir.read() {
-                            Ok(guard) => guard.clone(),
-                            Err(poisoned) => poisoned.into_inner().clone(),
-                        };
-                        let session_id =
-                            cells.session_id.read().ok().and_then(|guard| guard.clone());
-                        let effort = cells.effort.read().ok().and_then(|guard| guard.clone());
+                        let project_dir = shadow_protocol::lock::read(&cells.project_dir).clone();
+                        let session_id = shadow_protocol::lock::read(&cells.session_id).clone();
+                        let effort = shadow_protocol::lock::read(&cells.effort).clone();
                         let variables = shadow_protocol::template_render::TemplateVariables {
                             skill_dir: None,
                             project_dir: &project_dir,

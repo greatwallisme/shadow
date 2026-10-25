@@ -528,10 +528,7 @@ mod tests {
                 &mut self,
                 request: &RpcRequest,
             ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(request.method.clone());
+                crate::lock::lock(&self.0).push(request.method.clone());
                 std::future::ready(Ok(serde_json::json!({ "ok": true })))
             }
         }

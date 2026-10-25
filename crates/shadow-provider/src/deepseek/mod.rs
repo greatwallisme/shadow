@@ -11,15 +11,13 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::time::sleep;
 
-use crate::backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
+use crate::backoff::CircuitBreaker;
 use crate::capability::ProviderCapability;
 use crate::credential::{AuthFileStore, Secret, SecretStore};
+use crate::effort::EffortLevel;
 use crate::error::ProviderError;
-use crate::openai::EffortLevel;
 use crate::provider::{ChatRequest, Provider, Streaming};
-use crate::with_idle_timeout;
 
 /// Idle threshold after which a streaming response is considered dead (HLD §7).
 pub use crate::STREAM_IDLE_TIMEOUT;
@@ -131,20 +129,14 @@ impl DeepSeekProvider {
         // Poisoned locks recover, never silently drop (the `PolicyGate`
         // convention): a silent no-op would report success while doing
         // nothing (review C6).
-        *self
-            .effort_override
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
+        *shadow_protocol::lock::write(&self.effort_override) = Some(effort);
     }
 
     /// The effort the NEXT request will carry: the runtime override when set,
     /// else the constructor value (contract 182 single read path).
     #[must_use]
     pub fn effort(&self) -> Option<EffortLevel> {
-        match self.effort_override.read() {
-            Ok(slot) => slot.or(self.config.effort),
-            Err(poisoned) => poisoned.into_inner().or(self.config.effort),
-        }
+        shadow_protocol::lock::read(&self.effort_override).or(self.config.effort)
     }
 
     /// Attaches the `--debug` reporting sink (contract 191): constructor
@@ -181,19 +173,6 @@ impl DeepSeekProvider {
             ..config
         }))
     }
-
-    /// True when the circuit breaker is open.
-    fn breaker_is_open(&self) -> bool {
-        self.breaker.lock().map_or(true, |b| b.is_open())
-    }
-
-    /// Records a failure on the circuit breaker.
-    fn record_failure(&self) {
-        if let Ok(mut breaker) = self.breaker.lock() {
-            breaker.record_failure();
-        }
-    }
-
     /// Records a success on the circuit breaker. Called by the stream's
     /// completion wrapper (2026-10-22), never at dispatch time.
     #[expect(
@@ -296,7 +275,7 @@ impl DeepSeekProvider {
 impl Provider for DeepSeekProvider {
     /// Routes the trait-level effort swap to the inherent setter (contract 182):
     /// dynamic-dispatch callers reach the runtime override through here.
-    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+    fn set_effort(&self, effort: crate::effort::EffortLevel) {
         Self::set_effort(self, effort);
     }
 
@@ -317,97 +296,66 @@ impl Provider for DeepSeekProvider {
         request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         Box::pin(async move {
-            if self.breaker_is_open() {
-                return Err(ProviderError::CircuitOpen);
-            }
-            let mut backoff = ExponentialBackoff::new();
-            // HLD §7: `max_retries` is the number of RETRIES after the first
-            // attempt (default 3 → 1 initial + 3 retries), so `max_retries = 0`
-            // still dispatches once and surfaces the real provider error
-            // (contract 052).
+            // The reliability envelope (breaker gate → bounded retries with
+            // backoff → cycle-outcome recording) is the crate's shared one
+            // (`crate::reliability`): this adapter keeps only what is actually
+            // DeepSeek-shaped — the body builder and the single dispatch.
             //
-            // Loop shape (contract 095): both exits RETURN — `Ok` records the
-            // success, builds and returns the stream, and the last attempt's
-            // real error is returned as-is. Loop exhaustion therefore surfaces
-            // the LAST REAL error; the `loop` form makes a synthetic
-            // post-loop fallback branch structurally impossible (there is no
-            // code after the loop).
-            let attempts = self.config.max_retries + 1;
-            let mut attempt = 0;
-            // A server `Retry-After` directive from the latest 429/503
-            // replaces the ladder for that one retry (contract 216).
-            let mut retry_after: Option<Duration> = None;
-            // Contract 191: one redacted request summary per dispatch cycle
-            // (the body is fixed across retry attempts).
+            // Contract 191: one redacted request summary per dispatch cycle.
+            // The body is fixed across retry attempts, so it is built once
+            // instead of re-serializing the whole history per attempt.
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
-            // The body is fixed across retry attempts (the contract 191
-            // dispatch-cycle note): build it once instead of re-serializing
-            // the whole message history on every attempt.
             let body = self.build_body(&request);
-            loop {
-                // Re-check the breaker before every dispatch so an open breaker
-                // stops even in-flight retry loops.
-                if self.breaker_is_open() {
-                    return Err(ProviderError::CircuitOpen);
-                }
-                match self.attempt_once(&body, &mut retry_after).await {
-                    Ok(resp) => {
-                        // The breaker records this stream's outcome when the
-                        // BODY finishes (2026-10-22 review fix): a 200 whose
-                        // body then fails is a failed cycle, not a success.
-                        let bytes = resp.bytes_stream();
-                        let sse = sse::parse_sse(bytes);
-                        let stream = crate::with_breaker_outcome(
-                            with_idle_timeout(sse, self.config.stream_idle_timeout),
-                            std::sync::Arc::clone(&self.breaker),
-                        );
-                        let streaming = crate::debug::ReportingStream::box_stream(
-                            Box::pin(stream),
-                            self.debug_sink.clone(),
-                        );
-                        return Ok(streaming);
-                    }
-                    Err(e) => {
-                        if is_retryable(&e) && attempt + 1 < attempts {
-                            // A retried attempt is not a breaker failure: the
-                            // breaker counts failed dispatch CYCLES (see
-                            // `CircuitBreaker`), recorded once below.
-                            let wait = retry_after
-                                .take()
-                                .unwrap_or_else(|| backoff.next_interval());
-                            crate::debug::report(&self.debug_sink, || {
-                                crate::backoff::retry_backoff_report(attempt, wait, &e)
-                            });
-                            tracing::warn!(
-                                provider = "deepseek",
-                                attempt,
-                                retry_in_ms = wait.as_millis(),
-                                error = %e,
-                                "retrying provider request"
-                            );
-                            sleep(wait).await;
-                            attempt += 1;
-                        } else {
-                            // A permanent client error (auth, invalid model,
-                            // bad request) is not a capacity failure: recording
-                            // it would open the circuit on a misconfiguration
-                            // and hide the real error behind a misleading
-                            // `CircuitOpen` (contract 045/052). Only network /
-                            // 5xx / 429 count.
-                            if !crate::backoff::is_permanent_client_error(&e) {
-                                self.record_failure();
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            }
+            crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
+    }
+}
+
+impl crate::reliability::ReliableAdapter for DeepSeekProvider {
+    fn name(&self) -> &'static str {
+        "deepseek"
+    }
+
+    fn max_retries(&self) -> u32 {
+        self.config.max_retries
+    }
+
+    fn stream_idle_timeout(&self) -> Duration {
+        self.config.stream_idle_timeout
+    }
+
+    fn breaker(&self) -> &std::sync::Arc<std::sync::Mutex<CircuitBreaker>> {
+        &self.breaker
+    }
+
+    fn debug_sink(&self) -> &Option<crate::debug::DebugSink> {
+        &self.debug_sink
+    }
+
+    fn attempt<'a>(
+        &'a self,
+        body: &'a serde_json::Value,
+        retry_after: &'a mut Option<Duration>,
+    ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
+        Box::pin(async move { self.attempt_once(body, retry_after).await })
+    }
+
+    fn parse_stream(&self, response: reqwest::Response) -> crate::reliability::RawChunkStream {
+        Box::pin(sse::parse_sse(response.bytes_stream()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// The breaker's read face for tests: the envelope owns dispatch now, so
+    /// production never reads the breaker outside `crate::reliability`. The
+    /// integration tests still assert the breaker's state through this shape.
+    impl DeepSeekProvider {
+        fn breaker_is_open(&self) -> bool {
+            crate::reliability::breaker_is_open(&self.breaker)
+        }
+    }
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
@@ -415,7 +363,7 @@ mod tests {
     use futures::StreamExt;
 
     use super::{DeepSeekConfig, DeepSeekProvider};
-    use crate::openai::EffortLevel;
+    use crate::effort::EffortLevel;
     use crate::provider::{
         ChatMessage, ChatRequest, Provider, ProviderChunk, ToolCall, ToolCallFunction,
     };

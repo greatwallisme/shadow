@@ -288,9 +288,7 @@ impl FlagState {
         if def.is_expired(now) {
             return def.default;
         }
-        self.values
-            .read()
-            .expect("flag values lock not poisoned")
+        shadow_protocol::lock::read(&self.values)
             .get(name)
             .copied()
             .unwrap_or(def.default)
@@ -322,7 +320,7 @@ impl FlagState {
         // order. Holding values across the ledger push serializes same-flag
         // flips; `changes` is taken second, the same order every other
         // reader of the pair uses, so no deadlock is possible.
-        let mut values = self.values.write().expect("flag values lock not poisoned");
+        let mut values = shadow_protocol::lock::write(&self.values);
         let from = values.get(name).copied().unwrap_or(def.default);
         values.insert(name.to_owned(), value);
         // A same-value set is not a FLIP (batch 4c2, third-party review
@@ -332,10 +330,7 @@ impl FlagState {
         // read-and-insert, and `changes` is only taken when a transition
         // actually happened.
         if from != value {
-            let mut changes = self
-                .changes
-                .write()
-                .expect("flag changes lock not poisoned");
+            let mut changes = shadow_protocol::lock::write(&self.changes);
             changes.push_back(FlagChange {
                 name: name.to_owned(),
                 from,
@@ -353,9 +348,7 @@ impl FlagState {
     /// entries (the retention window, not the full history).
     #[must_use]
     pub fn changes(&self) -> Vec<FlagChange> {
-        self.changes
-            .read()
-            .expect("flag changes lock not poisoned")
+        shadow_protocol::lock::read(&self.changes)
             .iter()
             .cloned()
             .collect()

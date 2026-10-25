@@ -39,7 +39,9 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
+
+use shadow_protocol::lock::lock;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -154,11 +156,6 @@ struct ClientRequest {
     after: String,
     request: Value,
     response_log: String,
-}
-
-/// Locks a std mutex, recovering from poisoning.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The mock's mutable session state: rule error budgets, the response-log

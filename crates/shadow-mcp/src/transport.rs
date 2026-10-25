@@ -138,11 +138,9 @@ impl ReverseDispatcher {
     }
 
     async fn dispatch(&self, method: String) -> Result<Value, (i64, String)> {
-        let handler = self
-            .handlers
-            .lock()
-            .ok()
-            .and_then(|handlers| handlers.get(&method).cloned());
+        let handler = shadow_protocol::lock::lock(&self.handlers)
+            .get(&method)
+            .cloned();
         match handler {
             Some(handler) => handler(method.clone()).await,
             None => Err((METHOD_NOT_FOUND_CODE, format!("Method not found: {method}"))),
@@ -245,10 +243,7 @@ impl FrameHub {
             )));
             return;
         };
-        let mut pending = match self.pending.lock() {
-            Ok(pending) => pending,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut pending = shadow_protocol::lock::lock(&self.pending);
         if let Some(message) = closed.as_ref() {
             let _ = sender.send(Err(fill_server(
                 McpError::Transport {
@@ -263,7 +258,7 @@ impl FrameHub {
     }
 
     fn take(&self, id: u64) -> Option<oneshot::Sender<Result<Value, McpError>>> {
-        self.pending.lock().ok().and_then(|mut p| p.remove(&id))
+        shadow_protocol::lock::lock(&self.pending).remove(&id)
     }
 
     /// Latches the hub closed and resolves every pending slot with `message`
@@ -280,11 +275,10 @@ impl FrameHub {
                 return;
             }
             *closed = Some(message.to_owned());
-            self.pending
-                .lock()
-                .ok()
-                .map(|mut p| p.drain().map(|(_, sender)| sender).collect())
-                .unwrap_or_default()
+            shadow_protocol::lock::lock(&self.pending)
+                .drain()
+                .map(|(_, sender)| sender)
+                .collect()
         };
         for sender in drained {
             let _ = sender.send(Err(fill_server(

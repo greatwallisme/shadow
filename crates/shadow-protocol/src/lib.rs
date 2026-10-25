@@ -16,6 +16,7 @@ pub mod event;
 pub mod gitprobe;
 pub mod hashing;
 pub mod http;
+pub mod lock;
 pub mod metrics_log;
 pub mod pathing;
 pub mod platform;

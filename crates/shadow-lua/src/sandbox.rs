@@ -459,12 +459,7 @@ impl LuaSandbox {
     /// stdout sink).
     #[must_use]
     pub fn take_terminal_text(&self) -> String {
-        std::mem::take(
-            &mut self
-                .terminal_text
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut shadow_protocol::lock::lock(&self.terminal_text))
     }
 
     /// The trust tier this sandbox was built for.
@@ -524,10 +519,7 @@ impl LuaSandbox {
     /// script, for inspection (names / events) without moving handles out.
     #[must_use]
     pub fn registration_summary(&self) -> crate::register::RegistrationSummary {
-        let guard = self
-            .registrations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = shadow_protocol::lock::lock(&self.registrations);
         crate::register::RegistrationSummary {
             tool_names: guard.tools.iter().map(|tool| tool.name.clone()).collect(),
             hook_events: guard.hooks.iter().map(|hook| hook.event.clone()).collect(),
@@ -543,10 +535,7 @@ impl LuaSandbox {
     /// host can bridge them into the tool / hook registries.
     #[must_use]
     pub fn take_registrations(&self) -> Registrations {
-        let mut guard = self
-            .registrations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = shadow_protocol::lock::lock(&self.registrations);
         std::mem::take(&mut *guard)
     }
 
@@ -577,11 +566,7 @@ impl LuaSandbox {
     /// since the last drain.
     #[must_use]
     pub fn take_run_report(&self) -> Option<SandboxRunReport> {
-        let report = self
-            .report
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let report = shadow_protocol::lock::lock(&self.report).take();
         // The discard-drain stays UNCONDITIONAL, but NEVER touches a taken
         // report: runs attach their own terminal at finish, so the buffer at
         // take time only holds non-run residue (the Lua command bridge calls
@@ -627,10 +612,7 @@ impl LuaSandbox {
     fn arm_run(&self, lua: &Lua) -> Result<Watchdog, SandboxError> {
         self.deadline.store(false, Ordering::Relaxed);
         install_hooks(lua, &self.deadline)?;
-        *self
-            .run_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = RunArm {
+        *shadow_protocol::lock::lock(&self.run_state) = RunArm {
             started: Some(std::time::Instant::now()),
             cpu0: thread_cpu_time(),
         };
@@ -653,10 +635,7 @@ impl LuaSandbox {
     ) {
         self.finish_watchdog(watchdog);
         let arm = {
-            let mut guard = self
-                .run_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = shadow_protocol::lock::lock(&self.run_state);
             std::mem::take(&mut *guard)
         };
         let wall = arm
@@ -679,10 +658,7 @@ impl LuaSandbox {
             error: error.map(|e| (e.kind(), e.to_string())),
             terminal: cap_terminal_text(&self.take_terminal_text()),
         };
-        *self
-            .report
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        *shadow_protocol::lock::lock(&self.report) = Some(report);
     }
 
     /// Arms a cancellable thread that flips the deadline after the timeout.
@@ -772,10 +748,7 @@ fn install_shadow_with_sink(
         terminal.set(
             "write",
             lua.create_function(move |_lua, text: String| {
-                let mut guard = buffer
-                    .lock()
-                    .map_err(std::sync::PoisonError::into_inner)
-                    .map_err(|e| mlua::Error::external(e.to_string()))?;
+                let mut guard = shadow_protocol::lock::lock(&buffer);
                 // Write-side cap (third-party review 2026-10-05, lua L-2):
                 // the drain cap (RUN_TERMINAL_DRAIN_CAP) only bounds what a
                 // finished run hands over — without a bound HERE one run

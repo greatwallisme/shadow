@@ -160,11 +160,7 @@ pub(crate) fn write_bundle(
     }
     let thread_table = render_thread_table(samples.last());
     let traces = shared.log_ring.lines();
-    let config_snapshot = shared
-        .config_snapshot
-        .read()
-        .ok()
-        .and_then(|slot| slot.clone());
+    let config_snapshot = shadow_protocol::lock::read(&shared.config_snapshot).clone();
     let context = BundleContext {
         session_id: shared.current_session(),
         started_wall: Some(shared.started_wall),

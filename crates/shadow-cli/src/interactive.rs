@@ -2909,19 +2909,13 @@ struct MemoryArms(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()
 impl MemoryArms {
     /// Registers one spawned consumption task.
     fn arm(&self, handle: tokio::task::JoinHandle<()>) {
-        match self.0.lock() {
-            Ok(mut arms) => arms.push(handle),
-            Err(poisoned) => poisoned.into_inner().push(handle),
-        }
+        shadow_protocol::lock::lock(&self.0).push(handle);
     }
 
     /// Awaits every registered arm. The exit drain joins BEFORE the 160
     /// extraction drain reads the gate these arms charge.
     async fn join_all(&self) {
-        let handles = match self.0.lock() {
-            Ok(mut arms) => std::mem::take(&mut *arms),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        };
+        let handles = std::mem::take(&mut *shadow_protocol::lock::lock(&self.0));
         for handle in handles {
             let _ = handle.await;
         }
@@ -7809,10 +7803,7 @@ async fn turn_exit_harvest(
     flusher.settle_waiting(flush_lane).await;
     if let Some(store) = store {
         let mirror = agent.events_mirror();
-        let residue = match mirror.read() {
-            Ok(events) => flusher.residue(&events),
-            Err(poisoned) => flusher.residue(&poisoned.into_inner()),
-        };
+        let residue = flusher.residue(&shadow_protocol::lock::read(&mirror));
         if !residue.is_empty() {
             flusher.cursor = persist_turn_tail(store, session_id, &residue, residue_cursor, model);
         }
@@ -8159,10 +8150,7 @@ async fn drive_turn(
     // PREVIOUS turn until `run_turn` clears it on its first poll; clear it
     // here so no flush window can ever read a stale turn's seqs 1..N
     // against this turn's fresh cursor.
-    match events_mirror.write() {
-        Ok(mut mirror) => mirror.clear(),
-        Err(poisoned) => poisoned.into_inner().clear(),
-    }
+    shadow_protocol::lock::write(&events_mirror).clear();
     // The delegation stop face (2026-10-20): the runner handle is taken
     // BEFORE the turn future pins `agent`'s `&mut`, so the live view's `x`
     // key can stop a child while the turn runs. A `Deref`-through context
@@ -8698,10 +8686,8 @@ async fn drive_turn(
                 {
                     // The producer mirror is the source (2026-10-21): the
                     // read lock is held only for the tail copy.
-                    let batch = match events_mirror.read() {
-                        Ok(mirror) => flusher.take_batch(&mirror),
-                        Err(poisoned) => flusher.take_batch(&poisoned.into_inner()),
-                    };
+                    let batch =
+                        flusher.take_batch(&shadow_protocol::lock::read(&events_mirror));
                     if !batch.is_empty() {
                         let task_store = store.to_owned();
                         let sid = sid.to_owned();
@@ -10791,9 +10777,7 @@ pub fn bash_exec_event(
 fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
     let name = shadow_commands::parse_command_line(line)?.0;
     let record = agent.tool_context().skill_activations.get()?;
-    let mut state = record
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = shadow_protocol::lock::lock(record);
     let active = state.record_by_slash(name)?;
     // The record destructures by value: the event takes the fields without
     // a second copy of each.
@@ -12443,9 +12427,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -12554,9 +12536,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -12625,9 +12605,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -12704,9 +12682,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -12835,9 +12811,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -13027,9 +13001,7 @@ mod tests {
         // runtime execution — an async test would hold the HOME guard
         // across awaits (clippy await-holding) or drop it before the first
         // await (no isolation).
-        let _catalog_home_lock = CATALOG_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _catalog_home_lock = shadow_protocol::lock::lock(&CATALOG_HOME_LOCK);
         let _home = CatalogHome::new();
         tokio::runtime::Runtime::new()
             .expect("runtime")
@@ -22093,7 +22065,7 @@ mod tests {
         let mut agent = resume_test_agent();
         // The PREVIOUS session's tool domain, the shape the switch must
         // replace rather than union.
-        agent.tool_context().additional_dirs.insert(leaked);
+        let _ = agent.tool_context().additional_dirs.insert(leaked);
         agent
             .tool_context()
             .additional_context
@@ -24544,7 +24516,7 @@ mod rearm_watcher_tests {
         let root_a = tempfile::tempdir().expect("root a");
         let root_b = tempfile::tempdir().expect("root b");
         let context = ToolContext::new(dir.path().to_path_buf(), std::env::temp_dir());
-        context.additional_dirs.replace(vec![
+        let _ = context.additional_dirs.replace(vec![
             root_a.path().to_path_buf(),
             root_b.path().to_path_buf(),
         ]);

@@ -9,11 +9,11 @@
 「breaker 门 → 有界重试 → 退避 + Retry-After → 永久错误不计费 → body 结束才记结果」
 这套可靠性外壳，在三个适配器里各有一份实现：
 
-| 适配器 | `stream_chat` | 生产 LOC |
+| 适配器 | `stream_chat`（生产行） | crate 生产 LOC |
 | --- | --- | --- |
-| `crates/shadow-provider/src/openai/mod.rs:482` | 1680 归一化字符 | 5,319（crate 总） |
-| `crates/shadow-provider/src/deepseek/mod.rs:315` | 1363 | |
-| `crates/shadow-provider/src/anthropic/mod.rs:856` | 2195 | |
+| `crates/shadow-provider/src/openai/mod.rs:482` | 105 行 | 5,057（crate 总） |
+| `crates/shadow-provider/src/deepseek/mod.rs:315` | 92 行 | |
+| `crates/shadow-provider/src/anthropic/mod.rs:856` | 157 行 | |
 
 逐函数比对（去注释、压空白后按序列相似度）：
 

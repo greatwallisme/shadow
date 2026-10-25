@@ -11,28 +11,34 @@
 
 | 项 | 值 | 说明 |
 | --- | --- | --- |
-| 工作区 `.rs` 总行 | 307,639 | 含测试 |
-| 真实生产 LOC | **139,224** | 排除 `crates/*/tests/`、`src/tests.rs`、`*_e2e.rs`、`invariant_guards.rs`，以及每个文件内 `#[cfg(test)] mod` 起的整段 |
-| 被排除的测试行 | 168,415 | 占 55% |
+| `crates/**/*.rs` 总行 | 307,639 | 含测试 |
+| 真实生产 LOC（非空行） | **123,093** | 排除 `crates/*/tests/`、`src/tests.rs`、`*_e2e.rs`、`invariant_guards.rs`，以及每个文件内 `#[cfg(test)]` 属性驱动的整段花括号块 |
+| 被排除的测试行 | 184,546 | 占 60% |
 
-采样脚本必须按 `#[cfg(test)]` 的**花括号块**整段屏蔽，而不是取「首次出现处的行号」
-截断——早期版本按行号截断，把 `agent/mod.rs` 的 20,001 行当成生产代码（实际 11,584），
-把 3,462 行之后的测试算进 `store.rs`，整体虚高 2.2 倍。
+采样脚本必须按 `#[cfg(test)]` 的**花括号块**整段屏蔽，且括号匹配要跳注释与字符串——
+`agent/mod.rs` 里有 20 处 `#[cfg(test)]` 字面量藏在 `source.split("#[cfg(test)]")`
+这类守卫断言中，按文本匹配会被误判成真实属性。可复现脚本见
+[opt-plan.md 附录 A](opt-plan.md)。
+
+**前序版本的 139,224 已作废**，成因是两处叠加：一是按行号截断（把 `agent/mod.rs`
+整个 20,001 行当成生产代码，实测生产仅 1,675 行、测试 17,558 行）；二是把
+`include_str!` 内嵌文本里的假属性算作真实测试段边界。
 
 ## 二、模块清单
 
 | 文档 | 范围 | 生产 LOC | 结论 |
 | --- | --- | --- | --- |
-| [opt-provider.md](opt-provider.md) | `shadow-provider` | 5,319 | **最高优先级**：可靠性外壳三份副本，且已漂移 |
-| [opt-core-agent.md](opt-core-agent.md) | `shadow-core` 的 `agent/` 面（含压缩簇统一 pipeline，第五节） | 约 21,400 | `AgentLoop` 70 字段，impl 分裂 5 文件、可越界写；压缩 7 个分支各自写回同一簇状态 |
-| [opt-core-tooling.md](opt-core-tooling.md) | `shadow-core` 的 `tooling/` + `tools/` 面 | 约 15,600 | `ToolContext` 32 字段，端口与数据混挂一处 |
-| [opt-cli.md](opt-cli.md) | `shadow-cli` | 24,632 | 中央协调器；3 个函数占 45% 行数 |
-| [opt-lock-policy.md](opt-lock-policy.md) | 全仓跨 crate | — | 锁中毒三种策略并存（72 / 13 / 25） |
-| [opt-hooks.md](opt-hooks.md) | `shadow-hooks` | 2,566 | `AsyncTask` 20 字段，12 组双向 clone |
-| [opt-flags.md](opt-flags.md) | `shadow-flags` | 484 | `/experimental` 路径上 4 个锁 panic 面 |
-| [opt-tui.md](opt-tui.md) | `shadow-tui` | 11,745 | 架构合规；仅缓存簇归并 |
-| [opt-config.md](opt-config.md) | `shadow-config` | 4,732 | 无结构问题，是其它 crate 的参照标准 |
-| [opt-rollout.md](opt-rollout.md) | `shadow-rollout` | 3,958 | clone 密度最高但全部合法；两个方案实测否决 |
+| [opt-plan.md](opt-plan.md) | **施工排程（20 批 / 5 波）** | — | 每批的边界、依赖、验收与回滚点；含可复现测量脚本 |
+| [opt-provider.md](opt-provider.md) | `shadow-provider` | 5,057 | **最高优先级**：可靠性外壳三份副本，且已漂移 |
+| [opt-core-agent.md](opt-core-agent.md) | `shadow-core` 的 `agent/` 面（含压缩簇统一 pipeline，第五节） | 8,344 | `AgentLoop` 70 字段，impl 分裂 5 文件、可越界写；压缩 7 个分支各自写回同一簇状态 |
+| [opt-core-tooling.md](opt-core-tooling.md) | `shadow-core` 的 `tooling/` + `tools/` 面 | 8,074 | `ToolContext` 32 字段，端口与数据混挂一处 |
+| [opt-cli.md](opt-cli.md) | `shadow-cli` | 23,944 | 中央协调器；3 个函数占 45% 行数 |
+| [opt-lock-policy.md](opt-lock-policy.md) | 全仓跨 crate | — | 锁中毒三种策略并存（72 / 13 / 23） |
+| [opt-hooks.md](opt-hooks.md) | `shadow-hooks` | 2,424 | `AsyncTask` 20 字段，12 组双向 clone |
+| [opt-flags.md](opt-flags.md) | `shadow-flags` | 449 | `/experimental` 路径上 4 个锁 panic 面 |
+| [opt-tui.md](opt-tui.md) | `shadow-tui` | 10,871 | 架构合规；仅缓存簇归并 |
+| [opt-config.md](opt-config.md) | `shadow-config` | 4,481 | 无结构问题，是其它 crate 的参照标准 |
+| [opt-rollout.md](opt-rollout.md) | `shadow-rollout` | 3,805 | clone 密度最高但全部合法；两个方案实测否决 |
 
 各文档的最终判断分三类：
 
@@ -65,9 +71,15 @@
    压缩的 7 个分支（`compact_for_turn` / `compact_session` / `manual_compaction_round` /
    `compact_partial_session` / `auto_round_racing_cancel` / `run_recovery_compaction` /
    `apply_compaction_outcome`）各自改同一簇状态。
-3. **CLI 中央协调器**（opt-cli.md）——`interactive.rs` 生产段 11,021 行，
+3. **CLI 中央协调器**（opt-cli.md）——`interactive.rs` 生产段 10,852 行，
    直接引用 26 个 crate 的 2,000+ 处符号。
 4. **锁中毒策略三分**（opt-lock-policy.md）——同一个问题三套答案，clippy 抓不到。
+
+补充一条被测量修正后的观察：`agent/mod.rs` 全文件 20,001 行里，**17,558 行是测试**
+（405 个 `#[test]`），生产仅 1,675 行。同 crate 的 `compaction/`、`memory/`、
+`subagent/` 都已采用独立 `tests.rs`，`agent/` 是唯一例外。这不是「单文件太大」的
+问题，而是「测试内联」的问题——两者的施工动作完全不同，见
+[opt-plan.md](opt-plan.md) 的 B0。
 
 ## 五、不在本批范围的模块
 
@@ -82,18 +94,22 @@
 
 ## 六、施工顺序
 
-按「收益 / 风险」排序，每项都是能力全集保留的结构重排：
+**详细的批次切分、每批验收与回滚点见 [opt-plan.md](opt-plan.md)——那份是施工表，
+本节只说明顺序理由。** 摘要：
 
-1. opt-core-agent.md 第五节（压缩簇统一 pipeline）—— 是 agent 面其余步骤的前置
-2. opt-provider.md —— 收益最高，掐掉复发条件
-3. opt-lock-policy.md —— 成本最低，全仓统一答案
-4. opt-hooks.md —— 有界、可一次做完
-5. opt-flags.md —— 单文件，panic 面
-6. opt-core-tooling.md —— `ToolContext` 端口分组
-7. opt-core-agent.md —— `AgentLoop` 状态机切分（第一至四节）
-8. opt-cli.md —— 装配层抽出
-9. opt-tui.md —— 缓存簇归并（唯一实际改动）
-10. opt-config.md / opt-rollout.md —— 结论是保持现状，文档记录实测依据
+1. **B0** 文档数字校正 + `agent/` 测试外迁（不改变行为，让后续改动可读）
+2. **B1** 压缩簇统一 pipeline（agent 面其余步骤的前置）
+3. **B2-B4** provider：`EffortLevel` 移位 → `reliability.rs` 外壳 → 三家逐个迁移
+4. **B5-B8** 锁策略：`shadow-protocol::lock` 单源 → flags/latch → 机械替换 → 人工判定
+5. **B9-B10** hooks：`AsyncTask` 收 `HookContext` → `EventPayload` enum
+6. **B11** `ToolContext` 六域分组（6 子步）
+7. **B12-B14** `AgentLoop`：`EventPlane` → `HookPlane` + `OnceGate` → 其余簇内嵌
+8. **B15-B18** CLI：`SubmitRoute` 拆函数 → `drive_turn` 三段 → `SessionAssembly` → `KeyOwner`
+9. **B19** TUI 缓存簇归并
+10. **B20** config / rollout：结论是保持现状，只复核结论未过期
+
+每项都是能力全集保留的结构重排。批次之间的依赖不可颠倒：B3→B4、B5→B6/B7/B8、
+B1→B14。
 
 ## 七、验证纪律
 

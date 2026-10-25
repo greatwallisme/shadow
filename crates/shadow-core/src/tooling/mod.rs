@@ -2819,10 +2819,7 @@ async fn ssh_session_for(
     // Scope the guard so it is provably dropped before the dial await
     // (a `MutexGuard` is not `Send`, so it must never cross an await).
     let cached = {
-        let guard = match cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = shadow_protocol::lock::lock(cache);
         guard.as_ref().map(Arc::clone)
     };
     if let Some(session) = cached {
@@ -10018,10 +10015,7 @@ mod tests {
 
     impl crate::tools::PermissionGate for RecordingGate {
         fn evaluate(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(command.to_owned());
+            shadow_protocol::lock::lock(&self.0).push(command.to_owned());
             shadow_execpolicy::PermissionVerdict {
                 decision: shadow_execpolicy::Decision::Allow,
                 kind: shadow_execpolicy::PermissionKind::Command,
@@ -10035,10 +10029,7 @@ mod tests {
         }
 
         fn recorded(&self) -> Vec<String> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+            shadow_protocol::lock::lock(&self.0).clone()
         }
     }
 
@@ -10533,10 +10524,7 @@ mod tests {
         }
 
         fn executed(&self) -> Vec<String> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+            shadow_protocol::lock::lock(&self.0).clone()
         }
     }
 
@@ -10550,10 +10538,7 @@ mod tests {
             // Record BEFORE any await so the lock is not held across the
             // future boundary.
             let output = command.to_owned();
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(output);
+            shadow_protocol::lock::lock(&self.0).push(output);
             Box::pin(async move {
                 Ok(crate::tools::SandboxedOutput {
                     output: "sandboxed-ok".to_owned(),

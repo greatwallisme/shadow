@@ -9,8 +9,8 @@
 
 | 项 | 值 | 判断 |
 | --- | --- | --- |
-| 生产 LOC | 3,958 | 中等 |
-| `crates/shadow-rollout/src/store.rs` 生产段 | 3,450 行 | 单文件为主 |
+| 生产 LOC | 3,805 | 中等 |
+| `crates/shadow-rollout/src/store.rs` 生产段 | 3,334 行 | 单文件为主 |
 | 生产段 `clone` 密度 | **19.2/k** | 全仓最高 |
 | 生产段 `unwrap`/`expect` | 2.5/k | 低 |
 | `cfg` 属性 | 13 | 平台门控 |

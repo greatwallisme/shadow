@@ -647,10 +647,7 @@ impl SubagentRuntime {
     /// reload face hands the re-scanned definitions here. Running children
     /// are untouched — each holds its spawn-time copy.
     pub fn set_specs(&self, specs: Vec<SubagentSpec>) {
-        match self.specs.write() {
-            Ok(mut guard) => *guard = specs,
-            Err(poisoned) => *poisoned.into_inner() = specs,
-        }
+        *shadow_protocol::lock::write(&self.specs) = specs;
     }
 
     /// Pins the child-prefix date (review fix PR-3/D3 test face): the value
@@ -686,9 +683,7 @@ impl SubagentRuntime {
         // panic — the module's own discipline for its other slots (a
         // poisoned RwLock still holds valid data; a panic here would take
         // every later child prefix down with one panicked reader).
-        let mut guard = slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = shadow_protocol::lock::write(slot);
         *guard.get_or_insert_with(crate::prompt::assembly_local_date)
     }
 
@@ -702,10 +697,7 @@ impl SubagentRuntime {
         // catalogue exists; the lock guard was the only casualty). The
         // into_inner recovery matches the module's relay/fingerprint slot
         // discipline.
-        match self.specs.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.specs).clone()
     }
 
     /// [`SubagentRunner::spec_pairs`] — the dispatchable catalogue in
@@ -1229,7 +1221,7 @@ impl SubagentRuntime {
     /// A poisoned slot degrades to no drift detection; the spawn itself
     /// never fails on observability (contract 187).
     fn fingerprint_drift(&self, agent_name: &str, fingerprint: u64) -> Option<EventKind> {
-        let mut slot = self.fingerprints.lock().ok()?;
+        let mut slot = shadow_protocol::lock::lock(&self.fingerprints);
         let previous = *slot.entry(agent_name.to_owned()).or_insert(fingerprint);
         (previous != fingerprint).then(|| EventKind::SubagentCacheGuard {
             agent_name: agent_name.to_owned(),
@@ -2142,7 +2134,7 @@ async fn close_run_log(
         return finished;
     };
     let sink = run_log.and_then(|log| {
-        log.lock().ok().map(|mut log| {
+        Some(shadow_protocol::lock::lock(log)).map(|mut log| {
             log.lifecycle(records.get(lifecycle_start..).unwrap_or_default());
             log.sink()
         })
@@ -2447,11 +2439,7 @@ impl TaskRunner {
     /// Drains the lifecycle events produced by completed spawns.
     #[must_use]
     pub fn take_events(&self) -> Vec<Event> {
-        let mut events = self
-            .events
-            .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("lock");
+        let mut events = shadow_protocol::lock::lock(&self.events);
         std::mem::take(&mut *events)
     }
 
@@ -2615,11 +2603,7 @@ impl SubagentRunner for TaskRunner {
 
     /// Drains the finished background delegations (2026-10-19).
     fn take_completions(&self) -> Vec<crate::tools::DelegationCompletion> {
-        let mut queue = self
-            .completions
-            .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("lock");
+        let mut queue = shadow_protocol::lock::lock(&self.completions);
         std::mem::take(&mut *queue)
     }
 
@@ -2627,11 +2611,7 @@ impl SubagentRunner for TaskRunner {
     /// chain-capped idle wake peeks here so a refused wake leaves the queue
     /// intact for the operator's next submission.
     fn queued_completions(&self) -> usize {
-        self.completions
-            .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("lock")
-            .len()
+        shadow_protocol::lock::lock(&self.completions).len()
     }
 
     /// How many detached children are still running (2026-10-19).
@@ -2697,10 +2677,7 @@ impl SubagentRunner for TaskRunner {
                 // parent's tool result — the session log keeps the full
                 // "what did this delegation do before it failed" trail.
                 Err(SubagentError::FailedWithRecords { records, error }) => {
-                    let mut sink = events
-                        .lock()
-                        .map_err(std::sync::PoisonError::into_inner)
-                        .expect("lock");
+                    let mut sink = shadow_protocol::lock::lock(&events);
                     sink.extend(records);
                     return Err(ToolError::Execution {
                         tool: TASK_TOOL_NAME.to_owned(),
@@ -2716,10 +2693,7 @@ impl SubagentRunner for TaskRunner {
             };
             // Poisoned-lock recovery matches take_events: the events Vec is
             // plain data, safe to keep appending after a panicked holder.
-            let mut sink = events
-                .lock()
-                .map_err(std::sync::PoisonError::into_inner)
-                .expect("lock");
+            let mut sink = shadow_protocol::lock::lock(&events);
             sink.extend(produced);
             // `run` already capped the result through the shared budget.
             Ok(result)

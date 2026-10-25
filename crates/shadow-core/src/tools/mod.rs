@@ -294,20 +294,14 @@ impl PolicyGate {
     /// upgrades a would-ask command so the same prefix is not asked again
     /// (contract 042 production write path for `approve()`).
     pub fn approve(&self, command: &str) {
-        match self.0.write() {
-            Ok(mut model) => model.approve(command),
-            Err(poisoned) => poisoned.into_inner().approve(command),
-        }
+        shadow_protocol::lock::write(&self.0).approve(command);
     }
 
     /// Swaps the approval policy in place (contract 182): the TUI shift+tab
     /// mode cycle's runtime write path. Same lock discipline as `approve` —
     /// a poisoned lock is recovered, never propagated.
     pub fn set_policy(&self, policy: shadow_execpolicy::ApprovalPolicy) {
-        match self.0.write() {
-            Ok(mut model) => model.set_policy(policy),
-            Err(poisoned) => poisoned.into_inner().set_policy(policy),
-        }
+        shadow_protocol::lock::write(&self.0).set_policy(policy);
     }
 
     /// Replaces the whole model (contract 228): the reload face rebuilds
@@ -317,20 +311,14 @@ impl PolicyGate {
     /// model starts empty), matching the whole-model semantics rather than
     /// a field-wise patch. Same lock discipline as `set_policy`.
     pub fn swap_model(&self, model: shadow_execpolicy::PermissionModel) {
-        match self.0.write() {
-            Ok(mut guard) => *guard = model,
-            Err(poisoned) => *poisoned.into_inner() = model,
-        }
+        *shadow_protocol::lock::write(&self.0) = model;
     }
 
     /// Swaps the `--no-approve`-style deny override (contract 182): the
     /// `never` mode half of the shift+tab cycle — would-ask commands deny
     /// instead of parking a dialog.
     pub fn set_no_approve(&self, no_approve: bool) {
-        match self.0.write() {
-            Ok(mut model) => model.set_no_approve(no_approve),
-            Err(poisoned) => poisoned.into_inner().set_no_approve(no_approve),
-        }
+        shadow_protocol::lock::write(&self.0).set_no_approve(no_approve);
     }
 
     /// The live model's rules layer (contract 042 批4c2): the reload diff
@@ -338,29 +326,20 @@ impl PolicyGate {
     /// other read faces.
     #[must_use]
     pub fn model_rules(&self) -> Option<shadow_execpolicy::rules::RuleFile> {
-        match self.0.read() {
-            Ok(model) => Some(model.rules().clone()),
-            Err(poisoned) => Some(poisoned.into_inner().rules().clone()),
-        }
+        Some(shadow_protocol::lock::read(&self.0).rules().clone())
     }
 
     /// The currently active approval policy (contract 182): the read face
     /// the TUI status bar mirrors.
     #[must_use]
     pub fn policy(&self) -> shadow_execpolicy::ApprovalPolicy {
-        match self.0.read() {
-            Ok(model) => model.policy(),
-            Err(poisoned) => poisoned.into_inner().policy(),
-        }
+        shadow_protocol::lock::read(&self.0).policy()
     }
 }
 
 impl PermissionGate for PolicyGate {
     fn evaluate(&self, command: &str) -> PermissionVerdict {
-        match self.0.read() {
-            Ok(model) => model.evaluate(command),
-            Err(poisoned) => poisoned.into_inner().evaluate(command),
-        }
+        shadow_protocol::lock::read(&self.0).evaluate(command)
     }
 
     fn approve_for_session(&self, command: &str) {
@@ -774,20 +753,14 @@ impl CwdSlot {
     /// lock across the caller's work).
     #[must_use]
     pub fn get(&self) -> PathBuf {
-        self.0.read().map_or_else(
-            |poisoned| poisoned.into_inner().clone(),
-            |guard| guard.clone(),
-        )
+        shadow_protocol::lock::read(&self.0).clone()
     }
 
     /// Re-points the directory (contract 230 `/cd`; the caller is the
     /// idle-only apply face). A poisoned lock RECOVERS through `into_inner`
     /// — the same one-panicked-holder discipline as the hook slot.
     pub fn set(&self, dir: PathBuf) {
-        match self.0.write() {
-            Ok(mut guard) => *guard = dir,
-            Err(poisoned) => *poisoned.into_inner() = dir,
-        }
+        *shadow_protocol::lock::write(&self.0) = dir;
     }
 
     /// Shares the inner cell (REQ-SHADOW-042-COMMANDS): the command
@@ -812,11 +785,9 @@ impl AdditionalDirsSlot {
     /// Appends `dir` when new (string-normalized dedup), returning the set
     /// after the join. A poisoned lock RECOVERS through `into_inner` — the
     /// same one-panicked-holder discipline as the cwd slot.
+    #[must_use]
     pub fn insert(&self, dir: PathBuf) -> Vec<PathBuf> {
-        let mut guard = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = shadow_protocol::lock::write(&self.0);
         if !guard
             .iter()
             .any(|held| held.to_string_lossy() == dir.to_string_lossy())
@@ -832,11 +803,9 @@ impl AdditionalDirsSlot {
     /// one, and there is no legitimate caller that wants keep-and-append
     /// across a switch (the seed face unions onto a fresh assembly instead).
     /// Returns the set after the replace.
+    #[must_use]
     pub fn replace(&self, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-        let mut guard = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = shadow_protocol::lock::write(&self.0);
         *guard = dirs;
         guard.clone()
     }
@@ -845,10 +814,7 @@ impl AdditionalDirsSlot {
     /// across the caller's work).
     #[must_use]
     pub fn get(&self) -> Vec<PathBuf> {
-        match self.0.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.0).clone()
     }
 
     /// Runs `f` against the live set under the read lock (2026-10-03 review
@@ -856,10 +822,7 @@ impl AdditionalDirsSlot {
     /// file-tool call) borrow instead of cloning. `f` must not write the
     /// slot through another handle while borrowed.
     pub fn read<R>(&self, f: impl FnOnce(&[PathBuf]) -> R) -> R {
-        match self.0.read() {
-            Ok(guard) => f(&guard),
-            Err(poisoned) => f(&poisoned.into_inner()),
-        }
+        f(&shadow_protocol::lock::read(&self.0))
     }
 }
 
@@ -877,20 +840,14 @@ impl AdditionalContextSlot {
     /// The current layer text (empty until an apply face sets it).
     #[must_use]
     pub fn get(&self) -> String {
-        match self.0.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.0).clone()
     }
 
     /// Replaces the layer text (the apply face re-composes over the whole
     /// additional set; the poisoned-lock recovery is the slot family
     /// discipline).
     pub fn set(&self, text: String) {
-        let mut guard = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = shadow_protocol::lock::write(&self.0);
         *guard = text;
     }
 
@@ -898,10 +855,7 @@ impl AdditionalContextSlot {
     /// composition face reads so an unused feature changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        match self.0.read() {
-            Ok(guard) => guard.is_empty(),
-            Err(poisoned) => poisoned.into_inner().is_empty(),
-        }
+        shadow_protocol::lock::read(&self.0).is_empty()
     }
 }
 
@@ -1184,10 +1138,7 @@ pub struct QueuedPromptSourceSlot(
 
 impl std::fmt::Debug for QueuedPromptSourceSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let armed = match self.0.read() {
-            Ok(slot) => slot.is_some(),
-            Err(poisoned) => poisoned.into_inner().is_some(),
-        };
+        let armed = shadow_protocol::lock::read(&self.0).is_some();
         f.debug_struct("QueuedPromptSourceSlot")
             .field("armed", &armed)
             .finish()
@@ -1203,20 +1154,14 @@ impl Clone for QueuedPromptSourceSlot {
 impl QueuedPromptSourceSlot {
     /// Re-points the source; `None` stands the injection face down.
     pub fn set(&self, source: Option<Arc<QueuedPromptSource>>) {
-        match self.0.write() {
-            Ok(mut slot) => *slot = source,
-            Err(poisoned) => *poisoned.into_inner() = source,
-        }
+        *shadow_protocol::lock::write(&self.0) = source;
     }
 
     /// An owned snapshot so the turn loop never holds the slot lock across
     /// an await point.
     #[must_use]
     pub fn get(&self) -> Option<Arc<QueuedPromptSource>> {
-        match self.0.read() {
-            Ok(slot) => slot.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.0).clone()
     }
 }
 
@@ -1265,10 +1210,7 @@ impl ToolContext {
     /// call this alongside their session-id swap so the task tools and the
     /// reminder boundary address the current session's store.
     pub fn set_session_id(&self, session_id: Option<String>) {
-        match self.session_id.write() {
-            Ok(mut guard) => *guard = session_id,
-            Err(poisoned) => *poisoned.into_inner() = session_id,
-        }
+        *shadow_protocol::lock::write(&self.session_id) = session_id;
     }
 
     /// Mirrors the session effort level into the shared cell
@@ -1276,10 +1218,7 @@ impl ToolContext {
     /// SAME function that writes the provider and the latch, so the three
     /// faces cannot drift.
     pub fn set_effort_level(&self, effort: Option<String>) {
-        match self.effort.write() {
-            Ok(mut guard) => *guard = effort,
-            Err(poisoned) => *poisoned.into_inner() = effort,
-        }
+        *shadow_protocol::lock::write(&self.effort) = effort;
     }
 
     /// The CURRENT effort snapshot for the Bash child export
@@ -1287,10 +1226,7 @@ impl ToolContext {
     /// session-id snapshot.
     #[must_use]
     pub fn effort_snapshot(&self) -> Option<String> {
-        match self.effort.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.effort).clone()
     }
 
     /// The harvest-chain root snapshot for the Bash child prefix and the
@@ -1314,10 +1250,7 @@ impl ToolContext {
             return None;
         }
         let session_id = self.session_id_snapshot()?;
-        let cached = match self.session_env_dir.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+        let cached = shadow_protocol::lock::read(&self.session_env_dir).clone();
         if let Some(dir) = cached
             && dir
                 .file_name()
@@ -1330,10 +1263,7 @@ impl ToolContext {
             .join("session-env")
             .join(&session_id);
         let _ = std::fs::create_dir_all(&dir);
-        match self.session_env_dir.write() {
-            Ok(mut guard) => *guard = Some(dir.clone()),
-            Err(poisoned) => *poisoned.into_inner() = Some(dir.clone()),
-        }
+        *shadow_protocol::lock::write(&self.session_env_dir) = Some(dir.clone());
         Some(dir)
     }
 
@@ -1346,10 +1276,7 @@ impl ToolContext {
         self.session_env_requested
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         if !enabled {
-            match self.session_env_dir.write() {
-                Ok(mut guard) => *guard = None,
-                Err(poisoned) => *poisoned.into_inner() = None,
-            }
+            *shadow_protocol::lock::write(&self.session_env_dir) = None;
         }
     }
 
@@ -1361,10 +1288,7 @@ impl ToolContext {
     /// exactly one place.
     #[must_use]
     pub fn session_id_snapshot(&self) -> Option<String> {
-        match self.session_id.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::read(&self.session_id).clone()
     }
 
     /// Attaches a permission gate (contract 032 shared pipeline).
@@ -1731,10 +1655,7 @@ impl ToolRegistry {
 
     /// Registers a tool, preserving insertion order.
     pub fn register(&self, tool: Arc<dyn Tool>) {
-        self.tools
-            .write()
-            .expect("tool registry lock")
-            .insert(tool.definition().name.clone(), tool);
+        shadow_protocol::lock::write(&self.tools).insert(tool.definition().name.clone(), tool);
     }
 
     /// Registers an extension tool (lua / MCP / future plugin sources) at
@@ -1786,8 +1707,8 @@ impl ToolRegistry {
         // BOTH callers reading success. Lock order is tiers → tools, matching
         // every other composed scope on this registry, so a concurrent plain
         // `register` (tools write alone) cannot deadlock against this path.
-        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
-        let mut tools = self.tools.write().expect("tool registry lock");
+        let mut tiers = shadow_protocol::lock::write(&self.extension_tiers);
+        let mut tools = shadow_protocol::lock::write(&self.tools);
         let name_taken = tools.contains_key(&name);
         let incumbent_tier = tiers.get(&name).copied();
         let replaced = match (name_taken, incumbent_tier) {
@@ -1829,8 +1750,8 @@ impl ToolRegistry {
         // One pair of write guards, tiers → tools — the same order and
         // atomicity as `register_extension_replacing`, so no observer can
         // see a tier without a tool or the reverse.
-        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
-        let mut tools = self.tools.write().expect("tool registry lock");
+        let mut tiers = shadow_protocol::lock::write(&self.extension_tiers);
+        let mut tools = shadow_protocol::lock::write(&self.tools);
         if tiers.remove(name).is_none() {
             return false;
         }
@@ -1853,8 +1774,8 @@ impl ToolRegistry {
         // Read guards only, tiers → tools — the same order as the write
         // face, so the verdict can never disagree with what a write would
         // see.
-        let tiers = self.extension_tiers.read().expect("extension tier lock");
-        let tools = self.tools.read().expect("tool registry lock");
+        let tiers = shadow_protocol::lock::read(&self.extension_tiers);
+        let tools = shadow_protocol::lock::read(&self.tools);
         match (tools.contains_key(name), tiers.get(name).copied()) {
             // Free slot: register.
             (false, _) => true,
@@ -1869,20 +1790,13 @@ impl ToolRegistry {
     /// a lock, so a borrowed tool reference cannot outlive the read guard.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools
-            .read()
-            .expect("tool registry lock")
-            .get(name)
-            .cloned()
+        shadow_protocol::lock::read(&self.tools).get(name).cloned()
     }
 
     /// True when a tool with `name` is registered.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tools
-            .read()
-            .expect("tool registry lock")
-            .contains_key(name)
+        shadow_protocol::lock::read(&self.tools).contains_key(name)
     }
 
     /// True when `name` resolves to a tool registered through the BUILT-IN
@@ -1901,12 +1815,7 @@ impl ToolRegistry {
     /// extension-owned.
     #[must_use]
     pub fn is_builtin(&self, name: &str) -> bool {
-        if self
-            .extension_tiers
-            .read()
-            .expect("extension tier lock")
-            .contains_key(name)
-        {
+        if shadow_protocol::lock::read(&self.extension_tiers).contains_key(name) {
             return false;
         }
         self.contains(name)
@@ -1918,9 +1827,7 @@ impl ToolRegistry {
     /// the tier-arbitrated channel so `is_builtin` stays truthful there too.
     #[must_use]
     pub(crate) fn extension_tier(&self, name: &str) -> Option<ExtensionTier> {
-        self.extension_tiers
-            .read()
-            .expect("extension tier lock")
+        shadow_protocol::lock::read(&self.extension_tiers)
             .get(name)
             .copied()
     }
@@ -1930,9 +1837,7 @@ impl ToolRegistry {
     /// read guard.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.tools
-            .read()
-            .expect("tool registry lock")
+        shadow_protocol::lock::read(&self.tools)
             .keys()
             .cloned()
             .collect()
@@ -1947,9 +1852,7 @@ impl ToolRegistry {
     /// prevent.
     #[must_use]
     pub fn snapshot(&self) -> Vec<(String, Arc<dyn Tool>)> {
-        self.tools
-            .read()
-            .expect("tool registry lock")
+        shadow_protocol::lock::read(&self.tools)
             .iter()
             .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
             .collect()
@@ -1958,13 +1861,13 @@ impl ToolRegistry {
     /// The number of registered tools.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tools.read().expect("tool registry lock").len()
+        shadow_protocol::lock::read(&self.tools).len()
     }
 
     /// True when no tools are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tools.read().expect("tool registry lock").is_empty()
+        shadow_protocol::lock::read(&self.tools).is_empty()
     }
 
     /// Serializes the tool table to an OpenAI-compatible `tools` array.
@@ -1973,9 +1876,7 @@ impl ToolRegistry {
     /// serialization byte-stable across turns (contract 005).
     #[must_use]
     pub fn schema(&self) -> Vec<serde_json::Value> {
-        self.tools
-            .read()
-            .expect("tool registry lock")
+        shadow_protocol::lock::read(&self.tools)
             .values()
             .map(|tool| {
                 serde_json::json!({

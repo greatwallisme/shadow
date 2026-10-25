@@ -151,10 +151,7 @@ impl RunLogSink {
         if rows.is_empty() {
             return;
         }
-        let session = match self.session_id.read() {
-            Ok(slot) => slot.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+        let session = shadow_protocol::lock::read(&self.session_id).clone();
         let Some(session) = session else {
             return;
         };

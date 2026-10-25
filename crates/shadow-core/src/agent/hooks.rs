@@ -36,10 +36,7 @@ pub(super) fn new_slot() -> HookSlot {
 /// `SubagentRuntime::set_specs` uses): one panicked holder must never
 /// permanently disable the whole hook dispatch chain.
 fn slot_read(slot: &HookSlot) -> Option<Arc<shadow_hooks::HookRunner>> {
-    slot.read().map_or_else(
-        |poisoned| poisoned.into_inner().clone(),
-        |guard| guard.clone(),
-    )
+    shadow_protocol::lock::read(slot).clone()
 }
 
 /// The single `HookRewakeNotice` -> `EventKind::HookRewake` event-shape
@@ -623,10 +620,7 @@ impl AgentLoop {
             call_id, arguments, ..
         } = kind
         {
-            let mut inputs = match self.hook_tool_inputs.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut inputs = shadow_protocol::lock::lock(&self.hook_tool_inputs);
             if inputs.len() >= HOOK_TOOL_INPUT_CAP {
                 inputs.pop_front();
             }
@@ -638,10 +632,7 @@ impl AgentLoop {
         if context.tool_input.is_none()
             && let EventKind::ToolResult { call_id, .. } = kind
         {
-            let mut inputs = match self.hook_tool_inputs.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut inputs = shadow_protocol::lock::lock(&self.hook_tool_inputs);
             if let Some(position) = inputs.iter().position(|(id, _)| id == call_id)
                 && let Some((_, input)) = inputs.remove(position)
             {
@@ -1081,10 +1072,7 @@ impl AgentLoop {
     /// assembly owns the loop as `&mut`.
     pub fn enable_hooks(&mut self, runner: shadow_hooks::HookRunner) {
         let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        match self.hooks.write() {
-            Ok(mut guard) => *guard = stored,
-            Err(poisoned) => *poisoned.into_inner() = stored,
-        }
+        *shadow_protocol::lock::write(&self.hooks) = stored;
     }
 
     /// Swaps the hook runner mid-session (contract 228): the reload apply
@@ -1095,10 +1083,7 @@ impl AgentLoop {
     /// holds the loop as an `Arc`.
     pub fn swap_hooks(&self, runner: shadow_hooks::HookRunner) {
         let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        match self.hooks.write() {
-            Ok(mut guard) => *guard = stored,
-            Err(poisoned) => *poisoned.into_inner() = stored,
-        }
+        *shadow_protocol::lock::write(&self.hooks) = stored;
     }
 
     /// The installed runner handle (contract 228): the reload apply face
@@ -1115,10 +1100,7 @@ impl AgentLoop {
     /// Poison recovers (see [`slot_read`]): the bypass never degrades a
     /// panicked-once slot into a permanent hook-less session.
     pub(super) fn hooks_installed(&self) -> bool {
-        self.hooks.read().map_or_else(
-            |poisoned| poisoned.into_inner().is_some(),
-            |guard| guard.is_some(),
-        )
+        shadow_protocol::lock::read(&self.hooks).is_some()
     }
 
     /// Folds reaped dispatch records into the pending-failure queue (the

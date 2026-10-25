@@ -69,10 +69,7 @@ impl QueuedPrompts {
     pub const CAP: usize = 32;
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<QueuedPrompt>> {
-        match self.lines.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        shadow_protocol::lock::lock(&self.lines)
     }
 
     /// Enqueues one OPERATOR line at the tail; `false` when the cap is

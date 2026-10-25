@@ -118,9 +118,7 @@ mod tests {
 
     #[test]
     fn home_dir_reads_platform_variable_and_filters_empty() {
-        let _guard = HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::lock::lock(&HOME_LOCK);
         let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let original = std::env::var_os(key);
         // SAFETY: single-threaded relative to the variable — every reader of

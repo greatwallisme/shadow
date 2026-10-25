@@ -18,11 +18,13 @@ pub mod chat_completions_sse;
 pub mod credential;
 pub mod debug;
 pub mod deepseek;
+pub mod effort;
 pub mod error;
 pub mod openai;
 pub mod provider;
 pub mod proxy;
 pub mod reduce;
+pub mod reliability;
 pub mod sse_frame;
 
 pub use backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
@@ -31,8 +33,9 @@ pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,
 };
 pub use debug::{DebugSink, DebugTraceReport};
+pub use effort::EffortLevel;
 pub use error::ProviderError;
-pub use openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
+pub use openai::{OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{
     ChatMessage, ChatRequest, ContentPart, Provider, ProviderChunk, Streaming, ToolCall,
     ToolCallFunction,

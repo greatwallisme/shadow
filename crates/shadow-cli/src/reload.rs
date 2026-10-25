@@ -389,10 +389,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                 user_activatable: skill.user_invocable,
             })
             .collect();
-        match record.lock() {
-            Ok(mut state) => state.refresh_entries(entries),
-            Err(poisoned) => poisoned.into_inner().refresh_entries(entries),
-        }
+        shadow_protocol::lock::lock(record).refresh_entries(entries);
     }
 
     // ---- apply: agents (customs-scoped swap) ----------------------------
@@ -2705,7 +2702,7 @@ mod tests {
         // the additional root joins the shared slot AFTER, so this reload
         // round sees the late skill as an addition.
         let baseline = adopt_baseline(&agent, &context).await;
-        context
+        let _ = context
             .additional_dirs
             .insert(additional.path().to_path_buf());
         let outcome =
@@ -2736,7 +2733,7 @@ mod tests {
         write(&additional.path().join("AGENTS.md"), GUIDANCE_V1);
         let (agent, context) = build_session(&cwd);
         // The /add-dir shape: the join composes the layer over the roots.
-        context
+        let _ = context
             .additional_dirs
             .insert(additional.path().to_path_buf());
         let (layer, warnings) =

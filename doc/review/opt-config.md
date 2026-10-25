@@ -4,14 +4,14 @@
 
 ## 一、结论先行
 
-`shadow-config` 的 4,732 行生产代码里有 21 个 struct、12 个 enum，看着多，
+`shadow-config` 的 4,481 行生产代码里有 24 个 struct/enum 定义（`lib.rs` 3,519 行），看着多，
 但这是**配置面的固有形状**：每一节 `shadow.toml` 都需要一个带类型的读面。
 这一份文档记录为什么它不需要结构改造。
 
 | 项 | 值 | 判断 |
 | --- | --- | --- |
-| 生产 LOC | 4,732 | 中等 |
-| `crates/shadow-config/src/lib.rs` 生产段 | 3,713 行 | 单文件为主 |
+| 生产 LOC | 4,481 | 中等 |
+| `crates/shadow-config/src/lib.rs` 生产段 | 3,519 行 | 单文件为主 |
 | 生产段 `unwrap`/`expect` | 0.6/k | 全仓最低 |
 | 生产段 `clone` | 6.3/k | 正常 |
 | 结构 / 枚举 | 21 / 12 | 配置节数量 |

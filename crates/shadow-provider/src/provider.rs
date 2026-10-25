@@ -353,7 +353,7 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// adapter builds carries the new level; nothing is persisted. The
     /// default is a deliberate no-op for adapters without an effort concept
     /// (the scripted fixture): the call has no behavior to change there.
-    fn set_effort(&self, _effort: crate::openai::EffortLevel) {}
+    fn set_effort(&self, _effort: crate::effort::EffortLevel) {}
 
     /// Background prefix warm-up support (contract 228): the reload face
     /// calls this after a prompt-affecting reload so the next real turn

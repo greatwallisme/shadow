@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
+
+use shadow_protocol::lock::lock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -149,11 +151,6 @@ impl std::fmt::Debug for LspClient {
             .field("state", &self.state())
             .finish_non_exhaustive()
     }
-}
-
-/// Locks a std mutex, recovering from poisoning (codebase-wide discipline).
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The bounded forgotten-watermark map (review round #23): insertion-order

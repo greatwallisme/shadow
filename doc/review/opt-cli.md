@@ -6,9 +6,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| `shadow-cli` 生产 LOC | 24,632 |
-| `crates/shadow-cli/src/interactive.rs` 生产段 | 11,021 行 |
-| `crates/shadow-cli/src/run.rs` 生产段 | 5,509 行 |
+| `shadow-cli` 生产 LOC | 23,944 |
+| `crates/shadow-cli/src/interactive.rs` 生产段 | 10,852 行（全文件 24,593，测试段 13,107 / 331 个 `#[test]`） |
+| `crates/shadow-cli/src/run.rs` 生产段 | 5,336 行（全文件 16,328） |
 | 直接引用的兄弟 crate | **26 个** |
 
 ### 1.1 引用密度
@@ -38,9 +38,9 @@ shadow-audit      3   shadow-webui  1
 
 | 函数 | 行范围 | 规模 | 职责 |
 | --- | --- | --- | --- |
-| `event_loop` | 3912–6228 | **2,316 行** | 键盘/事件分发 |
-| `submit_route` | 6492–7639 | **1,147 行** | 提交行路由（`SubmitRoute` 各变体） |
-| `drive_turn` | 7899–9525 | **1,626 行** | 驱动一个回合：提交、订阅、排空事件、写 model |
+| `event_loop` | 3912–6225 | **2,313 行** | 键盘/事件分发 |
+| `submit_route` | 6492–7609 | **1,118 行** | 提交行路由（`SubmitRoute` 各变体） |
+| `drive_turn` | 7899–9209 | **1,311 行** | 驱动一个回合：提交、订阅、排空事件、写 model |
 
 `submit_route` 的结构是这一组里最值得看的：
 
@@ -65,7 +65,7 @@ match route_submit(line) {
 **`SubmitRoute` 枚举本身是对的**——它把「这一行是什么」的判定从处理里分离出来了。
 但每个变体的处理体被内联在同一个函数里，于是：
 
-- 15 个命令的处理逻辑共享一个 1,147 行的函数作用域；
+- 15 个命令的处理逻辑共享一个 1,118 行的函数作用域；
 - 每个处理体都能看到并改同一个局部状态集（`result_candidate`、`run`、
   `should_quit` 等）；
 - 加一个斜杠命令 = 在这个函数里再插一段。
@@ -155,11 +155,11 @@ enum RouteOutcome {
 }
 ```
 
-这样 `submit_route` 从 1,147 行的处理体集合，变成一张 15 行的转发表。
+这样 `submit_route` 从 1,118 行的处理体集合，变成一张 15 行的转发表。
 
 ### 2.3 第 3 层：回合驱动（`turn_feed/`）
 
-`drive_turn`（1,626 行）做四件独立的事，混在一个函数里：
+`drive_turn`（1,311 行）做四件独立的事，混在一个函数里：
 
 1. 提交 prompt（`agent.submit_prompt` / `submit_expanded_prompt`）；
 2. 抓取快照（`ctx_snapshot` / `hit_rate_snapshot` / `compaction_active_handle` / `events_mirror`）；
@@ -186,7 +186,7 @@ impl TurnFeed<'_> {
 
 ### 2.4 第 4 层：事件循环（`input/`）
 
-`event_loop`（2,316 行）是键盘事件分发。它的处理对象是
+`event_loop`（2,313 行）是键盘事件分发。它的处理对象是
 `crossterm::event::Event` 与 `ApprovalSignal` / `QuestionSignal` / `MemoryEvent`
 这几路 channel 的 `select!`。
 
@@ -230,9 +230,9 @@ enum KeyOwner {
 
 | 项 | 现在 | 优化后 |
 | --- | --- | --- |
-| `interactive.rs` 生产行 | 11,021 | 目标 3,000 以内 |
-| 单函数最大行数 | 2,316（`event_loop`） | 目标 400 以内 |
-| 斜杠命令加一个的成本 | 在 1,147 行函数里插一段 | 加一个 `on_*` 方法 + 一个枚举变体 |
+| `interactive.rs` 生产行 | 10,852 | 目标 3,000 以内 |
+| 单函数最大行数 | 2,313（`event_loop`） | 目标 400 以内 |
+| 斜杠命令加一个的成本 | 在 1,118 行函数里插一段 | 加一个 `on_*` 方法 + 一个枚举变体 |
 | 四入口装配点 | 各自手写 | `SessionAssembly::build` 一处 |
 | 快捷键归属判断 | 嵌套 `is_some()` | `KeyOwner` 一个 enum |
 | 能力 | 全集 | **全集不变** |

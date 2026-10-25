@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
 use crate::credential::{AuthFileStore, Secret, SecretStore};
+use crate::effort::EffortLevel;
 use crate::error::ProviderError;
-use crate::openai::EffortLevel;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
 /// Default stream idle timeout — re-export of the crate-level single source
@@ -331,15 +331,9 @@ impl AnthropicProvider {
     /// of being rejected by the consistency check.
     pub fn set_effort(&self, effort: EffortLevel) {
         let changed = self.effort() != Some(effort);
-        *self
-            .effort_override
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
+        *shadow_protocol::lock::write(&self.effort_override) = Some(effort);
         if changed {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = shadow_protocol::lock::lock(&self.state);
             state.latch = None;
             state.warmup = WarmupState::NotWarmed;
         }
@@ -350,10 +344,7 @@ impl AnthropicProvider {
     /// reads recover the slot instead of degrading to the config value.
     #[must_use]
     pub fn effort(&self) -> Option<EffortLevel> {
-        match self.effort_override.read() {
-            Ok(slot) => slot.or(self.config.effort),
-            Err(poisoned) => poisoned.into_inner().or(self.config.effort),
-        }
+        shadow_protocol::lock::read(&self.effort_override).or(self.config.effort)
     }
 
     /// Attaches the `--debug` reporting sink (contract 191): constructor
@@ -394,32 +385,12 @@ impl AnthropicProvider {
     /// The warm-up status, payload-free for outside observers.
     #[must_use]
     pub fn warmup_status(&self) -> WarmupStatus {
-        self.state
-            .lock()
-            .map_or(WarmupStatus::Failed, |state| match state.warmup {
-                WarmupState::NotWarmed => WarmupStatus::NotWarmed,
-                WarmupState::Warming => WarmupStatus::Warming,
-                WarmupState::Warmed(_) => WarmupStatus::Warmed,
-                WarmupState::Failed => WarmupStatus::Failed,
-                WarmupState::Inapplicable => WarmupStatus::Inapplicable,
-            })
-    }
-
-    /// True when the circuit breaker is open and cooling down.
-    fn breaker_is_open(&self) -> bool {
-        // Poisoned-lock policy is family-unified on the DeepSeek form
-        // (review 2026-09-25 PR-5): a poisoned lock fails CLOSED — the
-        // breaker reads as tripped and the request is rejected with a
-        // visible `CircuitOpen`, never silently allowed through.
-        self.breaker
-            .lock()
-            .map_or(true, |breaker| breaker.is_open())
-    }
-
-    /// Records a failure on the circuit breaker.
-    fn record_breaker_failure(&self) {
-        if let Ok(mut breaker) = self.breaker.lock() {
-            breaker.record_failure();
+        match shadow_protocol::lock::lock(&self.state).warmup {
+            WarmupState::NotWarmed => WarmupStatus::NotWarmed,
+            WarmupState::Warming => WarmupStatus::Warming,
+            WarmupState::Warmed(_) => WarmupStatus::Warmed,
+            WarmupState::Failed => WarmupStatus::Failed,
+            WarmupState::Inapplicable => WarmupStatus::Inapplicable,
         }
     }
 
@@ -837,7 +808,7 @@ impl Provider for AnthropicProvider {
 
     /// Routes the trait-level effort swap to the inherent setter (contract 182):
     /// dynamic-dispatch callers reach the runtime override through here.
-    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+    fn set_effort(&self, effort: crate::effort::EffortLevel) {
         Self::set_effort(self, effort);
     }
 
@@ -907,108 +878,64 @@ impl Provider for AnthropicProvider {
                 }
             }
             self.latch_config(&snapshot)?;
-            // The circuit breaker rejection happens here, AFTER the warm-up
-            // trigger: the warm-up is best-effort and deliberately not
-            // breaker-gated (contract 100), but the real request fast-fails
-            // on an open breaker instead of burning network calls.
-            if self.breaker_is_open() {
-                return Err(ProviderError::CircuitOpen);
-            }
+            // Everything from here on is the crate's shared reliability
+            // envelope (`crate::reliability`): breaker gate → bounded retries
+            // with backoff → cycle-outcome recording. The warm-up above and the
+            // latch below deliberately sit OUTSIDE it — the warm-up is a
+            // best-effort pre-write that is not breaker-gated (contract 100),
+            // and the latch must run before any request bytes exist.
             let body = self.build_body(
                 &request,
                 CacheControlOptions {
                     skip_cache_write: request.skip_cache_write,
                 },
-                // The snapshot's tier, not a fresh read (review C12): the
-                // body must match what latch_config just accepted, so a
-                // concurrent set_effort lands on the NEXT request instead of
-                // splitting the request across two tiers and tripping the
-                // flip check on the follow-up.
+                // The snapshot's tier, not a fresh read (review C12): the body
+                // must match what latch_config just accepted, so a concurrent
+                // set_effort lands on the NEXT request instead of splitting the
+                // request across two tiers and tripping the flip check on the
+                // follow-up.
                 snapshot.effort,
             );
-            // Bounded retries with backoff on transient errors — the same
-            // reliability envelope as the DeepSeek/OpenAI adapters (HLD §7,
-            // contract 091). `max_retries` is the number of RETRIES after the
-            // first attempt, so `max_retries = 0` still dispatches once and
-            // surfaces the real error. The warm-up path deliberately does not
-            // retry (best-effort pre-write, contract 052 fallback semantics).
-            // The circuit breaker is integrated like the sibling adapters: a
-            // success resets the streak, a transient failure and any
-            // non-permanent error count toward it, and permanent client errors
-            // (auth / invalid request) never trip it (contract 100).
-            // Loop shape (contract 095): both exits RETURN — `Ok` builds and
-            // returns the stream, the last attempt's real error is returned
-            // as-is. Loop exhaustion therefore surfaces the LAST REAL error;
-            // the `loop` form makes a synthetic post-loop fallback branch
-            // structurally impossible (there is no code after the loop).
-            let mut backoff = crate::backoff::ExponentialBackoff::new();
-            let attempts = self.config.max_retries + 1;
-            let mut attempt = 0;
-            // A server `Retry-After` directive from the latest 429/503
-            // replaces the ladder for that one retry (contract 216).
-            let mut retry_after: Option<Duration> = None;
-            // Contract 191: one redacted request summary per dispatch cycle
-            // (the body is fixed across retry attempts; the best-effort
-            // warm-up pre-write carries its own `provider_warmup` trace).
+            // Contract 191: one redacted request summary per dispatch cycle (the
+            // body is fixed across retry attempts; the best-effort warm-up
+            // pre-write carries its own `provider_warmup` trace).
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
-            loop {
-                // Re-check the breaker before every dispatch so an open
-                // breaker stops even in-flight retry loops.
-                if self.breaker_is_open() {
-                    return Err(ProviderError::CircuitOpen);
-                }
-                match self.attempt_once(&body, &mut retry_after).await {
-                    Ok(response) => {
-                        // The breaker records this stream's outcome when the
-                        // BODY finishes (2026-10-22 review fix): a 200 whose
-                        // body then fails is a failed cycle, not a success.
-                        let bytes = response.bytes_stream();
-                        let sse = sse::parse_sse(bytes);
-                        let stream = crate::with_breaker_outcome(
-                            crate::with_idle_timeout(sse, self.config.stream_idle_timeout),
-                            std::sync::Arc::clone(&self.breaker),
-                        );
-                        let streaming = crate::debug::ReportingStream::box_stream(
-                            Box::pin(stream),
-                            self.debug_sink.clone(),
-                        );
-                        return Ok(streaming);
-                    }
-                    Err(e) => {
-                        if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
-                            // A retried attempt is not a breaker failure: the
-                            // breaker counts failed dispatch CYCLES (see
-                            // `CircuitBreaker`), recorded once below.
-                            let wait = retry_after
-                                .take()
-                                .unwrap_or_else(|| backoff.next_interval());
-                            crate::debug::report(&self.debug_sink, || {
-                                crate::backoff::retry_backoff_report(attempt, wait, &e)
-                            });
-                            tracing::warn!(
-                                provider = "anthropic",
-                                attempt,
-                                retry_in_ms = wait.as_millis(),
-                                error = %e,
-                                "retrying provider request"
-                            );
-                            tokio::time::sleep(wait).await;
-                            attempt += 1;
-                        } else {
-                            // A permanent client error (auth, invalid request)
-                            // is not a capacity failure: recording it would
-                            // open the circuit on a misconfiguration and hide
-                            // the real error behind `CircuitOpen` (contract
-                            // 045/100).
-                            if !crate::backoff::is_permanent_client_error(&e) {
-                                self.record_breaker_failure();
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            }
+            crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
+    }
+}
+
+impl crate::reliability::ReliableAdapter for AnthropicProvider {
+    fn name(&self) -> &'static str {
+        "anthropic"
+    }
+
+    fn max_retries(&self) -> u32 {
+        self.config.max_retries
+    }
+
+    fn stream_idle_timeout(&self) -> Duration {
+        self.config.stream_idle_timeout
+    }
+
+    fn breaker(&self) -> &std::sync::Arc<std::sync::Mutex<crate::backoff::CircuitBreaker>> {
+        &self.breaker
+    }
+
+    fn debug_sink(&self) -> &Option<crate::debug::DebugSink> {
+        &self.debug_sink
+    }
+
+    fn attempt<'a>(
+        &'a self,
+        body: &'a Value,
+        retry_after: &'a mut Option<Duration>,
+    ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
+        Box::pin(async move { self.attempt_once(body, retry_after).await })
+    }
+
+    fn parse_stream(&self, response: reqwest::Response) -> crate::reliability::RawChunkStream {
+        Box::pin(sse::parse_sse(response.bytes_stream()))
     }
 }
 

@@ -7,7 +7,7 @@ use super::{
     anthropic_capability, translate_tools, warmup_message_prefix,
 };
 use crate::capability::CacheControlMethod;
-use crate::openai::EffortLevel;
+use crate::effort::EffortLevel;
 use crate::provider::{ChatMessage, ChatRequest, Provider};
 use futures::StreamExt;
 

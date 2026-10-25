@@ -6,8 +6,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| `shadow-hooks` 生产 LOC | 2,566 |
-| `crates/shadow-hooks/src/runner.rs` 生产段 | 1,713 行 |
+| `shadow-hooks` 生产 LOC | 2,424 |
+| `crates/shadow-hooks/src/runner.rs` 生产段 | 1,631 行（全文件 1,714，测试在 `src/tests.rs`） |
 | `AsyncTask` 字段 | **20** |
 | `HookContext` 字段 | 13 |
 
@@ -245,7 +245,7 @@ rg -n 'HookContext \{' crates --glob '*.rs' | grep -v '/tests/' | wc -l
 ## 八、施工顺序
 
 1. `AsyncTask` 改持有 `context`，`run` 不再重建。跑
-   `cargo test -p shadow-hooks`（2,719 行测试）。
+   `cargo test -p shadow-hooks`（`src/tests.rs` 2,719 行）。
 2. 确认 `session_env_dir = None` 的语义用显式赋值保留（第 3 节）。
 3. 统计 `HookContext {` 构造点数量，决定第 2 步（`EventPayload`）的实现形态。
 4. 做第 2 步。
@@ -256,5 +256,5 @@ rg -n 'HookContext \{' crates --glob '*.rs' | grep -v '/tests/' | wc -l
 但 `EventPayload::None` 的引入会让 default 语义变模糊。**
 对治：第 1 步不引入 `EventPayload`，`HookContext` 保持原样。
 
-**风险 2：`runner.rs` 的 2,719 行测试直接构造 `AsyncTask`。**
+**风险 2：`src/tests.rs` 的 2,719 行测试直接构造 `AsyncTask`。**
 它们在同模块内，改字段名即可；测试名不动。

@@ -10256,6 +10256,15 @@ mod tests {
                     if path.is_dir() {
                         stack.push(path);
                     } else if path.extension().is_some_and(|e| e == "rs") {
+                        // A `tests.rs` file is test code in its entirety and
+                        // carries no `#[cfg(test)]` marker, so the split below
+                        // would hand back the whole file as "production". The
+                        // rest of the workspace already classifies these by
+                        // name (`platform.rs`, `prompt/texts.rs`); skip them
+                        // here for the same reason.
+                        if path.file_name().is_some_and(|name| name == "tests.rs") {
+                            continue;
+                        }
                         let Ok(source) = std::fs::read_to_string(&path) else {
                             continue;
                         };

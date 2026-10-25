@@ -75,7 +75,9 @@ impl McpResourcesHub {
     /// The connected client for one server, when the name is wired.
     #[must_use]
     pub fn client(&self, server: &str) -> Option<Arc<tokio::sync::Mutex<McpClient>>> {
-        self.clients.read().ok()?.get(server).cloned()
+        shadow_protocol::lock::read(&self.clients)
+            .get(server)
+            .cloned()
     }
 }
 

@@ -509,18 +509,12 @@ impl ExtractionGate {
     /// The recorded denials (the diagnostic trail the contract pins).
     #[must_use]
     pub fn denials(&self) -> Vec<String> {
-        match self.denials.lock() {
-            Ok(log) => log.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::lock(&self.denials).clone()
     }
 
     /// Records one denial, then returns the deny verdict.
     fn deny(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
-        match self.denials.lock() {
-            Ok(mut log) => log.push(command.to_owned()),
-            Err(poisoned) => poisoned.into_inner().push(command.to_owned()),
-        }
+        shadow_protocol::lock::lock(&self.denials).push(command.to_owned());
         shadow_execpolicy::PermissionVerdict {
             decision: shadow_execpolicy::Decision::Deny,
             kind: shadow_execpolicy::PermissionKind::FileSystem,
@@ -1595,10 +1589,7 @@ fn park_stale_notice(queue: &Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>, topi
         topics: sanitized,
         inner,
     };
-    match queue.lock() {
-        Ok(mut queue) => queue.push(notice),
-        Err(poisoned) => poisoned.into_inner().push(notice),
-    }
+    shadow_protocol::lock::lock(queue).push(notice);
 }
 
 /// The dream pass under the consolidate lock — the shared body of the
@@ -2096,11 +2087,7 @@ impl std::fmt::Debug for MemoryRecaller {
             .field("interactive", &self.interactive)
             .field(
                 "session_sources",
-                &self
-                    .session_sources
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone()),
+                &shadow_protocol::lock::lock(&self.session_sources).clone(),
             )
             // The same inner-value shape as `session_sources` above (2026-09-24
             // review L-5): `lock().map(|_| "wired")` handed the Debug
@@ -2108,11 +2095,9 @@ impl std::fmt::Debug for MemoryRecaller {
             // not a sink is wired at all.
             .field(
                 "memory_sink",
-                &self
-                    .memory_sink
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.as_ref().map(|_| "wired")),
+                &shadow_protocol::lock::lock(&self.memory_sink)
+                    .as_ref()
+                    .map(|_| "wired"),
             )
             .finish_non_exhaustive()
     }
@@ -2310,10 +2295,7 @@ impl MemoryRecaller {
         // background dreams parked their notices — hand ALL of them to the
         // agent's turn-head queue so the next turn injects each
         // (tail-append face).
-        let parked = match self.pending_stale.lock() {
-            Ok(mut queue) => std::mem::take(&mut *queue),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        };
+        let parked = std::mem::take(&mut *shadow_protocol::lock::lock(&self.pending_stale));
         for notice in parked {
             agent.queue_memory_notice(notice);
         }
@@ -2398,7 +2380,7 @@ impl MemoryRecaller {
         let facts = self.facts.clone();
         let max_turns = self.settings.extract_max_turns;
         let denials = Arc::clone(&self.denials);
-        let sink = self.memory_sink.lock().ok().and_then(|slot| slot.clone());
+        let sink = shadow_protocol::lock::lock(&self.memory_sink).clone();
         let trace = agent.debug_trace_tx();
         trace.send(
             "memory",
@@ -2476,13 +2458,9 @@ impl MemoryRecaller {
         // drain's view — an orphaned DreamStarted at exit plus a stale
         // lock window. The skip comes FIRST because it is not an attempt:
         // no throttle stamp may burn on it.
-        let in_flight = match self.dream_task.lock() {
-            Ok(slot) => slot.as_ref().is_some_and(|task| !task.handle.is_finished()),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .as_ref()
-                .is_some_and(|task| !task.handle.is_finished()),
-        };
+        let in_flight = shadow_protocol::lock::lock(&self.dream_task)
+            .as_ref()
+            .is_some_and(|task| !task.handle.is_finished());
         if in_flight {
             probe("dream arm: previous pass still in flight; skipping".to_owned());
             return;
@@ -2513,10 +2491,7 @@ impl MemoryRecaller {
             }
         }
         let throttle_hit = {
-            let mut last = match self.last_dream_attempt.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut last = shadow_protocol::lock::lock(&self.last_dream_attempt);
             let hit = last.is_some_and(|at| {
                 now.duration_since(at) < Duration::from_secs(self.settings.dream_scan_throttle_secs)
             });
@@ -2533,11 +2508,8 @@ impl MemoryRecaller {
         // consolidation, current session excluded (CC `getRecentSessions`).
         // Without a wired sessions directory the arm stays inert — the gate
         // would have nothing honest to count.
-        let Some((sessions_dir, current_session)) = self
-            .session_sources
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
+        let Some((sessions_dir, current_session)) =
+            shadow_protocol::lock::lock(&self.session_sources).clone()
         else {
             probe("dream arm: no sessions dir wired; arm inert".to_owned());
             return;
@@ -2556,7 +2528,7 @@ impl MemoryRecaller {
         ));
         let inputs = self.dream_inputs();
         let fork = Self::fork_of(agent);
-        let sink = self.memory_sink.lock().ok().and_then(|slot| slot.clone());
+        let sink = shadow_protocol::lock::lock(&self.memory_sink).clone();
         let notices = Arc::clone(&self.pending_stale);
         // The handle rides its own slot (97afaf5 review F4): drain awaits
         // it at exit, so the pass outlives the last turn instead of dying
@@ -2585,10 +2557,7 @@ impl MemoryRecaller {
             started_emitted,
             finished_emitted,
         };
-        match self.dream_task.lock() {
-            Ok(mut slot) => *slot = Some(tracked),
-            Err(poisoned) => *poisoned.into_inner() = Some(tracked),
-        }
+        *shadow_protocol::lock::lock(&self.dream_task) = Some(tracked);
     }
 
     /// Records a user prompt for the prose gate (contract 160 2026-09-23,
@@ -2642,24 +2611,14 @@ impl MemoryRecaller {
         sessions_dir: Option<PathBuf>,
         current_session: Option<String>,
     ) {
-        match self.session_sources.lock() {
-            Ok(mut slot) => {
-                *slot = sessions_dir.zip(current_session);
-            }
-            Err(poisoned) => {
-                *poisoned.into_inner() = sessions_dir.zip(current_session);
-            }
-        }
+        *shadow_protocol::lock::lock(&self.session_sources) = sessions_dir.zip(current_session);
     }
 
     /// Wires the turn-end memory arms' event sink (see [`MemoryEventSink`]):
     /// faces holding a session store persist the spawned arms' lifecycle
     /// and banner events the same way the manual and exit arms do.
     pub fn set_memory_event_sink(&self, sink: MemoryEventSink) {
-        match self.memory_sink.lock() {
-            Ok(mut slot) => *slot = Some(sink),
-            Err(poisoned) => *poisoned.into_inner() = Some(sink),
-        }
+        *shadow_protocol::lock::lock(&self.memory_sink) = Some(sink);
     }
 
     /// Drains every in-flight / trailing extraction at exit (contract 160):
@@ -2705,10 +2664,7 @@ impl MemoryRecaller {
         // reaches the close-out, which pairs the started half it left in
         // the session file (the resume projection would otherwise dream
         // forever: only DreamFinished clears the status).
-        let dream = match self.dream_task.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
+        let dream = shadow_protocol::lock::lock(&self.dream_task).take();
         if let Some(DreamInflight {
             mut handle,
             started_emitted,
@@ -2737,7 +2693,7 @@ impl MemoryRecaller {
             if !completed
                 && started_emitted.load(std::sync::atomic::Ordering::SeqCst)
                 && !finished_emitted.load(std::sync::atomic::Ordering::SeqCst)
-                && let Some(sink) = self.memory_sink.lock().ok().and_then(|slot| slot.clone())
+                && let Some(sink) = shadow_protocol::lock::lock(&self.memory_sink).clone()
             {
                 sink(&[dream_finished_event(
                     false,
@@ -2780,10 +2736,7 @@ impl MemoryRecaller {
             }
         }
         self.pending.lock().await.clear();
-        match self.denials.lock() {
-            Ok(log) => log.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        shadow_protocol::lock::lock(&self.denials).clone()
     }
 
     /// The extraction child's sandbox: the parent session's boundary wrapped
@@ -2881,7 +2834,7 @@ impl MemoryRecaller {
 
     /// Takes the parked prefetch, if any (the rpc run arm).
     pub fn take_parked_recall_prefetch(&self) -> Option<RecallPrefetch> {
-        self.parked.lock().ok().and_then(|mut slot| slot.take())
+        shadow_protocol::lock::lock(&self.parked).take()
     }
 
     /// Consumes a settled prefetch (contract 160 revision): returns the

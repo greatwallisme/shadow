@@ -482,10 +482,9 @@ impl AgentLoop {
         // rides the tail-reminder channel (system-reminder wrap, the
         // 174/204 append face: tail-append growth keeps the cache-prefix
         // law intact) with its persisted announcement event.
-        let notices = match self.pending_memory_notices.lock() {
-            Ok(mut slot) => std::mem::take(&mut *slot),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        };
+        let notices = std::mem::take(&mut *shadow_protocol::lock::lock(
+            &self.pending_memory_notices,
+        ));
         for notice in notices {
             let body = format!(
                 "{open}{inner}{close}",
@@ -1817,9 +1816,7 @@ impl AgentLoop {
                 // The guard stays inside this expression: the owned record
                 // comes out, the borrow does not cross the emission await.
                 let recorded = self.context.skill_activations.get().and_then(|record| {
-                    let mut state = record
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut state = shadow_protocol::lock::lock(record);
                     state.record_by_model_read(path, &self.context.cwd.get())
                 });
                 // The record destructures by value: the event takes the
@@ -3294,7 +3291,7 @@ impl AgentLoop {
     /// produces different bytes and the context manager invalidates its cached
     /// entry.
     pub(super) fn schema_bytes(&self) -> Vec<u8> {
-        let mut memo = self.schema_memo.write().expect("schema memo lock");
+        let mut memo = shadow_protocol::lock::write(&self.schema_memo);
         if let Some(bytes) = memo.as_ref() {
             return bytes.clone();
         }

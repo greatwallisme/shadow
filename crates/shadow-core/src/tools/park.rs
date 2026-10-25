@@ -117,10 +117,7 @@ impl<P, O> ParkSlot<P, O> {
     /// receiver; a dropped sender on await is the caller's decline value.
     pub fn park(&self, id: &str, payload: P) -> tokio::sync::oneshot::Receiver<O> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         queue.push_back(Parked {
             id: id.to_owned(),
@@ -136,10 +133,7 @@ impl<P, O> ParkSlot<P, O> {
     /// then clears its dialog, because the queue and the display move
     /// together.
     pub fn resolve(&self, outcome: O) -> Option<P> {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         let parked = queue.pop_front()?;
         let _unused = parked.sender.send(outcome);
@@ -153,10 +147,7 @@ impl<P, O> ParkSlot<P, O> {
     /// transport client answering out of order (its own dialogue tagged with
     /// a call id) settles its own ask without stealing another's turn.
     pub fn resolve_id(&self, id: &str, outcome: O) -> ParkResolve {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         let Some(index) = queue.iter().position(|entry| entry.id == id) else {
             return match queue.front() {
@@ -184,10 +175,7 @@ impl<P, O> ParkSlot<P, O> {
         // taken out under the lock, the guard DROPPED, and only then does
         // the closure run and the outcome send.
         let taken = {
-            let mut queue = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queue = shadow_protocol::lock::lock(&self.queue);
             Self::prune_dead(&mut queue);
             match queue.iter().position(|entry| entry.id == id) {
                 Some(index) => queue.remove(index),
@@ -214,10 +202,7 @@ impl<P, O> ParkSlot<P, O> {
     /// a DEAD predecessor's park — but a live detached child's ask survives
     /// its parent turn by design (2026-10-23 queue revision).
     pub fn prune(&self) {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
     }
 
@@ -226,10 +211,7 @@ impl<P, O> ParkSlot<P, O> {
     /// behind.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         queue.is_empty()
     }
@@ -243,10 +225,7 @@ impl<P, O> ParkSlot<P, O> {
     where
         P: Clone,
     {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         queue
             .front()
@@ -259,10 +238,7 @@ impl<P, O> ParkSlot<P, O> {
     /// not end the queue (2026-10-23 queue revision).
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = shadow_protocol::lock::lock(&self.queue);
         Self::prune_dead(&mut queue);
         queue.len()
     }
@@ -272,10 +248,7 @@ impl<P, O> std::fmt::Debug for ParkSlot<P, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The channel state has no meaningful debug face; the live depth is
         // the observable truth.
-        let pending = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let pending = shadow_protocol::lock::lock(&self.queue)
             .iter()
             .filter(|entry| !entry.sender.is_closed())
             .count();
