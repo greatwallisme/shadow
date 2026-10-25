@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shadow_core::tools::{Tool, ToolContext, ToolOutput};
+use shadow_core::toolkit::{Tool, ToolContext, ToolOutput};
 use shadow_lsp::{LspManager, LspServerConfig, LspTool};
 
 /// The mock server binary path (cargo builds it for this test target).

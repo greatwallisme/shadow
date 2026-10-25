@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::client::{McpClient, McpServerConfig, TransportKind};
 use crate::error::McpErrorKind;
 use crate::tool::register_mcp_tools;
-use shadow_core::tools::ToolRegistry;
+use shadow_core::toolkit::ToolRegistry;
 
 /// The concurrency bound for server handshakes (contract 186): handshakes
 /// are spawn-bound work (an `npx` child costs 2-3s of node startup), and an
@@ -557,7 +557,7 @@ fn reserved_landing_holds(
         std::collections::BTreeMap::new();
     for info in tools {
         let name = info.name.as_str();
-        if !shadow_core::tools::is_valid_extension_tool_name(name) {
+        if !shadow_core::toolkit::is_valid_extension_tool_name(name) {
             continue;
         }
         // A name this server already owns over a reserved slot landed at
@@ -565,7 +565,7 @@ fn reserved_landing_holds(
         // verdict the write face would produce (free slot, or a strictly
         // lower tier to take over).
         if !reserved_face.contains_key(name)
-            && !registry.extension_would_land(name, shadow_core::tools::ExtensionTier::Mcp)
+            && !registry.extension_would_land(name, shadow_core::toolkit::ExtensionTier::Mcp)
         {
             continue;
         }
@@ -866,7 +866,7 @@ pub fn register_from_catalog(
         // registration face sees it — same skip semantics as a collision.
         // The predicate and the diagnostic wording are the MCP crate's
         // single source (review round fix): the two faces cannot drift.
-        if !shadow_core::tools::is_valid_extension_tool_name(&info.name) {
+        if !shadow_core::toolkit::is_valid_extension_tool_name(&info.name) {
             crate::tool::warn_invalid_tool_name(&server.name, &info.name);
             continue;
         }
@@ -878,11 +878,11 @@ pub fn register_from_catalog(
         // AND is reported — a script tool displaced at T0 is never silent
         // (review fix V-3).
         let landed = match registry.register_extension_replacing(
-            Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>,
-            shadow_core::tools::ExtensionTier::Mcp,
+            Arc::new(reserved) as Arc<dyn shadow_core::toolkit::Tool>,
+            shadow_core::toolkit::ExtensionTier::Mcp,
         ) {
-            shadow_core::tools::ExtensionRegisterOutcome::Registered => true,
-            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::Registered => true,
+            shadow_core::toolkit::ExtensionRegisterOutcome::Replaced(incumbent) => {
                 crate::tool::warn_replaced_extension(&server.name, &name, incumbent);
                 true
             }
@@ -922,7 +922,7 @@ impl ReservedHandle {
             self.info.clone(),
             self.trusted,
         );
-        registry.register(Arc::new(tool) as Arc<dyn shadow_core::tools::Tool>);
+        registry.register(Arc::new(tool) as Arc<dyn shadow_core::toolkit::Tool>);
     }
 
     /// The tool name this handle lands.

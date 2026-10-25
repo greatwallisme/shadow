@@ -16,7 +16,7 @@
 //! green.
 
 use shadow_core::agent::AgentLoop;
-use shadow_core::tools::{ToolContext, ToolRegistry};
+use shadow_core::toolkit::{ToolContext, ToolRegistry};
 use shadow_sdk::{
     AgentHarness, ConformanceCase, ConformanceSuite, ExpectedOutcome, RpcClient, RpcClientError,
     SdkError, SuiteReport, default_suite, handle_rpc, serve,
@@ -148,11 +148,11 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         std::any::type_name::<shadow_sdk::ToolRegistry>(),
-        "shadow_core::tools::ToolRegistry"
+        "shadow_core::toolkit::ToolRegistry"
     );
     assert_eq!(
         std::any::type_name::<shadow_sdk::ToolContext>(),
-        "shadow_core::tools::ToolContext"
+        "shadow_core::toolkit::ToolContext"
     );
     assert_eq!(
         std::any::type_name::<shadow_sdk::HookRegistry>(),
@@ -263,7 +263,7 @@ async fn serve_face_stays_callable() {
     let provider: std::sync::Arc<dyn shadow_provider::Provider> = std::sync::Arc::new(
         shadow_core::agent::ScriptedProvider::new("surface", Vec::new()),
     );
-    let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+    let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
     let context = std::sync::Arc::new(shadow_sdk::gated_context(
         std::env::temp_dir(),
         std::env::temp_dir(),

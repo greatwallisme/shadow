@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use shadow_core::agent::AgentLoop;
-use shadow_core::tools::{ToolContext, ToolRegistry};
+use shadow_core::toolkit::{ToolContext, ToolRegistry};
 use shadow_protocol::Event;
 use shadow_provider::Provider;
 use thiserror::Error;
@@ -449,8 +449,7 @@ impl AgentHarness {
     pub fn stop_subagent(&self, subagent_id: &str) -> bool {
         self.agent
             .tool_context()
-            .subagent
-            .as_ref()
+            .subagent()
             .is_some_and(|runner| runner.stop_subagent(subagent_id))
     }
 
@@ -459,8 +458,7 @@ impl AgentHarness {
     pub fn running_subagents(&self) -> Vec<String> {
         self.agent
             .tool_context()
-            .subagent
-            .as_ref()
+            .subagent()
             .map(|runner| runner.running_subagents())
             .unwrap_or_default()
     }
@@ -547,8 +545,8 @@ mod tests {
     use std::sync::Arc;
 
     use shadow_core::agent::ScriptedProvider;
-    use shadow_core::tooling::builtin_registry;
-    use shadow_core::tools::ToolContext;
+    use shadow_core::builtin::builtin_registry;
+    use shadow_core::toolkit::ToolContext;
     use shadow_provider::{Provider, ProviderChunk};
 
     use super::AgentHarness;
@@ -594,7 +592,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let harness = AgentHarness::new(provider, registry, &context);
         assert!(
-            harness.context().subagent.is_some(),
+            harness.context().subagent().is_some(),
             "the harness context carries the wired subagent runner"
         );
     }
@@ -607,7 +605,7 @@ mod tests {
         // into the context (contract 128): an embedder that parsed `[ssh]`
         // in its host attaches it here, so the ssh tool is reachable in
         // SDK-driven sessions instead of always reporting the config error.
-        let endpoint = shadow_core::tools::SshEndpoint {
+        let endpoint = shadow_core::toolkit::SshEndpoint {
             host: "prod".to_owned(),
             user: "deploy".to_owned(),
             port: 22,
@@ -618,12 +616,12 @@ mod tests {
         let context =
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir()).with_ssh(endpoint.clone());
         assert_eq!(
-            context.ssh,
-            Some(shadow_core::tools::SshTarget::Configured(endpoint)),
+            context.ssh().cloned(),
+            Some(shadow_core::toolkit::SshTarget::Configured(endpoint)),
             "the injected endpoint is the context's ssh target"
         );
         assert!(
-            context.ssh_session.is_some(),
+            context.ssh_session().is_some(),
             "the injection point assembles the session slot (contract 124 R7 complete assembly)"
         );
     }
@@ -635,7 +633,7 @@ mod tests {
         // injects an endpoint through `with_ssh`.
         let context = crate::gated_context(std::env::temp_dir(), std::env::temp_dir());
         assert!(
-            context.ssh.is_none(),
+            context.ssh().is_none(),
             "the SDK context does not read config; ssh stays unset"
         );
     }

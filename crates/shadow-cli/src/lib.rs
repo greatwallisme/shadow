@@ -1149,8 +1149,8 @@ pub fn project_trusted_from_env(env: &dyn shadow_config::EnvSource) -> bool {
 /// sandbox never silently degrades to an unsafe mode.
 pub(crate) async fn sandbox_gate(
     config: Option<&shadow_config::Config>,
-    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
-) -> Result<Option<std::sync::Arc<dyn shadow_core::tools::SandboxGate>>, String> {
+    additional_dirs: shadow_core::toolkit::AdditionalDirsSlot,
+) -> Result<Option<std::sync::Arc<dyn shadow_core::toolkit::SandboxGate>>, String> {
     let Some(config) = config else {
         return Ok(None);
     };

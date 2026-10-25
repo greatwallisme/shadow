@@ -669,7 +669,7 @@ impl AgentLoop {
         };
         let context = shadow_hooks::HookContext {
             payload,
-            ..self.hook_identity_context(self.context.cwd.get())
+            ..self.hook_identity_context(self.context.cwd().get())
         };
         if face.is_decision() {
             // Inline awaited arm: the deny verdict gates the tool call, so

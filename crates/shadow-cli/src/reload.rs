@@ -87,7 +87,7 @@ pub(crate) struct ReloadFace<'a> {
     /// definition tool names (AG-3) only then: while handshakes are pending
     /// the landing arm owns the deferred check, and a not-yet-landed name
     /// must not false-warn here (NA-2, 2026-10-05 批3c修订).
-    pub final_registry: Option<&'a shadow_core::tools::ToolRegistry>,
+    pub final_registry: Option<&'a shadow_core::toolkit::ToolRegistry>,
     /// The assembly-time prompt layer snapshot (the late-toolset rebuild's
     /// input); `None` degrades the prompt rebuild to a warning.
     pub layers: Option<crate::run::SessionPromptLayers>,
@@ -174,7 +174,7 @@ fn mode_string(mode: shadow_tui::render::PermissionMode) -> &'static str {
 )]
 pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome {
     let mut outcome = ReloadOutcome::default();
-    let cwd = face.tool_context.cwd.get();
+    let cwd = face.tool_context.cwd().get();
 
     // ---- rescan: skills -------------------------------------------------
     // The typed rescan (2026-10-02 review fix): the class-rejection signal
@@ -184,7 +184,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     // additional working directories (the cwd tree first — it outranks a
     // shadowing additional root at the name-level dedup).
     let mut scan_roots = vec![cwd.clone()];
-    scan_roots.extend(face.tool_context.additional_dirs.get());
+    scan_roots.extend(face.tool_context.additional_dirs().get());
     let crate::run::SkillsRescan {
         skills: discovered_skills,
         errors: skill_errors,
@@ -253,8 +253,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     }
     let snapshot_specs = face
         .tool_context
-        .subagent
-        .as_ref()
+        .subagent()
         .map(|runner| runner.specs_snapshot())
         .unwrap_or_default();
     let default_head = snapshot_specs
@@ -343,7 +342,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     // snapshot state). Manual face only, exactly like the config classes:
     // the auto face never applies them (the security gate), and its
     // `fresh_config` is `None` so the read never even happens.
-    let rules_changed = match (&fresh_config, face.tool_context.permission.as_ref()) {
+    let rules_changed = match (&fresh_config, face.tool_context.permission()) {
         (Some(config), Some(gate)) => {
             let trusted = config.project_trusted();
             crate::load_rules_gated(&cwd, Some(config), trusted)
@@ -378,10 +377,10 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     outcome.applied_skills = (skills_changed).then(|| discovered_skills.clone());
     // Contract 234: the reload refreshes the activation RECORD's discovered
     // snapshot (never the recorded names — what was loaded stays loaded).
-    if skills_changed && let Some(record) = face.tool_context.skill_activations.get() {
-        let entries: Vec<shadow_core::tools::SkillActivationEntry> = discovered_skills
+    if skills_changed && let Some(record) = face.tool_context.skill_activations().get() {
+        let entries: Vec<shadow_core::toolkit::SkillActivationEntry> = discovered_skills
             .iter()
-            .map(|skill| shadow_core::tools::SkillActivationEntry {
+            .map(|skill| shadow_core::toolkit::SkillActivationEntry {
                 name: skill.name.clone(),
                 source_path: skill.source_path.clone(),
                 allowed_tools: skill.allowed_tools.clone(),
@@ -405,7 +404,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                 .to_owned(),
         );
     }
-    if agents_changed && let Some(runner) = face.tool_context.subagent.as_ref() {
+    if agents_changed && let Some(runner) = face.tool_context.subagent() {
         let swapped: Vec<shadow_core::subagent::SubagentSpec> = default_head
             .iter()
             .cloned()
@@ -426,7 +425,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
 
     // ---- apply: permission model (manual face only) ---------------------
     if permission_changed {
-        match (&fresh_config, face.tool_context.permission.as_ref()) {
+        match (&fresh_config, face.tool_context.permission()) {
             (Some(config), Some(gate)) => {
                 // Contract 042 批2修订: the trust gate rides the reload too —
                 // the session's trust determination (the config gate, not a
@@ -553,14 +552,14 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     // layer re-composes over the CURRENT root set on every apply round and
     // a text change joins the rebuild condition (an empty set also clears
     // a stale layer, the slot's own truth).
-    let additional_dirs = face.tool_context.additional_dirs.get();
+    let additional_dirs = face.tool_context.additional_dirs().get();
     let (additional_layer, layer_warnings) =
         crate::add_dir::compose_additional_layer(&additional_dirs, face.project_trusted);
     for warning in &layer_warnings {
         outcome.warnings.push(warning.clone());
     }
-    let additional_layer_changed = face.tool_context.additional_context.get() != additional_layer;
-    face.tool_context.additional_context.set(additional_layer);
+    let additional_layer_changed = face.tool_context.additional_context().get() != additional_layer;
+    face.tool_context.additional_context().set(additional_layer);
 
     // ---- apply: prompt rebuild (skills / agents layers moved) -----------
     if skills_changed || agents_changed || additional_layer_changed {
@@ -1153,14 +1152,14 @@ mod tests {
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
             shadow_core::agent::ScriptedProvider::new("test-model", Vec::new()),
         );
-        let registry = Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = Arc::new(shadow_core::builtin::builtin_registry());
         let mut context = shadow_core::ToolContext::new(cwd.to_path_buf(), std::env::temp_dir());
-        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+        context.set_permission(Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(
                 shadow_execpolicy::ApprovalPolicy::Ask,
                 shadow_execpolicy::rules::RuleFile::default(),
             ),
-        )));
+        ))));
         let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
             Arc::clone(&registry),
@@ -1169,7 +1168,7 @@ mod tests {
             Vec::new(),
             shadow_config::AgentSettings::default(),
         );
-        context.subagent = Some(Arc::new(runner));
+        context.set_subagent(Some(Arc::new(runner)));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         (agent, context)
@@ -1193,11 +1192,16 @@ mod tests {
             no_approve: false,
             baseline_skills: &[],
             config_text: Some(
-                &std::fs::read_to_string(context.cwd.get().join("shadow.toml")).unwrap_or_default(),
+                &std::fs::read_to_string(context.cwd().get().join("shadow.toml"))
+                    .unwrap_or_default(),
             ),
             local_config_text: Some(
                 &std::fs::read_to_string(
-                    context.cwd.get().join(".shadow.local").join("shadow.toml"),
+                    context
+                        .cwd()
+                        .get()
+                        .join(".shadow.local")
+                        .join("shadow.toml"),
                 )
                 .unwrap_or_default(),
             ),
@@ -1549,7 +1553,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join("shadow.toml"), "");
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         // `touch` is not on the safe heuristic list: an unknown command asks.
         let before = gate.evaluate("touch marker");
         let _ = agent;
@@ -1601,7 +1605,7 @@ mod tests {
             "the config+rules round applies cleanly: {:?}",
             outcome.warnings
         );
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         assert_eq!(
             gate.evaluate("touch marker").decision,
             shadow_execpolicy::Decision::Allow,
@@ -1786,23 +1790,25 @@ mod tests {
         let mut context = shadow_core::ToolContext::new(cwd.clone(), std::env::temp_dir());
         let mut rules = shadow_execpolicy::rules::RuleFile::default();
         rules.allow.push("touch".to_owned());
-        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+        context.set_permission(Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
-        )));
+        ))));
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
             shadow_core::agent::ScriptedProvider::new("test-model", Vec::new()),
         );
-        let registry = Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = Arc::new(shadow_core::builtin::builtin_registry());
         let runtime = Arc::new(shadow_core::subagent::SubagentRuntime::new(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
             Arc::clone(&registry),
             Arc::new(context.clone()),
         ));
-        context.subagent = Some(Arc::new(shadow_core::subagent::TaskRunner::new(runtime)));
+        context.set_subagent(Some(Arc::new(shadow_core::subagent::TaskRunner::new(
+            runtime,
+        ))));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         let baseline = adopt_baseline(&agent, &context).await;
-        let gate = context.permission.as_ref().expect("gate");
+        let gate = context.permission().expect("gate");
         let kept_verdict = gate.evaluate("touch marker");
         assert_eq!(
             kept_verdict.decision,
@@ -1964,8 +1970,7 @@ mod tests {
         let outcome =
             apply_session_reload(face(&agent, &context, &baseline, None, None, true)).await;
         let spec = context
-            .subagent
-            .as_ref()
+            .subagent()
             .and_then(|runner| {
                 runner
                     .specs_snapshot()
@@ -1985,7 +1990,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join("shadow.toml"), "");
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate");
+        let gate = context.permission().expect("gate");
         let before = gate.evaluate("touch marker");
         let baseline = adopt_baseline(&agent, &context).await;
         write(
@@ -2021,7 +2026,7 @@ mod tests {
         let recorder = Arc::new(WarmRecordingProvider::default());
         let warm = recorder.calls_handle();
         let provider: Arc<dyn shadow_provider::Provider> = Arc::clone(&recorder) as _;
-        let registry = Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = Arc::new(shadow_core::builtin::builtin_registry());
         let mut context = shadow_core::ToolContext::new(cwd.clone(), std::env::temp_dir());
         let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
@@ -2031,7 +2036,7 @@ mod tests {
             Vec::new(),
             shadow_config::AgentSettings::default(),
         );
-        context.subagent = Some(Arc::new(runner));
+        context.set_subagent(Some(Arc::new(runner)));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         let baseline = adopt_baseline(&agent, &context).await;
@@ -2080,7 +2085,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(FailingWarmProvider);
-        let registry = Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = Arc::new(shadow_core::builtin::builtin_registry());
         let mut context = shadow_core::ToolContext::new(cwd.clone(), std::env::temp_dir());
         let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
@@ -2090,7 +2095,7 @@ mod tests {
             Vec::new(),
             shadow_config::AgentSettings::default(),
         );
-        context.subagent = Some(Arc::new(runner));
+        context.set_subagent(Some(Arc::new(runner)));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         let baseline = adopt_baseline(&agent, &context).await;
@@ -2238,8 +2243,7 @@ mod tests {
         );
         assert!(
             context
-                .subagent
-                .as_ref()
+                .subagent()
                 .and_then(|runner| {
                     runner
                         .specs_snapshot()
@@ -2265,8 +2269,7 @@ mod tests {
             "no deleted count accompanies a pure addition: {summary}"
         );
         let snapshot = context
-            .subagent
-            .as_ref()
+            .subagent()
             .map(|runner| runner.specs_snapshot())
             .unwrap_or_default();
         assert_eq!(
@@ -2305,7 +2308,7 @@ mod tests {
             ),
         );
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         let _ = agent;
         let baseline = adopt_baseline(&agent, &context).await;
 
@@ -2367,7 +2370,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join("shadow.toml"), "");
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         let before = gate.evaluate("touch marker");
         let baseline = adopt_baseline(&agent, &context).await;
 
@@ -2419,7 +2422,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join("shadow.toml"), "");
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         let before = gate.evaluate("touch marker");
         let baseline = adopt_baseline(&agent, &context).await;
 
@@ -2521,7 +2524,7 @@ mod tests {
         let (cwd, _guard) = temp_root();
         write(&cwd.join("shadow.toml"), "");
         let (agent, context) = build_session(&cwd);
-        let gate = context.permission.as_ref().expect("gate installed");
+        let gate = context.permission().expect("gate installed");
         let before = gate.evaluate("touch marker");
         let baseline = adopt_baseline(&agent, &context).await;
         let (mut rx, _stop) = spawn_extension_reload_watcher(cwd.clone());
@@ -2703,7 +2706,7 @@ mod tests {
         // round sees the late skill as an addition.
         let baseline = adopt_baseline(&agent, &context).await;
         let _ = context
-            .additional_dirs
+            .additional_dirs()
             .insert(additional.path().to_path_buf());
         let outcome =
             apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
@@ -2734,18 +2737,18 @@ mod tests {
         let (agent, context) = build_session(&cwd);
         // The /add-dir shape: the join composes the layer over the roots.
         let _ = context
-            .additional_dirs
+            .additional_dirs()
             .insert(additional.path().to_path_buf());
         let (layer, warnings) =
-            crate::add_dir::compose_additional_layer(&context.additional_dirs.get(), true);
+            crate::add_dir::compose_additional_layer(&context.additional_dirs().get(), true);
         assert!(warnings.is_empty(), "{warnings:?}");
-        context.additional_context.set(layer);
+        context.additional_context().set(layer);
         let baseline = adopt_baseline(&agent, &context).await;
         // The tree edit the watcher detects.
         write(&additional.path().join("AGENTS.md"), GUIDANCE_V2);
         let outcome =
             apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
-        let recomposed = context.additional_context.get();
+        let recomposed = context.additional_context().get();
         assert!(
             recomposed.contains("additional guidance v2"),
             "the edited guidance reaches the slot: {recomposed:?}"
@@ -2761,8 +2764,8 @@ mod tests {
         // An empty root set also CLEARS the layer (the slot's own truth) —
         // never a stale tail after the roots are gone.
         let (empty_layer, _warnings) = crate::add_dir::compose_additional_layer(&[], true);
-        context.additional_context.set(empty_layer);
-        assert!(context.additional_context.get().is_empty());
+        context.additional_context().set(empty_layer);
+        assert!(context.additional_context().get().is_empty());
     }
 
     #[tokio::test]
@@ -2789,8 +2792,7 @@ mod tests {
             outcome.warnings
         );
         let swapped = context
-            .subagent
-            .as_ref()
+            .subagent()
             .expect("the session has a subagent runner")
             .specs_snapshot();
         assert!(

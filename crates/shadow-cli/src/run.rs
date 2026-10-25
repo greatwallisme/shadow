@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use shadow_config::CredentialSource;
 use shadow_core::agent::{AgentLoop, ScriptedProvider};
-use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::ToolContext;
+use shadow_core::builtin::builtin_registry;
+use shadow_core::toolkit::ToolContext;
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::anthropic::{AnthropicConfig, AnthropicProvider};
 use shadow_provider::credential::{CredentialError, CredentialResolver, Secret};
@@ -597,7 +597,7 @@ pub(crate) fn seed_from_store(
     // discipline — the engine stands down for that session instead of
     // writing backups no line will ever index (a fork child, a fresh
     // current-version file, stands it back up).
-    if let Some(engine) = agent.tool_context().file_history.clone() {
+    if let Some(engine) = agent.tool_context().file_history().cloned() {
         let checkpointable = loaded.raw_version >= shadow_protocol::SESSION_VERSION_FILE_CHECKPOINT;
         engine.set_enabled(checkpointable);
         // Unconditional rebuild: the adopt clears whatever a previously
@@ -1303,7 +1303,7 @@ fn assistant_text(events: &[Event]) -> String {
 /// here, once, at the entry point where the user sees it.
 pub(crate) fn resolve_web_search(
     config: Option<&shadow_config::Config>,
-) -> Result<Option<shadow_core::tools::WebSearchTarget>, String> {
+) -> Result<Option<shadow_core::toolkit::WebSearchTarget>, String> {
     match shadow_config::web_search_from_config(config) {
         Ok(Some(resolved)) => {
             if let Some(ignored) = &resolved.ignored_provider {
@@ -1313,7 +1313,7 @@ pub(crate) fn resolve_web_search(
                     resolved.provider, ignored
                 ));
             }
-            Ok(Some(shadow_core::tools::WebSearchTarget {
+            Ok(Some(shadow_core::toolkit::WebSearchTarget {
                 provider: resolved.provider,
                 api_key: resolved.api_key,
                 base_url: resolved.base_url,
@@ -1429,7 +1429,7 @@ pub(crate) fn resolve_mcp_servers(
 /// `declared_mcp_servers` + [`land_mcp_wiring`]) over the same
 /// implementation.
 pub(crate) async fn wire_mcp_into_registry(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     config: Option<&shadow_config::Config>,
 ) -> (
     Vec<shadow_mcp::McpServerReport>,
@@ -1572,7 +1572,7 @@ pub(crate) fn declared_lsp_servers(
 /// print nothing (the zero-surface face). Returns the manager so the caller
 /// can wire the 204 faces (diagnostics listener, session-exit reaping).
 pub(crate) fn wire_lsp_into_registry(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     config: Option<&shadow_config::Config>,
 ) -> Option<std::sync::Arc<shadow_lsp::LspManager>> {
     let (servers, max_open_documents) = declared_lsp_servers(config)?;
@@ -1599,9 +1599,9 @@ pub(crate) fn attach_lsp_faces(
     match manager {
         Some(manager) => context
             .with_lsp_edit_hook(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
+                as std::sync::Arc<dyn shadow_core::toolkit::LspEditHook>)
             .with_lsp_diagnostics(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
+                as std::sync::Arc<dyn shadow_core::toolkit::LspDiagnosticsSource>),
         None => context,
     }
 }
@@ -1642,7 +1642,7 @@ async fn handshake_for(
 /// grid offset (the phantom-row class), so the warnings ride the timeline
 /// channel instead and the caller renders them.
 pub(crate) fn land_mcp_wiring(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     servers: &[shadow_mcp::McpWiringServer],
     outcomes: Vec<shadow_mcp::HandshakeOutcome>,
     reserved: &[(String, Vec<shadow_mcp::ReservedHandle>)],
@@ -1662,7 +1662,7 @@ pub(crate) fn land_mcp_wiring(
 /// landed) and the prompt commands the interactive loop registers into its
 /// dispatcher.
 pub(crate) fn land_mcp_wiring_with_face(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     servers: &[shadow_mcp::McpWiringServer],
     outcomes: Vec<shadow_mcp::HandshakeOutcome>,
     reserved: &[(String, Vec<shadow_mcp::ReservedHandle>)],
@@ -1801,7 +1801,7 @@ impl McpBackgroundWiring {
 /// handshakes finish simply drops it (tokio aborts the task; the spawned
 /// stdio children ride their `kill_on_drop`).
 pub(crate) fn start_mcp_background_wiring(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     config: Option<&shadow_config::Config>,
 ) -> McpBackgroundWiring {
     let servers = declared_mcp_servers(config).unwrap_or_default();
@@ -1855,7 +1855,7 @@ pub(crate) fn start_mcp_background_wiring(
 /// spawn, no reserved registration, and no prompt recomposition can ever
 /// land (the interactive event loop's wiring arm sees `outcomes: None`).
 pub(crate) fn mcp_background_wiring_for_profile(
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
     config: Option<&shadow_config::Config>,
     startup_profile: shadow_protocol::StartupProfile,
 ) -> McpBackgroundWiring {
@@ -1886,21 +1886,21 @@ pub(crate) fn gated_context(
     no_approve: bool,
     mode: &str,
     rules: shadow_execpolicy::rules::RuleFile,
-    sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
-    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
+    sandbox: Option<Arc<dyn shadow_core::toolkit::SandboxGate>>,
+    additional_dirs: shadow_core::toolkit::AdditionalDirsSlot,
     config: Option<&shadow_config::Config>,
-    web_search: Option<shadow_core::tools::WebSearchTarget>,
+    web_search: Option<shadow_core::toolkit::WebSearchTarget>,
     accepts_images: bool,
 ) -> ToolContext {
     let mut context = ToolContext::new(cwd.clone(), std::env::temp_dir());
-    context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+    context.set_permission(Some(Arc::new(shadow_core::PolicyGate::new(
         crate::permission_model(no_approve, mode, rules),
-    )));
-    context.sandbox = sandbox;
+    ))));
+    context.set_sandbox(sandbox);
     // The SAME slot the sandbox gate holds (2026-10-03 review F-8): the
     // entry point created one slot and threaded it to both, so `/add-dir`
     // and the boundary share a single source.
-    context.additional_dirs = additional_dirs;
+    context.set_additional_dirs(additional_dirs);
     // [ssh] endpoint resolution (contract 121/125): absent when shadow.toml
     // has no [ssh] section — the ssh tool then reports its explicit
     // configuration error; a misconfigured section carries its classified
@@ -1917,7 +1917,7 @@ pub(crate) fn gated_context(
             context = context.with_ssh(endpoint);
         }
         Some(Err(error)) => {
-            context.ssh = Some(shadow_core::tools::SshTarget::Misconfigured(error));
+            context.set_ssh(Some(shadow_core::toolkit::SshTarget::Misconfigured(error)));
         }
         None => {}
     }
@@ -1982,7 +1982,7 @@ pub(crate) fn gated_context(
     // guard `test_read_state_wired_at_production_assembly` pins it here
     // and at the SDK factory.
     context =
-        context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared());
+        context.with_read_state(shadow_core::toolkit::read_state::ReadStateTracker::new_shared());
     context
 }
 
@@ -2091,7 +2091,7 @@ pub(crate) fn flag_state_from(
 /// A config error fails the session build; a per-script failure warns and
 /// skips that script only.
 pub(crate) async fn wire_lua_into_registry(
-    registry: &mut shadow_core::tools::ToolRegistry,
+    registry: &mut shadow_core::toolkit::ToolRegistry,
     flags: &shadow_flags::FlagState,
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
@@ -2119,7 +2119,7 @@ pub(crate) async fn rescan_lua_payloads_for_reload(
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
 ) -> Result<shadow_lua::UserToolsLoad, String> {
-    let mut throwaway = shadow_core::tools::ToolRegistry::new();
+    let mut throwaway = shadow_core::toolkit::ToolRegistry::new();
     wire_lua_into_registry(&mut throwaway, flags, config, cwd).await
 }
 
@@ -2128,7 +2128,7 @@ pub(crate) async fn rescan_lua_payloads_for_reload(
 /// directories instead of the process HOME, which parallel tests must not
 /// mutate).
 async fn wire_lua_into_registry_with_global_dir(
-    registry: &mut shadow_core::tools::ToolRegistry,
+    registry: &mut shadow_core::toolkit::ToolRegistry,
     flags: &shadow_flags::FlagState,
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
@@ -2731,7 +2731,7 @@ pub(crate) fn report_agent_spec_warnings(warnings: &[String]) {
 /// tools never false-positive.
 pub(crate) fn agent_tool_warnings(
     specs: &[shadow_core::subagent::SubagentSpec],
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
 ) -> Vec<String> {
     let registered: std::collections::BTreeSet<String> = registry.names().into_iter().collect();
     let mut warnings = Vec::new();
@@ -2766,7 +2766,7 @@ pub(crate) fn agent_tool_warnings(
 /// the check there defers to the landing arm and rides the timeline.
 pub(crate) fn report_agent_tool_warnings(
     specs: &[shadow_core::subagent::SubagentSpec],
-    registry: &shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::toolkit::ToolRegistry,
 ) {
     report_agent_spec_warnings(&agent_tool_warnings(specs, registry));
 }
@@ -2774,7 +2774,7 @@ pub(crate) fn report_agent_tool_warnings(
 /// Returns the first hook-section diagnostic (naming the event and the
 pub(crate) fn apply_hooks(
     agent: &mut shadow_core::agent::AgentLoop,
-    wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
+    wired_context: &std::sync::Arc<shadow_core::toolkit::ToolContext>,
     config: Option<&shadow_config::Config>,
     reload_producer: bool,
     lua_hooks: &[shadow_hooks::HookSpec],
@@ -2798,7 +2798,7 @@ pub(crate) fn apply_hooks(
 /// profile face (rpc) keeps the Full-delegating wrapper unchanged.
 pub(crate) fn apply_hooks_for_profile(
     agent: &mut shadow_core::agent::AgentLoop,
-    wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
+    wired_context: &std::sync::Arc<shadow_core::toolkit::ToolContext>,
     config: Option<&shadow_config::Config>,
     startup_profile: shadow_protocol::StartupProfile,
     reload_producer: bool,
@@ -2873,7 +2873,7 @@ pub(crate) fn apply_startup_effort(
 /// installs).
 pub(crate) fn build_hook_runner(
     entries: &[shadow_config::HookEntry],
-    wired_context: &shadow_core::tools::ToolContext,
+    wired_context: &shadow_core::toolkit::ToolContext,
     startup_profile: shadow_protocol::StartupProfile,
     vault: Option<Arc<dyn shadow_config::VaultSource>>,
     lua_hooks: &[shadow_hooks::HookSpec],
@@ -2893,7 +2893,7 @@ pub(crate) fn build_hook_runner(
         registry.disable_all(true);
     }
     let mut runner = shadow_hooks::HookRunner::new(Arc::new(registry));
-    if let Some(subagent) = wired_context.subagent.clone() {
+    if let Some(subagent) = wired_context.subagent().cloned() {
         runner = runner.with_agent_runner(Arc::new(HookSubagentBridge { subagent }));
     }
     if let Some(source) = vault {
@@ -2933,7 +2933,7 @@ impl shadow_lua::VaultResolver for LuaVaultAdapter {
 /// flow through the runner's own event sink.
 #[derive(Debug)]
 struct HookSubagentBridge {
-    subagent: Arc<dyn shadow_core::tools::SubagentRunner>,
+    subagent: Arc<dyn shadow_core::toolkit::SubagentRunner>,
 }
 
 impl shadow_hooks::AgentHookRunner for HookSubagentBridge {
@@ -3095,25 +3095,25 @@ fn bash_command_prefix_from_config(config: &shadow_config::Config) -> Option<Str
 /// silently fall back to a default.
 fn ssh_endpoint_from_config(
     config: &shadow_config::Config,
-) -> Result<shadow_core::tools::SshEndpoint, shadow_core::tools::SshConfigError> {
+) -> Result<shadow_core::toolkit::SshEndpoint, shadow_core::toolkit::SshConfigError> {
     if config.get("ssh").is_none() {
-        return Err(shadow_core::tools::SshConfigError::Unconfigured);
+        return Err(shadow_core::toolkit::SshConfigError::Unconfigured);
     }
     // Type-aware string access (contract 125 R7): a key that exists with a
     // non-string value is Invalid — never conflated with a missing key.
     let host = match ssh_string(config, "ssh.host", "host")? {
         Some(host) if !host.is_empty() => host.to_owned(),
-        _ => return Err(shadow_core::tools::SshConfigError::Incomplete("host")),
+        _ => return Err(shadow_core::toolkit::SshConfigError::Incomplete("host")),
     };
     let user = match ssh_string(config, "ssh.user", "user")? {
         Some(user) if !user.is_empty() => user.to_owned(),
-        _ => return Err(shadow_core::tools::SshConfigError::Incomplete("user")),
+        _ => return Err(shadow_core::toolkit::SshConfigError::Incomplete("user")),
     };
     let port = match config.get("ssh.port") {
         None => 22,
         Some(toml::Value::Integer(port)) if (1..=65535).contains(port) => *port as u16,
         Some(other) => {
-            return Err(shadow_core::tools::SshConfigError::Invalid {
+            return Err(shadow_core::toolkit::SshConfigError::Invalid {
                 key: "port",
                 expectation: "an integer in 1..=65535",
                 value: other.to_string(),
@@ -3128,7 +3128,7 @@ fn ssh_endpoint_from_config(
         // non-boolean) used to silently read as false through
         // `get_bool().unwrap_or(false)` — against the 125 strict-type
         // discipline the sibling keys (port, keepalive) already follow.
-        return Err(shadow_core::tools::SshConfigError::Invalid {
+        return Err(shadow_core::toolkit::SshConfigError::Invalid {
             key: "agent",
             expectation: "a boolean",
             value: config.get("ssh.agent").expect("checked above").to_string(),
@@ -3148,7 +3148,7 @@ fn ssh_endpoint_from_config(
             Some(std::time::Duration::from_secs(*secs as u64))
         }
         Some(other) => {
-            return Err(shadow_core::tools::SshConfigError::Invalid {
+            return Err(shadow_core::toolkit::SshConfigError::Invalid {
                 key: "keepalive_secs",
                 expectation: "a positive integer (seconds)",
                 value: other.to_string(),
@@ -3163,14 +3163,14 @@ fn ssh_endpoint_from_config(
         None => None,
         Some(value) => {
             let Some(text) = value.as_str() else {
-                return Err(shadow_core::tools::SshConfigError::Invalid {
+                return Err(shadow_core::toolkit::SshConfigError::Invalid {
                     key: "password",
                     expectation: "a vault:// reference (plaintext passwords are refused)",
                     value: "a non-string value (withheld)".to_owned(),
                 });
             };
             let reference = shadow_vault::VaultReference::parse(text.trim()).ok_or(
-                shadow_core::tools::SshConfigError::Invalid {
+                shadow_core::toolkit::SshConfigError::Invalid {
                     key: "password",
                     expectation: "a vault:// reference (plaintext passwords are refused)",
                     value: "a non-reference value (withheld)".to_owned(),
@@ -3178,13 +3178,13 @@ fn ssh_endpoint_from_config(
             )?;
             let resolved = config
                 .vault_source()
-                .ok_or(shadow_core::tools::SshConfigError::Invalid {
+                .ok_or(shadow_core::toolkit::SshConfigError::Invalid {
                     key: "password",
                     expectation: "an unlocked vault (no vault source installed)",
                     value: format!("vault reference `{reference}`"),
                 })?
                 .resolve(&reference)
-                .map_err(|error| shadow_core::tools::SshConfigError::Invalid {
+                .map_err(|error| shadow_core::toolkit::SshConfigError::Invalid {
                     key: "password",
                     expectation: "the vault entry to resolve",
                     value: format!("vault reference `{reference}` — {error}"),
@@ -3192,7 +3192,7 @@ fn ssh_endpoint_from_config(
             Some(Zeroizing::new(resolved))
         }
     };
-    Ok(shadow_core::tools::SshEndpoint {
+    Ok(shadow_core::toolkit::SshEndpoint {
         host,
         user,
         port,
@@ -3211,11 +3211,11 @@ fn ssh_string<'a>(
     config: &'a shadow_config::Config,
     key: &'static str,
     display: &'static str,
-) -> Result<Option<&'a str>, shadow_core::tools::SshConfigError> {
+) -> Result<Option<&'a str>, shadow_core::toolkit::SshConfigError> {
     match config.get(key) {
         None => Ok(None),
         Some(toml::Value::String(value)) => Ok(Some(value)),
-        Some(other) => Err(shadow_core::tools::SshConfigError::Invalid {
+        Some(other) => Err(shadow_core::toolkit::SshConfigError::Invalid {
             key: display,
             expectation: "a string",
             value: other.to_string(),
@@ -3232,7 +3232,7 @@ fn ssh_string<'a>(
 /// auth).
 fn resolve_ssh_key_path(
     config: &shadow_config::Config,
-) -> Result<Option<std::path::PathBuf>, shadow_core::tools::SshConfigError> {
+) -> Result<Option<std::path::PathBuf>, shadow_core::toolkit::SshConfigError> {
     let Some(raw) = ssh_string(config, "ssh.key_path", "key_path")? else {
         return Ok(None);
     };
@@ -3244,14 +3244,14 @@ fn resolve_ssh_key_path(
         return config
             .home_dir()
             .map(|home| Some(home.join(rest)))
-            .ok_or_else(|| shadow_core::tools::SshConfigError::Invalid {
+            .ok_or_else(|| shadow_core::toolkit::SshConfigError::Invalid {
                 key: "key_path",
                 expectation: "resolvable against the home directory",
                 value: raw.to_owned(),
             });
     }
     if raw.starts_with('~') {
-        return Err(shadow_core::tools::SshConfigError::Invalid {
+        return Err(shadow_core::toolkit::SshConfigError::Invalid {
             key: "key_path",
             expectation: "a plain ~ or ~/ path (the ~user/ form is not supported)",
             value: raw.to_owned(),
@@ -3263,7 +3263,7 @@ fn resolve_ssh_key_path(
     }
     match config.main_config_dir() {
         Some(dir) => Ok(Some(dir.join(raw))),
-        None => Err(shadow_core::tools::SshConfigError::Invalid {
+        None => Err(shadow_core::toolkit::SshConfigError::Invalid {
             key: "key_path",
             expectation: "an absolute path, a ~-prefixed path, or resolvable against the main \
                           config directory",
@@ -3482,9 +3482,9 @@ pub(crate) fn fail(json: bool, message: &str, code: u8) -> ExitCode {
 /// explicitly (contract 032: never silently degrade to an unsafe mode).
 async fn sandbox_or_exit(
     config: Option<&shadow_config::Config>,
-    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
+    additional_dirs: shadow_core::toolkit::AdditionalDirsSlot,
     json: bool,
-) -> Result<Option<Arc<dyn shadow_core::tools::SandboxGate>>, ExitCode> {
+) -> Result<Option<Arc<dyn shadow_core::toolkit::SandboxGate>>, ExitCode> {
     match crate::sandbox_gate(config, additional_dirs).await {
         Ok(sandbox) => Ok(sandbox),
         Err(e) => Err(fail(json, &e, 2)),
@@ -3977,7 +3977,7 @@ pub(crate) async fn fire_session_end_hook(agent: &AgentLoop) {
     if let Err(reason) = agent
         .fire_host_event(
             shadow_hooks::HookEvent::SessionEnd,
-            agent.hook_identity_context(agent.tool_context().cwd.get()),
+            agent.hook_identity_context(agent.tool_context().cwd().get()),
         )
         .await
     {
@@ -4024,7 +4024,7 @@ fn compose_session_prompt(
     let (cwd, date, environment) = if minimal {
         minimal_cwd = agent
             .tool_context()
-            .cwd
+            .cwd()
             .get()
             .to_string_lossy()
             .into_owned();
@@ -4051,7 +4051,7 @@ fn compose_session_prompt(
     // AFTER the assembly-time chain — the additive tail the `/add-dir`
     // apply face extends, never a rewrite of the frozen text. The
     // empty-slot gate keeps a feature-less session byte-identical.
-    let additional = agent.tool_context().additional_context.get();
+    let additional = agent.tool_context().additional_context().get();
     let combined;
     let project_context = if additional.is_empty() {
         project_context
@@ -4133,7 +4133,7 @@ pub(crate) fn apply_project_instructions_with_globals(
         )));
     }
     let project_context =
-        project_context_layer_or_warn(&agent.tool_context().cwd.get(), global_dir, trusted);
+        project_context_layer_or_warn(&agent.tool_context().cwd().get(), global_dir, trusted);
     // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): freeze the SAME
     // composed string into the tool context's shared slot so every
     // subagent child prefix renders the project instructions the parent
@@ -4142,8 +4142,11 @@ pub(crate) fn apply_project_instructions_with_globals(
     let _frozen_first = agent
         .tool_context()
         .set_project_context(project_context.clone());
-    let (skills, skill_warnings, discovered) =
-        skills_layer_with_diagnostics(&agent.tool_context().cwd.get(), skills_global_dir, trusted);
+    let (skills, skill_warnings, discovered) = skills_layer_with_diagnostics(
+        &agent.tool_context().cwd().get(),
+        skills_global_dir,
+        trusted,
+    );
     for warning in &skill_warnings {
         err_out(warning);
     }
@@ -4154,9 +4157,9 @@ pub(crate) fn apply_project_instructions_with_globals(
     // activation record). Observation only: nothing is enforced from it.
     // Attached once per session; a late prompt recompose (background MCP
     // landing) keeps the assembly-time snapshot.
-    let activation_entries: Vec<shadow_core::tools::SkillActivationEntry> = discovered
+    let activation_entries: Vec<shadow_core::toolkit::SkillActivationEntry> = discovered
         .iter()
-        .map(|skill| shadow_core::tools::SkillActivationEntry {
+        .map(|skill| shadow_core::toolkit::SkillActivationEntry {
             name: skill.name.clone(),
             source_path: skill.source_path.clone(),
             allowed_tools: skill.allowed_tools.clone(),
@@ -4172,7 +4175,7 @@ pub(crate) fn apply_project_instructions_with_globals(
     agent
         .tool_context()
         .attach_skill_activations(Arc::new(std::sync::Mutex::new(
-            shadow_core::tools::SkillActivationState::new(activation_entries),
+            shadow_core::toolkit::SkillActivationState::new(activation_entries),
         )));
     let agents = agents_listing_layer(agent);
     let prompt = compose_session_prompt(
@@ -4210,8 +4213,7 @@ pub(crate) fn apply_project_instructions_with_globals(
 pub(crate) fn agents_listing_layer(agent: &AgentLoop) -> String {
     let pairs = agent
         .tool_context()
-        .subagent
-        .as_ref()
+        .subagent()
         .map_or_else(Vec::new, |runner| runner.spec_pairs());
     let refs: Vec<(&str, &str)> = pairs
         .iter()
@@ -4661,7 +4663,7 @@ pub async fn run(
     // resume). Extension wiring (MCP / LSP / Lua) is contract 207's gate;
     // the execution layer never sees a profile.
     let mut registry = if effective_profile.is_minimal() {
-        shadow_core::tooling::minimal_core_registry()
+        shadow_core::builtin::minimal_core_registry()
     } else {
         builtin_registry()
     };
@@ -4697,7 +4699,7 @@ pub async fn run(
     // One slot for the session: created here and threaded to the sandbox
     // gate AND the tool context (2026-10-03 review F-8 — the compiler
     // forces the sharing at every assembly).
-    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
     let sandbox = match sandbox_or_exit(config.as_ref(), additional_dirs.clone(), json).await {
         Ok(sandbox) => sandbox,
         Err(code) => return code,
@@ -4743,7 +4745,7 @@ pub async fn run(
     // Contract 206: both web tools sit outside the Minimal core six — the
     // registration face stays Full-only, under the EFFECTIVE profile.
     if !effective_profile.is_minimal() {
-        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
     }
     // Contract 161: declared MCP servers connect here, after the built-ins
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
@@ -4942,7 +4944,7 @@ pub async fn run(
     for line in &seed_warnings {
         err_out(format!("shadow: warning: {line}"));
     }
-    let seeded_dirs = agent.tool_context().additional_dirs.get();
+    let seeded_dirs = agent.tool_context().additional_dirs().get();
     if !seeded_dirs.is_empty() {
         let prompt = rebuild_prompt_for_late_toolset(&agent, &prompt_layers);
         agent.toolset_changed_rebuild(prompt);
@@ -5016,7 +5018,7 @@ pub async fn run(
         // file checkpoint when active, then the prompt — shared with the
         // interactive and serve faces so the three cannot drift.
         let batch = shadow_core::filehistory::checkpoint_prompt_batch(
-            agent.tool_context().file_history.as_ref(),
+            agent.tool_context().file_history(),
             &prompt_event,
         );
         if let Err(e) = store.append_batch(sid, &batch) {
@@ -5036,8 +5038,7 @@ pub async fn run(
             // is stranded; the process is already on its way out.
             let (queued, pending) = agent
                 .tool_context()
-                .subagent
-                .as_ref()
+                .subagent()
                 .map(|runner| (runner.queued_completions(), runner.pending_background()))
                 .unwrap_or_default();
             if let Some(line) = stranded_delegation_warning(queued, pending) {
@@ -5080,8 +5081,7 @@ pub async fn run(
         if delivery.delivered == 0 {
             if agent
                 .tool_context()
-                .subagent
-                .as_ref()
+                .subagent()
                 .is_none_or(|runner| runner.pending_background() == 0)
             {
                 break;
@@ -5091,8 +5091,7 @@ pub async fn run(
             // pinning the process forever; the next iteration re-checks.
             let notify = agent
                 .tool_context()
-                .subagent
-                .as_ref()
+                .subagent()
                 .and_then(|runner| runner.completion_notify_internal());
             if let Some(notify) = notify {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
@@ -5209,7 +5208,7 @@ pub async fn run(
     // source for both entries).
     if let Some(sid) = &session_id {
         // Contract 230 review fix: the sweep anchors at the session root.
-        crate::interactive::sweep_session_tasks(&agent.tool_context().task_root, sid);
+        crate::interactive::sweep_session_tasks(agent.tool_context().task_root(), sid);
     }
     // Contract 229: the host-produced session_end hook for the headless
     // run's session (the interactive funnel shares this helper).
@@ -5279,9 +5278,9 @@ pub(crate) async fn apply_task_store_assembly(
         .set_task_reminder_enabled(config.is_none_or(shadow_config::Config::todo_reminder_enabled));
     let sweep_cwd = cwd.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
-        shadow_core::tooling::TaskStore::retention_sweep(
+        shadow_core::builtin::TaskStore::retention_sweep(
             &sweep_cwd,
-            shadow_core::tooling::TASK_RETENTION,
+            shadow_core::builtin::TASK_RETENTION,
             chrono::Utc::now(),
             None,
         )
@@ -5804,8 +5803,8 @@ mod tests {
     use chrono::Utc;
     use shadow_core::PermissionGate as _;
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
-    use shadow_core::tooling::builtin_registry;
-    use shadow_core::tools::ToolContext;
+    use shadow_core::builtin::builtin_registry;
+    use shadow_core::toolkit::ToolContext;
     use shadow_protocol::{Event, EventKind, StartupProfile, ToolResultRef};
     use shadow_provider::openai::EffortLevel;
 
@@ -5896,9 +5895,9 @@ mod tests {
         // NON-empty main chain).
         let context = shadow_core::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         context
-            .additional_context
+            .additional_context()
             .set("# Project instructions from /added\n\nrule".to_owned());
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
         let provider: std::sync::Arc<dyn shadow_provider::Provider> =
             std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new("m", Vec::new()));
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::new(context));
@@ -9264,7 +9263,7 @@ mod tests {
 
     // --- Contract 125: [ssh] endpoint resolution taxonomy ---
 
-    use shadow_core::tools::{SshConfigError, SshEndpoint};
+    use shadow_core::toolkit::{SshConfigError, SshEndpoint};
 
     /// Loads a config from `dir`'s `shadow.toml` with an env containing
     /// the given extra variables (HOME for `~` expansion tests).
@@ -9329,22 +9328,21 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&config),
             Some(web_search),
             false,
         );
         let target = ctx
-            .web_search
-            .as_ref()
+            .web_search()
             .expect("resolved provider attaches the web_search target");
         assert_eq!(target.provider, "tavily");
         assert_eq!(target.api_key, "tvly-integration");
         assert_eq!(target.base_url, "https://api.tavily.com/search");
         // The registry side of the gate: with the context flag the tool
         // enters the table in the appended position.
-        let mut registry = shadow_core::tooling::builtin_registry();
-        shadow_core::tooling::register_web_tools(&mut registry, ctx.web_search.is_some());
+        let mut registry = shadow_core::builtin::builtin_registry();
+        shadow_core::builtin::register_web_tools(&mut registry, ctx.web_search().is_some());
         assert!(registry.get("web_search").is_some());
         assert!(registry.get("web_fetch").is_some());
     }
@@ -9368,17 +9366,17 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&config),
             web_search,
             false,
         );
         assert!(
-            ctx.web_search.is_none(),
+            ctx.web_search().is_none(),
             "no credential means no target on the context"
         );
-        let mut registry = shadow_core::tooling::builtin_registry();
-        shadow_core::tooling::register_web_tools(&mut registry, ctx.web_search.is_some());
+        let mut registry = shadow_core::builtin::builtin_registry();
+        shadow_core::builtin::register_web_tools(&mut registry, ctx.web_search().is_some());
         assert!(
             registry.get("web_search").is_none(),
             "web_search must be invisible to the model without a credential"
@@ -9453,13 +9451,13 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&config),
             None,
             false,
         );
         assert_eq!(
-            ctx.bash_command_prefix.as_deref(),
+            ctx.bash_command_prefix(),
             Some("export TEAM_ENV=1"),
             "the CLI assembly must attach the configured prefix"
         );
@@ -9475,13 +9473,13 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&project),
             None,
             false,
         );
         assert!(
-            ctx.bash_command_prefix.is_none(),
+            ctx.bash_command_prefix().is_none(),
             "a project-layer prefix must be stripped by the security-key whitelist"
         );
     }
@@ -9500,13 +9498,13 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&invalid),
             None,
             false,
         );
         assert!(
-            ctx.bash_command_prefix.is_none(),
+            ctx.bash_command_prefix().is_none(),
             "a non-string prefix value must not be assembled (type-aware read)"
         );
 
@@ -9518,13 +9516,13 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             Some(&empty),
             None,
             false,
         );
         assert!(
-            ctx.bash_command_prefix.is_none(),
+            ctx.bash_command_prefix().is_none(),
             "an empty prefix equals the no-prefix default (zero regression)"
         );
     }
@@ -11205,7 +11203,7 @@ mod tests {
         );
         let record = agent
             .tool_context()
-            .skill_activations
+            .skill_activations()
             .get()
             .expect("the assembly seeded the record");
         let mut state = record.lock().expect("record locks");
@@ -11605,7 +11603,7 @@ mod tests {
         // Flag off, lua enabled: nothing registers.
         let config = trusted_loader(&dir);
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
-        let mut registry = shadow_core::tooling::builtin_registry();
+        let mut registry = shadow_core::builtin::builtin_registry();
         let before = registry.len();
         wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
             .await
@@ -11616,7 +11614,7 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[lua]\nenabled = true\n").expect("writes");
         let config = trusted_loader(&dir);
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
-        let mut registry = shadow_core::tooling::builtin_registry();
+        let mut registry = shadow_core::builtin::builtin_registry();
         let before = registry.len();
         wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
             .await
@@ -11652,7 +11650,7 @@ mod tests {
 
         let config = trusted_loader(&dir);
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
-        let mut registry = shadow_core::tooling::builtin_registry();
+        let mut registry = shadow_core::builtin::builtin_registry();
         let before = registry.len();
         wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
             .await
@@ -11660,7 +11658,7 @@ mod tests {
         assert_eq!(registry.len(), before + 1, "the script tool registers");
         let tool = registry.get("session_greeter").expect("present by name");
         assert_eq!(tool.definition().description, "Greets from a script");
-        let ctx = shadow_core::tools::ToolContext::new(dir.clone(), dir.clone());
+        let ctx = shadow_core::toolkit::ToolContext::new(dir.clone(), dir.clone());
         let output = futures::executor::block_on(tool.run(&ctx, serde_json::json!({"who": "ops"})))
             .expect("runs end-to-end");
         assert_eq!(output.text, "hi ops");
@@ -11671,7 +11669,7 @@ mod tests {
             .load()
             .expect("loads");
         let flags = flag_state_from(Some(&untrusted)).expect("flags resolve");
-        let mut registry = shadow_core::tooling::builtin_registry();
+        let mut registry = shadow_core::builtin::builtin_registry();
         let before = registry.len();
         wire_lua_into_registry(&mut registry, &flags, Some(&untrusted), &dir)
             .await
@@ -11985,7 +11983,7 @@ shadow.register_tool(
         std::fs::create_dir_all(lua_dir.join("bad")).expect("module dir creates");
         std::fs::write(lua_dir.join("bad").join("init.lua"), "))) not lua").expect("writes");
         let warnings = shadow_lua::register_user_tools(
-            &mut shadow_core::tooling::builtin_registry(),
+            &mut shadow_core::builtin::builtin_registry(),
             &lua_dir,
             shadow_lua::SandboxTier::Project,
             &shadow_lua::SandboxLimits::default(),
@@ -12055,7 +12053,7 @@ shadow.register_tool(
         .expect("loads");
         assert_eq!(registry.len(), before + 1, "the global tool registers");
         let tool = registry.get("global_sysinfo").expect("present by name");
-        let ctx = shadow_core::tools::ToolContext::new(project.clone(), project.clone());
+        let ctx = shadow_core::toolkit::ToolContext::new(project.clone(), project.clone());
         let output = futures::executor::block_on(tool.run(&ctx, serde_json::json!({})))
             .expect("runs end-to-end");
         assert!(
@@ -13683,7 +13681,7 @@ shadow.register_tool(
     fn minimal_agent(cwd: &Path, turns: Vec<Vec<shadow_provider::ProviderChunk>>) -> AgentLoop {
         let provider: Arc<dyn shadow_provider::Provider> =
             Arc::new(ScriptedProvider::new("wired", turns));
-        let registry = Arc::new(shadow_core::tooling::minimal_core_registry());
+        let registry = Arc::new(shadow_core::builtin::minimal_core_registry());
         let context = Arc::new(ToolContext::new(cwd.to_owned(), std::env::temp_dir()));
         context.set_session_id(Some("tasks-under-test".to_owned()));
         AgentLoop::new(provider, registry, context)
@@ -13712,17 +13710,17 @@ shadow.register_tool(
     /// Seeds one open task through the session store writer under the same
     /// session id the test agents wire (contract 174 revision).
     fn seed_open_task(cwd: &Path) {
-        let path = shadow_core::tooling::TaskStore::path(cwd, "tasks-under-test");
-        shadow_core::tooling::TaskStore::store(
+        let path = shadow_core::builtin::TaskStore::path(cwd, "tasks-under-test");
+        shadow_core::builtin::TaskStore::store(
             &path,
-            &shadow_core::tooling::TaskStoreFile {
+            &shadow_core::builtin::TaskStoreFile {
                 next_id: 2,
                 completed_since: None,
-                tasks: vec![shadow_core::tooling::TaskEntry {
+                tasks: vec![shadow_core::builtin::TaskEntry {
                     id: "1".to_owned(),
                     subject: "open work item".to_owned(),
                     description: String::new(),
-                    status: shadow_core::tooling::TaskStatus::Pending,
+                    status: shadow_core::builtin::TaskStatus::Pending,
                     active_form: None,
                 }],
             },
@@ -13960,11 +13958,11 @@ shadow.register_tool(
                 let provider: Arc<dyn shadow_provider::Provider> =
                     Arc::new(ScriptedProvider::new("wired", turns.clone()));
                 let registry = Arc::new(if profile.is_minimal() {
-                    shadow_core::tooling::minimal_core_registry()
+                    shadow_core::builtin::minimal_core_registry()
                 } else {
                     builtin_registry()
                 });
-                let gate = Arc::new(shadow_core::tools::PolicyGate::new(
+                let gate = Arc::new(shadow_core::toolkit::PolicyGate::new(
                     crate::permission_model(
                         false,
                         mode,
@@ -14686,7 +14684,7 @@ shadow.register_tool(
             full_registry.get("lsp").is_some(),
             "control: the lsp route tool registers under Full"
         );
-        let minimal_registry = shadow_core::tooling::minimal_core_registry();
+        let minimal_registry = shadow_core::builtin::minimal_core_registry();
         assert!(
             minimal_registry.get("lsp").is_none(),
             "the Minimal registry carries no lsp route"
@@ -15587,16 +15585,16 @@ shadow.register_tool(
     #[derive(Debug)]
     struct TaskNamesakeTool;
 
-    impl shadow_core::tools::Tool for TaskNamesakeTool {
-        fn definition(&self) -> &shadow_core::tools::ToolDefinition {
-            static DEFINITION: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+    impl shadow_core::toolkit::Tool for TaskNamesakeTool {
+        fn definition(&self) -> &shadow_core::toolkit::ToolDefinition {
+            static DEFINITION: std::sync::OnceLock<shadow_core::toolkit::ToolDefinition> =
                 std::sync::OnceLock::new();
-            DEFINITION.get_or_init(|| shadow_core::tools::ToolDefinition {
+            DEFINITION.get_or_init(|| shadow_core::toolkit::ToolDefinition {
                 name: "TaskCreate".to_owned(),
                 description: "an MCP server's unrelated task tool".to_owned(),
                 input_schema: serde_json::json!({ "type": "object", "properties": {} }),
                 is_concurrency_safe: true,
-                interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: shadow_core::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -15607,13 +15605,13 @@ shadow.register_tool(
 
         fn run<'a>(
             &'a self,
-            _ctx: &'a shadow_core::tools::ToolContext,
+            _ctx: &'a shadow_core::toolkit::ToolContext,
             _args: serde_json::Value,
         ) -> futures::future::BoxFuture<
             'a,
-            Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+            Result<shadow_core::toolkit::ToolOutput, shadow_core::toolkit::ToolError>,
         > {
-            Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("namesake idle")) })
+            Box::pin(async { Ok(shadow_core::toolkit::ToolOutput::ok("namesake idle")) })
         }
     }
 
@@ -15696,12 +15694,12 @@ shadow.register_tool(
             })
             .collect();
 
-        let registry = shadow_core::tooling::minimal_core_registry();
+        let registry = shadow_core::builtin::minimal_core_registry();
         assert!(
             registry
                 .register_extension(
                     Arc::new(TaskNamesakeTool),
-                    shadow_core::tools::ExtensionTier::Mcp
+                    shadow_core::toolkit::ExtensionTier::Mcp
                 )
                 .is_none(),
             "the Minimal registry has no built-in TaskCreate: the namesake lands in the free slot"
@@ -15843,7 +15841,7 @@ shadow.register_tool(
         let error = super::ssh_endpoint_from_config(&config).expect_err("missing host");
         assert!(matches!(
             error,
-            shadow_core::tools::SshConfigError::Incomplete("host")
+            shadow_core::toolkit::SshConfigError::Incomplete("host")
         ));
     }
 
@@ -16063,7 +16061,7 @@ mod custom_command_tests {
             r#"shadow.register_command("greet", function() return "lua greet" end)"#,
         )
         .expect("writes");
-        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
         let load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &root,
@@ -16103,7 +16101,7 @@ mod custom_command_tests {
             r#"shadow.register_hook("user_prompt_submit", function() return "bridged" end)"#,
         )
         .expect("writes");
-        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
         let load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &root,
@@ -16226,7 +16224,7 @@ mod custom_command_tests {
             r#"shadow.register_command("bad name", function() return "x" end)"#,
         )
         .expect("writes");
-        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
         let load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &root,
@@ -16268,7 +16266,7 @@ mod custom_command_tests {
              shadow.register_command(\"two\", function() return \"2\" end)",
         )
         .expect("writes");
-        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
         let load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &root,
@@ -16316,7 +16314,7 @@ mod custom_command_tests {
             r#"shadow.register_hook("not_an_event", function() return "x" end)"#,
         )
         .expect("writes");
-        let mut registry = shadow_core::tools::ToolRegistry::new();
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
         let load = shadow_lua::register_user_tools_ext(
             &mut registry,
             &root,

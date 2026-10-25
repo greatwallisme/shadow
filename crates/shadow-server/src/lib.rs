@@ -67,16 +67,16 @@ pub struct ServeState {
     /// The parked-question gate (contract 189): the session's ToolContext
     /// carries this same gate, so a `question_answer` frame resolves the
     /// exact park the running turn waits on.
-    pub questions: std::sync::Arc<shadow_core::tools::ParkQuestionGate>,
+    pub questions: std::sync::Arc<shadow_core::toolkit::ParkQuestionGate>,
     /// The parked-approval gate (contract 231): the session's ToolContext
     /// carries this same gate (the assembly installs it in ask mode), so an
     /// `approval` frame resolves the exact ask the running turn parks on.
-    pub approvals: std::sync::Arc<shadow_core::tools::ParkApprovalGate>,
+    pub approvals: std::sync::Arc<shadow_core::toolkit::ParkApprovalGate>,
     /// The mid-turn steer queue (contract 231): an in-turn text submission
     /// lands here and the loop's queued-prompt source drains it at the next
     /// provider-request boundary — the assembly bakes this SAME handle into
     /// the context slot, so the push is visible to the running turn.
-    pub steer: shadow_core::tools::QueuedPrompts,
+    pub steer: shadow_core::toolkit::QueuedPrompts,
     /// Live WS connection count (contract 231): when the LAST connection
     /// leaves, the disconnect-cancels face fires (unless the process is
     /// shutting down — the D-2=a drain arm owns that path).
@@ -1019,11 +1019,11 @@ fn cancel_turn_and_release_asks(state: &ServeState) {
 /// The operator's approval decision mapping (contract 231), single-sourced
 /// for both read loops (F-12): `true` lets the parked call proceed, `false`
 /// walks the existing `PermissionDenied` face.
-fn approval_decision(allow: bool) -> shadow_core::tools::Approval {
+fn approval_decision(allow: bool) -> shadow_core::toolkit::Approval {
     if allow {
-        shadow_core::tools::Approval::Allow
+        shadow_core::toolkit::Approval::Allow
     } else {
-        shadow_core::tools::Approval::Deny
+        shadow_core::toolkit::Approval::Deny
     }
 }
 

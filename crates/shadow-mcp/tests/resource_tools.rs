@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::ResultLimits;
-use shadow_core::tools::{Tool, ToolContext, ToolError, ToolOrchestrator};
+use shadow_core::builtin::builtin_registry;
+use shadow_core::toolkit::ResultLimits;
+use shadow_core::toolkit::{Tool, ToolContext, ToolError, ToolOrchestrator};
 use shadow_mcp::{McpClient, McpResourceTool, McpResourcesHub, McpServerConfig};
 use tokio::sync::Mutex;
 
@@ -166,7 +166,7 @@ async fn test_resource_content_sanitized() {
     let outcomes = orchestrator
         .execute(
             Arc::new(context()),
-            vec![shadow_core::tools::ToolCallRequest {
+            vec![shadow_core::toolkit::ToolCallRequest {
                 call_id: "c1".to_owned(),
                 tool_name: "ReadMcpResourceTool".to_owned(),
                 arguments: json!({ "server": "alpha", "uri": "file:///mock/dirty.txt" }),

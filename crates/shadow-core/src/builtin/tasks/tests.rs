@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chrono::{Duration as ChronoDuration, Utc};
 
 use super::{TaskEntry, TaskStatus, TaskStore, TaskStoreFile, render_task_row};
-use crate::tools::{Tool, ToolContext};
+use crate::toolkit::{Tool, ToolContext};
 
 /// A fresh guarded cwd plus a session-wired tool context — the session id
 /// is set so the tools address the session companion store.
@@ -27,7 +27,7 @@ fn task_sandbox(session_id: &str) -> (ToolContext, PathBuf, crate::agent::testut
 /// the 006 contract's face; `TaskUpdate` answers through the same table
 /// the permission and registry guards exercise).
 fn registry_tool(name: &str) -> Arc<dyn Tool> {
-    crate::tooling::builtin_registry()
+    crate::builtin::builtin_registry()
         .get(name)
         .expect("registered")
 }
@@ -167,7 +167,7 @@ async fn test_task_create_subject_not_policy_gated() {
         ..Default::default()
     };
     let ctx = ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(Arc::new(
-        crate::tools::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
+        crate::toolkit::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
             shadow_execpolicy::ApprovalPolicy::Ask,
             rules,
         )),
@@ -1017,7 +1017,7 @@ async fn test_task_create_rides_approval_orchestration() {
     // an empty rule file lets the call through (no approval stall, no
     // PermissionRequired), and the store lands.
     let (dir, guard) = temp_dir();
-    let gate = Arc::new(crate::tools::PolicyGate::new(
+    let gate = Arc::new(crate::toolkit::PolicyGate::new(
         shadow_execpolicy::PermissionModel::new(
             shadow_execpolicy::ApprovalPolicy::Ask,
             shadow_execpolicy::rules::RuleFile::default(),

@@ -50,7 +50,7 @@ use tokio::sync::Mutex;
 
 use crate::agent::{AgentLoop, DebugTraceTx};
 use crate::subagent::ChildBoundary;
-use crate::tools::{
+use crate::toolkit::{
     PermissionGate, SandboxGate, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
     ToolRegistry,
 };
@@ -1646,9 +1646,9 @@ async fn dream_pass(
     let provider = Arc::clone(&inputs.provider);
     let registry = Arc::clone(&inputs.registry);
     let mut base = ToolContext::new(inputs.facts.cwd.clone(), inputs.facts.spill_dir.clone());
-    base.timeout = inputs.facts.timeout;
-    base.sandbox = child_sandbox_for(&inputs.facts);
-    base.accepts_images = inputs.facts.accepts_images;
+    base.set_timeout(inputs.facts.timeout);
+    base.set_sandbox(child_sandbox_for(&inputs.facts));
+    base.set_accepts_images(inputs.facts.accepts_images);
     let max_turns = inputs.max_turns;
     // The transcript directory: the session store directory (.shadow/) —
     // the grep target the dream prompt names (narrow grep, never a whole
@@ -1673,7 +1673,7 @@ async fn dream_pass(
     let messages = fork.map(|fork| fork.messages).unwrap_or_default();
     let gate = Arc::new(ExtractionGate::new(&store));
     let child_registry = restricted_child_registry(&registry);
-    base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
+    base.set_permission(Some(Arc::clone(&gate) as Arc<dyn PermissionGate>));
     // The SINGLE child-loop construction path (shadow-148): the 2026-09-26
     // context-face review consolidated this assembly off the hand-rolled
     // copy.
@@ -2212,13 +2212,13 @@ impl MemoryRecaller {
         let tool_context = agent.tool_context();
         Self {
             facts: ExtractionFacts {
-                cwd: tool_context.cwd.get(),
-                spill_dir: tool_context.spill_dir.clone(),
-                timeout: tool_context.timeout,
+                cwd: tool_context.cwd().get(),
+                spill_dir: tool_context.spill_dir().clone(),
+                timeout: tool_context.timeout(),
                 boundary,
-                sandbox: tool_context.sandbox.clone(),
+                sandbox: tool_context.sandbox().cloned(),
                 store_dir: store.dir().to_path_buf(),
-                accepts_images: tool_context.accepts_images,
+                accepts_images: tool_context.accepts_images(),
                 instructions_context,
             },
             store,
@@ -2374,9 +2374,9 @@ impl MemoryRecaller {
         let provider = Arc::clone(&self.provider);
         let registry = Arc::clone(&self.registry);
         let mut context = ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
-        context.timeout = self.facts.timeout;
-        context.sandbox = self.child_sandbox();
-        context.accepts_images = self.facts.accepts_images;
+        context.set_timeout(self.facts.timeout);
+        context.set_sandbox(self.child_sandbox());
+        context.set_accepts_images(self.facts.accepts_images);
         let facts = self.facts.clone();
         let max_turns = self.settings.extract_max_turns;
         let denials = Arc::clone(&self.denials);
@@ -2709,9 +2709,9 @@ impl MemoryRecaller {
             let registry = Arc::clone(&self.registry);
             let mut context =
                 ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
-            context.timeout = self.facts.timeout;
-            context.sandbox = self.child_sandbox();
-            context.accepts_images = self.facts.accepts_images;
+            context.set_timeout(self.facts.timeout);
+            context.set_sandbox(self.child_sandbox());
+            context.set_accepts_images(self.facts.accepts_images);
             let facts = self.facts.clone();
             let max_turns = self.settings.extract_max_turns;
             let outcome = tokio::time::timeout_at(
@@ -3154,8 +3154,8 @@ async fn run_recall_selector(
         ..
     } = facts;
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.timeout = timeout;
-    context.sandbox = sandbox;
+    context.set_timeout(timeout);
+    context.set_sandbox(sandbox);
     let manifest = manifest_of(&topics);
     if manifest.is_empty() {
         return RecallSelection::default();
@@ -3317,7 +3317,7 @@ impl SandboxGate for StoreExemptSandbox {
         command: &str,
         cwd: &Path,
         timeout: std::time::Duration,
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         self.exec_with_mounts(command, cwd, timeout, &[], &[])
     }
 
@@ -3328,7 +3328,7 @@ impl SandboxGate for StoreExemptSandbox {
         timeout: std::time::Duration,
         extra_writable: &[PathBuf],
         extra_readonly: &[PathBuf],
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         // The exemption is a mount declaration, never a dropped check: the
         // store and transcript directories ride EVERY execution, and a
         // caller's own declared mounts are forwarded concatenated — the
@@ -3428,7 +3428,7 @@ async fn run_extraction(
         .collect();
     let gate = Arc::new(ExtractionGate::new(store));
     let child_registry = restricted_child_registry(&registry);
-    base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
+    base.set_permission(Some(Arc::clone(&gate) as Arc<dyn PermissionGate>));
     let context = base;
     let prompt = extraction_prompt(fork.messages.len(), store, &facts.instructions_context);
     // The SINGLE child-loop construction path (shadow-148): the 2026-09-26

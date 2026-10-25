@@ -13,8 +13,8 @@ use super::{
     ChildBoundary, DEFAULT_MAX_DEPTH, DEFAULT_SUBAGENT_CONCURRENCY, RestrictedGate,
     SubagentRuntime, SubagentSpec, TaskRunner,
 };
-use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
-use crate::tools::{
+use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
+use crate::toolkit::{
     PermissionGate, SubagentRunner, Tool, ToolCallRequest, ToolContext, ToolError, ToolRegistry,
 };
 
@@ -119,8 +119,8 @@ fn stub_child_registry() -> Arc<ToolRegistry> {
 /// source for every fixture that assembles a task-carrying registry
 /// (review fix F-12: the five-line block was hand-copied per fixture, so a
 /// registration-channel change had to be edited in each copy).
-fn builtin_task_tool() -> Arc<dyn crate::tools::Tool> {
-    crate::tooling::builtin_registry()
+fn builtin_task_tool() -> Arc<dyn crate::toolkit::Tool> {
+    crate::builtin::builtin_registry()
         .get(crate::subagent::TASK_TOOL_NAME)
         .expect("task is built in")
 }
@@ -170,7 +170,7 @@ fn test_subagent_restricted_excludes_askuserquestion() {
     // and the spec's allowlist is empty (allow-everything): a subagent has
     // no operator to ask.
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let runtime = SubagentRuntime::new(provider, registry, temp_context());
     let child = runtime.child_registry_at_depth(&SubagentSpec::new("general-purpose"), 1);
     assert!(
@@ -196,7 +196,7 @@ fn test_child_registry_carries_extension_tier() {
     registry.register(Arc::new(StaticTool::with_output("read", "ok")));
     registry.register_extension(
         Arc::new(StaticTool::with_output("TaskCreate", "namesake")),
-        crate::tools::ExtensionTier::LuaGlobal,
+        crate::toolkit::ExtensionTier::LuaGlobal,
     );
     let runtime = SubagentRuntime::new(provider, Arc::new(registry), temp_context());
     let child = runtime.child_registry_at_depth(&SubagentSpec::new("general-purpose"), 1);
@@ -231,7 +231,7 @@ fn test_subagent_context_carries_ssh() {
     // the same discipline as the sandbox boundary (contract 124 R7): a
     // subagent's ssh tool reaches the configured host and reuses the
     // parent's cached session instead of reporting "no [ssh] section".
-    let endpoint = crate::tools::SshEndpoint {
+    let endpoint = crate::toolkit::SshEndpoint {
         host: "prod".to_owned(),
         user: "deploy".to_owned(),
         port: 22,
@@ -252,9 +252,9 @@ fn test_subagent_context_carries_ssh() {
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
-        child.ssh,
-        Some(crate::tools::SshTarget::Configured(
-            crate::tools::SshEndpoint {
+        child.ssh().cloned(),
+        Some(crate::toolkit::SshTarget::Configured(
+            crate::toolkit::SshEndpoint {
                 host: "prod".to_owned(),
                 user: "deploy".to_owned(),
                 port: 22,
@@ -266,7 +266,7 @@ fn test_subagent_context_carries_ssh() {
         "the child context carries the parent's ssh endpoint"
     );
     assert!(
-        child.ssh_session.is_some(),
+        child.ssh_session().is_some(),
         "the child context carries the parent's session slot"
     );
 }
@@ -290,7 +290,7 @@ fn test_subagent_context_carries_bash_command_prefix() {
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
-        child.bash_command_prefix.as_deref(),
+        child.bash_command_prefix(),
         Some("export TEAM_ENV=1"),
         "the child context carries the parent's bash command prefix"
     );
@@ -316,7 +316,7 @@ fn test_subagent_snapshot_isolation() {
     std::fs::create_dir_all(&dir).expect("dir creates");
     let file = dir.join("f.txt");
     std::fs::write(&file, "v1\n").expect("writes");
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     tracker.record_read(&file, "v1\n", None, None);
     let parent =
         ToolContext::new(dir.clone(), std::env::temp_dir()).with_read_state(Arc::clone(&tracker));
@@ -324,7 +324,7 @@ fn test_subagent_snapshot_isolation() {
     let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
-    let child_tracker = child.read_state.as_ref().expect("the child inherits");
+    let child_tracker = child.read_state().expect("the child inherits");
     // The child observes the parent's entry: its write passes.
     child_tracker.check_write(&file).expect("child inherits");
     // The child's bookkeeping stays local: the parent entry is untouched.
@@ -357,8 +357,8 @@ fn test_lsp_diagnostics_absent_in_subagent_turns() {
     // MAIN-LOOP-ONLY face — the child context builder deliberately skips
     // the field, so a subagent turn's boundary arm reads `None` and never
     // injects. The gate is structural, not a runtime check.
-    let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
-    let source: Arc<dyn crate::tools::LspDiagnosticsSource> = Arc::new(EdgeProbeSource);
+    let hook: Arc<dyn crate::toolkit::LspEditHook> = Arc::new(EdgeProbeHook);
+    let source: Arc<dyn crate::toolkit::LspDiagnosticsSource> = Arc::new(EdgeProbeSource);
     let parent = ToolContext::new(
         std::env::temp_dir().join("shadow-subagent-lsp"),
         std::env::temp_dir(),
@@ -370,11 +370,11 @@ fn test_lsp_diagnostics_absent_in_subagent_turns() {
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.lsp_diagnostics.is_none(),
+        child.lsp_diagnostics().is_none(),
         "the child context never carries the diagnostics source"
     );
     assert!(
-        child.lsp_edit.is_some(),
+        child.lsp_edit().is_some(),
         "the edit-sync hook still inherits (the same session capability as file_history)"
     );
 }
@@ -404,7 +404,7 @@ fn test_queued_prompt_source_absent_in_subagent_contexts() {
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.queued_prompt_source.get().is_none(),
+        child.queued_prompt_source().get().is_none(),
         "the child context never carries the injection source"
     );
     assert!(
@@ -421,8 +421,8 @@ fn test_subagent_does_not_inherit_activation() {
     // record nor writes to it (its tool surface is the SubagentSpec's,
     // 018). With the field structurally absent, nothing of the parent's
     // skills face reaches the child.
-    let record: crate::tools::SharedSkillActivations = Arc::new(std::sync::Mutex::new(
-        crate::tools::SkillActivationState::new(vec![crate::tools::SkillActivationEntry {
+    let record: crate::toolkit::SharedSkillActivations = Arc::new(std::sync::Mutex::new(
+        crate::toolkit::SkillActivationState::new(vec![crate::toolkit::SkillActivationEntry {
             name: "refactor".to_owned(),
             source_path: std::env::temp_dir().join("never").join("SKILL.md"),
             allowed_tools: vec!["read".to_owned()],
@@ -452,7 +452,7 @@ fn test_subagent_does_not_inherit_activation() {
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.skill_activations.get().is_none(),
+        child.skill_activations().get().is_none(),
         "the child context never carries the skill activation record"
     );
 }
@@ -483,7 +483,7 @@ fn test_lsp_tool_absent_in_subagent_registry() {
 #[derive(Debug)]
 struct EdgeProbeHook;
 
-impl crate::tools::LspEditHook for EdgeProbeHook {
+impl crate::toolkit::LspEditHook for EdgeProbeHook {
     fn file_edited<'a>(&'a self, _path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -494,14 +494,14 @@ impl crate::tools::LspEditHook for EdgeProbeHook {
 #[derive(Debug)]
 struct EdgeProbeGate;
 
-impl crate::tools::ApprovalGate for EdgeProbeGate {
+impl crate::toolkit::ApprovalGate for EdgeProbeGate {
     fn approve<'a>(
         &'a self,
         _permission_kind: &'a str,
         _tool: &'a str,
         _text: &'a str,
-    ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
-        Box::pin(std::future::ready(crate::tools::Approval::Allow))
+    ) -> futures::future::BoxFuture<'a, crate::toolkit::Approval> {
+        Box::pin(std::future::ready(crate::toolkit::Approval::Allow))
     }
 }
 
@@ -509,8 +509,8 @@ impl crate::tools::ApprovalGate for EdgeProbeGate {
 #[derive(Debug, Default)]
 struct EdgeProbeSource;
 
-impl crate::tools::LspDiagnosticsSource for EdgeProbeSource {
-    fn drain_diagnostics_block(&self) -> Option<crate::tools::LspDiagnosticsInjection> {
+impl crate::toolkit::LspDiagnosticsSource for EdgeProbeSource {
+    fn drain_diagnostics_block(&self) -> Option<crate::toolkit::LspDiagnosticsInjection> {
         None
     }
 
@@ -1105,7 +1105,7 @@ async fn test_agent_body_renders_identity_variables() {
         spec_with_identity("p=${SHADOW_PROJECT_DIR} s=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT}");
     let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
     assert!(
-        prefix.contains(runtime.context.cwd.get().to_string_lossy().as_ref()),
+        prefix.contains(runtime.context.cwd().get().to_string_lossy().as_ref()),
         "{prefix}"
     );
     // The temp context carries no session id / effort: those forms ride
@@ -1788,14 +1788,14 @@ async fn test_task_runner_background_completes_through_the_queue() {
         .expect("the detached spawn is accepted");
     assert!(!handle.subagent_id.is_empty(), "a handle is returned");
     assert!(
-        crate::tools::SubagentRunner::take_completions(&runner).is_empty(),
+        crate::toolkit::SubagentRunner::take_completions(&runner).is_empty(),
         "the completion is not available before the child finishes"
     );
     // The child's first provider round is immediate; wait for the wake.
     tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
         .await
         .expect("the host is woken when the child finishes");
-    let completions = crate::tools::SubagentRunner::take_completions(&runner);
+    let completions = crate::toolkit::SubagentRunner::take_completions(&runner);
     assert_eq!(completions.len(), 1, "one completion: {completions:?}");
     assert_eq!(
         completions[0].outcome.as_deref(),
@@ -1845,9 +1845,11 @@ async fn test_deliver_delegation_completions_injects_tail() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
     let notify = Arc::new(tokio::sync::Notify::new());
     let runner = Arc::new(TaskRunner::new(runtime).with_completion_notify(Arc::clone(&notify)));
-    let registry = Arc::new(crate::tooling::builtin_registry());
-    let mut context = crate::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    context.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
+    let registry = Arc::new(crate::builtin::builtin_registry());
+    let mut context = crate::toolkit::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    context.set_subagent(Some(
+        Arc::clone(&runner) as Arc<dyn crate::toolkit::SubagentRunner>
+    ));
     let context = Arc::new(context);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let mut agent = crate::agent::AgentLoop::new(provider, registry, context);
@@ -1903,7 +1905,7 @@ fn test_delegation_delivery_failure_lines_name_the_loss() {
     // single-sourced line names it, so every host face reports one wording.
     let delivery = super::DelegationDelivery {
         delivered: 1,
-        failed: vec![crate::tools::DelegationCompletion {
+        failed: vec![crate::toolkit::DelegationCompletion {
             subagent_id: "child-9".to_owned(),
             agent_name: "general-purpose".to_owned(),
             parent_call_id: Some("call-9".to_owned()),
@@ -1942,7 +1944,7 @@ async fn test_depth_wrapper_refuses_detached_spawn() {
         "a depth wrapper must not detach"
     );
     assert_eq!(
-        crate::tools::SubagentRunner::pending_background(&wrapper),
+        crate::toolkit::SubagentRunner::pending_background(&wrapper),
         0,
         "a refused detach leaves no pending child"
     );
@@ -2017,7 +2019,7 @@ async fn test_subagent_edits_are_tracked() {
     };
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.file_history.is_some(),
+        child.file_history().is_some(),
         "the child context carries the engine"
     );
 
@@ -2025,7 +2027,7 @@ async fn test_subagent_edits_are_tracked() {
     // content lands as a blob and the path enters tracking.
     let target = dir.join("child_write.txt");
     std::fs::write(&target, "pre-edit body").expect("seed");
-    let write = crate::tooling::builtin_registry()
+    let write = crate::builtin::builtin_registry()
         .get("write")
         .expect("write registered");
     write
@@ -2213,7 +2215,7 @@ fn test_default_subagent_spec_wired() {
 /// A minimal static tool for registry filtering tests.
 #[derive(Debug)]
 struct StaticTool {
-    def: crate::tools::ToolDefinition,
+    def: crate::toolkit::ToolDefinition,
     output: String,
 }
 
@@ -2226,12 +2228,12 @@ impl StaticTool {
     /// tool-only child's result must reach the parent context).
     fn with_output(name: &str, output: &str) -> Self {
         Self {
-            def: crate::tools::ToolDefinition {
+            def: crate::toolkit::ToolDefinition {
                 name: name.to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: true,
-                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -2252,7 +2254,7 @@ impl StaticTool {
 }
 
 impl Tool for StaticTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
         &self.def
     }
 
@@ -2260,9 +2262,9 @@ impl Tool for StaticTool {
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
         let output = self.output.clone();
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok(output)) })
+        Box::pin(async move { Ok(crate::toolkit::ToolOutput::ok(output)) })
     }
 }
 
@@ -2273,14 +2275,15 @@ impl Tool for StaticTool {
 struct EndlessTool;
 
 impl Tool for EndlessTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "static".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: true,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -2293,8 +2296,8 @@ impl Tool for EndlessTool {
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("still working")) })
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(crate::toolkit::ToolOutput::ok("still working")) })
     }
 }
 
@@ -2304,14 +2307,15 @@ impl Tool for EndlessTool {
 struct DeliveringTool;
 
 impl Tool for DeliveringTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "static".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: true,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -2328,8 +2332,8 @@ impl Tool for DeliveringTool {
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("delivered")) })
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(crate::toolkit::ToolOutput::ok("delivered")) })
     }
 }
 
@@ -2469,7 +2473,7 @@ fn test_wire_runtime_shares_resolved_window() {
     // assembly override applied afterwards resizes manager AND driver
     // together.
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
     let (agent, _wired) =
         super::wire_runtime_capabilities(Arc::clone(&provider), registry, &context);
@@ -2504,7 +2508,7 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
     // derived child through the wired context's runner slot — the previous
     // shape called `cli_runtime_tuned` with a full-field base, so reverting
     // the S-1 full-copy fix could not turn this test red.)
-    let endpoint = crate::tools::SshEndpoint {
+    let endpoint = crate::toolkit::SshEndpoint {
         host: "prod".to_owned(),
         user: "deploy".to_owned(),
         port: 22,
@@ -2512,14 +2516,14 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
         keepalive_interval: None,
         password: None,
     };
-    let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
+    let hook: Arc<dyn crate::toolkit::LspEditHook> = Arc::new(EdgeProbeHook);
     let parent = ToolContext::new(
         std::env::temp_dir().join("shadow-wire-assembly-inherit"),
         std::env::temp_dir(),
     )
     .with_ssh(endpoint)
     .with_bash_command_prefix("export TEAM_ENV=1".to_owned())
-    .with_web_search(crate::tools::WebSearchTarget {
+    .with_web_search(crate::toolkit::WebSearchTarget {
         provider: "tavily".to_owned(),
         api_key: "k".to_owned(),
         base_url: "https://api.tavily.com/search".to_owned(),
@@ -2541,45 +2545,44 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
         collapse: shadow_config::CollapseSettings::default(),
     });
     let runner = wired
-        .subagent
-        .as_ref()
+        .subagent()
         .expect("the production assembly installs the subagent runner");
     let spec = SubagentSpec::new("general-purpose");
     let child = runner
         .inherited_child_context(&spec, 1)
         .expect("the task runner derives child contexts");
     assert!(
-        child.ssh.is_some() && child.ssh_session.is_some(),
+        child.ssh().is_some() && child.ssh_session().is_some(),
         "the assembled child carries the ssh endpoint AND session slot"
     );
     assert!(
-        child.web_search.is_some(),
+        child.web_search().is_some(),
         "the assembled child carries the resolved web-search target"
     );
     assert_eq!(
-        child.bash_command_prefix.as_deref(),
+        child.bash_command_prefix(),
         Some("export TEAM_ENV=1"),
         "the assembled child carries the operator bash prefix"
     );
     assert!(
-        child.file_history.is_some(),
+        child.file_history().is_some(),
         "the assembled child edits land on the checkpoint engine (193)"
     );
     assert!(
-        child.lsp_edit.is_some(),
+        child.lsp_edit().is_some(),
         "the assembled child syncs edits to the LSP server (204)"
     );
     assert!(
-        child.approval.is_some(),
+        child.approval().is_some(),
         "the assembled child shares the operator approval gate (169)"
     );
     // The deliberate non-inheritance faces stay structural absences.
     assert!(
-        child.lsp_diagnostics.is_none(),
+        child.lsp_diagnostics().is_none(),
         "the turn-boundary diagnostics face stays main-loop-only (204)"
     );
     assert!(
-        child.skill_activations.get().is_none(),
+        child.skill_activations().get().is_none(),
         "the skill activation record stays structurally absent (234)"
     );
 }
@@ -3278,15 +3281,15 @@ fn test_depth_one_filters_task() {
     #[derive(Debug)]
     struct TaskStub;
     impl Tool for TaskStub {
-        fn definition(&self) -> &crate::tools::ToolDefinition {
-            static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> =
+        fn definition(&self) -> &crate::toolkit::ToolDefinition {
+            static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
                 std::sync::OnceLock::new();
-            DEF.get_or_init(|| crate::tools::ToolDefinition {
+            DEF.get_or_init(|| crate::toolkit::ToolDefinition {
                 name: "task".to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
-                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -3296,9 +3299,9 @@ fn test_depth_one_filters_task() {
         }
         fn run<'a>(
             &'a self,
-            _ctx: &'a crate::tools::ToolContext,
+            _ctx: &'a crate::toolkit::ToolContext,
             _args: serde_json::Value,
-        ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+        ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
             Box::pin(async { unreachable!("the depth guard never runs the tool") })
         }
     }
@@ -3890,15 +3893,16 @@ async fn test_session_log_summary_only() {
 
 #[derive(Debug)]
 struct PanickingTool;
-impl crate::tools::Tool for PanickingTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for PanickingTool {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "panic_tool".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: true,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -3910,7 +3914,7 @@ impl crate::tools::Tool for PanickingTool {
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
         Box::pin(async move { panic!("SIX-BOOM the child tool exploded") })
     }
 }
@@ -4114,7 +4118,7 @@ impl Provider for PromptPacedProvider {
 struct ParkedRunner {
     release: Arc<tokio::sync::Notify>,
 }
-impl crate::tools::SubagentRunner for ParkedRunner {
+impl crate::toolkit::SubagentRunner for ParkedRunner {
     fn run(
         &self,
         _parent_call_id: Option<&str>,
@@ -4133,14 +4137,15 @@ struct ProbeTool {
     started: Arc<tokio::sync::Notify>,
 }
 impl Tool for ProbeTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "probe".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: true,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -4152,11 +4157,11 @@ impl Tool for ProbeTool {
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, ToolError>> {
         let started = Arc::clone(&self.started);
         Box::pin(async move {
             started.notify_waiters();
-            Ok(crate::tools::ToolOutput::ok(
+            Ok(crate::toolkit::ToolOutput::ok(
                 "probe ran while task parked".to_owned(),
             ))
         })
@@ -4264,7 +4269,7 @@ async fn test_origin_attribution_parallel_interleave() {
             }],
         ],
     );
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let base_context = temp_context();
     let (chatty_provider, overlapped) = chatty();
     let mut loop_ = fanout_loop(
@@ -4467,8 +4472,7 @@ async fn test_depth_two_allows_grandchild() {
     let spec = SubagentSpec::new("worker");
     let child_context = runtime.child_context_for(&spec, 1);
     let grandchild_runner = child_context
-        .subagent
-        .as_ref()
+        .subagent()
         .expect("a depth-1 child gets a live runner under the default ceiling");
     // Driving the grandchild runner resolves a real spawn whose records
     // attribute to depth 2 under the same agent table.
@@ -4552,7 +4556,7 @@ async fn test_relay_preserves_grandchild_origin() {
             Arc::new(NestedScriptProvider {
                 calls: AtomicUsize::new(0),
             }),
-            Arc::new(crate::tooling::builtin_registry()),
+            Arc::new(crate::builtin::builtin_registry()),
             temp_context(),
         )
         .with_specs(vec![worker])
@@ -4668,7 +4672,7 @@ async fn test_relay_quiet_window_does_not_resend_tail_record() {
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(MidStreamPauseProvider),
-            Arc::new(crate::tooling::builtin_registry()),
+            Arc::new(crate::builtin::builtin_registry()),
             temp_context(),
         )
         .with_specs(vec![SubagentSpec::new("worker")]),
@@ -4729,7 +4733,7 @@ fn test_depth_three_filtered() {
     assert!(registry.get(super::TASK_TOOL_NAME).is_none());
     let context = runtime.child_context_for(&spec, 2);
     assert!(
-        context.subagent.is_none(),
+        context.subagent().is_none(),
         "past the ceiling the child context carries no runner either"
     );
 }
@@ -5311,7 +5315,7 @@ fn test_depth_ceiling_two_registry_lacks_task_at_two() {
     let depth_two = runtime.child_registry_at_depth(&spec, 2);
     assert!(depth_two.get(super::TASK_TOOL_NAME).is_none());
     let context = runtime.child_context_for(&spec, 2);
-    assert!(context.subagent.is_none());
+    assert!(context.subagent().is_none());
 }
 
 #[tokio::test]
@@ -5337,8 +5341,7 @@ async fn test_max_depth_three_composes_runner_at_depth_two() {
     let spec = SubagentSpec::new("worker");
     let context = runtime.child_context_for(&spec, 2);
     let runner = context
-        .subagent
-        .as_ref()
+        .subagent()
         .expect("depth 3 <= ceiling 3 keeps a live runner");
     let result = runner
         .run(None, "third-generation work")
@@ -5369,8 +5372,7 @@ async fn test_grandchild_records_survive_parent_drain_without_rewind() {
     let child_context = runtime.child_context_for(&spec, 1);
     let child_runner = std::sync::Arc::clone(
         child_context
-            .subagent
-            .as_ref()
+            .subagent()
             .expect("depth-1 child keeps a live runner"),
     );
     let result = child_runner
@@ -6785,7 +6787,7 @@ async fn test_backfill_follows_original_order() {
         bodies: std::sync::Mutex::new(Vec::new()),
     };
     let parent = Arc::new(parent);
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let base_context = temp_context();
     let mut loop_ = fanout_loop(
         Arc::clone(&(Arc::clone(&parent) as Arc<dyn Provider>)),
@@ -7082,7 +7084,7 @@ fn fanout_loop(
         .with_specs(vec![SubagentSpec::new("worker")]),
     );
     let mut context = (**base_context).clone();
-    context.subagent = Some(Arc::new(TaskRunner::new(runtime)));
+    context.set_subagent(Some(Arc::new(TaskRunner::new(runtime))));
     crate::agent::AgentLoop::new(parent_provider, Arc::clone(registry), Arc::new(context))
 }
 
@@ -7134,7 +7136,7 @@ async fn test_parent_cache_stable_under_fanout() {
     let capture = Arc::new(CapturingProvider {
         bodies: std::sync::Mutex::new(Vec::new()),
     });
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let base_context = temp_context();
     let mut loop_ = fanout_loop(
         Arc::clone(&parent) as Arc<dyn Provider>,
@@ -7447,21 +7449,23 @@ async fn test_sibling_panic_isolated() {
     registry.register(builtin_task_tool());
     let runner = Arc::new(TaskRunner::new(runtime));
     let mut context = (*temp_context()).clone();
-    context.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
+    context.set_subagent(Some(
+        Arc::clone(&runner) as Arc<dyn crate::toolkit::SubagentRunner>
+    ));
     let context = Arc::new(context);
     let orchestrator =
-        ToolOrchestrator::new(Arc::new(registry), crate::tools::ResultLimits::default());
+        ToolOrchestrator::new(Arc::new(registry), crate::toolkit::ResultLimits::default());
     let outcomes = orchestrator
         .execute_asked(
             context,
             vec![
-                crate::tools::ToolCallRequest {
+                crate::toolkit::ToolCallRequest {
                     call_id: "call-boom".to_owned(),
                     tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
                     arguments: serde_json::json!({ "description": "test delegation",  "agent": "alpha", "prompt": "BOOM-PROMPT" }),
                     original_order: 0,
                 },
-                crate::tools::ToolCallRequest {
+                crate::toolkit::ToolCallRequest {
                     call_id: "call-fine".to_owned(),
                     tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
                     arguments: serde_json::json!({ "description": "test delegation",  "agent": "beta", "prompt": "all calm" }),
@@ -7957,7 +7961,7 @@ async fn test_orchestrator_parallel_limit_unchanged() {
         )]),
     );
     let mut context = (*temp_context()).clone();
-    context.subagent = Some(Arc::new(TaskRunner::new(runtime)));
+    context.set_subagent(Some(Arc::new(TaskRunner::new(runtime))));
     let context = Arc::new(context);
 
     let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
@@ -7992,7 +7996,7 @@ async fn test_orchestrator_parallel_limit_unchanged() {
         "BOTH task children were parked in their providers at the same time —          task runs inside the parallel segment, not as a barrier"
     );
     assert!(
-        max_seen <= crate::tools::orchestrator::PARALLEL_LIMIT,
+        max_seen <= crate::toolkit::orchestrator::PARALLEL_LIMIT,
         "the tool-layer ceiling holds"
     );
 }
@@ -8018,12 +8022,12 @@ async fn test_task_no_longer_barriers_batch() {
         started: Arc::clone(&started),
     }));
     let mut context = (*temp_context()).clone();
-    context.subagent = Some(Arc::new(ParkedRunner {
+    context.set_subagent(Some(Arc::new(ParkedRunner {
         release: Arc::clone(&release),
-    }));
+    })));
     let context = Arc::new(context);
     let orchestrator =
-        ToolOrchestrator::new(Arc::new(registry), crate::tools::ResultLimits::default());
+        ToolOrchestrator::new(Arc::new(registry), crate::toolkit::ResultLimits::default());
     let calls = vec![
         ToolCallRequest {
             call_id: "call-task".to_owned(),
@@ -8158,7 +8162,7 @@ fn test_reload_running_subagent_keeps_spec() {
     // guarantee — this pin captures a spec, swaps the catalogue and proves
     // both halves.
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let runtime = SubagentRuntime::new(provider, registry, temp_context());
     let mut original = SubagentSpec::new("worker");
     original.system_prompt = Some("v1 prompt".to_owned());
@@ -8210,7 +8214,9 @@ async fn test_child_prefix_carries_additional_layer() {
         before.contains("FROZEN-MAIN") && !before.contains("ADDITIONAL-232"),
         "the empty slot keeps the frozen-only prefix"
     );
-    context.additional_context.set("ADDITIONAL-232".to_owned());
+    context
+        .additional_context()
+        .set("ADDITIONAL-232".to_owned());
     let after = runtime.compose_child_prefix(&spec, 1).expect("composes");
     assert!(after.contains("FROZEN-MAIN"), "the main chain rides");
     assert!(
@@ -8442,7 +8448,7 @@ async fn test_parent_retains_no_child_fragments_in_fanout() {
             }],
         ],
     );
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let base_context = temp_context();
     let mut loop_ = fanout_loop(
         Arc::new(parent),

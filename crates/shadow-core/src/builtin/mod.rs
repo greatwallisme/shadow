@@ -11,7 +11,7 @@ use std::sync::Arc;
 use shadow_execpolicy::Decision;
 use shadow_protocol::EventKind;
 
-use crate::tools::{
+use crate::toolkit::{
     InterruptBehavior, SshConfigError, SshTarget, Tool, ToolCallRequest, ToolContext,
     ToolDefinition, ToolError, ToolOutput, ToolRegistry,
 };
@@ -53,7 +53,7 @@ pub fn builtin_registry() -> ToolRegistry {
     // surface. (Review fix TS-3: the count text tracks the registry, which
     // grew to fourteen prefix tools once ssh and the 174 task family
     // landed.)
-    registry.register(Arc::new(crate::tools::ask::AskUserQuestionTool));
+    registry.register(Arc::new(crate::toolkit::ask::AskUserQuestionTool));
     // Appended after the ask tool (append-only order, the contract-189
     // precedent): the code-review workflow's terminal reporting face. The
     // tool table serialization stays byte-stable within a session; the
@@ -197,8 +197,8 @@ pub(crate) fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
 /// [`SandboxGate::check_path`] before any I/O, so a boundary escape is
 /// rejected up front instead of reaching the filesystem.
 fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
-    let path = resolve_path(&ctx.cwd.get(), raw);
-    if let Some(sandbox) = &ctx.sandbox {
+    let path = resolve_path(&ctx.cwd().get(), raw);
+    if let Some(sandbox) = &ctx.sandbox() {
         sandbox
             .check_path(&path)
             .map_err(|detail| ToolError::Execution {
@@ -300,7 +300,7 @@ fn resolve_for_boundary(path: &Path) -> Result<PathBuf, String> {
 /// default mode pays nothing and sees nothing changed.
 fn checked_path_in_bounds(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
     let path = checked_path(ctx, raw, tool)?;
-    if let Some(sandbox) = &ctx.sandbox {
+    if let Some(sandbox) = &ctx.sandbox() {
         let resolved = resolve_for_boundary(&path).map_err(|detail| ToolError::Execution {
             tool: tool.to_owned(),
             message: detail,
@@ -325,7 +325,7 @@ fn checked_path_in_bounds(ctx: &ToolContext, raw: &str, tool: &str) -> Result<Pa
 /// verdicts park at the approval gate (contract 153). The permission
 /// pipeline itself stays contract-007 territory.
 fn gate_permission(ctx: &ToolContext, tool: &str, target: &str) -> Result<(), ToolError> {
-    if let Some(gate) = &ctx.permission {
+    if let Some(gate) = &ctx.permission() {
         let command = format!("{tool} {target}");
         if gate.evaluate(&command).decision == Decision::Deny {
             return Err(ToolError::PermissionRequired {
@@ -789,7 +789,7 @@ async fn binary_read_fact(
             tool: "read".to_owned(),
             message: format!("{label_owned}: {e}"),
         })?;
-    if let Some(tracker) = ctx.read_state.as_ref() {
+    if let Some(tracker) = ctx.read_state() {
         tracker.record_read_bytes(path, &bytes, observed.unwrap_or_default());
     }
     Ok(ToolOutput::ok(format!(
@@ -1013,7 +1013,7 @@ impl Tool for ReadTool {
                             .to_owned(),
                     });
                 }
-                if !ctx.accepts_images {
+                if !ctx.accepts_images() {
                     return Err(ToolError::Execution {
                         tool: "read".to_owned(),
                         message: format!(
@@ -1026,8 +1026,8 @@ impl Tool for ReadTool {
                 // a hash-only ledger entry — without it an existing image
                 // file could never pass the write gate (the model re-reads,
                 // the image branch returned early, the gate stayed shut).
-                let observed = ctx.read_state.as_ref().map(|t| t.observe_mtime(&path));
-                let tracker = ctx.read_state.clone();
+                let observed = ctx.read_state().map(|t| t.observe_mtime(&path));
+                let tracker = ctx.read_state().cloned();
                 let bytes =
                     read_bytes_cancellable(&path)
                         .await
@@ -1076,11 +1076,11 @@ impl Tool for ReadTool {
             // read result is still in context, and a second copy only spends
             // cache budget. Only `Read`-source entries dedup, so the reply
             // never points the model at pre-edit content.
-            if let Some(tracker) = ctx.read_state.as_ref()
+            if let Some(tracker) = ctx.read_state()
                 && tracker.unchanged_since_last_read(&path, offset, limit)
             {
                 return Ok(ToolOutput::ok(
-                    crate::tools::read_state::UNCHANGED_MESSAGE.to_owned(),
+                    crate::toolkit::read_state::UNCHANGED_MESSAGE.to_owned(),
                 ));
             }
             // Contract 225 (2026-09-30b): the mtime is captured BEFORE the
@@ -1089,7 +1089,7 @@ impl Tool for ReadTool {
             // write forever. The pre-read capture errs conservative: a
             // write racing the read leaves the entry stale, which forces
             // one re-read instead of ever admitting a blind write.
-            let observed = ctx.read_state.as_ref().map(|t| t.observe_mtime(&path));
+            let observed = ctx.read_state().map(|t| t.observe_mtime(&path));
             let content = match read_text_bounded(&path, offset, limit).await {
                 Ok(content) => content,
                 // The invalid-UTF-8 face: the file exists and is bounded,
@@ -1108,7 +1108,7 @@ impl Tool for ReadTool {
             // Contract 225: the observation lands in the freshness ledger —
             // the RAW text (pre-sanitization) is what hash and diff compare
             // against the disk later.
-            if let Some(tracker) = ctx.read_state.as_ref() {
+            if let Some(tracker) = ctx.read_state() {
                 tracker.record_read_observed(
                     &path,
                     &content,
@@ -1481,7 +1481,7 @@ fn grep_walk_sync(
     // carries it, and the few dozen reserved bytes on the non-truncated
     // path are noise against the 50k cap.
     let mut remaining: usize =
-        crate::tools::SINGLE_RESULT_LIMIT_CHARS - crate::tools::TRUNCATION_NOTE.len() - 1; // the writeln newline that rides the note
+        crate::toolkit::SINGLE_RESULT_LIMIT_CHARS - crate::toolkit::TRUNCATION_NOTE.len() - 1; // the writeln newline that rides the note
     let mut saw_entry = false;
     for entry in builder.build() {
         if let Some(flag) = cancel
@@ -1632,7 +1632,7 @@ impl Tool for GrepTool {
                 message: format!("{}: {e}", path.display()),
             })?;
             let single_file = meta.file_type().is_file();
-            let cancel = ctx.cancel.get().cloned();
+            let cancel = ctx.cancel().get().cloned();
             let outcome =
                 run_grep_kernel(cancel.as_ref(), path, pattern, include, single_file).await?;
             if outcome.cancelled {
@@ -1645,9 +1645,9 @@ impl Tool for GrepTool {
             if outcome.over_budget
                 && !out
                     .lines()
-                    .any(|l| l.contains(crate::tools::TRUNCATION_NOTE))
+                    .any(|l| l.contains(crate::toolkit::TRUNCATION_NOTE))
             {
-                writeln!(out, "{}", crate::tools::TRUNCATION_NOTE)
+                writeln!(out, "{}", crate::toolkit::TRUNCATION_NOTE)
                     .expect("string writes never fail");
             }
             if !outcome.skipped.is_empty() {
@@ -1662,7 +1662,7 @@ impl Tool for GrepTool {
                 // filesystem error text and non-ASCII paths, and
                 // String::truncate panics mid multi-byte character
                 // (review fix F-7).
-                let cap = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
+                let cap = crate::toolkit::SINGLE_RESULT_LIMIT_CHARS;
                 if note.chars().count() > cap / 4 {
                     truncate_at_char_boundary(&mut note, cap / 4);
                     note.push_str(" …");
@@ -1745,10 +1745,10 @@ impl Tool for GlobTool {
             // pattern would degrade to the absolute fallback face (2026-09-22
             // review fix).
             let base = ctx
-                .cwd
+                .cwd()
                 .get()
                 .canonicalize()
-                .unwrap_or_else(|_| ctx.cwd.get());
+                .unwrap_or_else(|_| ctx.cwd().get());
             let absolute = pattern.starts_with('/');
             let (root, sub) = split_glob_root(&full);
             // Symlink-root safety (the contract 157 review-fix shape): the
@@ -1784,7 +1784,7 @@ impl Tool for GlobTool {
                         .compile_matcher(),
                 )
             };
-            let cancel = ctx.cancel.get().cloned();
+            let cancel = ctx.cancel().get().cloned();
             let depth = glob_max_depth(&sub);
             let out = tokio::task::spawn_blocking(move || {
                 glob_walk(
@@ -1931,7 +1931,7 @@ fn glob_walk(
     // orchestrator's downstream budget ever saw the result. Same budget,
     // same note: collection-side stop stays distinguishable from a
     // pipeline-side spill.
-    let mut budget: usize = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
+    let mut budget: usize = crate::toolkit::SINGLE_RESULT_LIMIT_CHARS;
     let mut over_budget = false;
     for entry in ignore::WalkBuilder::new(root).max_depth(max_depth).build() {
         if let Some(flag) = cancel
@@ -2000,9 +2000,9 @@ fn glob_walk(
     if over_budget
         && !out
             .lines()
-            .any(|l| l.contains(crate::tools::TRUNCATION_NOTE))
+            .any(|l| l.contains(crate::toolkit::TRUNCATION_NOTE))
     {
-        out.push_str(crate::tools::TRUNCATION_NOTE);
+        out.push_str(crate::toolkit::TRUNCATION_NOTE);
         out.push('\n');
     }
     Ok(out)
@@ -2094,14 +2094,14 @@ impl Tool for EditTool {
             // shape.
             let (added, removed) = line_diff_counts(&old_string, &new_string);
             let display_owned = display.clone();
-            let file_history = ctx.file_history.clone();
+            let file_history = ctx.file_history().cloned();
             // Contract 225: the freshness gate and the post-write entry
             // refresh ride the SAME closure as the read-modify-write, which
             // NARROWS the race to the syscalls themselves — no await point
             // or scheduler hop between check and write (an external write
             // inside the equal-mtime fast path can still land; mtime-based
             // detection cannot see it, CC parity).
-            let read_state = ctx.read_state.clone();
+            let read_state = ctx.read_state().cloned();
             let hook_path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
                 if let Some(tracker) = read_state.as_ref() {
@@ -2160,7 +2160,7 @@ impl Tool for EditTool {
             // `startup_timeout`, default 30s) — the tool result stalls no
             // longer than that. Best-effort by contract: the write already
             // landed.
-            if let Some(hook) = &ctx.lsp_edit {
+            if let Some(hook) = &ctx.lsp_edit() {
                 hook.file_edited(&hook_path).await;
             }
             // The edit summary carries the line-delta counts (2026-09-01
@@ -2219,12 +2219,12 @@ impl Tool for WriteTool {
             // from it, matching the edit summary's count family. Counted
             // BEFORE the move into the blocking pool.
             let lines = content.lines().count();
-            let file_history = ctx.file_history.clone();
+            let file_history = ctx.file_history().cloned();
             // Contract 225: the freshness gate rides the same closure as the
             // write (the race narrowed to the syscalls, see the edit face);
             // an ENOENT target passes (the
             // create-file arm — a brand-new path needs no prior read).
-            let read_state = ctx.read_state.clone();
+            let read_state = ctx.read_state().cloned();
             let hook_path = path.clone();
             let display_owned = display.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
@@ -2263,7 +2263,7 @@ impl Tool for WriteTool {
             // the connection's write deadline caps the wait, so a hung
             // server cannot stall the tool result. Best-effort by contract:
             // the write already landed.
-            if let Some(hook) = &ctx.lsp_edit {
+            if let Some(hook) = &ctx.lsp_edit() {
                 hook.file_edited(&hook_path).await;
             }
             Ok(ToolOutput::ok(format!("wrote {display} (+{lines})")))
@@ -2301,11 +2301,11 @@ impl Tool for ApplyPatchTool {
             let patch_text = arg(&args, "patch", "apply_patch")?.to_owned();
             let label = path.display().to_string();
             let display = label.clone();
-            let file_history = ctx.file_history.clone();
+            let file_history = ctx.file_history().cloned();
             // Contract 225: the freshness gate rides the same closure as the
             // read-apply-write (the race narrowed to the syscalls, see the
             // edit face).
-            let read_state = ctx.read_state.clone();
+            let read_state = ctx.read_state().cloned();
             let hook_path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
                 if let Some(tracker) = read_state.as_ref() {
@@ -2343,7 +2343,7 @@ impl Tool for ApplyPatchTool {
             // the connection's write deadline caps the wait, so a hung
             // server cannot stall the tool result. Best-effort by contract:
             // the write already landed.
-            if let Some(hook) = &ctx.lsp_edit {
+            if let Some(hook) = &ctx.lsp_edit() {
                 hook.file_edited(&hook_path).await;
             }
             Ok(ToolOutput::ok(format!("patched {display}")))
@@ -2656,7 +2656,7 @@ impl Tool for SshTool {
             // Endpoint resolution: the classified config error (contract
             // 125) or the unconfigured guidance (contract 121) — never a
             // silent absence.
-            let endpoint = match &ctx.ssh {
+            let endpoint = match &ctx.ssh() {
                 Some(SshTarget::Configured(endpoint)) => endpoint,
                 Some(SshTarget::Misconfigured(error)) => {
                     return Err(ToolError::Execution {
@@ -2674,7 +2674,7 @@ impl Tool for SshTool {
             // Sandbox boundary (contract 032/124): remote execution cannot
             // run inside the local boundary — explicit refusal, never a
             // silent bypass.
-            if ctx.sandbox.is_some() {
+            if ctx.sandbox().is_some() {
                 return Err(ToolError::Execution {
                     tool: "ssh".to_owned(),
                     message: "ssh tool is disabled while a sandbox is active: remote execution \
@@ -2687,7 +2687,7 @@ impl Tool for SshTool {
             // evaluated before any remote I/O — read cannot bypass
             // approval, and the evaluated text is the real operation text
             // (the `ssh <action> <path>` shape, never a fabricated string).
-            if let Some(gate) = &ctx.permission {
+            if let Some(gate) = &ctx.permission() {
                 let verdict = gate.evaluate(&evaluation);
                 match verdict.decision {
                     Decision::Deny => {
@@ -2707,7 +2707,7 @@ impl Tool for SshTool {
                             &evaluation,
                         )
                         .await;
-                        if allowed != crate::tools::Approval::Allow {
+                        if allowed != crate::toolkit::Approval::Allow {
                             return Err(ToolError::PermissionRequired {
                                 tool: "ssh".to_owned(),
                                 reason: "denied by approval".to_owned(),
@@ -2758,8 +2758,8 @@ fn singleline(text: &str) -> String {
 /// Drops the cached session after a session-level error (contract 124 R7):
 /// a broken connection must never be reused as a success path — the next
 /// call redials.
-fn evict_cached_session(ctx: &crate::tools::ToolContext) {
-    if let Some(cache) = &ctx.ssh_session
+fn evict_cached_session(ctx: &crate::toolkit::ToolContext) {
+    if let Some(cache) = &ctx.ssh_session()
         && let Ok(mut guard) = cache.lock()
     {
         *guard = None;
@@ -2770,14 +2770,14 @@ fn evict_cached_session(ctx: &crate::tools::ToolContext) {
 /// session-level error (broken connection) evicts the cache so the next
 /// call redials — a dead session is never reused as a success path.
 async fn execute_invocation(
-    ctx: &crate::tools::ToolContext,
+    ctx: &crate::toolkit::ToolContext,
     session: &Arc<dyn RemoteExecSession>,
     invocation: SshInvocation<'_>,
 ) -> Result<(String, bool), ToolError> {
     // SS-N4 (2026-10-05 批3c修订): the inner collection bound follows the
     // tool timeout instead of a fixed constant — a legitimately longer
     // tool timeout reaches the remote drain.
-    let deadline = ctx.timeout;
+    let deadline = ctx.timeout();
     match invocation {
         SshInvocation::Exec(command) => match session.exec(command, deadline).await {
             Ok(outcome) => Ok((
@@ -2810,11 +2810,11 @@ async fn execute_invocation(
 /// (contract 124): the first successful dial is stored and reused; a
 /// failed dial is never cached so the next call retries.
 async fn ssh_session_for(
-    ctx: &crate::tools::ToolContext,
-    endpoint: &crate::tools::SshEndpoint,
+    ctx: &crate::toolkit::ToolContext,
+    endpoint: &crate::toolkit::SshEndpoint,
 ) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
-    let Some(cache) = &ctx.ssh_session else {
-        return dial_session(endpoint, Some(&ctx.ssh_warnings)).await;
+    let Some(cache) = &ctx.ssh_session() else {
+        return dial_session(endpoint, Some(ctx.ssh_warnings())).await;
     };
     // Scope the guard so it is provably dropped before the dial await
     // (a `MutexGuard` is not `Send`, so it must never cross an await).
@@ -2828,7 +2828,7 @@ async fn ssh_session_for(
     // Dial outside the lock: the handshake must not block concurrent
     // callers. A concurrent double-dial is accepted (last store wins) —
     // the extra session's channels close on drop, no state is shared.
-    let session = dial_session(endpoint, Some(&ctx.ssh_warnings)).await?;
+    let session = dial_session(endpoint, Some(ctx.ssh_warnings())).await?;
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(Arc::clone(&session));
     }
@@ -2859,8 +2859,8 @@ thread_local! {
 /// must never be short-circuited anywhere else). Production connects via
 /// key file or SSH agent (contract 030).
 async fn dial_session(
-    endpoint: &crate::tools::SshEndpoint,
-    warnings: Option<&crate::tools::SshWarningSlot>,
+    endpoint: &crate::toolkit::SshEndpoint,
+    warnings: Option<&crate::toolkit::SshWarningSlot>,
 ) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
     #[cfg(test)]
     {
@@ -2884,7 +2884,7 @@ async fn dial_session(
     // carried no sink) — the warnings are the operator's only signal that
     // the connection is unverified. The turn loop renders them into
     // `ssh_host_key` error events with its own event coordinates.
-    let collected: crate::tools::SshWarningSlot = std::sync::Arc::default();
+    let collected: crate::toolkit::SshWarningSlot = std::sync::Arc::default();
     let options = shadow_ssh::SshConnectOptions {
         warnings: Some(Arc::clone(&collected)),
         // SS-N8 (2026-10-05 批3c修订): the configured keepalive reaches the
@@ -3150,7 +3150,7 @@ impl Tool for BashTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let command = arg(&args, "command", "bash")?;
-            if let Some(gate) = &ctx.permission {
+            if let Some(gate) = &ctx.permission() {
                 let verdict = gate.evaluate(command);
                 match verdict.decision {
                     Decision::Deny => {
@@ -3164,7 +3164,7 @@ impl Tool for BashTool {
                         let allowed =
                             approve_or_cancelled(ctx, verdict.permission_kind(), "bash", command)
                                 .await;
-                        if allowed != crate::tools::Approval::Allow {
+                        if allowed != crate::toolkit::Approval::Allow {
                             return Err(ToolError::PermissionRequired {
                                 tool: "bash".to_owned(),
                                 reason: "denied by approval".to_owned(),
@@ -3185,13 +3185,13 @@ impl Tool for BashTool {
             // classification and hook tool_input never see the sentinel.
             let marker = cwd_sentinel_marker(&cwd_sentinel_nonce());
             let input = assemble_bash_input(
-                ctx.bash_command_prefix.as_deref(),
+                ctx.bash_command_prefix(),
                 &cwd_sentinel_trap_line(&marker),
                 command,
             );
             // One cwd snapshot for both the spawn and the notice comparison:
             // a /cd racing mid-execution must not split the two.
-            let spawn_cwd = ctx.cwd.get();
+            let spawn_cwd = ctx.cwd().get();
             // Sandbox-first execution (contract 032): when a sandbox gate is
             // attached the command runs inside the boundary; otherwise it
             // runs as a plain local subprocess (the local_direct default).
@@ -3203,11 +3203,11 @@ impl Tool for BashTool {
             let per_call_timeout = match args.get("timeout").and_then(serde_json::Value::as_u64) {
                 Some(ms) => {
                     let requested = std::time::Duration::from_millis(ms);
-                    requested.min(crate::tools::MAX_EXEC_TIMEOUT)
+                    requested.min(crate::toolkit::MAX_EXEC_TIMEOUT)
                 }
-                None => ctx.timeout,
+                None => ctx.timeout(),
             };
-            let (text, success) = if let Some(sandbox) = &ctx.sandbox {
+            let (text, success) = if let Some(sandbox) = &ctx.sandbox() {
                 let outcome = sandbox
                     .exec(&input, &spawn_cwd, per_call_timeout)
                     .await
@@ -3220,7 +3220,7 @@ impl Tool for BashTool {
                 let identity = BashIdentity {
                     session_id: ctx.session_id_snapshot(),
                     effort: ctx.effort_snapshot(),
-                    subagent: ctx.subagent_face,
+                    subagent: ctx.origin().is_subagent(),
                     env_dir: ctx.session_env_dir_snapshot(),
                 };
                 let collected =
@@ -3270,7 +3270,7 @@ impl Tool for BashTool {
 /// real exit code and `success` even when the cap latched; a deadline abort
 /// returns the bounded partial output with `success=false`.
 /// The Bash child identity bundle (REQ-SHADOW-042-CORE): read at call time
-/// from the shared [`crate::tools::ToolContext`] cells, so a mid-session
+/// from the shared [`crate::toolkit::ToolContext`] cells, so a mid-session
 /// effort flip reaches the very next command. `env_dir` is the harvest-chain
 /// root (`None` = the chain is off and the child sources nothing).
 #[derive(Debug, Default, Clone)]
@@ -3542,10 +3542,7 @@ impl Tool for TaskTool {
                 .get("agent")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            let runner = ctx
-                .subagent
-                .as_ref()
-                .ok_or(ToolError::SubagentUnavailable)?;
+            let runner = ctx.subagent().ok_or(ToolError::SubagentUnavailable)?;
             // Structured deliverable (2026-10-19): when the caller names a
             // schema, the child is TOLD to answer with one JSON value of that
             // shape and its answer is validated here, so "did it finish?"
@@ -3592,7 +3589,7 @@ impl Tool for TaskTool {
                 // `spawn_background` itself — a runner with no delivery face
                 // returns `None`, and the call falls back to the blocking
                 // path below.
-                return match runner.spawn_background(ctx.call_id.as_deref(), payload) {
+                return match runner.spawn_background(ctx.call_id(), payload) {
                     // The handle names the DISPATCH, not the child: the
                     // runtime mints the real subagent id at admission, so
                     // this id is not a `TaskStop` key.
@@ -3611,13 +3608,10 @@ impl Tool for TaskTool {
                     // A runner without detached support falls back to the
                     // blocking path: the caller asked for a delegation, not
                     // for a particular concurrency shape.
-                    None => runner
-                        .run(ctx.call_id.as_deref(), payload)
-                        .await
-                        .map(ToolOutput::ok),
+                    None => runner.run(ctx.call_id(), payload).await.map(ToolOutput::ok),
                 };
             }
-            let spawn = runner.run(ctx.call_id.as_deref(), payload);
+            let spawn = runner.run(ctx.call_id(), payload);
             // Interrupt face (review fix 188-F1): cancellation is the
             // RUNTIME's decision — the runtime's admitted-phase select races
             // the same flag and lands the full lifecycle record set even
@@ -3688,10 +3682,7 @@ impl Tool for TaskStopTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let runner = ctx
-                .subagent
-                .as_ref()
-                .ok_or(ToolError::SubagentUnavailable)?;
+            let runner = ctx.subagent().ok_or(ToolError::SubagentUnavailable)?;
             let Some(id) = args
                 .get("subagent_id")
                 .and_then(serde_json::Value::as_str)
@@ -4090,7 +4081,7 @@ async fn read_body_capped(response: reqwest::Response, cap: usize) -> Result<Str
 /// bounded by `timeout`, honoring the turn's cancel flag between setup and
 /// dispatch. Returns the JSON-decoded response body.
 async fn web_search_post(
-    target: &crate::tools::WebSearchTarget,
+    target: &crate::toolkit::WebSearchTarget,
     body: serde_json::Value,
     timeout: std::time::Duration,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -4153,7 +4144,7 @@ async fn web_search_post(
 /// `query` / `max_results` / `search_depth` / `topic` / `include_answer`;
 /// results under `results[].title|url|content`.
 async fn tavily_search(
-    target: &crate::tools::WebSearchTarget,
+    target: &crate::toolkit::WebSearchTarget,
     query: &str,
     count: usize,
     timeout: std::time::Duration,
@@ -4208,7 +4199,7 @@ async fn tavily_search(
 /// `query` / `count` / `summary` / `freshness`; results under
 /// `data.webPages.value[].name|url|snippet|summary` (Bing-compatible).
 async fn bocha_search(
-    target: &crate::tools::WebSearchTarget,
+    target: &crate::toolkit::WebSearchTarget,
     query: &str,
     count: usize,
     timeout: std::time::Duration,
@@ -4321,7 +4312,7 @@ impl Tool for WebSearchTool {
                     .try_into()
                     .unwrap_or(usize::MAX),
             };
-            let Some(target) = ctx.web_search.as_ref() else {
+            let Some(target) = ctx.web_search() else {
                 // Unreachable through the registry (the tool is only
                 // registered with a target) but stays a hard error, never a
                 // silent empty result.
@@ -4330,10 +4321,10 @@ impl Tool for WebSearchTool {
                     message: "no web search provider configured".to_owned(),
                 });
             };
-            let cancel = ctx.cancel.get();
+            let cancel = ctx.cancel().get();
             let rows = match target.provider.as_str() {
-                "tavily" => tavily_search(target, query, count, ctx.timeout, cancel).await?,
-                "bocha" => bocha_search(target, query, count, ctx.timeout, cancel).await?,
+                "tavily" => tavily_search(target, query, count, ctx.timeout(), cancel).await?,
+                "bocha" => bocha_search(target, query, count, ctx.timeout(), cancel).await?,
                 other => {
                     return Err(ToolError::Execution {
                         tool: "web_search".to_owned(),
@@ -4526,7 +4517,7 @@ async fn web_fetch_execute(
             ),
         });
     }
-    let cancel = ctx.cancel.get();
+    let cancel = ctx.cancel().get();
     if let Some(flag) = cancel
         && flag.load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -4537,7 +4528,7 @@ async fn web_fetch_execute(
     }
     let response = web_fetch_client()
         .get(url)
-        .timeout(ctx.timeout)
+        .timeout(ctx.timeout())
         .send()
         .await
         .map_err(|e| {
@@ -4595,7 +4586,7 @@ pub fn permission_denied_event(permission_kind: &str, tool: &str, reason: &str) 
 /// Parks on the approval gate until a decision OR the turn's cancel flag
 /// flips (contract 153): an interrupted turn settles its parked asks as
 /// `Deny` instead of hanging forever. The flag polling is the shared
-/// [`crate::tools::cancel_poller`] future (review fix 188-F10) — one
+/// [`crate::toolkit::cancel_poller`] future (review fix 188-F10) — one
 /// cadence, one flag-read semantics for every interrupt-unwinds-an-await
 /// site.
 async fn approve_or_cancelled(
@@ -4603,19 +4594,19 @@ async fn approve_or_cancelled(
     kind: &str,
     tool: &str,
     text: &str,
-) -> crate::tools::Approval {
-    let Some(gate) = ctx.approval.as_ref() else {
-        return crate::tools::Approval::Deny;
+) -> crate::toolkit::Approval {
+    let Some(gate) = ctx.approval() else {
+        return crate::toolkit::Approval::Deny;
     };
-    let cancel = ctx.cancel.get();
+    let cancel = ctx.cancel().get();
     let fut = gate.approve(kind, tool, text);
     match cancel {
         None => fut.await,
         Some(flag) => {
-            let cancelled = crate::tools::cancel_poller(Some(flag));
+            let cancelled = crate::toolkit::cancel_poller(Some(flag));
             tokio::select! {
                 decision = fut => decision,
-                () = cancelled => crate::tools::Approval::Deny,
+                () = cancelled => crate::toolkit::Approval::Deny,
             }
         }
     }
@@ -4745,8 +4736,8 @@ mod tests {
 
     use shadow_protocol::ToolResultRef;
 
-    use crate::tools::ToolError;
-    use crate::tools::ToolOutput;
+    use crate::toolkit::ToolError;
+    use crate::toolkit::ToolOutput;
 
     /// Walks every `.rs` file under `dir` and returns sources with the
     /// post-first-`#[cfg(test)]` tail stripped (the same production/test
@@ -4829,7 +4820,7 @@ mod tests {
         // `outer_timeout_arg` being Some is the declaration side of the
         // same contract.
         let orchestrator_srcs =
-            production_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools"));
+            production_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/toolkit"));
         let mut hits = Vec::new();
         for (path, src) in orchestrator_srcs {
             for (index, line) in src.lines().enumerate() {
@@ -4867,7 +4858,7 @@ mod tests {
     use super::map_exec_outcome;
     use super::map_session_error;
     use super::{BashIdentity, BashTool};
-    use crate::tools::Tool as _;
+    use crate::toolkit::Tool as _;
     use futures::FutureExt as _;
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -4884,13 +4875,14 @@ mod tests {
     struct InsideOnlySandbox(std::path::PathBuf);
 
     #[cfg(unix)]
-    impl crate::tools::SandboxGate for InsideOnlySandbox {
+    impl crate::toolkit::SandboxGate for InsideOnlySandbox {
         fn exec(
             &self,
             _command: &str,
             _cwd: &Path,
             _timeout: std::time::Duration,
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             Box::pin(async { Err("not used".to_owned()) })
         }
         fn exec_with_mounts(
@@ -4900,7 +4892,8 @@ mod tests {
             timeout: std::time::Duration,
             _extra_writable: &[std::path::PathBuf],
             _extra_readonly: &[std::path::PathBuf],
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             self.exec(command, cwd, timeout)
         }
         fn check_path(&self, path: &Path) -> Result<(), String> {
@@ -4922,7 +4915,7 @@ mod tests {
     #[derive(Debug)]
     struct CaptureEditHook(std::sync::Mutex<Vec<std::path::PathBuf>>);
 
-    impl crate::tools::LspEditHook for CaptureEditHook {
+    impl crate::toolkit::LspEditHook for CaptureEditHook {
         fn file_edited<'a>(
             &'a self,
             path: &'a std::path::Path,
@@ -4970,7 +4963,7 @@ mod tests {
         assert!(
             agent_sources
                 .iter()
-                .any(|(_, source)| source.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS")),
+                .any(|(_, source)| source.contains("crate::builtin::TODO_REMINDER_AFTER_TURNS")),
             "the turn face reads the named threshold constant"
         );
         let tooling_production = tooling
@@ -5419,13 +5412,13 @@ mod tests {
         // the streamer.
         kill_stale_probe(magic);
         let (dir, _guard) = temp_dir();
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(500);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_millis(500));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "cstream".to_owned(),
             tool_name: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "yes 127auth-tk" }),
@@ -5498,7 +5491,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let file = write_png(&dir, "logo.png", 8, 8);
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let out = read
@@ -5529,7 +5522,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let file = write_png(&dir, "big.png", 3000, 2000);
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let out = read
@@ -5545,7 +5538,7 @@ mod tests {
         );
         let img_part = parts.iter().find_map(|p| p.as_image());
         let (_, data) = img_part.expect("image part present");
-        let raw = crate::tooling::image::MAX_RAW_BYTES;
+        let raw = crate::builtin::image::MAX_RAW_BYTES;
         assert!(data.len() < raw, "output under the raw byte cap");
     }
 
@@ -5576,7 +5569,7 @@ mod tests {
             "fixture is over the byte cap: {raw_len}"
         );
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let out = read
@@ -5604,7 +5597,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let file = write_png(&dir, "logo.png", 8, 8);
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let read = registry.get("read").expect("read registered");
         let error = read
             .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
@@ -5631,7 +5624,7 @@ mod tests {
         let file = dir.join("blob.so");
         std::fs::write(&file, [0u8, 159, 146, 150, 255]).expect("binary writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let out = read
@@ -5657,7 +5650,7 @@ mod tests {
         let file = dir.join("fake.png");
         std::fs::write(&file, "just text, not a png").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let error = read
@@ -5685,7 +5678,7 @@ mod tests {
         img.save_with_format(&file, image::ImageFormat::Jpeg)
             .expect("jpeg encodes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let out = read
@@ -5711,10 +5704,10 @@ mod tests {
         // ladder stays live for mid-size oversize sources.
         let (dir, _guard) = temp_dir();
         let file = dir.join("huge.png");
-        let oversized = vec![0xFFu8; crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize + 1];
+        let oversized = vec![0xFFu8; crate::builtin::image::MAX_SOURCE_FILE_BYTES as usize + 1];
         std::fs::write(&file, &oversized).expect("oversize file writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
         let error = read
@@ -5736,7 +5729,7 @@ mod tests {
         let file = dir.join("notes.txt");
         std::fs::write(&file, "hello shadow\n").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
 
         // read
         let read = registry.get("read").expect("read registered");
@@ -5770,7 +5763,7 @@ mod tests {
     async fn test_write_tool_creates_file() {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let write = registry.get("write").expect("write registered");
         write
             .run(
@@ -5789,15 +5782,15 @@ mod tests {
     // The tracker-wired harness: an absolute target path (the ledger keys
     // on the resolved path the tool layer hands every face).
 
-    fn tracked_ctx(dir: &std::path::Path) -> crate::tools::ToolContext {
-        crate::tools::ToolContext::new(dir.to_path_buf(), std::env::temp_dir())
-            .with_read_state(crate::tools::read_state::ReadStateTracker::new_shared())
+    fn tracked_ctx(dir: &std::path::Path) -> crate::toolkit::ToolContext {
+        crate::toolkit::ToolContext::new(dir.to_path_buf(), std::env::temp_dir())
+            .with_read_state(crate::toolkit::read_state::ReadStateTracker::new_shared())
     }
 
     async fn tool_out(
-        registry: &crate::tools::ToolRegistry,
+        registry: &crate::toolkit::ToolRegistry,
         name: &str,
-        ctx: &crate::tools::ToolContext,
+        ctx: &crate::toolkit::ToolContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
         registry
@@ -5885,8 +5878,7 @@ mod tests {
         .expect("read succeeds");
         // Backdate the observation: a same-millisecond external write would
         // leave the mtimes equal and legitimately pass the gate.
-        ctx.read_state
-            .as_ref()
+        ctx.read_state()
             .expect("wired")
             .test_backdate_entry(&file, 60_000);
         // An out-of-band writer moves the file past the observation.
@@ -5929,7 +5921,7 @@ mod tests {
         .await
         .expect("read succeeds");
         // The mtime moved without a content change (sync/antivirus face).
-        let tracker = ctx.read_state.as_ref().expect("wired");
+        let tracker = ctx.read_state().expect("wired");
         tracker.test_backdate_entry(&file, 60_000);
         let out = tool_out(
             &registry,
@@ -6079,7 +6071,7 @@ mod tests {
         // observed mtime, so the gate's fast path passes and the failure
         // lands on the tracked_write io face — the point of this test is
         // the ERROR TEXT shape, not the gate).
-        let tracker = ctx.read_state.as_ref().expect("wired");
+        let tracker = ctx.read_state().expect("wired");
         let observed = tracker.observe_mtime(&target);
         tracker.record_read_bytes(&target, b"observed", observed);
         let error = tool_out(
@@ -6143,8 +6135,7 @@ mod tests {
             "no raw bytes leak into the reply"
         );
         let entry = ctx
-            .read_state
-            .as_ref()
+            .read_state()
             .expect("wired")
             .test_entry(&file)
             .expect("the observation landed");
@@ -6176,8 +6167,8 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let file = write_png(&dir, "logo.png", 4, 4);
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-            .with_read_state(crate::tools::read_state::ReadStateTracker::new_shared())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_read_state(crate::toolkit::read_state::ReadStateTracker::new_shared())
             .with_accepts_images(true);
         let _ = tool_out(
             &registry,
@@ -6188,8 +6179,7 @@ mod tests {
         .await
         .expect("image read succeeds");
         let entry = ctx
-            .read_state
-            .as_ref()
+            .read_state()
             .expect("wired")
             .test_entry(&file)
             .expect("the image observation landed");
@@ -6211,11 +6201,11 @@ mod tests {
         let small = dir.join("small.txt");
         std::fs::write(&small, "small body\n").expect("writes");
         let big = dir.join("big.txt");
-        let big_body = "x".repeat(crate::tools::read_state::PER_FILE_CONTENT_CAP_BYTES + 1);
+        let big_body = "x".repeat(crate::toolkit::read_state::PER_FILE_CONTENT_CAP_BYTES + 1);
         std::fs::write(&big, &big_body).expect("writes");
         let registry = builtin_registry();
         let ctx = tracked_ctx(&dir);
-        let tracker = ctx.read_state.as_ref().expect("wired");
+        let tracker = ctx.read_state().expect("wired");
         let _ = tool_out(
             &registry,
             "read",
@@ -6375,8 +6365,8 @@ mod tests {
         let registry = builtin_registry();
         // Explicitly-constructed context without the ledger: the byte-level
         // pre-225 face (the 193 `file_history: None` shape).
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        assert!(ctx.read_state.is_none(), "the bypass face");
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        assert!(ctx.read_state().is_none(), "the bypass face");
         tool_out(
             &registry,
             "write",
@@ -6407,8 +6397,7 @@ mod tests {
         // ledger-gated); the freshness gate catches the change at the next
         // edit, not at the shell boundary. Backdate the observation first
         // so the shell write lands strictly after it (mtime granularity).
-        ctx.read_state
-            .as_ref()
+        ctx.read_state()
             .expect("wired")
             .test_backdate_entry(&file, 60_000);
         let _ = tool_out(
@@ -6501,14 +6490,14 @@ mod tests {
         let run_rs = flatten(&read("shadow-cli", "run.rs"));
         assert!(
             run_rs.contains(
-                "context=context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared());"
+                "context=context.with_read_state(shadow_core::toolkit::read_state::ReadStateTracker::new_shared());"
             ),
             "the CLI assembly factory wires the freshness ledger"
         );
         let sdk_lib = flatten(&read("shadow-sdk", "lib.rs"));
         assert!(
             sdk_lib.contains(
-                ".with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared())"
+                ".with_read_state(shadow_core::toolkit::read_state::ReadStateTracker::new_shared())"
             ),
             "the SDK assembly factory wires the freshness ledger"
         );
@@ -6645,7 +6634,7 @@ mod tests {
         // and the shell path runs.
         if let Some(error) = super::shell_unavailable_error() {
             let (dir, _guard) = temp_dir();
-            let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+            let ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
             let registry = builtin_registry();
             let bash = registry.get("bash").expect("bash registered");
             let out = bash
@@ -6668,15 +6657,16 @@ mod tests {
         root: std::path::PathBuf,
     }
 
-    impl crate::tools::SandboxGate for TestSandbox {
+    impl crate::toolkit::SandboxGate for TestSandbox {
         fn exec(
             &self,
             _command: &str,
             _cwd: &std::path::Path,
             _timeout: std::time::Duration,
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             Box::pin(async move {
-                Ok(crate::tools::SandboxedOutput {
+                Ok(crate::toolkit::SandboxedOutput {
                     output: String::new(),
                     success: true,
                 })
@@ -6689,7 +6679,8 @@ mod tests {
             timeout: std::time::Duration,
             _extra_writable: &[std::path::PathBuf],
             _extra_readonly: &[std::path::PathBuf],
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             self.exec(command, cwd, timeout)
         }
         fn check_path(&self, path: &std::path::Path) -> Result<(), String> {
@@ -6713,10 +6704,11 @@ mod tests {
         // boundary, not just `read` (contract 043): a `../../etc/shadow`
         // escape is rejected up front.
         let (dir, _guard) = temp_dir();
-        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> =
             Arc::new(TestSandbox { root: dir.clone() });
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox),
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(sandbox),
         );
         let registry = builtin_registry();
         for (tool, args) in [
@@ -6777,7 +6769,7 @@ mod tests {
         // markers) because re-application was assumed (falsely) idempotent.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("alpha.txt"), "noise\nneedle here\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -6811,7 +6803,7 @@ mod tests {
         std::fs::write(dir.join("alpha.txt"), "noise\nneedle here\n").expect("writes");
         std::fs::write(dir.join("beta.txt"), "first\nsecond needle\nneedle again\n")
             .expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -6846,7 +6838,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("code.rs"), "fn main() { needle }\n").expect("writes");
         std::fs::write(dir.join("doc.md"), "needle in prose\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -6879,7 +6871,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".hidden")).expect("hidden dir");
         std::fs::write(dir.join(".hidden/secret.txt"), "needle\n").expect("hidden hit");
         std::fs::write(dir.join("visible.txt"), "needle\n").expect("visible hit");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -6897,8 +6889,8 @@ mod tests {
     // --- contract 218: glob traversal = the grep walker ----------------
 
     /// Runs the `glob` tool against a fresh default context rooted at `dir`.
-    async fn glob_run(dir: &Path, pattern: &str) -> Result<crate::tools::ToolOutput, ToolError> {
-        let ctx = crate::tools::ToolContext::new(dir.to_path_buf(), std::env::temp_dir());
+    async fn glob_run(dir: &Path, pattern: &str) -> Result<crate::toolkit::ToolOutput, ToolError> {
+        let ctx = crate::toolkit::ToolContext::new(dir.to_path_buf(), std::env::temp_dir());
         let registry = builtin_registry();
         registry
             .get("glob")
@@ -7078,8 +7070,8 @@ mod tests {
         let (dir, _guard) = temp_dir();
         std::fs::create_dir_all(dir.join("src")).expect("tree");
         std::fs::write(dir.join("src/needle.txt"), "x").expect("hit");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.cancel
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.cancel()
             .set(Arc::new(std::sync::atomic::AtomicBool::new(true)))
             .expect("the cancel slot is free");
         let registry = builtin_registry();
@@ -7114,7 +7106,7 @@ mod tests {
         // Contract 218: `pattern` stays required — a missing argument is
         // rejected before any path resolution.
         let (dir, _guard) = temp_dir();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let err = registry
             .get("glob")
@@ -7130,9 +7122,9 @@ mod tests {
         // Contract 218: the sandbox boundary check runs BEFORE any walk —
         // the contract 043 lexical check is untouched by the rewrite.
         let (dir, _guard) = temp_dir();
-        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> =
             Arc::new(TestSandbox { root: dir.clone() });
-        let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir()).with_sandbox(sandbox);
+        let ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir()).with_sandbox(sandbox);
         let registry = builtin_registry();
         let err = registry
             .get("glob")
@@ -7176,7 +7168,7 @@ mod tests {
         std::fs::write(dir.join("real/src/a.rs"), "x").expect("hit");
         let link = dir.join("link");
         std::os::unix::fs::symlink(dir.join("real"), &link).expect("symlink");
-        let ctx = crate::tools::ToolContext::new(link, std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(link, std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("glob")
@@ -7242,7 +7234,7 @@ mod tests {
         let out = glob_run(&dir, "*.txt").await.expect("ok");
         let body = unwrap_external(&out.text);
         assert!(
-            body.contains(crate::tools::TRUNCATION_NOTE),
+            body.contains(crate::toolkit::TRUNCATION_NOTE),
             "the truncation note stamps a budget-stopped walk"
         );
         let match_count = body.lines().count();
@@ -7265,7 +7257,7 @@ mod tests {
         binary.extend_from_slice(b"\x00\x00more\x00nul bytes");
         std::fs::write(dir.join("blob.bin"), binary).expect("writes");
         std::fs::write(dir.join("text.txt"), "needle\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -7288,7 +7280,7 @@ mod tests {
         // byte-for-byte (contract 157 backward compatibility).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("file.txt"), "plain\nmatch me\nother\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -7309,7 +7301,7 @@ mod tests {
         // a panic (contract 157).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -7334,9 +7326,9 @@ mod tests {
         // cancellation error instead of scanning the tree (contract 157).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "needle\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let _ = ctx.cancel.set(flag);
+        let _ = ctx.cancel().set(flag);
         let registry = builtin_registry();
         let err = registry
             .get("grep")
@@ -7364,7 +7356,7 @@ mod tests {
         // fails with EIO for every reader including root — the same
         // per-file error path as EACCES without depending on the test
         // user's ability to chmod (root bypasses permission bits).
-        let ctx = crate::tools::ToolContext::new(
+        let ctx = crate::toolkit::ToolContext::new(
             std::path::Path::new("/proc/self").to_path_buf(),
             std::env::temp_dir(),
         );
@@ -7414,7 +7406,7 @@ mod tests {
             writeln!(content, "hit {n:05} padding padding padding").expect("string writes");
         }
         std::fs::write(dir.join("big.txt"), content).expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -7427,7 +7419,7 @@ mod tests {
             .expect("search succeeds");
         let body = unwrap_external(&out.text);
         assert!(
-            body.contains(crate::tools::TRUNCATION_NOTE),
+            body.contains(crate::toolkit::TRUNCATION_NOTE),
             "collection stop is stamped with the note: {} chars",
             body.chars().count()
         );
@@ -7454,7 +7446,7 @@ mod tests {
             }
             std::fs::write(dir.join(format!("f{i:02}.txt")), content).expect("writes");
         }
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -7467,7 +7459,7 @@ mod tests {
             .expect("search succeeds");
         let body = unwrap_external(&out.text);
         assert!(
-            body.contains(crate::tools::TRUNCATION_NOTE),
+            body.contains(crate::toolkit::TRUNCATION_NOTE),
             "tree-wide stop is stamped with the note: {} chars",
             body.chars().count()
         );
@@ -7516,7 +7508,7 @@ mod tests {
         }
         std::fs::write(dir.join("w.txt"), &content).expect("writes");
         std::fs::write(dir.join("crlf.txt"), "a\r\nb\r\nc\r\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let read = registry.get("read").expect("read registered");
         let windowed = read
@@ -7561,7 +7553,7 @@ mod tests {
             .await
             .expect_err("0 is not a 1-based line number");
         assert!(
-            matches!(zero, crate::tools::ToolError::InvalidArguments { .. }),
+            matches!(zero, crate::toolkit::ToolError::InvalidArguments { .. }),
             "{zero}"
         );
     }
@@ -7574,12 +7566,12 @@ mod tests {
         // bounded alternative — which then reads only its range.
         let (dir, _guard) = temp_dir();
         let mut big: Vec<u8> =
-            Vec::with_capacity(crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize + 4);
-        while big.len() <= crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize {
+            Vec::with_capacity(crate::builtin::image::MAX_SOURCE_FILE_BYTES as usize + 4);
+        while big.len() <= crate::builtin::image::MAX_SOURCE_FILE_BYTES as usize {
             big.extend_from_slice(b"x\n");
         }
         std::fs::write(dir.join("big.log"), &big).expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let read = registry.get("read").expect("read registered");
         let err = read
@@ -7587,7 +7579,7 @@ mod tests {
             .await
             .expect_err("oversize text read is rejected");
         match err {
-            crate::tools::ToolError::Execution { message, .. } => {
+            crate::toolkit::ToolError::Execution { message, .. } => {
                 assert!(message.contains("read cap"), "{message}");
                 assert!(message.contains("offset"), "{message}");
             }
@@ -7609,7 +7601,7 @@ mod tests {
         // memory until the timeout drops the future (the detached thread
         // itself never exits).
         let (dir, _guard) = temp_dir();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let err = registry
             .get("read")
@@ -7618,7 +7610,7 @@ mod tests {
             .await
             .expect_err("character device refused");
         match err {
-            crate::tools::ToolError::Execution { message, .. } => {
+            crate::toolkit::ToolError::Execution { message, .. } => {
                 assert!(message.contains("character device"), "{message}");
             }
             other => panic!("execution error expected: {other}"),
@@ -7635,7 +7627,7 @@ mod tests {
         for name in ["m.txt", "a.txt", "z.txt", "b.txt"] {
             std::fs::write(dir.join(name), "x").expect("writes");
         }
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("ls")
@@ -7657,13 +7649,13 @@ mod tests {
         // a write through a directory symlink to outside is rejected too.
         #[derive(Debug)]
         struct InsideOnly(std::path::PathBuf);
-        impl crate::tools::SandboxGate for InsideOnly {
+        impl crate::toolkit::SandboxGate for InsideOnly {
             fn exec(
                 &self,
                 _command: &str,
                 _cwd: &Path,
                 _timeout: std::time::Duration,
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 Box::pin(async { Err("not used".to_owned()) })
             }
@@ -7674,7 +7666,7 @@ mod tests {
                 timeout: std::time::Duration,
                 _extra_writable: &[std::path::PathBuf],
                 _extra_readonly: &[std::path::PathBuf],
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 self.exec(command, cwd, timeout)
             }
@@ -7693,9 +7685,9 @@ mod tests {
         std::fs::write(outside.join("secret.txt"), "top secret\n").expect("writes");
         std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("leak.txt"))
             .expect("file symlink");
-        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(InsideOnly(dir.clone()));
-        let ctx =
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox);
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> = Arc::new(InsideOnly(dir.clone()));
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_sandbox(sandbox);
         let registry = builtin_registry();
         let err = registry
             .get("read")
@@ -7704,7 +7696,7 @@ mod tests {
             .await
             .expect_err("resolved symlink target is re-checked");
         match err {
-            crate::tools::ToolError::Execution { message, .. } => {
+            crate::toolkit::ToolError::Execution { message, .. } => {
                 assert!(message.contains("outside sandbox"), "{message}");
             }
             other => panic!("boundary error expected: {other}"),
@@ -7733,7 +7725,7 @@ mod tests {
             .await
             .expect_err("parent canonicalize re-check rejects the outside dir");
         match err {
-            crate::tools::ToolError::Execution { message, .. } => {
+            crate::toolkit::ToolError::Execution { message, .. } => {
                 assert!(message.contains("outside sandbox"), "{message}");
             }
             other => panic!("boundary error expected: {other}"),
@@ -7749,14 +7741,15 @@ mod tests {
         // Ask policy still parks at the approval gate (contract 153).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("f.txt"), "hello\n").expect("writes");
-        let gate: Arc<dyn crate::tools::PermissionGate> = Arc::new(crate::tools::PolicyGate::new(
-            shadow_execpolicy::PermissionModel::new(
+        let gate: Arc<dyn crate::toolkit::PermissionGate> = Arc::new(
+            crate::toolkit::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
                 shadow_execpolicy::ApprovalPolicy::Ask,
                 shadow_execpolicy::rules::RuleFile::default(),
-            ),
-        ));
+            )),
+        );
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_permission(gate),
         );
         let registry = builtin_registry();
         registry
@@ -7783,7 +7776,7 @@ mod tests {
             .await
             .expect_err("bash parks on the same Ask verdict");
         assert!(
-            matches!(parked, crate::tools::ToolError::PermissionRequired { .. }),
+            matches!(parked, crate::toolkit::ToolError::PermissionRequired { .. }),
             "{parked}"
         );
     }
@@ -7804,9 +7797,9 @@ mod tests {
         std::fs::create_dir_all(&outside).expect("outside dir");
         std::os::unix::fs::symlink(outside.join("missing.txt"), dir.join("dangle"))
             .expect("file symlink");
-        let sandbox: Arc<dyn crate::tools::SandboxGate> = inside_only_sandbox(dir.clone());
-        let ctx =
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox);
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> = inside_only_sandbox(dir.clone());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_sandbox(sandbox);
         let registry = builtin_registry();
         let err = registry
             .get("write")
@@ -7818,7 +7811,7 @@ mod tests {
             .await
             .expect_err("dangling symlink to outside is refused");
         match err {
-            crate::tools::ToolError::Execution { message, .. } => {
+            crate::toolkit::ToolError::Execution { message, .. } => {
                 assert!(message.contains("outside sandbox"), "{message}");
             }
             other => panic!("boundary error expected: {other}"),
@@ -7864,13 +7857,16 @@ mod tests {
             deny: vec![format!("edit {}", lexical.display())],
             ..Default::default()
         };
-        let gate: Arc<dyn crate::tools::PermissionGate> = Arc::new(crate::tools::PolicyGate::new(
-            shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
-        ));
-        let sandbox: Arc<dyn crate::tools::SandboxGate> = inside_only_sandbox(dir.clone());
+        let gate: Arc<dyn crate::toolkit::PermissionGate> = Arc::new(
+            crate::toolkit::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
+                shadow_execpolicy::ApprovalPolicy::Ask,
+                rules,
+            )),
+        );
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> = inside_only_sandbox(dir.clone());
         let captured: Arc<CaptureEditHook> =
             Arc::new(CaptureEditHook(std::sync::Mutex::new(Vec::new())));
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_sandbox(sandbox)
             .with_permission(gate);
         let err = builtin_registry()
@@ -7887,7 +7883,7 @@ mod tests {
             .await
             .expect_err("the lexical-spelling deny rule fires");
         assert!(
-            matches!(err, crate::tools::ToolError::PermissionRequired { .. }),
+            matches!(err, crate::toolkit::ToolError::PermissionRequired { .. }),
             "{err}"
         );
         assert_eq!(
@@ -7897,8 +7893,8 @@ mod tests {
         );
         // The rule-free face: the edit proceeds and the hook sees the same
         // lexical spelling the lsp tool would have opened the document by.
-        let hook_ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-            .with_lsp_edit_hook(Arc::clone(&captured) as Arc<dyn crate::tools::LspEditHook>);
+        let hook_ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_lsp_edit_hook(Arc::clone(&captured) as Arc<dyn crate::toolkit::LspEditHook>);
         builtin_registry()
             .get("edit")
             .expect("edit registered")
@@ -7929,7 +7925,7 @@ mod tests {
         // no resolution cost.
         let (dir, _guard) = temp_dir();
         std::os::unix::fs::symlink("later.txt", dir.join("soon")).expect("symlink");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         builtin_registry()
             .get("write")
             .expect("write registered")
@@ -7982,7 +7978,7 @@ mod tests {
         // dropping the window the model believes it got.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("pic.png"), b"not really a png").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let err = builtin_registry()
             .get("read")
             .expect("read registered")
@@ -7993,7 +7989,7 @@ mod tests {
             .await
             .expect_err("line window args on an image are rejected");
         assert!(
-            matches!(err, crate::tools::ToolError::InvalidArguments { .. }),
+            matches!(err, crate::toolkit::ToolError::InvalidArguments { .. }),
             "{err}"
         );
     }
@@ -8021,7 +8017,7 @@ mod tests {
         // NO external-data boundary, `[Image: …]` shape and dimensions
         // intact.
         let tricky = std::env::temp_dir().join("im\u{200B}g\u{202E}ery<sys>.png");
-        let meta = crate::tooling::image::image_meta_line(&tricky, 100, 50, 50, 25);
+        let meta = crate::builtin::image::image_meta_line(&tricky, 100, 50, 50, 25);
         assert!(meta.starts_with("[Image: source: "), "shape kept: {meta}");
         assert!(
             !meta.contains('\u{200B}') && !meta.contains('\u{202E}'),
@@ -8048,13 +8044,13 @@ mod tests {
         // reject the resolved outside target on the re-check.
         #[derive(Debug)]
         struct InsideOnly(std::path::PathBuf);
-        impl crate::tools::SandboxGate for InsideOnly {
+        impl crate::toolkit::SandboxGate for InsideOnly {
             fn exec(
                 &self,
                 _command: &str,
                 _cwd: &Path,
                 _timeout: std::time::Duration,
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 Box::pin(async { Err("not used".to_owned()) })
             }
@@ -8065,7 +8061,7 @@ mod tests {
                 timeout: std::time::Duration,
                 _extra_writable: &[std::path::PathBuf],
                 _extra_readonly: &[std::path::PathBuf],
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 self.exec(command, cwd, timeout)
             }
@@ -8090,7 +8086,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("escape")).expect("symlink");
         // No sandbox: the search still works through the symlink (resolved),
         // proving canonicalization does not break legitimate symlink roots.
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let out = registry
             .get("grep")
@@ -8103,7 +8099,7 @@ mod tests {
             .expect("search through symlink root succeeds");
         let body = unwrap_external(&out.text);
         assert_eq!(body, "secret.txt:1:needle", "resolved root reports hits");
-        let ctx_sandboxed = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx_sandboxed = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_sandbox(Arc::new(InsideOnly(dir.clone())));
         // The symlink itself is inside `dir` (approved), but its canonical
         // target is the outside temp dir — the re-check must reject it.
@@ -8132,7 +8128,7 @@ mod tests {
         std::fs::write(dir.join("lf.txt"), b"needle\nplain\n").expect("writes");
         std::fs::write(dir.join("dollar.txt"), b"a$b\nplain\n").expect("writes");
         std::fs::write(dir.join("price.txt"), b"cost $5\nplain\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         for (pattern, expect_crlf, expect_lf) in [
             ("needle$", "crlf.txt:1:needle", "lf.txt:1:needle"),
@@ -8222,7 +8218,7 @@ mod tests {
         // error, never a silent degrade into an unfiltered whole-tree search.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "needle\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         for bad in [
             serde_json::json!("*.rs"),
@@ -8266,7 +8262,7 @@ mod tests {
         // opaque NotAllowed error (or the legacy silent never-match).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "x\ny\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let err = registry
             .get("grep")
@@ -8296,7 +8292,7 @@ mod tests {
         // semantics).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("bad.bin"), b"needle \xff\xfe end\n").expect("writes");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let err = registry
             .get("grep")
@@ -8348,7 +8344,7 @@ mod tests {
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         let start = source
             .find("/// `grep` — regex search over a file or a directory tree")
@@ -8391,7 +8387,7 @@ mod tests {
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         let start = source
             .find("/// `grep` — regex search over a file or a directory tree")
@@ -8415,7 +8411,7 @@ mod tests {
         // budget stays one constant family end to end: the tool's stop and
         // the orchestrator's single-result limit are the same value, never
         // a second cap.
-        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+        use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
         let (dir, _guard) = temp_dir();
         // 30 files × 100 lines × ~20 chars ≈ 60K+ chars of hits: over the
         // 50K single limit, under the 200K aggregate.
@@ -8429,7 +8425,7 @@ mod tests {
         }
         let spill_dir = dir.join("spill");
         std::fs::create_dir_all(&spill_dir).expect("spill dir");
-        let ctx = Arc::new(crate::tools::ToolContext::new(
+        let ctx = Arc::new(crate::toolkit::ToolContext::new(
             dir.clone(),
             spill_dir.clone(),
         ));
@@ -8437,14 +8433,14 @@ mod tests {
         let orchestrator = ToolOrchestrator::new(
             Arc::clone(&registry),
             ResultLimits {
-                single_result_chars: crate::tools::SINGLE_RESULT_LIMIT_CHARS,
-                aggregate_chars: crate::tools::AGGREGATE_LIMIT_CHARS,
+                single_result_chars: crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
+                aggregate_chars: crate::toolkit::AGGREGATE_LIMIT_CHARS,
             },
         );
         let outcomes = orchestrator
             .execute(
                 ctx,
-                vec![crate::tools::ToolCallRequest {
+                vec![crate::toolkit::ToolCallRequest {
                     call_id: "grep-1".to_owned(),
                     tool_name: "grep".to_owned(),
                     arguments: serde_json::json!({
@@ -8464,11 +8460,11 @@ mod tests {
         match &outcome.reference {
             shadow_protocol::ToolResultRef::Inline(inline) => {
                 assert!(
-                    inline.contains(crate::tools::TRUNCATION_NOTE),
+                    inline.contains(crate::toolkit::TRUNCATION_NOTE),
                     "the stop is stamped with the same truncation note family"
                 );
                 assert!(
-                    inline.chars().count() < crate::tools::SINGLE_RESULT_LIMIT_CHARS + 2_000,
+                    inline.chars().count() < crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 2_000,
                     "output is bounded at the source: {} chars",
                     inline.chars().count()
                 );
@@ -8494,10 +8490,11 @@ mod tests {
         // Tools on an inside path pass the boundary and execute normally.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "content\n").expect("writes");
-        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+        let sandbox: Arc<dyn crate::toolkit::SandboxGate> =
             Arc::new(TestSandbox { root: dir.clone() });
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox),
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(sandbox),
         );
         let registry = builtin_registry();
         let read = registry
@@ -8531,13 +8528,13 @@ mod tests {
             .arg(&fifo)
             .status()
             .expect("mkfifo runs");
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(100);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_millis(100));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "c1".to_owned(),
             tool_name: "read".to_owned(),
             arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
@@ -8564,7 +8561,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("small.txt"), "hello").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let read = registry
             .get("read")
             .expect("read registered")
@@ -8607,19 +8604,19 @@ mod tests {
         // group kill still reaches the grandchild.
         kill_stale_probe(magic);
         let (dir, _guard) = temp_dir();
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         // The budget must clear the host's spawn latency (measured 60-200 ms
         // on this machine): the spawn blocks the async worker, so the inner
         // deadline cannot fire until it completes — a budget the spawn alone
         // can exhaust would let the outer drop preempt the graceful path
         // regardless of the anchor (contract 133; the sibling partial-output
         // test uses the same 500 ms budget).
-        ctx.timeout = std::time::Duration::from_millis(500);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        ctx.set_timeout(std::time::Duration::from_millis(500));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "cbash".to_owned(),
             tool_name: "bash".to_owned(),
             // A unique non-round probe token so `pgrep -f` cannot match an
@@ -8671,7 +8668,7 @@ mod tests {
         std::fs::create_dir(&sub).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "cd sub && pwd" }))
             .await
@@ -8703,7 +8700,7 @@ mod tests {
         std::fs::create_dir(&sub).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         for command in ["pwd", "cd sub && cd .. && pwd"] {
             let out = bash
                 .run(&ctx, serde_json::json!({ "command": command }))
@@ -8729,7 +8726,7 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "cd sub && pwd" }))
             .await
@@ -8761,12 +8758,12 @@ mod tests {
         let (dir, _guard) = temp_dir();
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = Arc::new(builtin_registry());
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::clone(&registry),
-            crate::tools::ResultLimits::default(),
+            crate::toolkit::ResultLimits::default(),
         );
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        let call = crate::tools::ToolCallRequest {
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let call = crate::toolkit::ToolCallRequest {
             tool_name: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cd sub && pwd" }),
             original_order: 0,
@@ -8817,7 +8814,7 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         // `exec` replaces the shell before any EXIT trap runs — the
         // documented silent-degrade arm: no notice, no residue, no error.
         // (A plain `exit` no longer degrades: the trap fires on the way out
@@ -8855,20 +8852,20 @@ mod tests {
                 f.write_str("ShellExecGate")
             }
         }
-        impl crate::tools::SandboxGate for ShellExecGate {
+        impl crate::toolkit::SandboxGate for ShellExecGate {
             fn exec(
                 &self,
                 command: &str,
                 cwd: &std::path::Path,
                 _timeout: std::time::Duration,
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 let outcome = std::process::Command::new("sh")
                     .arg("-c")
                     .arg(command)
                     .current_dir(cwd)
                     .output()
-                    .map(|out| crate::tools::SandboxedOutput {
+                    .map(|out| crate::toolkit::SandboxedOutput {
                         output: format!(
                             "{}{}",
                             String::from_utf8_lossy(&out.stdout),
@@ -8886,7 +8883,7 @@ mod tests {
                 timeout: std::time::Duration,
                 _extra_writable: &[std::path::PathBuf],
                 _extra_readonly: &[std::path::PathBuf],
-            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
             {
                 self.exec(command, cwd, timeout)
             }
@@ -8899,8 +8896,8 @@ mod tests {
         std::fs::create_dir(&sub).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.sandbox = Some(Arc::new(ShellExecGate));
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_sandbox(Some(Arc::new(ShellExecGate)));
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "cd sub && pwd" }))
             .await
@@ -8927,7 +8924,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "false" }))
             .await
@@ -8943,7 +8940,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "exit 7" }))
             .await
@@ -8961,7 +8958,7 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(
                 &ctx,
@@ -8995,7 +8992,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(
                 &ctx,
@@ -9031,7 +9028,7 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(
                 &ctx,
@@ -9063,7 +9060,7 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).expect("sub dir");
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let out = bash
             .run(&ctx, serde_json::json!({ "command": "cd sub && exit" }))
             .await
@@ -9135,25 +9132,26 @@ mod tests {
         //     pretending to distinguish; the clamp is pinned by
         //     `min()` at the argument site, reviewed).
         let (dir, _guard) = temp_dir();
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
         // `command` + optional `timeout` per arm: the honor arm needs a
         // command that OVERSTAYS its per-call budget (echo cannot).
-        let call_with = |command: &str, timeout: serde_json::Value| crate::tools::ToolCallRequest {
-            call_id: "cbash".to_owned(),
-            tool_name: "bash".to_owned(),
-            arguments: match timeout {
-                serde_json::Value::Null => serde_json::json!({ "command": command }),
-                value => serde_json::json!({ "command": command, "timeout": value }),
-            },
-            original_order: 0,
-        };
+        let call_with =
+            |command: &str, timeout: serde_json::Value| crate::toolkit::ToolCallRequest {
+                call_id: "cbash".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: match timeout {
+                    serde_json::Value::Null => serde_json::json!({ "command": command }),
+                    value => serde_json::json!({ "command": command, "timeout": value }),
+                },
+                original_order: 0,
+            };
         // (b) extension arm: 100 ms context default would kill `sleep 1`;
         // per-call 5000 ms lets it finish.
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(100);
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_millis(100));
         let outcomes = orchestrator
             .execute(
                 Arc::new(ctx),
@@ -9175,7 +9173,7 @@ mod tests {
         );
         // (a) honor arm: 300 ms per-call kills `sleep 2` even with the
         // default 120 s context timeout.
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let outcomes = orchestrator
             .execute(
                 Arc::new(ctx),
@@ -9189,7 +9187,7 @@ mod tests {
         );
         // (c) clamp arm: ms value beyond the cap still runs (clamped to
         // the 600 s cap, the command completes normally).
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let outcomes = orchestrator
             .execute(
                 Arc::new(ctx),
@@ -9202,13 +9200,13 @@ mod tests {
             outcomes[0]
         );
         // Absent argument: the context default rides (unchanged shape).
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         #[expect(
             clippy::duration_suboptimal_units,
             reason = "mirrors the DEFAULT_EXEC_TIMEOUT literal under test"
         )]
         let timeout = std::time::Duration::from_secs(120);
-        ctx.timeout = timeout;
+        ctx.set_timeout(timeout);
         let outcomes = orchestrator
             .execute(
                 Arc::new(ctx),
@@ -9228,12 +9226,12 @@ mod tests {
         // (contract 043): the id is sanitized into a single safe component.
         let (dir, _guard) = temp_dir();
         let spill = dir.join("spill");
-        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        let reference = crate::tools::materialize_result_limited(
+        let big = "x".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::toolkit::materialize_result_limited(
             &spill,
             "../../var/tmp/x",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
         let ToolResultRef::Spilled { path } = reference else {
@@ -9261,7 +9259,7 @@ mod tests {
         let file = dir.join("f.txt");
         std::fs::write(&file, "abc").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let edit = registry.get("edit").expect("edit registered");
         let out = edit
             .run(
@@ -9331,7 +9329,7 @@ mod tests {
         let file = dir.join("f.txt");
         std::fs::write(&file, "let x = 1;\n").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let edit = registry.get("edit").expect("edit registered");
         let out = edit
             .run(
@@ -9359,7 +9357,7 @@ mod tests {
         let file = dir.join("f.txt");
         std::fs::write(&file, "foo bar foo").expect("writes");
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         let edit = registry.get("edit").expect("edit registered");
         let out = edit
             .run(
@@ -9380,12 +9378,12 @@ mod tests {
     }
 
     /// A permission gate that denies a fixed set of tool targets.
-    fn denying_gate(deny: &[&str]) -> Arc<dyn crate::tools::PermissionGate> {
+    fn denying_gate(deny: &[&str]) -> Arc<dyn crate::toolkit::PermissionGate> {
         let rules = shadow_execpolicy::rules::RuleFile {
             deny: deny.iter().map(|s| (*s).to_owned()).collect(),
             ..Default::default()
         };
-        Arc::new(crate::tools::PolicyGate::new(
+        Arc::new(crate::toolkit::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
         ))
     }
@@ -9404,7 +9402,8 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "hello\n").expect("writes");
         let gate = denying_gate(&["write", "edit", "apply_patch"]);
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_permission(gate),
         );
         let registry = builtin_registry();
         let cases: [(&str, serde_json::Value); 3] = [
@@ -9429,7 +9428,7 @@ mod tests {
                 .await;
             let err = out.expect_err(&format!("{tool} is denied"));
             assert!(
-                matches!(err, crate::tools::ToolError::PermissionRequired { .. }),
+                matches!(err, crate::toolkit::ToolError::PermissionRequired { .. }),
                 "{tool} returns a permission-required error: {err}"
             );
         }
@@ -9450,11 +9449,12 @@ mod tests {
             allow: vec!["write".to_owned()],
             ..Default::default()
         };
-        let gate = Arc::new(crate::tools::PolicyGate::new(
+        let gate = Arc::new(crate::toolkit::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
         ));
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_permission(gate),
         );
         let registry = builtin_registry();
         let write = registry.get("write").expect("write registered");
@@ -9483,13 +9483,13 @@ mod tests {
             .arg(&fifo)
             .status()
             .expect("mkfifo runs");
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(100);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_millis(100));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "c1".to_owned(),
             tool_name: "read".to_owned(),
             arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
@@ -9506,13 +9506,13 @@ mod tests {
         // The blocking pool was not exhausted: a follow-up regular-file read
         // schedules and completes.
         std::fs::write(dir.join("ok.txt"), "data").expect("writes");
-        let call2 = crate::tools::ToolCallRequest {
+        let call2 = crate::toolkit::ToolCallRequest {
             call_id: "c2".to_owned(),
             tool_name: "read".to_owned(),
             arguments: serde_json::json!({ "path": "ok.txt" }),
             original_order: 0,
         };
-        let ctx2 = Arc::new(crate::tools::ToolContext::new(
+        let ctx2 = Arc::new(crate::toolkit::ToolContext::new(
             dir.clone(),
             std::env::temp_dir(),
         ));
@@ -9552,13 +9552,13 @@ mod tests {
                 }
             }
         });
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_secs(5);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_secs(5));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "c-flood".to_owned(),
             tool_name: "read".to_owned(),
             arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
@@ -9588,13 +9588,13 @@ mod tests {
         // process (the cap latches buffering first) and returns a bounded
         // result instead of exhausting memory (contracts 052 / 122 / 127).
         let (dir, _guard) = temp_dir();
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_secs(5);
-        let orchestrator = crate::tools::ToolOrchestrator::new(
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_timeout(std::time::Duration::from_secs(5));
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
-            crate::tools::orchestrator::ResultLimits::default(),
+            crate::toolkit::orchestrator::ResultLimits::default(),
         );
-        let call = crate::tools::ToolCallRequest {
+        let call = crate::toolkit::ToolCallRequest {
             call_id: "czero".to_owned(),
             tool_name: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cat /dev/zero" }),
@@ -9773,8 +9773,8 @@ mod tests {
     }
 
     /// The standard ssh endpoint literal for tool tests.
-    fn ssh_endpoint() -> crate::tools::SshEndpoint {
-        crate::tools::SshEndpoint {
+    fn ssh_endpoint() -> crate::toolkit::SshEndpoint {
+        crate::toolkit::SshEndpoint {
             host: "prod-host".to_owned(),
             user: "deploy".to_owned(),
             port: 22,
@@ -9785,13 +9785,13 @@ mod tests {
     }
 
     fn ssh_context(
-        permission: Option<Arc<dyn crate::tools::PermissionGate>>,
-    ) -> crate::tools::ToolContext {
+        permission: Option<Arc<dyn crate::toolkit::PermissionGate>>,
+    ) -> crate::toolkit::ToolContext {
         let (dir, _guard) = temp_dir();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
-        ctx.permission = permission;
-        ctx.ssh = Some(crate::tools::SshTarget::Configured(ssh_endpoint()));
-        ctx.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
+        ctx.set_permission(permission);
+        ctx.set_ssh(Some(crate::toolkit::SshTarget::Configured(ssh_endpoint())));
+        ctx.set_ssh_session(Some(Arc::new(std::sync::Mutex::new(None))));
         ctx
     }
 
@@ -9843,7 +9843,7 @@ mod tests {
         // No [ssh] section: the tool answers an explicit configuration
         // error with guidance — never a silent unreachable capability.
         let (dir, _guard) = temp_dir();
-        let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let tool = SshTool;
         let err = tool
             .run(
@@ -9883,7 +9883,7 @@ mod tests {
             .await
             .expect_err("denied command must not execute");
         assert!(
-            matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
+            matches!(&err, crate::toolkit::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
             "ssh denial surfaces as a permission error: {err}"
         );
     }
@@ -9896,7 +9896,7 @@ mod tests {
         // a longer tool timeout was silently cut short).
         let ctx = ssh_context(None);
         let mut ctx = ctx;
-        ctx.timeout = std::time::Duration::from_millis(250);
+        ctx.set_timeout(std::time::Duration::from_millis(250));
         let _guard = scripted_ssh("ok");
         let tool = SshTool;
         tool.run(
@@ -9981,7 +9981,7 @@ mod tests {
             manifest.contains("shadow-ssh"),
             "shadow-core must depend on shadow-ssh (crate reverse wiring)"
         );
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         // Line-anchored: the guard's own source (this match pattern) must
         // not count as a registration site.
@@ -10013,7 +10013,7 @@ mod tests {
     #[derive(Debug)]
     struct RecordingGate(std::sync::Mutex<Vec<String>>);
 
-    impl crate::tools::PermissionGate for RecordingGate {
+    impl crate::toolkit::PermissionGate for RecordingGate {
         fn evaluate(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
             shadow_protocol::lock::lock(&self.0).push(command.to_owned());
             shadow_execpolicy::PermissionVerdict {
@@ -10046,7 +10046,7 @@ mod tests {
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         let start = source.find("async fn dial_session").expect("dial exists");
         let end = source[start..]
@@ -10069,14 +10069,16 @@ mod tests {
         // timeline is simulated around a real execute() call.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("probe.txt"), "x").expect("seed file");
-        let ctx = Arc::new(crate::tools::ToolContext::new(dir, std::env::temp_dir()));
+        let ctx = Arc::new(crate::toolkit::ToolContext::new(dir, std::env::temp_dir()));
         let registry = Arc::new(builtin_registry());
-        let orchestrator =
-            crate::tools::ToolOrchestrator::new(registry, crate::tools::ResultLimits::default());
-        let call = |id: &str, ctx: Arc<crate::tools::ToolContext>| {
+        let orchestrator = crate::toolkit::ToolOrchestrator::new(
+            registry,
+            crate::toolkit::ResultLimits::default(),
+        );
+        let call = |id: &str, ctx: Arc<crate::toolkit::ToolContext>| {
             orchestrator.execute(
                 ctx,
-                vec![crate::tools::ToolCallRequest {
+                vec![crate::toolkit::ToolCallRequest {
                     call_id: id.to_owned(),
                     tool_name: "read".to_owned(),
                     arguments: serde_json::json!({ "path": "probe.txt" }),
@@ -10086,7 +10088,7 @@ mod tests {
         };
         // Face 1: a stale warning pre-existing in the slot is CLEARED at
         // dispatch — the outcome carries nothing.
-        ctx.ssh_warnings
+        ctx.ssh_warnings()
             .lock()
             .expect("slot")
             .push("stale".to_owned());
@@ -10104,13 +10106,13 @@ mod tests {
         // pinned by `test_ssh_outcome_attach_drains_slot_structural` below.
         // Face 3 (drain): a call whose slot carries warnings leaves the
         // slot empty afterwards — the post-exec drain consumed it.
-        ctx.ssh_warnings
+        ctx.ssh_warnings()
             .lock()
             .expect("slot")
             .push("unverified host key".to_owned());
         call("c2", Arc::clone(&ctx)).await;
         assert!(
-            ctx.ssh_warnings.lock().expect("slot").is_empty(),
+            ctx.ssh_warnings().lock().expect("slot").is_empty(),
             "the post-exec drain consumes the slot with the call"
         );
     }
@@ -10126,7 +10128,7 @@ mod tests {
             .and_then(std::path::Path::parent)
             .expect("workspace root");
         let source =
-            std::fs::read_to_string(root.join("crates/shadow-core/src/tools/orchestrator.rs"))
+            std::fs::read_to_string(root.join("crates/shadow-core/src/toolkit/orchestrator.rs"))
                 .expect("orchestrator source readable");
         assert!(
             source.contains("outcome.ssh_warnings = std::mem::take(&mut *slot);"),
@@ -10146,7 +10148,7 @@ mod tests {
             .await
             .expect_err("unknown action must error");
         assert!(
-            matches!(&err, crate::tools::ToolError::InvalidArguments { .. }),
+            matches!(&err, crate::toolkit::ToolError::InvalidArguments { .. }),
             "unknown action surfaces as an argument error: {err}"
         );
         assert_eq!(
@@ -10191,7 +10193,7 @@ mod tests {
             .await
             .expect_err("denied read must not execute");
         assert!(
-            matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
+            matches!(&err, crate::toolkit::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
             "read denial surfaces as a permission error: {err}"
         );
         assert_eq!(scripted_dial_count(), 0, "denied read must not dial");
@@ -10224,7 +10226,7 @@ mod tests {
                 .await
                 .expect_err(&format!("{label} must be denied"));
             assert!(
-                matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
+                matches!(&err, crate::toolkit::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
                 "{label} denial surfaces as a permission error: {err}"
             );
         }
@@ -10238,7 +10240,7 @@ mod tests {
         // with placeholder content.
         let recorder = RecordingGate::new();
         let ctx = ssh_context(Some(
-            Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>
+            Arc::clone(&recorder) as Arc<dyn crate::toolkit::PermissionGate>
         ));
         let _guard = scripted_ssh("ok");
         let tool = SshTool;
@@ -10261,9 +10263,9 @@ mod tests {
         // tool refuses explicitly — remote execution cannot silently
         // bypass sandbox-as-boundary.
         let (dir, _guard) = temp_dir();
-        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.ssh = Some(crate::tools::SshTarget::Configured(ssh_endpoint()));
-        ctx.sandbox = Some(Arc::new(TestSandbox { root: dir }));
+        let mut ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.set_ssh(Some(crate::toolkit::SshTarget::Configured(ssh_endpoint())));
+        ctx.set_sandbox(Some(Arc::new(TestSandbox { root: dir })));
         let _ssh = scripted_ssh("ok");
         let tool = SshTool;
         let err = tool
@@ -10387,7 +10389,7 @@ mod tests {
         // from local bash on the gate.
         let recorder = RecordingGate::new();
         let ctx = ssh_context(Some(
-            Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>
+            Arc::clone(&recorder) as Arc<dyn crate::toolkit::PermissionGate>
         ));
         let _guard = scripted_ssh("ok");
         let tool = SshTool;
@@ -10410,7 +10412,7 @@ mod tests {
         // control characters cannot forge a multi-line approval display.
         let recorder = RecordingGate::new();
         let ctx = ssh_context(Some(
-            Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>
+            Arc::clone(&recorder) as Arc<dyn crate::toolkit::PermissionGate>
         ));
         let _guard = scripted_ssh("ok");
         let tool = SshTool;
@@ -10438,13 +10440,13 @@ mod tests {
         // complete reusable ssh context, never a split assembly.
         let (dir, _guard) = temp_dir();
         let ctx =
-            crate::tools::ToolContext::new(dir, std::env::temp_dir()).with_ssh(ssh_endpoint());
+            crate::toolkit::ToolContext::new(dir, std::env::temp_dir()).with_ssh(ssh_endpoint());
         assert_eq!(
-            ctx.ssh,
-            Some(crate::tools::SshTarget::Configured(ssh_endpoint()))
+            ctx.ssh().cloned(),
+            Some(crate::toolkit::SshTarget::Configured(ssh_endpoint()))
         );
         assert!(
-            ctx.ssh_session.is_some(),
+            ctx.ssh_session().is_some(),
             "with_ssh assembles the session slot"
         );
     }
@@ -10492,7 +10494,7 @@ mod tests {
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         let start = source
             .find("impl Tool for SshTool")
@@ -10528,19 +10530,20 @@ mod tests {
         }
     }
 
-    impl crate::tools::SandboxGate for RecordingSandbox {
+    impl crate::toolkit::SandboxGate for RecordingSandbox {
         fn exec(
             &self,
             command: &str,
             _cwd: &std::path::Path,
             _timeout: std::time::Duration,
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             // Record BEFORE any await so the lock is not held across the
             // future boundary.
             let output = command.to_owned();
             shadow_protocol::lock::lock(&self.0).push(output);
             Box::pin(async move {
-                Ok(crate::tools::SandboxedOutput {
+                Ok(crate::toolkit::SandboxedOutput {
                     output: "sandboxed-ok".to_owned(),
                     success: true,
                 })
@@ -10556,7 +10559,8 @@ mod tests {
             timeout: std::time::Duration,
             _extra_writable: &[std::path::PathBuf],
             _extra_readonly: &[std::path::PathBuf],
-        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>>
+        {
             self.exec(command, cwd, timeout)
         }
         fn check_path(&self, _path: &std::path::Path) -> Result<(), String> {
@@ -10573,7 +10577,7 @@ mod tests {
         // child's env must not carry it. No other test in this binary
         // reads the variable, so no observed value can be perturbed.
         let (dir, _guard) = temp_dir();
-        let ctx = Arc::new(crate::tools::ToolContext::new(
+        let ctx = Arc::new(crate::toolkit::ToolContext::new(
             dir.clone(),
             std::env::temp_dir(),
         ));
@@ -10613,7 +10617,7 @@ mod tests {
         // inspecting a concatenated string (test shape discipline).
         let (dir, _guard) = temp_dir();
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
                 .with_bash_command_prefix("export SHADOW_PREFIX=1".to_owned()),
         );
         let tool = BashTool;
@@ -10636,7 +10640,7 @@ mod tests {
         // Contract 129 zero regression: no configured prefix means the
         // command runs exactly as before — no leading newline is injected.
         let (dir, _guard) = temp_dir();
-        let ctx = Arc::new(crate::tools::ToolContext::new(
+        let ctx = Arc::new(crate::toolkit::ToolContext::new(
             dir.clone(),
             std::env::temp_dir(),
         ));
@@ -10661,8 +10665,8 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let recorder = RecordingGate::new();
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-                .with_permission(Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>)
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_permission(Arc::clone(&recorder) as Arc<dyn crate::toolkit::PermissionGate>)
                 .with_bash_command_prefix("rm -rf /prefix-zone".to_owned()),
         );
         let tool = BashTool;
@@ -10684,8 +10688,8 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let sandbox = RecordingSandbox::new();
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-                .with_sandbox(Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>)
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(Arc::clone(&sandbox) as Arc<dyn crate::toolkit::SandboxGate>)
                 .with_bash_command_prefix("export X=1".to_owned()),
         );
         let tool = BashTool;
@@ -10723,7 +10727,7 @@ mod tests {
         // prefixed path exactly as on the unprefixed one.
         let (dir, _guard) = temp_dir();
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
                 .with_bash_command_prefix("export X=1".to_owned()),
         );
         let tool = BashTool;
@@ -10746,7 +10750,7 @@ mod tests {
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
-        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
             .expect("tooling source");
         let start = source
             .find("impl RemoteExecSession for LiveSshSession")
@@ -10767,9 +10771,9 @@ mod tests {
 
     // --- contract 156: web_search / web_fetch ---
 
-    use crate::tools::ToolContext;
-    use crate::tools::ToolRegistry;
-    use crate::tools::WebSearchTarget;
+    use crate::toolkit::ToolContext;
+    use crate::toolkit::ToolRegistry;
+    use crate::toolkit::WebSearchTarget;
 
     /// A local HTTP mock: binds an ephemeral port, records the last request
     /// (method, path, Authorization header, body) and replays a canned
@@ -10908,7 +10912,7 @@ mod tests {
     fn web_context(target: Option<WebSearchTarget>) -> ToolContext {
         let (dir, _guard) = temp_dir();
         let mut ctx = ToolContext::new(dir, std::env::temp_dir());
-        ctx.web_search = target;
+        ctx.set_web_search(target);
         ctx
     }
 
@@ -10917,7 +10921,7 @@ mod tests {
         ctx: &ToolContext,
         tool: &str,
         args: serde_json::Value,
-    ) -> Result<crate::tools::ToolOutput, ToolError> {
+    ) -> Result<crate::toolkit::ToolOutput, ToolError> {
         registry
             .get(tool)
             .unwrap_or_else(|| panic!("{tool} registered"))
@@ -11347,7 +11351,7 @@ mod tests {
         });
         let (dir, _guard) = temp_dir();
         let mut ctx = ToolContext::new(dir, std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(300);
+        ctx.set_timeout(std::time::Duration::from_millis(300));
         let error = run_tool(
             &registry,
             &ctx,
@@ -11598,7 +11602,7 @@ mod tests {
     async fn test_task_tool_missing_description_rejected() {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let error = run_tool(
             &registry,
             &ctx,
@@ -11646,7 +11650,7 @@ mod tests {
                 .clone()
         }
     }
-    impl crate::tools::SubagentRunner for CapturingTaskRunner {
+    impl crate::toolkit::SubagentRunner for CapturingTaskRunner {
         fn run(
             &self,
             _parent_call_id: Option<&str>,
@@ -11666,11 +11670,11 @@ mod tests {
     async fn test_task_tool_envelope_still_dispatches() {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let runner = std::sync::Arc::new(CapturingTaskRunner::new());
-        ctx.subagent = Some(
-            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
-        );
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         // The legacy JSON-in-prompt envelope keeps dispatching; description
         // rides along as display identity only.
         run_tool(
@@ -11721,7 +11725,7 @@ mod tests {
     #[derive(Debug)]
     struct AnsweringTaskRunner(&'static str);
 
-    impl crate::tools::SubagentRunner for AnsweringTaskRunner {
+    impl crate::toolkit::SubagentRunner for AnsweringTaskRunner {
         fn run(
             &self,
             _parent_call_id: Option<&str>,
@@ -11736,12 +11740,12 @@ mod tests {
     async fn run_task_with_answer(
         answer: &'static str,
         args: serde_json::Value,
-    ) -> Result<crate::tools::ToolOutput, ToolError> {
+    ) -> Result<crate::toolkit::ToolOutput, ToolError> {
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
-        ctx.subagent = Some(std::sync::Arc::new(AnsweringTaskRunner(answer))
-            as std::sync::Arc<dyn crate::tools::SubagentRunner>);
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
+        ctx.set_subagent(Some(std::sync::Arc::new(AnsweringTaskRunner(answer))
+            as std::sync::Arc<dyn crate::toolkit::SubagentRunner>));
         run_tool(&registry, &ctx, crate::subagent::TASK_TOOL_NAME, args).await
     }
 
@@ -11890,11 +11894,11 @@ mod tests {
         // the prompt (append-only, like every other injection).
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let runner = std::sync::Arc::new(CapturingTaskRunner::new());
-        ctx.subagent = Some(
-            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
-        );
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         let _ = run_tool(
             &registry,
             &ctx,
@@ -11925,12 +11929,12 @@ mod tests {
     #[derive(Debug)]
     struct DetachedRunner {
         prompts: std::sync::Mutex<Vec<String>>,
-        completions: std::sync::Mutex<Vec<crate::tools::DelegationCompletion>>,
+        completions: std::sync::Mutex<Vec<crate::toolkit::DelegationCompletion>>,
         notify: std::sync::Arc<tokio::sync::Notify>,
         detached: bool,
     }
 
-    impl crate::tools::SubagentRunner for DetachedRunner {
+    impl crate::toolkit::SubagentRunner for DetachedRunner {
         fn run(
             &self,
             _parent_call_id: Option<&str>,
@@ -11949,7 +11953,7 @@ mod tests {
             &self,
             parent_call_id: Option<&str>,
             prompt: &str,
-        ) -> Option<crate::tools::BackgroundSpawn> {
+        ) -> Option<crate::toolkit::BackgroundSpawn> {
             if !self.detached {
                 return None;
             }
@@ -11963,17 +11967,17 @@ mod tests {
                 .lock()
                 .map_err(std::sync::PoisonError::into_inner)
                 .expect("lock")
-                .push(crate::tools::DelegationCompletion {
+                .push(crate::toolkit::DelegationCompletion {
                     subagent_id: id.clone(),
                     agent_name: "worker".to_owned(),
                     parent_call_id: parent_call_id.map(str::to_owned),
                     outcome: Ok("detached result".to_owned()),
                 });
             self.notify.notify_one();
-            Some(crate::tools::BackgroundSpawn { subagent_id: id })
+            Some(crate::toolkit::BackgroundSpawn { subagent_id: id })
         }
 
-        fn take_completions(&self) -> Vec<crate::tools::DelegationCompletion> {
+        fn take_completions(&self) -> Vec<crate::toolkit::DelegationCompletion> {
             std::mem::take(
                 &mut *self
                     .completions
@@ -12012,11 +12016,11 @@ mod tests {
         // the host's wake source is signalled.
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let runner = detached_runner(true);
-        ctx.subagent = Some(
-            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
-        );
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         let out = run_tool(
             &registry,
             &ctx,
@@ -12034,7 +12038,7 @@ mod tests {
             "the tool result is a handle, not the child's product: {}",
             out.text
         );
-        let completions = crate::tools::SubagentRunner::take_completions(runner.as_ref());
+        let completions = crate::toolkit::SubagentRunner::take_completions(runner.as_ref());
         assert_eq!(completions.len(), 1, "one completion queued");
         assert_eq!(
             completions[0].outcome.as_deref(),
@@ -12042,7 +12046,7 @@ mod tests {
             "the child's product rides the completion record"
         );
         assert!(
-            crate::tools::SubagentRunner::completion_notify_internal(runner.as_ref()).is_some(),
+            crate::toolkit::SubagentRunner::completion_notify_internal(runner.as_ref()).is_some(),
             "the host's wake source is exposed"
         );
     }
@@ -12053,11 +12057,11 @@ mod tests {
         // caller asked for a delegation, not for a concurrency shape.
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let runner = detached_runner(false);
-        ctx.subagent = Some(
-            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
-        );
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         let out = run_tool(
             &registry,
             &ctx,
@@ -12082,11 +12086,11 @@ mod tests {
         // the combination is refused instead of silently dropping one half.
         let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
         let runner = detached_runner(true);
-        ctx.subagent = Some(
-            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>
-        );
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(&runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         let error = run_tool(
             &registry,
             &ctx,
@@ -12118,7 +12122,7 @@ mod tests {
         stopped: std::sync::Mutex<Vec<String>>,
     }
 
-    impl crate::tools::SubagentRunner for StoppableRunner {
+    impl crate::toolkit::SubagentRunner for StoppableRunner {
         fn run(
             &self,
             _parent_call_id: Option<&str>,
@@ -12149,12 +12153,13 @@ mod tests {
     fn run_task_stop(
         runner: &std::sync::Arc<StoppableRunner>,
         args: serde_json::Value,
-    ) -> impl std::future::Future<Output = Result<crate::tools::ToolOutput, ToolError>> {
+    ) -> impl std::future::Future<Output = Result<crate::toolkit::ToolOutput, ToolError>> {
         let (dir, guard) = temp_dir();
         let registry = builtin_registry();
-        let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
-        ctx.subagent =
-            Some(std::sync::Arc::clone(runner) as std::sync::Arc<dyn crate::tools::SubagentRunner>);
+        let mut ctx = crate::toolkit::ToolContext::new(dir, std::env::temp_dir());
+        ctx.set_subagent(Some(
+            std::sync::Arc::clone(runner) as std::sync::Arc<dyn crate::toolkit::SubagentRunner>
+        ));
         async move {
             let outcome = run_tool(&registry, &ctx, "TaskStop", args).await;
             drop(guard);
@@ -12186,7 +12191,7 @@ mod tests {
             "only the named delegation was stopped"
         );
         assert_eq!(
-            crate::tools::SubagentRunner::running_subagents(runner.as_ref()),
+            crate::toolkit::SubagentRunner::running_subagents(runner.as_ref()),
             vec!["child-b".to_owned()],
             "the sibling keeps running"
         );
@@ -12498,9 +12503,9 @@ mod tests {
         });
         let (dir, _guard) = temp_dir();
         let mut ctx = ToolContext::new(dir, std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_secs(20);
+        ctx.set_timeout(std::time::Duration::from_secs(20));
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _ = ctx.cancel.set(std::sync::Arc::clone(&flag));
+        let _ = ctx.cancel().set(std::sync::Arc::clone(&flag));
         let ctx = std::sync::Arc::new(ctx);
         let registry = {
             let mut r = ToolRegistry::new();
@@ -12622,7 +12627,7 @@ mod tests {
             dir.clone(),
         ));
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_file_history(std::sync::Arc::clone(&engine));
 
         let edit = registry.get("edit").expect("edit registered");
@@ -12676,7 +12681,7 @@ mod tests {
             std::sync::Arc::new(FailingBlobFs),
         ));
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_file_history(std::sync::Arc::clone(&engine));
 
         let edit = registry.get("edit").expect("edit registered");
@@ -12715,7 +12720,7 @@ mod tests {
             dir.clone(),
         ));
         let registry = builtin_registry();
-        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+        let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_file_history(std::sync::Arc::clone(&engine));
 
         let bash = registry.get("bash").expect("bash registered");

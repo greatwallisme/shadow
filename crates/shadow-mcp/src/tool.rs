@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use shadow_core::tools::{
+use shadow_core::toolkit::{
     InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
 };
 use shadow_execpolicy::Decision;
@@ -115,7 +115,7 @@ impl Tool for McpTool {
             // MCP tools are external extensions: they go through the same
             // approval pipeline as state-changing built-ins. A `Deny`/`Ask`
             // verdict blocks the call before any server request is made.
-            if let Some(gate) = &ctx.permission {
+            if let Some(gate) = ctx.permission() {
                 let verdict = gate.evaluate(&format!("mcp:{}", self.definition.name));
                 match verdict.decision {
                     Decision::Deny => {
@@ -258,7 +258,7 @@ pub enum McpToolSkipReason {
 /// tool (a lua script tool) is TAKEN OVER, reported through
 /// [`McpRegistrationReport::replaced`] so the displacement is never silent
 /// (review fix V-3). A tool whose name violates the shared extension-name
-/// shape ([`shadow_core::tools::is_valid_extension_tool_name`], contract
+/// shape ([`shadow_core::toolkit::is_valid_extension_tool_name`], contract
 /// 012 revision, review fix PR-2/D2③) is rejected with a warn diagnostic:
 /// the name rides VERBATIM into the wire tool table and the prompt listing
 /// (no server prefix), so rewriting would desynchronize the call name from
@@ -272,7 +272,7 @@ pub fn register_mcp_tools(
 ) -> McpRegistrationReport {
     let mut report = McpRegistrationReport::default();
     for info in tools {
-        if !shadow_core::tools::is_valid_extension_tool_name(&info.name) {
+        if !shadow_core::toolkit::is_valid_extension_tool_name(&info.name) {
             warn_invalid_tool_name(server_name, &info.name);
             report
                 .skipped
@@ -282,15 +282,15 @@ pub fn register_mcp_tools(
         let name = info.name.clone();
         match registry.register_extension_replacing(
             Arc::new(McpTool::new(server_name, Arc::clone(client), info, trusted)),
-            shadow_core::tools::ExtensionTier::Mcp,
+            shadow_core::toolkit::ExtensionTier::Mcp,
         ) {
-            shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
-            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::Registered => {}
+            shadow_core::toolkit::ExtensionRegisterOutcome::Replaced(incumbent) => {
                 warn_replaced_extension(server_name, &name, incumbent);
                 report.replaced.push((name, incumbent));
             }
-            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
-            | shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(_) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
+            | shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByTier(_) => {
                 report
                     .skipped
                     .push((name, McpToolSkipReason::NameCollision));

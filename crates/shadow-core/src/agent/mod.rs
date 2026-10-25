@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::context::{ContextManager, MessageStore};
 use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint};
-use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
+use crate::toolkit::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
 mod compaction;
 mod events;
 mod hooks;
@@ -802,7 +802,7 @@ impl AgentLoop {
         let cancel = CancelFlag::default();
         // The turn's cancel flag reaches the tool layer (contract 153): a
         // parked approval must unwind when the turn is interrupted.
-        let _unused = context.cancel.set(cancel.flag());
+        let _unused = context.cancel().set(cancel.flag());
         // The window/output pair comes from the provider's capability table
         // (the compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no constants of its own. The pair feeds the
@@ -1175,7 +1175,7 @@ impl AgentLoop {
         let date = self.frozen_session_date();
         let mut memo = shadow_protocol::lock::write(&self.environment_memo);
         memo.get_or_insert_with(|| {
-            let mut context = crate::prompt::collect_context(&self.context.cwd.get());
+            let mut context = crate::prompt::collect_context(&self.context.cwd().get());
             // The date stamp lives INSIDE the insertion closure (review
             // round fix): the collect_context clock read is overwritten once
             // at insert and never again — the memo keeps write-once
@@ -1217,8 +1217,8 @@ impl AgentLoop {
         &self,
         dir: std::path::PathBuf,
     ) -> Result<std::path::PathBuf, String> {
-        let old = self.context.cwd.get();
-        self.context.cwd.set(dir.clone());
+        let old = self.context.cwd().get();
+        self.context.cwd().set(dir.clone());
         let mut context = crate::prompt::collect_context(&dir);
         context.date = self.frozen_session_date();
         *shadow_protocol::lock::write(&self.environment_memo) = Some(context);
@@ -1246,7 +1246,7 @@ impl AgentLoop {
         &self,
         dir: std::path::PathBuf,
     ) -> Result<Vec<std::path::PathBuf>, String> {
-        let dirs = self.context.additional_dirs.insert(dir.clone());
+        let dirs = self.context.additional_dirs().insert(dir.clone());
         let hook_context = shadow_hooks::HookContext {
             payload: shadow_hooks::EventPayload::DirAdded {
                 dir,
@@ -1255,7 +1255,7 @@ impl AgentLoop {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
             },
-            ..self.hook_identity_context(self.context.cwd.get())
+            ..self.hook_identity_context(self.context.cwd().get())
         };
         self.fire_host_event(shadow_hooks::HookEvent::DirAdded, hook_context)
             .await?;
@@ -1414,7 +1414,7 @@ impl AgentLoop {
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.
-        if let Some(source) = self.context.lsp_diagnostics.as_ref() {
+        if let Some(source) = self.context.lsp_diagnostics() {
             source.reset_diagnostics();
         }
         self.end_session_compact(true);

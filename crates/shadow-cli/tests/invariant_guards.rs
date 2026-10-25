@@ -835,10 +835,10 @@ fn guard_tool_definition_fields_all_consumed() {
     // and interrupt fields in the orchestrator (contract 072, class guard
     // over the 067 fix).
     let root = workspace_root();
-    let tools_mod = std::fs::read_to_string(root.join("crates/shadow-core/src/tools/mod.rs"))
+    let tools_mod = std::fs::read_to_string(root.join("crates/shadow-core/src/toolkit/mod.rs"))
         .expect("tools/mod.rs readable");
     let orchestrator =
-        std::fs::read_to_string(root.join("crates/shadow-core/src/tools/orchestrator.rs"))
+        std::fs::read_to_string(root.join("crates/shadow-core/src/toolkit/orchestrator.rs"))
             .expect("orchestrator readable");
     let source = format!(
         "{}\n{}",
@@ -1008,7 +1008,7 @@ fn guard_runtime_capabilities_single_shared_point() {
         .next()
         .unwrap_or("");
     assert!(
-        helper.contains("shared.subagent = Some("),
+        helper.contains("shared.set_subagent(Some("),
         "the assembly attaches the subagent runner to the tool context"
     );
     assert!(
@@ -1440,7 +1440,7 @@ fn test_run_entry_awaits_all_mcp_before_first_request() {
                 true,
                 std::time::Duration::from_secs(10),
             )];
-            let registry = shadow_core::tooling::builtin_registry();
+            let registry = shadow_core::builtin::builtin_registry();
             // The aggregate face: one await, full table on return (the
             // face wire_mcp_into_registry runs for run/rpc/serve).
             let (reports, failed) = {

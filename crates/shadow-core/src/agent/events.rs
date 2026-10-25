@@ -703,7 +703,7 @@ impl AgentLoop {
         if images.is_empty() {
             return self.submit_prompt(text);
         }
-        if !self.tool_context().accepts_images {
+        if !self.tool_context().accepts_images() {
             return Err(LoopError::InvalidInject(
                 "this model does not accept image inputs".to_owned(),
             ));
@@ -718,7 +718,7 @@ impl AgentLoop {
             // Dimensions decode from the header when possible (contract 181
             // revision): the ctx estimator prices uploaded images at the
             // vision formula instead of the constant fallback.
-            let (width, height) = crate::tooling::image::probe_dimensions(data);
+            let (width, height) = crate::builtin::image::probe_dimensions(data);
             shadow_provider::ContentPart::Image {
                 media_type: media_type.clone(),
                 data: data.clone(),

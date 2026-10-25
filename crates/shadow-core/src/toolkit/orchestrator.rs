@@ -466,19 +466,17 @@ async fn run_one(
     // dispatch point hands the ToolCall call_id to the tool through the
     // context — the question gate parks under exactly this id (the direct
     // pass that replaced the gate's event-bus sniffing).
-    let call_ctx = ToolContext {
-        call_id: Some(call_id.clone()),
-        ..(*ctx).clone()
-    };
+    let mut call_ctx = (*ctx).clone();
+    call_ctx.set_call_id(Some(call_id.clone()));
     // Contract 227: drain any stale run report BEFORE dispatch — the slot is
     // shared with the base context, so a previous call's report must never
     // attach to this call.
-    if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
+    if let Ok(mut slot) = call_ctx.lua_run_report().lock() {
         slot.take();
     }
     // Contract 120 (SS-1): drain any stale SSH host-key warnings before
     // dispatch — the same shared-slot discipline as the Lua report.
-    if let Ok(mut slot) = call_ctx.ssh_warnings.lock() {
+    if let Ok(mut slot) = call_ctx.ssh_warnings().lock() {
         slot.clear();
     }
     // A tool-declared per-call outer-timeout argument (2026-09-01 CC
@@ -495,8 +493,8 @@ async fn run_one(
         .outer_timeout_arg
         .and_then(|key| args.get(key))
         .and_then(serde_json::Value::as_u64)
-        .map_or(ctx.timeout, |ms| {
-            std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT)
+        .map_or(ctx.timeout(), |ms| {
+            std::time::Duration::from_millis(ms).min(crate::toolkit::MAX_EXEC_TIMEOUT)
         });
     // Contract 208: a self-bounded tool (the task tool) owns its whole-call
     // deadline. Wrapping it in the outer timeout would drop the future
@@ -544,12 +542,12 @@ async fn run_one(
     // slot — drained again so it cannot leak into the next call. A tool
     // dropped by the outer timeout leaves nothing (its detached blocking
     // task dies at the sandbox deadline; the outcome already says so).
-    if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
+    if let Ok(mut slot) = call_ctx.lua_run_report().lock() {
         outcome.lua_report = slot.take();
     }
     // Contract 120 (SS-1): attach the host-key warnings the ssh dial
     // collected — drained again so they cannot leak into the next call.
-    if let Ok(mut slot) = call_ctx.ssh_warnings.lock() {
+    if let Ok(mut slot) = call_ctx.ssh_warnings().lock() {
         outcome.ssh_warnings = std::mem::take(&mut *slot);
     }
     OrderedOutcome {
@@ -633,7 +631,7 @@ fn raw_spill_outcome(
     if !(external && raw_chars > single_limit) {
         return None;
     }
-    let outcome = match spill_result(&ctx.spill_dir, call_id, &output.text) {
+    let outcome = match spill_result(ctx.spill_dir(), call_id, &output.text) {
         Ok(path) => ToolCallOutcome {
             // REQ-SHADOW-036: the raw-spill face still carries the tool's
             // structured notice — the event field is the UIs' source even
@@ -748,7 +746,7 @@ fn finish_outcome(
                 text.push('\n');
                 text.push_str(twin);
             }
-            match materialize_result_counted(&ctx.spill_dir, call_id, &text, single_limit) {
+            match materialize_result_counted(ctx.spill_dir(), call_id, &text, single_limit) {
                 Ok((reference, result_chars)) => {
                     let budget_kind = if reference.is_spilled() {
                         "spilled".to_owned()
@@ -802,7 +800,7 @@ fn finish_outcome(
                 ok: false,
                 refused_by_gate: matches!(
                     error,
-                    crate::tools::ToolError::PermissionRequired { .. }
+                    crate::toolkit::ToolError::PermissionRequired { .. }
                 ),
                 reference: ToolResultRef::Inline(text),
                 budget_kind: "error".to_owned(),
@@ -897,7 +895,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{ResultLimits, ToolCallOutcome, ToolOrchestrator};
-    use crate::tools::{
+    use crate::toolkit::{
         InterruptBehavior, Tool, ToolCallRequest, ToolContext, ToolDefinition, ToolError,
         ToolOutput, ToolRegistry,
     };
@@ -921,7 +919,7 @@ mod tests {
             .unwrap_or_else(|| panic!("raw-spill helper present"));
         let body = &source[helper_start..];
         let raw_spill = body
-            .find("spill_result(&ctx.spill_dir, call_id, &output.text)")
+            .find("spill_result(ctx.spill_dir(), call_id, &output.text)")
             .unwrap_or_else(|| panic!("raw-bytes spill present"));
         // The dispatch needle is the call-site-unique `.as_str()` form:
         // the single-line call spelling drifted with formatting, and the
@@ -1199,7 +1197,7 @@ mod tests {
         registry.register(Arc::new(PanicRead));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (ctx, _guard) = temp_ctx();
-        let witness: Arc<crate::tools::CompletionWitness> =
+        let witness: Arc<crate::toolkit::CompletionWitness> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let outcomes = orchestrator
             .execute_asked_witnessed(
@@ -1458,7 +1456,9 @@ mod tests {
         }));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(5);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(5));
         let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
         assert!(!outcomes[0].ok);
         assert!(
@@ -1505,7 +1505,7 @@ mod tests {
         // A mixed batch [write X, read X] preserves original_order semantics: a
         // same-batch read after a write observes the new content (contract 043).
         let (dir, _guard) = temp_cwd();
-        let registry = crate::tooling::builtin_registry();
+        let registry = crate::builtin::builtin_registry();
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let ctx = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
         let calls = vec![
@@ -1626,12 +1626,12 @@ mod tests {
         // of skipping it (contract 052).
         let guard = crate::agent::testutil::TempDirGuard::new();
         let spill = guard.path().join("my spill dir");
-        let text = "z".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        let reference = crate::tools::materialize_result_limited(
+        let text = "z".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::toolkit::materialize_result_limited(
             &spill,
             "enc",
             &text,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
         assert!(reference.is_spilled(), "oversized result spills");
@@ -1678,7 +1678,7 @@ mod tests {
             lua_report: None,
             ssh_warnings: Vec::new(),
         };
-        let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
+        let reference = crate::toolkit::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
         assert!(reference.is_spilled());
         let spilled = ToolCallOutcome {
@@ -1862,33 +1862,33 @@ mod tests {
         // concurrent spills never write the same file (contract 052).
         let guard = crate::agent::testutil::TempDirGuard::new();
         let spill = guard.path().join("spill");
-        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        let a = crate::tools::materialize_result_limited(
+        let big = "x".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let a = crate::toolkit::materialize_result_limited(
             &spill,
             "",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
-        let b = crate::tools::materialize_result_limited(
+        let b = crate::toolkit::materialize_result_limited(
             &spill,
             "",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
-        let c = crate::tools::materialize_result_limited(
+        let c = crate::toolkit::materialize_result_limited(
             &spill,
             "dup",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
-        let d = crate::tools::materialize_result_limited(
+        let d = crate::toolkit::materialize_result_limited(
             &spill,
             "dup",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
         let ToolResultRef::Spilled { path: pa } = a else {
@@ -1921,16 +1921,16 @@ mod tests {
         // directory on drop (contract 052).
         let (ctx, guard) = temp_ctx();
         let guarded_path = guard.path().to_path_buf();
-        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        crate::tools::materialize_result_limited(
-            &ctx.spill_dir,
+        let big = "x".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
+        crate::toolkit::materialize_result_limited(
+            ctx.spill_dir(),
             "c1",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
         assert!(
-            std::fs::read_dir(&ctx.spill_dir)
+            std::fs::read_dir(ctx.spill_dir())
                 .expect("spill dir exists")
                 .next()
                 .is_some(),
@@ -2051,7 +2051,9 @@ mod tests {
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(10));
         let block_outcome = orchestrator
             .execute(Arc::clone(&ctx), vec![call(0, "cb", "b")])
             .await;
@@ -2098,7 +2100,9 @@ mod tests {
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(10));
         let mut asked = std::collections::HashSet::new();
         asked.insert("c-asked".to_owned());
         let exempt = orchestrator
@@ -2173,7 +2177,9 @@ mod tests {
         registry.register(Arc::new(SelfBoundedSlowTool));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(10));
         let bounded = orchestrator
             .execute(Arc::clone(&ctx), vec![call(0, "c-1", "self-bounded-slow")])
             .await;
@@ -2213,7 +2219,9 @@ mod tests {
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(10));
         let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
         assert!(
             outcomes[0].ok,
@@ -2244,7 +2252,9 @@ mod tests {
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (mut ctx, _guard) = temp_ctx();
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(10));
         let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
         assert!(!outcomes[0].ok, "Cancel tool times out");
         assert!(
@@ -2308,8 +2318,8 @@ mod tests {
             std::fs::read_to_string(format!("{}/src/{rel}", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|_| panic!("{rel} readable"))
         };
-        let mod_src = read("tools/mod.rs");
-        let orch_src = read("tools/orchestrator.rs");
+        let mod_src = read("toolkit/mod.rs");
+        let orch_src = read("toolkit/orchestrator.rs");
         let subagent_src = read("subagent/mod.rs");
         // Whitespace-normalized: a chained read like
         // `.definition()\n    .outer_timeout_arg` must still match its
@@ -2381,7 +2391,7 @@ mod tests {
         // from the outcome's carried char count (contract 068, structural).
         let orch_src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/tools/orchestrator.rs"
+            "/src/toolkit/orchestrator.rs"
         ))
         .expect("orchestrator readable");
         let body = fn_body(&orch_src, "apply_aggregate_budget");
@@ -2397,12 +2407,12 @@ mod tests {
         // budget runs is still metered by its carried count (contract 068).
         let guard = crate::agent::testutil::TempDirGuard::new();
         let spill = guard.path().join("spill");
-        let big = "z".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        let reference = crate::tools::materialize_result_limited(
+        let big = "z".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::toolkit::materialize_result_limited(
             &spill,
             "gone",
             &big,
-            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            crate::toolkit::SINGLE_RESULT_LIMIT_CHARS,
         )
         .expect("spills");
         assert!(reference.is_spilled(), "oversized result spills");
@@ -2441,7 +2451,7 @@ mod tests {
         // CJK spill of N chars carries N, not 3×N UTF-8 bytes (contract 068).
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let text = "中".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let text = "中".repeat(crate::toolkit::SINGLE_RESULT_LIMIT_CHARS + 1);
         let registry = ToolRegistry::new();
         registry.register(read_tool("cjk", &text, concurrent, max));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use shadow_core::agent::{AgentLoop, Clock, SystemClock};
-use shadow_core::tooling::builtin_registry;
-use shadow_core::tooling::run_shell_direct;
+use shadow_core::builtin::builtin_registry;
+use shadow_core::builtin::run_shell_direct;
 use shadow_tui::complete::fuzzy_score;
 use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
@@ -55,9 +55,9 @@ struct DialogApprovalGate {
     /// screen). The payload is the full dialog data — rendering from the
     /// queue front is what keeps "what you see" and "what you decide" the
     /// same ask when more than one is waiting.
-    slot: shadow_core::tools::ParkSlot<
+    slot: shadow_core::toolkit::ParkSlot<
         shadow_tui::render::ApprovalDialog,
-        shadow_core::tools::Approval,
+        shadow_core::toolkit::Approval,
     >,
     /// park -> loop notification ("the queue changed — resync the dialog").
     /// Deliberately payload-free: the queue is the single source of truth, so
@@ -92,8 +92,8 @@ enum QuestionSignal {
 /// with the dialog-open signal on its notify channel.
 fn question_gate_with(
     notify: tokio::sync::mpsc::UnboundedSender<QuestionSignal>,
-) -> std::sync::Arc<shadow_core::tools::ParkQuestionGate> {
-    std::sync::Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+) -> std::sync::Arc<shadow_core::toolkit::ParkQuestionGate> {
+    std::sync::Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
         move |payload, _call_id| {
             let _unused = notify.send(QuestionSignal::Opened {
                 payload: payload.clone(),
@@ -102,13 +102,13 @@ fn question_gate_with(
     )))
 }
 
-impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
+impl shadow_core::toolkit::ApprovalGate for DialogApprovalGate {
     fn approve<'a>(
         &'a self,
         permission_kind: &'a str,
         tool: &'a str,
         text: &'a str,
-    ) -> futures::future::BoxFuture<'a, shadow_core::tools::Approval> {
+    ) -> futures::future::BoxFuture<'a, shadow_core::toolkit::Approval> {
         Box::pin(async move {
             // ParkSlot owns the queue discipline (2026-10-23 queue revision):
             // the ask joins the BACK of the queue and keeps its place — a
@@ -126,7 +126,7 @@ impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
                 },
             );
             let _unused = self.notify.send(ApprovalSignal::Changed);
-            rx.await.unwrap_or(shadow_core::tools::Approval::Deny)
+            rx.await.unwrap_or(shadow_core::toolkit::Approval::Deny)
         })
     }
 }
@@ -135,7 +135,7 @@ impl DialogApprovalGate {
     /// Creates an empty gate whose queue-change signals land on `notify`.
     fn new(notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>) -> Self {
         Self {
-            slot: shadow_core::tools::ParkSlot::new(),
+            slot: shadow_core::toolkit::ParkSlot::new(),
             notify,
         }
     }
@@ -166,7 +166,7 @@ impl DialogApprovalGate {
     /// queue front move together, no second source of truth.
     fn resolve(
         &self,
-        decision: shadow_core::tools::Approval,
+        decision: shadow_core::toolkit::Approval,
     ) -> Option<shadow_tui::render::ApprovalDialog> {
         self.slot.resolve(decision)
     }
@@ -193,7 +193,7 @@ impl DialogApprovalGate {
     /// window (the v1 injection made `has_inflight` lie and ate keystrokes
     /// after Ctrl-C).
     fn cancel_all_deny(&self) {
-        while self.resolve(shadow_core::tools::Approval::Deny).is_some() {}
+        while self.resolve(shadow_core::toolkit::Approval::Deny).is_some() {}
     }
 
     /// Clears residue when a NEW turn starts (contract 153): drains any
@@ -385,7 +385,7 @@ pub async fn run(
         no_approve,
         startup_profile,
         &mut session_id,
-        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::toolkit::ApprovalGate>),
         Some(Arc::clone(&question_gate)),
         debug_pair.as_ref().map(|(_, sink)| sink.clone()),
     )
@@ -410,7 +410,7 @@ pub async fn run(
     // compact fork without per-site wiring.
     let diag_guard = crate::diag::assemble_diag(
         &diag_inputs,
-        std::sync::Arc::clone(&assembled.agent.tool_context().session_id),
+        std::sync::Arc::clone(assembled.agent.tool_context().session_id_cell()),
         diag_log_ring,
         move |alert| {
             let _ = diag_alert_tx.send(alert.clone());
@@ -448,7 +448,7 @@ pub async fn run(
         for line in &seed_warnings {
             err_out(format!("shadow: warning: {line}"));
         }
-        let seeded = assembled.agent.tool_context().additional_dirs.get();
+        let seeded = assembled.agent.tool_context().additional_dirs().get();
         if !seeded.is_empty()
             && let Some(layers) = assembled.mcp_background.layers.as_ref()
         {
@@ -594,8 +594,8 @@ async fn build_agent(
     no_approve: bool,
     startup_profile: shadow_protocol::StartupProfile,
     session_id: &mut Option<String>,
-    approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
-    question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    approval_gate: Option<Arc<dyn shadow_core::toolkit::ApprovalGate>>,
+    question_gate: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
     debug_sink: Option<shadow_provider::DebugSink>,
 ) -> Result<TuiAssembly, String> {
     // The startup face owns the resume target (77ec1b2 review F-11): take
@@ -630,7 +630,7 @@ async fn build_agent(
         startup_profile,
     );
     let mut registry = if effective_profile.is_minimal() {
-        shadow_core::tooling::minimal_core_registry()
+        shadow_core::builtin::minimal_core_registry()
     } else {
         builtin_registry()
     };
@@ -660,7 +660,7 @@ async fn build_agent(
     crate::run::report_agent_spec_warnings(&agent_warnings);
     // One slot for the session: threaded to the sandbox gate AND the tool
     // context (2026-10-03 review F-8 — the compiler forces the sharing).
-    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
     let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
     let mode = config
         .as_ref()
@@ -693,7 +693,7 @@ async fn build_agent(
     // provider credential. Contract 207: both web tools sit outside the
     // Minimal core six — the registration face stays Full-only.
     if !effective_profile.is_minimal() {
-        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
     }
     // Contract 203/204: the LSP manager registers the `lsp` tool (route
     // table only — lazy spawn on the first file access) and rides the
@@ -762,7 +762,7 @@ async fn build_agent(
     // interactive sessions park AskUserQuestion on the dialog gate.
     let context = match question_gate.as_ref() {
         Some(gate) => {
-            context.with_question(Arc::clone(gate) as Arc<dyn shadow_core::tools::QuestionGate>)
+            context.with_question(Arc::clone(gate) as Arc<dyn shadow_core::toolkit::QuestionGate>)
         }
         None => context,
     };
@@ -1014,7 +1014,7 @@ async fn run_tui(
     context: TermContext,
     approval_gate: Arc<DialogApprovalGate>,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
+    question_gate: Arc<shadow_core::toolkit::ParkQuestionGate>,
     question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     memory_tx: tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>,
     memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
@@ -1055,7 +1055,7 @@ async fn run_tui(
     // (the /resume selector's existing no-title row shape).
     let title_pending = fresh_session && session_id.is_some() && !startup_profile.is_minimal();
     let mut session_id = session_id;
-    let branch = current_branch_in(&agent.tool_context().cwd.get());
+    let branch = current_branch_in(&agent.tool_context().cwd().get());
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
     // assembly, where `--no-approve` was already folded into the display
@@ -1100,7 +1100,7 @@ async fn run_tui(
     if let Some(id) = session_id.as_deref() {
         // Contract 230 review fix: the task faces read the SESSION-anchored
         // store root, not the live cwd — a /cd move cannot fork the list.
-        let cwd = agent.tool_context().task_root.clone();
+        let cwd = agent.tool_context().task_root().clone();
         reconcile_task_display(&cwd, &mut model, id);
     }
     // Stripped security keys land on the timeline, not stderr: inside the
@@ -1183,10 +1183,10 @@ async fn run_tui(
     // read at reload time compares against THIS snapshot, never against a
     // re-derived view). Both baselines ADVANCE with a clean apply round
     // (2026-10-02 review fix), so they stay mutable loop state.
-    let config_text = std::fs::read_to_string(tool_context.cwd.get().join("shadow.toml")).ok();
+    let config_text = std::fs::read_to_string(tool_context.cwd().get().join("shadow.toml")).ok();
     let local_config_text = std::fs::read_to_string(
         tool_context
-            .cwd
+            .cwd()
             .get()
             .join(".shadow.local")
             .join("shadow.toml"),
@@ -1200,7 +1200,7 @@ async fn run_tui(
     let (reload_signal_rx, reload_watcher_stop) = if startup_profile.is_minimal() {
         (None, None)
     } else {
-        let (rx, stop) = crate::reload::spawn_extension_reload_watcher(tool_context.cwd.get());
+        let (rx, stop) = crate::reload::spawn_extension_reload_watcher(tool_context.cwd().get());
         (Some(rx), Some(stop))
     };
     // Contract 232: the additional roots' combiner channel — the receiver
@@ -1318,7 +1318,7 @@ async fn run_tui(
     // list quit past the slash arm lingered until the 30-day retention.
     if let Some(sid) = session_id.as_deref() {
         // Contract 230 review fix: the sweep anchors at the session root.
-        let cwd = agent.tool_context().task_root.clone();
+        let cwd = agent.tool_context().task_root().clone();
         sweep_session_tasks(&cwd, sid);
     }
     // The contract-192 clean-close face (the orderly funnel covers every
@@ -1691,7 +1691,7 @@ pub(crate) async fn run_compact_command(
     let mut task_carry_warning = None;
     if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref())
         && let Err(e) =
-            carry_over_and_repoint(agent, &agent.tool_context().task_root.clone(), sid, child)
+            carry_over_and_repoint(agent, &agent.tool_context().task_root().clone(), sid, child)
     {
         task_carry_warning = Some(e.to_string());
     } else {
@@ -1886,17 +1886,21 @@ pub(crate) async fn run_partial_compact_command(
     // identity with no half-switched state (contract 073). A carry failure
     // rides out structurally so the caller folds the child's on-disk truth
     // (display and store in lockstep) alongside the operator notice.
-    let task_carry_warning: Option<String> =
-        match carry_over_and_repoint(agent, &agent.tool_context().task_root.clone(), sid, &child) {
-            // Contract 225 fork disposition: old freshness observations are
-            // void on the switched identity (contract 073 keeps the parent
-            // — and its ledger — on a failed round).
-            Ok(()) => {
-                agent.tool_context().clear_read_state();
-                None
-            }
-            Err(e) => Some(e.to_string()),
-        };
+    let task_carry_warning: Option<String> = match carry_over_and_repoint(
+        agent,
+        &agent.tool_context().task_root().clone(),
+        sid,
+        &child,
+    ) {
+        // Contract 225 fork disposition: old freshness observations are
+        // void on the switched identity (contract 073 keeps the parent
+        // — and its ledger — on a failed round).
+        Ok(()) => {
+            agent.tool_context().clear_read_state();
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    };
     let carry_note = task_carry_warning
         .as_deref()
         .map(|e| format!(" — WARNING: the task list did not move ({e})"))
@@ -1932,10 +1936,10 @@ pub(crate) async fn run_partial_compact_command(
 /// and the panel stays CLOSED (the auto-open is the mutation fold's job —
 /// the audit's "first create/update" letter and the CC resume parity).
 fn reconcile_task_display(cwd: &std::path::Path, model: &mut Model, session_id: &str) {
-    let path = shadow_core::tooling::TaskStore::path(cwd, session_id);
-    if let Ok(file) = shadow_core::tooling::TaskStore::load(&path) {
+    let path = shadow_core::builtin::TaskStore::path(cwd, session_id);
+    if let Ok(file) = shadow_core::builtin::TaskStore::load(&path) {
         model.reset_task_linger_anchors();
-        model.apply_task_snapshot(&shadow_core::tooling::task_snapshots(&file));
+        model.apply_task_snapshot(&shadow_core::builtin::task_snapshots(&file));
         model.tasks_panel_open = false;
     }
 }
@@ -1950,7 +1954,7 @@ fn reconcile_task_display(cwd: &std::path::Path, model: &mut Model, session_id: 
 /// swallowed.
 fn carry_then_refold(agent: &mut AgentLoop, model: &mut Model, from: &str, to: &str, label: &str) {
     // Contract 230 review fix: the carry and the refold read the frozen root.
-    let cwd = agent.tool_context().task_root.clone();
+    let cwd = agent.tool_context().task_root().clone();
     match carry_over_and_repoint(agent, &cwd, from, to) {
         Ok(()) => reconcile_task_display(&cwd, model, to),
         Err(e) => model.error_notice(format!("task list did not move to {label}: {e}")),
@@ -1962,8 +1966,8 @@ fn carry_over_and_repoint(
     cwd: &std::path::Path,
     from: &str,
     to: &str,
-) -> Result<(), shadow_core::tooling::TaskStoreError> {
-    let carried = shadow_core::tooling::TaskStore::carry_over(cwd, from, to);
+) -> Result<(), shadow_core::builtin::TaskStoreError> {
+    let carried = shadow_core::builtin::TaskStore::carry_over(cwd, from, to);
     agent.tool_context().set_session_id(Some(to.to_owned()));
     carried.map(|_moved| ())
 }
@@ -1980,11 +1984,11 @@ fn carry_over_and_repoint(
 /// auto-clear sweep — a fully-completed list whose dwell has elapsed clears;
 /// open work stays for a resume of the same session.
 pub(crate) fn sweep_session_tasks(cwd: &std::path::Path, session_id: &str) {
-    if !shadow_core::tooling::TaskStore::valid_session_id(session_id) {
+    if !shadow_core::builtin::TaskStore::valid_session_id(session_id) {
         return;
     }
-    let _ = shadow_core::tooling::TaskStore::sweep(
-        &shadow_core::tooling::TaskStore::path(cwd, session_id),
+    let _ = shadow_core::builtin::TaskStore::sweep(
+        &shadow_core::builtin::TaskStore::path(cwd, session_id),
         chrono::Utc::now(),
     );
 }
@@ -2416,7 +2420,7 @@ pub(crate) fn open_rewind_picker(
     session_id: Option<&str>,
     model: &mut Model,
 ) -> Option<Vec<shadow_rollout::CheckpointFact>> {
-    let engine = agent.tool_context().file_history.as_ref();
+    let engine = agent.tool_context().file_history();
     if engine.is_none() {
         model.warn_notice(
             "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
@@ -2555,7 +2559,7 @@ fn execute_rewind(
         model.error_notice("rewind: no active session".to_owned());
         return None;
     };
-    let engine = agent.tool_context().file_history.clone();
+    let engine = agent.tool_context().file_history().cloned();
     let mut restored_note = String::new();
     if want_code {
         let Some(engine) = engine.as_ref() else {
@@ -2692,7 +2696,7 @@ fn rearm_additional_watchers(
     let Some(tx) = signal_tx else {
         return;
     };
-    for root in agent.tool_context().additional_dirs.get() {
+    for root in agent.tool_context().additional_dirs().get() {
         let tx = tx.clone();
         let (rx, stop) = crate::reload::spawn_extension_reload_watcher_tuned(root, true);
         stops.push(stop);
@@ -2792,7 +2796,7 @@ pub(crate) fn resume_into_session(
     // the panel. Continuation-fork arms carry the store AFTER this fn
     // returns and re-reconcile there (display and store leave in lockstep).
     // Contract 230 review fix: the display folds the SESSION-anchored store.
-    let cwd = agent.tool_context().task_root.clone();
+    let cwd = agent.tool_context().task_root().clone();
     reconcile_task_display(&cwd, model, target);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
@@ -2843,7 +2847,7 @@ pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
 /// queue is a no-op: the draft survives untouched (the interrupt-with-empty-
 /// queue regression face, contract 197).
 fn restore_queue_into_editor(
-    queued: &shadow_core::tools::QueuedPrompts,
+    queued: &shadow_core::toolkit::QueuedPrompts,
     prompt: &mut crate::editing::LineEdit,
 ) {
     let Some(joined) = queued.restore_joined() else {
@@ -2885,7 +2889,7 @@ fn invalidate_history_recall(
 fn record_drained_submission(
     history: Option<&shadow_rollout::HistoryLog>,
     session_id: Option<&str>,
-    entry: &shadow_core::tools::QueuedPrompt,
+    entry: &shadow_core::toolkit::QueuedPrompt,
     history_nav: &mut crate::history::HistoryNav,
     history_entries_session: &mut Option<String>,
 ) {
@@ -3130,7 +3134,7 @@ fn persist_turn_tail(
 fn dispatch_subagent_view_key_with(
     model: &mut shadow_tui::render::Model,
     event: &crossterm::event::Event,
-    runner: Option<&std::sync::Arc<dyn shadow_core::tools::SubagentRunner>>,
+    runner: Option<&std::sync::Arc<dyn shadow_core::toolkit::SubagentRunner>>,
 ) -> bool {
     if model.subagent_view.is_none() {
         return false;
@@ -3772,7 +3776,7 @@ struct TuiLoop<'a> {
     color: ColorMode,
     approval_gate: &'a DialogApprovalGate,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &'a shadow_core::tools::ParkQuestionGate,
+    question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
     question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
     /// The live face the memory sink forwards to (the boot
@@ -4158,9 +4162,9 @@ async fn event_loop(
     // `/effort` flip reaches the very next dispatch without a re-wire.
     let host = agent.tool_context();
     dispatcher = dispatcher.with_render_cells(shadow_commands::RenderCells {
-        project_dir: host.cwd.shared(),
-        session_id: std::sync::Arc::clone(&host.session_id),
-        effort: std::sync::Arc::clone(&host.effort),
+        project_dir: host.cwd().shared(),
+        session_id: std::sync::Arc::clone(host.session_id_cell()),
+        effort: std::sync::Arc::clone(host.effort_cell()),
     });
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // REQ-SHADOW-043-CLI: the custom commands register here — global
@@ -4237,16 +4241,14 @@ async fn event_loop(
         // ITERATION for the same reason (a /reload swaps the runner).
         let delegation_notify = agent
             .tool_context()
-            .subagent
-            .as_ref()
+            .subagent()
             .and_then(|runner| runner.completion_notify_internal());
         // Whether a DETACHED delegation is live right now (2026-10-22). Gates
         // the band's idle clock below: with no detached child the arm retires
         // entirely, so an idle session pays no wake and no extra paint.
         let band_running = agent
             .tool_context()
-            .subagent
-            .as_ref()
+            .subagent()
             .is_some_and(|runner| !runner.running_delegations().is_empty());
         let idle = tokio::select! {
             () = async {
@@ -4704,7 +4706,7 @@ async fn event_loop(
                 // set — boot's `mcp_background.agent_specs` goes stale the
                 // moment a reload swaps definitions, and the deferred NA-2
                 // check would then audit a snapshot that missed the swap.
-                let live_specs = agent.tool_context().subagent.as_ref().map_or_else(
+                let live_specs = agent.tool_context().subagent().map_or_else(
                     || mcp_background.agent_specs.clone(),
                     |runner| runner.specs_snapshot(),
                 );
@@ -4823,7 +4825,7 @@ async fn event_loop(
                 // the cap the lossless move is to NOT drain: the results wait
                 // for the submit arm below, which delivers them the moment
                 // the operator speaks (that arm also resets the counter).
-                if let Some(runner) = agent.tool_context().subagent.as_ref() {
+                if let Some(runner) = agent.tool_context().subagent() {
                     let queued = runner.queued_completions();
                     if delegation_wake_admits(queued, rewake_chain.as_ref(), &mut warn) {
                         let completions = runner.take_completions();
@@ -4866,9 +4868,9 @@ async fn event_loop(
                 // into history.jsonl, from where Up recalled them into the
                 // input bar as if the operator had typed them (the
                 // 2026-10-22 user report).
-                let mut pending = Some(shadow_core::tools::QueuedPrompt {
+                let mut pending = Some(shadow_core::toolkit::QueuedPrompt {
                     text: first,
-                    origin: shadow_core::tools::QueuedOrigin::Harness,
+                    origin: shadow_core::toolkit::QueuedOrigin::Harness,
                 });
                 'rewake: while let Some(entry) = pending.take() {
                     let line = entry.text.clone();
@@ -4962,7 +4964,7 @@ async fn event_loop(
                                 }
                                 commands_baseline = swap_command_table(
                                     &mut dispatcher,
-                                    &agent.tool_context().cwd.get(),
+                                    &agent.tool_context().cwd().get(),
                                     project_trusted,
                                     &lua_commands,
                                     &skills,
@@ -5128,7 +5130,7 @@ async fn event_loop(
                                 && let Some(active_id) = session_id.as_deref()
                             {
                                 // Contract 230 review fix: session-anchored root.
-                                let cwd = agent.tool_context().task_root.clone();
+                                let cwd = agent.tool_context().task_root().clone();
                                 reconcile_task_display(&cwd, model, active_id);
                             }
                             shadow_tui::render::insert_pivot_notice(
@@ -5297,7 +5299,7 @@ async fn event_loop(
         // bang exec loop and the turn loop); the runner is read here
         // because only the host holds it.
         if model.subagent_view.is_some() {
-            dispatch_subagent_view_key_with(model, &event, agent.tool_context().subagent.as_ref());
+            dispatch_subagent_view_key_with(model, &event, agent.tool_context().subagent());
             continue;
         }
         // The `/resume` picker owns the keyboard exclusively (contract
@@ -5646,7 +5648,7 @@ async fn event_loop(
                         );
                     }
                     ApprovalKey::CancelRequest => {
-                        let _resolved = approval_gate.resolve(shadow_core::tools::Approval::Deny);
+                        let _resolved = approval_gate.resolve(shadow_core::toolkit::Approval::Deny);
                         // Queue revision (2026-10-23): retiring one ask
                         // promotes the next from the same resync (closing the
                         // pane only when the queue is empty).
@@ -5838,7 +5840,7 @@ async fn event_loop(
                 // delivery point once a wake was refused: the completion
                 // notify already fired and will not fire again for what sits
                 // in the queue.
-                if let Some(runner) = agent.tool_context().subagent.as_ref() {
+                if let Some(runner) = agent.tool_context().subagent() {
                     for body in runner
                         .take_completions()
                         .iter()
@@ -5968,7 +5970,7 @@ async fn event_loop(
                             }
                             commands_baseline = swap_command_table(
                                 &mut dispatcher,
-                                &agent.tool_context().cwd.get(),
+                                &agent.tool_context().cwd().get(),
                                 project_trusted,
                                 &lua_commands,
                                 &skills,
@@ -6006,7 +6008,7 @@ async fn event_loop(
                         // The operator's own submission (the idle Enter arm
                         // reaches here) is a USER prompt: history was already
                         // recorded above and the memory faces run.
-                        let mut chain_origin = shadow_core::tools::QueuedOrigin::User;
+                        let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
                         'chain: loop {
                             match drive_turn(
                                 &effective,
@@ -6145,7 +6147,7 @@ async fn event_loop(
                                                 }
                                                 commands_baseline = swap_command_table(
                                                     &mut dispatcher,
-                                                    &agent.tool_context().cwd.get(),
+                                                    &agent.tool_context().cwd().get(),
                                                     project_trusted,
                                                     &lua_commands,
                                                     &skills,
@@ -6664,7 +6666,7 @@ async fn submit_route(
                         // the list did not move.
                         if let Some(active_id) = session_id.as_deref() {
                             // Contract 230 review fix: session-anchored root.
-                            let cwd = agent.tool_context().task_root.clone();
+                            let cwd = agent.tool_context().task_root().clone();
                             reconcile_task_display(&cwd, model, active_id);
                         }
                         model.error_notice(format!(
@@ -7038,7 +7040,7 @@ async fn submit_route(
         // never armed, so no re-root happens and the /reload hint (a
         // filtered command there) is skipped.
         SubmitRoute::Cd(arg) => {
-            let session_cwd = agent.tool_context().cwd.get();
+            let session_cwd = agent.tool_context().cwd().get();
             match arg {
                 None => {
                     model.info_notice(format!("cwd: {}", session_cwd.display()));
@@ -7139,16 +7141,16 @@ async fn submit_route(
         // available but no watcher is armed (the combiner channel is
         // None there).
         SubmitRoute::AddDir(arg) => {
-            let session_cwd = agent.tool_context().cwd.get();
+            let session_cwd = agent.tool_context().cwd().get();
             match arg {
                 None => {
-                    let held = agent.tool_context().additional_dirs.get();
+                    let held = agent.tool_context().additional_dirs().get();
                     for line in crate::add_dir::working_dirs_lines(&session_cwd, &held) {
                         model.info_notice(line);
                     }
                 }
                 Some(arg) => {
-                    let held = agent.tool_context().additional_dirs.get();
+                    let held = agent.tool_context().additional_dirs().get();
                     match crate::add_dir::resolve_add_dir_target(&session_cwd, &held, &arg) {
                         Ok(target) => {
                             let outcome = crate::add_dir::apply_session_add_dir(
@@ -7387,7 +7389,7 @@ async fn submit_route(
             // ignored the config key.
             let mut job = tokio::spawn(run_bang_command(
                 command.clone(),
-                tool_context.timeout,
+                tool_context.timeout(),
                 cancel_rx,
             ));
             let mut cancel_tx = Some(cancel_tx);
@@ -7483,7 +7485,7 @@ async fn submit_route(
                             dispatch_subagent_view_key_with(
                                 model,
                                 &raw,
-                                agent.tool_context().subagent.as_ref(),
+                                agent.tool_context().subagent(),
                             );
                             continue;
                         }
@@ -7631,7 +7633,7 @@ const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs
 /// rather than as the operator speaking. The body itself is single-sourced
 /// in core (`DelegationCompletion::reminder_body`) so every entry point
 /// delivers identical bytes.
-fn delegation_completion_body(completion: &shadow_core::tools::DelegationCompletion) -> String {
+fn delegation_completion_body(completion: &shadow_core::toolkit::DelegationCompletion) -> String {
     completion.reminder_body()
 }
 
@@ -7846,7 +7848,7 @@ enum TurnDrive {
     /// prompt history only for an operator line (contract 196): a harness
     /// body (hook rewake / delegation completion) is delivered as a turn but
     /// must never surface in Up recall (the 2026-10-22 user report).
-    Queued(shadow_core::tools::QueuedPrompt),
+    Queued(shadow_core::toolkit::QueuedPrompt),
 }
 
 /// The activity glyph's streaming flag for one event (contract 131
@@ -7889,7 +7891,7 @@ fn streaming_flag_for(kind: &shadow_protocol::EventKind) -> Option<bool> {
 )]
 async fn drive_turn(
     line: &str,
-    origin: shadow_core::tools::QueuedOrigin,
+    origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
@@ -7899,7 +7901,7 @@ async fn drive_turn(
     branch: &str,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &shadow_core::tools::ParkQuestionGate,
+    question_gate: &shadow_core::toolkit::ParkQuestionGate,
     question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
@@ -7960,7 +7962,7 @@ async fn drive_turn(
     // drain can join them (review F-5). Re-installed every turn so the
     // baked session id can never go stale across an in-session /resume.
     tool_context
-        .queued_prompt_source
+        .queued_prompt_source()
         .set(Some(std::sync::Arc::new({
             let queue = model.queued.clone();
             let history = history.cloned();
@@ -8045,14 +8047,14 @@ async fn drive_turn(
     // derive from text the operator never wrote. The prefetch slot stays
     // `None` and the turn simply runs without a recall injection.
     let prefetch = match origin {
-        shadow_core::tools::QueuedOrigin::User => recaller
+        shadow_core::toolkit::QueuedOrigin::User => recaller
             .as_deref()
             .and_then(|r| r.start_recall_prefetch(agent, line)),
-        shadow_core::tools::QueuedOrigin::Harness => None,
+        shadow_core::toolkit::QueuedOrigin::Harness => None,
     };
     // Contract 160 (2026-09-23 revision): the prose gate arms on real user
     // input — a prompt of >=3 words enables the next due derivation.
-    if origin == shadow_core::tools::QueuedOrigin::User
+    if origin == shadow_core::toolkit::QueuedOrigin::User
         && let Some(r) = recaller.as_deref()
     {
         r.note_user_prompt(line).await;
@@ -8088,7 +8090,7 @@ async fn drive_turn(
             store,
             session_id,
             &prompt_event,
-            agent.tool_context().file_history.as_ref(),
+            agent.tool_context().file_history(),
             model,
         );
     }
@@ -8156,7 +8158,7 @@ async fn drive_turn(
     // key can stop a child while the turn runs. A `Deref`-through context
     // read is impossible mid-turn for the same borrow reason the other
     // handles above are captured here.
-    let subagent_runner = agent.tool_context().subagent.clone();
+    let subagent_runner = agent.tool_context().subagent().cloned();
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
@@ -8875,7 +8877,7 @@ async fn drive_turn(
                             }
                             ApprovalKey::CancelRequest => {
                                 let _resolved = approval_gate
-                                    .resolve(shadow_core::tools::Approval::Deny);
+                                    .resolve(shadow_core::toolkit::Approval::Deny);
                                 // Same promotion rule as the idle arm.
                                 sync_approval_dialog(approval_gate, model);
                             }
@@ -9518,8 +9520,8 @@ fn apply_approval_key(
     match key {
         ApprovalKey::Allow | ApprovalKey::AllowSession | ApprovalKey::Deny => {
             let decision = match key {
-                ApprovalKey::Deny => shadow_core::tools::Approval::Deny,
-                _ => shadow_core::tools::Approval::Allow,
+                ApprovalKey::Deny => shadow_core::toolkit::Approval::Deny,
+                _ => shadow_core::toolkit::Approval::Allow,
             };
             // The resolved payload IS the ask the operator judged (the gate
             // returns the front it took), so the side effects and the notice
@@ -9528,21 +9530,20 @@ fn apply_approval_key(
             let session_allow = key == ApprovalKey::AllowSession;
             if session_allow && let Some(dialog) = resolved.as_ref() {
                 context
-                    .permission
-                    .as_ref()
+                    .permission()
                     .inspect(|gate| gate.approve_for_session(&dialog.text));
             }
             if let Some(dialog) = resolved {
                 // Verdict marks are contract-literal (169 revision 决策留痕):
                 // `✔ approved: …` / `✔ approved (session): …` / `✘ denied: …`.
                 let verdict = match (decision, session_allow) {
-                    (shadow_core::tools::Approval::Allow, true) => {
+                    (shadow_core::toolkit::Approval::Allow, true) => {
                         format!("✔ approved (session): {}", dialog.tool)
                     }
-                    (shadow_core::tools::Approval::Allow, false) => {
+                    (shadow_core::toolkit::Approval::Allow, false) => {
                         format!("✔ approved: {}", dialog.tool)
                     }
-                    (shadow_core::tools::Approval::Deny, _) => {
+                    (shadow_core::toolkit::Approval::Deny, _) => {
                         format!("✘ denied: {}", dialog.tool)
                     }
                 };
@@ -9619,7 +9620,7 @@ fn sync_approval_dialog(approval_gate: &DialogApprovalGate, model: &mut Model) {
 /// 2026-10-23): renders the front question from the gate and closes the pane
 /// when nothing live is parked. The question pane carries its own payload, so
 /// it needs no depth marker — the dialog itself renders every sub-question.
-fn sync_question_dialog(question_gate: &shadow_core::tools::ParkQuestionGate, model: &mut Model) {
+fn sync_question_dialog(question_gate: &shadow_core::toolkit::ParkQuestionGate, model: &mut Model) {
     model.question = question_gate
         .pending()
         .map(|(_call_id, payload)| shadow_tui::render::QuestionView::new(payload));
@@ -9726,7 +9727,7 @@ fn question_view_key(event: &Event, dialog_open: bool) -> Option<QuestionKey> {
 /// dialog closes in the SAME step (the approval-view same-step discipline),
 /// and the clarify feedback template is core's single source.
 fn apply_question_key(
-    question_gate: &shadow_core::tools::ParkQuestionGate,
+    question_gate: &shadow_core::toolkit::ParkQuestionGate,
     model: &mut Model,
     key: QuestionKey,
 ) {
@@ -9742,7 +9743,7 @@ fn apply_question_key(
         QuestionAction::Submit => {
             // CC submitAnswers assembly is core's single source; the view
             // only projects its state into raw per-question inputs.
-            let outcome = shadow_core::tools::build_outcome(&view.payload, &view.raw_answers());
+            let outcome = shadow_core::toolkit::build_outcome(&view.payload, &view.raw_answers());
             let _resolved = question_gate.resolve(outcome);
             model.question = None;
         }
@@ -9752,7 +9753,7 @@ fn apply_question_key(
         }
         QuestionAction::Clarify => {
             let feedback =
-                shadow_core::tools::clarify_feedback(&view.payload, &view.answered_entries());
+                shadow_core::toolkit::clarify_feedback(&view.payload, &view.answered_entries());
             let _resolved =
                 question_gate.resolve(shadow_protocol::QuestionOutcome::Clarify { feedback });
             model.question = None;
@@ -9772,7 +9773,7 @@ fn apply_question_key(
 /// Paste used to fall through to `key_router` and land in the hidden
 /// prompt line, which is why Other looked untypable for IME input).
 fn route_question_key(
-    question_gate: &shadow_core::tools::ParkQuestionGate,
+    question_gate: &shadow_core::toolkit::ParkQuestionGate,
     model: &mut Model,
     event: &Event,
 ) -> bool {
@@ -10247,7 +10248,7 @@ fn cycle_runtime_mode(
     // The display vocabulary's labels are the mode-string vocabulary: the
     // label feeds the single source instead of a parallel table.
     let (policy, never) = crate::approval_policy_for_mode(next.label());
-    if let Some(gate) = context.permission.as_ref() {
+    if let Some(gate) = context.permission() {
         gate.set_policy(policy);
         gate.set_no_approve(never);
     }
@@ -10776,12 +10777,12 @@ pub fn bash_exec_event(
 #[must_use]
 fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
     let name = shadow_commands::parse_command_line(line)?.0;
-    let record = agent.tool_context().skill_activations.get()?;
+    let record = agent.tool_context().skill_activations().get()?;
     let mut state = shadow_protocol::lock::lock(record);
     let active = state.record_by_slash(name)?;
     // The record destructures by value: the event takes the fields without
     // a second copy of each.
-    let shadow_core::tools::RecordedActivation {
+    let shadow_core::toolkit::RecordedActivation {
         name: skill,
         allowed_tools,
     } = active;
@@ -10927,8 +10928,7 @@ fn refresh_stats(
     // nothing is running: one lock, one empty vec, no disk IO.
     let running = agent
         .tool_context()
-        .subagent
-        .as_ref()
+        .subagent()
         .map(|runner| runner.running_delegations())
         .unwrap_or_default();
     model.sync_running_delegations(&running);
@@ -11045,8 +11045,8 @@ mod tests {
     }
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
-    use shadow_core::tooling::builtin_registry;
-    use shadow_core::tools::ToolContext;
+    use shadow_core::builtin::builtin_registry;
+    use shadow_core::toolkit::ToolContext;
     use shadow_tui::render::Model;
 
     use super::{
@@ -11091,7 +11091,7 @@ mod tests {
             let gate = Arc::clone(&gate);
             let payload = payload.clone();
             tokio::spawn(async move {
-                use shadow_core::tools::QuestionGate as _;
+                use shadow_core::toolkit::QuestionGate as _;
                 gate.ask("call-1", &payload).await
             })
         };
@@ -11252,7 +11252,7 @@ mod tests {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
-                .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
+                .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::toolkit::QuestionGate>),
         );
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
             "ask",
@@ -13386,7 +13386,7 @@ mod tests {
             "ask",
             rules,
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             None,
             None,
             false,
@@ -13402,7 +13402,7 @@ mod tests {
         assert!(
             matches!(
                 out,
-                Err(shadow_core::tools::ToolError::PermissionRequired { .. })
+                Err(shadow_core::toolkit::ToolError::PermissionRequired { .. })
             ),
             "--no-approve denies a would-ask command"
         );
@@ -13499,7 +13499,7 @@ mod tests {
                 store,
                 Some(id),
                 &prompt_event,
-                agent.tool_context().file_history.as_ref(),
+                agent.tool_context().file_history(),
                 notice,
             );
             // The turn's edit: backup single point, then the tool's write.
@@ -13562,7 +13562,7 @@ mod tests {
             &store,
             Some(&id),
             &prompt_event,
-            agent.tool_context().file_history.as_ref(),
+            agent.tool_context().file_history(),
             &mut notice,
         );
         let loaded = store.resume(&id).expect("resumes");
@@ -13698,7 +13698,7 @@ mod tests {
             }]],
         ));
         let mut context = ToolContext::new(ws.clone(), std::env::temp_dir());
-        context.file_history = Some(std::sync::Arc::clone(&engine));
+        context.set_file_history(Some(std::sync::Arc::clone(&engine)));
         let agent = AgentLoop::new(provider, Arc::new(builtin_registry()), Arc::new(context));
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let id = store
@@ -15756,9 +15756,9 @@ mod tests {
     ) -> (
         std::sync::Arc<super::DialogApprovalGate>,
         shadow_tui::render::Model,
-        tokio::task::JoinHandle<shadow_core::tools::Approval>,
+        tokio::task::JoinHandle<shadow_core::toolkit::Approval>,
     ) {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let parked = {
@@ -15828,7 +15828,7 @@ mod tests {
         );
         assert_eq!(
             parked.await.expect("the detached ask resolves"),
-            shadow_core::tools::Approval::Allow,
+            shadow_core::toolkit::Approval::Allow,
             "the operator's idle-frame decision reaches the child"
         );
         assert!(
@@ -15861,7 +15861,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_park_signals_and_front_carries_dialog_data() {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // Contract 169 revision, "park 即弹" + queue revision 2026-10-23:
         // the park's critical section appends to the queue AND wakes the
         // loop, and the loop renders the queue FRONT — so the dialog data is
@@ -15888,16 +15888,16 @@ mod tests {
         assert_eq!(dialog.tool, "bash");
         assert_eq!(dialog.text, "rm -rf /tmp/x");
         assert_eq!(queued, 1, "one ask queued, no backlog marker");
-        gate.resolve(shadow_core::tools::Approval::Allow);
+        gate.resolve(shadow_core::toolkit::Approval::Allow);
         assert_eq!(
             parked.await.expect("parked resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
     }
 
     #[tokio::test]
     async fn test_decision_closes_dialog_same_frame() {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // Contract 169 revision, "决策即关": resolve() delivers the decision
         // and the loop clears model.approval in the same key-handling step;
         // no PermissionGranted event is consulted anywhere in the path.
@@ -15912,7 +15912,7 @@ mod tests {
             .expect("park signal")
             .expect("channel open");
         // Resolve returns the judged ask (the a-key side effect's target).
-        let resolved = gate.resolve(shadow_core::tools::Approval::Allow);
+        let resolved = gate.resolve(shadow_core::toolkit::Approval::Allow);
         assert_eq!(
             resolved.map(|dialog| dialog.text),
             Some("cmd".to_owned()),
@@ -15924,7 +15924,7 @@ mod tests {
         );
         assert_eq!(
             parked.await.expect("resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
     }
 
@@ -15945,7 +15945,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_second_ask_gets_fresh_dialog() {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // Contract 169 revision: after ask1 is decided and closed, ask2 parks
         // into an EMPTY slot and signals fresh — no pre-decision queue exists
         // to leak ask1's verdict into ask2.
@@ -15959,10 +15959,10 @@ mod tests {
             .await
             .expect("first park")
             .expect("channel open");
-        gate.resolve(shadow_core::tools::Approval::Allow);
+        gate.resolve(shadow_core::toolkit::Approval::Allow);
         assert_eq!(
             first.await.expect("first resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
         // ask2 parks: it must NOT inherit the Allow — it waits.
         let mut second = {
@@ -15983,13 +15983,13 @@ mod tests {
             .await
             .is_err();
         assert!(still_parked, "ask2 is still parked: no stale auto-allow");
-        gate.resolve(shadow_core::tools::Approval::Deny);
+        gate.resolve(shadow_core::toolkit::Approval::Deny);
         second.await.expect("second resolves");
     }
 
     #[tokio::test]
     async fn test_shared_gate_park_emits_signal() {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // Contract 169 revision, subagent visibility: the gate neither knows
         // nor cares which loop called approve() — a shared-gate park from any
         // task emits the same signal (a subagent bash ask becomes visible).
@@ -16010,7 +16010,7 @@ mod tests {
             "a child's ask reaches the same queue front — the gate does not \
              care which loop called approve()"
         );
-        gate.resolve(shadow_core::tools::Approval::Allow);
+        gate.resolve(shadow_core::toolkit::Approval::Allow);
         parked.await.expect("resolves");
     }
 
@@ -16040,7 +16040,7 @@ mod tests {
         // denied it unconditionally, so the operator's next keystroke
         // silently refused a delegation still waiting on them. Liveness
         // decides: the live ask stays queued and stays on screen.
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let parked = {
@@ -16065,10 +16065,10 @@ mod tests {
             !parked.is_finished(),
             "the detached ask was NOT denied by the boundary"
         );
-        gate.resolve(shadow_core::tools::Approval::Allow);
+        gate.resolve(shadow_core::toolkit::Approval::Allow);
         assert_eq!(
             parked.await.expect("resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
     }
 
@@ -16078,7 +16078,7 @@ mod tests {
         // delegations inherit one gate; the old single slot DENIED the first
         // the moment the second parked. Both must now be answerable, in
         // order, with the pane promoting to the next ask.
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let first = {
@@ -16099,20 +16099,20 @@ mod tests {
             !first.is_finished() && !second.is_finished(),
             "neither delegation was denied — both wait their turn"
         );
-        gate.resolve(shadow_core::tools::Approval::Allow);
+        gate.resolve(shadow_core::toolkit::Approval::Allow);
         assert_eq!(
             first.await.expect("first joins"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
         assert_eq!(
             gate.front().map(|(dialog, queued)| (dialog.text, queued)),
             Some(("child-b".to_owned(), 1)),
             "answering promotes the second ask with the backlog gone"
         );
-        gate.resolve(shadow_core::tools::Approval::Deny);
+        gate.resolve(shadow_core::toolkit::Approval::Deny);
         assert_eq!(
             second.await.expect("second joins"),
-            shadow_core::tools::Approval::Deny
+            shadow_core::toolkit::Approval::Deny
         );
     }
 
@@ -16124,7 +16124,7 @@ mod tests {
         // `apply_approval_key` the pane would close while a delegation stayed
         // parked with no UI — the operator would have to submit something
         // before seeing it again (the pre-fix shape).
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let first = {
@@ -16155,7 +16155,7 @@ mod tests {
         super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
         assert_eq!(
             first.await.expect("first joins"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
         assert_eq!(
             model.approval.as_ref().map(|dialog| dialog.text.as_str()),
@@ -16170,7 +16170,7 @@ mod tests {
         super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Deny);
         assert_eq!(
             second.await.expect("second joins"),
-            shadow_core::tools::Approval::Deny
+            shadow_core::toolkit::Approval::Deny
         );
         assert!(
             model.approval.is_none(),
@@ -16181,7 +16181,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancel_settles_and_closes_without_pre_decision() {
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // Contract 169 revision: cancel_all_deny settles a parked ask as Deny
         // and injects NOTHING — no pre-decision exists in the gate to leak
         // into a later ask (the v1 injection made post-cancel keys vanish).
@@ -16198,7 +16198,7 @@ mod tests {
         gate.cancel_all_deny();
         assert_eq!(
             parked.await.expect("settles"),
-            shadow_core::tools::Approval::Deny,
+            shadow_core::toolkit::Approval::Deny,
             "the parked ask settles as Deny"
         );
         assert!(gate.slot_is_empty(), "slot empty after cancel");
@@ -16455,7 +16455,7 @@ mod tests {
         );
         assert_eq!(
             parked.await.expect("the parked ask resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
     }
 
@@ -16482,7 +16482,7 @@ mod tests {
         );
         assert_eq!(
             parked.await.expect("the parked ask resolves"),
-            shadow_core::tools::Approval::Allow
+            shadow_core::toolkit::Approval::Allow
         );
     }
 
@@ -16528,7 +16528,7 @@ mod tests {
         // real path runs here: BashTool on an ask-policy gate, cancel set
         // BEFORE the call, the park resolved as Deny within the poll window
         // instead of hanging forever.
-        use shadow_core::tools::ToolRegistry;
+        use shadow_core::toolkit::ToolRegistry;
         use std::sync::atomic::AtomicBool;
         let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
@@ -16536,24 +16536,24 @@ mod tests {
         let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         // The Ask verdict needs a permission gate (ask policy, default rules):
         // without it the bash tool skips gating entirely and just runs.
-        context.permission = Some(std::sync::Arc::new(shadow_core::PolicyGate::new(
+        context.set_permission(Some(std::sync::Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(
                 shadow_execpolicy::ApprovalPolicy::Ask,
                 shadow_execpolicy::rules::RuleFile::default(),
             ),
-        )));
-        context.approval =
-            Some(std::sync::Arc::clone(&gate)
-                as std::sync::Arc<dyn shadow_core::tools::ApprovalGate>);
+        ))));
         context
-            .cancel
+            .set_approval(Some(std::sync::Arc::clone(&gate)
+                as std::sync::Arc<dyn shadow_core::toolkit::ApprovalGate>));
+        context
+            .cancel()
             .set(std::sync::Arc::clone(&cancelled))
             .expect("cancel flag unset");
         // The REAL bash path: the registered BashTool evaluates its command
         // Ask, parks via approve_or_cancelled, and must observe the flag
         // already set — settled as Deny within the 1s scenario bound instead
         // of hanging forever.
-        let registry = shadow_core::tooling::builtin_registry();
+        let registry = shadow_core::builtin::builtin_registry();
         let bash = ToolRegistry::get(&registry, "bash").expect("bash registered");
         let started = std::time::Instant::now();
         // NB: the command must classify Unknown/Dangerous (-> Ask): a
@@ -16586,7 +16586,7 @@ mod tests {
             "the abandoned park is pruned as dead, not left as residue"
         );
         let mut fresh = {
-            use shadow_core::tools::ApprovalGate as _;
+            use shadow_core::toolkit::ApprovalGate as _;
             let gate = std::sync::Arc::clone(&gate);
             tokio::spawn(async move { gate.approve("shell", "bash", "fresh").await })
         };
@@ -16598,7 +16598,7 @@ mod tests {
                 .is_err(),
             "the fresh park waits for a live answer"
         );
-        gate.resolve(shadow_core::tools::Approval::Deny);
+        gate.resolve(shadow_core::toolkit::Approval::Deny);
         fresh.await.expect("fresh park resolves after live deny");
     }
 
@@ -16614,12 +16614,12 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
-            shadow_core::tools::AdditionalDirsSlot::default(),
+            shadow_core::toolkit::AdditionalDirsSlot::default(),
             None,
             None,
             false,
         );
-        assert!(context.approval.is_none(), "headless default: no gate");
+        assert!(context.approval().is_none(), "headless default: no gate");
     }
 
     #[tokio::test]
@@ -16627,24 +16627,24 @@ mod tests {
         // The interactive gate resolves a parked approval through
         // resolve_any: the scripted approval callback drives the same
         // surface the y/n keys use (contract 153).
-        use shadow_core::tools::ApprovalGate as _;
+        use shadow_core::toolkit::ApprovalGate as _;
         // A programmatic callback drives the same core trait surface the
         // dialog gate implements (contract 153).
         #[derive(Debug)]
-        struct Fixed(shadow_core::tools::Approval);
-        impl shadow_core::tools::ApprovalGate for Fixed {
+        struct Fixed(shadow_core::toolkit::Approval);
+        impl shadow_core::toolkit::ApprovalGate for Fixed {
             fn approve<'a>(
                 &'a self,
                 _kind: &'a str,
                 _tool: &'a str,
                 _text: &'a str,
-            ) -> futures::future::BoxFuture<'a, shadow_core::tools::Approval> {
+            ) -> futures::future::BoxFuture<'a, shadow_core::toolkit::Approval> {
                 Box::pin(std::future::ready(self.0))
             }
         }
-        let gate = Fixed(shadow_core::tools::Approval::Allow);
+        let gate = Fixed(shadow_core::toolkit::Approval::Allow);
         let decision = gate.approve("shell", "bash", "rm -rf /tmp/x").await;
-        assert_eq!(decision, shadow_core::tools::Approval::Allow);
+        assert_eq!(decision, shadow_core::toolkit::Approval::Allow);
     }
 
     #[test]
@@ -16832,7 +16832,7 @@ mod tests {
         // would break on the first reformat.
         let flat: String = non_test.chars().filter(|c| !c.is_whitespace()).collect();
         let install = flat
-            .find("queued_prompt_source.set(Some(std::sync::Arc::new(")
+            .find("queued_prompt_source().set(Some(std::sync::Arc::new(")
             .expect("the turn-entry injection installation");
         let block = &flat[install..flat.len().min(install + 4000)];
         assert!(
@@ -17616,16 +17616,16 @@ mod tests {
                 })
                 .collect(),
         );
-        shadow_core::tooling::TaskStore::store(
-            &shadow_core::tooling::TaskStore::path(&guard.path, &id),
-            &shadow_core::tooling::TaskStoreFile {
+        shadow_core::builtin::TaskStore::store(
+            &shadow_core::builtin::TaskStore::path(&guard.path, &id),
+            &shadow_core::builtin::TaskStoreFile {
                 next_id: 2,
                 completed_since: None,
-                tasks: vec![shadow_core::tooling::TaskEntry {
+                tasks: vec![shadow_core::builtin::TaskEntry {
                     id: "1".to_owned(),
                     subject: "pending work".to_owned(),
                     description: String::new(),
-                    status: shadow_core::tooling::TaskStatus::Pending,
+                    status: shadow_core::builtin::TaskStatus::Pending,
                     active_form: None,
                 }],
             },
@@ -17643,7 +17643,7 @@ mod tests {
         assert!(result.is_err(), "the failing generator fails the round");
         // The identity stayed on the parent: a post-failure task write
         // appends to the parent's store (id #2, after the seeded #1).
-        let out = shadow_core::tooling::builtin_registry()
+        let out = shadow_core::builtin::builtin_registry()
             .get("TaskCreate")
             .expect("registered")
             .run(
@@ -17704,9 +17704,9 @@ mod tests {
                 }],
             )
             .expect("appends");
-        shadow_core::tooling::TaskStore::store(
-            &shadow_core::tooling::TaskStore::path(&guard.path, &id),
-            &shadow_core::tooling::TaskStoreFile::default(),
+        shadow_core::builtin::TaskStore::store(
+            &shadow_core::builtin::TaskStore::path(&guard.path, &id),
+            &shadow_core::builtin::TaskStoreFile::default(),
         )
         .expect("clears the companion store");
         let registry = Arc::new(builtin_registry());
@@ -17990,28 +17990,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let sessions = dir.join(".shadow").join("sessions");
         std::fs::create_dir_all(&sessions).expect("sessions dir");
-        let file = shadow_core::tooling::TaskStoreFile {
+        let file = shadow_core::builtin::TaskStoreFile {
             next_id: 3,
             completed_since: None,
             tasks: vec![
-                shadow_core::tooling::TaskEntry {
+                shadow_core::builtin::TaskEntry {
                     id: "1".to_owned(),
                     subject: "done".to_owned(),
                     description: String::new(),
-                    status: shadow_core::tooling::TaskStatus::Completed,
+                    status: shadow_core::builtin::TaskStatus::Completed,
                     active_form: None,
                 },
-                shadow_core::tooling::TaskEntry {
+                shadow_core::builtin::TaskEntry {
                     id: "2".to_owned(),
                     subject: "open".to_owned(),
                     description: String::new(),
-                    status: shadow_core::tooling::TaskStatus::Pending,
+                    status: shadow_core::builtin::TaskStatus::Pending,
                     active_form: None,
                 },
             ],
         };
-        shadow_core::tooling::TaskStore::store(
-            &shadow_core::tooling::TaskStore::path(&dir, "s1"),
+        shadow_core::builtin::TaskStore::store(
+            &shadow_core::builtin::TaskStore::path(&dir, "s1"),
             &file,
         )
         .expect("seeds store");
@@ -19041,8 +19041,8 @@ mod tests {
         // The trait-level write path: PolicyGate behind Arc<dyn
         // PermissionGate> honors set_policy/set_no_approve, the shape the
         // interactive loop drives through ToolContext.permission.
-        let gate: std::sync::Arc<dyn shadow_core::tools::PermissionGate> = Arc::new(
-            shadow_core::tools::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
+        let gate: std::sync::Arc<dyn shadow_core::toolkit::PermissionGate> = Arc::new(
+            shadow_core::toolkit::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
                 shadow_execpolicy::ApprovalPolicy::Ask,
                 shadow_execpolicy::rules::RuleFile::default(),
             )),
@@ -19515,10 +19515,10 @@ mod tests {
         // explicitly RESOLVED SHORT context budget (the config-key override
         // is a two-way lever) kills the command with timed_out.
         let context =
-            shadow_core::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+            shadow_core::toolkit::ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
                 .with_exec_timeout(std::time::Duration::from_millis(300));
         let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let bang = run_bang_command("sleep 30".to_owned(), context.timeout, cancel_rx)
+        let bang = run_bang_command("sleep 30".to_owned(), context.timeout(), cancel_rx)
             .await
             .expect("runs to the context deadline");
         assert!(
@@ -19530,10 +19530,10 @@ mod tests {
         // 120 s default — the wiring site has no second literal to drift
         // (compile-visible).
         let default_context =
-            shadow_core::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            shadow_core::toolkit::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         assert_eq!(
-            default_context.timeout,
-            shadow_core::tools::DEFAULT_EXEC_TIMEOUT,
+            default_context.timeout(),
+            shadow_core::toolkit::DEFAULT_EXEC_TIMEOUT,
             "default assembly rides the single-sourced default"
         );
     }
@@ -22065,10 +22065,10 @@ mod tests {
         let mut agent = resume_test_agent();
         // The PREVIOUS session's tool domain, the shape the switch must
         // replace rather than union.
-        let _ = agent.tool_context().additional_dirs.insert(leaked);
+        let _ = agent.tool_context().additional_dirs().insert(leaked);
         agent
             .tool_context()
-            .additional_context
+            .additional_context()
             .set("STALE LAYER".to_owned());
         let mut session_id: Option<String> = None;
         let mut model = Model::new();
@@ -22086,11 +22086,11 @@ mod tests {
         )
         .expect("resumes");
         assert_eq!(
-            agent.tool_context().additional_dirs.get(),
+            agent.tool_context().additional_dirs().get(),
             vec![additional_tree],
             "the target session's set REPLACES"
         );
-        let layer = agent.tool_context().additional_context.get();
+        let layer = agent.tool_context().additional_context().get();
         assert!(
             layer.contains("resumed-tree guidance"),
             "the restored layer recomposes: {layer:?}"
@@ -22523,9 +22523,9 @@ mod tests {
         // the markdown arm keeps every form verbatim by contract.
         let host = agent.tool_context();
         dispatcher = dispatcher.with_render_cells(shadow_commands::RenderCells {
-            project_dir: host.cwd.shared(),
-            session_id: std::sync::Arc::clone(&host.session_id),
-            effort: std::sync::Arc::clone(&host.effort),
+            project_dir: host.cwd().shared(),
+            session_id: std::sync::Arc::clone(host.session_id_cell()),
+            effort: std::sync::Arc::clone(host.effort_cell()),
         });
         let sources = crate::completion::build_sources(&[], &[]);
         let mut mcp_background = crate::run::McpBackgroundWiring {
@@ -23627,7 +23627,7 @@ mod tests {
         // unsubmitted mid-turn draft (FIFO age order, newline-joined, caret
         // at the tail), so text typed mid-turn survives both faces; an empty
         // queue is a no-op that leaves the draft untouched (197 regression).
-        let queued = shadow_core::tools::QueuedPrompts::default();
+        let queued = shadow_core::toolkit::QueuedPrompts::default();
         assert!(queued.push("alpha".to_owned()));
         assert!(queued.push("beta".to_owned()));
         let mut prompt = crate::editing::LineEdit::from_text("todo notes");
@@ -24337,7 +24337,7 @@ mod tests {
         // face a `disable-model-invocation` skill has. A re-submit of the
         // already activated skill records nothing new; an unknown name and
         // an opted-out (`user-invocable: false`) name record nothing.
-        use shadow_core::tools::{SkillActivationEntry, SkillActivationState};
+        use shadow_core::toolkit::{SkillActivationEntry, SkillActivationState};
         fn entry(
             name: &str,
             tools: &[&str],
@@ -24355,7 +24355,7 @@ mod tests {
                 user_activatable: user_ok,
             }
         }
-        let record: shadow_core::tools::SharedSkillActivations =
+        let record: shadow_core::toolkit::SharedSkillActivations =
             Arc::new(std::sync::Mutex::new(SkillActivationState::new(vec![
                 entry("deploy", &["read", "grep"], true, true),
                 entry("locked", &[], false, true),
@@ -24421,7 +24421,7 @@ mod tests {
             "test-model",
             Vec::new(),
         ));
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
         let spill = guard.path.join("spill");
         let context = std::sync::Arc::new(shadow_core::ToolContext::new(spill.clone(), spill));
         let agent = std::sync::Arc::new(shadow_core::agent::AgentLoop::new(
@@ -24503,7 +24503,7 @@ mod tests {
 mod rearm_watcher_tests {
     use super::*;
     use shadow_core::agent::ScriptedProvider;
-    use shadow_core::tools::ToolContext;
+    use shadow_core::toolkit::ToolContext;
 
     #[tokio::test]
     async fn test_resume_rearms_extension_watcher() {
@@ -24516,7 +24516,7 @@ mod rearm_watcher_tests {
         let root_a = tempfile::tempdir().expect("root a");
         let root_b = tempfile::tempdir().expect("root b");
         let context = ToolContext::new(dir.path().to_path_buf(), std::env::temp_dir());
-        let _ = context.additional_dirs.replace(vec![
+        let _ = context.additional_dirs().replace(vec![
             root_a.path().to_path_buf(),
             root_b.path().to_path_buf(),
         ]);

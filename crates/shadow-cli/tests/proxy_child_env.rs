@@ -102,7 +102,7 @@ fn test_child_spawn_faces_do_not_read_the_proxy_plan() {
 
 #[test]
 fn test_bash_tool_does_not_export_proxy_vars() {
-    let source = production("crates/shadow-core/src/tooling/mod.rs");
+    let source = production("crates/shadow-core/src/builtin/mod.rs");
     for name in PROXY_ENV_NAMES {
         assert!(
             !source.contains(&format!("command_builder.env(\"{name}\"")),

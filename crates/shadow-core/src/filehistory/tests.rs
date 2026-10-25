@@ -750,7 +750,7 @@ fn test_filehistory_backup_entry_structural() {
     // `tracked_write` single point — no direct `std::fs::write` bypass
     // survives in those three impl ranges (subagent fan-out coverage
     // depends on the single point staying the ONLY write path).
-    let source = include_str!("../tooling/mod.rs");
+    let source = include_str!("../builtin/mod.rs");
     let edit_start = source
         .find("struct EditTool")
         .expect("EditTool present in tooling source");

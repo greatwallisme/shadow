@@ -11,6 +11,7 @@
 //! - `tooling` — built-in tool implementations (006)
 
 pub mod agent;
+pub mod builtin;
 pub mod compaction;
 pub mod context;
 pub mod diagnostics;
@@ -18,11 +19,10 @@ pub mod filehistory;
 pub mod memory;
 pub mod prompt;
 pub mod subagent;
-pub mod tooling;
-pub mod tools;
+pub mod toolkit;
 
 pub use agent::{AgentLoop, Clock, LoopError, SystemClock};
-pub use tools::{
+pub use toolkit::{
     InterruptBehavior, PermissionGate, PolicyGate, Tool, ToolContext, ToolDefinition, ToolError,
     ToolOutput, ToolRegistry,
 };

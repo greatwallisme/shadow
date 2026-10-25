@@ -55,7 +55,7 @@
 | --- | --- | --- |
 | `shadow-core` | `src/agent/`（主循环 + 控制面） | 002 |
 | | `src/context/`（前缀纪律 + 预算 + latch） | 005 |
-| | `src/tools/`（注册 / 编排 / 准入）+ `src/tooling/`（工具实现） | 006 |
+| | `src/toolkit/`（注册 / 编排 / 准入）+ `src/builtin/`（内置工具实现） | 006 |
 | | `src/compaction/` | 027 |
 | | `src/subagent/` | 026 |
 | | `src/diagnostics/` | 020 |

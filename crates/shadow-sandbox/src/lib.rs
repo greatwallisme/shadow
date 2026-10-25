@@ -392,7 +392,7 @@ impl Sandbox {
     /// Runs a command inside the sandbox with an explicit run deadline.
     ///
     /// Output collection goes through the workspace-canonical capped
-    /// collector (`shadow_core::tooling::collect_child_output`, contracts
+    /// collector (`shadow_core::builtin::collect_child_output`, contracts
     /// 122/127): the byte cap bites DURING collection, and past it the
     /// output is truncated with the marker while the streams keep draining
     /// to EOF — a finite command that merely outgrew the cap completes
@@ -511,7 +511,7 @@ impl Sandbox {
         // the SAME single strip the bash tool's direct face uses — a
         // per-face env_remove here would leak `SHADOW_MINIMAL` through the
         // sandbox face of every tool-executed nested `shadow`.
-        shadow_core::tooling::strip_session_env(&mut builder);
+        shadow_core::builtin::strip_session_env(&mut builder);
         // kill_on_drop is the backstop when the whole future is dropped
         // (tool timeout); the process-group guard below covers the tree.
         builder.kill_on_drop(true);
@@ -523,7 +523,7 @@ impl Sandbox {
         if matches!(self.config.mode, Mode::LocalDirect | Mode::Bubblewrap) {
             builder.process_group(0);
         }
-        let mut child = shadow_core::tooling::spawn_child_capped(&mut builder)
+        let mut child = shadow_core::builtin::spawn_child_capped(&mut builder)
             .map_err(|e| Error::Exec(e.to_string()))?;
         // RAII process-group guard held across the whole run: on any
         // non-natural exit — the deadline firing or the future itself
@@ -540,8 +540,8 @@ impl Sandbox {
         // The drain deadline is anchored BEFORE the spawn (contract 133):
         // spawn latency must not eat the reap reserve, or an outer wrapper
         // with the same budget preempts the graceful path.
-        let drain_deadline = shadow_core::tooling::drain_deadline(run_timeout);
-        let collected = Box::pin(shadow_core::tooling::collect_child_output(
+        let drain_deadline = shadow_core::builtin::drain_deadline(run_timeout);
+        let collected = Box::pin(shadow_core::builtin::collect_child_output(
             &mut child,
             drain_deadline,
             run_timeout,
@@ -569,7 +569,7 @@ impl Sandbox {
             // `run_timeout` — the run never reached `run_timeout` when this
             // fires (contract 128 R9 F6).
             let effective =
-                run_timeout.saturating_sub(shadow_core::tooling::reap_reserve(run_timeout));
+                run_timeout.saturating_sub(shadow_core::builtin::reap_reserve(run_timeout));
             return Err(Error::Exec(format!(
                 "sandbox run exceeded {effective:?} deadline"
             )));
@@ -713,7 +713,7 @@ async fn detect_container_runtime() -> Option<&'static str> {
 // `apply_no_approve` duplicate were retired — the approval override has ONE
 // source in shadow-execpolicy::apply_no_approve over the typed verdict
 // (model.rs), and the sandbox copy had zero production consumers.)
-/// [`shadow_core::tools::SandboxGate`] adapter over an initialized
+/// [`shadow_core::toolkit::SandboxGate`] adapter over an initialized
 /// [`Sandbox`], so the core tool layer executes through the sandbox
 /// boundary without depending on this crate's concrete types.
 #[derive(Debug, Clone)]
@@ -723,12 +723,12 @@ pub struct CoreSandboxGate {
     /// `/add-dir` apply face extends the boundary at runtime — the roots
     /// join `check_path`'s admission set and every execution's writable
     /// mounts. The gate holds a CLONE of the assembly's shared
-    /// [`shadow_core::tools::AdditionalDirsSlot`] (2026-10-03 review F-8:
+    /// [`shadow_core::toolkit::AdditionalDirsSlot`] (2026-10-03 review F-8:
     /// the single source for the set — the previous own-`RwLock` copy made
     /// every join a paired double-write whose halves could silently drift).
     /// The frozen `SandboxConfig` is untouched: the boot mounts keep their
     /// construction-time shape.
-    additional: shadow_core::tools::AdditionalDirsSlot,
+    additional: shadow_core::toolkit::AdditionalDirsSlot,
 }
 
 impl CoreSandboxGate {
@@ -736,7 +736,7 @@ impl CoreSandboxGate {
     /// slot — the SAME slot the session's `ToolContext` holds, so a slot
     /// join is visible to the boundary without a second write face.
     #[must_use]
-    pub fn new(sandbox: Sandbox, additional: shadow_core::tools::AdditionalDirsSlot) -> Self {
+    pub fn new(sandbox: Sandbox, additional: shadow_core::toolkit::AdditionalDirsSlot) -> Self {
         Self {
             sandbox,
             additional,
@@ -751,13 +751,13 @@ impl CoreSandboxGate {
     }
 }
 
-impl shadow_core::tools::SandboxGate for CoreSandboxGate {
+impl shadow_core::toolkit::SandboxGate for CoreSandboxGate {
     fn exec(
         &self,
         command: &str,
         cwd: &Path,
         timeout: Duration,
-    ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<shadow_core::toolkit::SandboxedOutput, String>> {
         // The gate receives a shell command string; the sandbox runs argv,
         // so route it through `sh -c` inside the boundary. The command AND
         // the working directory are owned before the future so nothing
@@ -784,7 +784,7 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
         timeout: Duration,
         extra_writable: &[PathBuf],
         extra_readonly: &[PathBuf],
-    ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<shadow_core::toolkit::SandboxedOutput, String>> {
         // Same routing and ownership discipline as `exec` above: the
         // command AND every borrowed list are owned before the future so
         // nothing outlives the borrow; the mounts ride into
@@ -813,7 +813,7 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
                 .exec_with_mounts(&argv, timeout, &owned_cwd, &owned_writable, &owned_readonly)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(shadow_core::tools::SandboxedOutput {
+            Ok(shadow_core::toolkit::SandboxedOutput {
                 output: outcome.output,
                 success: outcome.exit_code == Some(0),
             })

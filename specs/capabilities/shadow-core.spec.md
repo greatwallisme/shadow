@@ -3958,7 +3958,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   测试:
     过滤: test_grep_uses_ripgrep_library_kernel_structural
     层级: 守卫
-  假设 crates/shadow-core/src/tooling/mod.rs 生产段源码
+  假设 crates/shadow-core/src/builtin/mod.rs 生产段源码
   当 扫描 GrepTool 执行路径
   那么 存在对 ignore 遍历与 grep-searcher/grep-regex 匹配内核的使用
   （纯 regex 整文件读入的旧实现形态不存在于递归路径）
@@ -3967,7 +3967,7 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   测试:
     过滤: test_no_system_grep_spawn_structural
     层级: 守卫
-  假设 crates/shadow-core/src/tooling/mod.rs 生产段源码
+  假设 crates/shadow-core/src/builtin/mod.rs 生产段源码
   当 扫描进程 spawn 形态
   那么 不存在对系统 grep 或 rg 二进制的任何调用形态（sh -c 包裹同罪）
 
@@ -9480,3 +9480,26 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 Bash 执行 `exit 3`
   当 收割链开启
   那么 工具返回退出码 3 语义与未开启一致
+
+<!-- 来源: shadow-247-m1-tool-context-domains -->
+### Rule: tool-context-domains — ToolContext 六域分组
+
+场景: 六域分组结构不变式（守卫）
+  标签: critical
+  测试:
+    过滤: test_tool_context_keeps_six_domains_and_no_flat_fields
+    层级: 守卫
+  假设 shadow-core 的 ToolContext 生产段源码
+  当 扫描其结构体字段与各域字段数
+  那么 顶层仅持有 workspace/gates/observers/remote/session/call 六个域、
+  零平坦 pub 字段，各域字段数为 7/4/6/4/8/3（能力全集不因分组而减少），
+  cancel 仍为 OnceLock 取消单元，调用来源仍为 CallOrigin 枚举而非可误设 bool
+
+场景: 域内字段私有且经访问器读取
+  测试:
+    过滤: test_tool_context_keeps_six_domains_and_no_flat_fields
+    层级: 守卫
+  假设 已分组完成的 ToolContext
+  当 外部模块读取权限门、超时或调用来源
+  那么 只能经 permission()/timeout()/origin() 访问器读取，
+  不得直接触达域内字段

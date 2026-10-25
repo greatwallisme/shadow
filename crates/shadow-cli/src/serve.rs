@@ -85,9 +85,9 @@ fn auth_from_env() -> Result<TokenAuth, String> {
 /// or injects against exactly what the running turn sees.
 struct AssembledServe {
     runner: ServeRunner,
-    questions: Arc<shadow_core::tools::ParkQuestionGate>,
-    approvals: Arc<shadow_core::tools::ParkApprovalGate>,
-    steer: shadow_core::tools::QueuedPrompts,
+    questions: Arc<shadow_core::toolkit::ParkQuestionGate>,
+    approvals: Arc<shadow_core::toolkit::ParkApprovalGate>,
+    steer: shadow_core::toolkit::QueuedPrompts,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     session_id: String,
     /// The session effort level for the session-end hook's identity export
@@ -159,9 +159,9 @@ pub async fn run(
             let root = retention_root.clone();
             let own = janitor_session.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                shadow_core::tooling::TaskStore::retention_sweep(
+                shadow_core::builtin::TaskStore::retention_sweep(
                     &root,
-                    shadow_core::tooling::TASK_RETENTION,
+                    shadow_core::builtin::TASK_RETENTION,
                     chrono::Utc::now(),
                     Some(own.as_str()),
                 )
@@ -408,9 +408,9 @@ async fn assemble_driver(
     let provider =
         crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
     let mut registry = if startup_profile.is_minimal() {
-        shadow_core::tooling::minimal_core_registry()
+        shadow_core::builtin::minimal_core_registry()
     } else {
-        shadow_core::tooling::builtin_registry()
+        shadow_core::builtin::builtin_registry()
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     // Contract 042 批2修订: the project rules layer respects the trust gate —
@@ -439,7 +439,7 @@ async fn assemble_driver(
     crate::run::report_agent_spec_warnings(&agent_warnings);
     // One slot for the driver: threaded to the sandbox gate AND the tool
     // context every session clones (2026-10-03 review F-8).
-    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
     let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
     let mode = config
         .as_ref()
@@ -457,8 +457,8 @@ async fn assemble_driver(
     // the client's `question_answer` frame (the WS session resolves the
     // park; no notification frame needed, the ToolCall frame already told
     // the client what to ask).
-    let questions: Arc<shadow_core::tools::ParkQuestionGate> = Arc::new(
-        shadow_core::tools::ParkQuestionGate::new(Box::new(|_payload, _call_id| {
+    let questions: Arc<shadow_core::toolkit::ParkQuestionGate> = Arc::new(
+        shadow_core::toolkit::ParkQuestionGate::new(Box::new(|_payload, _call_id| {
             // Serve adds zero downstream frames (contract 189): the WebUI
             // renders from the streamed ToolCall frame.
         })),
@@ -474,7 +474,7 @@ async fn assemble_driver(
         web_search,
         accepts_images,
     )
-    .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::tools::QuestionGate>);
+    .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::toolkit::QuestionGate>);
     // Contract 232: the seed face rides the SHARED tool context at driver
     // assembly — every session cloned from it inherits the set (tool
     // reach, sandbox mounts, child-prefix layer). Bad entries warn and
@@ -501,9 +501,9 @@ async fn assemble_driver(
     // headless instant deny); with the gate the ask PARKS and the client's
     // `approval` frame resolves it. The SAME Arc rides out to the
     // ServeState, so the frame and the tools meet on one gate.
-    let approvals = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+    let approvals = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
     let context = if mode == "ask" {
-        context.with_approval(Arc::clone(&approvals) as Arc<dyn shadow_core::tools::ApprovalGate>)
+        context.with_approval(Arc::clone(&approvals) as Arc<dyn shadow_core::toolkit::ApprovalGate>)
     } else {
         context
     };
@@ -514,7 +514,7 @@ async fn assemble_driver(
     // the queue only ever receives `user_input` text, so no route filter
     // applies (the interactive face classifies, this one has nothing to
     // classify).
-    let steer = shadow_core::tools::QueuedPrompts::default();
+    let steer = shadow_core::toolkit::QueuedPrompts::default();
     // Contract 231 revision (2026-10-03 F-14): each injected line feeds the
     // 160 prose gate exactly like a submitted prompt (driver.rs notes only
     // the submit face) — the interactive closure's consumption ritual,
@@ -530,32 +530,34 @@ async fn assemble_driver(
         std::sync::Arc<shadow_core::memory::MemoryRecaller>,
     >::new());
     let steer_runtime = tokio::runtime::Handle::current();
-    context.queued_prompt_source.set(Some(std::sync::Arc::new({
-        let steer = steer.clone();
-        let recaller_slot = std::sync::Arc::clone(&steer_recaller);
-        move || {
-            let lines = steer.drain_while(|_| true);
-            if let Some(recaller) = recaller_slot.get() {
-                // Only operator text feeds the 160 prose gate: serve's
-                // queue receives `user_input` frames only, but the origin
-                // tag is the single source of that judgment (a future
-                // harness producer cannot silently arm memory).
-                for line in lines.iter().filter(|entry| entry.is_user()) {
-                    let recaller = std::sync::Arc::clone(recaller);
-                    let line = line.text.clone();
-                    steer_runtime.spawn(async move {
-                        recaller.note_user_prompt(&line).await;
-                    });
+    context
+        .queued_prompt_source()
+        .set(Some(std::sync::Arc::new({
+            let steer = steer.clone();
+            let recaller_slot = std::sync::Arc::clone(&steer_recaller);
+            move || {
+                let lines = steer.drain_while(|_| true);
+                if let Some(recaller) = recaller_slot.get() {
+                    // Only operator text feeds the 160 prose gate: serve's
+                    // queue receives `user_input` frames only, but the origin
+                    // tag is the single source of that judgment (a future
+                    // harness producer cannot silently arm memory).
+                    for line in lines.iter().filter(|entry| entry.is_user()) {
+                        let recaller = std::sync::Arc::clone(recaller);
+                        let line = line.text.clone();
+                        steer_runtime.spawn(async move {
+                            recaller.note_user_prompt(&line).await;
+                        });
+                    }
                 }
+                lines.into_iter().map(|entry| entry.text).collect()
             }
-            lines.into_iter().map(|entry| entry.text).collect()
-        }
-    })));
+        })));
     // Contract-156 registration rides the resolved context; contract 206
     // keeps both web tools outside the Minimal core six — the registration
     // face stays Full-only.
     if !startup_profile.is_minimal() {
-        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
     }
     // Contract 183's reports ride the interactive/rpc `mcp.servers` face;
     // SERVE has no such frame (its `ClientMessage`/`ServerFrame` carry no
@@ -804,13 +806,13 @@ mod tests {
         // writes the created session id into the identity cell — the task
         // tools key the session-scoped store on the REAL serve session
         // instead of answering the classified no-identity error forever.
-        use shadow_core::tools::Tool;
+        use shadow_core::toolkit::Tool;
         let guard = ServeTestDir::new("task-identity");
         let provider = std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
             "test-model",
             vec![],
         ));
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
         let context = std::sync::Arc::new(shadow_core::ToolContext::new(
             guard.path.clone(),
             std::env::temp_dir(),
@@ -834,7 +836,7 @@ mod tests {
         )
         .expect("builds");
         let sid = serve_harness.session_id().to_owned();
-        let out = shadow_core::tooling::TaskCreateTool
+        let out = shadow_core::builtin::TaskCreateTool
             .run(
                 &context,
                 serde_json::json!({"subject": "over serve", "description": "d"}),
@@ -934,7 +936,7 @@ mod tests {
             )
             .with_delay(std::time::Duration::from_millis(250)),
         );
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
         let spill = guard.path.join("spill");
         let context = std::sync::Arc::new(shadow_core::ToolContext::new(spill.clone(), spill));
         let agent = shadow_core::agent::AgentLoop::new(
@@ -1048,12 +1050,16 @@ mod tests {
         // no-op while every transport fixture (which installs its own
         // faces) stays green.
         let source = include_str!("serve.rs");
+        // Whitespace-flattened scan (the interactive sibling's discipline):
+        // rustfmt wraps the chained install call across lines, so a
+        // newline-sensitive needle would break on the first reformat.
+        let flat: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            source.contains(concat!("queued_prompt_", "source.set(Some(")),
+            flat.contains(concat!("queued_prompt_", "source().set(Some(")),
             "the assembly points the loop's injection source"
         );
         assert!(
-            source.contains(concat!("drain_while(|_", "| true)")),
+            flat.contains(concat!("drain_while(|_", "|true)")),
             "the serve source drains the queue the transport pushes"
         );
         assert!(
@@ -1087,8 +1093,8 @@ mod tests {
             )
             .mode(shadow_hooks::HookMode::AsyncRewake),
         ));
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
-        let context = std::sync::Arc::new(shadow_core::tools::ToolContext::new(
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
+        let context = std::sync::Arc::new(shadow_core::toolkit::ToolContext::new(
             guard.path.clone(),
             std::env::temp_dir(),
         ));

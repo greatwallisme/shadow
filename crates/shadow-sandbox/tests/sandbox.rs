@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use shadow_core::tools::SandboxGate as _;
+use shadow_core::toolkit::SandboxGate as _;
 use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig};
 
 fn workspace() -> PathBuf {
@@ -181,7 +181,7 @@ async fn test_core_gate_routes_through_sandbox() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::toolkit::AdditionalDirsSlot::default());
     let outcome = gate
         .exec(
             "echo gate-ok",
@@ -207,7 +207,7 @@ async fn test_sandbox_child_env_strips_shadow_minimal() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::toolkit::AdditionalDirsSlot::default());
     // SAFETY: test process; matches the env-mutation discipline the
     // shadow-mcp / shadow-ssh / shadow-lua test suites already use. The
     // std unsafe contract on `set_var` excludes CONCURRENT env access —
@@ -676,14 +676,14 @@ async fn test_sandbox_unbounded_output_capped_with_magic(magic: &str) {
         .await
         .expect("run collects under cap");
     assert!(
-        outcome.output.len() <= shadow_core::tooling::CHILD_OUTPUT_CAP_BYTES + 128,
+        outcome.output.len() <= shadow_core::builtin::CHILD_OUTPUT_CAP_BYTES + 128,
         "combined output must be capped: {} bytes",
         outcome.output.len()
     );
     assert!(
         outcome
             .output
-            .contains(shadow_core::tooling::CHILD_OUTPUT_TRUNCATION_MARKER),
+            .contains(shadow_core::builtin::CHILD_OUTPUT_TRUNCATION_MARKER),
         "truncation marker must be present"
     );
     assert_eq!(
@@ -725,14 +725,14 @@ async fn test_sandbox_large_output_success() {
         .expect("finite large output completes");
     assert_eq!(outcome.exit_code, Some(0));
     assert!(
-        outcome.output.len() <= shadow_core::tooling::CHILD_OUTPUT_CAP_BYTES + 128,
+        outcome.output.len() <= shadow_core::builtin::CHILD_OUTPUT_CAP_BYTES + 128,
         "output must be capped: {} bytes",
         outcome.output.len()
     );
     assert!(
         outcome
             .output
-            .contains(shadow_core::tooling::CHILD_OUTPUT_TRUNCATION_MARKER),
+            .contains(shadow_core::builtin::CHILD_OUTPUT_TRUNCATION_MARKER),
         "truncation marker must be present"
     );
 }
@@ -1019,7 +1019,7 @@ async fn test_gate_exec_timeout_injectable() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::toolkit::AdditionalDirsSlot::default());
     let started = std::time::Instant::now();
     let result = gate
         .exec(
@@ -1058,7 +1058,7 @@ fn test_child_output_collection_guard() {
         .and_then(std::path::Path::parent)
         .expect("workspace root");
     let faces = [
-        root.join("crates/shadow-core/src/tooling/mod.rs"),
+        root.join("crates/shadow-core/src/builtin/mod.rs"),
         root.join("crates/shadow-sandbox/src/lib.rs"),
         root.join("crates/shadow-hooks/src/runner.rs"),
     ];
@@ -1115,7 +1115,7 @@ fn test_family_guard_scans_local_shell() {
         .parent()
         .and_then(std::path::Path::parent)
         .expect("workspace root");
-    let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+    let source = std::fs::read_to_string(root.join("crates/shadow-core/src/builtin/mod.rs"))
         .expect("core tooling source");
     let last_test_seam = source.rfind("#[cfg(test)]").expect("a trailing cfg(test)");
     let ssh_seam = source
@@ -1147,7 +1147,7 @@ async fn test_sandbox_gate_honors_cwd() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::toolkit::AdditionalDirsSlot::default());
     let cwd = std::env::temp_dir();
     let outcome = gate
         .exec("pwd", &cwd, std::time::Duration::from_secs(5))
@@ -1178,7 +1178,7 @@ async fn test_sandbox_timeout_message_matches_effective_deadline() {
         .await
         .expect("local direct init");
     let run_timeout = std::time::Duration::from_millis(300);
-    let effective = run_timeout.saturating_sub(shadow_core::tooling::reap_reserve(run_timeout));
+    let effective = run_timeout.saturating_sub(shadow_core::builtin::reap_reserve(run_timeout));
     let result = sandbox
         .run_with_timeout(
             &["sleep".to_owned(), "5".to_owned()],
@@ -1237,7 +1237,7 @@ async fn test_sandbox_check_path_admits_additional_root() {
     // Init succeeds only when bwrap exists; the boundary check is
     // config-driven, so construct the scenario for both host states.
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let additional = shadow_core::toolkit::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
         assert!(
             gate.check_path(&extra.path().join("f")).is_err(),
@@ -1271,7 +1271,7 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
         image: None,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let additional = shadow_core::toolkit::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
         let _ = additional.insert(extra.path().to_path_buf());
         let note = extra.path().join("note.txt");
@@ -1308,7 +1308,7 @@ async fn test_sandbox_exec_rides_additional_root_mounts() {
         image: None,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let additional = shadow_core::toolkit::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
         let _ = additional.insert(extra.path().to_path_buf());
         let note = extra.path().join("note.txt");
@@ -1343,7 +1343,7 @@ async fn test_exec_skips_additional_root_deleted_mid_session() {
         image: None,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let additional = shadow_core::toolkit::AdditionalDirsSlot::default();
         let gate = CoreSandboxGate::new(sandbox, additional.clone());
         let _ = additional.insert(extra_path.clone());
         drop(extra); // The root is deleted out from under the live session.
@@ -1383,7 +1383,7 @@ async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
     })
     .await
     .expect("local direct inits");
-    let additional = shadow_core::tools::AdditionalDirsSlot::default();
+    let additional = shadow_core::toolkit::AdditionalDirsSlot::default();
     let gate = CoreSandboxGate::new(sandbox, additional.clone());
     gate.check_path(Path::new("/etc/passwd"))
         .expect("the pass-through face admits");

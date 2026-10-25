@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shadow_core::agent::ScriptedProvider;
-use shadow_core::tooling::builtin_registry;
+use shadow_core::builtin::builtin_registry;
 use shadow_protocol::EventKind;
 use shadow_provider::{Provider, ProviderChunk};
 use shadow_sdk::{AgentHarness, RpcClient, default_suite, gated_context, handle_rpc, serve};
@@ -622,7 +622,7 @@ fn serve_setup(
 fn parking_question_harness(
     sink: &Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Arc<tokio::sync::Mutex<AgentHarness>> {
-    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new({
+    let gate = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new({
         let sink = Arc::clone(sink);
         move |payload, call_id| {
             let params = json!({ "call_id": call_id, "questions": payload.questions });
@@ -654,7 +654,7 @@ fn parking_question_harness(
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-ask", turns));
     let context = Arc::new(
         gated_context(std::env::temp_dir(), std::env::temp_dir())
-            .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
+            .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::toolkit::QuestionGate>),
     );
     Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
         provider,
@@ -1173,7 +1173,7 @@ fn test_sdk_harness_empty_registry_panic_names_empty_listing() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         AgentHarness::new(
             provider,
-            Arc::new(shadow_core::tools::ToolRegistry::new()),
+            Arc::new(shadow_core::toolkit::ToolRegistry::new()),
             &context,
         )
     }));

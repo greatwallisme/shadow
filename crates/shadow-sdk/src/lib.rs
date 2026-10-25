@@ -37,7 +37,7 @@ pub use rpc::{handle_rpc, serve};
 ///
 /// Never fails; the `Result`-free signature keeps parity with the CLI
 /// assembly. Sandbox routing is attached by the embedder through
-/// [`shadow_core::tools::ToolContext::with_sandbox`] when isolation is
+/// [`shadow_core::toolkit::ToolContext::with_sandbox`] when isolation is
 /// configured.
 #[must_use]
 pub fn gated_context_with_model(
@@ -52,7 +52,7 @@ pub fn gated_context_with_model(
         // The CLI factory (run::gated_context) wires the same face for its
         // modes; the structural guard
         // `test_read_state_wired_at_production_assembly` pins both.
-        .with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared())
+        .with_read_state(shadow_core::toolkit::read_state::ReadStateTracker::new_shared())
 }
 
 /// Convenience wrapper: the default permission model (explicit for
@@ -68,12 +68,12 @@ pub fn gated_context(cwd: std::path::PathBuf, spill_dir: std::path::PathBuf) -> 
 }
 
 /// Re-exported so embedders can build custom gates against the same types.
-pub use shadow_core::tools::ToolContext;
+pub use shadow_core::toolkit::ToolContext;
 /// The tool registry type embedders assemble and hand to [`AgentHarness`]
 /// (contract 022 facade re-export, SD-8): the official-library face, so a
 /// client of this crate does not need a direct `shadow-core` dependency to
 /// name the type.
-pub use shadow_core::tools::ToolRegistry;
+pub use shadow_core::toolkit::ToolRegistry;
 /// The hook registry type (contract 022 facade re-export, SD-8): re-exported
 /// through the new `shadow-sdk` → `shadow-hooks` dependency edge for the same
 /// facade reason.

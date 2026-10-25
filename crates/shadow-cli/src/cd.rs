@@ -154,7 +154,7 @@ pub(crate) async fn apply_session_cd(
     // Contract 230 review fix: under a sandbox stance the target may sit
     // OUTSIDE the mounts — the move itself succeeds, but every tool call
     // boundary-rejects from here on. One guidance line beats guessing.
-    if let Some(sandbox) = agent.tool_context().sandbox.as_ref()
+    if let Some(sandbox) = agent.tool_context().sandbox()
         && sandbox.check_path(&target).is_err()
     {
         warnings.push(format!(
@@ -372,13 +372,13 @@ mod tests {
         // will boundary-refuse, and the operator should not have to guess.
         #[derive(Debug)]
         struct RejectGate;
-        impl shadow_core::tools::SandboxGate for RejectGate {
+        impl shadow_core::toolkit::SandboxGate for RejectGate {
             fn exec(
                 &self,
                 _command: &str,
                 _cwd: &Path,
                 _timeout: std::time::Duration,
-            ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<shadow_core::toolkit::SandboxedOutput, String>>
             {
                 Box::pin(std::future::ready(Err("unused in this fixture".to_owned())))
             }
@@ -389,7 +389,7 @@ mod tests {
                 _timeout: std::time::Duration,
                 _extra_writable: &[std::path::PathBuf],
                 _extra_readonly: &[std::path::PathBuf],
-            ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>>
+            ) -> futures::future::BoxFuture<'_, Result<shadow_core::toolkit::SandboxedOutput, String>>
             {
                 Box::pin(std::future::ready(Err("unused in this fixture".to_owned())))
             }
@@ -401,7 +401,7 @@ mod tests {
         let target = cwd.join("outside");
         std::fs::create_dir(&target).expect("target dir");
         let mut context = shadow_core::ToolContext::new(cwd, std::env::temp_dir());
-        context.sandbox = Some(std::sync::Arc::new(RejectGate));
+        context.set_sandbox(Some(std::sync::Arc::new(RejectGate)));
         let context = std::sync::Arc::new(context);
         let provider: std::sync::Arc<dyn shadow_provider::Provider> =
             std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
@@ -412,7 +412,7 @@ mod tests {
             ));
         let agent = shadow_core::AgentLoop::new(
             provider,
-            std::sync::Arc::new(shadow_core::tooling::builtin_registry()),
+            std::sync::Arc::new(shadow_core::builtin::builtin_registry()),
             context,
         );
         let outcome = super::apply_session_cd(&agent, target, None).await;

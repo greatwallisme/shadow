@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use shadow_core::tools::{
+use shadow_core::toolkit::{
     InterruptBehavior, LuaRunReport, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
     ToolRegistry,
 };
@@ -177,9 +177,13 @@ fn render_binary_bytes(bytes: &[u8]) -> String {
 /// success, failure and join-failure arms so every run reports exactly once.
 fn park_report(ctx: &ToolContext, name: &str, report: Option<SandboxRunReport>) {
     if let Some(report) = report
-        && let Ok(mut slot) = ctx.lua_run_report.lock()
+        && let Ok(mut slot) = ctx.lua_run_report().lock()
     {
-        *slot = Some(channel_report(name, ctx.call_id.clone(), report));
+        *slot = Some(channel_report(
+            name,
+            ctx.call_id().map(str::to_owned),
+            report,
+        ));
     }
 }
 
@@ -344,10 +348,10 @@ pub struct UserToolsLoad {
 
 /// The registry tier matching a sandbox tier: the project directory speaks
 /// with project authority, the global directory with the operator's own.
-fn registry_tier(tier: SandboxTier) -> shadow_core::tools::ExtensionTier {
+fn registry_tier(tier: SandboxTier) -> shadow_core::toolkit::ExtensionTier {
     match tier {
-        SandboxTier::Project => shadow_core::tools::ExtensionTier::LuaProject,
-        SandboxTier::Global => shadow_core::tools::ExtensionTier::LuaGlobal,
+        SandboxTier::Project => shadow_core::toolkit::ExtensionTier::LuaProject,
+        SandboxTier::Global => shadow_core::toolkit::ExtensionTier::LuaGlobal,
     }
 }
 
@@ -484,7 +488,7 @@ pub fn register_user_tools_ext(
 fn load_user_script(
     registry: &mut ToolRegistry,
     script: &std::path::Path,
-    registry_tier: shadow_core::tools::ExtensionTier,
+    registry_tier: shadow_core::toolkit::ExtensionTier,
     extra_roots: &[std::path::PathBuf],
     tier: SandboxTier,
     limits: &SandboxLimits,
@@ -580,7 +584,7 @@ fn load_user_script(
         // (`is_valid_extension_tool_name`). Rewriting would desync the
         // call name from the script's expectation; the skip is named in
         // a per-script diagnostic like every other registration refusal.
-        if !shadow_core::tools::is_valid_extension_tool_name(&name) {
+        if !shadow_core::toolkit::is_valid_extension_tool_name(&name) {
             warnings.push(format!(
                 "{}: tool `{name}` not registered (name violates [A-Za-z0-9_-]{{1,64}})",
                 script.display()
@@ -592,11 +596,11 @@ fn load_user_script(
             registry_tier,
         );
         match outcome {
-            shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+            shadow_core::toolkit::ExtensionRegisterOutcome::Registered => {}
             // A strictly lower-tier incumbent yielded: reported with
             // BOTH sides' origins — never a silent or misattributed
             // shadowing.
-            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::Replaced(incumbent) => {
                 load.overridden.push(OverriddenTool {
                     name,
                     incumbent,
@@ -604,7 +608,7 @@ fn load_user_script(
                 });
             }
             // A built-in owns the name: refused and named (077).
-            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByBuiltIn(_) => {
                 warnings.push(format!(
                     "{}: tool `{name}` not registered (a built-in tool owns that name)",
                     script.display()
@@ -613,7 +617,7 @@ fn load_user_script(
             // A same-or-higher-tier extension owns the name (an MCP
             // server tool, or a script at this directory's own tier):
             // refused and named with the incumbent's tier.
-            shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(incumbent) => {
+            shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByTier(incumbent) => {
                 warnings.push(format!(
                     "{}: tool `{name}` not registered (owned by {incumbent})",
                     script.display()

@@ -473,18 +473,18 @@ impl Tool for AskUserQuestionTool {
                     tool: ASK_USER_QUESTION_TOOL_NAME.to_owned(),
                     detail,
                 })?;
-            let Some(gate) = ctx.question.as_ref() else {
+            let Some(gate) = ctx.question() else {
                 return Ok(ToolOutput::error(NO_GATE_TEXT));
             };
             // The orchestrator stamps the dispatch point's call_id onto the
             // per-call context (2026-09-11 review fix): the gate receives
             // the real ToolCall correlation id directly — no bus sniffing.
-            let call_id = ctx.call_id.as_deref().unwrap_or_default();
+            let call_id = ctx.call_id().unwrap_or_default();
             // The park races the owning turn's cancel flag (the
             // `approve_or_cancelled` discipline, contracts 153/169): a
             // cancelled turn declines its parked question instead of hanging
             // — a run task can never be left waiting on an unattended park.
-            let cancelled = super::cancel_poller(ctx.cancel.get());
+            let cancelled = super::cancel_poller(ctx.cancel().get());
             let asked = gate.ask(call_id, &payload);
             let outcome = tokio::select! {
                 outcome = asked => outcome,
@@ -526,7 +526,7 @@ mod tests {
         QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, answered_text, build_outcome,
         clarify_feedback,
     };
-    use crate::tools::{
+    use crate::toolkit::{
         InterruptBehavior, Tool, ToolContext, ToolError, ToolRegistry, ask::AskUserQuestionTool,
         ask::ParkQuestionGate, ask::QuestionGate,
     };
@@ -688,7 +688,7 @@ mod tests {
             // must_use (it can refuse when a flag already exists) — the
             // refusal is irrelevant to this fresh context, and the lint's
             // own escape hatch names the intent.
-            let _ = ctx.cancel.set(Arc::clone(&cancel_flag));
+            let _ = ctx.cancel().set(Arc::clone(&cancel_flag));
             Tool::run(&AskUserQuestionTool, &ctx, payload_json(1)).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -863,7 +863,7 @@ mod tests {
     #[derive(Debug)]
     struct DenyAllGate;
 
-    impl crate::tools::PermissionGate for DenyAllGate {
+    impl crate::toolkit::PermissionGate for DenyAllGate {
         fn evaluate(&self, _text: &str) -> shadow_execpolicy::PermissionVerdict {
             shadow_execpolicy::PermissionVerdict {
                 decision: shadow_execpolicy::Decision::Deny,
@@ -882,15 +882,17 @@ mod tests {
         // this exemption in production (only `emit_permission_events`
         // populates it, for bash/ssh), so it stays empty here too
         // (review fix TS-7).
-        use crate::tools::ToolCallRequest;
-        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+        use crate::toolkit::ToolCallRequest;
+        use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
 
         let double = ParkedGate::new();
         let mut ctx = Arc::new(
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
                 .with_question(Arc::clone(&double.gate) as Arc<dyn QuestionGate>),
         );
-        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(50);
+        Arc::get_mut(&mut ctx)
+            .expect("unique arc")
+            .set_timeout(std::time::Duration::from_millis(50));
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(AskUserQuestionTool));
         let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
@@ -938,8 +940,8 @@ mod tests {
         // Two AskUserQuestion calls in one batch: the second enters its park
         // only after the first resolved — the is_concurrency_safe = false
         // serial barrier (CC's permission queue equivalent).
-        use crate::tools::ToolCallRequest;
-        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+        use crate::toolkit::ToolCallRequest;
+        use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
 
         let (enter_tx, mut enter_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let gate = Arc::new(ParkQuestionGate::new(Box::new(move |_payload, call_id| {
@@ -1094,7 +1096,7 @@ mod tests {
     /// tests (contract 189): the tool as `builtin_registry` registers it.
     #[test]
     fn test_ask_tool_description_available_via_registry() {
-        let registry = crate::tooling::builtin_registry();
+        let registry = crate::builtin::builtin_registry();
         let tool = registry.get("AskUserQuestion").expect("registered");
         assert!(
             tool.definition()
@@ -1132,8 +1134,8 @@ mod tests {
         // the direct pass that replaced bus sniffing (a lagged bus or the
         // batch's second ToolCall event can no longer mis-attribute ids),
         // and each park resolves by its own id.
-        use crate::tools::ToolCallRequest;
-        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+        use crate::toolkit::ToolCallRequest;
+        use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
 
         let (enter_tx, mut enter_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let gate = Arc::new(ParkQuestionGate::new(Box::new(move |_payload, call_id| {

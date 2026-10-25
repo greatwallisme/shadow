@@ -993,8 +993,8 @@ mod tests {
         // wire is the spec-library migration M5 deliverable (contract 020
         // revision note).
         let provider = Arc::new(TranscriptCaptureProvider::with_steady_pricing(9_900, 100));
-        let registry = Arc::new(crate::tooling::builtin_registry());
-        let context = Arc::new(crate::tools::ToolContext::new(
+        let registry = Arc::new(crate::builtin::builtin_registry());
+        let context = Arc::new(crate::toolkit::ToolContext::new(
             std::env::temp_dir(),
             std::env::temp_dir(),
         ));

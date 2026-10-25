@@ -567,7 +567,7 @@ impl AgentLoop {
         self.pending_compaction_turn = Some(pre_turn.clone());
         let context = shadow_hooks::HookContext {
             payload: shadow_hooks::EventPayload::Text("manual".to_owned()),
-            ..self.hook_identity_context(self.context.cwd.get())
+            ..self.hook_identity_context(self.context.cwd().get())
         };
         self.fire_face_awaited(
             super::hooks::HookFace::PreCompact,
@@ -887,7 +887,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text("auto threshold".to_owned()),
-                ..self.hook_identity_context(self.context.cwd.get())
+                ..self.hook_identity_context(self.context.cwd().get())
             };
             let turn = self.compaction_turn_id();
             // Contract 229 review fix: the SAME id rides the round's
@@ -1399,7 +1399,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text("auto recovery".to_owned()),
-                ..self.hook_identity_context(self.context.cwd.get())
+                ..self.hook_identity_context(self.context.cwd().get())
             };
             self.fire_face_awaited(
                 super::hooks::HookFace::PreCompact,
@@ -1583,7 +1583,7 @@ impl AgentLoop {
         // honor the CC compact-clear shape. The micro-drain face passes
         // `false`: it drains staged spans in place and the read results
         // stay in the conversation.
-        if voids_read_observations && let Some(tracker) = self.context.read_state.as_ref() {
+        if voids_read_observations && let Some(tracker) = self.context.read_state() {
             tracker.clear();
         }
     }

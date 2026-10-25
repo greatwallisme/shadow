@@ -15,7 +15,7 @@ use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
 
 use shadow_core::agent::ScriptedProvider;
-use shadow_core::tooling::builtin_registry;
+use shadow_core::builtin::builtin_registry;
 use shadow_provider::{Provider, ProviderChunk};
 use shadow_sdk::{AgentHarness, gated_context, handle_rpc};
 

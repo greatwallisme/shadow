@@ -55,11 +55,11 @@ pub(super) const STOP_CONTINUATION_CAP: usize = 5;
 /// the TAIL beyond the cap keeps the head's real results intact: "keep real
 /// outcomes" and the budget discipline hold together, not as alternatives.
 fn interrupted_outcomes(
-    orchestrator: &crate::tools::ToolOrchestrator,
+    orchestrator: &crate::toolkit::ToolOrchestrator,
     tool_calls: &[ToolCallRequest],
-    salvaged: Vec<crate::tools::ToolCallOutcome>,
-) -> Vec<crate::tools::ToolCallOutcome> {
-    let salvaged: std::collections::HashMap<String, crate::tools::ToolCallOutcome> = salvaged
+    salvaged: Vec<crate::toolkit::ToolCallOutcome>,
+) -> Vec<crate::toolkit::ToolCallOutcome> {
+    let salvaged: std::collections::HashMap<String, crate::toolkit::ToolCallOutcome> = salvaged
         .into_iter()
         .map(|outcome| (outcome.call_id.clone(), outcome))
         .collect();
@@ -70,7 +70,7 @@ fn interrupted_outcomes(
     // results ahead of it. Contract 197 pins that label for uncompleted
     // calls; degrading it would misreport an operator cancellation as a
     // tool failure on resume.
-    let budgeted: std::collections::HashMap<String, crate::tools::ToolCallOutcome> = orchestrator
+    let budgeted: std::collections::HashMap<String, crate::toolkit::ToolCallOutcome> = orchestrator
         .apply_salvage_budget(
             tool_calls
                 .iter()
@@ -83,10 +83,8 @@ fn interrupted_outcomes(
     tool_calls
         .iter()
         .map(|call| {
-            budgeted
-                .get(&call.call_id)
-                .cloned()
-                .unwrap_or_else(|| crate::tools::ToolCallOutcome {
+            budgeted.get(&call.call_id).cloned().unwrap_or_else(|| {
+                crate::toolkit::ToolCallOutcome {
                     notice: None,
                     call_id: call.call_id.clone(),
                     ok: false,
@@ -99,12 +97,13 @@ fn interrupted_outcomes(
                     duration: None,
                     lua_report: None,
                     ssh_warnings: Vec::new(),
-                })
+                }
+            })
         })
         .collect()
 }
 
-use crate::tools::{RecordedActivation, ToolCallRequest};
+use crate::toolkit::{RecordedActivation, ToolCallRequest};
 use shadow_execpolicy::Decision;
 use shadow_protocol::{Event, EventKind, TurnUsageReport};
 use shadow_provider::{
@@ -118,8 +117,8 @@ use crate::context::MessageStore;
 use crate::diagnostics::TurnUsage;
 use chrono::Utc;
 
+use crate::builtin::tasks::{TaskStore, task_snapshots};
 use crate::prompt::texts::TASK_REMINDER_LEAD_SENTENCE;
-use crate::tooling::tasks::{TaskStore, task_snapshots};
 
 /// The todo idle-counter transition (contract 174): a successful touch
 /// resets to zero; an untouched turn advances the count. Free function so
@@ -238,7 +237,7 @@ fn live_next(
 /// actually read, so it shares the tool layer's own resolver instead of a
 /// re-typed copy that could drift.
 pub(super) fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::PathBuf {
-    crate::tooling::resolve_path(cwd, raw)
+    crate::builtin::resolve_path(cwd, raw)
 }
 
 impl AgentLoop {
@@ -407,7 +406,7 @@ impl AgentLoop {
         // live-forwarded during a tool segment are skipped (review fix
         // 187-F7): the forwarded set is the single dedup face, so a record
         // reaches the stream exactly once whichever face delivered it.
-        if let Some(runner) = self.context.subagent.as_ref() {
+        if let Some(runner) = self.context.subagent() {
             for mut event in runner.drain_events() {
                 if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
                     continue;
@@ -442,7 +441,7 @@ impl AgentLoop {
             if self.take_pending_prompt_expansion() && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::Text(prompt.clone()),
-                    ..self.hook_identity_context(self.context.cwd.get())
+                    ..self.hook_identity_context(self.context.cwd().get())
                 };
                 // AWAITED, not background: the expansion face is ordered
                 // before the submit face deterministically (the spec pins
@@ -1095,7 +1094,7 @@ impl AgentLoop {
                 // re-enters the provider loop (claude-code loop semantics),
                 // bounded by `STOP_CONTINUATION_CAP` per turn.
                 let continuation = if self.hooks_installed() {
-                    let context = self.hook_identity_context(self.context.cwd.get());
+                    let context = self.hook_identity_context(self.context.cwd().get());
                     match self
                         .fire_face_awaited(super::hooks::HookFace::Stop, context, events, turn_id)
                         .await
@@ -1582,7 +1581,7 @@ impl AgentLoop {
     pub(super) async fn backfill_ask_decision(
         &mut self,
         asked_calls: &std::collections::HashSet<(String, String)>,
-        outcome: &crate::tools::ToolCallOutcome,
+        outcome: &crate::toolkit::ToolCallOutcome,
         turn_id: &str,
         events: &mut Vec<Event>,
     ) {
@@ -1815,9 +1814,9 @@ impl AgentLoop {
             {
                 // The guard stays inside this expression: the owned record
                 // comes out, the borrow does not cross the emission await.
-                let recorded = self.context.skill_activations.get().and_then(|record| {
+                let recorded = self.context.skill_activations().get().and_then(|record| {
                     let mut state = shadow_protocol::lock::lock(record);
-                    state.record_by_model_read(path, &self.context.cwd.get())
+                    state.record_by_model_read(path, &self.context.cwd().get())
                 });
                 // The record destructures by value: the event takes the
                 // fields without a second copy of each.
@@ -1902,15 +1901,14 @@ impl AgentLoop {
         let mut deferred_subagent_feedback: Vec<String> = Vec::new();
         let live_receiver = self
             .context
-            .subagent
-            .as_ref()
+            .subagent()
             .and_then(|runner| runner.take_live_receiver());
         let orchestrator = Arc::clone(&self.orchestrator);
         // Contract 197 fix round: the per-call completion witness — the
         // orchestrator clones every outcome into it the moment it resolves,
         // so an interrupt can salvage the calls that finished even though
         // the batch future itself is dropped (kill_on_drop teardown stays).
-        let tool_witness: Arc<crate::tools::CompletionWitness> =
+        let tool_witness: Arc<crate::toolkit::CompletionWitness> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         // Contract 219: the per-call start channel. The orchestrator sends a
         // call id the moment that call actually begins running; the select
@@ -1929,7 +1927,7 @@ impl AgentLoop {
         let mut live = live_receiver;
         let cancel_flag = self.cancel.flag();
         let interrupted;
-        let outcomes: Option<Vec<crate::tools::ToolCallOutcome>>;
+        let outcomes: Option<Vec<crate::toolkit::ToolCallOutcome>>;
         loop {
             tokio::select! {
                 biased;
@@ -2048,7 +2046,7 @@ impl AgentLoop {
                     }
                 }
             }
-            if let Some(runner) = self.context.subagent.as_ref() {
+            if let Some(runner) = self.context.subagent() {
                 for mut event in runner.drain_events() {
                     if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
                         continue;
@@ -2134,7 +2132,7 @@ impl AgentLoop {
             if builtin_mutation && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::tool(Some(call.tool_name.clone())),
-                    ..self.hook_identity_context(self.context.cwd.get())
+                    ..self.hook_identity_context(self.context.cwd().get())
                 };
                 match call.tool_name.as_str() {
                     "TaskCreate" => {
@@ -2178,7 +2176,7 @@ impl AgentLoop {
                 .join(", ");
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text(names),
-                ..self.hook_identity_context(self.context.cwd.get())
+                ..self.hook_identity_context(self.context.cwd().get())
             };
             self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
         }
@@ -2197,7 +2195,7 @@ impl AgentLoop {
         // ordered while per-event attribution survives intact. Records the
         // select loop already live-forwarded (review fix 187-F7) are
         // skipped through the same set — one emission per child record.
-        if let Some(runner) = self.context.subagent.as_ref() {
+        if let Some(runner) = self.context.subagent() {
             for mut event in runner.drain_events() {
                 if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
                     continue;
@@ -2289,7 +2287,7 @@ impl AgentLoop {
             return None;
         }
         let session_id = self.session_id_snapshot()?;
-        let path = TaskStore::path(&self.context.task_root, &session_id);
+        let path = TaskStore::path(self.context.task_root(), &session_id);
         let store = tokio::task::spawn_blocking(move || TaskStore::load(&path))
             .await
             .ok()?
@@ -2317,7 +2315,7 @@ impl AgentLoop {
         asked_calls: &std::collections::HashSet<(String, String)>,
         turn_id: &str,
         events: &mut Vec<Event>,
-        outcomes: &[crate::tools::ToolCallOutcome],
+        outcomes: &[crate::toolkit::ToolCallOutcome],
     ) {
         // Contract 064 批2修订: post_tool_use feedback records collect here
         // and float after the batch's last ToolResult (third-party review
@@ -2554,7 +2552,7 @@ impl AgentLoop {
     fn record_lazy_channel_activity(
         &self,
         calls: &[ToolCallRequest],
-        outcomes: &[crate::tools::ToolCallOutcome],
+        outcomes: &[crate::toolkit::ToolCallOutcome],
     ) {
         let Some(tracker) = self.lazy_instructions.clone() else {
             return;
@@ -2565,7 +2563,7 @@ impl AgentLoop {
         // The canonical cwd: `context.cwd` is trusted assembly input, but
         // the chain walk compares paths byte-wise, so both sides of the
         // comparison go through the same canonicalization (159 discipline).
-        let Ok(cwd) = std::fs::canonicalize(self.context.cwd.get()) else {
+        let Ok(cwd) = std::fs::canonicalize(self.context.cwd().get()) else {
             return;
         };
         for call in calls {
@@ -2641,7 +2639,7 @@ impl AgentLoop {
         let Some(tracker) = self.lazy_instructions.clone() else {
             return;
         };
-        let cwd = self.context.cwd.get();
+        let cwd = self.context.cwd().get();
         // The chain collection is filesystem I/O (read_dir + reads): off
         // the async worker (contract 227's spawn_blocking discipline). The
         // tracker lock is taken INSIDE the blocking closure — a
@@ -2741,7 +2739,7 @@ impl AgentLoop {
             turns_since_todo_touch_next(self.turns_since_todo_touch, touched);
         let reminder_allowed = self.task_reminder_enabled
             && !touched
-            && self.turns_since_todo_touch >= crate::tooling::TODO_REMINDER_AFTER_TURNS;
+            && self.turns_since_todo_touch >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
         if !reminder_allowed {
             return;
         }
@@ -2757,7 +2755,7 @@ impl AgentLoop {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root.clone();
+        let cwd = self.context.task_root().clone();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
             TaskStore::load(&TaskStore::path(&cwd, &session_id))
@@ -2787,7 +2785,7 @@ impl AgentLoop {
         }
         let list = items
             .iter()
-            .map(|t| crate::tooling::render_task_fields(&t.id, &t.status, &t.subject))
+            .map(|t| crate::builtin::render_task_fields(&t.id, &t.status, &t.subject))
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
@@ -2829,7 +2827,7 @@ impl AgentLoop {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root.clone();
+        let cwd = self.context.task_root().clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2877,7 +2875,7 @@ impl AgentLoop {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root.clone();
+        let cwd = self.context.task_root().clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2917,7 +2915,7 @@ impl AgentLoop {
     /// a rebuilt request re-reads the already-appended message instead of
     /// re-draining an emptied buffer.
     fn lsp_diagnostics_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        if let Some(source) = self.context.lsp_diagnostics.as_ref()
+        if let Some(source) = self.context.lsp_diagnostics()
             && let Some(round) = source.drain_diagnostics_block()
         {
             let body = format!(
@@ -2951,7 +2949,7 @@ impl AgentLoop {
     /// family: the 163 `user_prompt_submit` hook stays armed only through
     /// `submit_prompt`.
     async fn changed_files_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(tracker) = self.context.read_state.clone() else {
+        let Some(tracker) = self.context.read_state().cloned() else {
             return;
         };
         // An empty ledger has nothing to scan: skip the blocking-pool hop
@@ -2980,7 +2978,7 @@ impl AgentLoop {
             if self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::Text(file.path.display().to_string()),
-                    ..self.hook_identity_context(self.context.cwd.get())
+                    ..self.hook_identity_context(self.context.cwd().get())
                 };
                 self.fire_face_background(super::hooks::HookFace::FileChanged, context);
             }
@@ -2997,7 +2995,7 @@ impl AgentLoop {
     /// `submit_prompt`'s pending channel. The host decides WHAT may inject
     /// through the source closure; core appends whatever it returns.
     fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(source) = self.context.queued_prompt_source.get() else {
+        let Some(source) = self.context.queued_prompt_source().get() else {
             return;
         };
         for line in source() {
@@ -3153,7 +3151,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         call: &ToolCallRequest,
     ) -> bool {
-        let Some(gate) = self.context.permission.as_ref() else {
+        let Some(gate) = self.context.permission() else {
             return false;
         };
         let (tool, text) = match call.tool_name.as_str() {
@@ -3164,7 +3162,7 @@ impl AgentLoop {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
             ),
-            "ssh" => ("ssh", crate::tooling::ssh_evaluation_text(&call.arguments)),
+            "ssh" => ("ssh", crate::builtin::ssh_evaluation_text(&call.arguments)),
             _ => return false,
         };
         let Some(text) = text else {
@@ -3173,9 +3171,9 @@ impl AgentLoop {
         let verdict = gate.evaluate(&text);
         let kind = match verdict.decision {
             Decision::Ask => {
-                crate::tooling::permission_event(verdict.permission_kind(), tool, "ask", &text)
+                crate::builtin::permission_event(verdict.permission_kind(), tool, "ask", &text)
             }
-            Decision::Deny => crate::tooling::permission_denied_event(
+            Decision::Deny => crate::builtin::permission_denied_event(
                 verdict.permission_kind(),
                 tool,
                 "denied by execution policy",
@@ -3199,7 +3197,7 @@ impl AgentLoop {
         if asked && self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Notification { text: text.clone() },
-                ..self.hook_identity_context(self.context.cwd.get())
+                ..self.hook_identity_context(self.context.cwd().get())
             };
             self.fire_face_background(super::hooks::HookFace::Notification, context);
         }
@@ -3360,7 +3358,7 @@ impl AgentLoop {
 #[cfg(test)]
 mod tests {
     use super::interrupted_outcomes;
-    use crate::tools::{ToolCallOutcome, ToolCallRequest, ToolOrchestrator, ToolRegistry};
+    use crate::toolkit::{ToolCallOutcome, ToolCallRequest, ToolOrchestrator, ToolRegistry};
     use shadow_protocol::ToolResultRef;
     use std::sync::Arc;
 
@@ -3379,7 +3377,7 @@ mod tests {
         // "interrupted", never past the cap.
         let orchestrator = ToolOrchestrator::new(
             Arc::new(ToolRegistry::new()),
-            crate::tools::ResultLimits::default(),
+            crate::toolkit::ResultLimits::default(),
         );
         let calls: Vec<ToolCallRequest> = (0..20)
             .map(|n| ToolCallRequest {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use shadow_provider::ChatMessage;
 
 use crate::compaction::{FileState, estimate_tokens, truncate_tokens};
-use crate::tools::file_url_path;
+use crate::toolkit::file_url_path;
 
 /// At most this many recently-used files are restored after one rebuild
 /// round (contract 179; claude-code POST_COMPACT_MAX_FILES_TO_RESTORE=5).
@@ -255,8 +255,8 @@ mod tests {
         std::fs::write(&spaced, "spaced body").expect("writes");
         let state = FileState {
             read: vec![
-                crate::tools::file_url(&plain),
-                crate::tools::file_url(&spaced),
+                crate::toolkit::file_url(&plain),
+                crate::toolkit::file_url(&spaced),
             ],
             modified: vec![],
         };

@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::agent::next_seq;
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
 use crate::compaction::fit_tokens;
-use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
+use crate::toolkit::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
 
 /// Payload budget for a subagent's parent-visible event payloads
 /// (contract 026, re-scoped by 208): 1000 tokens over the TOOL-payload
@@ -152,7 +152,7 @@ pub const DEFAULT_MAX_DEPTH: u32 = shadow_config::DEFAULT_MAX_DEPTH;
 /// executions per batch, 4 bounds concurrent child LOOPS (a task call holds
 /// one tool-layer slot while its semaphore slot bounds the loop itself).
 /// Single source: derived from the config crate's documented default, the
-/// same shape [`crate::tools::DEFAULT_EXEC_TIMEOUT`] rides.
+/// same shape [`crate::toolkit::DEFAULT_EXEC_TIMEOUT`] rides.
 pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_CONCURRENCY;
 
 /// How long an interrupted delegation may run after the cancel flip so its
@@ -404,8 +404,8 @@ impl SubagentRuntime {
         self.run_log
             .get_or_init(|| {
                 RunLogSink::new(
-                    shadow_rollout::SessionStore::new(self.context.task_root.join(".shadow")),
-                    Arc::clone(&self.context.session_id),
+                    shadow_rollout::SessionStore::new(self.context.task_root().join(".shadow")),
+                    Arc::clone(self.context.session_id_cell()),
                 )
             })
             .clone()
@@ -743,49 +743,38 @@ impl SubagentRuntime {
     #[must_use]
     pub fn child_context_for(&self, spec: &SubagentSpec, depth: u32) -> ToolContext {
         let gate = Arc::new(RestrictedGate::new(
-            self.context.permission.clone(),
+            self.context.permission().cloned(),
             &spec.permission_mode,
         ));
         let mut child_context =
-            ToolContext::new(self.context.cwd.get(), self.context.spill_dir.clone());
-        child_context.permission = Some(gate);
-        child_context.approval.clone_from(&self.context.approval);
-        child_context.sandbox.clone_from(&self.context.sandbox);
+            ToolContext::new(self.context.cwd().get(), self.context.spill_dir().clone());
+        child_context.set_permission(Some(gate));
+        child_context.set_approval(self.context.approval().cloned());
+        child_context.set_sandbox(self.context.sandbox().cloned());
         // Contract 232 批2修订 (third-party review SB-7): the additional-dir
         // and additional-context slots are Arc-shared with the parent (the
         // sandbox gate inherits the same way) — a child composed from a
         // fresh `ToolContext::new` carried EMPTY slots, contradicting the
         // contract's "read the CURRENT set at call time" face.
+        child_context.set_additional_dirs(self.context.additional_dirs().clone());
+        child_context.set_additional_context(self.context.additional_context().clone());
+        child_context.set_ssh(self.context.ssh().cloned());
+        child_context.set_ssh_session(self.context.ssh_session().cloned());
         child_context
-            .additional_dirs
-            .clone_from(&self.context.additional_dirs);
-        child_context
-            .additional_context
-            .clone_from(&self.context.additional_context);
-        child_context.ssh.clone_from(&self.context.ssh);
-        child_context
-            .ssh_session
-            .clone_from(&self.context.ssh_session);
-        child_context
-            .bash_command_prefix
-            .clone_from(&self.context.bash_command_prefix);
+            .set_bash_command_prefix(self.context.bash_command_prefix().map(str::to_owned));
         // The identity face (REQ-SHADOW-042-CORE): a child shares the
         // parent's effort cell (the level is session-wide; the agent
         // frontmatter effort key was retired 2026-09-22) and carries the
         // subagent marker the Bash child exports as SHADOW_SUBAGENT=1.
-        child_context.effort.clone_from(&self.context.effort);
-        child_context.subagent_face = true;
-        child_context
-            .web_search
-            .clone_from(&self.context.web_search);
+        child_context.set_effort_cell(Arc::clone(self.context.effort_cell()));
+        child_context.set_origin(crate::toolkit::CallOrigin::Subagent);
+        child_context.set_web_search(self.context.web_search().cloned());
         // Contract 193: the checkpoint engine is a session capability —
         // a subagent's edit / write / apply_patch lands on the SAME
         // write-before-edit backup single point as the parent loop, which
         // is the whole coverage argument for backing up inside the
         // tooling layer.
-        child_context
-            .file_history
-            .clone_from(&self.context.file_history);
+        child_context.set_file_history(self.context.file_history().cloned());
         // Contract 225 (2026-09-30 user decision: inherit): the freshness
         // ledger forks as a SNAPSHOT clone, not a shared Arc — the child
         // sees everything the parent observed (its own edits pass the gate
@@ -797,42 +786,40 @@ impl SubagentRuntime {
         // and forced to re-read (fork isolation biased toward re-reading,
         // never blind writing — honored in the live loop by the 2026-09-30b
         // stale-notice semantics).
-        child_context.read_state = self
-            .context
-            .read_state
-            .as_ref()
-            .map(|tracker| std::sync::Arc::new(tracker.snapshot()));
+        child_context.set_read_state(
+            self.context
+                .read_state()
+                .map(|tracker| std::sync::Arc::new(tracker.snapshot())),
+        );
         // Contract 204: the LSP edit-sync hook is the same session
         // capability — a child's edits sync to the routed server like the
         // parent's. `lsp_diagnostics` is deliberately NOT cloned: the
         // turn-boundary injection is a main-loop-only face (the
         // 子代理不注入 gate is structural — the field simply does not exist
         // on a child context).
-        child_context.lsp_edit.clone_from(&self.context.lsp_edit);
+        child_context.set_lsp_edit(self.context.lsp_edit().cloned());
         // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): the frozen
         // project-instruction snapshot rides every generation — the shared
         // slot means a grandchild prefix renders the same session string
         // the parent composed once at assembly (never a per-spawn re-read).
-        child_context
-            .project_context
-            .clone_from(&self.context.project_context);
+        child_context.set_project_context_cell(Arc::clone(self.context.project_context_cell()));
         // Contract 181: the image gate is a session capability, not a
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.
-        child_context.accepts_images = self.context.accepts_images;
+        child_context.set_accepts_images(self.context.accepts_images());
         // Contract 234: `skill_activations` is deliberately NOT cloned —
         // the subagent neither inherits the parent's skill activation
         // RECORD nor writes to it (its tool surface is the SubagentSpec's,
         // 018; the parent's skill record is a main-loop face). A fresh
         // context's `OnceLock` is unset — the same structural absence as
         // `lsp_diagnostics` above.
-        debug_assert!(child_context.skill_activations.get().is_none());
-        child_context.timeout = self.context.timeout;
+        debug_assert!(child_context.skill_activations().get().is_none());
+        child_context.set_timeout(self.context.timeout());
         // Real nesting (review fix 188-F5 / 187-F4): the child's `task` tool
         // reaches a live runner — the SAME runtime one generation deeper
         // (depth + 1) — under the same admission rule the registry filters
         // `task` with.
-        child_context.subagent = self.child_runner_for(depth + 1);
+        child_context.set_subagent(self.child_runner_for(depth + 1));
         child_context
     }
 
@@ -1028,7 +1015,7 @@ impl SubagentRuntime {
     /// exact inversion of the fail-fast guarantee.
     fn admission_from_context(&self) -> std::time::Duration {
         self.context
-            .timeout
+            .timeout()
             .checked_sub(QUEUE_ADMISSION_GRACE)
             .unwrap_or(MIN_QUEUE_BUDGET)
     }
@@ -1139,13 +1126,13 @@ impl SubagentRuntime {
         let run_log = self.open_run_log(origin.as_ref(), &events);
         let result = {
             let cancel_flag = self.cancel_flag();
-            let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
+            let cancelled = crate::toolkit::cancel_poller(cancel_flag.as_ref());
             // The per-delegation stop (2026-10-20): a second poller over THIS
             // child's own flag. The two stay separate arms so the failure
             // names which one fired — "stopped" tells the parent one
             // delegation ended while it keeps running, "cancelled" means the
             // whole turn is over.
-            let stopped = crate::tools::cancel_poller(Some(&stop_flag));
+            let stopped = crate::toolkit::cancel_poller(Some(&stop_flag));
             // The child loop's producer-side mirror is filled BEFORE `events`
             // (the current turn's records only reach `events` when `run_turn`
             // returns). An interrupt therefore loses the in-flight turn unless
@@ -1456,7 +1443,7 @@ impl SubagentRuntime {
                 let effort = self.context.effort_snapshot();
                 let variables = shadow_protocol::template_render::TemplateVariables {
                     skill_dir: None,
-                    project_dir: &self.context.cwd.get(),
+                    project_dir: &self.context.cwd().get(),
                     session_id: session_id.as_deref(),
                     effort: effort.as_deref(),
                     arguments: None,
@@ -1516,7 +1503,7 @@ impl SubagentRuntime {
             .map(|(n, d)| (n.as_str(), d.as_str()))
             .collect();
         let agents_listing = crate::prompt::agents_listing_layer(&agent_refs);
-        let cwd_path = self.context.cwd.get();
+        let cwd_path = self.context.cwd().get();
         let cwd = cwd_path.to_string_lossy();
         // Contract 232: the additional directories' instruction layer rides
         // AFTER the frozen snapshot — the 159/171 first-set-wins discipline
@@ -1525,7 +1512,7 @@ impl SubagentRuntime {
         // and an empty main chain takes the layer verbatim (2026-10-03
         // review F-22: no orphan blank line ahead of the additive tail).
         let frozen_context = self.context.project_context();
-        let additional = self.context.additional_context.get();
+        let additional = self.context.additional_context().get();
         let project_context = if additional.is_empty() {
             frozen_context.to_owned()
         } else if frozen_context.is_empty() {
@@ -2087,7 +2074,7 @@ async fn delivery_text(reference: &shadow_protocol::ToolResultRef) -> String {
     let limit = u64::try_from(SUBAGENT_TEXT_TOKEN_CAP)
         .unwrap_or(u64::MAX)
         .saturating_mul(16);
-    let local = crate::tools::file_url_path(path);
+    let local = crate::toolkit::file_url_path(path);
     let read = async {
         let file = tokio::fs::File::open(local.as_ref()).await.ok()?;
         let mut buffer = Vec::new();
@@ -2368,7 +2355,7 @@ pub struct TaskRunner {
     /// detached spawn observable: the `task` tool returns a handle, and the
     /// result arrives here instead of on the tool result. `Arc` so a bare
     /// runtime can hand the same queue to every depth wrapper.
-    completions: Arc<std::sync::Mutex<Vec<crate::tools::DelegationCompletion>>>,
+    completions: Arc<std::sync::Mutex<Vec<crate::toolkit::DelegationCompletion>>>,
     /// How many detached children are still running (2026-10-19). A
     /// turn-driven host (run) uses this to decide whether it must drive
     /// another turn before exiting: a completion queue alone cannot tell
@@ -2528,7 +2515,7 @@ impl SubagentRunner for TaskRunner {
         &self,
         parent_call_id: Option<&str>,
         prompt: &str,
-    ) -> Option<crate::tools::BackgroundSpawn> {
+    ) -> Option<crate::toolkit::BackgroundSpawn> {
         if self.depth != 1 {
             return None;
         }
@@ -2581,7 +2568,7 @@ impl SubagentRunner for TaskRunner {
                 Err(error) => Err(error.to_string()),
             };
             if let Ok(mut queue) = completions.lock() {
-                queue.push(crate::tools::DelegationCompletion {
+                queue.push(crate::toolkit::DelegationCompletion {
                     // A spawn that failed before minting an identity (an
                     // unknown agent name) has no real id to report; the
                     // dispatch id is then the honest correlation key.
@@ -2596,13 +2583,13 @@ impl SubagentRunner for TaskRunner {
                 notify.notify_one();
             }
         });
-        Some(crate::tools::BackgroundSpawn {
+        Some(crate::toolkit::BackgroundSpawn {
             subagent_id: returned_id,
         })
     }
 
     /// Drains the finished background delegations (2026-10-19).
-    fn take_completions(&self) -> Vec<crate::tools::DelegationCompletion> {
+    fn take_completions(&self) -> Vec<crate::toolkit::DelegationCompletion> {
         let mut queue = shadow_protocol::lock::lock(&self.completions);
         std::mem::take(&mut *queue)
     }
@@ -2782,8 +2769,7 @@ pub fn deliver_delegation_completions(
 ) -> DelegationDelivery {
     let completions = agent
         .tool_context()
-        .subagent
-        .as_ref()
+        .subagent()
         .map(|runner| runner.take_completions())
         .unwrap_or_default();
     let mut delivery = DelegationDelivery::default();
@@ -2828,12 +2814,12 @@ pub struct DelegationDelivery {
     pub delivered: usize,
     /// Completions the inject refused. Unreachable from production today —
     /// `AgentLoop::inject` rejects only empty bodies and
-    /// [`crate::tools::DelegationCompletion::reminder_body`] is non-empty by
+    /// [`crate::toolkit::DelegationCompletion::reminder_body`] is non-empty by
     /// construction — so a non-empty list reports a formatting regression,
     /// not a transient. The completions are handed back for the host face to
     /// name; the child's lifecycle records ride the session events
     /// regardless.
-    pub failed: Vec<crate::tools::DelegationCompletion>,
+    pub failed: Vec<crate::toolkit::DelegationCompletion>,
 }
 
 impl DelegationDelivery {
@@ -3349,7 +3335,9 @@ pub fn wire_runtime_capabilities_tuned(
         agents,
     ));
     let mut shared = (**context).clone();
-    shared.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
+    shared.set_subagent(Some(
+        Arc::clone(&runner) as Arc<dyn crate::toolkit::SubagentRunner>
+    ));
     let wired = Arc::new(shared);
     // The birth window is the provider's compiled-in capability default
     // (shadow-147): NO literal here — an assembly override applied later
@@ -3383,7 +3371,7 @@ pub fn wire_runtime_capabilities_tuned(
     // flips it for both the tool layer (contract 153) and the in-flight /
     // queued child spawns. Unset means the loop never ran its constructor
     // path — nothing to propagate.
-    if let Some(flag) = wired.cancel.get() {
+    if let Some(flag) = wired.cancel().get() {
         runner.install_cancel_flag(Arc::clone(flag));
     }
     // Review round fix (date single source): the child prefix's

@@ -27,8 +27,8 @@ use super::{
     TaskCreateTool, TaskGetTool, TaskListTool, TaskTool, TaskUpdateTool, WebFetchTool,
     WebSearchTool, WriteTool,
 };
-use crate::tools::ask::AskUserQuestionTool;
-use crate::tools::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry};
+use crate::toolkit::ask::AskUserQuestionTool;
+use crate::toolkit::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry};
 
 /// The tool's single-line description variant (contract 206): authored per
 /// built-in, non-empty, one line — readable on its own without the full
@@ -249,9 +249,9 @@ mod tests {
             ("AskUserQuestion", AskUserQuestionTool.search_hint()),
             (
                 "report_findings",
-                crate::tooling::report_findings::ReportFindingsTool.search_hint(),
+                crate::builtin::report_findings::ReportFindingsTool.search_hint(),
             ),
-            ("TaskStop", crate::tooling::TaskStopTool.search_hint()),
+            ("TaskStop", crate::builtin::TaskStopTool.search_hint()),
         ]
     }
 

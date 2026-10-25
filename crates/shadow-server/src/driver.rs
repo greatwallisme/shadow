@@ -269,10 +269,10 @@ pub struct ServeHarness {
     /// The parked-approval gate (2026-10-03 F-4), shared with the
     /// transport's ServeState when the assembly installs it: the turn
     /// task's tail releases whatever a dead turn left parked there.
-    approval_gate: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+    approval_gate: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
     /// The parked-question gate (F-4), same discipline as the approval
     /// side. Unset gates simply have nothing to release.
-    question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    question_gate: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
 }
 
 /// Builds one serve session's audit file path (contract 165): the audit
@@ -369,8 +369,8 @@ impl ServeHarness {
     #[must_use]
     pub fn with_park_gates(
         mut self,
-        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
-        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
+        questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
     ) -> Self {
         self.approval_gate = approvals;
         self.question_gate = questions;
@@ -523,7 +523,7 @@ impl ServeDriver for ServeHarness {
             // interactive faces use, so serve sessions carry checkpoint
             // lines (the backup blobs never turn into unindexed orphans).
             let checkpoint_for_persist = shadow_core::filehistory::turn_checkpoint_event(
-                guard.agent_ref().tool_context().file_history.as_ref(),
+                guard.agent_ref().tool_context().file_history(),
                 &prompt_event,
             );
             // Take the lease out of the passthrough: it moves into the turn

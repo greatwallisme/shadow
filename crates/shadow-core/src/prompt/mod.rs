@@ -109,8 +109,8 @@ const TASK_TOOLS_BULLET_TEXT: &str = "Plan multi-step work with the task tools (
 /// the bullet from the main agent's stable prefix with no compile error and
 /// no error path.
 const TASK_PLANNING_TOOLS: [&str; 2] = [
-    crate::tooling::tasks::TASK_CREATE_TOOL_NAME,
-    crate::tooling::tasks::TASK_UPDATE_TOOL_NAME,
+    crate::builtin::tasks::TASK_CREATE_TOOL_NAME,
+    crate::builtin::tasks::TASK_UPDATE_TOOL_NAME,
 ];
 
 /// Description lines longer than this are cut at the boundary with an
@@ -384,11 +384,11 @@ impl CapabilityFacts {
     /// and the turn boundary can never disagree about what counts as the
     /// built-in task family.
     #[must_use]
-    pub fn from_registry(registry: &crate::tools::ToolRegistry) -> Self {
+    pub fn from_registry(registry: &crate::toolkit::ToolRegistry) -> Self {
         Self {
             task: registry.is_builtin(crate::subagent::TASK_TOOL_NAME),
-            task_create: registry.is_builtin(crate::tooling::tasks::TASK_CREATE_TOOL_NAME),
-            task_update: registry.is_builtin(crate::tooling::tasks::TASK_UPDATE_TOOL_NAME),
+            task_create: registry.is_builtin(crate::builtin::tasks::TASK_CREATE_TOOL_NAME),
+            task_update: registry.is_builtin(crate::builtin::tasks::TASK_UPDATE_TOOL_NAME),
         }
     }
 
@@ -796,7 +796,7 @@ fn render_capabilities_open(baseline: &str) -> Result<String, String> {
 /// feeds `compose_system_prompt` with, so the prompt's tool listing and the
 /// wire's tool table can never diverge in shape or order.
 #[must_use]
-pub fn registry_tool_pairs(registry: &crate::tools::ToolRegistry) -> Vec<(String, String)> {
+pub fn registry_tool_pairs(registry: &crate::toolkit::ToolRegistry) -> Vec<(String, String)> {
     registry
         .names()
         .iter()
@@ -1180,7 +1180,7 @@ mod tests {
         // The builtin registry's full tool set renders into the tools
         // section of the composed prompt — collected through the same
         // single-source helper the assembly points use.
-        let registry = crate::tooling::builtin_registry();
+        let registry = crate::builtin::builtin_registry();
         let tools = registry_tool_pairs(&registry);
         let refs: Vec<(&str, &str)> = tools
             .iter()
@@ -2407,8 +2407,8 @@ mod tests {
     fn test_registry_tool_pairs_matches_registry_order() {
         // The single-source collector returns (name, description) in
         // insertion order — the same order the wire tool table serializes.
-        let mut registry = crate::tooling::builtin_registry();
-        crate::tooling::register_web_tools(&mut registry, false);
+        let mut registry = crate::builtin::builtin_registry();
+        crate::builtin::register_web_tools(&mut registry, false);
         let owned = registry.names();
         let expected: Vec<&str> = owned.iter().map(String::as_str).collect();
         let pairs = registry_tool_pairs(&registry);

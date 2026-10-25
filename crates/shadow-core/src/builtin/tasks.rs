@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shadow_protocol::TaskSnapshot;
 
-use crate::tools::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use crate::toolkit::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 /// Dwell time a fully-completed list must sit through before the boundary
 /// sweep clears the store (contract 174 revision). CC parity: the 5 s
@@ -439,7 +439,7 @@ fn require_session(ctx: &ToolContext, tool: &str) -> Result<PathBuf, ToolError> 
     })?;
     // Contract 230 review fix: the store root is the SESSION anchor, not a
     // live cwd read — a `/cd` move cannot fork the task list into two trees.
-    Ok(TaskStore::path(&ctx.task_root, &session_id))
+    Ok(TaskStore::path(ctx.task_root(), &session_id))
 }
 
 fn args_of<T: for<'de> Deserialize<'de>>(
@@ -531,7 +531,7 @@ fn task_tool_definition(
         description: prompt.to_owned(),
         input_schema: schema,
         is_concurrency_safe: read_only,
-        interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+        interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
         external_output: false,
         outer_timeout_arg: None,
         parks_on_operator: false,

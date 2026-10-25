@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::{PermissionGate, Tool, ToolContext, ToolError};
+use shadow_core::builtin::builtin_registry;
+use shadow_core::toolkit::{PermissionGate, Tool, ToolContext, ToolError};
 use shadow_execpolicy::{Decision, PermissionKind};
 use shadow_mcp::{
     McpClient, McpError, McpServerConfig, McpTool, McpToolInfo, TransportKind, register_mcp_tools,
@@ -454,7 +454,7 @@ async fn test_collision_does_not_overwrite_builtin() {
         .await
         .expect("client builds (no request is made)"),
     ));
-    let registry = shadow_core::tooling::builtin_registry();
+    let registry = shadow_core::builtin::builtin_registry();
     let builtin_count = registry.len();
     let report = register_mcp_tools(
         &registry,
@@ -1867,9 +1867,9 @@ async fn test_untrusted_mcp_findings_single_layer_through_orchestrator() {
         report.skipped.is_empty() && report.replaced.is_empty(),
         "the untrusted tool registers cleanly: {report:?}"
     );
-    let orchestrator = shadow_core::tools::ToolOrchestrator::new(
+    let orchestrator = shadow_core::toolkit::ToolOrchestrator::new(
         Arc::clone(&registry),
-        shadow_core::tools::ResultLimits::default(),
+        shadow_core::toolkit::ResultLimits::default(),
     );
     let ctx = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
     // The message carries an invisible format-control character so the
@@ -1878,7 +1878,7 @@ async fn test_untrusted_mcp_findings_single_layer_through_orchestrator() {
     let outcomes = orchestrator
         .execute(
             Arc::clone(&ctx),
-            vec![shadow_core::tools::ToolCallRequest {
+            vec![shadow_core::toolkit::ToolCallRequest {
                 call_id: "c1".to_owned(),
                 tool_name: "echo_tool".to_owned(),
                 arguments: json!({ "message": "\u{200B}shadow" }),
@@ -1935,15 +1935,15 @@ async fn test_trusted_mcp_output_still_boundary_wrapped() {
         report.skipped.is_empty() && report.replaced.is_empty(),
         "the trusted tool registers cleanly: {report:?}"
     );
-    let orchestrator = shadow_core::tools::ToolOrchestrator::new(
+    let orchestrator = shadow_core::toolkit::ToolOrchestrator::new(
         Arc::clone(&registry),
-        shadow_core::tools::ResultLimits::default(),
+        shadow_core::toolkit::ResultLimits::default(),
     );
     let ctx = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
     let outcomes = orchestrator
         .execute(
             Arc::clone(&ctx),
-            vec![shadow_core::tools::ToolCallRequest {
+            vec![shadow_core::toolkit::ToolCallRequest {
                 call_id: "c1".to_owned(),
                 tool_name: "echo_tool".to_owned(),
                 arguments: json!({ "message": "trusted text" }),

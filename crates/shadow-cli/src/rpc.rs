@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
-use shadow_core::tooling::builtin_registry;
+use shadow_core::builtin::builtin_registry;
 use shadow_protocol::QuestionOutcome;
 use shadow_protocol::rpc::{self, InboundLine, RpcRequest};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -75,7 +75,7 @@ struct RpcShared {
     mcp_reports: Arc<Vec<shadow_mcp::McpServerReport>>,
     /// The serialized outbound lane (responses and notifications).
     out: LineSink,
-    question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
+    question_gate: Arc<shadow_core::toolkit::ParkQuestionGate>,
     cancel: shadow_core::agent::CancelHandle,
     /// The `--debug` switch (contract 191): gates the `agent.debug`
     /// notification drain in the run handler.
@@ -93,8 +93,8 @@ impl RpcShared {
 /// notification (no `id` — a JSON-RPC notification, contract 189): params
 /// carry the park's correlation id (the ToolCall call_id handed in by the
 /// orchestrator's dispatch point) and the questions.
-fn question_gate_for(out: LineSink) -> Arc<shadow_core::tools::ParkQuestionGate> {
-    Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+fn question_gate_for(out: LineSink) -> Arc<shadow_core::toolkit::ParkQuestionGate> {
+    Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
         move |payload, call_id| {
             // The outbound-notification single source (2026-09-28 review
             // F-8: the frame shape is no longer hand-rolled here).
@@ -134,7 +134,7 @@ impl shadow_protocol::rpc::RpcMethodDispatch for SharedDispatch<'_> {
 /// sweeps. Testable single source: the entry body must not grow a second
 /// copy of this wiring.
 pub(crate) async fn wire_task_identity(
-    context: &shadow_core::tools::ToolContext,
+    context: &shadow_core::toolkit::ToolContext,
     agent: &mut shadow_core::agent::AgentLoop,
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
@@ -254,7 +254,7 @@ pub async fn run(
         }
     };
     let mut registry = if startup_profile.is_minimal() {
-        shadow_core::tooling::minimal_core_registry()
+        shadow_core::builtin::minimal_core_registry()
     } else {
         builtin_registry()
     };
@@ -295,7 +295,7 @@ pub async fn run(
     // surfaces explicitly.
     // One slot for the session: threaded to the sandbox gate AND the tool
     // context (2026-10-03 review F-8).
-    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
     let sandbox = match crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await {
         Ok(sandbox) => sandbox,
         Err(e) => {
@@ -346,7 +346,7 @@ pub async fn run(
         web_search,
         accepts_images,
     )
-    .with_question(Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>)
+    .with_question(Arc::clone(&question_gate) as Arc<dyn shadow_core::toolkit::QuestionGate>)
     // Contract 193 review: rpc never persists a session file, so no
     // checkpoint line could ever index the backup blobs — the engine
     // stands down for this face instead of leaking unindexed blobs.
@@ -354,7 +354,7 @@ pub async fn run(
     // Contract-156 registration rides the resolved context (same order as
     // `run` / interactive): web_search enters the table only with a resolved
     // provider credential.
-    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
     // Contract 161: declared MCP servers connect here (same order and
     // degradation semantics as `run` / interactive). The reports ride the
     // `mcp.servers` rpc method (contract 183).
@@ -785,16 +785,14 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                             if delivery.delivered == 0 {
                                 if agent
                                     .tool_context()
-                                    .subagent
-                                    .as_ref()
+                                    .subagent()
                                     .is_none_or(|runner| runner.pending_background() == 0)
                                 {
                                     break;
                                 }
                                 let notify = agent
                                     .tool_context()
-                                    .subagent
-                                    .as_ref()
+                                    .subagent()
                                     .and_then(|runner| runner.completion_notify_internal());
                                 if let Some(notify) = notify {
                                     let _ = tokio::time::timeout(
@@ -911,8 +909,8 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
             let agent = shared.agent.lock().await;
             let runner = agent
                 .tool_context()
-                .subagent
-                .clone()
+                .subagent()
+                .cloned()
                 .ok_or_else(|| "this session has no subagent runner".to_owned())?;
             let Some(id) = params
                 .get("subagent_id")
@@ -1048,8 +1046,8 @@ mod tests {
     use std::time::Duration;
 
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
-    use shadow_core::tooling::builtin_registry;
-    use shadow_core::tools::ToolContext;
+    use shadow_core::builtin::builtin_registry;
+    use shadow_core::toolkit::ToolContext;
     use shadow_protocol::QuestionPayload;
     use shadow_provider::Provider;
 
@@ -1059,7 +1057,7 @@ mod tests {
         // identity makes the task tools usable on this pillar — the write
         // lands in the companion store and NO session JSONL is created
         // (contract 065 exemption preserved).
-        use shadow_core::tools::Tool;
+        use shadow_core::toolkit::Tool;
         let dir = std::env::temp_dir().join(format!(
             "shadow-rpc-task-identity-{}-{}",
             std::process::id(),
@@ -1075,7 +1073,7 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, Arc::clone(&context));
         let sid = super::wire_task_identity(&context, &mut agent, None, &dir).await;
         assert!(!sid.is_empty(), "a synthesized identity is wired");
-        let out: shadow_core::tools::ToolOutput = shadow_core::tooling::TaskCreateTool
+        let out: shadow_core::toolkit::ToolOutput = shadow_core::builtin::TaskCreateTool
             .run(
                 &context,
                 serde_json::json!({"subject": "over rpc", "description": "d"}),
@@ -1371,7 +1369,7 @@ mod tests {
         let context = Arc::new(
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
                 .with_question(
-                    Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>
+                    Arc::clone(&question_gate) as Arc<dyn shadow_core::toolkit::QuestionGate>
                 ),
         );
         let agent = AgentLoop::new(ask_provider(), registry, context);

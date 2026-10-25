@@ -12,7 +12,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::future::BoxFuture;
-use shadow_core::tools::{
+use shadow_core::toolkit::{
     ExtensionTier, InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
     ToolRegistry,
 };
@@ -409,14 +409,14 @@ pub fn register_mcp_resource_tools(registry: &ToolRegistry, hub: &McpResourcesHu
 
 /// The refused faces of the tier guard (contract 077 / 164): everything
 /// else — a free slot or an equal-tier takeover — lands.
-fn refused_name(outcome: shadow_core::tools::ExtensionRegisterOutcome) -> Result<(), String> {
+fn refused_name(outcome: shadow_core::toolkit::ExtensionRegisterOutcome) -> Result<(), String> {
     match outcome {
-        shadow_core::tools::ExtensionRegisterOutcome::Registered
-        | shadow_core::tools::ExtensionRegisterOutcome::Replaced(_) => Ok(()),
-        shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(incumbent) => {
+        shadow_core::toolkit::ExtensionRegisterOutcome::Registered
+        | shadow_core::toolkit::ExtensionRegisterOutcome::Replaced(_) => Ok(()),
+        shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByBuiltIn(incumbent) => {
             Err(format!("built-in `{incumbent}` owns the name"))
         }
-        shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(tier) => {
+        shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByTier(tier) => {
             Err(format!("{tier} extension owns the name"))
         }
     }

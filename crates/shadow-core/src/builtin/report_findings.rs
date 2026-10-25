@@ -16,7 +16,7 @@
 
 use serde::Deserialize;
 
-use crate::tools::{InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use crate::toolkit::{InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 /// The effort level the review ran at, echoed on the card head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]

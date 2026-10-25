@@ -2306,7 +2306,7 @@ pub struct Model {
     /// The queued-prompt FIFO (contract 223): lines submitted while a turn
     /// runs — previewed below the input band, drained FIFO at turn ends,
     /// restored into the editor on interrupt.
-    pub queued: shadow_core::tools::QueuedPrompts,
+    pub queued: shadow_core::toolkit::QueuedPrompts,
     /// Contextual stats (injected every tick by the loop).
     pub stats: UiStats,
     /// REQ-SHADOW-047-TUI: whether the footer renders the resource readout
@@ -2691,7 +2691,7 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         // session replay) degrade to a bounded fixed face, never to the
         // raw-JSON fallback.
         "report_findings" => serde_json::from_value::<
-            shadow_core::tooling::report_findings::ReportFindingsArgs,
+            shadow_core::builtin::report_findings::ReportFindingsArgs,
         >(arguments.clone())
         .ok()
         .map(|payload| payload.head_label())
@@ -3019,15 +3019,15 @@ fn format_duration_ms(duration_ms: u64) -> String {
 /// face instead).
 fn report_findings_payload(
     card: &ToolCard,
-) -> Option<shadow_core::tooling::report_findings::ReportFindingsArgs> {
+) -> Option<shadow_core::builtin::report_findings::ReportFindingsArgs> {
     serde_json::from_value(card.arguments.clone()).ok()
 }
 
 /// The finding's marker label: the verify verdict on the initial report,
 /// replaced by the post-`--fix` outcome on the re-report (CC outcome
 /// semantics — the re-report answers "what happened", not "was it real").
-fn report_finding_marker(finding: &shadow_core::tooling::report_findings::ReviewFinding) -> String {
-    use shadow_core::tooling::report_findings::{ReviewOutcome, ReviewVerdict};
+fn report_finding_marker(finding: &shadow_core::builtin::report_findings::ReviewFinding) -> String {
+    use shadow_core::builtin::report_findings::{ReviewOutcome, ReviewVerdict};
     if let Some(outcome) = finding.outcome {
         return match outcome {
             ReviewOutcome::Fixed => String::from("[fixed]"),
@@ -3044,7 +3044,7 @@ fn report_finding_marker(finding: &shadow_core::tooling::report_findings::Review
 
 /// The finding's `file:line` anchor (the line face only when the finding
 /// carries one).
-fn report_finding_anchor(finding: &shadow_core::tooling::report_findings::ReviewFinding) -> String {
+fn report_finding_anchor(finding: &shadow_core::builtin::report_findings::ReviewFinding) -> String {
     match finding.line {
         Some(line) => format!("{}:{line}", finding.file),
         None => finding.file.clone(),
@@ -3055,7 +3055,7 @@ fn report_finding_anchor(finding: &shadow_core::tooling::report_findings::Review
 /// expanded group: marker, anchor, digested claim — one format literal so
 /// the two faces cannot drift.
 fn report_finding_row(
-    finding: &shadow_core::tooling::report_findings::ReviewFinding,
+    finding: &shadow_core::builtin::report_findings::ReviewFinding,
     claim: &str,
 ) -> String {
     format!(
@@ -3080,7 +3080,7 @@ fn report_findings_elision_row(hidden: usize) -> String {
 /// label (`short_summary` when authored, else the full summary) through the
 /// shared bounded digest so a long claim cannot rebuild a text wall.
 fn report_finding_collapsed_row(
-    finding: &shadow_core::tooling::report_findings::ReviewFinding,
+    finding: &shadow_core::builtin::report_findings::ReviewFinding,
 ) -> String {
     let claim = finding
         .short_summary
@@ -3486,7 +3486,7 @@ impl Model {
             activity: Activity::idle(),
             prompt: String::new(),
             prompt_caret: 0,
-            queued: shadow_core::tools::QueuedPrompts::default(),
+            queued: shadow_core::toolkit::QueuedPrompts::default(),
             stats: UiStats::default(),
             show_resource_footer: false,
             help: false,

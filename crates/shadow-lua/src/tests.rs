@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use shadow_core::tools::{Tool, ToolContext, ToolRegistry};
+use shadow_core::toolkit::{Tool, ToolContext, ToolRegistry};
 use shadow_hooks::HookCallable as _;
 
 use crate::{LUA_VENDORED, LUA_VERSION, LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
@@ -225,14 +225,14 @@ async fn test_lua_registers_tool() {
     let registry = ToolRegistry::new();
     let sandbox = Arc::new(sandbox);
     for tool in tools {
-        let tier = shadow_core::tools::ExtensionTier::LuaGlobal;
+        let tier = shadow_core::toolkit::ExtensionTier::LuaGlobal;
         assert!(
             matches!(
                 registry.register_extension_replacing(
                     Arc::new(crate::LuaTool::new(Arc::clone(&sandbox), tool)),
                     tier,
                 ),
-                shadow_core::tools::ExtensionRegisterOutcome::Registered,
+                shadow_core::toolkit::ExtensionRegisterOutcome::Registered,
             ),
             "free-slot registration succeeds"
         );
@@ -389,16 +389,16 @@ async fn test_lua_tool_collision_does_not_overwrite_builtin() {
     let mut tools = sandbox.take_registrations().tools;
     assert_eq!(tools.len(), 1);
 
-    let registry = shadow_core::tooling::builtin_registry();
+    let registry = shadow_core::builtin::builtin_registry();
     let builtin_count = registry.len();
     let outcome = registry.register_extension_replacing(
         Arc::new(crate::LuaTool::new(Arc::new(sandbox), tools.remove(0))),
-        shadow_core::tools::ExtensionTier::LuaGlobal,
+        shadow_core::toolkit::ExtensionTier::LuaGlobal,
     );
     assert!(
         matches!(
             outcome,
-            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
+            shadow_core::toolkit::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
         ),
         "the collision is reported, not silently applied: {outcome:?}"
     );
@@ -862,7 +862,7 @@ trait OutputText {
     fn text_for_test(&self) -> String;
 }
 
-impl OutputText for shadow_core::tools::ToolOutput {
+impl OutputText for shadow_core::toolkit::ToolOutput {
     fn text_for_test(&self) -> String {
         self.text.clone()
     }
@@ -1586,8 +1586,8 @@ fn lua_tool_with(
     )
 }
 
-fn drained_slot_report(ctx: &ToolContext) -> shadow_core::tools::LuaRunReport {
-    ctx.lua_run_report
+fn drained_slot_report(ctx: &ToolContext) -> shadow_core::toolkit::LuaRunReport {
+    ctx.lua_run_report()
         .lock()
         .expect("report slot")
         .take()

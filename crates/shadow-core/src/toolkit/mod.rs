@@ -459,7 +459,7 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
         &self,
         _spec: &crate::subagent::SubagentSpec,
         _depth: u32,
-    ) -> Option<crate::tools::ToolContext> {
+    ) -> Option<crate::toolkit::ToolContext> {
         None
     }
 
@@ -859,9 +859,15 @@ impl AdditionalContextSlot {
     }
 }
 
-/// Shared context handed to every tool invocation.
+/// Where a call runs and where its artifacts go.
+///
+/// The cell fields ([`CwdSlot`], [`AdditionalDirsSlot`],
+/// [`AdditionalContextSlot`]) stay shared cells rather than plain values:
+/// a mid-session `/cd` or `/add-dir` must reach every outstanding clone.
 #[derive(Debug, Clone)]
-pub struct ToolContext {
+pub struct Workspace {
+    /// The shared working directory (contract 230): `/cd` re-points the one
+    /// cell, every clone reads the CURRENT value at call time.
     pub cwd: CwdSlot,
     /// The session's additional working directories (contract 232): empty
     /// unless the host seeds it (`--add-dir` flag / the
@@ -882,61 +888,56 @@ pub struct ToolContext {
     /// resume-at-launch cwd), so a `/cd` move splits neither the store nor
     /// the exit sweep.
     pub task_root: PathBuf,
+    /// Where a tool's oversized output lands (the spill face).
     pub spill_dir: PathBuf,
+    /// The read-before-write freshness ledger (contract 225): the
+    /// `read` tool records observations, the `edit` / `write` /
+    /// `apply_patch` tools gate writes through it and refresh the entry
+    /// after every successful disk write, and the turn loop scans it for
+    /// externally changed files. `None` is the explicit-construction
+    /// bypass (the same 193 shape as `file_history`) — production keeps
+    /// the ledger wired at every assembly face; a subagent child context
+    /// receives a snapshot clone (fork isolation), so a parent is forced
+    /// to re-read after a child edit.
+    pub read_state: Option<Arc<crate::toolkit::read_state::ReadStateTracker>>,
+    /// Per-call execution timeout.
+    pub timeout: std::time::Duration,
+}
+
+/// The ports a tool consults to DECIDE whether it may act.
+///
+/// `None` means "this capability is not installed on this host", which
+/// every caller must treat as a REFUSAL, never as an allow — the headless
+/// default (an approval-gated call without a gate is denied immediately,
+/// the same shape the pre-existing `approval: None` already had). The
+/// trait definitions themselves are unchanged: using a trait as a port is
+/// what lets `shadow-lsp` implement a core port without core depending on
+/// lsp.
+#[derive(Debug, Clone, Default)]
+pub struct Gates {
+    /// The permission pipeline (contract 032 shared pipeline).
     pub permission: Option<Arc<dyn PermissionGate>>,
     /// Interactive approval gate for ask verdicts (contract 153): `None`
     /// (the headless default) denies ask-gated calls immediately.
     pub approval: Option<Arc<dyn ApprovalGate>>,
-    /// The owning turn's cancel flag (contract 153): an ask parked on the
-    /// approval gate must unwind when the turn is interrupted, so the gate
-    /// await races this flag. Set by `AgentLoop::new`; `None` in tests that
-    /// build a context standalone (no cancellation then).
-    pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    /// The sandbox boundary (contract 032 tool-execution routing): `None`
+    /// runs commands as plain local subprocesses (`local_direct` default).
     pub sandbox: Option<Arc<dyn SandboxGate>>,
-    pub subagent: Option<Arc<dyn SubagentRunner>>,
-    /// Per-call execution timeout.
-    pub timeout: std::time::Duration,
-    /// Remote SSH target for the `ssh` tool (contract 121/125): absent
-    /// when `shadow.toml` has no `[ssh]` section — the tool then answers
-    /// with an explicit configuration error instead of being silently
-    /// absent; a failed `[ssh]` resolution carries its classified error.
-    pub ssh: Option<SshTarget>,
-    /// Lazily-dialed SSH session cache for the `ssh` tool (contract 124):
-    /// one dial per context, reused across calls; a failed dial is never
-    /// cached. The outer `Arc` keeps the slot shareable across
-    /// `ToolContext` clones (subagent contexts reuse the session).
-    pub ssh_session: Option<SshSessionSlot>,
-    /// Optional operator-trusted bash command prefix (contract 129): when
-    /// set, every `bash` tool command runs as `{prefix}\n{command}` in the
-    /// same `sh -c` input — the shell session retains aliases/env, aligned
-    /// with pi's `shell_command_prefix`. The prefix is operator code: it
-    /// never participates in permission-gate classification (the gate
-    /// evaluates only the model command) and is never set from a
-    /// project-layer `shadow.toml` (security-classified key, contract
-    /// 129/033 — a project repo must not inject shell into the bash tool).
-    pub bash_command_prefix: Option<String>,
-    /// The resolved web-search backend (contract 156): present only when a
-    /// trusted configuration layer supplied a provider credential — the
-    /// assembly face then registers `web_search`, so the tool never appears
-    /// in the model's tool table unconfigured. `web_fetch` needs no target
-    /// and is always registered.
-    pub web_search: Option<WebSearchTarget>,
-    /// Whether the session's provider accepts image input (contract 181):
-    /// copied from `ProviderCapability::input_modalities` at assembly time.
-    /// The `read` image branch reads ONLY this flag — never a vendor name
-    /// (capability single-source discipline).
-    pub accepts_images: bool,
     /// Interactive question gate for `AskUserQuestion` (contract 189):
     /// `None` (the headless default) fails the call with the explicit
     /// no-interactive-user error — the same shape as an ask-gated call
     /// without an approval gate.
     pub question: Option<Arc<dyn QuestionGate>>,
-    /// The current call's correlation id, set per call by the orchestrator
-    /// (which holds the `ToolCall` call_id at the dispatch point — contract
-    /// 189 review fix: the id is HANDED to the tool, never re-derived by
-    /// sniffing the event bus). `None` on contexts built outside the
-    /// orchestrator (tests, embedders driving a tool directly).
-    pub call_id: Option<String>,
+}
+
+/// The ports a tool consults to OBSERVE or RECORD side effects.
+///
+/// These never decide whether a call may proceed; they record what it did
+/// (`file_history` checkpoints, the LSP sync face, the skill activation
+/// record, the Lua run report) or hand the tool a place to delegate
+/// (`subagent`). A tool that cannot reach one simply records nothing.
+#[derive(Debug, Clone, Default)]
+pub struct Observers {
     /// The file-checkpoint engine (contract 193): present when the host
     /// assembled checkpointing (config enabled AND a home dir resolved).
     /// The edit / write / apply_patch tools route every disk write through
@@ -955,15 +956,17 @@ pub struct ToolContext {
     /// (`child_context_for`) deliberately never carries it, so diagnostics
     /// inject at main-loop turn boundaries only.
     pub lsp_diagnostics: Option<Arc<dyn LspDiagnosticsSource>>,
-    /// The mid-turn queued-prompt injection source (contract 224): present
-    /// ONLY on the main loop's context — the subagent context builder
-    /// (`child_context_for`) deliberately never carries it, so a delegated
-    /// child turn can never drain the operator's queue. The slot is
-    /// runtime-repointable (`QueuedPromptSourceSlot::set`) because the
-    /// interactive loop refreshes it at every turn entry: the closure bakes
-    /// the session id for prompt-history recording, and an in-session
-    /// `/resume` fork must never leave a stale one behind.
-    pub queued_prompt_source: QueuedPromptSourceSlot,
+    /// The nested-turn runner for the `task` tool (contract 188/208): absent
+    /// past the delegation ceiling or on a host that never wired one, which
+    /// the registry reads as "the `task` tool does not exist".
+    pub subagent: Option<Arc<dyn SubagentRunner>>,
+    /// The Lua sandbox run-report slot (contract 227): a script tool drops
+    /// its per-run wall/CPU/memory/error report here; the orchestrator
+    /// drains the slot around every call (before AND after) and rides the
+    /// report on the outcome so the turn loop emits the `lua_run_report`
+    /// wire event. Non-Lua tools never touch it — the drain discipline
+    /// keeps a stale report from one call leaking into the next.
+    pub lua_run_report: LuaRunReportSlot,
     /// The skill activation RECORD (contract 234, superseding 217's
     /// boundary): the discovered-skills snapshot plus the set of skills
     /// activated this session, shared with the turn loop (the recording
@@ -974,30 +977,46 @@ pub struct ToolContext {
     /// record nor writes to it); unset on headless embedders and bare test
     /// contexts, which simply have no skills face.
     pub skill_activations:
-        std::sync::OnceLock<crate::tools::skill_activation::SharedSkillActivations>,
-    /// The read-before-write freshness ledger (contract 225): the
-    /// `read` tool records observations, the `edit` / `write` /
-    /// `apply_patch` tools gate writes through it and refresh the entry
-    /// after every successful disk write, and the turn loop scans it for
-    /// externally changed files. `None` is the explicit-construction
-    /// bypass (the same 193 shape as `file_history`) — production keeps
-    /// the ledger wired at every assembly face; a subagent child context
-    /// receives a snapshot clone (fork isolation), so a parent is forced
-    /// to re-read after a child edit.
-    pub read_state: Option<Arc<crate::tools::read_state::ReadStateTracker>>,
-    /// The session's project-instruction snapshot (contract 023/159;
-    /// 2026-09-27 用户定夺·CC 对齐): the AGENTS.md/CLAUDE.md chain composed
-    /// ONCE at instruction-assembly time, rendered by the subagent runtime's
-    /// `compose_child_prefix` into the child prefix's project_context layer.
-    /// A shared cell, not a plain field: the runner's base context is a
-    /// wire-time clone, so the same shareable-slot shape as `ssh_session` /
-    /// `session_id` lets the loop-side assembly freeze the string and the
-    /// runner read it without a re-read or a post-wire install. First set
-    /// wins (the assembly-time snapshot freeze, 158/171); no tool reads
-    /// this — prompt composition only. Empty until the host sets it:
-    /// headless embedders and the Minimal profile (206 — no project walk)
-    /// keep the layer absent, byte-identical to the pre-decision prefix.
-    pub project_context: std::sync::Arc<std::sync::OnceLock<String>>,
+        std::sync::OnceLock<crate::toolkit::skill_activation::SharedSkillActivations>,
+}
+
+/// Remote-execution configuration.
+#[derive(Debug, Clone, Default)]
+pub struct Remote {
+    /// Remote SSH target for the `ssh` tool (contract 121/125): absent
+    /// when `shadow.toml` has no `[ssh]` section — the tool then answers
+    /// with an explicit configuration error instead of being silently
+    /// absent; a failed `[ssh]` resolution carries its classified error.
+    pub ssh: Option<SshTarget>,
+    /// Lazily-dialed SSH session cache for the `ssh` tool (contract 124):
+    /// one dial per context, reused across calls; a failed dial is never
+    /// cached. The outer `Arc` keeps the slot shareable across
+    /// `ToolContext` clones (subagent contexts reuse the session).
+    pub ssh_session: Option<SshSessionSlot>,
+    /// The SSH host-key warning sink (contract 120, SS-1): the `ssh` tool's
+    /// dial collects the handshake's warnings here; the turn loop reads them
+    /// off the outcome and emits the `ssh_host_key` error events. Shared
+    /// `Arc` (clones see the same cell), drained per call like the Lua
+    /// report slot.
+    pub ssh_warnings: SshWarningSlot,
+    /// Optional operator-trusted bash command prefix (contract 129): when
+    /// set, every `bash` tool command runs as `{prefix}\n{command}` in the
+    /// same `sh -c` input — the shell session retains aliases/env, aligned
+    /// with pi's `shell_command_prefix`. The prefix is operator code: it
+    /// never participates in permission-gate classification (the gate
+    /// evaluates only the model command) and is never set from a
+    /// project-layer `shadow.toml` (security-classified key, contract
+    /// 129/033 — a project repo must not inject shell into the bash tool).
+    pub bash_command_prefix: Option<String>,
+}
+
+/// The session identity a tool may echo into its output.
+///
+/// The `Arc<RwLock<..>>` cells are shared across clones because shadow
+/// re-points them mid-session (a `/resume` fork must reach every reader);
+/// they are read with the poison-tolerant discipline, never unwrapped.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFace {
     /// The live session identity (contract 174 revision, 2026-09-24):
     /// addresses the session task store. A shared cell, not a plain field,
     /// because shadow re-points the live session id at the harness fork
@@ -1013,11 +1032,19 @@ pub struct ToolContext {
     /// command without a re-wire. Same cell discipline as `session_id`
     /// (poison-tolerant reads recover, never propagate).
     pub effort: std::sync::Arc<std::sync::RwLock<Option<String>>>,
-    /// Whether THIS context belongs to a subagent face
-    /// (REQ-SHADOW-042-CORE): mirrored as `SHADOW_SUBAGENT=1` in the Bash
-    /// child; the main loop exports no key at all (presence is the marker).
-    /// Named `_face` to stay clear of the `subagent` runner slot above.
-    pub subagent_face: bool,
+    /// The session's project-instruction snapshot (contract 023/159;
+    /// 2026-09-27 用户定夺·CC 对齐): the AGENTS.md/CLAUDE.md chain composed
+    /// ONCE at instruction-assembly time, rendered by the subagent runtime's
+    /// `compose_child_prefix` into the child prefix's project_context layer.
+    /// A shared cell, not a plain field: the runner's base context is a
+    /// wire-time clone, so the same shareable-slot shape as `ssh_session` /
+    /// `session_id` lets the loop-side assembly freeze the string and the
+    /// runner read it without a re-read or a post-wire install. First set
+    /// wins (the assembly-time snapshot freeze, 158/171); no tool reads
+    /// this — prompt composition only. Empty until the host sets it:
+    /// headless embedders and the Minimal profile (206 — no project walk)
+    /// keep the layer absent, byte-identical to the pre-decision prefix.
+    pub project_context: std::sync::Arc<std::sync::OnceLock<String>>,
     /// The session harvest-chain root (REQ-SHADOW-042-CORE): a CACHE of the
     /// resolved `~/.shadow/session-env/<session_id>/` directory — never the
     /// authority. `None` = off, not yet resolved, or the cache predates the
@@ -1031,19 +1058,403 @@ pub struct ToolContext {
     /// the id never sources the previous session's files. `Arc` keeps
     /// `ToolContext: Clone` sharing one switch.
     pub session_env_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The Lua sandbox run-report slot (contract 227): a script tool drops
-    /// its per-run wall/CPU/memory/error report here; the orchestrator
-    /// drains the slot around every call (before AND after) and rides the
-    /// report on the outcome so the turn loop emits the `lua_run_report`
-    /// wire event. Non-Lua tools never touch it — the drain discipline
-    /// keeps a stale report from one call leaking into the next.
-    pub lua_run_report: LuaRunReportSlot,
-    /// The SSH host-key warning sink (contract 120, SS-1): the `ssh` tool's
-    /// dial collects the handshake's warnings here; the turn loop reads them
-    /// off the outcome and emits the `ssh_host_key` error events. Shared
-    /// `Arc` (clones see the same cell), drained per call like the Lua
-    /// report slot.
-    pub ssh_warnings: SshWarningSlot,
+    /// Whether the session's provider accepts image input (contract 181):
+    /// copied from `ProviderCapability::input_modalities` at assembly time.
+    /// The `read` image branch reads ONLY this flag — never a vendor name
+    /// (capability single-source discipline).
+    pub accepts_images: bool,
+    /// The resolved web-search backend (contract 156): present only when a
+    /// trusted configuration layer supplied a provider credential — the
+    /// assembly face then registers `web_search`, so the tool never appears
+    /// in the model's tool table unconfigured. `web_fetch` needs no target
+    /// and is always registered.
+    pub web_search: Option<WebSearchTarget>,
+    /// The mid-turn queued-prompt injection source (contract 224): present
+    /// ONLY on the main loop's context — the subagent context builder
+    /// (`child_context_for`) deliberately never carries it, so a delegated
+    /// child turn can never drain the operator's queue. The slot is
+    /// runtime-repointable (`QueuedPromptSourceSlot::set`) because the
+    /// interactive loop refreshes it at every turn entry: the closure bakes
+    /// the session id for prompt-history recording, and an in-session
+    /// `/resume` fork must never leave a stale one behind.
+    pub queued_prompt_source: QueuedPromptSourceSlot,
+}
+
+/// Which face handed a [`ToolContext`] its call (REQ-SHADOW-042-CORE).
+///
+/// The two faces are mutually exclusive and exhaustive, so the marker the
+/// Bash child exports (`SHADOW_SUBAGENT=1`) can never disagree with how the
+/// context was actually built — the shape a settable bool marker allowed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CallOrigin {
+    /// The main loop's own turn.
+    #[default]
+    Main,
+    /// A delegated child turn (subagent runtime / `task` tool).
+    Subagent,
+}
+
+impl CallOrigin {
+    /// Whether this is a delegated child face.
+    #[must_use]
+    pub fn is_subagent(self) -> bool {
+        matches!(self, Self::Subagent)
+    }
+}
+
+/// Per-call metadata the orchestrator hands down.
+#[derive(Debug, Clone, Default)]
+pub struct CallMeta {
+    /// The current call's correlation id, set per call by the orchestrator
+    /// (which holds the `ToolCall` call_id at the dispatch point — contract
+    /// 189 review fix: the id is HANDED to the tool, never re-derived by
+    /// sniffing the event bus). `None` on contexts built outside the
+    /// orchestrator (tests, embedders driving a tool directly).
+    pub call_id: Option<String>,
+    /// Which face handed this context its call (REQ-SHADOW-042-CORE): the
+    /// Bash child mirrors `Subagent` as `SHADOW_SUBAGENT=1` and exports no
+    /// key at all for `Main` (presence is the marker). An enum rather than
+    /// a bool because the two faces are mutually exclusive and exhaustive —
+    /// there is no representable "not a subagent, yet running inside one".
+    pub origin: CallOrigin,
+    /// The owning turn's cancel flag (contract 153): an ask parked on the
+    /// approval gate must unwind when the turn is interrupted, so the gate
+    /// await races this flag. Set by `AgentLoop::new`; `None` in tests that
+    /// build a context standalone (no cancellation then).
+    pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// Shared context handed to every tool invocation.
+///
+/// Six domains, one per axis a tool reads: where it runs
+/// ([`Workspace`]), what decides whether it may act ([`Gates`]), where it
+/// records what it did ([`Observers`]), how it reaches a remote host
+/// ([`Remote`]), whose session it serves ([`SessionFace`]), and which call
+/// this is ([`CallMeta`]). The fields are private and each one has a
+/// same-named accessor, so a new capability grows its own domain instead of
+/// the shared struct, and every `Option` reads with its domain's uniform
+/// meaning.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    workspace: Workspace,
+    gates: Gates,
+    observers: Observers,
+    remote: Remote,
+    session: SessionFace,
+    call: CallMeta,
+}
+
+impl ToolContext {
+    /// The shared working directory cell ([`CwdSlot`]; contract 230 —
+    /// read the CURRENT value at call time, never a snapshot).
+    #[must_use]
+    pub fn cwd(&self) -> &CwdSlot {
+        &self.workspace.cwd
+    }
+
+    /// The additional working directories cell (contract 232).
+    #[must_use]
+    pub fn additional_dirs(&self) -> &AdditionalDirsSlot {
+        &self.workspace.additional_dirs
+    }
+
+    /// Re-points the additional working-directories cell (contract 232):
+    /// the child-context builder shares the parent's cell, never a copy of
+    /// its current contents.
+    pub fn set_additional_dirs(&mut self, slot: AdditionalDirsSlot) {
+        self.workspace.additional_dirs = slot;
+    }
+
+    /// The additional directories' composed instruction layer (contract
+    /// 232).
+    #[must_use]
+    pub fn additional_context(&self) -> &AdditionalContextSlot {
+        &self.workspace.additional_context
+    }
+
+    /// Re-points the additional instruction-layer cell (contract 232).
+    pub fn set_additional_context(&mut self, slot: AdditionalContextSlot) {
+        self.workspace.additional_context = slot;
+    }
+
+    /// The session-anchored task-store root (contract 230 review fix).
+    #[must_use]
+    pub fn task_root(&self) -> &PathBuf {
+        &self.workspace.task_root
+    }
+
+    /// Where oversized tool output lands.
+    #[must_use]
+    pub fn spill_dir(&self) -> &PathBuf {
+        &self.workspace.spill_dir
+    }
+
+    /// The read-before-write freshness ledger (contract 225); `None` is the
+    /// explicit-construction bypass.
+    #[must_use]
+    pub fn read_state(&self) -> Option<&Arc<crate::toolkit::read_state::ReadStateTracker>> {
+        self.workspace.read_state.as_ref()
+    }
+
+    /// Installs the freshness ledger (contract 225).
+    pub fn set_read_state(
+        &mut self,
+        tracker: Option<Arc<crate::toolkit::read_state::ReadStateTracker>>,
+    ) {
+        self.workspace.read_state = tracker;
+    }
+
+    /// The per-call execution timeout.
+    #[must_use]
+    pub fn timeout(&self) -> std::time::Duration {
+        self.workspace.timeout
+    }
+
+    /// Overrides the per-call execution timeout in place.
+    pub fn set_timeout(&mut self, timeout: std::time::Duration) {
+        self.workspace.timeout = timeout;
+    }
+
+    /// The permission gate, if this host installed one. `None` is a
+    /// REFUSAL, never an allow (see [`Gates`]).
+    #[must_use]
+    pub fn permission(&self) -> Option<&Arc<dyn PermissionGate>> {
+        self.gates.permission.as_ref()
+    }
+
+    /// Installs the permission gate (contract 032 shared pipeline).
+    pub fn set_permission(&mut self, gate: Option<Arc<dyn PermissionGate>>) {
+        self.gates.permission = gate;
+    }
+
+    /// The interactive approval gate, if this host installed one. `None`
+    /// denies ask-gated calls immediately (contract 153).
+    #[must_use]
+    pub fn approval(&self) -> Option<&Arc<dyn ApprovalGate>> {
+        self.gates.approval.as_ref()
+    }
+
+    /// Installs the interactive approval gate (contract 153).
+    pub fn set_approval(&mut self, gate: Option<Arc<dyn ApprovalGate>>) {
+        self.gates.approval = gate;
+    }
+
+    /// The sandbox boundary, if this session opted into isolation. `None`
+    /// runs commands directly (`local_direct`).
+    #[must_use]
+    pub fn sandbox(&self) -> Option<&Arc<dyn SandboxGate>> {
+        self.gates.sandbox.as_ref()
+    }
+
+    /// Installs the sandbox boundary (contract 032 tool-execution routing).
+    pub fn set_sandbox(&mut self, gate: Option<Arc<dyn SandboxGate>>) {
+        self.gates.sandbox = gate;
+    }
+
+    /// The interactive question gate, if this host installed one. `None`
+    /// fails `AskUserQuestion` with the explicit no-interactive-user error
+    /// (contract 189).
+    #[must_use]
+    pub fn question(&self) -> Option<&Arc<dyn QuestionGate>> {
+        self.gates.question.as_ref()
+    }
+
+    /// The file-checkpoint engine (contract 193); `None` keeps the editing
+    /// tools byte-identical to the pre-193 behavior.
+    #[must_use]
+    pub fn file_history(&self) -> Option<&Arc<crate::filehistory::FileHistory>> {
+        self.observers.file_history.as_ref()
+    }
+
+    /// Installs or stands down the checkpoint engine (contract 193).
+    pub fn set_file_history(&mut self, engine: Option<Arc<crate::filehistory::FileHistory>>) {
+        self.observers.file_history = engine;
+    }
+
+    /// The LSP edit-synchronization hook (contract 204); `None` is the
+    /// zero-config zero-cost face.
+    #[must_use]
+    pub fn lsp_edit(&self) -> Option<&Arc<dyn LspEditHook>> {
+        self.observers.lsp_edit.as_ref()
+    }
+
+    /// Installs the LSP edit-synchronization hook (contract 204).
+    pub fn set_lsp_edit(&mut self, hook: Option<Arc<dyn LspEditHook>>) {
+        self.observers.lsp_edit = hook;
+    }
+
+    /// The LSP turn-boundary diagnostics source (contract 204) — main loop
+    /// only by construction.
+    #[must_use]
+    pub fn lsp_diagnostics(&self) -> Option<&Arc<dyn LspDiagnosticsSource>> {
+        self.observers.lsp_diagnostics.as_ref()
+    }
+
+    /// The nested-turn runner behind the `task` tool (contract 188/208).
+    #[must_use]
+    pub fn subagent(&self) -> Option<&Arc<dyn SubagentRunner>> {
+        self.observers.subagent.as_ref()
+    }
+
+    /// Installs the nested-turn runner (the `task` tool's port).
+    pub fn set_subagent(&mut self, runner: Option<Arc<dyn SubagentRunner>>) {
+        self.observers.subagent = runner;
+    }
+
+    /// The Lua sandbox run-report slot (contract 227): drained around every
+    /// call so a stale report never rides the wrong outcome.
+    #[must_use]
+    pub fn lua_run_report(&self) -> &LuaRunReportSlot {
+        &self.observers.lua_run_report
+    }
+
+    /// Re-points the Lua run-report slot (contract 227).
+    pub fn set_lua_run_report(&mut self, slot: LuaRunReportSlot) {
+        self.observers.lua_run_report = slot;
+    }
+
+    /// The skill activation record cell (contract 234); unset on hosts with
+    /// no skills face.
+    #[must_use]
+    pub fn skill_activations(
+        &self,
+    ) -> &std::sync::OnceLock<crate::toolkit::skill_activation::SharedSkillActivations> {
+        &self.observers.skill_activations
+    }
+
+    /// The remote SSH target for the `ssh` tool (contract 121/125); absent
+    /// means the tool reports a configuration error rather than vanishing.
+    #[must_use]
+    pub fn ssh(&self) -> Option<&SshTarget> {
+        self.remote.ssh.as_ref()
+    }
+
+    /// Re-points the SSH target (contract 121/125).
+    pub fn set_ssh(&mut self, target: Option<SshTarget>) {
+        self.remote.ssh = target;
+    }
+
+    /// The lazily-dialed SSH session cache (contract 124): one dial per
+    /// context, shared across clones.
+    #[must_use]
+    pub fn ssh_session(&self) -> Option<&SshSessionSlot> {
+        self.remote.ssh_session.as_ref()
+    }
+
+    /// Re-points the SSH session cache (contract 124).
+    pub fn set_ssh_session(&mut self, slot: Option<SshSessionSlot>) {
+        self.remote.ssh_session = slot;
+    }
+
+    /// The SSH host-key warning sink (contract 120, SS-1): drained per call
+    /// onto the outcome.
+    #[must_use]
+    pub fn ssh_warnings(&self) -> &SshWarningSlot {
+        &self.remote.ssh_warnings
+    }
+
+    /// The operator-trusted bash command prefix (contract 129): never set
+    /// from a project-layer config.
+    #[must_use]
+    pub fn bash_command_prefix(&self) -> Option<&str> {
+        self.remote.bash_command_prefix.as_deref()
+    }
+
+    /// Re-points the operator-trusted bash command prefix (contract 129).
+    pub fn set_bash_command_prefix(&mut self, prefix: Option<String>) {
+        self.remote.bash_command_prefix = prefix;
+    }
+
+    /// The live session identity cell (contract 174 revision).
+    #[must_use]
+    pub fn session_id_cell(&self) -> &Arc<std::sync::RwLock<Option<String>>> {
+        &self.session.session_id
+    }
+
+    /// The session effort cell (REQ-SHADOW-042-CORE).
+    #[must_use]
+    pub fn effort_cell(&self) -> &Arc<std::sync::RwLock<Option<String>>> {
+        &self.session.effort
+    }
+
+    /// Shares the session effort cell (REQ-SHADOW-042-CORE): the level is
+    /// session-wide, so a child reads the parent's live cell.
+    pub fn set_effort_cell(&mut self, cell: Arc<std::sync::RwLock<Option<String>>>) {
+        self.session.effort = cell;
+    }
+
+    /// The frozen project-instruction snapshot cell (contract 023/159).
+    #[must_use]
+    pub fn project_context_cell(&self) -> &Arc<std::sync::OnceLock<String>> {
+        &self.session.project_context
+    }
+
+    /// Shares the frozen project-instruction cell (contract 023/159).
+    pub fn set_project_context_cell(&mut self, cell: Arc<std::sync::OnceLock<String>>) {
+        self.session.project_context = cell;
+    }
+
+    /// Whether the provider accepts image input (contract 181) — the `read`
+    /// image branch reads ONLY this flag.
+    #[must_use]
+    pub fn accepts_images(&self) -> bool {
+        self.session.accepts_images
+    }
+
+    /// Declares the provider's image-input acceptance in place.
+    pub fn set_accepts_images(&mut self, accepts_images: bool) {
+        self.session.accepts_images = accepts_images;
+    }
+
+    /// The resolved web-search backend (contract 156); `None` keeps
+    /// `web_search` out of the tool table entirely.
+    #[must_use]
+    pub fn web_search(&self) -> Option<&WebSearchTarget> {
+        self.session.web_search.as_ref()
+    }
+
+    /// Re-points the web-search backend (contract 156).
+    pub fn set_web_search(&mut self, target: Option<WebSearchTarget>) {
+        self.session.web_search = target;
+    }
+
+    /// The mid-turn queued-prompt injection slot (contract 224) — main loop
+    /// only by construction.
+    #[must_use]
+    pub fn queued_prompt_source(&self) -> &QueuedPromptSourceSlot {
+        &self.session.queued_prompt_source
+    }
+
+    /// The current call's correlation id (contract 189 review fix).
+    #[must_use]
+    pub fn call_id(&self) -> Option<&str> {
+        self.call.call_id.as_deref()
+    }
+
+    /// Stamps the current call's correlation id (the orchestrator's dispatch
+    /// point).
+    pub fn set_call_id(&mut self, call_id: Option<String>) {
+        self.call.call_id = call_id;
+    }
+
+    /// Which face handed this context its call (REQ-SHADOW-042-CORE).
+    #[must_use]
+    pub fn origin(&self) -> CallOrigin {
+        self.call.origin
+    }
+
+    /// Records the calling face (the subagent child-context builder is the
+    /// only writer of [`CallOrigin::Subagent`]).
+    pub fn set_origin(&mut self, origin: CallOrigin) {
+        self.call.origin = origin;
+    }
+
+    /// The owning turn's cancel flag cell (contract 153); empty on contexts
+    /// built outside a turn.
+    #[must_use]
+    pub fn cancel(&self) -> &std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> {
+        &self.call.cancel
+    }
 }
 
 /// The SSH host-key warning slot: messages cross the tool channel as raw
@@ -1114,7 +1525,7 @@ pub const MAX_EXEC_TIMEOUT: std::time::Duration =
 /// shareable across `ToolContext` clones (subagent contexts reuse the
 /// session); the `Mutex` guards the lazy one-time dial; the inner
 /// `Option` stays empty until the first successful dial.
-pub type SshSessionSlot = Arc<std::sync::Mutex<Option<Arc<dyn crate::tooling::RemoteExecSession>>>>;
+pub type SshSessionSlot = Arc<std::sync::Mutex<Option<Arc<dyn crate::builtin::RemoteExecSession>>>>;
 
 /// The mid-turn queued-prompt injection source (contract 224): called by
 /// the request loop at every tool boundary, returns the prompt lines that
@@ -1170,38 +1581,20 @@ impl ToolContext {
     #[must_use]
     pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
         Self {
-            cwd: CwdSlot::new(cwd.clone()),
-            additional_dirs: AdditionalDirsSlot::default(),
-            additional_context: AdditionalContextSlot::default(),
-            task_root: cwd,
-            spill_dir,
-            permission: None,
-            approval: None,
-            cancel: std::sync::OnceLock::new(),
-            sandbox: None,
-            subagent: None,
-            timeout: DEFAULT_EXEC_TIMEOUT,
-            ssh: None,
-            ssh_session: None,
-            bash_command_prefix: None,
-            web_search: None,
-            accepts_images: false,
-            question: None,
-            call_id: None,
-            file_history: None,
-            read_state: None,
-            lsp_edit: None,
-            lsp_diagnostics: None,
-            queued_prompt_source: QueuedPromptSourceSlot::default(),
-            skill_activations: std::sync::OnceLock::new(),
-            project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
-            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
-            effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
-            subagent_face: false,
-            session_env_dir: std::sync::Arc::new(std::sync::RwLock::new(None)),
-            session_env_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            lua_run_report: LuaRunReportSlot::default(),
-            ssh_warnings: SshWarningSlot::default(),
+            workspace: Workspace {
+                cwd: CwdSlot::new(cwd.clone()),
+                additional_dirs: AdditionalDirsSlot::default(),
+                additional_context: AdditionalContextSlot::default(),
+                task_root: cwd,
+                spill_dir,
+                read_state: None,
+                timeout: DEFAULT_EXEC_TIMEOUT,
+            },
+            gates: Gates::default(),
+            observers: Observers::default(),
+            remote: Remote::default(),
+            session: SessionFace::default(),
+            call: CallMeta::default(),
         }
     }
 
@@ -1210,7 +1603,7 @@ impl ToolContext {
     /// call this alongside their session-id swap so the task tools and the
     /// reminder boundary address the current session's store.
     pub fn set_session_id(&self, session_id: Option<String>) {
-        *shadow_protocol::lock::write(&self.session_id) = session_id;
+        *shadow_protocol::lock::write(&self.session.session_id) = session_id;
     }
 
     /// Mirrors the session effort level into the shared cell
@@ -1218,7 +1611,7 @@ impl ToolContext {
     /// SAME function that writes the provider and the latch, so the three
     /// faces cannot drift.
     pub fn set_effort_level(&self, effort: Option<String>) {
-        *shadow_protocol::lock::write(&self.effort) = effort;
+        *shadow_protocol::lock::write(&self.session.effort) = effort;
     }
 
     /// The CURRENT effort snapshot for the Bash child export
@@ -1226,7 +1619,7 @@ impl ToolContext {
     /// session-id snapshot.
     #[must_use]
     pub fn effort_snapshot(&self) -> Option<String> {
-        shadow_protocol::lock::read(&self.effort).clone()
+        shadow_protocol::lock::read(&self.session.effort).clone()
     }
 
     /// The harvest-chain root snapshot for the Bash child prefix and the
@@ -1244,13 +1637,14 @@ impl ToolContext {
     #[must_use]
     pub fn session_env_dir_snapshot(&self) -> Option<PathBuf> {
         if !self
+            .session
             .session_env_requested
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return None;
         }
         let session_id = self.session_id_snapshot()?;
-        let cached = shadow_protocol::lock::read(&self.session_env_dir).clone();
+        let cached = shadow_protocol::lock::read(&self.session.session_env_dir).clone();
         if let Some(dir) = cached
             && dir
                 .file_name()
@@ -1263,7 +1657,7 @@ impl ToolContext {
             .join("session-env")
             .join(&session_id);
         let _ = std::fs::create_dir_all(&dir);
-        *shadow_protocol::lock::write(&self.session_env_dir) = Some(dir.clone());
+        *shadow_protocol::lock::write(&self.session.session_env_dir) = Some(dir.clone());
         Some(dir)
     }
 
@@ -1273,10 +1667,11 @@ impl ToolContext {
     /// immediately; the ON arm only arms the switch — the directory itself
     /// is derived lazily (see [`ToolContext::session_env_dir_snapshot`]).
     pub fn set_session_env_enabled(&self, enabled: bool) {
-        self.session_env_requested
+        self.session
+            .session_env_requested
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         if !enabled {
-            *shadow_protocol::lock::write(&self.session_env_dir) = None;
+            *shadow_protocol::lock::write(&self.session.session_env_dir) = None;
         }
     }
 
@@ -1288,13 +1683,13 @@ impl ToolContext {
     /// exactly one place.
     #[must_use]
     pub fn session_id_snapshot(&self) -> Option<String> {
-        shadow_protocol::lock::read(&self.session_id).clone()
+        shadow_protocol::lock::read(&self.session.session_id).clone()
     }
 
     /// Attaches a permission gate (contract 032 shared pipeline).
     #[must_use]
     pub fn with_permission(mut self, gate: Arc<dyn PermissionGate>) -> Self {
-        self.permission = Some(gate);
+        self.gates.permission = Some(gate);
         self
     }
 
@@ -1303,14 +1698,14 @@ impl ToolContext {
     /// time — the tool layer never re-derives it.
     #[must_use]
     pub fn with_accepts_images(mut self, accepts_images: bool) -> Self {
-        self.accepts_images = accepts_images;
+        self.session.accepts_images = accepts_images;
         self
     }
 
     /// Attaches the interactive approval gate (contract 153).
     #[must_use]
     pub fn with_approval(mut self, gate: Arc<dyn ApprovalGate>) -> Self {
-        self.approval = Some(gate);
+        self.gates.approval = Some(gate);
         self
     }
 
@@ -1319,7 +1714,7 @@ impl ToolContext {
     /// [`Self::with_approval`].
     #[must_use]
     pub fn with_question(mut self, gate: Arc<dyn QuestionGate>) -> Self {
-        self.question = Some(gate);
+        self.gates.question = Some(gate);
         self
     }
 
@@ -1331,7 +1726,7 @@ impl ToolContext {
         mut self,
         engine: std::sync::Arc<crate::filehistory::FileHistory>,
     ) -> Self {
-        self.file_history = Some(engine);
+        self.observers.file_history = Some(engine);
         self
     }
 
@@ -1343,9 +1738,9 @@ impl ToolContext {
     #[must_use]
     pub fn with_read_state(
         mut self,
-        tracker: Arc<crate::tools::read_state::ReadStateTracker>,
+        tracker: Arc<crate::toolkit::read_state::ReadStateTracker>,
     ) -> Self {
-        self.read_state = Some(tracker);
+        self.workspace.read_state = Some(tracker);
         self
     }
 
@@ -1358,7 +1753,7 @@ impl ToolContext {
     /// session clear) clear through `finish_store_replacement` with the
     /// same semantics. Poison-tolerant like every ledger face.
     pub fn clear_read_state(&self) {
-        if let Some(tracker) = self.read_state.as_ref() {
+        if let Some(tracker) = self.workspace.read_state.as_ref() {
             tracker.clear();
         }
     }
@@ -1368,7 +1763,7 @@ impl ToolContext {
     /// injection-point shape as [`Self::with_file_history`].
     #[must_use]
     pub fn with_lsp_edit_hook(mut self, hook: Arc<dyn LspEditHook>) -> Self {
-        self.lsp_edit = Some(hook);
+        self.observers.lsp_edit = Some(hook);
         self
     }
 
@@ -1377,7 +1772,7 @@ impl ToolContext {
     /// receive this field, so the attachment can never leak into a child.
     #[must_use]
     pub fn with_lsp_diagnostics(mut self, source: Arc<dyn LspDiagnosticsSource>) -> Self {
-        self.lsp_diagnostics = Some(source);
+        self.observers.lsp_diagnostics = Some(source);
         self
     }
 
@@ -1386,11 +1781,11 @@ impl ToolContext {
     /// receive this field, so the attachment can never leak into a child.
     /// Same injection-point shape as [`Self::with_lsp_diagnostics`]; a host
     /// that re-points the source at runtime goes through
-    /// `self.queued_prompt_source.set` directly (the slot is the single
+    /// `self.session.queued_prompt_source.set` directly (the slot is the single
     /// runtime face — 224 review F-11 retired the one-line wrappers).
     #[must_use]
     pub fn with_queued_prompt_source(self, source: Arc<QueuedPromptSource>) -> Self {
-        self.queued_prompt_source.set(Some(source));
+        self.session.queued_prompt_source.set(Some(source));
         self
     }
 
@@ -1400,14 +1795,14 @@ impl ToolContext {
     /// — the engine only pays its way where a session can carry it.
     #[must_use]
     pub fn without_file_history(mut self) -> Self {
-        self.file_history = None;
+        self.observers.file_history = None;
         self
     }
 
     /// Attaches a sandbox boundary (contract 032 tool-execution routing).
     #[must_use]
     pub fn with_sandbox(mut self, gate: Arc<dyn SandboxGate>) -> Self {
-        self.sandbox = Some(gate);
+        self.gates.sandbox = Some(gate);
         self
     }
 
@@ -1421,9 +1816,9 @@ impl ToolContext {
     #[must_use]
     pub fn with_skill_activations(
         self,
-        activations: crate::tools::skill_activation::SharedSkillActivations,
+        activations: crate::toolkit::skill_activation::SharedSkillActivations,
     ) -> Self {
-        let attached = self.skill_activations.set(activations);
+        let attached = self.observers.skill_activations.set(activations);
         debug_assert!(
             attached.is_ok(),
             "with_skill_activations attached twice: the assembly-time skill snapshot (contract \
@@ -1445,9 +1840,9 @@ impl ToolContext {
     /// loss; the loud assert lives only on the builder face.
     pub fn attach_skill_activations(
         &self,
-        activations: crate::tools::skill_activation::SharedSkillActivations,
+        activations: crate::toolkit::skill_activation::SharedSkillActivations,
     ) {
-        let _ = self.skill_activations.set(activations);
+        let _ = self.observers.skill_activations.set(activations);
     }
 
     /// Freezes the session's project-instruction snapshot for the subagent
@@ -1467,14 +1862,17 @@ impl ToolContext {
     /// override with a freeze of the same text here, or its child prefixes
     /// render no project layer while the parent prompt does.
     pub fn set_project_context(&self, project_context: String) -> bool {
-        self.project_context.set(project_context).is_ok()
+        self.session.project_context.set(project_context).is_ok()
     }
 
     /// The frozen project-instruction snapshot, for prompt composition
     /// (`compose_child_prefix`); empty until the host freezes one.
     #[must_use]
     pub fn project_context(&self) -> &str {
-        self.project_context.get().map_or("", String::as_str)
+        self.session
+            .project_context
+            .get()
+            .map_or("", String::as_str)
     }
 
     /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract
@@ -1486,8 +1884,8 @@ impl ToolContext {
     /// never a split assembly that redials on every call).
     #[must_use]
     pub fn with_ssh(mut self, endpoint: SshEndpoint) -> Self {
-        self.ssh = Some(SshTarget::Configured(endpoint));
-        self.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
+        self.remote.ssh = Some(SshTarget::Configured(endpoint));
+        self.remote.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
         self
     }
 
@@ -1500,7 +1898,7 @@ impl ToolContext {
     /// key from the trusted config layers and attach it here.
     #[must_use]
     pub fn with_bash_command_prefix(mut self, prefix: String) -> Self {
-        self.bash_command_prefix = Some(prefix);
+        self.remote.bash_command_prefix = Some(prefix);
         self
     }
 
@@ -1511,7 +1909,7 @@ impl ToolContext {
     /// decide whether `web_search` enters the tool table at all.
     #[must_use]
     pub fn with_web_search(mut self, target: WebSearchTarget) -> Self {
-        self.web_search = Some(target);
+        self.session.web_search = Some(target);
         self
     }
 
@@ -1522,7 +1920,7 @@ impl ToolContext {
     /// point mirroring [`Self::with_ssh`].
     #[must_use]
     pub fn with_exec_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.timeout = timeout;
+        self.workspace.timeout = timeout;
         self
     }
 }
@@ -2039,7 +2437,7 @@ pub fn materialize_result(
 
 /// Like [`materialize_result`] but honors a caller-supplied limit (the
 /// orchestrator uses its configured
-/// [`crate::tools::orchestrator::ResultLimits`]) and reports spill failures
+/// [`crate::toolkit::orchestrator::ResultLimits`]) and reports spill failures
 /// instead of panicking.
 pub fn materialize_result_limited(
     spill_dir: &std::path::Path,
@@ -2660,9 +3058,10 @@ mod tests {
         // unknowingly); debug builds now fail loudly at the attach site.
         // Release keeps the OnceLock ignore (this test is cfg'd out there,
         // where the assert compiles to nothing).
-        let record: crate::tools::SharedSkillActivations = std::sync::Arc::new(
-            std::sync::Mutex::new(crate::tools::skill_activation::SkillActivationState::default()),
-        );
+        let record: crate::toolkit::SharedSkillActivations =
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::toolkit::skill_activation::SkillActivationState::default(),
+            ));
         let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.with_skill_activations(std::sync::Arc::clone(&record))
@@ -2778,5 +3177,90 @@ mod tests {
         // The verdict is read-only: nothing moved.
         assert!(registry.contains("lua_a"));
         assert_eq!(registry.len(), 2, "no write happened through the verdict");
+    }
+    #[test]
+    fn test_tool_context_keeps_six_domains_and_no_flat_fields() {
+        // Structural guard (B11): ToolContext holds SIX domain structs and
+        // nothing else — the expansion hotspot this refactor closed. A new
+        // capability must grow its domain, never the shared struct, so a
+        // reintroduced `pub <field>:` on ToolContext itself is a regression
+        // even though it would compile. The same scan pins the domain field
+        // counts (the allocation the design argues for) and the two
+        // invariants the domains must keep: `cancel` stays a OnceLock cell
+        // and `CallOrigin` stays an enum (never back to a bool).
+        let source = include_str!("mod.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let start = production
+            .find("pub struct ToolContext {")
+            .expect("ToolContext present");
+        let body = &production[start..];
+        let body = &body[..body.find("\n}\n").expect("struct body closes")];
+        let flat: Vec<&str> = body
+            .lines()
+            .filter(|line| line.trim_start().starts_with("pub ") && line.contains(':'))
+            .collect();
+        assert!(
+            flat.is_empty(),
+            "ToolContext must hold domains only, no flat pub fields: {flat:?}"
+        );
+        let domains: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.ends_with(','))
+            .filter_map(|line| line.split(':').next())
+            .collect();
+        assert_eq!(
+            domains,
+            [
+                "workspace",
+                "gates",
+                "observers",
+                "remote",
+                "session",
+                "call"
+            ],
+            "the six domains are the whole surface"
+        );
+
+        for (name, expected) in [
+            ("Workspace", 7usize),
+            ("Gates", 4),
+            ("Observers", 6),
+            ("Remote", 4),
+            ("SessionFace", 8),
+            ("CallMeta", 3),
+        ] {
+            let marker = format!("pub struct {name} {{");
+            let at = production
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{name} present"));
+            let tail = &production[at..];
+            let block = &tail[..tail.find("\n}\n").expect("domain body closes")];
+            let count = block
+                .lines()
+                .filter(|line| line.trim_start().starts_with("pub ") && line.contains(':'))
+                .count();
+            assert_eq!(
+                count, expected,
+                "{name} keeps its fields (no capability loss)"
+            );
+        }
+
+        assert!(
+            production
+                .contains("pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>"),
+            "cancel stays the OnceLock turn-cancel cell (contract 153)"
+        );
+        assert!(
+            production.contains("pub enum CallOrigin"),
+            "the call face stays an exhaustive enum, never a settable bool"
+        );
+        assert!(
+            !production.contains(concat!("subagent_", "face: bool")),
+            "no bool face marker may return (the enum replaced it)"
+        );
     }
 }

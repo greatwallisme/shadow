@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use shadow_core::agent::{AgentLoop, ScriptedProvider};
 use shadow_core::subagent::{RunLogSink, SubagentRuntime, SubagentSpec, TaskRunner};
-use shadow_core::tools::ToolContext;
+use shadow_core::toolkit::ToolContext;
 use shadow_provider::ProviderChunk;
 
 /// Fragments per streamed block, per child.
@@ -83,15 +83,18 @@ async fn test_three_child_fanout_peak_memory_is_flat_in_fragments() {
         "child",
         vec![child_reply(), child_reply(), child_reply()],
     ));
-    let registry = Arc::new(shadow_core::tooling::builtin_registry());
+    let registry = Arc::new(shadow_core::builtin::builtin_registry());
     let context = ToolContext::new(dir.path().to_path_buf(), std::env::temp_dir());
     context.set_session_id(Some(session.clone()));
     let base = Arc::new(context);
     let runtime = SubagentRuntime::new(child, Arc::clone(&registry), Arc::clone(&base))
         .with_specs(vec![SubagentSpec::new("worker")])
-        .with_run_log(RunLogSink::new(store.clone(), Arc::clone(&base.session_id)));
+        .with_run_log(RunLogSink::new(
+            store.clone(),
+            Arc::clone(base.session_id_cell()),
+        ));
     let mut wired = (*base).clone();
-    wired.subagent = Some(Arc::new(TaskRunner::new(Arc::new(runtime))));
+    wired.set_subagent(Some(Arc::new(TaskRunner::new(Arc::new(runtime)))));
     let mut agent = AgentLoop::new(parent, registry, Arc::new(wired));
     // A live consumer like the TUI's: drains the bus for the whole turn.
     let mut bus = agent.subscribe();

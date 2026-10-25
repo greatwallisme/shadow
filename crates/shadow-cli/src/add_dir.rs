@@ -133,7 +133,7 @@ pub(crate) async fn apply_session_add_dir(
         Err(reason) => {
             // The join stands (the slot append precedes the fire); the hook
             // failure surfaces as a warning line.
-            let dirs = agent.tool_context().additional_dirs.get();
+            let dirs = agent.tool_context().additional_dirs().get();
             warnings.push(format!("dir_added hook: {reason}"));
             dirs
         }
@@ -142,13 +142,13 @@ pub(crate) async fn apply_session_add_dir(
     // source — the gate holds the slot clone, no paired second write).
     let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
     warnings.extend(layer_warnings);
-    agent.tool_context().additional_context.set(layer);
+    agent.tool_context().additional_context().set(layer);
 
     let mut notices = vec![format!(
         "Added {} as a working directory for this session.",
         target.display()
     )];
-    notices.extend(working_dirs_lines(&agent.tool_context().cwd.get(), &dirs));
+    notices.extend(working_dirs_lines(&agent.tool_context().cwd().get(), &dirs));
     if let Some(layers) = layers {
         let prompt = crate::run::rebuild_prompt_for_late_toolset(agent, layers);
         agent.toolset_changed_rebuild(prompt);
@@ -255,10 +255,10 @@ pub(crate) fn join_seed_entry(
     context: &shadow_core::ToolContext,
     raw: &str,
 ) -> Result<PathBuf, String> {
-    let cwd = context.cwd.get();
-    let held = context.additional_dirs.get();
+    let cwd = context.cwd().get();
+    let held = context.additional_dirs().get();
     let target = resolve_add_dir_target(&cwd, &held, raw).map_err(|e| e.message())?;
-    let _ = context.additional_dirs.insert(target.clone());
+    let _ = context.additional_dirs().insert(target.clone());
     Ok(target)
 }
 
@@ -281,11 +281,11 @@ pub(crate) fn seed_additional_dirs_ctx(
             warnings.push(format!("add-dir: {message}"));
         }
     }
-    let dirs = context.additional_dirs.get();
+    let dirs = context.additional_dirs().get();
     if !dirs.is_empty() {
         let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
         warnings.extend(layer_warnings);
-        context.additional_context.set(layer);
+        context.additional_context().set(layer);
     }
     warnings
 }
@@ -333,11 +333,11 @@ pub(crate) fn restore_additional_dirs_ctx(
 ) -> Vec<String> {
     let (dirs, mut warnings) = restore_workspace_dirs(events);
     // The boundary reads the same slot (F-8) — no paired gate write.
-    let _ = context.additional_dirs.replace(dirs.clone());
+    let _ = context.additional_dirs().replace(dirs.clone());
     if compose_layer {
         let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
         warnings.extend(layer_warnings);
-        context.additional_context.set(layer);
+        context.additional_context().set(layer);
     }
     warnings
 }
@@ -384,14 +384,14 @@ mod tests {
         let provider: std::sync::Arc<dyn shadow_provider::Provider> = std::sync::Arc::new(
             shadow_core::agent::ScriptedProvider::new("test-model", Vec::new()),
         );
-        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
         let mut context = shadow_core::ToolContext::new(cwd.to_path_buf(), std::env::temp_dir());
-        context.permission = Some(std::sync::Arc::new(shadow_core::PolicyGate::new(
+        context.set_permission(Some(std::sync::Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::new(
                 shadow_execpolicy::ApprovalPolicy::Ask,
                 shadow_execpolicy::rules::RuleFile::default(),
             ),
-        )));
+        ))));
         let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
             std::sync::Arc::clone(&registry),
@@ -400,7 +400,7 @@ mod tests {
             Vec::new(),
             shadow_config::AgentSettings::default(),
         );
-        context.subagent = Some(std::sync::Arc::new(runner));
+        context.set_subagent(Some(std::sync::Arc::new(runner)));
         shadow_core::agent::AgentLoop::new(provider, registry, std::sync::Arc::new(context))
     }
 
@@ -598,7 +598,7 @@ mod tests {
             "the joined directory lists"
         );
         assert_eq!(
-            agent.tool_context().additional_dirs.get(),
+            agent.tool_context().additional_dirs().get(),
             vec![target],
             "the slot holds the canonical target"
         );
@@ -669,31 +669,20 @@ mod tests {
             // plain slot insert IS the boundary extension — no second write
             // face exists to forget.
             let gate: std::sync::Arc<shadow_sandbox::CoreSandboxGate> = std::sync::Arc::new(
-                shadow_sandbox::CoreSandboxGate::new(sandbox, context.additional_dirs.clone()),
+                shadow_sandbox::CoreSandboxGate::new(sandbox, context.additional_dirs().clone()),
             );
-            context.sandbox =
-                Some(std::sync::Arc::clone(&gate)
-                    as std::sync::Arc<dyn shadow_core::tools::SandboxGate>);
+            context.set_sandbox(Some(std::sync::Arc::clone(&gate)
+                as std::sync::Arc<dyn shadow_core::toolkit::SandboxGate>));
             let file = additional.path().join("f.txt");
             assert!(
-                context
-                    .sandbox
-                    .as_ref()
-                    .expect("gate")
-                    .check_path(&file)
-                    .is_err(),
+                context.sandbox().expect("gate").check_path(&file).is_err(),
                 "before the join the additional tree is outside the mounts"
             );
             let _ = context
-                .additional_dirs
+                .additional_dirs()
                 .insert(additional.path().to_path_buf());
             assert!(
-                context
-                    .sandbox
-                    .as_ref()
-                    .expect("gate")
-                    .check_path(&file)
-                    .is_ok(),
+                context.sandbox().expect("gate").check_path(&file).is_ok(),
                 "the join admits the additional tree"
             );
         }
@@ -748,7 +737,7 @@ mod tests {
             true,
         );
         assert!(warnings.is_empty(), "{warnings:?}");
-        let dirs = context.additional_dirs.get();
+        let dirs = context.additional_dirs().get();
         assert_eq!(dirs.len(), 2, "both seeds join one dedup'd set");
         assert!(
             dirs.contains(&a) && dirs.contains(&b),
@@ -774,7 +763,7 @@ mod tests {
             "the warning line names the face: {warnings:?}"
         );
         assert!(
-            context.additional_dirs.get().is_empty(),
+            context.additional_dirs().get().is_empty(),
             "bad entries never land"
         );
     }
@@ -796,11 +785,11 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(
             context
-                .additional_context
+                .additional_context()
                 .get()
                 .contains("additional-tree guidance"),
             "the seed composes the instruction layer: {:?}",
-            context.additional_context.get()
+            context.additional_context().get()
         );
     }
 
@@ -882,8 +871,8 @@ mod tests {
         // and the layer.
         let context = shadow_core::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
         let previous = std::env::temp_dir().join("shadow-switch-previous");
-        let _ = context.additional_dirs.insert(previous.clone());
-        context.additional_context.set("STALE LAYER".to_owned());
+        let _ = context.additional_dirs().insert(previous.clone());
+        context.additional_context().set("STALE LAYER".to_owned());
         let (kept, _guard) = temp_root("switch");
         let target = kept.join("target-tree");
         std::fs::create_dir_all(&target).expect("target dir");
@@ -900,22 +889,22 @@ mod tests {
             restore_additional_dirs_ctx(&context, std::slice::from_ref(&snapshot), true, true);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
-            context.additional_dirs.get(),
+            context.additional_dirs().get(),
             vec![target],
             "the target session's set REPLACES, never unions"
         );
         // The empty recorded set clears BOTH faces — the stale layer cannot
         // survive a switch into a snapshot-less session.
-        let _ = context.additional_dirs.insert(previous.clone());
-        context.additional_context.set("STALE LAYER".to_owned());
+        let _ = context.additional_dirs().insert(previous.clone());
+        context.additional_context().set("STALE LAYER".to_owned());
         let warnings = restore_additional_dirs_ctx(&context, &[], true, true);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(
-            context.additional_dirs.get().is_empty(),
+            context.additional_dirs().get().is_empty(),
             "an empty restore empties the slot"
         );
         assert!(
-            context.additional_context.get().is_empty(),
+            context.additional_context().get().is_empty(),
             "an empty restore clears the layer"
         );
     }

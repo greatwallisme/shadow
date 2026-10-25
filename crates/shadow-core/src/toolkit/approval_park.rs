@@ -128,7 +128,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::tools::{Approval, ApprovalGate as _, ParkApprovalGate};
+    use crate::toolkit::{Approval, ApprovalGate as _, ParkApprovalGate};
 
     const PERMISSION_KIND: &str = "command";
     const TOOL: &str = "bash";

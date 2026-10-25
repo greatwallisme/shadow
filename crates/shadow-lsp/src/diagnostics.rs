@@ -238,7 +238,7 @@ impl DiagnosticsBuffer {
         clippy::too_many_lines,
         reason = "the drain interleaves caps/truncation accounting with the block, summary and preview faces; extracting arms would separate the drop-count invariants from the code whose ordering they pin"
     )]
-    pub fn drain_block(&mut self) -> Option<shadow_core::tools::LspDiagnosticsInjection> {
+    pub fn drain_block(&mut self) -> Option<shadow_core::toolkit::LspDiagnosticsInjection> {
         if self.pending.is_empty() {
             return None;
         }
@@ -403,7 +403,7 @@ impl DiagnosticsBuffer {
             body.push_str(&overflow_marker(dropped_by_caps));
         }
         servers.sort();
-        Some(shadow_core::tools::LspDiagnosticsInjection {
+        Some(shadow_core::toolkit::LspDiagnosticsInjection {
             servers: servers.join(", "),
             summary: notice_summary(counts, severity_less, dropped_by_caps, truncated),
             content: body,

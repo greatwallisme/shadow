@@ -9,8 +9,8 @@ use shadow_provider::{
 };
 
 use super::{AgentLoop, FixedClock, LoopError, SystemClock};
-use crate::tooling::builtin_registry;
-use crate::tools::{
+use crate::builtin::builtin_registry;
+use crate::toolkit::{
     InterruptBehavior, SharedSkillActivations, SkillActivationEntry, SkillActivationState, Tool,
     ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
 };
@@ -290,7 +290,7 @@ fn test_probe_dimensions_reads_png_header() {
     img.write_to(&mut out, image::ImageFormat::Png)
         .expect("png encodes");
     let data = use_base64(out.into_inner());
-    let (width, height) = crate::tooling::image::probe_dimensions(&data);
+    let (width, height) = crate::builtin::image::probe_dimensions(&data);
     assert_eq!(width, Some(1661), "width from the PNG header");
     assert_eq!(height, Some(986), "height from the PNG header");
 }
@@ -933,8 +933,8 @@ async fn test_gate_reads_modalities_not_vendor() {
     let context =
         Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()).with_accepts_images(false));
     let loop_ = AgentLoop::new(provider, registry, context);
-    assert!(!loop_.tool_context().accepts_images);
-    assert!(crate::tooling::image::has_image_extension(&png));
+    assert!(!loop_.tool_context().accepts_images());
+    assert!(crate::builtin::image::has_image_extension(&png));
 }
 
 #[test]
@@ -955,7 +955,7 @@ fn test_subagent_context_copies_accepts_images() {
     let spec = crate::subagent::SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
-        child.accepts_images,
+        child.accepts_images(),
         "the child context inherits the image gate"
     );
 }
@@ -1250,19 +1250,19 @@ fn stub_call(id: &str, name: &str) -> ProviderChunk {
 /// window (and a measurable execution duration) is observable.
 #[derive(Debug)]
 struct DelayedSafeTool {
-    def: crate::tools::ToolDefinition,
+    def: crate::toolkit::ToolDefinition,
     delay_ms: u64,
 }
 
 impl DelayedSafeTool {
     fn new(name: &str, delay_ms: u64) -> Arc<Self> {
         Arc::new(Self {
-            def: crate::tools::ToolDefinition {
+            def: crate::toolkit::ToolDefinition {
                 name: name.to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: true,
-                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -1274,19 +1274,19 @@ impl DelayedSafeTool {
     }
 }
 
-impl crate::tools::Tool for DelayedSafeTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for DelayedSafeTool {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
         &self.def
     }
     fn run<'a>(
         &'a self,
-        _ctx: &'a crate::tools::ToolContext,
+        _ctx: &'a crate::toolkit::ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
     {
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
-            Ok(crate::tools::ToolOutput::ok("slow done"))
+            Ok(crate::toolkit::ToolOutput::ok("slow done"))
         })
     }
 }
@@ -1295,18 +1295,18 @@ impl crate::tools::Tool for DelayedSafeTool {
 /// segment — the barrier face of the 219 scenarios.
 #[derive(Debug)]
 struct BarrierStubTool {
-    def: crate::tools::ToolDefinition,
+    def: crate::toolkit::ToolDefinition,
 }
 
 impl BarrierStubTool {
     fn new(name: &str) -> Arc<Self> {
         Arc::new(Self {
-            def: crate::tools::ToolDefinition {
+            def: crate::toolkit::ToolDefinition {
                 name: name.to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
-                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -1317,22 +1317,22 @@ impl BarrierStubTool {
     }
 }
 
-impl crate::tools::Tool for BarrierStubTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for BarrierStubTool {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
         &self.def
     }
     fn run<'a>(
         &'a self,
-        _ctx: &'a crate::tools::ToolContext,
+        _ctx: &'a crate::toolkit::ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
     {
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("barrier done")) })
+        Box::pin(async move { Ok(crate::toolkit::ToolOutput::ok("barrier done")) })
     }
 }
 
-fn stub_registry() -> Arc<crate::tools::ToolRegistry> {
-    let registry = crate::tools::ToolRegistry::new();
+fn stub_registry() -> Arc<crate::toolkit::ToolRegistry> {
+    let registry = crate::toolkit::ToolRegistry::new();
     registry.register(DelayedSafeTool::new("slow_a", 60));
     registry.register(DelayedSafeTool::new("slow_b", 60));
     registry.register(BarrierStubTool::new("fence"));
@@ -1397,15 +1397,16 @@ async fn test_tool_call_started_precedes_result() {
 #[derive(Debug)]
 struct ReportingTool;
 
-impl crate::tools::Tool for ReportingTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for ReportingTool {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "report_lua".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: false,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -1415,15 +1416,15 @@ impl crate::tools::Tool for ReportingTool {
     }
     fn run<'a>(
         &'a self,
-        ctx: &'a crate::tools::ToolContext,
+        ctx: &'a crate::toolkit::ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
     {
         Box::pin(async move {
-            if let Ok(mut slot) = ctx.lua_run_report.lock() {
-                *slot = Some(crate::tools::LuaRunReport {
+            if let Ok(mut slot) = ctx.lua_run_report().lock() {
+                *slot = Some(crate::toolkit::LuaRunReport {
                     tool: "report_lua".to_owned(),
-                    call_id: ctx.call_id.clone(),
+                    call_id: ctx.call_id().map(str::to_owned),
                     ok: true,
                     wall_ms: 12,
                     cpu_ms: Some(7),
@@ -1433,7 +1434,7 @@ impl crate::tools::Tool for ReportingTool {
                     terminal_output: Some("script says hi".to_owned()),
                 });
             }
-            Ok(crate::tools::ToolOutput::ok("reported"))
+            Ok(crate::toolkit::ToolOutput::ok("reported"))
         })
     }
 }
@@ -1443,15 +1444,16 @@ impl crate::tools::Tool for ReportingTool {
 #[derive(Debug)]
 struct FailingReportTool;
 
-impl crate::tools::Tool for FailingReportTool {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for FailingReportTool {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<crate::toolkit::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| crate::toolkit::ToolDefinition {
             name: "failing_lua".to_owned(),
             description: String::new(),
             input_schema: serde_json::json!({}),
             is_concurrency_safe: false,
-            interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -1461,15 +1463,15 @@ impl crate::tools::Tool for FailingReportTool {
     }
     fn run<'a>(
         &'a self,
-        ctx: &'a crate::tools::ToolContext,
+        ctx: &'a crate::toolkit::ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
     {
         Box::pin(async move {
-            if let Ok(mut slot) = ctx.lua_run_report.lock() {
-                *slot = Some(crate::tools::LuaRunReport {
+            if let Ok(mut slot) = ctx.lua_run_report().lock() {
+                *slot = Some(crate::toolkit::LuaRunReport {
                     tool: "failing_lua".to_owned(),
-                    call_id: ctx.call_id.clone(),
+                    call_id: ctx.call_id().map(str::to_owned),
                     ok: false,
                     wall_ms: 200,
                     cpu_ms: Some(198),
@@ -1479,7 +1481,7 @@ impl crate::tools::Tool for FailingReportTool {
                     terminal_output: None,
                 });
             }
-            Ok(crate::tools::ToolOutput::ok("killed"))
+            Ok(crate::toolkit::ToolOutput::ok("killed"))
         })
     }
 }
@@ -1497,7 +1499,7 @@ async fn test_lua_run_report_event_lands_in_session() {
             vec![text_chunk("done")],
         ],
     ));
-    let registry = crate::tools::ToolRegistry::new();
+    let registry = crate::toolkit::ToolRegistry::new();
     registry.register(Arc::new(ReportingTool));
     let mut loop_ = AgentLoop::new(
         provider,
@@ -1547,7 +1549,7 @@ async fn test_lua_run_report_error_face() {
             vec![text_chunk("done")],
         ],
     ));
-    let registry = crate::tools::ToolRegistry::new();
+    let registry = crate::toolkit::ToolRegistry::new();
     registry.register(Arc::new(FailingReportTool));
     let mut loop_ = AgentLoop::new(
         provider,
@@ -1598,9 +1600,9 @@ async fn test_non_lua_tools_emit_no_report_and_slot_never_leaks() {
             vec![text_chunk("done")],
         ],
     ));
-    let slot: crate::tools::LuaRunReportSlot = Arc::default();
+    let slot: crate::toolkit::LuaRunReportSlot = Arc::default();
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(crate::tools::LuaRunReport {
+        *guard = Some(crate::toolkit::LuaRunReport {
             tool: "stale".to_owned(),
             call_id: None,
             ok: true,
@@ -1613,7 +1615,7 @@ async fn test_non_lua_tools_emit_no_report_and_slot_never_leaks() {
         });
     }
     let mut context = ToolContext::new(cwd.clone(), std::env::temp_dir());
-    context.lua_run_report = Arc::clone(&slot);
+    context.set_lua_run_report(Arc::clone(&slot));
     let mut loop_ = AgentLoop::new(provider, stub_registry(), Arc::new(context));
     loop_.inject("run the builtin").expect("injects");
     let events = loop_.run_turn().await.expect("turn succeeds");
@@ -1692,7 +1694,7 @@ async fn test_unknown_tool_never_started() {
             vec![text_chunk("done")],
         ],
     ));
-    let registry = Arc::new(crate::tools::ToolRegistry::new());
+    let registry = Arc::new(crate::toolkit::ToolRegistry::new());
     let mut loop_ = AgentLoop::new(
         provider,
         registry,
@@ -1727,7 +1729,7 @@ async fn test_tool_result_duration_present_and_absent() {
             vec![text_chunk("done")],
         ],
     ));
-    let registry = crate::tools::ToolRegistry::new();
+    let registry = crate::toolkit::ToolRegistry::new();
     registry.register(DelayedSafeTool::new("slow_a", 60));
     let mut loop_ = AgentLoop::new(
         provider,
@@ -2665,7 +2667,7 @@ async fn test_parent_envelope_turn_id_is_loop_owned() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(EventfulRunner::default()));
+    context.set_subagent(Some(Arc::new(EventfulRunner::default())));
     let context = Arc::new(context);
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("delegate the thing").expect("injects");
@@ -3904,7 +3906,7 @@ fn test_no_skill_admission_filter_in_orchestrator() {
     // discipline), never inside an individual tool.
     let source = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/tools/orchestrator.rs"
+        "/src/toolkit/orchestrator.rs"
     ))
     .expect("orchestrator source readable");
     let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
@@ -3928,13 +3930,13 @@ struct EventfulRunner {
     spawned: std::sync::Mutex<Vec<shadow_protocol::Event>>,
 }
 
-impl crate::tools::SubagentRunner for EventfulRunner {
+impl crate::toolkit::SubagentRunner for EventfulRunner {
     fn run(
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, crate::tools::ToolError>> + Send>,
+        Box<dyn std::future::Future<Output = Result<String, crate::toolkit::ToolError>> + Send>,
     > {
         let start = shadow_protocol::Event {
             seq: 1,
@@ -3994,7 +3996,7 @@ async fn test_task_tool_lifecycle_events_reach_parent_stream() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(EventfulRunner::default()));
+    context.set_subagent(Some(Arc::new(EventfulRunner::default())));
     let context = Arc::new(context);
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("delegate the thing").expect("injects");
@@ -4047,7 +4049,7 @@ async fn test_drained_event_turn_id_retagged() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(EventfulRunner::default()));
+    context.set_subagent(Some(Arc::new(EventfulRunner::default())));
     let context = Arc::new(context);
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("delegate the thing").expect("injects");
@@ -5236,7 +5238,7 @@ async fn test_drained_subagent_events_seq_contiguous() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(EventfulRunner::default()));
+    context.set_subagent(Some(Arc::new(EventfulRunner::default())));
     let context = Arc::new(context);
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("delegate the thing").expect("injects");
@@ -5564,7 +5566,7 @@ fn test_no_unguarded_temp_dir_in_tests() {
     for file in [
         "src/agent/mod.rs",
         "src/agent/tests.rs",
-        "src/tooling/mod.rs",
+        "src/builtin/mod.rs",
     ] {
         let path = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), file);
         let source = std::fs::read_to_string(&path).expect("source readable");
@@ -5792,7 +5794,7 @@ async fn test_ssh_ask_emits_permission_request_with_evaluation_text() {
     let context = Arc::new(
         ToolContext::new(cwd, std::env::temp_dir())
             .with_permission(gate)
-            .with_ssh(crate::tools::SshEndpoint {
+            .with_ssh(crate::toolkit::SshEndpoint {
                 host: "h".to_owned(),
                 port: 22,
                 user: "u".to_owned(),
@@ -6560,17 +6562,17 @@ fn twelve_turns() -> Vec<Vec<ProviderChunk>> {
 
 /// Seeds one pending entry through the production store writer.
 fn seed_session_task(cwd: &std::path::Path, subject: &str) {
-    let path = crate::tooling::TaskStore::path(cwd, "session-under-test");
-    crate::tooling::TaskStore::store(
+    let path = crate::builtin::TaskStore::path(cwd, "session-under-test");
+    crate::builtin::TaskStore::store(
         &path,
-        &crate::tooling::TaskStoreFile {
+        &crate::builtin::TaskStoreFile {
             next_id: 2,
             completed_since: None,
-            tasks: vec![crate::tooling::TaskEntry {
+            tasks: vec![crate::builtin::TaskEntry {
                 id: "1".to_owned(),
                 subject: subject.to_owned(),
                 description: String::new(),
-                status: crate::tooling::TaskStatus::Pending,
+                status: crate::builtin::TaskStatus::Pending,
                 active_form: None,
             }],
         },
@@ -6696,17 +6698,17 @@ async fn test_todo_touch_resets_counter() {
 #[tokio::test]
 async fn test_all_completed_no_reminder() {
     let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
-    let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
-    crate::tooling::TaskStore::store(
+    let path = crate::builtin::TaskStore::path(&cwd, "session-under-test");
+    crate::builtin::TaskStore::store(
         &path,
-        &crate::tooling::TaskStoreFile {
+        &crate::builtin::TaskStoreFile {
             next_id: 2,
             completed_since: None,
-            tasks: vec![crate::tooling::TaskEntry {
+            tasks: vec![crate::builtin::TaskEntry {
                 id: "1".to_owned(),
                 subject: "finished".to_owned(),
                 description: String::new(),
-                status: crate::tooling::TaskStatus::Completed,
+                status: crate::builtin::TaskStatus::Completed,
                 active_form: None,
             }],
         },
@@ -6717,7 +6719,7 @@ async fn test_all_completed_no_reminder() {
         loop_.run_turn().await.expect("turn runs");
     }
     // Also cover the empty-store face: same silence.
-    crate::tooling::TaskStore::store(&path, &crate::tooling::TaskStoreFile::default())
+    crate::builtin::TaskStore::store(&path, &crate::builtin::TaskStoreFile::default())
         .expect("clears store");
     loop_.inject("t12").expect("injects");
     loop_.run_turn().await.expect("turn runs");
@@ -6873,7 +6875,7 @@ async fn test_task_call_emits_todo_updated() {
     assert_eq!(snapshots[0][0].id, "1");
     assert_eq!(snapshots[0][0].subject, "fresh");
     assert_eq!(snapshots[0][0].status, "pending");
-    let store = crate::tooling::TaskStore::load(&crate::tooling::TaskStore::path(
+    let store = crate::builtin::TaskStore::load(&crate::builtin::TaskStore::path(
         &cwd,
         "session-under-test",
     ))
@@ -6884,7 +6886,7 @@ async fn test_task_call_emits_todo_updated() {
 #[tokio::test]
 async fn test_reminder_boundary_read_never_writes() {
     let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
-    let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
+    let path = crate::builtin::TaskStore::path(&cwd, "session-under-test");
     std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
     std::fs::write(&path, "{ not json").expect("corrupts");
     let before = std::fs::read_to_string(&path).expect("reads");
@@ -6940,17 +6942,17 @@ async fn test_dwell_clear_emits_empty_snapshot() {
     // snapshot event, so the display folds the clear instead of
     // rendering a list the store no longer has.
     let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
-    let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
-    crate::tooling::TaskStore::store(
+    let path = crate::builtin::TaskStore::path(&cwd, "session-under-test");
+    crate::builtin::TaskStore::store(
         &path,
-        &crate::tooling::TaskStoreFile {
+        &crate::builtin::TaskStoreFile {
             next_id: 2,
             completed_since: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-            tasks: vec![crate::tooling::TaskEntry {
+            tasks: vec![crate::builtin::TaskEntry {
                 id: "1".to_owned(),
                 subject: "done".to_owned(),
                 description: String::new(),
-                status: crate::tooling::TaskStatus::Completed,
+                status: crate::builtin::TaskStatus::Completed,
                 active_form: None,
             }],
         },
@@ -6971,7 +6973,7 @@ async fn test_dwell_clear_emits_empty_snapshot() {
         "the published snapshot is the post-clear empty state"
     );
     assert!(
-        crate::tooling::TaskStore::load(&path)
+        crate::builtin::TaskStore::load(&path)
             .expect("reads")
             .tasks
             .is_empty(),
@@ -7068,11 +7070,11 @@ async fn test_reminder_emits_event_for_resume_replay() {
 /// A scripted diagnostics source (contract 204 test double): the round
 /// arms once, then reports empty; reset clears the armed flag.
 #[derive(Debug, Default)]
-struct ScriptedLspSource(std::sync::Mutex<Option<crate::tools::LspDiagnosticsInjection>>);
+struct ScriptedLspSource(std::sync::Mutex<Option<crate::toolkit::LspDiagnosticsInjection>>);
 
 impl ScriptedLspSource {
     fn arm(&self, server: &str, block: &str) {
-        self.arm_round(crate::tools::LspDiagnosticsInjection {
+        self.arm_round(crate::toolkit::LspDiagnosticsInjection {
             servers: server.to_owned(),
             content: block.to_owned(),
             summary: String::new(),
@@ -7080,13 +7082,13 @@ impl ScriptedLspSource {
         });
     }
 
-    fn arm_round(&self, round: crate::tools::LspDiagnosticsInjection) {
+    fn arm_round(&self, round: crate::toolkit::LspDiagnosticsInjection) {
         *self.0.lock().expect("lock") = Some(round);
     }
 }
 
-impl crate::tools::LspDiagnosticsSource for ScriptedLspSource {
-    fn drain_diagnostics_block(&self) -> Option<crate::tools::LspDiagnosticsInjection> {
+impl crate::toolkit::LspDiagnosticsSource for ScriptedLspSource {
+    fn drain_diagnostics_block(&self) -> Option<crate::toolkit::LspDiagnosticsInjection> {
         self.0.lock().expect("lock").take()
     }
 
@@ -7123,7 +7125,7 @@ impl Tool for ArmingTool {
         _args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            self.0.arm_round(crate::tools::LspDiagnosticsInjection {
+            self.0.arm_round(crate::toolkit::LspDiagnosticsInjection {
                 servers: "rust".to_owned(),
                 content: "<new-diagnostics>The following new diagnostic issues were \
                           detected:\n\n/src/a.rs:L1:1: [Error] boom (rustc)\n\
@@ -7478,7 +7480,7 @@ async fn test_changed_file_injects_reminder() {
         ],
     ));
     let registry = Arc::new(builtin_registry());
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let context =
         Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)));
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -7547,7 +7549,7 @@ async fn test_touched_not_modified_no_reminder() {
         ],
     ));
     let registry = Arc::new(builtin_registry());
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let context =
         Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)));
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -7585,7 +7587,7 @@ async fn test_changed_file_reminder_drains_once() {
         ],
     ));
     let registry = Arc::new(builtin_registry());
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let context =
         Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)));
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -7643,7 +7645,7 @@ async fn test_edited_file_change_also_notices() {
         ],
     ));
     let registry = Arc::new(builtin_registry());
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let context =
         Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)));
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -7652,7 +7654,7 @@ async fn test_edited_file_change_also_notices() {
     let entry = tracker.test_entry(&target).expect("tracked");
     assert_eq!(
         entry.source,
-        crate::tools::read_state::EntrySource::Write,
+        crate::toolkit::read_state::EntrySource::Write,
         "the edit refreshed the entry as Write-source"
     );
     tracker.test_backdate_entry(&target, 60_000);
@@ -7667,7 +7669,7 @@ async fn test_edited_file_change_also_notices() {
     let refreshed = tracker.test_entry(&target).expect("still tracked");
     assert_eq!(
         refreshed.source,
-        crate::tools::read_state::EntrySource::Write,
+        crate::toolkit::read_state::EntrySource::Write,
         "the scan refresh preserves the Write source"
     );
 }
@@ -7691,7 +7693,7 @@ async fn test_deleted_file_evicted_from_ledger() {
         ],
     ));
     let registry = Arc::new(builtin_registry());
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let context =
         Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)));
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -8168,7 +8170,7 @@ struct LiveRelayRunner {
     live: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<shadow_protocol::Event>>>,
 }
 
-impl crate::tools::SubagentRunner for LiveRelayRunner {
+impl crate::toolkit::SubagentRunner for LiveRelayRunner {
     fn run(
         &self,
         _parent_call_id: Option<&str>,
@@ -8228,7 +8230,7 @@ struct MultiStopRunner {
     spawned: std::sync::Mutex<Vec<shadow_protocol::Event>>,
 }
 
-impl crate::tools::SubagentRunner for MultiStopRunner {
+impl crate::toolkit::SubagentRunner for MultiStopRunner {
     fn run(
         &self,
         _parent_call_id: Option<&str>,
@@ -8298,7 +8300,7 @@ async fn test_subagent_stop_feedback_via_live_relay_reaches_parent() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(LiveRelayRunner::default()));
+    context.set_subagent(Some(Arc::new(LiveRelayRunner::default())));
     let context = Arc::new(context);
     let mut registry_hooks = shadow_hooks::HookRegistry::new();
     registry_hooks.add(shadow_hooks::Hook::new(spec));
@@ -8341,7 +8343,7 @@ async fn test_subagent_stop_feedback_injection_lands_after_tool_results() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(Arc::new(EventfulRunner::default()));
+    context.set_subagent(Some(Arc::new(EventfulRunner::default())));
     let context = Arc::new(context);
     let mut registry_hooks = shadow_hooks::HookRegistry::new();
     registry_hooks.add(shadow_hooks::Hook::new(spec));
@@ -8393,7 +8395,7 @@ async fn test_subagent_stop_feedback_capped_per_turn() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.subagent = Some(MultiStopRunner::new(7));
+    context.set_subagent(Some(MultiStopRunner::new(7)));
     let context = Arc::new(context);
     let mut registry_hooks = shadow_hooks::HookRegistry::new();
     registry_hooks.add(shadow_hooks::Hook::new(spec));
@@ -8515,10 +8517,15 @@ fn test_task_store_session_root_anchored() {
     let target = cwd.join("elsewhere");
     std::fs::create_dir(&target).expect("target dir");
     let context = ToolContext::new(cwd.clone(), std::env::temp_dir());
-    assert_eq!(context.task_root, cwd, "the root anchors at construction");
-    context.cwd.set(target);
     assert_eq!(
-        context.task_root, cwd,
+        context.task_root(),
+        &cwd,
+        "the root anchors at construction"
+    );
+    context.cwd().set(target);
+    assert_eq!(
+        context.task_root(),
+        &cwd,
         "a /cd move never re-points the task store"
     );
 }
@@ -8814,7 +8821,7 @@ async fn test_set_working_dir_swaps_cwd_for_tool_execution() {
         .await
         .expect("moves without hooks");
     assert_eq!(old, cwd, "the old directory rides back");
-    assert_eq!(agent.tool_context().cwd.get(), target);
+    assert_eq!(agent.tool_context().cwd().get(), target);
     let bash = agent.registry().get("bash").expect("bash registered");
     let out = bash
         .run(
@@ -8851,10 +8858,10 @@ async fn test_child_context_after_cd_uses_new_cwd() {
     );
     let spec = crate::subagent::SubagentSpec::new("general-purpose");
     let before = runtime.child_context_for(&spec, 0);
-    assert_eq!(before.cwd.get(), cwd);
-    base.cwd.set(target.clone());
+    assert_eq!(before.cwd().get(), cwd);
+    base.cwd().set(target.clone());
     let after = runtime.child_context_for(&spec, 0);
-    assert_eq!(after.cwd.get(), target, "the child spawn reads the slot");
+    assert_eq!(after.cwd().get(), target, "the child spawn reads the slot");
 }
 
 #[tokio::test]
@@ -9036,7 +9043,7 @@ async fn test_add_dir_fires_dir_added_once_with_payload() {
     assert_eq!(payload["cwd"], cwd.to_string_lossy().as_ref());
     assert_eq!(dirs.len(), 2, "the slot holds both roots");
     assert_eq!(
-        agent.tool_context().cwd.get(),
+        agent.tool_context().cwd().get(),
         cwd,
         "the join never moves the session cwd"
     );
@@ -9070,7 +9077,7 @@ async fn test_add_dir_succeeds_when_dir_added_hook_fails() {
         .await
         .expect_err("the hook failure surfaces");
     assert!(!error.is_empty(), "the failure carries the message");
-    let dirs = agent.tool_context().additional_dirs.get();
+    let dirs = agent.tool_context().additional_dirs().get();
     assert_eq!(dirs, vec![target], "the join stands");
 }
 
@@ -9112,7 +9119,7 @@ async fn test_cd_keeps_additional_dirs() {
         .expect("the join lands");
     agent.set_working_dir(other).await.expect("the move lands");
     assert_eq!(
-        agent.tool_context().additional_dirs.get(),
+        agent.tool_context().additional_dirs().get(),
         vec![extra],
         "the set survives the move"
     );
@@ -9142,17 +9149,21 @@ fn test_child_context_sees_additional_dirs() {
         Arc::clone(&base),
     );
     let dir = std::env::temp_dir().join("shadow-child-sees");
-    let _ = base.additional_dirs.insert(dir.clone());
-    base.additional_context
+    let _ = base.additional_dirs().insert(dir.clone());
+    base.additional_context()
         .set("contract-232 extra layer".to_owned());
     let spec = crate::subagent::SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 0);
     assert!(
-        child.additional_dirs.get().iter().any(|held| held == &dir),
+        child
+            .additional_dirs()
+            .get()
+            .iter()
+            .any(|held| held == &dir),
         "the composed child context reads the live dir set"
     );
     assert!(
-        child.additional_context.get() == "contract-232 extra layer",
+        child.additional_context().get() == "contract-232 extra layer",
         "the composed child context reads the live context layer"
     );
 }
@@ -9174,10 +9185,10 @@ fn test_main_instruction_chain_stays_first_set_wins() {
     assert_eq!(context.project_context(), "FROZEN-MAIN-CHAIN");
     // The additive layer rides the SEPARATE slot.
     context
-        .additional_context
+        .additional_context()
         .set("ADDITIONAL-LAYER".to_owned());
     assert_eq!(context.project_context(), "FROZEN-MAIN-CHAIN");
-    assert_eq!(context.additional_context.get(), "ADDITIONAL-LAYER");
+    assert_eq!(context.additional_context().get(), "ADDITIONAL-LAYER");
 }
 
 #[test]
@@ -9232,7 +9243,7 @@ async fn test_cd_succeeds_when_cwd_changed_hook_fails() {
     let result = agent.set_working_dir(target.clone()).await;
     assert!(result.is_err(), "the hook failure rides the return value");
     assert_eq!(
-        agent.tool_context().cwd.get(),
+        agent.tool_context().cwd().get(),
         target,
         "the failed hook never rolls the move back"
     );
@@ -9259,7 +9270,7 @@ async fn test_cd_without_hooks_skips_cwd_changed_fire() {
         .set_working_dir(target.clone())
         .await
         .expect("moves without hooks");
-    assert_eq!(agent.tool_context().cwd.get(), target);
+    assert_eq!(agent.tool_context().cwd().get(), target);
 }
 
 #[test]
@@ -9482,7 +9493,7 @@ async fn test_file_changed_fires_per_changed_file() {
             m = marker.display()
         ))),
     );
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     let provider = Arc::new(super::ScriptedProvider::new(
         "hooked",
         vec![
@@ -9613,7 +9624,7 @@ async fn test_lsp_diagnostics_injected_after_edit() {
     let source = Arc::new(ScriptedLspSource::default());
     let context = Arc::new(
         ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
-            Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            Arc::clone(&source) as Arc<dyn crate::toolkit::LspDiagnosticsSource>
         ),
     );
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -9684,7 +9695,7 @@ async fn test_lsp_diagnostics_injected_midturn_before_next_request() {
     registry.register(Arc::new(ArmingTool(Arc::clone(&source))));
     let context = Arc::new(
         ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
-            Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            Arc::clone(&source) as Arc<dyn crate::toolkit::LspDiagnosticsSource>
         ),
     );
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -9744,7 +9755,7 @@ async fn test_lsp_diagnostics_injection_preserves_prefix() {
     let source = Arc::new(ScriptedLspSource::default());
     let context = Arc::new(
         ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
-            Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            Arc::clone(&source) as Arc<dyn crate::toolkit::LspDiagnosticsSource>
         ),
     );
     let mut loop_ = AgentLoop::new(provider, registry, context);
@@ -10225,7 +10236,7 @@ async fn test_manual_compact_restores_recent_files() {
     std::fs::write(&file_path, "restored body content").expect("writes");
     let (mut loop_, _generator) = loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
     let file_state = crate::compaction::FileState {
-        read: vec![crate::tools::file_url(&file_path)],
+        read: vec![crate::toolkit::file_url(&file_path)],
         modified: vec![],
     };
     loop_.inject("manual round").expect("injects");
@@ -11761,7 +11772,7 @@ async fn test_agent_without_session_dir_still_wires() {
     let (mut agent, _wired) =
         crate::subagent::wire_runtime_capabilities(provider, registry, &context);
     assert!(
-        agent.context.subagent.is_some(),
+        agent.context.subagent().is_some(),
         "the task runner is attached"
     );
     assert!(agent.compactor.is_some(), "the compactor is attached");
@@ -12357,32 +12368,32 @@ async fn test_turn_usage_event_emitted_with_diagnostics_record() {
 #[derive(Debug)]
 struct ParkedGate;
 
-impl crate::tools::ApprovalGate for ParkedGate {
+impl crate::toolkit::ApprovalGate for ParkedGate {
     fn approve<'a>(
         &'a self,
         _kind: &'a str,
         _tool: &'a str,
         _text: &'a str,
-    ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
+    ) -> futures::future::BoxFuture<'a, crate::toolkit::Approval> {
         Box::pin(std::future::pending())
     }
 }
 
 #[derive(Debug)]
-struct FixedGate(crate::tools::Approval);
+struct FixedGate(crate::toolkit::Approval);
 
-impl crate::tools::ApprovalGate for FixedGate {
+impl crate::toolkit::ApprovalGate for FixedGate {
     fn approve<'a>(
         &'a self,
         _kind: &'a str,
         _tool: &'a str,
         _text: &'a str,
-    ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
+    ) -> futures::future::BoxFuture<'a, crate::toolkit::Approval> {
         Box::pin(std::future::ready(self.0))
     }
 }
 
-fn ask_agent(approval: Option<Arc<dyn crate::tools::ApprovalGate>>) -> AgentLoop {
+fn ask_agent(approval: Option<Arc<dyn crate::toolkit::ApprovalGate>>) -> AgentLoop {
     let (cwd, _guard) = temp_cwd();
     let provider = Arc::new(super::ScriptedProvider::new(
         "deepseek-v4-flash",
@@ -12397,10 +12408,10 @@ fn ask_agent(approval: Option<Arc<dyn crate::tools::ApprovalGate>>) -> AgentLoop
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+    context.set_permission(Some(Arc::new(crate::toolkit::PolicyGate::new(
         shadow_execpolicy::PermissionModel::default(),
-    )));
-    context.approval = approval;
+    ))));
+    context.set_approval(approval);
     AgentLoop::new(provider, registry, Arc::new(context))
 }
 
@@ -12427,7 +12438,7 @@ async fn test_ask_park_outlives_the_exec_timeout() {
     // 失败" shape, compressed).
     let mut loop_ = ask_agent(Some(Arc::new(ParkedGate)));
     let context = Arc::get_mut(&mut loop_.context).expect("unique arc before the turn pins it");
-    context.timeout = Duration::from_millis(50);
+    context.set_timeout(Duration::from_millis(50));
     let mut run = Box::pin(loop_.run_turn());
     let raced = tokio::select! {
         result = &mut run => Some(result),
@@ -12472,10 +12483,10 @@ async fn test_allow_resumes_execution() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+    context.set_permission(Some(Arc::new(crate::toolkit::PolicyGate::new(
         shadow_execpolicy::PermissionModel::default(),
-    )));
-    context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Allow)));
+    ))));
+    context.set_approval(Some(Arc::new(FixedGate(crate::toolkit::Approval::Allow))));
     let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
     let events = loop_.run_turn().await.expect("turn succeeds");
     let ran = events.iter().any(|e| {
@@ -12497,7 +12508,7 @@ async fn test_allow_resumes_execution() {
 async fn test_deny_fails_with_permission_required() {
     // Deny fails the call with a permission error and emits the denied
     // event (contract 153).
-    let mut loop_ = ask_agent(Some(Arc::new(FixedGate(crate::tools::Approval::Deny))));
+    let mut loop_ = ask_agent(Some(Arc::new(FixedGate(crate::toolkit::Approval::Deny))));
     let events = loop_.run_turn().await.expect("turn completes");
     let denied = events.iter().any(|e| matches!(
         &e.kind,
@@ -12603,10 +12614,10 @@ async fn run_ask_backfill_case(
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+    context.set_permission(Some(Arc::new(crate::toolkit::PolicyGate::new(
         shadow_execpolicy::PermissionModel::default(),
-    )));
-    context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Allow)));
+    ))));
+    context.set_approval(Some(Arc::new(FixedGate(crate::toolkit::Approval::Allow))));
     let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
     let events = loop_.run_turn().await.expect("turn completes");
     let decision = events.iter().find_map(|e| match &e.kind {
@@ -12662,10 +12673,10 @@ async fn test_ask_backfill_real_deny_still_denied() {
     ));
     let registry = Arc::new(builtin_registry());
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+    context.set_permission(Some(Arc::new(crate::toolkit::PolicyGate::new(
         shadow_execpolicy::PermissionModel::default(),
-    )));
-    context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Deny)));
+    ))));
+    context.set_approval(Some(Arc::new(FixedGate(crate::toolkit::Approval::Deny))));
     let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
     let events = loop_.run_turn().await.expect("turn completes");
     // The in-tool refusal emits its own denied event at the decision
@@ -14195,7 +14206,7 @@ async fn test_host_event_surfaces_timed_out_hook() {
         .fire_host_event(
             shadow_hooks::HookEvent::SessionEnd,
             shadow_hooks::HookContext {
-                cwd: agent.tool_context().cwd.get(),
+                cwd: agent.tool_context().cwd().get(),
                 ..shadow_hooks::HookContext::default()
             },
         )
@@ -15586,7 +15597,7 @@ async fn test_live_forwarding_streams_child_records_mid_segment_without_duplicat
         .with_specs(vec![crate::subagent::SubagentSpec::new("worker")]),
     )));
     let mut wired_context = (*context).clone();
-    wired_context.subagent = Some(runner);
+    wired_context.set_subagent(Some(runner));
     let wired_context = Arc::new(wired_context);
     let mut agent = AgentLoop::new(
         Arc::clone(&(parent_provider as Arc<dyn Provider>)),
@@ -15697,7 +15708,7 @@ async fn test_child_records_delivered_exactly_once() {
         .with_specs(vec![crate::subagent::SubagentSpec::new("worker")]),
     )));
     let mut wired_context = (*context).clone();
-    wired_context.subagent = Some(runner);
+    wired_context.set_subagent(Some(runner));
     let wired_context = Arc::new(wired_context);
     let mut agent = AgentLoop::new(
         Arc::clone(&(parent_provider as Arc<dyn Provider>)),
@@ -15767,8 +15778,7 @@ async fn test_agent_hook_subagent_events_drained() {
     // Simulate an agent-form hook spawn: events land in the runner's
     // sink outside any tool phase.
     wired
-        .subagent
-        .as_ref()
+        .subagent()
         .expect("the wired runner is present")
         .run(
             None,
@@ -17927,7 +17937,7 @@ async fn test_compaction_clears_read_state() {
     let (cwd, _guard) = temp_cwd();
     let file = cwd.join("observed.txt");
     std::fs::write(&file, "model read this\n").expect("writes");
-    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
     tracker.record_read(&file, "model read this\n", None, None);
     let generator = Arc::new(ToggledGenerator::default());
     let compactor = Arc::new(crate::compaction::Compactor::new(

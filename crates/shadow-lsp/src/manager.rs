@@ -314,7 +314,7 @@ pub struct LspManager {
     max_open_documents: usize,
     /// The turn-boundary diagnostics buffer (contract 204): every
     /// diagnostics-enabled server's pushes land here; the main loop drains
-    /// it at turn boundaries through the [`shadow_core::tools::LspDiagnosticsSource`]
+    /// it at turn boundaries through the [`shadow_core::toolkit::LspDiagnosticsSource`]
     /// face. The `Arc` lets the per-client callbacks (which must be
     /// `'static`) share the one buffer.
     diagnostics_buffer: Arc<Mutex<DiagnosticsBuffer>>,
@@ -937,7 +937,7 @@ impl LspManager {
     }
 }
 
-impl shadow_core::tools::LspEditHook for LspManager {
+impl shadow_core::toolkit::LspEditHook for LspManager {
     fn file_edited<'a>(&'a self, path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async move {
             self.sync_edited_file(path).await;
@@ -945,8 +945,8 @@ impl shadow_core::tools::LspEditHook for LspManager {
     }
 }
 
-impl shadow_core::tools::LspDiagnosticsSource for LspManager {
-    fn drain_diagnostics_block(&self) -> Option<shadow_core::tools::LspDiagnosticsInjection> {
+impl shadow_core::toolkit::LspDiagnosticsSource for LspManager {
+    fn drain_diagnostics_block(&self) -> Option<shadow_core::toolkit::LspDiagnosticsInjection> {
         lock(&self.diagnostics_buffer).drain_block()
     }
 

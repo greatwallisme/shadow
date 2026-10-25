@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU64;
 use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
 use shadow_core::agent::ScriptedProvider;
-use shadow_core::tools::ToolContext;
+use shadow_core::toolkit::ToolContext;
 use shadow_provider::{Provider, ProviderChunk};
 use shadow_rollout::SessionStore;
 use shadow_server::auth::{AuthError, HandshakeToken, TokenAuth, TokenSource, token_from_query};
@@ -35,11 +35,11 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
     ServeState {
         auth,
         assets: WebAssets::embedded(),
-        questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        questions: Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),
-        approvals: Arc::new(shadow_core::tools::ParkApprovalGate::new()),
-        steer: shadow_core::tools::QueuedPrompts::default(),
+        approvals: Arc::new(shadow_core::toolkit::ParkApprovalGate::new()),
+        steer: shadow_core::toolkit::QueuedPrompts::default(),
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Full,
@@ -63,13 +63,13 @@ struct Fixture {
     runner: Arc<ServeRunner>,
     /// The question gate this fixture's ToolContext carries (contract 189);
     /// `None` for fixtures built without one (the legacy constructors).
-    questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
     /// The approval gate (contract 231): `Some` when the fixture's context
     /// installs it, so the `approval` frame and the park meet on one gate.
-    approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+    approvals: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
     /// The steer queue handle (contract 231): the SAME queue the spawned
     /// state carries, so a test observes an in-turn submission landing.
-    steer: Option<shadow_core::tools::QueuedPrompts>,
+    steer: Option<shadow_core::toolkit::QueuedPrompts>,
     /// The shutdown marker the spawned state carries (contract 231): the
     /// shutdown scenarios raise it exactly like the CLI stop arm does.
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -104,7 +104,7 @@ impl Fixture {
         turns: Vec<Vec<ProviderChunk>>,
         audit_enabled: bool,
         accepts_images: bool,
-        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+        questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
     ) -> Self {
         Self::build(
             turns,
@@ -122,9 +122,9 @@ impl Fixture {
     /// so a test resolves / observes the SAME faces the frames hit.
     fn with_control_faces(
         turns: Vec<Vec<ProviderChunk>>,
-        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
-        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
-        steer: Option<shadow_core::tools::QueuedPrompts>,
+        questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
+        steer: Option<shadow_core::toolkit::QueuedPrompts>,
     ) -> Self {
         Self::build(turns, false, false, questions, approvals, steer, None)
     }
@@ -145,9 +145,9 @@ impl Fixture {
         turns: Vec<Vec<ProviderChunk>>,
         audit_enabled: bool,
         accepts_images: bool,
-        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
-        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
-        steer: Option<shadow_core::tools::QueuedPrompts>,
+        questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
+        steer: Option<shadow_core::toolkit::QueuedPrompts>,
         delay: Option<std::time::Duration>,
     ) -> Self {
         let scripted = ScriptedProvider::new("serve-fixture", turns);
@@ -167,15 +167,15 @@ impl Fixture {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).expect("work dir creates");
         let mut context = ToolContext::new(work, spill.path().to_path_buf());
-        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+        context.set_permission(Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::default(),
-        )));
+        ))));
         context = context.with_accepts_images(accepts_images);
         // Contract 189: fixtures may carry the question gate (the ask
         // scenarios); every other fixture keeps the headless default.
         if let Some(gate) = &questions {
             context = context
-                .with_question(Arc::clone(gate) as Arc<dyn shadow_core::tools::QuestionGate>);
+                .with_question(Arc::clone(gate) as Arc<dyn shadow_core::toolkit::QuestionGate>);
         }
         // Contract 231: fixtures may carry the approval gate — the SAME Arc
         // rides out on the Fixture, so the test and the tools meet on one
@@ -184,12 +184,12 @@ impl Fixture {
         // scenarios pin is the frame-to-queue push).
         if let Some(gate) = &approvals {
             context = context
-                .with_approval(Arc::clone(gate) as Arc<dyn shadow_core::tools::ApprovalGate>);
+                .with_approval(Arc::clone(gate) as Arc<dyn shadow_core::toolkit::ApprovalGate>);
         }
         let context = Arc::new(context);
         let harness = shadow_sdk::AgentHarness::new(
             provider,
-            Arc::new(shadow_core::tooling::builtin_registry()),
+            Arc::new(shadow_core::builtin::builtin_registry()),
             &context,
         );
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -231,8 +231,8 @@ impl Fixture {
 
     /// An asking fixture (contract 189): turn 1 parks on AskUserQuestion,
     /// turn 2 answers with final text; the returned gate is the session's.
-    fn asking() -> (Arc<Self>, Arc<shadow_core::tools::ParkQuestionGate>) {
-        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+    fn asking() -> (Arc<Self>, Arc<shadow_core::toolkit::ParkQuestionGate>) {
+        let gate = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         )));
         let turns = vec![
@@ -269,8 +269,8 @@ impl Fixture {
     /// The ask fixture over a vision session (contract 181 x 189): an
     /// image submission runs the asking turn, so the image path's forward
     /// loop must deliver the answer frame like the text path.
-    fn asking_vision() -> (Arc<Self>, Arc<shadow_core::tools::ParkQuestionGate>) {
-        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+    fn asking_vision() -> (Arc<Self>, Arc<shadow_core::toolkit::ParkQuestionGate>) {
+        let gate = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         )));
         let turns = vec![
@@ -317,10 +317,10 @@ impl Fixture {
     /// work dir the bash tool runs in.
     fn asking_approval() -> (
         Arc<Self>,
-        Arc<shadow_core::tools::ParkApprovalGate>,
+        Arc<shadow_core::toolkit::ParkApprovalGate>,
         std::path::PathBuf,
     ) {
-        let gate = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+        let gate = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
         let turns = vec![
             vec![ProviderChunk::ToolCall {
                 call_id: "call-bash".to_owned(),
@@ -402,14 +402,14 @@ impl Fixture {
         let approvals = self
             .approvals
             .clone()
-            .unwrap_or_else(|| Arc::new(shadow_core::tools::ParkApprovalGate::new()));
+            .unwrap_or_else(|| Arc::new(shadow_core::toolkit::ParkApprovalGate::new()));
         let steer = self.steer.clone().unwrap_or_default();
         let state = ServeState {
             auth: configured(token),
             assets: WebAssets::embedded(),
             questions: match &self.questions {
                 Some(gate) => Arc::clone(gate),
-                None => Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+                None => Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
                     |_payload, _call_id| {},
                 ))),
             },
@@ -1536,7 +1536,7 @@ async fn test_serve_concurrent_request_busy_frame() {
     ));
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -1618,7 +1618,7 @@ async fn test_serve_try_submit_serializes() {
     );
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -1736,7 +1736,7 @@ async fn test_serve_frames_stream_during_turn() {
     );
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -1856,7 +1856,7 @@ async fn test_serve_failed_turn_classified_error_stream() {
     ));
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -2765,7 +2765,7 @@ async fn test_serve_assembles_with_minimal_profile() {
     ));
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -2805,7 +2805,7 @@ async fn test_minimal_webui_shows_marker() {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("webui-profile", Vec::new()));
     let harness = shadow_sdk::AgentHarness::new(
         provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
+        Arc::new(shadow_core::builtin::builtin_registry()),
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
@@ -2821,11 +2821,11 @@ async fn test_minimal_webui_shows_marker() {
     let state = ServeState {
         auth: configured("t"),
         assets: WebAssets::embedded(),
-        questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        questions: Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),
-        approvals: Arc::new(shadow_core::tools::ParkApprovalGate::new()),
-        steer: shadow_core::tools::QueuedPrompts::default(),
+        approvals: Arc::new(shadow_core::toolkit::ParkApprovalGate::new()),
+        steer: shadow_core::toolkit::QueuedPrompts::default(),
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Minimal,
@@ -2872,7 +2872,7 @@ async fn test_minimal_webui_shows_marker() {
     let full_state = state_with(configured("t"), {
         let harness = shadow_sdk::AgentHarness::new(
             Arc::new(ScriptedProvider::new("webui-full", Vec::new())) as Arc<dyn Provider>,
-            Arc::new(shadow_core::tooling::builtin_registry()),
+            Arc::new(shadow_core::builtin::builtin_registry()),
             &context,
         );
         let serve_harness = ServeHarness::new(
@@ -2938,7 +2938,7 @@ async fn wait_until_idle(runner: &ServeRunner, budget: std::time::Duration) -> b
 
 /// Bounded wait until the steer queue holds `count` lines.
 async fn wait_for_steer(
-    queue: &shadow_core::tools::QueuedPrompts,
+    queue: &shadow_core::toolkit::QueuedPrompts,
     count: usize,
     budget: std::time::Duration,
 ) -> bool {
@@ -3402,7 +3402,7 @@ async fn test_serve_post_completion_input_runs_as_turn() {
             chunks
         })
         .collect();
-    let steer = shadow_core::tools::QueuedPrompts::default();
+    let steer = shadow_core::toolkit::QueuedPrompts::default();
     let fixture = Arc::new(Fixture::with_control_faces(
         turns,
         None,
@@ -3446,8 +3446,8 @@ async fn test_serve_turn_death_releases_ghost_parks() {
     // CLOSED sender, so the queue prunes it instead of advertising it. This
     // pins both halves — the ghost is never advertised, and the tail release
     // stays a harmless no-op.
-    use shadow_core::tools::ApprovalGate as _;
-    let gate = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+    use shadow_core::toolkit::ApprovalGate as _;
+    let gate = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
     let turns = vec![vec![ProviderChunk::Text {
         text: "plain".to_owned(),
     }]];
@@ -3496,7 +3496,7 @@ async fn test_serve_in_turn_text_injects_mid_turn() {
     // Contract 231 steer: an in-turn text submission lands in the steer
     // queue the context's source drains at the next provider-request
     // boundary — the frame-to-queue wiring this face owns.
-    let steer = shadow_core::tools::QueuedPrompts::default();
+    let steer = shadow_core::toolkit::QueuedPrompts::default();
     let turns = vec![
         vec![ProviderChunk::ToolCall {
             call_id: "call-q".to_owned(),
@@ -3516,7 +3516,7 @@ async fn test_serve_in_turn_text_injects_mid_turn() {
             text: "done".to_owned(),
         }],
     ];
-    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+    let gate = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
         |_payload, _call_id| {},
     )));
     let fixture = Arc::new(Fixture::with_control_faces(
@@ -3549,7 +3549,7 @@ async fn test_serve_steer_cap_full_rejects() {
     // through 32 REAL ws pushes (2026-10-03 F-16: the park holds the turn
     // so no provider boundary drains them), and the busy frame carries the
     // session seq (the crate's hard rule for every WS error frame).
-    let steer = shadow_core::tools::QueuedPrompts::default();
+    let steer = shadow_core::toolkit::QueuedPrompts::default();
     let turns = vec![
         vec![ProviderChunk::ToolCall {
             call_id: "call-q".to_owned(),
@@ -3569,7 +3569,7 @@ async fn test_serve_steer_cap_full_rejects() {
             text: "done".to_owned(),
         }],
     ];
-    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+    let gate = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
         |_payload, _call_id| {},
     )));
     let fixture = Arc::new(Fixture::with_control_faces(
@@ -3586,7 +3586,7 @@ async fn test_serve_steer_cap_full_rejects() {
     })
     .await;
     let last_seq = ask["seq"].as_u64().expect("frames carry the session seq");
-    for n in 0..shadow_core::tools::QueuedPrompts::CAP {
+    for n in 0..shadow_core::toolkit::QueuedPrompts::CAP {
         send_input(&mut ws, &format!("filler {n}")).await;
     }
     assert!(
@@ -3595,7 +3595,7 @@ async fn test_serve_steer_cap_full_rejects() {
                 .steer
                 .as_ref()
                 .expect("the fixture carries the steer handle"),
-            shadow_core::tools::QueuedPrompts::CAP,
+            shadow_core::toolkit::QueuedPrompts::CAP,
             std::time::Duration::from_secs(5),
         )
         .await,
@@ -3616,7 +3616,7 @@ async fn test_serve_steer_cap_full_rejects() {
     );
     assert_eq!(
         steer.preview().map(|(len, _)| len),
-        Some(shadow_core::tools::QueuedPrompts::CAP),
+        Some(shadow_core::toolkit::QueuedPrompts::CAP),
         "the refused line never entered the queue"
     );
 }

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::{PermissionGate, ToolContext};
+use shadow_core::builtin::builtin_registry;
+use shadow_core::toolkit::{PermissionGate, ToolContext};
 use shadow_execpolicy::{Decision, PermissionKind};
 use shadow_mcp::{McpWiringServer, wire_mcp_servers};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -263,16 +263,16 @@ fn test_mcp_name_collision_surfaces_warning() {
 #[derive(Debug)]
 struct IncumbentTool;
 
-impl shadow_core::tools::Tool for IncumbentTool {
-    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
-        static DEFINITION: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+impl shadow_core::toolkit::Tool for IncumbentTool {
+    fn definition(&self) -> &shadow_core::toolkit::ToolDefinition {
+        static DEFINITION: std::sync::OnceLock<shadow_core::toolkit::ToolDefinition> =
             std::sync::OnceLock::new();
-        DEFINITION.get_or_init(|| shadow_core::tools::ToolDefinition {
+        DEFINITION.get_or_init(|| shadow_core::toolkit::ToolDefinition {
             name: "echo_tool".to_owned(),
             description: "incumbent".to_owned(),
             input_schema: json!({ "type": "object" }),
             is_concurrency_safe: false,
-            interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: shadow_core::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -287,9 +287,9 @@ impl shadow_core::tools::Tool for IncumbentTool {
         _args: serde_json::Value,
     ) -> futures::future::BoxFuture<
         'a,
-        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+        Result<shadow_core::toolkit::ToolOutput, shadow_core::toolkit::ToolError>,
     > {
-        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("incumbent".to_owned())) })
+        Box::pin(async { Ok(shadow_core::toolkit::ToolOutput::ok("incumbent".to_owned())) })
     }
 }
 
@@ -516,7 +516,7 @@ fn test_mcp_tool_call_permission_gated() {
             assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
             let tool = registry.get("echo_tool").expect("registered");
             let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-            context.permission = Some(Arc::new(FixedGate(Decision::Deny)));
+            context.set_permission(Some(Arc::new(FixedGate(Decision::Deny))));
             let error = tool
                 .run(&context, json!({ "message": "x" }))
                 .await
@@ -524,7 +524,7 @@ fn test_mcp_tool_call_permission_gated() {
             assert!(
                 matches!(
                     error,
-                    shadow_core::tools::ToolError::PermissionRequired { .. }
+                    shadow_core::toolkit::ToolError::PermissionRequired { .. }
                 ),
                 "the call fails through the permission pipeline, not execution: {error:?}"
             );
@@ -698,16 +698,16 @@ fn test_mcp_wire_with_reports_skips_and_tools() {
 #[derive(Debug)]
 struct StaticProbe;
 
-impl shadow_core::tools::Tool for StaticProbe {
-    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
-        static DEF: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+impl shadow_core::toolkit::Tool for StaticProbe {
+    fn definition(&self) -> &shadow_core::toolkit::ToolDefinition {
+        static DEF: std::sync::OnceLock<shadow_core::toolkit::ToolDefinition> =
             std::sync::OnceLock::new();
-        DEF.get_or_init(|| shadow_core::tools::ToolDefinition {
+        DEF.get_or_init(|| shadow_core::toolkit::ToolDefinition {
             name: "echo_tool".to_owned(),
             description: "occupies the name".to_owned(),
             input_schema: json!({}),
             is_concurrency_safe: true,
-            interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+            interrupt_behavior: shadow_core::toolkit::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
@@ -721,9 +721,9 @@ impl shadow_core::tools::Tool for StaticProbe {
         _args: serde_json::Value,
     ) -> futures::future::BoxFuture<
         'a,
-        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+        Result<shadow_core::toolkit::ToolOutput, shadow_core::toolkit::ToolError>,
     > {
-        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("probe")) })
+        Box::pin(async { Ok(shadow_core::toolkit::ToolOutput::ok("probe")) })
     }
 }
 
@@ -1467,14 +1467,14 @@ fn test_reserved_tool_reports_unreachable_before_landing() {
         true,
     );
     let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    let result = futures::executor::block_on(shadow_core::tools::Tool::run(
+    let result = futures::executor::block_on(shadow_core::toolkit::Tool::run(
         &tool,
         &context,
         serde_json::json!({"message": "x"}),
     ));
     let err = result.expect_err("a reserved slot cannot serve a call");
     let message = match err {
-        shadow_core::tools::ToolError::Execution { message, .. } => message,
+        shadow_core::toolkit::ToolError::Execution { message, .. } => message,
         other => panic!("unexpected error: {other:?}"),
     };
     assert!(message.contains("ghost"), "the server is named: {message}");
@@ -1876,18 +1876,18 @@ fn test_paged_prompts_register() {
 /// pinned to `echo_tool`).
 #[derive(Debug)]
 struct ResourceToolIncumbent {
-    definition: shadow_core::tools::ToolDefinition,
+    definition: shadow_core::toolkit::ToolDefinition,
 }
 
 impl ResourceToolIncumbent {
     fn named_list() -> Self {
         Self {
-            definition: shadow_core::tools::ToolDefinition {
+            definition: shadow_core::toolkit::ToolDefinition {
                 name: "ListMcpResourcesTool".to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
-                interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: shadow_core::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -1898,20 +1898,20 @@ impl ResourceToolIncumbent {
     }
 }
 
-impl shadow_core::tools::Tool for ResourceToolIncumbent {
-    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
+impl shadow_core::toolkit::Tool for ResourceToolIncumbent {
+    fn definition(&self) -> &shadow_core::toolkit::ToolDefinition {
         &self.definition
     }
 
     fn run<'a>(
         &'a self,
-        _ctx: &'a shadow_core::tools::ToolContext,
+        _ctx: &'a shadow_core::toolkit::ToolContext,
         _args: serde_json::Value,
     ) -> futures::future::BoxFuture<
         'a,
-        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+        Result<shadow_core::toolkit::ToolOutput, shadow_core::toolkit::ToolError>,
     > {
-        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("incumbent")) })
+        Box::pin(async { Ok(shadow_core::toolkit::ToolOutput::ok("incumbent")) })
     }
 }
 
@@ -1939,9 +1939,9 @@ fn test_resource_tool_name_collision_warns() {
             let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
             let incumbent = Arc::new(ResourceToolIncumbent::named_list());
             match registry
-                .register_extension_replacing(incumbent, shadow_core::tools::ExtensionTier::Mcp)
+                .register_extension_replacing(incumbent, shadow_core::toolkit::ExtensionTier::Mcp)
             {
-                shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+                shadow_core::toolkit::ExtensionRegisterOutcome::Registered => {}
                 other => panic!("the test incumbent lands over the fresh table: {other:?}"),
             }
             let (_reports, warnings, _face) = shadow_mcp::register_wired_with_capabilities(

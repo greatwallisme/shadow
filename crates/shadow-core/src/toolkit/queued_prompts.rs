@@ -1,6 +1,6 @@
 //! The host-side queued-prompt FIFO (contracts 223/224).
 //!
-//! Owned here — next to the [`crate::tools`] injection-source slot it feeds —
+//! Owned here — next to the [`crate::toolkit`] injection-source slot it feeds —
 //! so every steering host (interactive TUI today, serve/rpc later) shares the
 //! ONE queue type instead of re-deriving a second data source.
 
@@ -174,7 +174,7 @@ impl QueuedPrompts {
 #[cfg(test)]
 mod tests {
     use super::{QueuedOrigin, QueuedPrompts};
-    use crate::tools::QueuedPrompt;
+    use crate::toolkit::QueuedPrompt;
 
     #[test]
     fn test_queued_prompts_fifo_cap_restore() {

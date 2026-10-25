@@ -16,7 +16,7 @@ use super::{
 };
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
-use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
+use crate::toolkit::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 
 /// A provider whose per-call responses are programmed as chunk vectors —
 /// text endings make quiet turns, tool calls make working turns.
@@ -227,7 +227,7 @@ fn settings(every_n: u64) -> MemorySettings {
 fn assembled_agent(
     provider: Arc<dyn Provider>,
 ) -> (AgentLoop, Arc<ToolRegistry>, Arc<ToolContext>) {
-    let registry = Arc::new(crate::tooling::builtin_registry());
+    let registry = Arc::new(crate::builtin::builtin_registry());
     let spill = temp_base("spill");
     let context = Arc::new(ToolContext::new(spill.clone(), spill));
     let agent = AgentLoop::new(provider, Arc::clone(&registry), Arc::clone(&context));
@@ -1096,13 +1096,13 @@ struct RecordingSandbox {
     checked: std::sync::Mutex<Vec<String>>,
 }
 
-impl crate::tools::SandboxGate for RecordingSandbox {
+impl crate::toolkit::SandboxGate for RecordingSandbox {
     fn exec(
         &self,
         _command: &str,
         _cwd: &Path,
         _timeout: std::time::Duration,
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         Box::pin(async {
             Err("never invoked: bash is excluded from the extraction registry".to_owned())
         })
@@ -1115,7 +1115,7 @@ impl crate::tools::SandboxGate for RecordingSandbox {
         timeout: std::time::Duration,
         _extra_writable: &[std::path::PathBuf],
         _extra_readonly: &[std::path::PathBuf],
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         self.exec(command, cwd, timeout)
     }
 
@@ -1141,7 +1141,7 @@ async fn test_extraction_child_inherits_parent_sandbox_with_store_exempt() {
         .parent()
         .map_or_else(|| store_dir.clone(), Path::to_path_buf);
     let wrapper = super::StoreExemptSandbox {
-        inner: Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>,
+        inner: Arc::clone(&sandbox) as Arc<dyn crate::toolkit::SandboxGate>,
         store_dir: store_dir.clone(),
         transcript_dir,
     };
@@ -1174,13 +1174,13 @@ struct MountRecordingGate {
     mounts: std::sync::Mutex<Vec<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>>,
 }
 
-impl crate::tools::SandboxGate for MountRecordingGate {
+impl crate::toolkit::SandboxGate for MountRecordingGate {
     fn exec(
         &self,
         _command: &str,
         _cwd: &Path,
         _timeout: std::time::Duration,
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         Box::pin(async { Err("exec must route through exec_with_mounts".to_owned()) })
     }
 
@@ -1191,12 +1191,12 @@ impl crate::tools::SandboxGate for MountRecordingGate {
         _timeout: std::time::Duration,
         extra_writable: &[std::path::PathBuf],
         extra_readonly: &[std::path::PathBuf],
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         if let Ok(mut log) = self.mounts.lock() {
             log.push((extra_writable.to_vec(), extra_readonly.to_vec()));
         }
         Box::pin(async {
-            Ok(crate::tools::SandboxedOutput {
+            Ok(crate::toolkit::SandboxedOutput {
                 output: String::new(),
                 success: true,
             })
@@ -1222,7 +1222,7 @@ async fn test_store_exempt_sandbox_exec_declares_store_and_transcript_mounts() {
         .map_or_else(|| store_dir.clone(), Path::to_path_buf);
     let inner = Arc::new(MountRecordingGate::default());
     let wrapper = super::StoreExemptSandbox {
-        inner: Arc::clone(&inner) as Arc<dyn crate::tools::SandboxGate>,
+        inner: Arc::clone(&inner) as Arc<dyn crate::toolkit::SandboxGate>,
         store_dir: store_dir.clone(),
         transcript_dir: transcript_dir.clone(),
     };
@@ -1275,13 +1275,13 @@ async fn test_store_exempt_sandbox_exec_declares_store_and_transcript_mounts() {
 #[derive(Debug, Default)]
 struct LocalExecGate;
 
-impl crate::tools::SandboxGate for LocalExecGate {
+impl crate::toolkit::SandboxGate for LocalExecGate {
     fn exec(
         &self,
         command: &str,
         cwd: &Path,
         timeout: std::time::Duration,
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         self.exec_with_mounts(command, cwd, timeout, &[], &[])
     }
 
@@ -1292,7 +1292,7 @@ impl crate::tools::SandboxGate for LocalExecGate {
         _timeout: std::time::Duration,
         extra_writable: &[std::path::PathBuf],
         extra_readonly: &[std::path::PathBuf],
-    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+    ) -> futures::future::BoxFuture<'_, Result<crate::toolkit::SandboxedOutput, String>> {
         // The 032 absolute rule applies exactly as in the production
         // adapter: a relative mount is refused before anything runs.
         for path in extra_writable.iter().chain(extra_readonly) {
@@ -1308,7 +1308,7 @@ impl crate::tools::SandboxGate for LocalExecGate {
             .output();
         Box::pin(async move {
             let out = spawned.map_err(|e| e.to_string())?;
-            Ok(crate::tools::SandboxedOutput {
+            Ok(crate::toolkit::SandboxedOutput {
                 output: format!(
                     "{}{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -1777,20 +1777,20 @@ async fn test_memory_child_denies_out_of_set_tools_at_run() {
 /// production table does not carry).
 #[derive(Debug)]
 struct ExtensionProvenanceStub {
-    def: crate::tools::ToolDefinition,
+    def: crate::toolkit::ToolDefinition,
 }
 
-impl crate::tools::Tool for ExtensionProvenanceStub {
-    fn definition(&self) -> &crate::tools::ToolDefinition {
+impl crate::toolkit::Tool for ExtensionProvenanceStub {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
         &self.def
     }
     fn run<'a>(
         &'a self,
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
-    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
     {
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("stub")) })
+        Box::pin(async move { Ok(crate::toolkit::ToolOutput::ok("stub")) })
     }
 }
 
@@ -1803,12 +1803,12 @@ fn test_memory_child_registry_carries_extension_provenance() {
     let parent = ToolRegistry::new();
     parent.register_extension(
         Arc::new(ExtensionProvenanceStub {
-            def: crate::tools::ToolDefinition {
+            def: crate::toolkit::ToolDefinition {
                 name: "mcp_extra".to_owned(),
                 description: "extension surface".to_owned(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: true,
-                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                interrupt_behavior: crate::toolkit::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
@@ -1816,12 +1816,12 @@ fn test_memory_child_registry_carries_extension_provenance() {
                 main_agent_only: false,
             },
         }),
-        crate::tools::ExtensionTier::Mcp,
+        crate::toolkit::ExtensionTier::Mcp,
     );
     let child = super::restricted_child_registry(&parent);
     assert_eq!(
         child.extension_tier("mcp_extra"),
-        Some(crate::tools::ExtensionTier::Mcp),
+        Some(crate::toolkit::ExtensionTier::Mcp),
         "the child copy carries the extension tier, not a built-in slot"
     );
 }
@@ -2436,7 +2436,7 @@ fn test_recall_selector_context_inherits_parent_sandbox() {
         spill_dir: std::env::temp_dir(),
         timeout: std::time::Duration::from_secs(3),
         boundary: ChildBoundary::default(),
-        sandbox: Some(Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>),
+        sandbox: Some(Arc::clone(&sandbox) as Arc<dyn crate::toolkit::SandboxGate>),
         store_dir: store.dir().to_path_buf(),
         accepts_images: false,
         instructions_context: String::new(),
@@ -2479,7 +2479,7 @@ fn test_recall_selector_context_inherits_parent_sandbox() {
         .find("async fn run_recall_selector")
         .expect("the selector function exists")..];
     assert!(
-        selector_segment.contains("context.sandbox = sandbox;")
+        selector_segment.contains("context.set_sandbox(sandbox);")
             && selector_segment.contains("child_sandbox_for(&facts)"),
         "the selector assigns the facts-derived wrapper to the child context \
          sandbox slot"
@@ -2636,7 +2636,7 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         "user-role",
     )]));
     let (agent, registry, context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
-    let session_cwd = context.cwd.get();
+    let session_cwd = context.cwd().get();
     assert!(
         session_cwd != std::env::current_dir().expect("process cwd"),
         "fixture requires a session cwd distinct from the process cwd"
@@ -2687,7 +2687,7 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/memory/mod.rs"))
         .expect("module source readable");
     assert!(
-        source.contains("context.timeout = timeout;"),
+        source.contains("context.set_timeout(timeout);"),
         "the selector's per-call timeout is the per-call parameter"
     );
     // The 2026-09-26 fix round moved the child assembly onto the shared
