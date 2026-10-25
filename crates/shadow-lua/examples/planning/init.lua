@@ -375,24 +375,51 @@ end)
 -- 与 user_prompt_submit 同一注入路径，但由操作员显式触发（command 的返回值
 -- 是回合 prompt 的 Expansion）。视图抑制在这里**不生效**——操作员显式要求看
 -- 计划，就给他看，与 CC 手动 `cat task_plan.md` 的语义一致。
+--
+-- 参数语义（2026-10-25 现场缺陷修正）：`/plan` 的返回值整个成为该回合的 user
+-- message，因此参数**绝不能丢弃**。旧实现把 `args.args` 读进 `_args` 后便不再
+-- 使用：操作员打 `/plan <真实诉求>` 时，模型只收到计划视图，诉求从未进入回合
+-- （会话里连续两回合的 user_prompt 就是计划载荷本身），于是只能回"没有新指令"。
+-- 现在的形状：
+--   无参数 → 纯计划视图（操作员只是想看计划）；
+--   有参数 → 诉求正文在前（那才是操作员要说的话），计划视图作后附上下文，
+--            中间一条显式分隔说明，避免模型把计划视图当成诉求本身。
 shadow.register_command("plan", function(args)
   local ok, result = pcall(function()
-    local _args = args and args.args or ""
+    local request = args and args.args or ""
+    if type(request) ~= "string" then
+      request = ""
+    end
+    request = request:gsub("^%s+", ""):gsub("%s+$", "")
     local dir, scope, how, view, text = load_plan(nil)
-    if not dir then
-      return string.format(
+    local plan_section
+    if dir then
+      plan_section = compose_injection(dir, scope, how, view, text, PROMPT_HEAD_LINES)
+        .. string.format(
+          "\n\n[%s] Plan directory: %s. Re-read this before major decisions.",
+          LABEL,
+          dir
+        )
+    else
+      plan_section = string.format(
         "[%s] No active plan found. Create .planning/<YYYY-MM-DD-slug>/task_plan.md "
           .. "(or a project-root task_plan.md) and use the plan_update tool to keep "
           .. "its phases current.",
         LABEL
       )
     end
-    local body = compose_injection(dir, scope, how, view, text, PROMPT_HEAD_LINES)
-    return body .. string.format(
-      "\n\n[%s] Plan directory: %s. Re-read this before major decisions.",
-      LABEL,
-      dir
-    )
+    if request == "" then
+      return plan_section
+    end
+    return request
+      .. string.format(
+        "\n\n---\n[%s] The block below is CONTEXT attached to the request above, "
+          .. "not the request itself. Plan directory: %s.",
+        LABEL,
+        dir or "(none)"
+      )
+      .. "\n\n"
+      .. plan_section
   end)
   if not ok then
     return string.format("[%s] plan read failed; nothing loaded.", LABEL)

@@ -2898,6 +2898,68 @@ fn test_planning_plan_command_expands_without_suppression() {
 }
 
 #[test]
+fn test_planning_plan_command_puts_arguments_before_the_plan() {
+    // 2026-10-25 field defect: `/plan <request>` returned ONLY the plan view,
+    // so the operator's request never reached the model (the session log's
+    // user_prompt rows were the plan payload verbatim). The arguments must
+    // lead the expansion — they are the request, the plan is context.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = load
+        .commands
+        .iter()
+        .find(|c| c.name == "plan")
+        .expect("the /plan command registered");
+    let payload = json!({ "args": "  美化工具结果渲染  " });
+    let lua_args = binding.sandbox.json_to_lua(&payload).expect("args convert");
+    let value = binding
+        .sandbox
+        .call(&binding.function, lua_args)
+        .expect("command runs");
+    let text = binding
+        .sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let request_at = text
+        .find("美化工具结果渲染")
+        .expect("the operator's request survives the command");
+    let plan_at = text
+        .find("ACTIVE PLAN")
+        .expect("the plan view still rides along");
+    assert!(
+        request_at < plan_at,
+        "the request leads and the plan follows: {text}"
+    );
+    assert!(
+        !text.starts_with(' ') && !text.starts_with('\n'),
+        "the request is trimmed: {text:?}"
+    );
+    assert!(
+        text.contains("CONTEXT attached to the request above"),
+        "the plan is labelled as context, not the request: {text}"
+    );
+    // A bare `/plan` keeps the pre-existing pure-view face.
+    let bare = json!({ "args": "" });
+    let lua_args = binding.sandbox.json_to_lua(&bare).expect("args convert");
+    let value = binding
+        .sandbox
+        .call(&binding.function, lua_args)
+        .expect("command runs");
+    let bare_text = binding
+        .sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(
+        bare_text.starts_with("[planning-with-files] ACTIVE PLAN"),
+        "a bare /plan still opens with the plan view: {bare_text}"
+    );
+}
+
+#[test]
 fn test_planning_plan_command_without_plan_explains() {
     let (load, project, _guard) = planning_load();
     let binding = load

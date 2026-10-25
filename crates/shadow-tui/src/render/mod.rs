@@ -3378,6 +3378,14 @@ fn tool_card_rows(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) ->
 /// face). A trailing structured notice — the only rows past the diff
 /// window, and the ladder's closer on the no-window faces — always dims,
 /// like every other notice row on the card.
+///
+/// The gutter marks the BLOCK, not each line (2026-10-25 operator-reported
+/// field finding): repeating `⎿` on every row of a multi-line result turned
+/// the ladder into a column of `|_` glyphs that also obscured the content's
+/// own lead-in. Only the first non-diff row carries it; every later row
+/// takes a hanging indent of the same display width, so consecutive rows
+/// still read as one block while the body starts clean. An empty gutter
+/// (the expanded diff face) indents nothing, keeping that face unchanged.
 fn tier_card_rows(
     result: &ToolResultView,
     gutter: &str,
@@ -3387,15 +3395,28 @@ fn tier_card_rows(
     let tier = result.tier_rows();
     let notice_tail = result.notice.is_some();
     let total = tier.len();
+    // Hanging indent for the rows after the ladder's first non-diff row:
+    // exactly the gutter's display width, so the bodies align under the
+    // gutter-marked line on CJK and wide-glyph terminals alike. The trailing
+    // structured notice is not ladder content — it keeps its own `⎿` marker
+    // (each notice on a card reads as its own row).
+    let hanging = " ".repeat(
+        gutter
+            .chars()
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum(),
+    );
+    let mut ladder_rows = 0usize;
     tier.into_iter()
         .enumerate()
         .map(|(index, row)| {
+            let notice_row = notice_tail && index + 1 == total;
             let class = if let Some(kind) = diff
                 .and_then(|lines| lines.get(index))
                 .map(|line| line.kind)
             {
                 CardRowClass::Diff(kind)
-            } else if diff.is_some() || (notice_tail && index + 1 == total) {
+            } else if diff.is_some() || notice_row {
                 CardRowClass::Dim
             } else {
                 non_diff_class
@@ -3403,7 +3424,15 @@ fn tier_card_rows(
             let text = if let CardRowClass::Diff(kind) = class {
                 diff_row_text(kind, &row)
             } else {
-                format!("{gutter}{row}")
+                let prefix = if notice_row || ladder_rows == 0 {
+                    gutter
+                } else {
+                    &hanging
+                };
+                if !notice_row {
+                    ladder_rows += 1;
+                }
+                format!("{prefix}{row}")
             };
             CardRow { text, class }
         })
@@ -8441,6 +8470,83 @@ impl Renderer {
 #[cfg(test)]
 mod tier_underflow_regression {
     use super::ToolResultView;
+
+    /// 2026-10-25 operator-reported field finding: a multi-line result used to
+    /// repeat the `⎿` gutter on EVERY row, so a 5..=32-line tier read as a
+    /// column of `|_` glyphs that also buried the content's own lead-in. The
+    /// gutter now marks the first ladder row only and every later row takes a
+    /// hanging indent of exactly the gutter's display width.
+    #[test]
+    fn tier_card_rows_marks_only_the_first_row_with_the_gutter() {
+        let text = "alpha\nbeta\ngamma";
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(text.to_owned()),
+            None,
+            None,
+        );
+        let rows = super::tier_card_rows(&view, "  \u{23bf} ", super::CardRowClass::Result);
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["  \u{23bf} alpha", "    beta", "    gamma"],
+            "the marker opens the block; continuations hang under it"
+        );
+        assert!(
+            texts[1..].iter().all(|row| !row.contains('\u{23bf}')),
+            "no repeated gutter on continuation rows: {texts:?}"
+        );
+        // The hanging indent is the gutter's DISPLAY width (the glyph is one
+        // cell, the string is three UTF-8 bytes), so bodies align under the
+        // marked row on CJK and wide-glyph terminals alike.
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(texts[1])
+                - unicode_width::UnicodeWidthStr::width("beta"),
+            unicode_width::UnicodeWidthStr::width("  \u{23bf} ")
+        );
+    }
+
+    /// A structured notice closes the ladder as its OWN row: it keeps the
+    /// `⎿` marker (every notice on a card reads as its own marked row) and
+    /// must not consume the ladder's first-row slot.
+    #[test]
+    fn tier_card_rows_notice_row_keeps_its_own_marker() {
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("alpha\nbeta".to_owned()),
+            None,
+            Some(shadow_protocol::ToolResultNotice::CwdReset {
+                dir: "/tmp/proj".to_owned(),
+            }),
+        );
+        let rows = super::tier_card_rows(&view, "  \u{23bf} ", super::CardRowClass::Result);
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "  \u{23bf} alpha",
+                "    beta",
+                "  \u{23bf} Shell cwd was reset to /tmp/proj"
+            ],
+            "the notice keeps its own gutter after the hanging ladder: {texts:?}"
+        );
+    }
+
+    /// The expanded diff face passes an EMPTY gutter: nothing may be
+    /// indented there, or the diff rows would drift against their own
+    /// `{marker} {text}` form.
+    #[test]
+    fn tier_card_rows_empty_gutter_indents_nothing() {
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("alpha\nbeta".to_owned()),
+            None,
+            None,
+        );
+        let rows = super::tier_card_rows(&view, "", super::CardRowClass::Dim);
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, vec!["alpha", "beta"], "no indent on the bare face");
+    }
 
     #[test]
     fn tier_rows_edge_case_exact_eight_lines_no_underflow() {

@@ -1500,6 +1500,31 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 折叠卡渲染
   那么 渲染 diff 预览且不叠加文本分级形态
 
+场景: 多行结果的槽线只标首行、续行悬挂缩进（2026-10-25 现场缺陷修正）
+  测试:
+    过滤: tier_card_rows_marks_only_the_first_row_with_the_gutter
+    层级: 单元
+  假设 结果分级行族含 3 行以上非 diff 正文
+  当 组装结果卡行
+  那么 首行带 `⎿ ` 槽线，其余行以同显示宽度的空格悬挂缩进、不再重复槽线，
+  使结果块可辨且正文不被每行的 `|_` 字形遮蔽
+
+场景: 结构化通知行保留自己的槽线
+  测试:
+    过滤: tier_card_rows_notice_row_keeps_its_own_marker
+    层级: 单元
+  假设 结果带 cwd-reset 结构化通知且正文为多行
+  当 组装结果卡行
+  那么 正文走首行槽线 + 续行悬挂缩进，通知行独立带 `⎿ ` 槽线收尾
+
+场景: 空槽线面不产生缩进
+  测试:
+    过滤: tier_card_rows_empty_gutter_indents_nothing
+    层级: 单元
+  假设 展开 diff 面以空槽线组装
+  当 组装结果卡行
+  那么 每行原样输出、无任何缩进
+
 场景: edit 计数行与 Update 头行（2026-09-01 修订）
   测试:
     过滤: test_edit_card_head_and_result_count_row

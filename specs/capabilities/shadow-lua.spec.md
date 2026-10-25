@@ -1011,6 +1011,16 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 执行 `/plan`
   Then 返回"未找到计划"并指路，而非空输出（输出：命令返回文本）
 
+场景: /plan 带参数时诉求前置、计划作后附上下文（2026-10-25 现场缺陷修正）
+  测试:
+    过滤: test_planning_plan_command_puts_arguments_before_the_plan
+    层级: 集成
+  假设 项目有计划，操作员执行 `/plan <诉求文本>`
+  当 命令执行
+  Then 参数文本（已去首尾空白）出现在返回正文最前段，计划视图随后并带
+    "CONTEXT attached to the request above" 分隔说明；无参数的 `/plan`
+    仍以计划视图开头（输出：命令返回文本的段序）
+
 场景: plan_update 工具注册
   测试:
     过滤: test_planning_registers_plan_update_tool
