@@ -441,7 +441,7 @@ impl AgentLoop {
             // arms the flag, so it never fires the face.
             if self.take_pending_prompt_expansion() && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
-                    message: Some(prompt.clone()),
+                    payload: shadow_hooks::EventPayload::Text(prompt.clone()),
                     ..self.hook_identity_context(self.context.cwd.get())
                 };
                 // AWAITED, not background: the expansion face is ordered
@@ -2133,7 +2133,7 @@ impl AgentLoop {
             // that reached `completed` counts as a completion.
             if builtin_mutation && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
-                    tool_name: Some(call.tool_name.clone()),
+                    payload: shadow_hooks::EventPayload::tool(Some(call.tool_name.clone())),
                     ..self.hook_identity_context(self.context.cwd.get())
                 };
                 match call.tool_name.as_str() {
@@ -2177,7 +2177,7 @@ impl AgentLoop {
                 .collect::<Vec<_>>()
                 .join(", ");
             let context = shadow_hooks::HookContext {
-                message: Some(names),
+                payload: shadow_hooks::EventPayload::Text(names),
                 ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
@@ -2979,7 +2979,7 @@ impl AgentLoop {
             // fire per externally changed file the scan surfaced.
             if self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
-                    message: Some(file.path.display().to_string()),
+                    payload: shadow_hooks::EventPayload::Text(file.path.display().to_string()),
                     ..self.hook_identity_context(self.context.cwd.get())
                 };
                 self.fire_face_background(super::hooks::HookFace::FileChanged, context);
@@ -3198,8 +3198,7 @@ impl AgentLoop {
         // operator — the notification face fires once per ask.
         if asked && self.hooks_installed() {
             let context = shadow_hooks::HookContext {
-                message: Some(text.clone()),
-                command: Some(text.clone()),
+                payload: shadow_hooks::EventPayload::Notification { text: text.clone() },
                 ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_background(super::hooks::HookFace::Notification, context);

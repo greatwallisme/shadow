@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::event::{
-    FailurePolicy, HookCallable, HookCallableOutcome, HookCommand, HookContext, HookEvent,
-    HookMode, HttpHook, TimeoutPolicy,
+    EventPayload, FailurePolicy, HookCallable, HookCallableOutcome, HookCommand, HookContext,
+    HookEvent, HookMode, HttpHook, TimeoutPolicy,
 };
 use crate::registry::{Hook, HookRegistry, HookSpec};
 use crate::runner::{
@@ -75,7 +75,7 @@ async fn test_pre_tool_use_blocked() {
     ));
     let runner = runner_with_env(registry, BTreeMap::new());
     let mut context = ctx();
-    context.tool_name = Some("read".to_owned());
+    context.payload = EventPayload::tool(Some("read".to_owned()));
     let summary = runner
         .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
@@ -335,7 +335,7 @@ async fn test_continue_on_block_soft_fail() {
     ));
     let runner = runner_with_env(registry, BTreeMap::new());
     let mut context = ctx();
-    context.tool_name = Some("read".to_owned());
+    context.payload = EventPayload::tool(Some("read".to_owned()));
     let summary = runner
         .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
@@ -693,7 +693,7 @@ async fn test_stderr_does_not_corrupt_announcement() {
     ));
     let runner = runner_with_env(registry, BTreeMap::new());
     let mut context = ctx();
-    context.tool_name = Some("read".to_owned());
+    context.payload = EventPayload::tool(Some("read".to_owned()));
     let summary = runner
         .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
@@ -1198,7 +1198,7 @@ async fn test_http_hook_decision_can_block() {
     ));
     let runner = HookRunner::new(Arc::new(registry));
     let mut context = ctx();
-    context.tool_name = Some("read".to_owned());
+    context.payload = EventPayload::tool(Some("read".to_owned()));
     let summary = runner
         .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
@@ -1972,7 +1972,7 @@ async fn test_signal_death_with_continue_announcement_is_failure() {
     )));
     let runner = runner_with_env(registry, BTreeMap::new());
     let mut context = ctx();
-    context.tool_name = Some("read".to_owned());
+    context.payload = EventPayload::tool(Some("read".to_owned()));
     let summary = runner
         .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
@@ -2194,9 +2194,12 @@ fn test_unknown_decision_value_diagnosed() {
 
 #[tokio::test]
 async fn test_async_cwd_changed_carries_payload() {
-    // Contract 230 review fix: the async task rebuild carries the old/new
-    // payload — the pre-fix shape hardcoded None for both, so an async-mode
-    // cwd_changed hook saw null keys and no env.
+    // Contract 230 review fix: the background envelope must carry the
+    // old/new payload. The pre-fix shape rebuilt the context in the spawned
+    // task and wrote `None` for both, so an async-mode cwd_changed hook saw
+    // null keys and no env while the sync face carried real values. The
+    // envelope now moves the dispatch context wholesale, so the payload
+    // cannot be dropped on the background path.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let marker =
@@ -2213,8 +2216,10 @@ async fn test_async_cwd_changed_carries_payload() {
     ));
     let runner = runner_with_env(registry, BTreeMap::new());
     let mut context = ctx();
-    context.old_cwd = Some(std::path::PathBuf::from("/from"));
-    context.new_cwd = Some(std::path::PathBuf::from("/to"));
+    context.payload = EventPayload::CwdChanged {
+        from: std::path::PathBuf::from("/from"),
+        to: std::path::PathBuf::from("/to"),
+    };
     let _summary = runner
         .run(HookEvent::CwdChanged, &context, None)
         .await
@@ -2546,8 +2551,10 @@ async fn test_hook_env_payload_mirrors_untouched() {
     let runner = runner_with_env(registry, BTreeMap::new());
     let context = HookContext {
         cwd: std::env::temp_dir(),
-        old_cwd: Some(std::path::PathBuf::from("/from")),
-        new_cwd: Some(std::path::PathBuf::from("/to")),
+        payload: EventPayload::CwdChanged {
+            from: std::path::PathBuf::from("/from"),
+            to: std::path::PathBuf::from("/to"),
+        },
         session_id: Some("sess-7".to_owned()),
         ..Default::default()
     };
@@ -2562,6 +2569,169 @@ async fn test_hook_env_payload_mirrors_untouched() {
         stdout.trim(),
         "cwd_changed|/from|/to",
         "the 013 payload mirrors stay byte-identical alongside the identity face"
+    );
+}
+
+/// Both payload projections must see the SAME shape (contract 230/232
+/// review fix): the tool face carries name, input AND command together —
+/// `pre_tool_use` hands a hook all three (a command guard reads
+/// `tool_input.command`, a rewrite guard reads `tool_name`), so an
+/// `EventPayload` that made those mutually exclusive would silently drop
+/// two thirds of what the flat fields delivered.
+#[tokio::test]
+async fn test_structured_payload_tool_face_carries_all_three() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "echo \"$SHADOW_TOOL_NAME|$SHADOW_INPUT|$SHADOW_COMMAND\"",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        payload: EventPayload::Tool {
+            name: Some("bash".to_owned()),
+            input: Some(serde_json::json!({"command": "rm -rf /"})),
+            command: Some("rm -rf /".to_owned()),
+        },
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::PreToolUse, &context, Some("bash"))
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(
+        stdout.trim(),
+        "bash|{\"command\":\"rm -rf /\"}|rm -rf /",
+        "name, input and command ride the same payload"
+    );
+}
+
+/// The approval-park notification carries ONE text that must reach BOTH the
+/// message and the command face: a permission hook and a notification hook
+/// read the same operation text (contract 229's fire site sets both flat
+/// fields to it). An enum with a single `Message` variant here would break
+/// the permission-reader half.
+#[tokio::test]
+async fn test_structured_payload_notification_reaches_both_faces() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::Notification,
+        HookCommand::Command(shell_argv("echo \"$SHADOW_PROMPT|$SHADOW_COMMAND\"")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        payload: EventPayload::Notification {
+            text: "npm install lodash".to_owned(),
+        },
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::Notification, &context, None)
+        .await
+        .expect("dispatches");
+    let HookStatus::Ran { stdout, .. } = &summary.executions[0].status else {
+        panic!("expected a ran execution");
+    };
+    assert_eq!(
+        stdout.trim(),
+        "npm install lodash|npm install lodash",
+        "the ask text reaches both the prompt and the command mirror"
+    );
+}
+
+#[test]
+fn test_payload_has_one_home_and_both_projections_read_it() {
+    // Structural guard (contract 230/232 review fix): the event-specific
+    // values live ONLY in `EventPayload`, and BOTH hook-facing projections
+    // (the stdin JSON document and the `SHADOW_*` env mirror) read them
+    // through its accessors. The flat-field shape this replaced had eight
+    // optional siblings on `HookContext`, and each projection read them
+    // directly — so a payload added on one channel could be missing from
+    // the other, and an async dispatch needed a second copy in its envelope.
+    let event_src = include_str!("event.rs");
+    let runner_src = include_str!("runner.rs");
+    // `HookContext` names no event payload of its own — the six identity/
+    // plumbing fields plus `payload` are the whole struct.
+    let struct_body = event_src
+        .split("pub struct HookContext {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .unwrap_or("");
+    assert!(
+        !struct_body.is_empty(),
+        "HookContext must still be defined in event.rs"
+    );
+    for forbidden in [
+        "pub tool_name:",
+        "pub tool_input:",
+        "pub message:",
+        "pub command:",
+        "pub old_cwd:",
+        "pub new_cwd:",
+        "pub added_dir:",
+        "pub dirs:",
+    ] {
+        assert!(
+            !struct_body.contains(forbidden),
+            "HookContext must not regain the parallel payload field `{forbidden}` — \
+             the values belong to EventPayload alone"
+        );
+    }
+    // Both projections go through the payload accessors: each `SHADOW_*`
+    // export site reads the matching accessor, and the stdin document
+    // projects every payload key the same way. The pairs are spelled out
+    // because the env names are NOT mechanical (`tool_input` exports as
+    // `SHADOW_INPUT`, `message` as `SHADOW_PROMPT`) — pinning the mapping
+    // here is the point: renaming either half is a wire change.
+    for (accessor, env_name) in [
+        ("tool_name", "SHADOW_TOOL_NAME"),
+        ("tool_input", "SHADOW_INPUT"),
+        ("message", "SHADOW_PROMPT"),
+        ("command", "SHADOW_COMMAND"),
+        ("old_cwd", "SHADOW_OLD_CWD"),
+        ("new_cwd", "SHADOW_NEW_CWD"),
+        ("added_dir", "SHADOW_ADDED_DIR"),
+    ] {
+        let accessor_call = format!("payload.{accessor}()");
+        // The export site is an `if let Some(x) = payload.<accessor>()` guard
+        // followed by the `command.env("SHADOW_<NAME>", x)` call, so the
+        // window must cover the guard line too.
+        let lines: Vec<&str> = runner_src.lines().collect();
+        let env_line = lines
+            .iter()
+            .position(|line| line.contains(env_name))
+            .unwrap_or_else(|| panic!("no `{env_name}` export site exists"));
+        let window = lines[env_line.saturating_sub(3)..=env_line].join("\n");
+        assert!(
+            window.contains(&accessor_call),
+            "the env mirror must export `{env_name}` from `{accessor_call}`, not from a \
+             parallel field: {window}"
+        );
+        assert!(
+            runner_src.contains(&format!("\"{accessor}\": payload.{accessor}()")),
+            "the stdin document must project `{accessor}` through `{accessor_call}`"
+        );
+    }
+    // The async envelope carries the context wholesale instead of a second
+    // copy of every payload field.
+    let async_task = runner_src
+        .split("struct AsyncTask {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .unwrap_or("");
+    assert!(
+        async_task.contains("context: HookContext"),
+        "AsyncTask holds the dispatch context, not parallel payload fields"
+    );
+    assert!(
+        !async_task.contains("old_cwd"),
+        "AsyncTask must not re-flatten the payload (the 230 omission site)"
     );
 }
 

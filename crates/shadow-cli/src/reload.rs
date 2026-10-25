@@ -644,7 +644,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     if hooks_swapped && let Some(runner) = face.agent.hook_runner() {
         let context = shadow_hooks::HookContext {
             cwd: cwd.clone(),
-            message: Some(report.summary_text()),
+            payload: shadow_hooks::EventPayload::Text(report.summary_text()),
             ..shadow_hooks::HookContext::default()
         };
         let run = tokio::time::timeout(

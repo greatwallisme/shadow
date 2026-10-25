@@ -1223,8 +1223,10 @@ impl AgentLoop {
         context.date = self.frozen_session_date();
         *shadow_protocol::lock::write(&self.environment_memo) = Some(context);
         let hook_context = shadow_hooks::HookContext {
-            old_cwd: Some(old.clone()),
-            new_cwd: Some(dir.clone()),
+            payload: shadow_hooks::EventPayload::CwdChanged {
+                from: old.clone(),
+                to: dir.clone(),
+            },
             ..self.hook_identity_context(dir)
         };
         self.fire_host_event(shadow_hooks::HookEvent::CwdChanged, hook_context)
@@ -1246,11 +1248,13 @@ impl AgentLoop {
     ) -> Result<Vec<std::path::PathBuf>, String> {
         let dirs = self.context.additional_dirs.insert(dir.clone());
         let hook_context = shadow_hooks::HookContext {
-            added_dir: Some(dir),
-            dirs: dirs
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
+            payload: shadow_hooks::EventPayload::DirAdded {
+                dir,
+                all: dirs
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+            },
             ..self.hook_identity_context(self.context.cwd.get())
         };
         self.fire_host_event(shadow_hooks::HookEvent::DirAdded, hook_context)

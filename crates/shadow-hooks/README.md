@@ -139,6 +139,21 @@ prompt = "检查这次改动"
 | `old_cwd` / `new_cwd` | `SHADOW_OLD_CWD` / `SHADOW_NEW_CWD` | 仅 `cwd_changed` |
 | `added_dir` / `dirs` | `SHADOW_ADDED_DIR` / `SHADOW_DIRS` | 仅 `dir_added`（合约 232）：新加目录与其余附加根列表 |
 
+上表是**键集合**：某事件语义范围外的键仍然出现在文档里，值为 `null`（env 面则整个
+键缺失）。各事件实际填哪些键：
+
+| 事件族 | 有值的键 |
+| --- | --- |
+| 工具类（`pre_tool_use` / `post_tool_use` / `post_tool_use_failure` / `permission_request` / `permission_denied`） | `tool_name`、`tool_input`；`command` 仅 bash 类调用与权限事件有值 |
+| `task_created` / `task_completed` | `tool_name` |
+| `user_prompt_submit` / `user_prompt_expansion` / `pre_compact` / `post_tool_batch` / `file_changed` / `config_change` | `message` |
+| `notification`（审批挂起） | `message` 与 `command` 取**同一段**审批文本 |
+| `cwd_changed` | `cwd`（= 新目录）、`old_cwd`、`new_cwd` |
+| `dir_added` | `added_dir`、`dirs` |
+| `session_start` / `session_end` / `stop` / `stop_failure` / `subagent_*` / `post_compact` | 仅身份面（`cwd` / `session_id` / `effort` / `subagent`） |
+
+环境变量面按「存在即标记」导出：该事件不带这个键时，变量整个缺失，不会出现空字符串。
+
 hook 进程的工作目录 = 当前会话目录（`cwd_changed` 时 = 新目录）。退出码语义：
 `0` 正常；非零 = 失败；死于信号 = 失败（`continue` 公告不能洗白信号死亡）。
 

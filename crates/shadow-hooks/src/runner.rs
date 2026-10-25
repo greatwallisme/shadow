@@ -719,27 +719,26 @@ impl HookRunner {
         context: &HookContext,
         hook_index: usize,
     ) -> AsyncTask {
+        // The env-file path is resolved HERE, at dispatch time, and rides the
+        // envelope: the background run must not re-derive it, so the raw
+        // directory is cleared before the context is moved. The pre-fix shape
+        // expressed the same thing by simply not copying the field — which is
+        // also why a newly added payload field (contract 230's `cwd_changed`
+        // pair) could be silently forgotten here. Order matters: `env_file`
+        // derives FROM `session_env_dir`, so it is resolved first.
+        let env_file = session_env_file(context, event, hook_index);
+        let mut context = context.clone();
+        context.session_env_dir = None;
         AsyncTask {
             hook_event: event,
-            tool_name: context.tool_name.clone(),
-            tool_input: context.tool_input.clone(),
-            message: context.message.clone(),
-            command: context.command.clone(),
-            cwd: context.cwd.clone(),
-            old_cwd: context.old_cwd.clone(),
-            new_cwd: context.new_cwd.clone(),
-            added_dir: context.added_dir.clone(),
-            dirs: context.dirs.clone(),
+            context,
             allowed_env_vars: hook.spec.allowed_env_vars.clone(),
             env_spec: hook.spec.env.clone(),
             vault: self.vault.clone(),
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
             agent_runner: self.agent_runner.clone(),
-            session_id: context.session_id.clone(),
-            effort: context.effort.clone(),
-            subagent: context.subagent,
-            env_file: session_env_file(context, event, hook_index),
+            env_file,
         }
     }
 
@@ -1319,17 +1318,22 @@ fn parse_rewrite(stdout: &str) -> Option<serde_json::Value> {
 /// no session-scoped state, no log correlation. Same values, same presence
 /// discipline: absent fields stay `null`, never an empty string.
 fn context_document(event: HookEvent, context: &HookContext) -> serde_json::Value {
+    // Every payload key reads through the `EventPayload` accessors, so the
+    // document and the `SHADOW_*` mirror below cannot disagree about which
+    // fields an event carries. The KEY set is unchanged (a `dir_added` hook
+    // still sees `tool_name: null`), which keeps consumer scripts working.
+    let payload = &context.payload;
     serde_json::json!({
         "event": event.as_str(),
-        "tool_name": context.tool_name,
-        "tool_input": context.tool_input,
-        "message": context.message,
-        "command": context.command,
+        "tool_name": payload.tool_name(),
+        "tool_input": payload.tool_input(),
+        "message": payload.message(),
+        "command": payload.command(),
         "cwd": context.cwd,
-        "old_cwd": context.old_cwd,
-        "new_cwd": context.new_cwd,
-        "added_dir": context.added_dir,
-        "dirs": context.dirs,
+        "old_cwd": payload.old_cwd(),
+        "new_cwd": payload.new_cwd(),
+        "added_dir": payload.added_dir(),
+        "dirs": payload.dirs(),
         "session_id": context.session_id,
         "effort": context.effort,
         "subagent": context.subagent,
@@ -1379,29 +1383,30 @@ async fn run_process(
     // records (sanitized there, cleartext here, by design; 2026-09-23
     // audit fix pins this boundary in the docs).
     command.env("SHADOW_EVENT", event.as_str());
-    if let Some(tool) = &context.tool_name {
+    let payload = &context.payload;
+    if let Some(tool) = payload.tool_name() {
         command.env("SHADOW_TOOL_NAME", tool);
     }
-    if let Some(input) = &context.tool_input {
+    if let Some(input) = payload.tool_input() {
         command.env("SHADOW_INPUT", input.to_string());
     }
-    if let Some(message) = &context.message {
+    if let Some(message) = payload.message() {
         command.env("SHADOW_PROMPT", message);
     }
-    if let Some(cmd) = &context.command {
+    if let Some(cmd) = payload.command() {
         command.env("SHADOW_COMMAND", cmd);
     }
-    if let Some(old) = &context.old_cwd {
+    if let Some(old) = payload.old_cwd() {
         command.env("SHADOW_OLD_CWD", old);
     }
-    if let Some(new) = &context.new_cwd {
+    if let Some(new) = payload.new_cwd() {
         command.env("SHADOW_NEW_CWD", new);
     }
-    if let Some(added) = &context.added_dir {
+    if let Some(added) = payload.added_dir() {
         command.env("SHADOW_ADDED_DIR", added);
     }
-    if !context.dirs.is_empty() {
-        match std::env::join_paths(context.dirs.iter().map(std::path::Path::new)) {
+    if !payload.dirs().is_empty() {
+        match std::env::join_paths(payload.dirs().iter().map(std::path::Path::new)) {
             Ok(joined) => {
                 command.env("SHADOW_DIRS", joined);
             }
@@ -1412,7 +1417,7 @@ async fn run_process(
                 // while stdin still carried the dirs — the hook saw two
                 // different truths. The divergence is named.
                 tracing::warn!(
-                    dirs = ?context.dirs,
+                    dirs = ?payload.dirs(),
                     error = %error,
                     "SHADOW_DIRS cannot be built (a directory contains the path separator); the env face omits it while stdin still carries dirs"
                 );
@@ -1638,28 +1643,22 @@ impl Drop for TreeKillGuard {
 #[derive(Debug)]
 struct AsyncTask {
     hook_event: HookEvent,
-    tool_name: Option<String>,
-    tool_input: Option<serde_json::Value>,
-    message: Option<String>,
-    command: Option<String>,
-    cwd: PathBuf,
-    // Contract 230 review fix: the cwd_changed payload rides the async task
-    // — the pre-fix rebuild wrote `None` for both, so an async-mode
-    // cwd_changed hook saw null payload keys and no SHADOW_OLD_CWD /
-    // SHADOW_NEW_CWD env while the sync face carried real values.
-    old_cwd: Option<PathBuf>,
-    new_cwd: Option<PathBuf>,
-    added_dir: Option<PathBuf>,
-    dirs: Vec<String>,
+    /// The dispatch inputs, moved wholesale. Every field is consumed
+    /// verbatim by the background run, so flattening it into parallel
+    /// fields (the pre-fix shape) only created a second place to forget
+    /// when a new event payload arrived — contract 230's `cwd_changed`
+    /// pair was forgotten there exactly once, and an async-mode hook saw
+    /// null payload keys while the sync face carried real values.
+    context: HookContext,
     allowed_env_vars: Vec<String>,
     env_spec: Vec<(String, String)>,
     vault: Option<Arc<dyn VaultResolver>>,
     timeout: std::time::Duration,
     command_kind: HookCommand,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
-    session_id: Option<String>,
-    effort: Option<String>,
-    subagent: bool,
+    /// Resolved at dispatch time by [`session_env_file`]; the background
+    /// run never re-derives it (`context.session_env_dir` is cleared in
+    /// [`HookRunner::background_task`] for exactly that reason).
     env_file: Option<PathBuf>,
 }
 
@@ -1676,25 +1675,10 @@ impl AsyncTask {
     /// stdout announcement live here, and only the completion site may
     /// mint a notice from them.
     async fn run(&self, env: &dyn EnvSource) -> Result<(Option<i32>, String, String), HookError> {
-        let context = HookContext {
-            tool_name: self.tool_name.clone(),
-            tool_input: self.tool_input.clone(),
-            message: self.message.clone(),
-            command: self.command.clone(),
-            cwd: self.cwd.clone(),
-            old_cwd: self.old_cwd.clone(),
-            new_cwd: self.new_cwd.clone(),
-            added_dir: self.added_dir.clone(),
-            dirs: self.dirs.clone(),
-            session_id: self.session_id.clone(),
-            effort: self.effort.clone(),
-            subagent: self.subagent,
-            session_env_dir: None,
-        };
         let (exit_code, stdout, stderr) = run_command_kind(
             &self.command_kind,
             self.hook_event,
-            &context,
+            &self.context,
             HookIO {
                 env,
                 allowed_env_vars: &self.allowed_env_vars,

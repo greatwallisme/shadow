@@ -1358,3 +1358,61 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   假设 callable 返回失败
   当 runner 派发
   Then 执行记录为失败且沿用失败策略语义（输出：记录状态）
+
+<!-- 来源: B9-B10 结构优化（opt-hooks §2-5） -->
+### Rule: payload-single-home — 事件负载单源，两条镜像通道同读
+
+`HookContext` 的 8 个可空负载字段（`tool_name` / `tool_input` / `message` /
+`command` / `old_cwd` / `new_cwd` / `added_dir` / `dirs`）收进一个
+`EventPayload` 枚举；stdin JSON 与 `SHADOW_*` 环境变量两条镜像通道都经它的访问器
+投影，异步信封整体持有 `HookContext` 而不再逐字段复制。**负载形状按生产真实格点
+划分，不按事件名**：`pre_tool_use` 同时带 name/input/command（命令守卫读
+`tool_input.command`、改写守卫读 `tool_name`），审批点的 `notification` 同一段
+文本同时投影到 message 与 command 两面。
+
+场景: tool 面三项同载不互斥（critical）
+  标签: critical
+  测试:
+    过滤: test_structured_payload_tool_face_carries_all_three
+    层级: 单元
+  假设 `pre_tool_use` hook 的上下文负载为 name=`bash`、input 含 `rm -rf /`、command=`rm -rf /`
+  当 派发该 hook
+  那么 `SHADOW_TOOL_NAME` / `SHADOW_INPUT` / `SHADOW_COMMAND` 三键同时在场且取到各自实值
+    （把三项表达成互斥变体会静默丢掉其中两项）
+
+场景: 审批通知文本达两面
+  测试:
+    过滤: test_structured_payload_notification_reaches_both_faces
+    层级: 单元
+  假设 `notification` 面负载为单段审批文本
+  当 派发该 hook
+  那么 `SHADOW_PROMPT` 与 `SHADOW_COMMAND` 取到同一段文本
+    （权限类 hook 与通知类 hook 读同一份操作文本）
+
+场景: 负载单源且两投影同读
+  测试:
+    过滤: test_payload_has_one_home_and_both_projections_read_it
+    层级: 守卫
+  当 守卫扫描 `event.rs` 的 `HookContext` 定义与 `runner.rs` 的非测试源码
+  那么 `HookContext` 不含任何平行负载字段；每个 `SHADOW_*` 导出点的取值都来自对应
+    访问器；stdin 文档逐键经访问器投影；`AsyncTask` 持有 `context: HookContext` 且
+    不重新展开任何负载字段
+
+场景: async 信封整体携载负载
+  测试:
+    过滤: test_async_cwd_changed_carries_payload
+    层级: 单元
+  假设 cwd_changed hook 配 async 模式
+  当 后台派发
+  那么 stdin JSON 含 old_cwd/new_cwd 实值且 `SHADOW_OLD_CWD`/`SHADOW_NEW_CWD` 在位
+    （异步信封持有整个 HookContext，后台不再重建）
+
+场景: 身份面与 harvest 面零回归
+  测试:
+    过滤: test_hook_env_payload_mirrors_untouched
+    层级: 单元
+  假设 `cwd_changed` 上下文同时带 old/new 与 session_id
+  当 派发该 hook
+  那么 `SHADOW_EVENT|SHADOW_OLD_CWD|SHADOW_NEW_CWD` 逐字节等于 `cwd_changed|/from|/to`
+    （`SHADOW_SESSION_ID` / `SHADOW_EFFORT` / `SHADOW_SUBAGENT` / `SHADOW_ENV_FILE`
+    的存在即标记语义不变）

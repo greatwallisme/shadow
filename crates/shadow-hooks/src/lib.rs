@@ -27,8 +27,8 @@ pub use event::allowed_decisions;
 pub use event::externally_produced_events;
 pub use event::reachable_events;
 pub use event::{
-    FailurePolicy, HookCallable, HookCallableOutcome, HookCommand, HookContext, HookEvent,
-    HookMode, HttpHook, TimeoutPolicy,
+    EventPayload, FailurePolicy, HookCallable, HookCallableOutcome, HookCommand, HookContext,
+    HookEvent, HookMode, HttpHook, TimeoutPolicy,
 };
 pub use registry::{Hook, HookRegistry, HookSpec};
 pub use runner::{

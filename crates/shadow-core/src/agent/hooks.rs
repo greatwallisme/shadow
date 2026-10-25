@@ -626,30 +626,51 @@ impl AgentLoop {
             }
             inputs.push_back((call_id.clone(), arguments.clone()));
         }
-        let mut context = self.hook_identity_context(self.context.cwd.get());
-        context.tool_name = matcher.clone();
-        context.tool_input = kind.tool_call_arguments().cloned();
-        if context.tool_input.is_none()
+        let mut tool_input = kind.tool_call_arguments().cloned();
+        if tool_input.is_none()
             && let EventKind::ToolResult { call_id, .. } = kind
         {
             let mut inputs = shadow_protocol::lock::lock(&self.hook_tool_inputs);
             if let Some(position) = inputs.iter().position(|(id, _)| id == call_id)
                 && let Some((_, input)) = inputs.remove(position)
             {
-                context.tool_input = Some(input);
+                tool_input = Some(input);
             }
         }
-        match kind {
-            EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
-            EventKind::PermissionRequest { text, .. } => context.command = Some(text.clone()),
-            EventKind::ToolCall { arguments, .. } => {
-                context.command = arguments
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
+        // The audited command: the `bash` call's own `command` argument on
+        // the decision face, the audited operation text on the permission
+        // face. Every other event carries no command.
+        let command = match kind {
+            EventKind::PermissionRequest { text, .. } => Some(text.clone()),
+            EventKind::ToolCall { arguments, .. } => arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        };
+        // The payload shape follows the PRODUCTION grid, not the event name:
+        // the tool faces carry name/input/command together (a `pre_tool_use`
+        // hook reads all three), and the prompt face carries text alone. A
+        // payload-free face stays `None` — the identity fields are the whole
+        // context there.
+        let payload = if matcher.is_some() || tool_input.is_some() || command.is_some() {
+            shadow_hooks::EventPayload::Tool {
+                name: matcher.clone(),
+                input: tool_input,
+                command,
             }
-            _ => {}
-        }
+        } else {
+            match kind {
+                EventKind::UserPrompt { text, .. } => {
+                    shadow_hooks::EventPayload::Text(text.clone())
+                }
+                _ => shadow_hooks::EventPayload::None,
+            }
+        };
+        let context = shadow_hooks::HookContext {
+            payload,
+            ..self.hook_identity_context(self.context.cwd.get())
+        };
         if face.is_decision() {
             // Inline awaited arm: the deny verdict gates the tool call, so
             // this future is part of the turn's tool path (bounded by the

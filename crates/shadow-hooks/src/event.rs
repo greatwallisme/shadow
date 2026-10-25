@@ -390,34 +390,168 @@ pub enum TimeoutPolicy {
     Block,
 }
 
+/// What one hook event is ABOUT (contract 230/232 review fix).
+///
+/// The pre-enum shape expressed this as eight mutually-exclusive `Option`
+/// fields on [`HookContext`] — `old_cwd`/`new_cwd` only on `cwd_changed`,
+/// `added_dir`/`dirs` only on `dir_added`, `tool_name`/`tool_input` only on
+/// the tool faces, `message` only on the text faces, `command` on the
+/// permission / tool / notification faces. That is an enum written as
+/// nullable fields: a dispatcher could read `old_cwd` on a tool event and
+/// find `None` for a reason unrelated to the event it was handling, and
+/// every new payload meant a new parallel field, a new clone in the async
+/// envelope and a new projection line on two channels.
+///
+/// One variant per production payload shape, so the set of values an event
+/// can carry is stated once instead of inferred from which fields happen to
+/// be `Some`. Every variant projects back to the SAME stdin-JSON keys and
+/// the SAME `SHADOW_*` names the flat fields produced (see
+/// [`Self::tool_name`] and friends) — this is a structural change, not a
+/// wire change.
+#[derive(Debug, Clone, Default)]
+pub enum EventPayload {
+    /// No event-specific payload: the identity-only faces
+    /// (`session_start` / `session_end` / `stop` / `stop_failure` /
+    /// `subagent_*` / `post_compact`, and the base context every dispatch
+    /// starts from).
+    #[default]
+    None,
+    /// A tool-scoped event: the five faces carrying `tool_name` /
+    /// `SHADOW_TOOL_NAME` (`pre_tool_use` / `post_tool_use` /
+    /// `post_tool_use_failure` / `permission_request` / `permission_denied`)
+    /// and the `task_created` / `task_completed` faces.
+    Tool {
+        /// The tool's name. `None` on a session file written before the
+        /// `tool_result.tool_name` field existed (additive, contract 163
+        /// review fix F4) — the face still is the tool face, the name is
+        /// simply not recorded.
+        name: Option<String>,
+        /// The tool input: the live arguments on `pre_tool_use`, the input
+        /// replayed by call id on the post faces (the result kinds carry no
+        /// arguments).
+        input: Option<serde_json::Value>,
+        /// The audited command the event names: the `bash` call's `command`
+        /// argument on `pre_tool_use`, and the audited operation text on
+        /// `permission_request`.
+        command: Option<String>,
+    },
+    /// A text-only event: `user_prompt_submit` / `user_prompt_expansion` /
+    /// `pre_compact` / `post_tool_batch` / `file_changed` / `config_change`.
+    /// Mirrored as `message` / `SHADOW_PROMPT`.
+    Text(String),
+    /// An approval-park notification (contract 229). One field: the ask text
+    /// IS the announced operation, so it projects to BOTH the message face
+    /// and the command face ([`Self::message`] / [`Self::command`]) — a
+    /// permission hook and a notification hook must be able to read the same
+    /// operation text.
+    Notification { text: String },
+    /// The `/cd` payload (contract 230): the directory moved from and to.
+    CwdChanged { from: PathBuf, to: PathBuf },
+    /// The `/add-dir` payload (contract 232): the directory that joined and
+    /// the full additional-directory set after the join.
+    DirAdded { dir: PathBuf, all: Vec<String> },
+}
+
+impl EventPayload {
+    /// A tool-scoped payload carrying only the tool name — the `task_*`
+    /// faces and the permission faces with no audited command. `input` /
+    /// `command` stay absent, so the projection emits the same nulls the
+    /// pre-enum flat fields did.
+    #[must_use]
+    pub fn tool(name: Option<String>) -> Self {
+        Self::Tool {
+            name,
+            input: None,
+            command: None,
+        }
+    }
+
+    /// The `tool_name` / `SHADOW_TOOL_NAME` value, when this payload has one.
+    #[must_use]
+    pub fn tool_name(&self) -> Option<&str> {
+        match self {
+            Self::Tool { name, .. } => name.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The `tool_input` / `SHADOW_INPUT` value, when this payload has one.
+    #[must_use]
+    pub fn tool_input(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Tool { input, .. } => input.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The `message` / `SHADOW_PROMPT` value, when this payload has one.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) | Self::Notification { text } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The `command` / `SHADOW_COMMAND` value, when this payload has one.
+    #[must_use]
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::Tool { command, .. } => command.as_deref(),
+            Self::Notification { text } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The `old_cwd` / `SHADOW_OLD_CWD` value (`cwd_changed` only).
+    #[must_use]
+    pub fn old_cwd(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::CwdChanged { from, .. } => Some(from),
+            _ => None,
+        }
+    }
+
+    /// The `new_cwd` / `SHADOW_NEW_CWD` value (`cwd_changed` only).
+    #[must_use]
+    pub fn new_cwd(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::CwdChanged { to, .. } => Some(to),
+            _ => None,
+        }
+    }
+
+    /// The `added_dir` / `SHADOW_ADDED_DIR` value (`dir_added` only).
+    #[must_use]
+    pub fn added_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::DirAdded { dir, .. } => Some(dir),
+            _ => None,
+        }
+    }
+
+    /// The `dirs` / `SHADOW_DIRS` set (`dir_added` only; empty elsewhere).
+    #[must_use]
+    pub fn dirs(&self) -> &[String] {
+        match self {
+            Self::DirAdded { all, .. } => all,
+            _ => &[],
+        }
+    }
+}
+
 /// Context handed to a hook run.
+///
+/// Two halves: the identity/plumbing fields every event carries, and
+/// [`Self::payload`] — what THIS event is about, one variant per event
+/// family (see [`EventPayload`]). The two hook-facing projections (the stdin
+/// JSON document and the `SHADOW_*` environment mirror) both read the
+/// payload through [`EventPayload`]'s accessors, so a payload cannot reach
+/// one channel and miss the other.
 #[derive(Debug, Clone, Default)]
 pub struct HookContext {
-    /// The tool about to run / that ran (pre/post tool events).
-    pub tool_name: Option<String>,
-    /// The tool input JSON (`pre_tool_use`, where a hook may rewrite it).
-    /// The post faces replay the input captured at the pre face by call id
-    /// (the result kinds carry no arguments) — a `post_tool_use` hook reads
-    /// the same input its claude-code counterpart would.
-    pub tool_input: Option<serde_json::Value>,
-    /// The user prompt or message (user_prompt_* events).
-    pub message: Option<String>,
-    /// The command being audited (permission events).
-    pub command: Option<String>,
     /// Working directory for spawned hook processes.
     pub cwd: PathBuf,
-    /// The directory the session moved FROM (contract 230 `cwd_changed`
-    /// payload; `None` on every other event).
-    pub old_cwd: Option<PathBuf>,
-    /// The directory the session moved TO (contract 230 `cwd_changed`
-    /// payload; `None` on every other event).
-    pub new_cwd: Option<PathBuf>,
-    /// The directory that joined the set (contract 232 `dir_added`
-    /// payload; `None` on every other event).
-    pub added_dir: Option<PathBuf>,
-    /// The full additional-directory set after the join (contract 232
-    /// `dir_added` payload; empty on every other event).
-    pub dirs: Vec<String>,
     /// The session identity (REQ-SHADOW-042-HOOKS): mirrored to the hook
     /// child as `SHADOW_SESSION_ID` — the constant face that lets a hook
     /// tie its work to this session (session-scoped files, log correlation).
@@ -435,6 +569,8 @@ pub struct HookContext {
     /// when set, eligible events export `SHADOW_ENV_FILE` pointing at this
     /// hook's own file under it. `None` = the chain is off (config default).
     pub session_env_dir: Option<std::path::PathBuf>,
+    /// What this event is about.
+    pub payload: EventPayload,
 }
 
 /// Which decision levers an event offers to its hooks (contract 079

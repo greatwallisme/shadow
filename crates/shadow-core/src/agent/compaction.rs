@@ -566,7 +566,7 @@ impl AgentLoop {
         let pre_turn = self.compaction_turn_id();
         self.pending_compaction_turn = Some(pre_turn.clone());
         let context = shadow_hooks::HookContext {
-            message: Some("manual".to_owned()),
+            payload: shadow_hooks::EventPayload::Text("manual".to_owned()),
             ..self.hook_identity_context(self.context.cwd.get())
         };
         self.fire_face_awaited(
@@ -886,7 +886,7 @@ impl AgentLoop {
         // hooks attach to real compaction rounds.
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
-                message: Some("auto threshold".to_owned()),
+                payload: shadow_hooks::EventPayload::Text("auto threshold".to_owned()),
                 ..self.hook_identity_context(self.context.cwd.get())
             };
             let turn = self.compaction_turn_id();
@@ -1398,7 +1398,7 @@ impl AgentLoop {
         let turn_id = self.compaction_turn_id();
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
-                message: Some("auto recovery".to_owned()),
+                payload: shadow_hooks::EventPayload::Text("auto recovery".to_owned()),
                 ..self.hook_identity_context(self.context.cwd.get())
             };
             self.fire_face_awaited(
