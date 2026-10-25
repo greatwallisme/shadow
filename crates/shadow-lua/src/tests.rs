@@ -2786,6 +2786,14 @@ fn test_planning_stop_gate_allows_complete_plan() {
 fn test_planning_stop_gate_stall_detection_allows_stop() {
     // Guard 5 (CC issue #178 lesson): when nothing progressed since the last
     // block, the gate lets go instead of pinning the turn.
+    //
+    // 2026-10-25 fix: this test used to assert only that the reason TEXT said
+    // "allowing stop". The hook actually returned `decision:"block"`, and on
+    // the `stop` face (DecisionSet.can_block = true) any blocked verdict maps
+    // to `HookVerdict::StopContinuation` — so the advertised release never
+    // happened and the turn kept re-entering the provider until core's own
+    // 5-block cap fired. The assertion now checks the DECISION, which is what
+    // the consumer reads.
     let (load, project, _guard) = planning_load();
     seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
     std::fs::write(
@@ -2800,13 +2808,19 @@ fn test_planning_stop_gate_stall_detection_allows_stop() {
     let context = json!({ "event": "stop", "cwd": project }).to_string();
     let first = call_hook(binding, &context);
     assert!(
-        first.contains("Gated plan incomplete"),
+        first.contains("Gated plan incomplete") && first.contains("\"decision\":\"block\""),
         "first fire blocks: {first}"
     );
     let second = call_hook(binding, &context);
     assert!(
-        second.contains("no progress since the last gate block"),
-        "an unchanged plan does not block twice: {second}"
+        second.is_empty(),
+        "an unchanged plan releases the stop (silence, not a block): {second:?}"
+    );
+    // And it STAYS released: a stalled plan must not flip back to blocking.
+    let third = call_hook(binding, &context);
+    assert!(
+        third.is_empty(),
+        "stall detection is sticky while progress stays flat: {third:?}"
     );
 }
 
@@ -3508,5 +3522,140 @@ fn test_planning_view_suppression_is_per_session() {
     assert!(
         !other.is_empty(),
         "session B still gets its own injection: {other}"
+    );
+}
+
+#[test]
+fn test_planning_gate_cap_releases_stop() {
+    // 2026-10-25: the cap branch also used to return `decision:"block"`, so
+    // the gate's OWN cap was inert — the turn only stopped at core's
+    // 5-block hard cap, not at this plugin's 3.
+    //
+    // The cap is reachable only while EVERY round shows fresh progress but
+    // the phase stays in_progress: flat progress trips the stall detector
+    // first, and that is the earlier release.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join(".mode"),
+        "gate\n",
+    )
+    .expect("mode writes");
+    let binding = hook_for(&load, "stop");
+    let context = json!({ "event": "stop", "cwd": project }).to_string();
+    // One extra checked box per round: `checked` strictly increases, so each
+    // fire takes the "there IS progress" path and increments the counter.
+    let cumulative: Vec<&str> = (1..=4)
+        .map(|round| match round {
+            1 => "- [x] step 1\n- [ ] write it",
+            2 => "- [x] step 1\n- [x] step 2\n- [ ] write it",
+            3 => "- [x] step 1\n- [x] step 2\n- [x] step 3\n- [ ] write it",
+            _ => "- [x] step 1\n- [x] step 2\n- [x] step 3\n- [x] step 4\n- [ ] write it",
+        })
+        .collect();
+    // Three blocks is the plugin's own cap (STOP_BLOCK_CAP).
+    for (index, checks) in cumulative[..3].iter().enumerate() {
+        seed_plan(
+            &project,
+            "2026-10-24-probe",
+            &SAMPLE_PLAN.replace("- [ ] write it", checks),
+        );
+        let out = call_hook(binding, &context);
+        assert!(
+            out.contains("\"decision\":\"block\""),
+            "round {} blocks while progress keeps arriving: {out}",
+            index + 1
+        );
+    }
+    // Fourth round, still fresh progress: the plugin's own cap releases it.
+    seed_plan(
+        &project,
+        "2026-10-24-probe",
+        &SAMPLE_PLAN.replace("- [ ] write it", cumulative[3]),
+    );
+    let after_cap = call_hook(binding, &context);
+    assert!(
+        after_cap.is_empty(),
+        "the plugin's own cap releases the stop, before core's cap: {after_cap:?}"
+    );
+}
+
+#[test]
+fn test_planning_cjk_view_past_cap_still_injects() {
+    // 2026-10-25: `clamp` cut a BYTE count, splitting a 3-byte CJK character.
+    // The dangling bytes then failed mlua's `String` conversion inside
+    // `shadow.hashing.fnv1a` (compose_injection's fingerprint), the hook's
+    // outer pcall swallowed it, and the whole injection silently vanished.
+    // Measured before the fix: shifting the header by ONE byte took the hook's
+    // stdout from 66 KB to 0 bytes.
+    let (load, project, _guard) = planning_load();
+    // Head form (no `### Phase`): 50 lines of wide CJK push the body past
+    // PLAN_VIEW_CAP (64 KiB), and the byte cut lands mid-character.
+    let mut plan = String::from("# 探测计划x\n\n");
+    let line = "中文计划内容".repeat(100);
+    for _ in 0..50 {
+        plan.push_str(&line);
+        plan.push('\n');
+    }
+    assert!(
+        plan.len() > 65536,
+        "fixture exceeds PLAN_VIEW_CAP: {} bytes",
+        plan.len()
+    );
+    seed_plan(&project, "2026-10-24-probe", &plan);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        !out.is_empty(),
+        "an over-cap CJK plan still injects (no silent loss)"
+    );
+    assert!(
+        out.contains("ACTIVE PLAN"),
+        "the injection is the real plan view: {} bytes",
+        out.len()
+    );
+    assert!(
+        out.contains("truncated=true"),
+        "the cut is declared, not hidden"
+    );
+    assert!(
+        !out.contains('\u{FFFD}'),
+        "no replacement characters from a mid-character cut"
+    );
+    // The cut must land on a character boundary: the injected body has to be
+    // valid UTF-8 end to end (the stdlib String conversion proves it, but an
+    // explicit check pins the intent).
+    assert!(
+        std::str::from_utf8(out.as_bytes()).is_ok(),
+        "the injection is valid UTF-8"
+    );
+}
+
+#[test]
+fn test_planning_checked_boxes_are_counted() {
+    // 2026-10-25: `%[xX%]` escapes the brackets into LITERALS, so the pattern
+    // demanded the three characters `[xX]` in the text and `checked` stayed 0
+    // forever. Both consumers of that signal were therefore dead: the
+    // parallel-write regression guard (a DROP is the alarm) and the stop
+    // gate's progress term. The character class must be `%[[xX]%]`.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    // The regression guard fires exactly when `checked` DROPS, which is
+    // impossible if the count is pinned at zero.
+    let hook = hook_for(&load, "user_prompt_submit");
+    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let with_boxes = SAMPLE_PLAN.replace("- [ ] write it", "- [x] one\n- [x] two\n- [ ] write it");
+    seed_plan(&project, "2026-10-24-probe", &with_boxes);
+    assert!(!call_hook(hook, &context).is_empty(), "first fire seeds");
+    // Drop the two boxes: the guard must see checked go 2 -> 0.
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let dropped = call_hook(hook, &context);
+    assert!(
+        dropped.contains("PLAN REGRESSED"),
+        "a checked-box drop is detected, which requires a non-zero count: {dropped}"
     );
 }

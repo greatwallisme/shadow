@@ -315,18 +315,20 @@ shadow.register_hook("stop", function(args)
     -- 进展信号用勾选数 + 完成阶段数之和：两者都只会增。
     local progress = view.checked + view.complete
 
+    -- 计数器按**连续阻断**计，且不因"有进展"归零：持续有进展却始终完不成阶段
+    -- 正是上限要兜的场景（否则上限永远到不了，等于死代码）。真正的放行只有
+    -- 两条——停滞检测（无进展）与上限（有进展但已连续拦住 N 次）。
     if blocks >= STOP_BLOCK_CAP then
-      return {
-        decision = "block",
-        reason = string.format(
-          "[%s] gate cap reached (%d/%d) — allowing stop. The plan still reports "
-            .. "'%s' in_progress; update task_plan.md if the work is finished.",
-          LABEL,
-          blocks,
-          STOP_BLOCK_CAP,
-          active
-        ),
-      }
+      -- 放行：返回 nil，不返回 block 决策。
+      --
+      -- 2026-10-25 现场缺陷修正：这里曾经返回 `decision="block"`，只在 reason
+      -- 文案里写 "allowing stop"。但 `stop` 事件的 DecisionSet 是
+      -- `can_block: true`（shadow-hooks 的 `allowed_decisions`），任何 Blocked
+      -- 判定都会被 `fire_face_awaited` 映射成 `HookVerdict::StopContinuation`
+      -- ——文案说放行，实际继续拦，一路撞到 core 的 5 次硬帽才真正停下。
+      -- 本插件自己的阻断帽与停滞检测因此完全失效（实测连发 5 轮全返回 block）。
+      -- `stop` 面只有"阻断"与"沉默"两态，放行就是沉默。
+      return nil
     end
 
     -- 停滞检测：上次阻断过且毫无进展 → 放行（模型没在推进，再拦只是耗回合）。
@@ -335,15 +337,7 @@ shadow.register_hook("stop", function(args)
       and type(last_progress) == "number"
       and progress <= last_progress
     then
-      return {
-        decision = "block",
-        reason = string.format(
-          "[%s] no progress since the last gate block — allowing stop. Phase '%s' "
-            .. "is still in_progress.",
-          LABEL,
-          active
-        ),
-      }
+      return nil
     end
 
     state.set_stop_counter(key, blocks + 1, progress)

@@ -28,6 +28,13 @@
 
 local catchup = {}
 
+-- UTF-8 安全截断单源在 `lib/frame`（同一份模块目录内的兄弟文件，require 可达）。
+-- catchup 里每一处按字节切用户转录都走它：中文转录被切成残字节串后，
+-- shadow.hashing 的 Rust 侧 `String` 转换会抛 incomplete utf-8，整条
+-- /session-catchup 静默失败。
+local frame = require("lib.frame")
+local utf8_safe_cut = frame.utf8_safe_cut
+
 -- 计划文件的准确定名集合。CC 用 exact-basename 比对（suffix 匹配会把
 -- `draft_task_plan.md` 误判为计划更新，把锚点钉在无关内容上）。
 local PLANNING_FILES = {
@@ -235,7 +242,7 @@ local function project_event(event)
     end
     return {
       role = "assistant",
-      text = text:sub(1, ASSISTANT_TEXT_CAP),
+      text = utf8_safe_cut(text, ASSISTANT_TEXT_CAP),
       ts = event.ts,
     }
   end
@@ -251,7 +258,7 @@ local function project_event(event)
           tostring(arguments.path or arguments.file_path or "unknown")
         )
       elseif name == "bash" then
-        detail = "bash: " .. tostring(arguments.command or ""):sub(1, 80)
+        detail = "bash: " .. utf8_safe_cut(tostring(arguments.command or ""), 80)
       elseif name == "AskUserQuestion" then
         detail = "AskUserQuestion"
       end
@@ -388,7 +395,7 @@ function catchup.frame(kind, text, limit)
   local truncated = #text > limit
   local payload = text
   if truncated then
-    payload = text:sub(1, limit)
+    payload = utf8_safe_cut(text, limit)
   end
   local digest = shadow.hashing.sha256(payload)
   local nonce = shadow.hashing.sha256(
@@ -489,9 +496,9 @@ function catchup.replay_report(runtime_name, result)
       push(string.format("[Session: %s...]", tostring(current_session)))
     end
     if entry.role == "user" then
-      push(catchup.frame("transcript", "USER: " .. entry.text:sub(1, USER_TEXT_CAP)))
+      push(catchup.frame("transcript", "USER: " .. utf8_safe_cut(entry.text, USER_TEXT_CAP)))
     elseif entry.role == "assistant" then
-      push(catchup.frame("transcript", "CLAUDE: " .. entry.text:sub(1, USER_TEXT_CAP)))
+      push(catchup.frame("transcript", "CLAUDE: " .. utf8_safe_cut(entry.text, USER_TEXT_CAP)))
     else
       push(catchup.frame("transcript", "  Tools: " .. entry.text))
     end

@@ -148,7 +148,13 @@ function plan.parse(text)
     end
 
     -- 勾选框计数（并行写守卫的信号：正常工作时只增不减）。
-    if line:match("^%s*%-%s*%[xX%]") then
+    --
+    -- 2026-10-25 修正：原写法 `%[xX%]` 把方括号转义成**字面量**，要求文本里
+    -- 真的出现 `[xX]` 三个字符，于是 checked 恒为 0（实测 match=false）。字符
+    -- 类必须写在未转义的方括号里：`%[[xX]%]` = 字面 `[` + 集合{x,X} + 字面 `]`。
+    -- 影响面：并行写守卫的"勾选数下降"信号此前从未生效，stop 门的进展信号
+    -- 也只剩 complete 一项。
+    if line:match("^%s*%-%s*%[[xX]%]") then
       view.checked = view.checked + 1
     end
 

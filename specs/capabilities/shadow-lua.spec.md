@@ -976,7 +976,36 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
     层级: 集成
   假设 gated 计划已阻断一次且期间零进展
   当 `stop` 再次触发
-  Then 输出改为停滞通知（不再阻断）（输出：决策 JSON 的 reason）
+  Then 输出为空——`stop` 面只有阻断与沉默两态，放行即沉默；不得返回 block
+    决策（2026-10-25 修正：此前文案写 "allowing stop" 却仍返回 block，
+    在 `can_block: true` 的 stop 面上被映射成续跑，一路撞到 core 的 5 次帽）
+
+场景: 连续阻断达上限后放行
+  测试:
+    过滤: test_planning_gate_cap_releases_stop
+    层级: 集成
+  假设 gated 计划每轮都有新进展但阶段始终 in_progress，已连续阻断 3 次
+  当 `stop` 第 4 次触发
+  Then 输出为空，本插件自己的上限先于 core 的硬帽放行（输出：stdout）
+
+场景: 勾选框计数识别 `- [x]`
+  测试:
+    过滤: test_planning_checked_boxes_are_counted
+    层级: 集成
+  假设 计划含 `- [x]` 行
+  当 解析计划
+  Then `checked` 计入这些行（2026-10-25 修正：`%[xX%]` 把方括号转义成
+    字面量，计数恒为 0，并行写守卫与 stop 门的进展信号因此失效）
+
+场景: 超帽的中文计划仍完整注入
+  测试:
+    过滤: test_planning_cjk_view_past_cap_still_injects
+    层级: 集成
+  假设 计划视图超过 PLAN_VIEW_CAP 且截断点落在多字节 CJK 字符中间
+  当 `user_prompt_submit` 触发
+  Then 注入体非空、标注 truncated、且为合法 UTF-8（2026-10-25 修正：按字节
+    截断劈裂字符后，`shadow.hashing` 的 String 转换抛错被外层 pcall 吞掉，
+    整条注入静默消失）
 
 场景: 写计划文件才提醒
   测试:

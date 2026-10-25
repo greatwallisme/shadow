@@ -14,8 +14,8 @@ local frame = {}
 local OPEN = "===BEGIN-PWF-DATA==="
 local CLOSE = "===END-PWF-DATA==="
 
--- 注入体的字节上限。与 CC 的 65536 同量级，避免一份异常大的计划把回合
--- 请求撑到必须压缩。
+-- 计划视图与 progress 尾的字节上限。与 CC 的 65536 同量级，避免一份异常大的
+-- 计划把回合请求撑到必须压缩。截断走 `utf8_safe_cut`，绝不切断多字节字符。
 frame.PLAN_VIEW_CAP = 65536
 frame.PROGRESS_VIEW_CAP = 32768
 
@@ -29,16 +29,50 @@ end
 
 frame.normalize_timestamps = normalize_timestamps
 
--- 取前 limit 个字节。lua 字符串是字节串，直接切。
+-- 取前 limit 个字节，且**绝不切断多字节字符**。
+--
+-- lua 字符串是字节串，`sub(1, limit)` 会把一个 3 字节的 CJK 字符劈成两半；
+-- 残缺字节串随后进任何 `shadow.*` 原生调用都会在 mlua 的 `String` 转换处
+-- 报 `incomplete utf-8 byte sequence`。调用方（`compose_injection` 的指纹
+-- 计算）在 pcall 里，于是整个注入体静默消失——计划写到 64 KiB 之后变成
+-- 随机失效（2026-10-25 实测：截断点错一个字节，hook 输出从 66 KB 变 0）。
+--
+-- 修法：若切点落在字符内部（该字节是 10xxxxxx 续字节），向前退到字符首字节。
+-- 最多退 3 字节（UTF-8 单字符上限）。代价是预算内少 1..3 字节，无关紧要。
+local function utf8_safe_cut(text, limit)
+  if limit <= 0 then
+    return ""
+  end
+  if limit >= #text then
+    return text
+  end
+  local cut = limit
+  -- 续字节区间 0x80..0xBF：退到最近的字符首字节，UTF-8 最多 3 次。
+  local back = 0
+  while cut > 0 and back < 3 do
+    local byte = text:byte(cut + 1)
+    if byte == nil or byte < 0x80 or byte > 0xBF then
+      break
+    end
+    cut = cut - 1
+    back = back + 1
+  end
+  return text:sub(1, cut)
+end
+
+-- 取前 limit 个字节（UTF-8 安全）。返回正文与是否截断。
 local function clamp(text, limit)
   if #text <= limit then
     return text, false
   end
-  return text:sub(1, limit), true
+  return utf8_safe_cut(text, limit), true
 end
 
+frame.utf8_safe_cut = utf8_safe_cut
+
 -- 内容指纹：路径 + 视图模式 + 正文的 FNV-1a。用于视图抑制与并行写守卫。
--- stdlib 只有 FNV-1a（无 sha256），对"是否变化"这个用途足够。
+-- FNV-1a 足够：这里只问"是否变化"，不问抗碰撞。stdlib 自 2026-10-24 起也有
+-- `sha256`（catchup 的 nonce/归属标签用它），此处无需换。
 function frame.fingerprint(path, mode, body)
   return shadow.hashing.fnv1a(table.concat({ path, "\0", mode, "\0", body }, ""))
 end

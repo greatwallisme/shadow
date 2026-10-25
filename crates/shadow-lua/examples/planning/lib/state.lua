@@ -1,8 +1,11 @@
 -- planning-with-files 的 shadow lua 移植：跨调用状态。
 --
--- shadow 的 lua hook 拿不到 session id（context 文档里没有，环境白名单也不含
--- SHADOW_SESSION_ID），所以状态只能按**计划路径**键存，不能按会话键存——
--- 这与 CC 自己的已知天花板同构（其并行写守卫也是 plan-path 键）。
+-- shadow 的 lua hook 从 2026-10-24 起能在 context 文档里拿到 `session_id`
+-- （`shadow-hooks` 的 `context_document` 下发；此前只有命令 hook 的
+-- `SHADOW_SESSION_ID` 环境变量，lua 侧无环境，故当时不可见）。键因此按
+-- **会话 + 计划路径** 取（见 init.lua 的 `view_key`）：同项目里两个并行会话
+-- 互不吞掉对方的状态。session_id 缺席时退化为纯计划路径键——那时并行会话
+-- 本来就无法区分，退化是诚实的，不是静默降级。
 --
 -- 落点：模块目录（shadow.fs 的新文件只能落主根 = 模块目录），文件名以点
 -- 开头，不进计划目录、不污染项目。一个状态文件保存全部键，读-改-写整文件
