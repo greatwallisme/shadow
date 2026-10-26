@@ -6851,38 +6851,351 @@ fn streaming_flag_for(kind: &shadow_protocol::EventKind) -> Option<bool> {
     }
 }
 
+/// What the completion face of one turn tells the driver to do next.
+enum TurnSettleOutcome {
+    /// Exit the session: the driver still owes the shared exit funnel, and
+    /// the draw-failure face needs the cursor the funnel persists from.
+    Exit {
+        /// The flusher's landed cursor at the moment the frame failed.
+        residue_cursor: u64,
+    },
+    /// Carry the queued head line (contract 223); `None` lands idle.
+    Next(Option<shadow_core::toolkit::QueuedPrompt>),
+}
+
+/// The completion face of one turn (opt-cli §2.3, batch B16): everything from
+/// "the run future settled" to "the queue's next head is chosen".
+///
+/// Moved out of `drive_turn`'s completion arm VERBATIM. The mechanical edits
+/// are: the twelve-space de-indent, the flusher/lane/notice-slot borrows the
+/// arm no longer owns through the select's scope, and the two `break`s that
+/// became [`TurnSettleOutcome`]. The exit funnel stays with the driver — every
+/// terminal exit still rides ONE body, and `drive_turn` still owns the
+/// twelve `return TurnDrive::Exit` faces the structural guard counts.
+struct SettleCtx<'a> {
+    /// The run future's outcome: the turn's event list, or its failure.
+    result: Result<Vec<shadow_protocol::Event>, shadow_core::LoopError>,
+    /// The recall prefetch started at submission (consumed here, zero-wait).
+    prefetch: Option<shadow_core::memory::RecallPrefetch>,
+    /// The memory face (observation + prefetch consumption).
+    recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
+    agent: &'a mut AgentLoop,
+    model: &'a mut Model,
+    terminal: &'a mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &'a Renderer,
+    store: Option<&'a shadow_rollout::SessionStore>,
+    session_id: Option<&'a str>,
+    branch: &'a str,
+    approval_gate: &'a DialogApprovalGate,
+    notify_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
+    live_seq: u64,
+    flusher: &'a mut LiveTurnFlusher,
+    flush_lane: &'a mut FlushLane,
+    rewake_unlogged: &'a std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
+    rewake_bodies: &'a std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    prompt: &'a mut crate::editing::LineEdit,
+    title_pending: &'a mut bool,
+    diag: Option<&'a shadow_diag::DiagShare>,
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "one turn: submission, live broadcast consumption, mid-turn persistence and the six wake arms of the select share one state machine; splitting the arms would strand the contract commentary from its state"
+    reason = "one turn's completion face: the persistence tail, the recall consumption, the auto-title spawn, the replay, the stats refresh and the 223 queue handoff all read the same per-turn state; splitting them would strand the contract commentary from the state it explains"
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
-)]
-/// Drives one turn from the submitted prompt line to its terminal event.
+async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
+    let SettleCtx {
+        result,
+        prefetch,
+        agent,
+        model,
+        terminal,
+        renderer,
+        store,
+        session_id,
+        branch,
+        approval_gate,
+        notify_rx,
+        question_gate,
+        recaller,
+        live_seq,
+        flusher,
+        flush_lane,
+        rewake_unlogged,
+        rewake_bodies,
+        prompt,
+        title_pending,
+        diag,
+    } = ctx;
+    model.activity = Activity {
+        running: false,
+        streaming: false,
+        ..model.activity
+    };
+    // Queue revision (2026-10-23): a finished turn cannot still
+    // be asking FROM ITSELF, but a detached child may still be
+    // parked on this same gate — that ask must survive its parent
+    // turn (that is what "detached" means). Liveness decides, not
+    // turn identity: prune the dead and resync from the front, so
+    // the pane closes when the queue is empty and keeps showing a
+    // live child's ask otherwise.
+    approval_gate.reset(&mut *notify_rx);
+    sync_approval_dialog(approval_gate, model);
+    // The question twin (contract 189): questions never cross a
+    // delegation boundary (a child context carries no question
+    // gate), so anything left here is dead residue.
+    question_gate.prune();
+    sync_question_dialog(question_gate, model);
+    // Contract 223 2026-09-29b revision (review F-2): the
+    // failure face is tracked so the tail can hand the queue
+    // back to the editor instead of draining it.
+    let mut turn_failed = false;
+    let events = match result {
+        Ok(events) => {
+            // Settle the mid-turn flush task FIRST,
+            // WAITING OUT a still-running write (155
+            // review fix; settle_waiting, 2026-09-21
+            // review fix): a try-observe settle cannot
+            // see a batch whose write has not reported,
+            // and the tail predicate below would filter
+            // a stale cursor and re-append its lines.
+            flusher.settle_waiting(flush_lane).await;
+            // Completion-side persistence (contracts
+            // 149 + 155): the returned list is the
+            // single source; the tail beyond the live
+            // flusher's cursor lands here — whatever a
+            // mid-turn window already wrote is not
+            // duplicated, and any Lagged gap below the
+            // cursor is healed from this same list.
+            if let Some(store) = store {
+                flusher.cursor =
+                    persist_turn_tail(store, session_id, &events, flusher.cursor, model);
+            }
+            // Contract 160: a successful turn feeds the
+            // auto-memory observer (fire-and-forget —
+            // the derivation never blocks the loop).
+            if let Some(recaller) = recaller {
+                recaller.observe(agent, &events).await;
+            }
+            // Contract 192 auto-title: the first completed turn
+            // of a fresh session spawns the title generation.
+            // Fire-and-forget — the loop never waits on the
+            // side request, and maybe_auto_title's own
+            // existence check keeps a racing /rename the
+            // winner. A provider failure is silent by contract.
+            if *title_pending {
+                *title_pending = false;
+                if let (Some(store), Some(sid)) = (store, session_id) {
+                    let tail = shadow_core::agent::conversation_tail_text(agent.messages());
+                    let provider = agent.provider_handle();
+                    let store = store.clone();
+                    let sid = sid.to_owned();
+                    tokio::spawn(async move {
+                        crate::run::maybe_auto_title(provider, store, sid, tail).await;
+                    });
+                }
+            }
+            // Contract 160 revision: consume the recall
+            // prefetch AFTER the turn (zero-wait — an
+            // unsettled selector is dropped). A payload
+            // lands as a tail user reminder message plus
+            // the persisted audit event.
+            if let Some(recaller) = recaller
+                && let Some(prefetch) = prefetch
+                && let Some(injection) = recaller.collect_recall_prefetch(agent, prefetch).await
+            {
+                // Contract 160 (2026-09-03 revision): a failed
+                // injection pushes NO recall event anywhere —
+                // run/rpc already do; persisting and applying
+                // here would write an audit event that does not
+                // match the real context and --resume would
+                // rebuild from it (third-party review MEM-N2).
+                if let Err(e) = agent.inject_memory_recall(&injection.body) {
+                    model.warn_notice(format!("inject failed: {e}"));
+                } else {
+                    // 187-F14: parent-attributed turn id from the
+                    // loop counter, never positional (the tail of
+                    // `events` can be a child-attributed record).
+                    let recall_event = agent.parent_envelope(
+                        events.last().map_or(1, |e| e.seq + 1),
+                        shadow_protocol::EventKind::MemoryRecallInjected {
+                            topics: injection.stems,
+                            content: injection.body,
+                        },
+                    );
+                    if let Some(store) = store {
+                        persist_turn_tail(
+                            store,
+                            session_id,
+                            std::slice::from_ref(&recall_event),
+                            0,
+                            model,
+                        );
+                    }
+                    model.apply(recall_event);
+                    model.flush_text();
+                }
+            }
+            events
+        }
+        Err(e) => {
+            // A failed turn is visible: the loop's error
+            // event is rendered and stderr carries the
+            // diagnostic — never a silent no-op (contract
+            // 052). The terminal events are persisted so
+            // the prompt has a matching terminal event
+            // and a resume stays well-formed (contract
+            // 065).
+            if let Some(store) = store {
+                // The failed turn's retained view is
+                // the single source here; settle —
+                // waiting out an in-flight write —
+                // first so the tail predicate sees
+                // the flush task's true disk state.
+                flusher.settle_waiting(flush_lane).await;
+                flusher.cursor = persist_turn_tail(
+                    store,
+                    session_id,
+                    agent.last_events(),
+                    flusher.cursor,
+                    model,
+                );
+            }
+            let events = agent.last_events().to_vec();
+            model.error_notice(format!("turn failed: {e}"));
+            turn_failed = true;
+            events
+        }
+    };
+    for event in events {
+        // Live-path dedup (contract 149): events the
+        // broadcast arm already applied are skipped;
+        // the tail (final events racing the future's
+        // completion) still lands here.
+        if event.seq <= live_seq {
+            continue;
+        }
+        if let Some(streaming) = streaming_flag_for(&event.kind) {
+            model.activity.streaming = streaming;
+        }
+        model.apply(event);
+    }
+    model.flush_text();
+    refresh_stats(agent, model, branch, diag);
+    // Draw the post-turn state BEFORE breaking: the
+    // completion arm is the last guaranteed frame of
+    // the turn — the idle loop only draws on keys, so
+    // skipping this left the final replay invisible
+    // until the next keystroke. RunDone is an
+    // immediate wake (contract 176).
+    if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow
+        && terminal.draw(|frame| renderer.draw(frame, model)).is_err()
+    {
+        let residue_cursor = flusher.cursor;
+        return TurnSettleOutcome::Exit { residue_cursor };
+    }
+    // A cancelled / failed turn must not poison the next
+    // prompt: reset clears the cancellation so the loop
+    // can keep running (contract 052).
+    agent.reset();
+    if turn_failed {
+        // Contract 223 2026-09-29b revision (review F-2): a
+        // FAILED turn does not drain the queue — the remaining
+        // lines restore into the editor (the interrupt shape,
+        // the shared draft-preserving merge), so a dead provider
+        // cannot burn the FIFO one `turn failed` notice per
+        // line. After an interrupt the queue is already empty:
+        // the restore is a no-op there. Spec 223 defines drain
+        // on turn COMPLETION only; the failure face lands idle
+        // with the text intact.
+        restore_queue_into_editor(&model.queued, prompt);
+        // REQ-SHADOW-041: a FAILED turn still logs the
+        // completions the busy arm drained — the observability
+        // events survive the failure face even though the 223
+        // revision stops the body chain here (the same
+        // no-auto-submit discipline the user FIFO follows; the
+        // undelivered bodies drop with the slot, their facts
+        // ride the events).
+        if let Ok(mut slot) = rewake_unlogged.lock() {
+            let drained = std::mem::take(&mut *slot);
+            log_rewake_events(agent, model, store, session_id, &drained);
+        }
+        return TurnSettleOutcome::Next(None);
+    }
+    // Contract 223: a queued line becomes the next submission —
+    // popped here so the preview count drops with the finished
+    // turn, then handed to the idle submit chain by the tail.
+    // REQ-SHADOW-041: the mid-turn completions log their events
+    // here (the agent is free again — envelope clock + turn
+    // attribution), and their undelivered bodies join BEHIND
+    // any user lines as the next submissions.
+    if let Ok(mut slot) = rewake_unlogged.lock() {
+        let drained = std::mem::take(&mut *slot);
+        log_rewake_events(agent, model, store, session_id, &drained);
+    }
+    if let Ok(mut slot) = rewake_bodies.lock() {
+        for body in std::mem::take(&mut *slot) {
+            if !model.queued.push_harness(body) {
+                model.warn_notice("rewake body dropped: the queued-input queue is full".to_owned());
+            }
+        }
+    }
+    TurnSettleOutcome::Next(model.queued.pop_first())
+}
+
+/// What one turn gathers BEFORE its run future is pinned (opt-cli §2.3, batch
+/// B16): the wake handles, the mid-turn slots, the live-snapshot handles and
+/// the per-turn persistence cursor.
 ///
-/// Extracted verbatim from `event_loop`'s submit arm: `continue` faces of
-/// the idle loop became [`TurnDrive::Handled`], session exit faces became
-/// [`TurnDrive::Exit`], and the two loop-local `continue`s (the live-seq
-/// dedup and the mid-turn dialog key) are unchanged.
+/// These are exactly the values that MUST be taken before `run_turn` borrows
+/// the agent mutably — a mid-turn reader cannot borrow it again, which is why
+/// every handle here is a clone or an `Arc`. Returning them as one struct makes
+/// that ordering a type, not a comment: `TurnLive::snapshot` runs first, and
+/// only the caller can pin the future afterwards.
+///
+/// The body is `drive_turn`'s original opening MOVED VERBATIM (the submission,
+/// the 224 injection-source installation and the prompt persistence included).
+struct TurnLive {
+    rewake_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    rewake_runner: Option<std::sync::Arc<shadow_hooks::HookRunner>>,
+    rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
+    turn_history_entries: Vec<shadow_rollout::HistoryEntry>,
+    prefetch: Option<shadow_core::memory::RecallPrefetch>,
+    ticker: tokio::time::Interval,
+    turn_started: std::time::Instant,
+    turn_rx: tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
+    live_seq: u64,
+    lagged_total: u64,
+    flusher: LiveTurnFlusher,
+    flush_lane: FlushLane,
+    ctx_snapshot: shadow_core::agent::CtxSnapshot,
+    hit_rate_snapshot: shadow_core::agent::HitRateSnapshot,
+    compaction_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    events_mirror: std::sync::Arc<std::sync::RwLock<Vec<shadow_protocol::Event>>>,
+    subagent_runner: Option<std::sync::Arc<dyn shadow_core::toolkit::SubagentRunner>>,
+}
+
+/// The pre-run face of one turn (see [`TurnLive`]).
+///
+/// `Err` is the failed-submission face: the caller returns that outcome
+/// directly, because a submission that never reached the model has no turn to
+/// settle.
 #[allow(
-    clippy::needless_pass_by_value,
-    reason = "the shutdown receiver and the cancel flag are cheap handles consumed by the select arms' ownership"
+    clippy::too_many_lines,
+    reason = "one turn's pre-run face: the submission, the 224 injection-source installation, the live-handle captures and the prompt persistence are ONE ordered act — every handle must be taken before the run future pins `agent`, so splitting them would scatter that ordering and make the borrow rule invisible"
 )]
-#[expect(
+#[allow(
     clippy::too_many_arguments,
-    reason = "documented above; the turn touches every loop collaborator by design"
+    reason = "the pre-run face touches exactly the collaborators the submission needs; a narrower signature would force the caller to re-borrow them"
 )]
-async fn drive_turn(
+async fn snapshot_turn(
     line: &str,
     origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    renderer: &Renderer,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
-    branch: &str,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: &shadow_core::toolkit::ParkQuestionGate,
@@ -6891,20 +7204,8 @@ async fn drive_turn(
     recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
     memory_arms: &MemoryArms,
     history: Option<&shadow_rollout::HistoryLog>,
-    rx: &mut tokio::sync::mpsc::Receiver<Event>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    cancel: &std::sync::atomic::AtomicBool,
-    router: &mut RouterState,
-    prompt: &mut crate::editing::LineEdit,
-    history_nav: &mut crate::history::HistoryNav,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
-    title_pending: &mut bool,
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
-    // REQ-SHADOW-047: the diagnostics face — the ticker's resource readout
-    // source and the mid-turn alert drain channel.
-    diag: Option<&shadow_diag::DiagShare>,
-    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
-) -> TurnDrive {
+) -> Result<TurnLive, TurnDrive> {
     // REQ-SHADOW-041: the wake source and the runner handle, read PER TURN
     // — a /reload swaps the runner mid-session and an old handle would go
     // silent forever. The HANDLE (not the agent) is what the busy select
@@ -7061,10 +7362,10 @@ async fn drive_turn(
             // next head rides the same drain chain (history record + route),
             // and an empty queue lands idle. `TurnDrive::Handled` therefore
             // always implies an empty queue (the drain chain relies on it).
-            return match model.queued.pop_first() {
+            return Err(match model.queued.pop_first() {
                 Some(next) => TurnDrive::Queued(next),
                 None => TurnDrive::Handled,
-            };
+            });
         }
     };
     // The prompt enters the session JSONL before the turn runs, so
@@ -7094,13 +7395,13 @@ async fn drive_turn(
     // single-sourced on the same event stream. Subscribing before
     // the future is pinned keeps the immutable borrow clear of the
     // mutable borrow `run` holds on the agent.
-    let mut turn_rx = agent.subscribe();
-    let mut live_seq: u64 = 0;
+    let turn_rx = agent.subscribe();
+    let live_seq: u64 = 0;
     // The cumulative dropped-event count behind the coalesced lag notice
     // (2026-10-20): a long delegation's reasoning stream overflows the
     // 256-slot bus repeatedly, and one notice per `Lagged` filled the
     // timeline and evicted the `task` cards.
-    let mut lagged_total: u64 = 0;
+    let lagged_total: u64 = 0;
     // A fresh turn must not inherit queued decisions from a
     // cancelled/dead predecessor (contract 153).
     approval_gate.reset(notify_rx);
@@ -7112,8 +7413,8 @@ async fn drive_turn(
     // cursor, so no state leaks across turns. The flush lane
     // carries each throttled batch to a blocking task, so the
     // fsync never stalls this loop (155 review fix).
-    let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
-    let mut flush_lane = FlushLane::new();
+    let flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
+    let flush_lane = FlushLane::new();
     // Live ctx-usage handle (contract 176): cloned BEFORE the
     // turn future pins the `&mut agent` borrow — the clone
     // observes every publication the loop makes mid-turn, which
@@ -7143,6 +7444,206 @@ async fn drive_turn(
     // read is impossible mid-turn for the same borrow reason the other
     // handles above are captured here.
     let subagent_runner = agent.tool_context().subagent().cloned();
+    Ok(TurnLive {
+        rewake_notify,
+        rewake_runner,
+        rewake_bodies,
+        rewake_unlogged,
+        turn_history_entries,
+        prefetch,
+        ticker,
+        turn_started,
+        turn_rx,
+        live_seq,
+        lagged_total,
+        flusher,
+        flush_lane,
+        ctx_snapshot,
+        hit_rate_snapshot,
+        compaction_flag,
+        events_mirror,
+        subagent_runner,
+    })
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one turn: submission, live broadcast consumption, mid-turn persistence and the six wake arms of the select share one state machine; splitting the arms would strand the contract commentary from its state"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
+)]
+/// Drives one turn from the submitted prompt line to its terminal event.
+///
+/// Extracted verbatim from `event_loop`'s submit arm: `continue` faces of
+/// the idle loop became [`TurnDrive::Handled`], session exit faces became
+/// [`TurnDrive::Exit`], and the two loop-local `continue`s (the live-seq
+/// dedup and the mid-turn dialog key) are unchanged.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the shutdown receiver and the cancel flag are cheap handles consumed by the select arms' ownership"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "documented above; the turn touches every loop collaborator by design"
+)]
+async fn drive_turn(
+    line: &str,
+    origin: shadow_core::toolkit::QueuedOrigin,
+    agent: &mut AgentLoop,
+    model: &mut Model,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &Renderer,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    branch: &str,
+    approval_gate: &DialogApprovalGate,
+    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &shadow_core::toolkit::ParkQuestionGate,
+    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
+    tool_context: &shadow_core::ToolContext,
+    recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
+    memory_arms: &MemoryArms,
+    history: Option<&shadow_rollout::HistoryLog>,
+    rx: &mut tokio::sync::mpsc::Receiver<Event>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    cancel: &std::sync::atomic::AtomicBool,
+    router: &mut RouterState,
+    prompt: &mut crate::editing::LineEdit,
+    history_nav: &mut crate::history::HistoryNav,
+    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    title_pending: &mut bool,
+    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    // REQ-SHADOW-047: the diagnostics face — the ticker's resource readout
+    // source and the mid-turn alert drain channel.
+    diag: Option<&shadow_diag::DiagShare>,
+    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+) -> TurnDrive {
+    match snapshot_turn(
+        line,
+        origin,
+        agent,
+        model,
+        store,
+        session_id,
+        approval_gate,
+        notify_rx,
+        question_gate,
+        question_rx,
+        tool_context,
+        recaller.clone(),
+        memory_arms,
+        history,
+        rewake_chain,
+    )
+    .await
+    {
+        Ok(gathered) => {
+            drive_loop(
+                gathered,
+                agent,
+                model,
+                terminal,
+                renderer,
+                store,
+                session_id,
+                branch,
+                approval_gate,
+                notify_rx,
+                question_gate,
+                question_rx,
+                tool_context,
+                recaller.as_ref(),
+                rx,
+                shutdown_rx,
+                cancel,
+                router,
+                prompt,
+                history_nav,
+                debug_tx,
+                title_pending,
+                rewake_chain,
+                diag,
+                diag_alert_rx,
+            )
+            .await
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+/// The drive phase of one turn (opt-cli §2.3, batch B16): the select loop
+/// that consumes the run future, the live bus, the dialogs, the ticker and the
+/// keyboard until the turn reaches a terminal face.
+///
+/// Moved out of `drive_turn` VERBATIM. [`TurnLive`] arrives BY VALUE and is
+/// destructured at the head, so every per-turn mutable (`live_seq`,
+/// `lagged_total`, `flusher`, `flush_lane`, `ticker`, `turn_rx`) keeps its name
+/// and the loop body needs no rewriting. The twelve terminal-exit faces and the
+/// shared exit funnel they ride are unchanged — the structural guards count
+/// them across `drive_turn`'s whole production tail, which is why this function
+/// sits directly below its caller.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one turn's select: the nine wake arms share one state machine, and the contract commentary that explains each arm belongs beside it"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
+)]
+async fn drive_loop(
+    gathered: TurnLive,
+    agent: &mut AgentLoop,
+    model: &mut Model,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &Renderer,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    branch: &str,
+    approval_gate: &DialogApprovalGate,
+    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &shadow_core::toolkit::ParkQuestionGate,
+    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
+    tool_context: &shadow_core::ToolContext,
+    recaller: Option<&std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
+    rx: &mut tokio::sync::mpsc::Receiver<Event>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    cancel: &std::sync::atomic::AtomicBool,
+    router: &mut RouterState,
+    prompt: &mut crate::editing::LineEdit,
+    history_nav: &mut crate::history::HistoryNav,
+    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    title_pending: &mut bool,
+    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    diag: Option<&shadow_diag::DiagShare>,
+    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+) -> TurnDrive {
+    let TurnLive {
+        rewake_notify,
+        rewake_runner,
+        rewake_bodies,
+        rewake_unlogged,
+        turn_history_entries,
+        prefetch,
+        mut ticker,
+        turn_started,
+        mut turn_rx,
+        mut live_seq,
+        mut lagged_total,
+        mut flusher,
+        mut flush_lane,
+        ctx_snapshot,
+        hit_rate_snapshot,
+        compaction_flag,
+        events_mirror,
+        subagent_runner,
+    } = gathered;
+    #[allow(
+        unused_mut,
+        reason = "the shutdown watch is polled by `changed()`, which takes `&mut self` through the select"
+    )]
+    let mut shutdown_rx = shutdown_rx;
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
@@ -7180,245 +7681,49 @@ async fn drive_turn(
                 // The future has completed: dropping it releases
                 // the mutable borrow so the agent can be reset.
                 drop(run);
-                model.activity = Activity {
-                    running: false,
-                    streaming: false,
-                    ..model.activity
-                };
-                // Queue revision (2026-10-23): a finished turn cannot still
-                // be asking FROM ITSELF, but a detached child may still be
-                // parked on this same gate — that ask must survive its parent
-                // turn (that is what "detached" means). Liveness decides, not
-                // turn identity: prune the dead and resync from the front, so
-                // the pane closes when the queue is empty and keeps showing a
-                // live child's ask otherwise.
-                approval_gate.reset(&mut *notify_rx);
-                sync_approval_dialog(approval_gate, model);
-                // The question twin (contract 189): questions never cross a
-                // delegation boundary (a child context carries no question
-                // gate), so anything left here is dead residue.
-                question_gate.prune();
-                sync_question_dialog(question_gate, model);
-                // Contract 223 2026-09-29b revision (review F-2): the
-                // failure face is tracked so the tail can hand the queue
-                // back to the editor instead of draining it.
-                let mut turn_failed = false;
-                let events = match result {
-                    Ok(events) => {
-                        // Settle the mid-turn flush task FIRST,
-                        // WAITING OUT a still-running write (155
-                        // review fix; settle_waiting, 2026-09-21
-                        // review fix): a try-observe settle cannot
-                        // see a batch whose write has not reported,
-                        // and the tail predicate below would filter
-                        // a stale cursor and re-append its lines.
-                        flusher.settle_waiting(&mut flush_lane).await;
-                        // Completion-side persistence (contracts
-                        // 149 + 155): the returned list is the
-                        // single source; the tail beyond the live
-                        // flusher's cursor lands here — whatever a
-                        // mid-turn window already wrote is not
-                        // duplicated, and any Lagged gap below the
-                        // cursor is healed from this same list.
-                        if let Some(store) = store {
-                            flusher.cursor = persist_turn_tail(
-                                store,
-                                session_id,
-                                &events,
-                                flusher.cursor,
-                                model,
-                            );
-                        }
-                        // Contract 160: a successful turn feeds the
-                        // auto-memory observer (fire-and-forget —
-                        // the derivation never blocks the loop).
-                        if let Some(recaller) = recaller.as_deref() {
-                            recaller.observe(agent, &events).await;
-                        }
-                        // Contract 192 auto-title: the first completed turn
-                        // of a fresh session spawns the title generation.
-                        // Fire-and-forget — the loop never waits on the
-                        // side request, and maybe_auto_title's own
-                        // existence check keeps a racing /rename the
-                        // winner. A provider failure is silent by contract.
-                        if *title_pending {
-                            *title_pending = false;
-                            if let (Some(store), Some(sid)) = (store, session_id) {
-                                let tail =
-                                    shadow_core::agent::conversation_tail_text(agent.messages());
-                                let provider = agent.provider_handle();
-                                let store = store.clone();
-                                let sid = sid.to_owned();
-                                tokio::spawn(async move {
-                                    crate::run::maybe_auto_title(provider, store, sid, tail)
-                                        .await;
-                                });
-                            }
-                        }
-                        // Contract 160 revision: consume the recall
-                        // prefetch AFTER the turn (zero-wait — an
-                        // unsettled selector is dropped). A payload
-                        // lands as a tail user reminder message plus
-                        // the persisted audit event.
-                        if let Some(recaller) = recaller.as_deref()
-                            && let Some(prefetch) = prefetch
-                            && let Some(injection) = recaller
-                                .collect_recall_prefetch(agent, prefetch)
-                                .await
-                        {
-                            // Contract 160 (2026-09-03 revision): a failed
-                            // injection pushes NO recall event anywhere —
-                            // run/rpc already do; persisting and applying
-                            // here would write an audit event that does not
-                            // match the real context and --resume would
-                            // rebuild from it (third-party review MEM-N2).
-                            if let Err(e) = agent.inject_memory_recall(&injection.body) {
-                                model.warn_notice(format!("inject failed: {e}"));
-                            } else {
-                                // 187-F14: parent-attributed turn id from the
-                                // loop counter, never positional (the tail of
-                                // `events` can be a child-attributed record).
-                                let recall_event = agent.parent_envelope(
-                                    events.last().map_or(1, |e| e.seq + 1),
-                                    shadow_protocol::EventKind::MemoryRecallInjected {
-                                        topics: injection.stems,
-                                        content: injection.body,
-                                    },
-                                );
-                                if let Some(store) = store {
-                                    persist_turn_tail(
-                                        store,
-                                        session_id,
-                                        std::slice::from_ref(&recall_event),
-                                        0,
-                                        model,
-                                    );
-                                }
-                                model.apply(recall_event);
-                                model.flush_text();
-                            }
-                        }
-                        events
-                    }
-                    Err(e) => {
-                        // A failed turn is visible: the loop's error
-                        // event is rendered and stderr carries the
-                        // diagnostic — never a silent no-op (contract
-                        // 052). The terminal events are persisted so
-                        // the prompt has a matching terminal event
-                        // and a resume stays well-formed (contract
-                        // 065).
-                        if let Some(store) = store {
-                            // The failed turn's retained view is
-                            // the single source here; settle —
-                            // waiting out an in-flight write —
-                            // first so the tail predicate sees
-                            // the flush task's true disk state.
-                            flusher.settle_waiting(&mut flush_lane).await;
-                            flusher.cursor = persist_turn_tail(
-                                store,
-                                session_id,
-                                agent.last_events(),
-                                flusher.cursor,
-                                model,
-                            );
-                        }
-                        let events = agent.last_events().to_vec();
-                        model.error_notice(format!("turn failed: {e}"));
-                        turn_failed = true;
-                        events
+                let settled = turn_settle(SettleCtx {
+                    result,
+                    prefetch,
+                    recaller: recaller.map(std::convert::AsRef::as_ref),
+                    agent,
+                    model,
+                    terminal,
+                    renderer,
+                    store,
+                    session_id,
+                    branch,
+                    approval_gate,
+                    notify_rx,
+                    question_gate,
+                    live_seq,
+                    flusher: &mut flusher,
+                    flush_lane: &mut flush_lane,
+                    rewake_unlogged: &rewake_unlogged,
+                    rewake_bodies: &rewake_bodies,
+                    prompt,
+                    title_pending,
+                    diag,
+                })
+                .await;
+                let next = match settled {
+                    TurnSettleOutcome::Next(next) => next,
+                    TurnSettleOutcome::Exit { residue_cursor } => {
+                        turn_exit_harvest(
+                            agent,
+                            model,
+                            store,
+                            session_id,
+                            &mut flusher,
+                            &mut flush_lane,
+                            &rewake_unlogged,
+                            rewake_runner.as_ref(),
+                            residue_cursor,
+                        )
+                        .await;
+                        return TurnDrive::Exit;
                     }
                 };
-                for event in events {
-                    // Live-path dedup (contract 149): events the
-                    // broadcast arm already applied are skipped;
-                    // the tail (final events racing the future's
-                    // completion) still lands here.
-                    if event.seq <= live_seq {
-                        continue;
-                    }
-                    if let Some(streaming) = streaming_flag_for(&event.kind) {
-                        model.activity.streaming = streaming;
-                    }
-                    model.apply(event);
-                }
-                model.flush_text();
-                refresh_stats(agent, model, branch, diag);
-                // Draw the post-turn state BEFORE breaking: the
-                // completion arm is the last guaranteed frame of
-                // the turn — the idle loop only draws on keys, so
-                // skipping this left the final replay invisible
-                // until the next keystroke. RunDone is an
-                // immediate wake (contract 176).
-                if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow
-                    && terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                {
-                        let residue_cursor = flusher.cursor;
-                    turn_exit_harvest(
-                        agent,
-                        model,
-                        store,
-                        session_id,
-                        &mut flusher,
-                        &mut flush_lane,
-                        &rewake_unlogged,
-                        rewake_runner.as_ref(),
-                        residue_cursor,
-                    )
-                    .await;
-                    return TurnDrive::Exit;
-                }
-                // A cancelled / failed turn must not poison the next
-                // prompt: reset clears the cancellation so the loop
-                // can keep running (contract 052).
-                agent.reset();
-                if turn_failed {
-                    // Contract 223 2026-09-29b revision (review F-2): a
-                    // FAILED turn does not drain the queue — the remaining
-                    // lines restore into the editor (the interrupt shape,
-                    // the shared draft-preserving merge), so a dead provider
-                    // cannot burn the FIFO one `turn failed` notice per
-                    // line. After an interrupt the queue is already empty:
-                    // the restore is a no-op there. Spec 223 defines drain
-                    // on turn COMPLETION only; the failure face lands idle
-                    // with the text intact.
-                    restore_queue_into_editor(&model.queued, prompt);
-                    // REQ-SHADOW-041: a FAILED turn still logs the
-                    // completions the busy arm drained — the observability
-                    // events survive the failure face even though the 223
-                    // revision stops the body chain here (the same
-                    // no-auto-submit discipline the user FIFO follows; the
-                    // undelivered bodies drop with the slot, their facts
-                    // ride the events).
-                    if let Ok(mut slot) = rewake_unlogged.lock() {
-                        let drained = std::mem::take(&mut *slot);
-                        log_rewake_events(agent, model, store, session_id, &drained);
-                    }
-                    break None;
-                }
-                // Contract 223: a queued line becomes the next submission —
-                // popped here so the preview count drops with the finished
-                // turn, then handed to the idle submit chain by the tail.
-                // REQ-SHADOW-041: the mid-turn completions log their events
-                // here (the agent is free again — envelope clock + turn
-                // attribution), and their undelivered bodies join BEHIND
-                // any user lines as the next submissions.
-                if let Ok(mut slot) = rewake_unlogged.lock() {
-                    let drained = std::mem::take(&mut *slot);
-                    log_rewake_events(agent, model, store, session_id, &drained);
-                }
-                if let Ok(mut slot) = rewake_bodies.lock() {
-                    for body in std::mem::take(&mut *slot) {
-                        if !model.queued.push_harness(body) {
-                            model.warn_notice(
-                                "rewake body dropped: the queued-input queue is full".to_owned(),
-                            );
-                        }
-                    }
-                }
-                break model.queued.pop_first();
+                break next;
             }
             // Turn-loop hangup arm (shadow-145): drain and exit.
             _ = shutdown_rx.changed() => {
@@ -13977,9 +14282,11 @@ mod tests {
             .map_or(source.as_str(), |pos| &source[..pos]);
         // The turn driver installs the wake: the runner handle (the turn
         // future owns the exclusive agent borrow) and the mid-turn slot.
+        // Batch B16 moved that installation into `snapshot_turn` (the pre-run
+        // face), so the slice starts there; every assertion is unchanged.
         let driver_start = production
-            .find("async fn drive_turn(")
-            .expect("the turn driver exists");
+            .find("async fn snapshot_turn(")
+            .expect("the turn driver's pre-run face exists");
         let driver = &production[driver_start..];
         assert!(
             driver.contains("agent.hook_runner_handle()"),
@@ -14008,10 +14315,22 @@ mod tests {
             source_arm.contains("bodies.lock()") && source_arm.contains("std::mem::take"),
             "the queued source drains the bodies slot"
         );
-        // The completion arm logs the unlogged notices and queues leftovers.
-        let completion = &driver[driver
-            .find("rewake_unlogged.lock()")
-            .expect("the unlogged slot exists")..];
+        // The completion face logs the unlogged notices and queues
+        // leftovers. Batch B16 moved that face into `turn_settle`, so the
+        // slice follows the body; the assertion is unchanged.
+        let settle_start = production
+            .find("async fn turn_settle(")
+            .expect("the completion face exists");
+        let completion = &production[settle_start..];
+        // The whole face: the notices it drains are logged AFTER the
+        // cancellation reset, so the window is the function's own body.
+        let completion = &completion[..completion
+            .find("\n}\n")
+            .expect("the completion face closes at column 0")];
+        assert!(
+            completion.contains("rewake_unlogged.lock()"),
+            "the unlogged slot is drained by the completion face"
+        );
         assert!(
             completion.contains("log_rewake_events("),
             "the completion arm mints the hook_rewake events"
@@ -14112,9 +14431,12 @@ mod tests {
         let production = source
             .find("mod tests {")
             .map_or(source.as_str(), |pos| &source[..pos]);
+        // Batch B16: the flusher is built by the pre-run face now, so the
+        // window starts at the turn driver itself — the select, its `biased;`
+        // and the hangup arm are all still inside that function.
         let flusher_pos = production
-            .find("let mut flusher = LiveTurnFlusher::new")
-            .expect("the turn loop flusher exists");
+            .find("async fn drive_turn(")
+            .expect("the turn driver exists");
         let rest = &production[flusher_pos..];
         let sel_pos = rest.find("tokio::select!").expect("the turn select exists");
         let run_pos = rest[sel_pos..]
@@ -15484,11 +15806,16 @@ mod tests {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
-        let arm = source
-            .split("result = &mut run => {")
+        // Batch B16: the completion face moved out of the select arm into
+        // `turn_settle` (opt-cli §2.3), so the anchor follows the body — the
+        // assertions below are unchanged.
+        let settle = source
+            .split("async fn turn_settle(")
             .nth(1)
-            .expect("the completion arm exists");
-        let body = &arm[..arm.find("_ = shutdown_rx.changed()").expect("next arm")];
+            .expect("the completion face exists");
+        let body = &settle[..settle
+            .find("agent.reset();")
+            .expect("the completion face ends at the reset")];
         assert!(
             body.contains("approval_gate.reset(&mut *notify_rx)"),
             "the completion arm prunes dead asks at the boundary"
