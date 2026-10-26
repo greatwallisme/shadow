@@ -9,6 +9,7 @@
 //! stdout keeps data; progress and interactive output go to stderr.
 
 mod add_dir;
+mod assembly;
 mod cd;
 mod completion;
 pub mod diag;

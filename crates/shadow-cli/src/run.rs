@@ -9131,7 +9131,10 @@ mod tests {
         // (contract 117 guard self-reference). The call patterns are
         // format-tolerant (`last_compact_index(` rather than the full call,
         // which rustfmt may split across lines).
-        for file in ["src/run.rs", "src/interactive.rs"] {
+        // Batch B17: the interactive resume seed moved into the assembly
+        // layer, so its slice is `src/assembly/mod.rs` — the assertion set is
+        // unchanged.
+        for file in ["src/run.rs", "src/assembly/mod.rs"] {
             let source =
                 std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), file))
                     .expect("source readable");
@@ -9874,7 +9877,7 @@ mod tests {
                 .is_some_and(|prompt| prompt.contains("# Shadow")),
             "interactive-shaped assembly carries the baseline"
         );
-        assert_entry_orders_prompt_after_limits("interactive.rs");
+        assert_entry_orders_prompt_after_limits("assembly/mod.rs");
     }
 
     #[test]
@@ -11498,7 +11501,9 @@ mod tests {
         // Structural arms: the three REAL entry files route through the
         // shared assembly (run.rs's own call + interactive.rs + rpc.rs).
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        for entry_file in ["interactive.rs", "rpc.rs"] {
+        // Batch B17: the interactive entry's prompt assembly lives in the
+        // assembly layer now; rpc still assembles in its own file.
+        for entry_file in ["assembly/mod.rs", "rpc.rs"] {
             let source = std::fs::read_to_string(manifest_dir.join("src").join(entry_file))
                 .unwrap_or_else(|e| panic!("{entry_file}: {e}"));
             let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
@@ -14695,10 +14700,10 @@ shadow.register_tool(
         );
         assert_call_gated_207("run.rs", "attach_lsp_faces(context, lsp_manager.as_ref())");
         assert_call_gated_207(
-            "interactive.rs",
+            "assembly/mod.rs",
             "crate::run::wire_lsp_into_registry(&registry",
         );
-        assert_call_gated_207("interactive.rs", "crate::run::attach_lsp_faces(context");
+        assert_call_gated_207("assembly/mod.rs", "crate::run::attach_lsp_faces(context");
         assert_call_gated_207("serve.rs", "crate::run::wire_lsp_into_registry(&registry");
         assert_call_gated_207("serve.rs", "crate::run::attach_lsp_faces(context");
     }
@@ -15075,7 +15080,7 @@ shadow.register_tool(
             "wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)",
         );
         assert_call_gated_207(
-            "interactive.rs",
+            "assembly/mod.rs",
             "crate::run::wire_lua_into_registry(&mut registry",
         );
         assert_call_gated_207(
@@ -15088,7 +15093,7 @@ shadow.register_tool(
         // in all three entries.
         assert_call_gated_207("run.rs", "flag_state_from(config.as_ref())");
         assert_call_gated_207(
-            "interactive.rs",
+            "assembly/mod.rs",
             "crate::run::flag_state_from(config.as_ref())",
         );
         assert_call_gated_207("serve.rs", "crate::run::flag_state_from(config.as_ref())");

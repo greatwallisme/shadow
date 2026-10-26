@@ -1033,7 +1033,8 @@ fn guard_three_modes_share_runtime_wiring() {
     // subagent + compaction wiring cannot drift across the entry points
     // (contracts 101/102/110).
     let run = cli_source("run.rs");
-    let interactive = cli_source("interactive.rs");
+    // Batch B17: the interactive assembly moved into `src/assembly/mod.rs`.
+    let interactive = cli_source("assembly/mod.rs");
     let rpc = cli_source("rpc.rs");
     let run_main = run
         .split("pub async fn run(")
@@ -1095,7 +1096,8 @@ fn test_build_agent_wires_compactor() {
         "the core assembly attaches the compactor"
     );
     let run = cli_source("run.rs");
-    let interactive = cli_source("interactive.rs");
+    // Batch B17: the interactive assembly moved into `src/assembly/mod.rs`.
+    let interactive = cli_source("assembly/mod.rs");
     let rpc = cli_source("rpc.rs");
     assert!(
         run.contains("wire_runtime_capabilities")
@@ -1111,7 +1113,8 @@ fn test_build_agent_wires_compactor() {
 /// silent defaults.
 #[test]
 fn test_collapse_settings_ride_every_entry_assembly() {
-    for face in ["run.rs", "interactive.rs", "rpc.rs", "serve.rs"] {
+    // Batch B17: the interactive entry's assembly lives in assembly/mod.rs.
+    for face in ["run.rs", "assembly/mod.rs", "rpc.rs", "serve.rs"] {
         let source = cli_source(face);
         assert!(
             source.contains("collapse_settings_from_config"),
@@ -1130,7 +1133,8 @@ fn test_collapse_settings_ride_every_entry_assembly() {
 /// bare `None` wiring makes this red).
 #[test]
 fn test_resume_agent_derives_session_summary_path() {
-    let interactive = cli_source("interactive.rs");
+    // Batch B17: the interactive assembly moved into `src/assembly/mod.rs`.
+    let interactive = cli_source("assembly/mod.rs");
     assert!(
         interactive.contains("session_summary_path_for(id)"),
         "the resume path derives the session summary path"
@@ -1181,7 +1185,8 @@ fn test_session_limits_resolver_lives_in_shared_layer() {
         run.contains("shadow_config::resolve_session_limits"),
         "the run assembly resolves through the shared layer"
     );
-    for module in ["src/interactive.rs", "src/rpc.rs"] {
+    // Batch B17: the interactive assembly lives in src/assembly/mod.rs.
+    for module in ["src/assembly/mod.rs", "src/rpc.rs"] {
         let source = std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), module))
             .unwrap_or_else(|_| panic!("{module} readable"));
         assert!(
@@ -1268,24 +1273,36 @@ fn test_interactive_precheck_precedes_provider() {
     // shared precheck PHYSICALLY precedes build_provider — the F5 promise
     // (config errors surface before provider diagnostics) is an ordering
     // property, so the guard pins the source order, not just existence.
-    let source = std::fs::read_to_string(format!(
+    // Batch B17 split this face in two: the ENTRY runs the precheck and the
+    // ASSEMBLY constructs the provider, so the ordering property is now
+    // "the entry prechecks, then calls the assembly" plus "the assembly
+    // builds the provider" — a byte order inside one file no longer exists
+    // to compare. Both halves are pinned so neither can drift silently: the
+    // entry's precheck call must precede its assembly call, and the
+    // assembly must construct the provider from that prechecked config.
+    let entry = std::fs::read_to_string(format!(
         "{}/../shadow-cli/src/interactive.rs",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("interactive source reads");
-    let precheck = source
+    let precheck = entry
         .find("crate::run::precheck_hooks()")
         .expect("the shared precheck is wired");
-    let provider = source
-        // The shape prefix keeps the pin through additive parameter growth
-        // (the sink third arg loosened this to a bare call once): the
-        // interactive assembly still constructs the provider FROM the
-        // prechecked config, not any build_provider occurrence.
-        .find("crate::run::build_provider_for_profile(")
-        .expect("the provider construction exists");
+    let entry_assembly = entry
+        .find("crate::assembly::build_agent(")
+        .expect("the entry calls the assembly");
     assert!(
-        precheck < provider,
-        "the precheck must run before build_provider in the interactive assembly"
+        precheck < entry_assembly,
+        "the precheck must run before the session assembly in the interactive entry"
+    );
+    let assembly = std::fs::read_to_string(format!(
+        "{}/../shadow-cli/src/assembly/mod.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("assembly source reads");
+    assert!(
+        assembly.contains("crate::run::build_provider_for_profile("),
+        "the assembly constructs the provider FROM the prechecked config"
     );
     // And run/rpc/serve route through the SAME precheck (single source).
     for (file, marker) in [
@@ -1314,18 +1331,25 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
     // task; the wiring arm owns land_mcp_wiring + toolset_changed_rebuild;
     // the background task body contains neither.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Batch B17: the assembly moved into its own module. Two facts are
+    // pinned here and they now live in two files — the background START in
+    // the assembly, the wiring ARM in the loop — so both are read.
+    let assembly_source =
+        std::fs::read_to_string(manifest.join("src").join("assembly").join("mod.rs"))
+            .expect("assembly readable");
     let source = std::fs::read_to_string(manifest.join("src").join("interactive.rs"))
         .expect("interactive readable");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+    let assembly_production = assembly_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&assembly_source);
 
-    // build_agent starts the wiring (never registers).
-    let build_start = production
-        .find("async fn build_agent")
+    // The assembly starts the wiring (never registers).
+    let build_start = assembly_production
+        .find("pub(crate) async fn build_agent(")
         .expect("build_agent present");
-    let build_end = production
-        .find("/// The full-screen interactive loop.")
-        .expect("run_tui doc follows build_agent");
-    let build_agent = &production[build_start..build_end];
+    let build_agent = &assembly_production[build_start..];
     assert!(
         build_agent.contains("mcp_background_wiring_for_profile"),
         "build_agent starts the background wiring"
