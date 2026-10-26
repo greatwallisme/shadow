@@ -24,6 +24,10 @@ use shadow_tui::render::{Activity, Model, Palette, QuestionKey, Renderer};
 
 use crate::{err_out, out};
 
+mod routes;
+
+use routes::{RouteCtx, dispatch_route};
+
 /// Runs the interactive mode.
 /// The dialog-backed approval gate (contract 153, revised 2026-08-30; queue
 /// revision 2026-10-23): the dialog's source of truth is the PARK QUEUE, not
@@ -6468,22 +6472,23 @@ fn rebuild_completion_sources(
 
 /// Executes one routed submit line inside the idle loop.
 ///
-/// The original inline arms of `event_loop`'s submit match, extracted
-/// verbatim: `continue` became [`RouteOutcome::Handled`], the session exit
-/// faces (`/quit`, shutdown, hangup mid-command, exit key) became
+/// The collaborators are forwarded one-to-one into [`RouteCtx`], so this
+/// function is the wiring table and nothing else: the routing decision and
+/// every handler live in [`routes`] (batch B15, opt-cli §2.2 — the 1,118-line
+/// `match` this used to inline).
+///
+/// The original inline arms of `event_loop`'s submit match were extracted
+/// verbatim into that module: `continue` became [`RouteOutcome::Handled`], the
+/// session exit faces (`/quit`, shutdown, hangup mid-command, exit key) became
 /// [`RouteOutcome::Exit`], and the empty prompt arm falls through to
 /// [`RouteOutcome::Turn`].
 #[allow(
     clippy::needless_pass_by_value,
     reason = "the shutdown receiver is a cheap handle consumed by value to match the select arms' ownership"
 )]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the extracted submit arms read as one routing script; splitting it would hide the arm order the route contract pins (the same face event_loop documents)"
-)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the submit arm wires every loop collaborator explicitly (the same face event_loop documents); a struct would hide which collaborators a submission touches"
+    reason = "the submit arm wires every loop collaborator explicitly (the same face event_loop documents); the collaborators are forwarded one-to-one into RouteCtx, so the flat list IS the wiring table"
 )]
 async fn submit_route(
     line: &str,
@@ -6498,7 +6503,7 @@ async fn submit_route(
     router: &mut RouterState,
     exec_counter: &mut u64,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     // The detached manual dream slot (the 2026-10-14 revision): the route
@@ -6533,1075 +6538,54 @@ async fn submit_route(
     watcher_supported: bool,
     branch: &mut String,
 ) -> RouteOutcome {
-    match route_submit(line) {
-        SubmitRoute::Quit => {
-            // The 2026-10-14 detached-dream discipline: a running pass is
-            // asked to stop BEFORE the session closes — the marker ends it
-            // at its next round boundary with a full settle WHEN the funnel's
-            // drains outlast the round; a pass still mid-round at teardown is
-            // dropped instead (best-effort by design, the 2026-10-15 review
-            // truthing): the consolidate lock releases through its Drop guard
-            // either way, and the unpaired-half rule keeps the session file
-            // clean.
-            if let Some(bg) = dream.as_ref() {
-                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            // Contract 184 F4 revision (exit reap): reap
-            // completed / cancelled background hook dispatches
-            // and persist the failure batch before the session
-            // closes — a background failure never dies with the
-            // process (CC finalizePendingAsyncHooks parity).
-            // append_batch allocates the on-disk seqs itself;
-            // the in-memory seq face here is just the event's
-            // carry-along envelope.
-            // Contract 184 F4 revision (exit reap) + REQ-SHADOW-041: the core
-            // harvest reaps completed / cancelled background hook dispatches and
-            // collects their pending failure kinds plus every asyncrewake
-            // completion — a background failure or completion never dies with the
-            // process (CC finalizePendingAsyncHooks parity; the run-mode exit
-            // batch parity). persist_exit_batch lands it through the envelope
-            // face (append_batch allocates the on-disk seqs itself; the in-memory
-            // seqs here are carry-along only).
-            let kinds = agent.exit_background_harvest();
-            persist_exit_batch(agent, model, store, session_id.as_deref(), kinds);
-            return RouteOutcome::Exit;
-        }
-        SubmitRoute::Prompt => {}
-        // Slash commands route to the command layer (contract
-        // 066): `/compact` drives the compaction path instead of
-        // being injected as a prompt. The round runs under a
-        // local spinner (contract 027 revision): the idle loop's
-        // select has no ticker, so a bare await would freeze the
-        // header for the whole round.
-        SubmitRoute::CompactSelect => {
-            // `/compact select` (contract 199): open the pivot picker over
-            // the live conversation's stamped messages. Fewer than two
-            // messages leaves nothing to keep AND nothing to summarize —
-            // the error notice, never a picker.
-            open_compact_pivot_picker(store, session_id.as_deref(), model);
-            return RouteOutcome::Handled;
-        }
-        SubmitRoute::Compact(instructions) => {
-            // The production compactor resolves the loop's own (window,
-            // output-ceiling) pair and carries the LLM summary generator
-            // (contract 027 revision): one resolution, both consumers
-            // (shadow-144 discipline).
-            let compactor = agent.production_compactor();
-            model.activity = Activity {
-                running: true,
-                compacting: true,
-                // No text flows during a compaction round (contract 131
-                // revision: never inherit a stale streaming glyph).
-                streaming: false,
-                ..model.activity
-            };
-            // The round runs under the local spinner select: the
-            // future borrows `agent` for the arm's scope only —
-            // no boxing, no 'static requirement — while the tick
-            // keeps the header animating and the shutdown watch
-            // stays observable (the shadow-145 lesson).
-            let started = std::time::Instant::now();
-            // The session id is cloned so the outcome arm can
-            // reassign the pointer after the future completes.
-            let sid = session_id.clone();
-            // The future lives in a block so its agent borrow ends before
-            // the outcome arm: the carry-failure fold there reads the
-            // store through `agent` again (contract 174 revision).
-            let result = {
-                let compact_fut = run_compact_command(
-                    agent,
-                    store,
-                    sid.as_deref(),
-                    instructions.as_deref(),
-                    &compactor,
-                );
-                tokio::pin!(compact_fut);
-                loop {
-                    let elapsed = started.elapsed().as_secs();
-                    tokio::select! {
-                        biased;
-                        result_candidate = &mut compact_fut => {
-                            break result_candidate;
-                        }
-                        _ = shutdown_rx.changed() => {
-                            // The session is going down: abandon the
-                            // round (the future is dropped here; the
-                            // round persists nothing until it returns,
-                            // so no half-persisted state exists).
-                            let _ = shutdown_rx.borrow();
-                            break Err("compaction canceled.".to_owned());
-                        }
-                        () = tokio::time::sleep(std::time::Duration::from_millis(
-                            COMPACT_SPINNER_TICK_MS,
-                        )) => {
-                            model.activity = model.activity.advance(elapsed);
-                            let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                        }
-                    }
-                }
-            };
-            model.activity = Activity {
-                running: false,
-                compacting: false,
-                ..model.activity
-            };
-            match result {
-                Ok(outcome) => {
-                    // The compacted continuation writes into the forked
-                    // child: switch the active session pointer so every
-                    // later persistence (prompt, turn batches, failed
-                    // turns, the next fork's parent) lands there
-                    // (contract 073). The switch only happens after the
-                    // events were persisted, so a failure keeps the
-                    // parent active with no half-switched state.
-                    if let Some(child) = outcome.session_id {
-                        *session_id = Some(child);
-                    }
-                    if let Some(warning) = &outcome.task_carry_warning {
-                        // A failed carry switched the identity onto an empty
-                        // child store: fold the child's on-disk truth so
-                        // display and store leave in lockstep — the same
-                        // semantics the rewind / picker refold carry
-                        // (contract 174 revision); the notice reports that
-                        // the list did not move.
-                        if let Some(active_id) = session_id.as_deref() {
-                            // Contract 230 review fix: session-anchored root.
-                            let cwd = agent.tool_context().task_root().clone();
-                            reconcile_task_display(&cwd, model, active_id);
-                        }
-                        model.error_notice(format!(
-                            "task list did not move to the compacted session: {warning}"
-                        ));
-                    }
-                    // The memory wiring follows the fork (contract 160
-                    // revision, the H-2 fix): the compacted continuation
-                    // owns the subsequent lifecycle persistence and is the
-                    // id the count gate excludes.
-                    crate::rewire_memory_session(recaller, store, session_id.as_deref(), memory_tx);
-                    for event in outcome.events {
-                        model.apply(event);
-                    }
-                    model.flush_text();
-                    // The token flow restarts at the compacted continuation
-                    // (178 revision 2026-09-23, user decision): the mirror is
-                    // zeroed with the accumulator, or refresh_stats would keep
-                    // serving the pre-compact totals until the next usage
-                    // event. ctx% stays on the real post-compaction size —
-                    // the round already dropped the anchor and republished.
-                    model.reset_usage_flow();
-                }
-                Err(e) => {
-                    model.error_notice(format!("Error compacting conversation: {e}"));
-                }
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 178: `/clear` starts a fresh conversation —
-        // a new session file when a store is present (the old
-        // file stays resumable), a cleared message store and a
-        // folded timeline either way.
-        SubmitRoute::Clear => {
-            match run_clear_command(agent, store, session_id, recaller, memory_tx) {
-                Ok(()) => {
-                    model.clear_timeline();
-                    model.reset_session_counters();
-                    // Contract 174 revision: the cleared fork starts with an
-                    // EMPTY store and emits nothing — fold the empty
-                    // snapshot so the panel, the activity row and the
-                    // completed-seen set drop the previous session's rows
-                    // instead of rendering a cleared list.
-                    model.apply_task_snapshot(&[]);
-                    model.info_notice("Context cleared");
-                }
-                Err(e) => model.error_notice(format!("Error clearing context: {e}")),
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 160 (180 revision; DETACHED since the 2026-10-14
-        // revision): `/dream` spawns the LLM reflection pass under the
-        // consolidate lock as a background task and returns to the idle
-        // loop immediately — the operator keeps typing, submits new turns
-        // and stops the pass with Esc while it runs. The DreamStarted /
-        // DreamFinished events arm and clear the yellow `dreaming...`
-        // status segment (event-projected — the TUI never infers dream
-        // state itself); the pair lands in the session store (contract 180
-        // second revision, three-surface decision) when the pass settles —
-        // TOGETHER, so a process that leaves mid-pass never writes an
-        // unpaired half. The idle select's completion arm applies the
-        // finished event and the report; Esc sets the cooperative stop
-        // marker and the pass self-terminates at its next round boundary,
-        // settles and releases the lock through its RAII guard.
-        SubmitRoute::Dream => {
-            // Contract 207 review fix: the gate consumes the FROZEN command
-            // face (`command_profile`, the value that built `dispatcher`),
-            // never the live `model.startup_profile` marker — an in-session
-            // `/resume` re-points the marker (205 review F4) while the
-            // command face and the assembly stay the boot one. Reading the
-            // marker here produced a lying acknowledgment: the filtered arm
-            // rendered the Full dispatcher's success-shaped builtin output
-            // for a name whose real body the guard had just skipped.
-            if command_profile.is_minimal() {
-                // Contract 207: the memory domain is filtered from the
-                // Minimal command surface — the name reads as unregistered.
-                render_filtered_dispatch(dispatcher, "dream", model).await;
-                return RouteOutcome::Handled;
-            }
-            // The lifecycle halves ride the core single-source constructors
-            // (2026-09-24 review L-4): the doc's "manual / exit / turn-end"
-            // claim is now literal, and the hand-built Event — the exact
-            // copy face the constructor review retired everywhere else — is
-            // gone. Same turn_id ("dream"), same trigger ("manual").
-            let started = shadow_core::memory::dream_started_event(
-                shadow_core::agent::session_clock().now(),
-                "manual",
-            );
-            model.apply(started.clone());
-            model.flush_text();
-            let Some(recaller) = recaller else {
-                // Memory disabled: the paired finished half carries the same
-                // face the synchronous driver reports, then the loop moves
-                // on — nothing to spawn.
-                let finished = shadow_core::memory::dream_finished_event(
-                    false,
-                    "dream: memory is disabled ([memory] enabled = false)",
-                );
-                model.apply(finished.clone());
-                model.flush_text();
-                if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
-                    && let Err(error) = store.append_batch(session_id, &[started, finished])
-                {
-                    model.error_notice(format!("Error persisting dream events: {error}"));
-                }
-                return RouteOutcome::Handled;
-            };
-            if dream.is_some() {
-                // Single-flight: a second `/dream` while one runs refuses
-                // immediately with the lock-busy face the pass itself would
-                // have reported, instead of queueing a duplicate attempt.
-                let finished = shadow_core::memory::dream_finished_event(
-                    false,
-                    "dream: busy (another consolidation holds the lock)",
-                );
-                model.apply(finished.clone());
-                model.flush_text();
-                if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
-                    && let Err(error) = store.append_batch(session_id, &[started, finished])
-                {
-                    model.error_notice(format!("Error persisting dream events: {error}"));
-                }
-                return RouteOutcome::Handled;
-            }
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let task = shadow_core::memory::spawn_manual_dream(
-                recaller,
-                Some(agent),
-                std::sync::Arc::clone(&stop),
-            );
-            *dream = Some(DreamBackground {
-                stop,
-                task,
-                started,
-                session_id: session_id.as_deref().map(str::to_owned),
-            });
-            return RouteOutcome::Handled;
-        }
-        // Contract 160: `/remember <text>` appends one manual
-        // entry through the SAME store the extractor writes;
-        // the write reaches the prompt next session (snapshot
-        // discipline), never mid-session.
-        SubmitRoute::Remember(text) => {
-            // Same frozen-face gate as the Dream arm (contract 207 review
-            // fix): the marker follows the resumed session's header, the
-            // command face follows the boot assembly.
-            if command_profile.is_minimal() {
-                // Contract 207: filtered memory domain — unregistered shape.
-                render_filtered_dispatch(dispatcher, "remember", model).await;
-                return RouteOutcome::Handled;
-            }
-            let report = run_remember_command(recaller, &text);
-            if text.trim().is_empty() {
-                model.apply(transient_error_event("command", &report));
-            } else {
-                model.info_notice(report);
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 142: every other slash line dispatches through
-        // the command registry — built-ins, markdown and Lua
-        // commands finally serve the interactive loop. Output
-        // renders as a notice; failures as a visible error. An
-        // unknown command never leaks to the provider as a prompt.
-        SubmitRoute::Command(line) => {
-            // Contract 142 revision: a line whose command token names a
-            // user-invocable skill — and neither a built-in route (this
-            // arm sits behind route_submit's built-ins) nor the dispatcher
-            // claims the name — expands to the skill body and drives a
-            // turn: the prompt-type semantics (the expansion, never the
-            // command line, is the user message). Priority built-ins >
-            // dispatcher > skills keeps every existing name's meaning.
-            let dispatcher_names: Vec<&str> = dispatcher.names().collect();
-            if let Some(expanded) =
-                skill_line_override(&line, dispatcher_names.iter().copied(), sources)
-            {
-                // Contract 217: the operator's explicit submit activates the
-                // skill — the transition persists (session v23 vocabulary)
-                // and renders before the expansion drives the turn. A
-                // `disable-model-invocation` skill is reachable ONLY here.
-                if let Some(event) = skill_slash_activation_event(agent, &line) {
-                    if let (Some(store), Some(sid)) = (store, session_id.as_deref())
-                        && let Err(e) = store.append_batch(sid, std::slice::from_ref(&event))
-                    {
-                        model.warn_notice(format!("persist failed: {e}"));
-                    }
-                    model.apply(event);
-                    model.flush_text();
-                }
-                // Contract 229: the skill line IS an expansion — the
-                // submit path routes the effective text through
-                // `submit_expanded_prompt` so the expansion face fires at
-                // the turn head before `user_prompt_submit`.
-                model.pending_expanded_submission = true;
-                return RouteOutcome::Turn(expanded);
-            }
-            // Contract 183 revision: a host-only command submitted WITH
-            // arguments gets the accurate "takes no arguments" notice — the
-            // dispatcher's unknown-command error would deny a command the
-            // host itself routes (`/mcp docs-rs` must not claim `/mcp` is
-            // unknown while bare `/mcp` opens the panel).
-            if let Some(notice) =
-                host_args_notice(&line, dispatcher_names.iter().copied(), command_profile)
-            {
-                model.info_notice(notice);
-                return RouteOutcome::Handled;
-            }
-            // Contract 226: a line naming an MCP prompt command expands
-            // through the live server client — `prompts/get`, sanitized,
-            // then the expansion (never the command line) drives the turn
-            // as the user message, the same semantics as the skill arm.
-            if let Some(outcome) = mcp_prompt_expansion(
-                &line, mcp_face, dispatcher, model, terminal, renderer, prompt,
-            )
-            .await
-            {
-                // Contract 229: an MCP prompt expansion IS an expansion —
-                // the same one-shot flag the skill arm arms.
-                if matches!(outcome, RouteOutcome::Turn(_)) {
-                    model.pending_expanded_submission = true;
-                }
-                return outcome;
-            }
-            match dispatcher.dispatch_line(&line).await {
-                shadow_commands::CommandResult::Output(text) => {
-                    model.info_notice(text);
-                }
-                // REQ-SHADOW-043-CLI: a custom command's expansion drives a
-                // turn — the rendered body is the user message, the same
-                // submission path the skill-line and MCP prompt expansions
-                // ride (contracts 142/226/229). No activation event rides a
-                // command (that face belongs to skills, contract 217).
-                shadow_commands::CommandResult::Expansion(text) => {
-                    model.pending_expanded_submission = true;
-                    return RouteOutcome::Turn(text);
-                }
-                shadow_commands::CommandResult::Error(e) => {
-                    model.apply(transient_error_event("command", &e.to_string()));
-                }
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 183 revision: the local MCP panel — a navigable
-        // floating card (server rows + expandable tools with descriptions,
-        // anchored above the activity row per the 010 card-zone rule)
-        // replacing the notice-line rendering. Everything the operator
-        // sees comes from the wiring reports captured at startup; the
-        // timeline never persists this and no provider round runs.
-        // `/mcp` alone is the route (parameter forms retired).
-        SubmitRoute::Mcp => {
-            // Same frozen-face gate (contract 207 review fix): zero servers
-            // are wired on the boot Minimal assembly, so the panel arm never
-            // runs there — and a Full assembly keeps its panel even after an
-            // in-session `/resume` onto a Minimal-header session.
-            if command_profile.is_minimal() {
-                // Contract 207: the MCP domain is filtered — zero servers
-                // are wired, so the panel arm never runs and the name reads
-                // as unregistered.
-                render_filtered_dispatch(dispatcher, "mcp", model).await;
-                return RouteOutcome::Handled;
-            }
-            let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
-            model.mcp_panel = Some(mcp_panel_from(mcp_reports, mcp_failed, connecting));
-            return RouteOutcome::Handled;
-        }
-        // REQ-SHADOW-040-TUI: the local vault panel — a read-only entry
-        // inventory (scope / name / length; the values NEVER cross here)
-        // plus the in-panel masked unlock input. The panel state rides the
-        // session vault source installed at assembly: locked shows the
-        // unlock face, unlocked lists the entries.
-        SubmitRoute::Vault => {
-            let panel = crate::vault_cmd::vault_panel_snapshot();
-            model.vault_panel = Some(panel);
-            return RouteOutcome::Handled;
-        }
-        // Contract 228: the hot-reload apply face. The route runs the
-        // whole apply round inline (file I/O + registry swaps are bounded;
-        // the config_change hook fire is timeout-capped) and lands every
-        // line as a timeline notice — no provider round, no session event.
-        // Under Minimal the command is filtered like its host-driven
-        // siblings (zero background faces to reload into).
-        SubmitRoute::Reload => {
-            if command_profile.is_minimal() {
-                render_filtered_dispatch(dispatcher, "reload", model).await;
-                return RouteOutcome::Handled;
-            }
-            // The diff refuses the same names the swap would: stock
-            // built-ins (the scan single source) plus the live MCP prompt
-            // routes (only the dispatcher knows them) — an unregistrable
-            // file never becomes a phantom Added row.
-            let reserved_command_names: Vec<String> = dispatcher
-                .names()
-                .filter(|name| {
-                    matches!(
-                        dispatcher.get(name),
-                        Some(shadow_commands::Command::McpPrompt { .. })
-                    )
-                })
-                .map(str::to_owned)
-                .collect();
-            let face = crate::reload::ReloadFace {
-                agent,
-                tool_context,
-                final_registry: mcp_background
-                    .outcomes
-                    .is_none()
-                    .then(|| agent.registry().as_ref()),
-                layers: mcp_background.layers.clone(),
-                baseline_skills: skills.as_slice(),
-                config_text: config_text.as_deref(),
-                local_config_text: local_config_text.as_deref(),
-                hinted_config_text: hinted_config_text.as_deref(),
-                no_approve,
-                runtime_mode: *runtime_mode,
-                profile: command_profile,
-                project_trusted,
-                global_skills_dir: crate::completion::global_skills_dir(),
-                global_agents_dir: crate::run::global_agents_dir(),
-                global_commands_dir: crate::run::global_commands_dir(),
-                reserved_command_names,
-                lua_hooks: lua_hooks.to_vec(),
-                flags,
-                commands_baseline: commands_baseline.clone(),
-                auto: false,
-            };
-            let outcome = crate::reload::apply_session_reload(face).await;
-            for line in outcome.warnings {
-                model.warn_notice(line);
-            }
-            for line in outcome.infos {
-                model.info_notice(line);
-            }
-            // Contract 229 review fix: the patched layers adopt into the
-            // live snapshot — without this, a later /cd rebuild recomposes
-            // from the assembly-time listing while the gate holds the
-            // reloaded set (the prompt face and the activation face fork).
-            if let Some(layers) = outcome.applied_layers {
-                mcp_background.layers = Some(layers);
-            }
-            // The baseline advances ONLY with an applied class — a
-            // rejected round keeps the previous definitions as the diff
-            // baseline (the auto arm takes the same discipline). The
-            // config baselines advance over a clean apply round too, so a
-            // second `/reload` diffs against the last APPLIED state
-            // (2026-10-02 review fix).
-            if let Some(applied) = outcome.applied_skills {
-                *skills = applied;
-            }
-            let applied_clean = outcome.applied_config_text.is_some();
-            if let Some(text) = outcome.applied_config_text {
-                *config_text = Some(text);
-            }
-            if let Some(text) = outcome.applied_local_config_text {
-                *local_config_text = Some(text);
-            }
-            if applied_clean {
-                // A clean apply consumed the drift: the hint latch opens
-                // for the next edit.
-                *hinted_config_text = None;
-            }
-            // REQ-SHADOW-043-CLI: the command table swap belongs to the
-            // caller (it owns the mutable dispatcher, the Lua bindings and
-            // the diff baseline) — the variant carries the signal.
-            return RouteOutcome::Reloaded(outcome.rescanned_lua);
-        }
-        // Contract 230: the /cd apply face. Validation and the move run
-        // inline (a stat and an in-process slot swap; the awaited hook fire
-        // is timeout-capped); the lines land as timeline notices — no
-        // provider round, no session event. Under Minimal the command stays
-        // available (a primitive, not a background face) but the watcher is
-        // never armed, so no re-root happens and the /reload hint (a
-        // filtered command there) is skipped.
-        SubmitRoute::Cd(arg) => {
-            let session_cwd = agent.tool_context().cwd().get();
-            match arg {
-                None => {
-                    model.info_notice(format!("cwd: {}", session_cwd.display()));
-                }
-                Some(arg) => match crate::cd::resolve_cd_target(&session_cwd, &arg) {
-                    // Contract 230 review fix: the same-target spelling is a
-                    // no-op — zero fire, zero prompt rebuild, zero warm-up
-                    // (a billed warm-up request for zero change misreported
-                    // "rebuilt" to the operator).
-                    Ok(target) if target == session_cwd => {
-                        model.info_notice(format!("already in {}", session_cwd.display()));
-                    }
-                    Ok(target) => {
-                        let outcome = crate::cd::apply_session_cd(
-                            agent,
-                            target,
-                            mcp_background.layers.as_ref(),
-                        )
-                        .await;
-                        // Contract 230 review fix: the re-arm gate is the
-                        // PROFILE (the watcher belongs to the session shape),
-                        // not the liveness slot — a dead watcher retires with
-                        // its slot at None, and the pre-fix is_some() gate
-                        // then never re-armed for the new root.
-                        if outcome.reroot_watcher && watcher_supported {
-                            if let Some(stop) = reload_watcher_stop.as_ref() {
-                                stop.retire();
-                            }
-                            let (rx, stop) =
-                                crate::reload::spawn_extension_reload_watcher(outcome.dir.clone());
-                            *reload_signal_rx = Some(rx);
-                            *reload_watcher_stop = Some(stop);
-                            // Contract 230 review fix (discovery-only
-                            // re-baseline): the drift baselines re-root with
-                            // the watcher — the next new-tree event diffs
-                            // against the NEW tree, not the startup one (a
-                            // first touch would otherwise mass-swap the whole
-                            // tree against stale baselines). Discovery only:
-                            // nothing applies, nothing fires — the
-                            // application stays the /reload domain.
-                            // Contract 230 review fix: the footer root label
-                            // follows the session cwd (the branch/short-name
-                            // read runs over the NEW directory).
-                            *branch = current_branch_in(&outcome.dir);
-                            let rescan =
-                                crate::run::skills_rescan(&outcome.dir, None, project_trusted);
-                            *skills = rescan.skills;
-                            *config_text =
-                                std::fs::read_to_string(outcome.dir.join("shadow.toml")).ok();
-                            *local_config_text = std::fs::read_to_string(
-                                outcome.dir.join(".shadow.local").join("shadow.toml"),
-                            )
-                            .ok();
-                            *hinted_config_text = None;
-                            // REQ-SHADOW-043-CLI: the command fingerprint
-                            // baseline re-roots with the same discovery-only
-                            // discipline — the next /reload diffs against the
-                            // NEW tree, never a mass phantom of the old one's
-                            // deletions. The table swap itself stays the
-                            // /reload domain (the notice below says so).
-                            let (payloads, command_warnings) =
-                                crate::run::scan_command_markdown_payloads(
-                                    crate::run::global_commands_dir().as_deref(),
-                                    &outcome.dir,
-                                    project_trusted,
-                                );
-                            for warning in command_warnings {
-                                model.warn_notice(warning);
-                            }
-                            *commands_baseline = crate::run::command_fingerprints(&payloads);
-                        }
-                        for line in outcome.notices {
-                            model.info_notice(line);
-                        }
-                        for line in outcome.warnings {
-                            model.warn_notice(line);
-                        }
-                        if !command_profile.is_minimal() {
-                            model.info_notice(
-                                "run /reload to rescan skills, agents, permissions, hooks and commands for the new directory"
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        model.error_notice(format!("cd: {}", error.message()));
-                    }
-                },
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 232: the /add-dir apply face. Validation and the join
-        // run inline (a stat, an in-process slot append, the awaited
-        // dir_added fire, the sandbox root extension and the additional
-        // instruction layer); the lines land as timeline notices — no
-        // provider round beyond the rebuild warm-up, no session event
-        // besides the wire snapshot. Under Minimal the command stays
-        // available but no watcher is armed (the combiner channel is
-        // None there).
-        SubmitRoute::AddDir(arg) => {
-            let session_cwd = agent.tool_context().cwd().get();
-            match arg {
-                None => {
-                    let held = agent.tool_context().additional_dirs().get();
-                    for line in crate::add_dir::working_dirs_lines(&session_cwd, &held) {
-                        model.info_notice(line);
-                    }
-                }
-                Some(arg) => {
-                    let held = agent.tool_context().additional_dirs().get();
-                    match crate::add_dir::resolve_add_dir_target(&session_cwd, &held, &arg) {
-                        Ok(target) => {
-                            let outcome = crate::add_dir::apply_session_add_dir(
-                                agent,
-                                target,
-                                mcp_background.layers.as_ref(),
-                                project_trusted,
-                            )
-                            .await;
-                            // The wire snapshot is the resume-time truth; a
-                            // persistence failure is a warning, never a
-                            // rollback (the in-memory set is already live).
-                            // A pre-v28 header refuses with the reason
-                            // instead of a success the next resume will
-                            // not honor (2026-10-03 review F-2).
-                            if let (Some(store), Some(sid)) = (store, session_id.as_deref())
-                                && let Err(e) = crate::add_dir::persist_workspace_dirs_snapshot(
-                                    store,
-                                    sid,
-                                    &outcome.dirs,
-                                )
-                            {
-                                model.warn_notice(e);
-                            }
-                            // One extension watcher per added root; each
-                            // forwarder feeds the shared combiner channel.
-                            // The sender is BORROWED, not consumed
-                            // (2026-10-03 review F-20): every join arms its
-                            // own forwarder from the loop-owned channel.
-                            if watcher_supported && let Some(tx) = additional_signal_tx {
-                                let tx = tx.clone();
-                                let (rx, stop) =
-                                    crate::reload::spawn_extension_reload_watcher_tuned(
-                                        outcome.dir.clone(),
-                                        true,
-                                    );
-                                additional_watcher_stops.push(stop);
-                                tokio::spawn(async move {
-                                    let mut rx = rx;
-                                    while rx.recv().await.is_some() {
-                                        let _ = tx.send(());
-                                    }
-                                });
-                            }
-                            for line in outcome.notices {
-                                model.info_notice(line);
-                            }
-                            for line in outcome.warnings {
-                                model.warn_notice(line);
-                            }
-                        }
-                        Err(error) => {
-                            model.error_notice(format!("add-dir: {}", error.message()));
-                        }
-                    }
-                }
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 190: the cache-diagnostics panel — a purely local
-        // floating-card snapshot fed by the live window's `status_text`
-        // (steady hit rate plus the latest alert attribution). No provider
-        // round, no session event; Esc closes.
-        SubmitRoute::Status => {
-            // REQ-SHADOW-047-TUI: the resource section rides the same panel
-            // — composed from the tick-injected UiStats snapshot, never a
-            // provider round.
-            let mut text = agent.cache_diagnostics().status_text();
-            text.push_str(&crate::diag::resource_status_section(&model.stats));
-            model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(&text));
-            return RouteOutcome::Handled;
-        }
-        // Contract 192: `/resume` — no argument opens the picker (the
-        // open-time summaries ride back to the loop in `resume_all`);
-        // an exact UUID/title hit swaps the running session in place;
-        // an ambiguous title prefills the picker's filter.
-        SubmitRoute::Resume(arg) => {
-            let Some(store) = store else {
-                model.error_notice("Error resuming: no session store".to_owned());
-                return RouteOutcome::Handled;
-            };
-            match arg.as_deref().map(|a| (a, resolve_resume_arg(store, a))) {
-                None => {
-                    *resume_all = open_resume_picker(store, model, None);
-                }
-                Some((_, ResumeMatch::Exact(id))) => {
-                    match resume_into_session(
-                        agent,
-                        store,
-                        session_id,
-                        model,
-                        &id,
-                        recaller,
-                        memory_tx,
-                        project_trusted,
-                        mcp_background.layers.as_ref(),
-                    ) {
-                        Ok(notice) => {
-                            model.info_notice(notice);
-                            rearm_additional_watchers(
-                                agent,
-                                additional_signal_tx,
-                                additional_watcher_stops,
-                            );
-                        }
-                        Err(e) => model.error_notice(format!("Error resuming: {e}")),
-                    }
-                }
-                Some((_, ResumeMatch::Ambiguous { title, .. })) => {
-                    *resume_all = open_resume_picker(store, model, Some(title.as_str()));
-                }
-                Some((_, ResumeMatch::Refused { reason })) => {
-                    // A present-but-unreadable exact reference: the store's
-                    // own classified refusal (too-new version, corruption)
-                    // — never the false "no session matches" (77ec1b2
-                    // review F-3). The operation label matches the sibling
-                    // failure arm above, so the notice names the step that
-                    // was refused (6f5c037 review F-10).
-                    model.error_notice(format!("Error resuming: {reason}"));
-                }
-                Some((text, ResumeMatch::NotFound)) => {
-                    model.error_notice(resume_no_match_message(text));
-                }
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 193: `/rewind` — opens the checkpoint picker from the
-        // ACTIVE session's stream. The open-time state (checkpoints +
-        // events) rides back to the loop in the rewind staging slots; the
-        // three-choice resolution consumes them.
-        SubmitRoute::Rewind => {
-            if let Some(checkpoints) =
-                open_rewind_picker(agent, store, session_id.as_deref(), model)
-            {
-                *rewind_checkpoints = checkpoints;
-            } else {
-                rewind_checkpoints.clear();
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 192: `/rename` — the picker's Ctrl+R stages a target
-        // session; without staging the ACTIVE session is renamed. Empty
-        // text shows the current title.
-        SubmitRoute::Rename(title) => {
-            let Some(store) = store else {
-                model.error_notice("Error renaming: no session store".to_owned());
-                return RouteOutcome::Handled;
-            };
-            let target = rename_target.take().or_else(|| session_id.clone());
-            match target.as_deref() {
-                Some(sid) => match rename_session(store, sid, &title) {
-                    Ok(notice) => model.info_notice(notice),
-                    Err(e) => model.error_notice(e),
-                },
-                None => model.error_notice("rename: no active session".to_owned()),
-            }
-            return RouteOutcome::Handled;
-        }
-        // Contract 182: the runtime effort swap. Session-only —
-        // the provider carries the new level into the next
-        // request body and the status bar mirrors it; the config
-        // file is never touched. An absent argument shows the
-        // current level and the valid set.
-        SubmitRoute::Experimental(parsed) => {
-            // Contract 207: the frozen filter face wins before anything
-            // else — under Minimal the flag state is never built, so EVERY
-            // form of the line (the parse-error usage text included) reads
-            // as unregistered, the same face /dream and /remember get.
-            // Contract 221: with the state present, the runtime flag
-            // surface — a purely local state read/write, no model turn, no
-            // session event; errors render as named notices, never silent
-            // no-ops.
-            let Some(state) = flags else {
-                render_filtered_dispatch(dispatcher, "experimental", model).await;
-                return RouteOutcome::Handled;
-            };
-            let outcome = match parsed {
-                Err(usage) => Err(usage),
-                Ok(action) => experimental_output(state, &action),
-            };
-            match outcome {
-                Ok(text) => model.info_notice(text),
-                Err(message) => model.apply(transient_error_event("experimental", &message)),
-            }
-            return RouteOutcome::Handled;
-        }
-        SubmitRoute::Effort(parsed) => {
-            match parsed {
-                Err(usage) => {
-                    model.apply(transient_error_event("effort", &usage));
-                }
-                Ok(None) => {
-                    model.info_notice(format!(
-                        "effort: {} (valid: low / medium / high / max)",
-                        runtime_effort.label()
-                    ));
-                }
-                Ok(Some(level)) => {
-                    let display = cli_effort_to_display(level);
-                    agent.set_effort(level);
-                    *runtime_effort = display;
-                    model.effort = display;
-                    model.info_notice(format!(
-                        "Set effort level to {} (session only)",
-                        display.label()
-                    ));
-                }
-            }
-            // Host-driven arms never fall through to the prompt
-            // submission below — the same discipline as the
-            // other command routes.
-            return RouteOutcome::Handled;
-        }
-        SubmitRoute::Bang { excluded, command } => {
-            // Contract 141: a `!` line runs locally with user
-            // explicit input as the authorization — no permission
-            // gate, no sandbox, and by construction no provider
-            // round (the run holds no agent handle). One command
-            // at a time; Esc cancels the process group.
-            if let Err(message) = start_bang_guard(&command) {
-                model.apply(bang_rejection_event(&message));
-                return RouteOutcome::Handled;
-            }
-            // Direct execs are their own id family (`exec-N`,
-            // mirroring the `compact-*` precedent): they are not
-            // model turns, so they neither consume nor fabricate
-            // turn numbers (contract 141).
-            let turn_id = format!("exec-{exec_counter}");
-            *exec_counter += 1;
-            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-            // The `!` face rides the SAME resolved budget as the
-            // model's bash calls (contract 141 both-faces-alike,
-            // 2026-09-01 review fix): `tool_context.timeout`
-            // carries `[tools] exec_timeout_secs` (or the 120 s
-            // default) resolved at assembly — the constant here
-            // ignored the config key.
-            let mut job = tokio::spawn(run_bang_command(
-                command.clone(),
-                tool_context.timeout(),
-                cancel_rx,
-            ));
-            let mut cancel_tx = Some(cancel_tx);
-            let started = std::time::Instant::now();
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            model.activity.running = true;
-            // A direct exec never streams model text (contract 131
-            // revision: never inherit a stale streaming glyph).
-            model.activity.streaming = false;
-            loop {
-                model.prompt.clear();
-                model.prompt.push_str(prompt.text());
-                model.prompt_caret = prompt.cursor();
-                if terminal.draw(|frame| renderer.draw(frame, model)).is_err() {
-                    return RouteOutcome::Exit;
-                }
-                tokio::select! {
-                    result = &mut job => {
-                        model.activity.running = false;
-                        // A spawn failure (no POSIX shell on the
-                        // platform) surfaces as a diagnostic; a
-                        // join failure means the runtime is going
-                        // away and the loop ends anyway.
-                        let event = match result {
-                            Ok(Ok(bang)) => {
-                                bash_exec_event(&turn_id, &command, excluded, &bang)
-                            }
-                            Ok(Err(spawn_error)) => {
-                                model.error_notice(format!("! failed: {spawn_error}"));
-                                break;
-                            }
-                            // A join failure means the task died
-                            // mid-run: surface it like a spawn
-                            // failure instead of fabricating a
-                            // terminal event that never happened
-                            // (contract 141 review fix).
-                            Err(join_error) => {
-                                model.error_notice(format!(
-                                    "! failed: task aborted: {join_error}"
-                                ));
-                                break;
-                            }
-                        };
-                        // Live-path injection (contract 141): the
-                        // NEXT real prompt must see what the
-                        // operator ran — same replay text the
-                        // resume reconstruction builds, injected
-                        // into the active message store now.
-                        if !excluded {
-                            let replay = crate::run::bash_exec_replay_text(
-                                &command,
-                                event_output(&event),
-                                event_exit_code(&event),
-                                event_timed_out(&event),
-                            );
-                            if let Err(e) = agent.inject_replay(&replay) {
-                                model.warn_notice(format!("inject failed: {e}"));
-                            }
-                        }
-                        if let (Some(store), Some(sid)) = (store, session_id.as_deref())
-                            && let Err(e) =
-                                store.append_batch(sid, std::slice::from_ref(&event))
-                        {
-                            model.warn_notice(format!(
-                                "persist failed: {e}"
-                            ));
-                        }
-                        model.apply(event);
-                        model.flush_text();
-                        break;
-                    }
-                    _ = shutdown_rx.changed() => return RouteOutcome::Exit,
-                    _ = ticker.tick() => {
-                        model.activity = model
-                            .activity
-                            .advance(started.elapsed().as_secs());
-                        if terminal
-                            .draw(|frame| renderer.draw(frame, model))
-                            .is_err()
-                        {
-                            return RouteOutcome::Exit;
-                        }
-                    }
-                    raw = rx.recv() => {
-                        let Some(raw) = raw else { return RouteOutcome::Exit };
-                        // The subagent live view owns the keyboard first
-                        // (contract 213): without this arm a running Esc —
-                        // the bang exec's process-cancel key — would kill
-                        // the command instead of closing the view. `x` stops
-                        // the selected delegation (2026-10-20).
-                        if model.subagent_view.is_some() {
-                            dispatch_subagent_view_key_with(
-                                model,
-                                &raw,
-                                agent.tool_context().subagent(),
-                            );
-                            continue;
-                        }
-                        // The task panel closes with Esc first (contract
-                        // 174 revision, the single-source dispatch): a
-                        // running Esc is the bang cancel key, so without
-                        // this arm an Esc meant for the panel kills the
-                        // running command.
-                        if dispatch_task_panel_key(model, &raw, false) {
-                            continue;
-                        }
-                        if is_bang_cancel_key(&raw)
-                            && let Some(tx) = cancel_tx.take()
-                        {
-                            let _ = tx.send(());
-                        }
-                        let action = key_router(
-                            &raw,
-                            router,
-                            true,
-                            prompt.text(),
-                            prompt.cursor(),
-                        );
-                        match action {
-                            UiAction::Interrupt => {
-                                if let Some(tx) = cancel_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-                            UiAction::Exit => return RouteOutcome::Exit,
-                            UiAction::Scroll(delta) => model.scroll_by(delta),
-                            UiAction::ToggleLatestTool => {
-                                if let Some(call_id) = model.toggle_latest_tool() {
-                                    hydrate_task_card_streams(
-                                        model,
-                                        store,
-                                        session_id.as_deref(),
-                                        &call_id,
-                                    );
-                                }
-                            }
-                            UiAction::ToggleTaskPanel => {
-                                model.toggle_tasks_panel();
-                            }
-                            UiAction::OpenSubagentView => {
-                                // Same open semantics as the idle loop
-                                // (contract 213); the busy exec loop only
-                                // reaches this between command batches, and
-                                // only with the view closed (an open view
-                                // closes in the modal dispatch above).
-                                if !model.open_subagent_view() {
-                                    model.info_notice(
-                                        "no delegation to show (Ctrl-R lists running subagents)"
-                                            .to_owned(),
-                                    );
-                                }
-                                hydrate_subagent_view_logs(model, store, session_id.as_deref());
-                            }
-                            UiAction::CaretLeft => prompt.left(),
-                            UiAction::CaretRight => prompt.right(),
-                            UiAction::CaretUp => {
-                                prompt.caret_up();
-                            }
-                            UiAction::CaretDown => {
-                                prompt.caret_down();
-                            }
-                            UiAction::Newline { eat_backslash } => {
-                                prompt.newline(eat_backslash);
-                            }
-                            UiAction::CaretHome => prompt.line_home(),
-                            UiAction::CaretEnd => prompt.line_end(),
-                            UiAction::KillToLineStart => {
-                                prompt.kill_to_line_start();
-                            }
-                            UiAction::DeleteForward => {
-                                prompt.delete_forward();
-                            }
-                            UiAction::HelpToggle => model.help = !model.help,
-                            // Keystrokes during a long command
-                            // buffer into the prompt instead of
-                            // vanishing (contract 141 review fix).
-                            UiAction::Char(c) => prompt.insert(&c.to_string()),
-                            UiAction::Insert(text) => prompt.insert(&text),
-                            UiAction::Backspace => {
-                                prompt.backspace();
-                            }
-                            UiAction::Submit(line) => {
-                                // Contract 192: host-modal commands are
-                                // idle-only — a mid-turn `/resume` is
-                                // refused with a notice and the line stays
-                                // buffered for the idle submit. Every other
-                                // submit is a plain swallow (the turn loop
-                                // owns the keyboard).
-                                if let Some(refusal) = busy_refusal_for(&line) {
-                                    model.info_notice(refusal);
-                                }
-                                model.apply(bang_busy_rejection());
-                            }
-                            // No-ops here: the turn loop only runs while
-                            // running (CycleMode is router-guarded to idle
-                            // presses, contract 182) and history recall is
-                            // an idle-only surface — this exec loop buffers
-                            // keystrokes instead (contract 141 review fix
-                            // shape).
-                            UiAction::CycleMode
-                            | UiAction::None
-                            | UiAction::HistoryPrevious
-                            | UiAction::HistoryNext => {}
-                        }
-                    }
-                }
-            }
-            return RouteOutcome::Handled;
-        }
-    }
-    RouteOutcome::Turn(line.to_owned())
+    dispatch_route(
+        RouteCtx {
+            agent,
+            model,
+            terminal,
+            renderer,
+            store,
+            session_id,
+            runtime_effort,
+            prompt,
+            router,
+            exec_counter,
+            rx,
+            shutdown_rx,
+            tool_context,
+            recaller,
+            dream,
+            memory_tx,
+            dispatcher,
+            flags,
+            command_profile,
+            sources,
+            mcp_background,
+            mcp_reports,
+            mcp_failed,
+            mcp_face,
+            resume_all,
+            rename_target,
+            rewind_checkpoints,
+            skills,
+            config_text,
+            local_config_text,
+            hinted_config_text,
+            no_approve,
+            project_trusted,
+            lua_hooks,
+            commands_baseline,
+            runtime_mode,
+            reload_signal_rx,
+            reload_watcher_stop,
+            additional_signal_tx,
+            additional_watcher_stops,
+            watcher_supported,
+            branch,
+        },
+        line,
+    )
+    .await
 }
 
 /// How one driven turn resolves for the idle loop.
@@ -18045,12 +17029,14 @@ mod tests {
         // Contract 174 revision (2026-09-24 review fix): /clear folds an
         // EMPTY task snapshot — the cleared fork emits nothing, so without
         // the fold the panel kept rendering the previous session's rows.
-        let source = include_str!("interactive.rs");
+        // The clear handler moved to the `routes` module (batch B15): the
+        // anchor follows the body, the assertion does not change.
+        let source = include_str!("interactive/routes.rs");
         let clear_arm = source
-            .split("SubmitRoute::Clear =>")
+            .split("fn on_clear(")
             .nth(1)
-            .and_then(|rest| rest.split("return RouteOutcome::Handled").next())
-            .expect("the clear route arm");
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("the clear route handler");
         assert!(
             clear_arm.contains("apply_task_snapshot(&[])"),
             "the clear arm folds the empty snapshot"
@@ -20996,14 +19982,22 @@ mod tests {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("source readable");
-        let arm_start = source
-            .find("SubmitRoute::Dream => {")
-            .expect("the /dream route exists");
-        let arm_end = source[arm_start..]
-            .find("SubmitRoute::Remember(")
+        // The handlers moved to the `routes` module (batch B15): the arm
+        // anchors follow them, the assertions do not change. The stop faces
+        // stay in this file's event loop, so that scan still reads this one.
+        let routes = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/interactive/routes.rs"
+        ))
+        .expect("routes source readable");
+        let arm_start = routes
+            .find("fn on_dream(")
+            .expect("the /dream route handler exists");
+        let arm_end = routes[arm_start..]
+            .find("fn on_remember(")
             .map(|pos| arm_start + pos)
-            .expect("the dream route is bounded by the remember route");
-        let arm = &source[arm_start..arm_end];
+            .expect("the dream handler is bounded by the remember handler");
+        let arm = &routes[arm_start..arm_end];
         assert!(
             arm.contains("spawn_manual_dream("),
             "the route spawns the pass detached (the background shape)"
