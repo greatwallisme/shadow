@@ -1068,7 +1068,7 @@ fn test_child_output_collection_guard() {
         // Strip the test module: only production code is guarded. The
         // boundary is the LAST `#[cfg(test)]` (the trailing `mod tests`),
         // NOT the first — a test seam embedded in a production region
-        // (core's SCRIPTED_SSH thread_local at tooling/mod.rs, a cfg(test)
+        // (core's SCRIPTED_SSH thread_local at builtin/mod.rs, a cfg(test)
         // block before `mod tests`) would otherwise truncate the scan and
         // hide `local_shell`/`BashTool::run`/the group guard behind it
         // (contract 128 R9 F3), silently undoing the guard's purpose for

@@ -13032,15 +13032,24 @@ fn test_single_emission_site_structural() {
         }
         ""
     };
-    let body = fn_body("fn emit_event(");
+    // B12 moved the push body into `EventPlane::emit` (the pipeline owns
+    // the retained list, the mirror and the bus together); the anchor and
+    // its no-hook face are now pure delegations to it. The exemption
+    // follows the body, and BOTH delegations are asserted to stay
+    // delegation-shaped — an anchor that pushed inline again would be a
+    // second emission site that this scan must catch.
+    let body = fn_body("async fn emit_event(");
     let unhooked = fn_body("fn emit_event_unhooked(");
+    let plane_emit = fn_body("fn emit(&mut self");
     assert!(
-        unhooked.contains("events.push(event)"),
-        "the no-hook anchor owns the single push"
+        plane_emit.contains("events.push(event)"),
+        "the emission plane owns the single push"
     );
-    if body.contains("events.push(event)") || unhooked.contains("events.push(event)") {
-        offenders.retain(|line| line.trim() != "events.push(event);");
-    }
+    assert!(
+        !body.contains("events.push(") && !unhooked.contains("events.push("),
+        "the anchor and its no-hook face delegate the push (no second site)"
+    );
+    offenders.retain(|line| line.trim() != "events.push(event);");
     assert!(
         offenders.is_empty(),
         "second emission sites found: {offenders:?}"
@@ -14779,10 +14788,18 @@ fn test_hooks_dispatched_at_emit_anchor_structural() {
         body.contains("self.dispatch_hooks("),
         "the anchor dispatches hooks (P-03 excluded)"
     );
+    // B12: the shared push body moved intact into `EventPlane::emit` — the
+    // anchor's no-hook face delegates to it, so the broadcast/Vec assertions
+    // read the plane's own body (same order, same single site).
     let unhooked = fn_body_at(production, "fn emit_event_unhooked(");
     assert!(
-        unhooked.contains("self.event_bus.send(") && unhooked.contains("events.push(event);"),
-        "the shared push body still broadcasts and Vec-pushes in anchor order (149)"
+        unhooked.contains("self.events.emit(events, event)"),
+        "the no-hook anchor delegates its single push to the emission plane"
+    );
+    let plane_emit = fn_body_at(production, "fn emit(&mut self");
+    assert!(
+        plane_emit.contains("self.bus.send(") && plane_emit.contains("events.push(event);"),
+        "the plane's push body still broadcasts and Vec-pushes in anchor order (149)"
     );
 }
 
@@ -18269,4 +18286,197 @@ async fn test_resume_starts_with_no_activation() {
         record2.lock().expect("record locks").activated().is_empty(),
         "the rebuilt session starts empty"
     );
+}
+
+// --- B12: the emission pipeline is one owned plane ---
+
+/// Extracts the brace-balanced body of the first function whose source text
+/// contains `marker`, scanning only `production` text.
+fn plane_fn_body<'a>(production: &'a str, marker: &str) -> &'a str {
+    let start = production
+        .find(marker)
+        .unwrap_or_else(|| panic!("`{marker}` present in production source"));
+    let open = start
+        + production[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("`{marker}` has a body"));
+    let mut depth = 0usize;
+    for (offset, byte) in production[open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &production[open..=(open + offset)];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{marker}` braces unbalanced");
+}
+
+#[test]
+fn test_event_plane_owns_the_emission_pipeline() {
+    // Structural guard (B12): the loop's eight event fields live in ONE
+    // private-state plane, and the only writers are `emit`, `re_baseline`
+    // and `drain_pending`. The invariants the plane exists for are ordering
+    // invariants across those fields — the mirror must absorb an event at the
+    // same position as the retained list, the open-delta run must describe
+    // the tail both share, and the tap must observe the fragment BEFORE the
+    // fold absorbs it — so a sibling `impl` block reaching a bare field is a
+    // regression even though it would compile.
+    let mod_source = include_str!("mod.rs");
+    let events_source = include_str!("events.rs");
+    let turn_source = include_str!("turn.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    let events_production = events_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(events_source);
+    let turn_production = turn_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(turn_source);
+
+    // The loop holds the plane, and none of the eight fields survives flat.
+    let loop_at = mod_production
+        .find("pub struct AgentLoop {")
+        .expect("AgentLoop present");
+    let loop_tail = &mod_production[loop_at..];
+    let loop_body = &loop_tail[..loop_tail.find("\n}\n").expect("AgentLoop body closes")];
+    assert!(
+        loop_body.contains("    events: EventPlane,"),
+        "the loop holds the emission pipeline as ONE field"
+    );
+    for banned in [
+        "last_events: Vec<",
+        "events_mirror: Arc<",
+        "open_delta: Option<",
+        "event_tap: Option<",
+        "pending_events: Vec<",
+        "debug_seq: Arc<",
+        "live_forwarded: std::collections::HashSet<",
+        "event_bus: tokio::sync::broadcast::Sender<",
+    ] {
+        assert!(
+            !loop_body.contains(banned),
+            "the flat event field `{banned}` must not return on AgentLoop"
+        );
+    }
+
+    // The plane's eight fields are private: every field line carries no `pub`.
+    let plane_at = events_production
+        .find("pub(super) struct EventPlane {")
+        .expect("EventPlane present");
+    let plane_tail = &events_production[plane_at..];
+    let plane_body = &plane_tail[..plane_tail.find("\n}\n").expect("EventPlane body closes")];
+    let fields: Vec<&str> = plane_body
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.contains(':') && line.ends_with(','))
+        .filter(|line| !line.starts_with("///"))
+        .collect();
+    assert_eq!(
+        fields.len(),
+        8,
+        "the plane owns exactly the eight event fields: {fields:?}"
+    );
+    // Any visibility prefix counts (`pub`, `pub(super)`, `pub(crate)`):
+    // a plane field reachable from a sibling face is the regression, not the
+    // exact spelling of its visibility keyword.
+    let public_fields: Vec<&&str> = fields
+        .iter()
+        .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+        .collect();
+    assert!(
+        public_fields.is_empty(),
+        "every plane field is private (reached only through its methods): {public_fields:?}"
+    );
+
+    // The three state-writing methods exist, and they are the only writers.
+    for method in [
+        "pub(super) fn emit(",
+        "pub(super) fn re_baseline(",
+        "pub(super) fn drain_pending(",
+    ] {
+        assert!(
+            plane_body_has(events_production, method),
+            "the plane exposes `{method}` as one of its three state-writing faces"
+        );
+    }
+
+    // A turn start resets through the plane, in one call, and the old
+    // open-coded reset shapes are gone from every face.
+    let turn_head = plane_fn_body(turn_production, "pub async fn run_turn(");
+    assert!(
+        turn_head.contains("self.events.re_baseline()"),
+        "the turn head re-baselines the pipeline through the plane"
+    );
+    assert!(
+        !turn_production.contains("self.open_delta = None")
+            && !turn_production.contains("self.live_forwarded.clear()"),
+        "no face open-codes the reset the plane owns"
+    );
+    assert!(
+        !turn_production.contains("&mut self.live_forwarded"),
+        "the dedup ledger is never borrowed out of the plane"
+    );
+
+    // The control-plane queue drains through the plane too.
+    assert!(
+        turn_head.contains("self.events.drain_pending()"),
+        "the control-plane drain goes through the plane"
+    );
+    assert!(
+        !mod_production.contains("self.pending_events")
+            && !events_production.contains("self.pending_events"),
+        "no face queues or takes pending events behind the plane's back"
+    );
+}
+
+#[test]
+fn test_event_plane_emit_observes_before_the_fold() {
+    // Structural guard (B12, the ordering half): the emission point's whole
+    // reason to exist is that the tap, the retained list, the delta fold, the
+    // bus and the mirror observe ONE event in ONE order. The tap MUST see a
+    // fragment before the fold absorbs it (the 2026-10-21 fix: a folded block
+    // re-offered per tick streamed the child's text twice), and the broadcast
+    // plus the mirror write stay inside the same body in the 149 anchor order.
+    let events_source = include_str!("events.rs");
+    let events_production = events_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(events_source);
+    let emit_body = plane_fn_body(events_production, "pub(super) fn emit(&mut self");
+    let tap_pos = emit_body
+        .find("tap.observe(&event)")
+        .expect("the tap observes in the emission point");
+    let fold_pos = emit_body
+        .find("self.fold_target(")
+        .expect("the fold decision is in the emission point");
+    assert!(
+        tap_pos < fold_pos,
+        "the tap must observe the fragment BEFORE the fold absorbs it"
+    );
+    assert!(
+        emit_body.contains("self.bus.send(") && emit_body.contains("events.push(event)"),
+        "the emission point broadcasts and Vec-pushes in the 149 anchor order"
+    );
+    assert!(
+        emit_body.contains("self.record_mirror(mirror_event)"),
+        "the mirror write is part of the emission point"
+    );
+}
+
+/// Whether `production` declares `marker` followed by a `{` body at struct
+/// scope (used for the three plane writers).
+fn plane_body_has(production: &str, marker: &str) -> bool {
+    match production.find(marker) {
+        Some(at) => production[at..].contains('{'),
+        None => false,
+    }
 }

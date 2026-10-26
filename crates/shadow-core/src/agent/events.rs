@@ -96,6 +96,321 @@ fn append_fragment(kind: &mut EventKind, fragment: &str) {
 /// live-only bookkeeping row belongs to no turn.
 const DEBUG_TRACE_TURN_ID: &str = "debug";
 
+/// The loop's emission pipeline: every surface that records a turn's events
+/// — the retained failure view, the producer mirror, the open-delta run, the
+/// tap, the live bus, the control-plane queue, the live-forward ledger and the
+/// live-only debug seq — owned as ONE field whose state is private.
+///
+/// The eight fields used to sit flat on [`AgentLoop`], so any sibling `impl`
+/// block could reach a bare field and break invariants that only hold
+/// together: the mirror must absorb an event at the same position and in the
+/// same order as the retained list, the open-delta run must describe the tail
+/// both of them share, and the tap must observe the fragment BEFORE the fold
+/// absorbs it. Collecting them leaves ONE writer ([`Self::emit`]), ONE turn
+/// reset ([`Self::re_baseline`]) and ONE control-plane drain
+/// ([`Self::drain_pending`]); the remaining methods are the read faces the
+/// loop's frozen public API delegates to.
+#[derive(Debug)]
+pub(super) struct EventPlane {
+    /// The events of the most recent FAILED turn, retained after a terminal
+    /// error so callers can inspect the error event it produced.
+    last_events: Vec<Event>,
+    /// The producer-side mirror of the RUNNING turn's events (contract 213
+    /// revision): written at the emit anchor, readable through a shared
+    /// handle while the turn future holds `&mut self`. The broadcast bus
+    /// loses events to a slow consumer (`Lagged`); this mirror never does,
+    /// so the presentation layer's persistence can re-baseline from it after
+    /// a lag instead of freezing until turn end.
+    mirror: Arc<std::sync::RwLock<Vec<Event>>>,
+    /// The open delta run at the tail of the retained list (2026-10-21
+    /// memory fix): the folded block's seq plus the latest text fragment
+    /// index. See [`Self::emit`].
+    open_delta: Option<OpenDelta>,
+    /// The emission tap (2026-10-21 memory fix): observes every event the
+    /// anchor emits, fragment-granular, synchronously and in order. The
+    /// subagent runtime installs one on each child loop to stream the
+    /// child's records to the parent exactly once — replacing the 100ms
+    /// mirror-scan relay, which re-offered a folded block on every tick.
+    tap: Option<EventTap>,
+    /// Control-plane events (steer instructions) emitted outside a turn and
+    /// drained into the next turn's stream, so they are persisted and
+    /// resumed (contract 044).
+    pending: Vec<Event>,
+    /// The live-only debug trace seq counter (contract 191): one process-
+    /// stable ordering source shared by every [`DebugTraceTx`] handle.
+    debug_seq: Arc<AtomicU64>,
+    /// The live-forward dedup ledger (review fix 187-F7 / 188-F6): the
+    /// record-identity fingerprint of every child record already delivered
+    /// through this turn, insert-on-match. Cleared at each turn start —
+    /// spawns never outlive the turn that spawned them, so by the time a new
+    /// turn begins every delivery face for the previous turn's spawns has
+    /// run and the keys are dead weight.
+    live_forwarded: std::collections::HashSet<u64>,
+    /// Live event bus (contract 149): every event a turn produces is
+    /// broadcast here at the same instant it enters the turn's Vec, so
+    /// presentation layers (interactive TUI) render deltas while the turn is
+    /// still running instead of replaying `last_events` after completion.
+    /// `send` failures (no subscriber / lagged receivers) are non-fatal by
+    /// design — the Vec remains the single source of truth for persistence
+    /// and post-turn consumers.
+    bus: tokio::sync::broadcast::Sender<Event>,
+}
+
+impl EventPlane {
+    /// The bus ring size (contract 149): the capacity every consumer's
+    /// `Lagged` resync is measured against.
+    const BUS_CAPACITY: usize = 256;
+
+    /// A fresh pipeline for a new loop.
+    pub(super) fn new() -> Self {
+        Self {
+            last_events: Vec::new(),
+            mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
+            open_delta: None,
+            tap: None,
+            pending: Vec::new(),
+            debug_seq: Arc::new(AtomicU64::new(0)),
+            live_forwarded: std::collections::HashSet::new(),
+            bus: tokio::sync::broadcast::channel(Self::BUS_CAPACITY).0,
+        }
+    }
+
+    /// THE emission point (contract 149): appends `event` to the turn's Vec
+    /// and broadcasts it on the live bus in the same motion — the single
+    /// site every production event append goes through, so the tap, the
+    /// retained list, the open-delta bookkeeping and the mirror observe ONE
+    /// event in ONE order. The Vec stays the single source of truth for
+    /// persistence and post-turn consumers; the broadcast is best-effort —
+    /// a missing subscriber or a lagged receiver is not an error, and the
+    /// send failure is intentionally discarded.
+    ///
+    /// Delta folding (2026-10-21 memory fix): a streamed fragment that
+    /// continues the open block at the tail of the retained list is
+    /// appended INTO that block (retained list and mirror alike) instead of
+    /// becoming a new event, so retained memory scales with blocks, not
+    /// tokens. The live bus still receives the raw fragment, stamped with
+    /// the block's seq — every consumer's `seq <= cursor` dedup treats the
+    /// fragments of one block as one positional event. Continuation mirrors
+    /// `shadow_protocol::consolidate_deltas` exactly (same turn id, same
+    /// class, text index repeating or following the tail), so the
+    /// persistence projection of a folded list is byte-identical to the
+    /// projection of the unfolded one.
+    pub(super) fn emit(&mut self, events: &mut Vec<Event>, mut event: Event) {
+        // REQ-SHADOW-047: the process-global event heartbeat — the
+        // diagnostics detector's "hot AND stagnant" spin rule reads its
+        // delta. One relaxed fetch-add in the single anchor covers every
+        // mode with zero per-mode wiring.
+        shadow_diag::bump_event_heartbeat();
+        if let Some(tap) = self.tap.as_ref() {
+            tap.observe(&event);
+        }
+        if let Some(open) = self.fold_target(events, &event) {
+            event.seq = open.seq;
+            self.fold_into_open_block(events, &event, open);
+            let _unused = self.bus.send(event);
+            return;
+        }
+        self.open_delta = OpenDelta::opened_by(&event);
+        // The live-bus face renders the image SUMMARY (contract 181
+        // revision: base64 never reaches the subscribers — TUI timeline, SDK
+        // stream, serve WS — the session JSONL is the single on-disk image
+        // face and keeps the verbatim payload through the Vec push below).
+        let bus_event = Self::project_image_reference_for_bus(event.clone());
+        let _unused = self.bus.send(bus_event);
+        // The producer-side mirror (contract 213 revision): every emitted
+        // event lands here no matter which consumer is listening — the bus
+        // drops to a slow consumer, the mirror does not.
+        let mirror_event = event.clone();
+        events.push(event);
+        self.record_mirror(mirror_event);
+    }
+
+    /// Starts a fresh turn (contract 213 revision; 2026-09-25 review revision
+    /// AG-2b): the mirror drops the previous turn so it reflects exactly THIS
+    /// one, the open-delta run that described the previous tail closes, and
+    /// the live-forward ledger clears — its keys belong to spawns that cannot
+    /// outlive the turn that made them, and insert-on-match plus this reset
+    /// keeps the set bounded without remove-on-match's third-face
+    /// re-delivery hole.
+    pub(super) fn re_baseline(&mut self) {
+        if let Ok(mut mirror) = self.mirror.write() {
+            mirror.clear();
+        }
+        self.open_delta = None;
+        self.live_forwarded.clear();
+    }
+
+    /// Drains the control-plane events (steer instructions) queued outside a
+    /// turn, so the turn head emits them into its own stream and they
+    /// persist and resume (contract 044).
+    pub(super) fn drain_pending(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Queues one control-plane event for the next turn's head (contract
+    /// 044).
+    pub(super) fn queue_pending(&mut self, event: Event) {
+        self.pending.push(event);
+    }
+
+    /// Installs the emission tap (2026-10-21 memory fix): the subagent
+    /// runtime attaches one per child loop so the child's records reach the
+    /// parent exactly once, in emission order.
+    pub(super) fn install_tap(&mut self, tap: EventTap) {
+        self.tap = Some(tap);
+    }
+
+    /// Whether a child record is a streamed fragment — the face this plane
+    /// delivers live-only, never into the parent's retained list.
+    pub(super) fn is_fragment(event: &Event) -> bool {
+        is_child_fragment(event)
+    }
+
+    /// Places one child's streamed fragment on the live bus alone
+    /// (2026-10-21 memory fix): stamped with the parent's current tail seq,
+    /// so no consumer cursor moves. The parent retained list, the mirror and
+    /// the identity ledger never hold it — the child's own records are its
+    /// transcript, written to the run log on the producer side.
+    pub(super) fn forward_fragment(&self, mut event: Event, tail_seq: u64) {
+        event.seq = tail_seq;
+        let _unused = self.bus.send(event);
+    }
+
+    /// The drain-face dedup check (review fix 187-F7 / 188-F6; 2026-09-25
+    /// revision AG-2b/AG-7): whether the record was already live-forwarded
+    /// during a tool segment. Insert-on-match, matching the live face: an
+    /// absent key is claimed AND the record delivered, a present key skips
+    /// the record — a forwarded record is never delivered twice, and records
+    /// the live faces never carried are delivered exactly here.
+    ///
+    /// A child's streamed text or reasoning is ALWAYS treated as delivered
+    /// (2026-10-21): the live face carried it and the producer-side run log
+    /// holds it, so a drain re-offer must not land it in the parent list.
+    pub(super) fn already_forwarded(&mut self, event: &Event) -> bool {
+        if is_child_fragment(event) {
+            return true;
+        }
+        match shadow_protocol::subagent_record_key(event) {
+            Some(key) => !self.live_forwarded.insert(key),
+            None => false,
+        }
+    }
+
+    /// The shared handle to the running turn's producer-side event mirror
+    /// (contract 213 revision). Take it BEFORE the turn future borrows
+    /// `&mut self`; read it after a broadcast `Lagged` to re-baseline the
+    /// presentation layer's persistence.
+    pub(super) fn mirror_handle(&self) -> Arc<std::sync::RwLock<Vec<Event>>> {
+        Arc::clone(&self.mirror)
+    }
+
+    /// Subscribes to the live event bus (contract 149).
+    pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.bus.subscribe()
+    }
+
+    /// A handle onto the same live bus for the live-only debug face
+    /// (contract 191).
+    pub(super) fn bus_sender(&self) -> tokio::sync::broadcast::Sender<Event> {
+        self.bus.clone()
+    }
+
+    /// The debug trace seq counter shared by every [`DebugTraceTx`].
+    pub(super) fn debug_seq(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.debug_seq)
+    }
+
+    /// The most recent FAILED turn's events (contract 068).
+    pub(super) fn last_events(&self) -> &[Event] {
+        &self.last_events
+    }
+
+    /// Retains a failed turn's events as the error-path view (contract 068):
+    /// a successful turn leaves the previous failure in place.
+    pub(super) fn retain_failed_turn(&mut self, events: &[Event]) {
+        self.last_events.clear();
+        self.last_events.extend_from_slice(events);
+    }
+
+    /// Projects one event's image tool-result reference down to its summary
+    /// line for the live-bus face (contract 181 revision). The persistence
+    /// Vec keeps the verbatim payload; every live subscriber (TUI, SDK,
+    /// serve WS) sees only `display_text`.
+    fn project_image_reference_for_bus(mut event: Event) -> Event {
+        if let EventKind::ToolResult {
+            reference: reference @ shadow_protocol::ToolResultRef::Image { .. },
+            ..
+        } = &mut event.kind
+        {
+            let summary = reference.display_text();
+            *reference = shadow_protocol::ToolResultRef::Inline(summary);
+        }
+        event
+    }
+
+    /// Writes one emitted event into the shared mirror. A poisoned lock
+    /// means another writer panicked mid-turn; the mirror is a recovery
+    /// aid, so a lost snapshot degrades to the pre-lag behavior instead of
+    /// poisoning the turn.
+    fn record_mirror(&self, event: Event) {
+        if let Ok(mut mirror) = self.mirror.write() {
+            mirror.push(event);
+        }
+    }
+
+    /// The open block `event` continues, when it continues one. The state
+    /// is only trusted while the retained list's tail still IS the block it
+    /// recorded (same seq, same class): any other push in between — even
+    /// one that bypassed the anchor — makes the fragment open a new block.
+    fn fold_target(&self, events: &[Event], event: &Event) -> Option<OpenDelta> {
+        let open = self.open_delta?;
+        let tail = events.last()?;
+        if tail.seq != open.seq || tail.turn_id != event.turn_id || tail.origin != event.origin {
+            return None;
+        }
+        let continues = match (&tail.kind, &event.kind, open.class) {
+            (
+                EventKind::ReasoningDelta { .. },
+                EventKind::ReasoningDelta { .. },
+                DeltaClass::Reasoning,
+            ) => true,
+            (
+                EventKind::TextDelta { .. },
+                EventKind::TextDelta { index, .. },
+                DeltaClass::Text { tail },
+            ) => *index == tail || tail.checked_add(1) == Some(*index),
+            _ => false,
+        };
+        continues.then_some(open)
+    }
+
+    /// Appends a continuing fragment into the open block of the retained
+    /// list and the mirror, and advances the text tail index.
+    fn fold_into_open_block(&mut self, events: &mut [Event], event: &Event, open: OpenDelta) {
+        let fragment = match &event.kind {
+            EventKind::ReasoningDelta { text } | EventKind::TextDelta { text, .. } => text.as_str(),
+            _ => return,
+        };
+        if let Some(block) = events.last_mut() {
+            append_fragment(&mut block.kind, fragment);
+        }
+        if let Ok(mut mirror) = self.mirror.write()
+            && let Some(block) = mirror.last_mut()
+            && block.seq == open.seq
+        {
+            append_fragment(&mut block.kind, fragment);
+        }
+        if let (DeltaClass::Text { .. }, EventKind::TextDelta { index, .. }) =
+            (open.class, &event.kind)
+        {
+            self.open_delta = Some(OpenDelta {
+                seq: open.seq,
+                class: DeltaClass::Text { tail: *index },
+            });
+        }
+    }
+}
+
 /// A live-only [`EventKind::DebugTrace`] forwarding handle (contract 191):
 /// the CLI captures one off the loop into the provider debug sink and the
 /// config-reload / TurnUsage bridges. [`DebugTraceTx::send`] places the row
@@ -168,22 +483,6 @@ impl AgentLoop {
     /// `EventKind` clone, no face lookup and no dispatch await over the
     /// pre-hook 149 shape. The kind feeds the hook dispatch, so it is
     /// cloned ONLY when a runner is present.
-    /// Projects one event's image tool-result reference down to its summary
-    /// line for the live-bus face (contract 181 revision). The persistence
-    /// Vec keeps the verbatim payload; every live subscriber (TUI, SDK,
-    /// serve WS) sees only `display_text`.
-    pub(super) fn project_image_reference_for_bus(mut event: Event) -> Event {
-        if let EventKind::ToolResult {
-            reference: reference @ shadow_protocol::ToolResultRef::Image { .. },
-            ..
-        } = &mut event.kind
-        {
-            let summary = reference.display_text();
-            *reference = shadow_protocol::ToolResultRef::Inline(summary);
-        }
-        event
-    }
-
     pub(super) async fn emit_event(
         &mut self,
         events: &mut Vec<Event>,
@@ -205,119 +504,22 @@ impl AgentLoop {
     }
 
     /// The emission anchor's single push body (contract 224 review F-1;
-    /// shape single-sourced 2026-09-30c — `emit_event` delegates here, so
-    /// the bus/push/mirror ritual has ONE body): bus + mirror + events vec
-    /// in the anchor's exact order, never dispatching hooks. With a runner
-    /// installed the anchor clones the kind/turn-id BEFORE delegating and
-    /// dispatches AFTER the push; without one this is the whole anchor, so
-    /// the unconfigured path still skips the kind/turn-id clones (contract
-    /// 163 zero-overhead bypass). Every kind the tail-injection family
-    /// carries is either face-less by the `hook_face_for` table, or — the
-    /// 224 `UserPrompt` steering line — must NOT re-arm the 163
-    /// `user_prompt_submit` face, which `submit_prompt` alone arms through
-    /// the pending channel taken at the turn head.
+    /// shape single-sourced 2026-09-30c — `emit_event` delegates here, so the
+    /// bus/push/mirror ritual has ONE body): never dispatches hooks. With a
+    /// runner installed the anchor clones the kind/turn-id BEFORE delegating
+    /// and dispatches AFTER the push; without one this is the whole anchor, so
+    /// the unconfigured path still skips the kind/turn-id clones (contract 163
+    /// zero-overhead bypass). Every kind the tail-injection family carries is
+    /// either face-less by the `hook_face_for` table, or — the 224
+    /// `UserPrompt` steering line — must NOT re-arm the 163
+    /// `user_prompt_submit` face, which `submit_prompt` alone arms through the
+    /// pending channel taken at the turn head.
     ///
-    /// Delta folding (2026-10-21 memory fix): a streamed fragment that
-    /// continues the open block at the tail of the retained list is
-    /// appended INTO that block (retained list and mirror alike) instead of
-    /// becoming a new event, so retained memory scales with blocks, not
-    /// tokens. The live bus still receives the raw fragment, stamped with
-    /// the block's seq — every consumer's `seq <= cursor` dedup treats the
-    /// fragments of one block as one positional event. Continuation mirrors
-    /// `shadow_protocol::consolidate_deltas` exactly (same turn id, same
-    /// class, text index repeating or following the tail), so the
-    /// persistence projection of a folded list is byte-identical to the
-    /// projection of the unfolded one.
-    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, mut event: Event) {
-        // REQ-SHADOW-047: the process-global event heartbeat — the
-        // diagnostics detector's "hot AND stagnant" spin rule reads its
-        // delta. One relaxed fetch-add in the single anchor covers every
-        // mode with zero per-mode wiring.
-        shadow_diag::bump_event_heartbeat();
-        if let Some(tap) = self.event_tap.as_ref() {
-            tap.observe(&event);
-        }
-        if let Some(open) = self.fold_target(events, &event) {
-            event.seq = open.seq;
-            self.fold_into_open_block(events, &event, open);
-            let _unused = self.event_bus.send(event);
-            return;
-        }
-        self.open_delta = OpenDelta::opened_by(&event);
-        // The live-bus face renders the image SUMMARY (contract 181
-        // revision: base64 never reaches the subscribers — TUI timeline, SDK
-        // stream, serve WS — the session JSONL is the single on-disk image
-        // face and keeps the verbatim payload through the Vec push below).
-        let bus_event = Self::project_image_reference_for_bus(event.clone());
-        let _unused = self.event_bus.send(bus_event);
-        // The producer-side mirror (contract 213 revision): every emitted
-        // event lands here no matter which consumer is listening — the bus
-        // drops to a slow consumer, the mirror does not.
-        let mirror_event = event.clone();
-        events.push(event);
-        self.record_event_mirror(mirror_event);
-    }
-
-    /// Writes one emitted event into the shared mirror. A poisoned lock
-    /// means another writer panicked mid-turn; the mirror is a recovery
-    /// aid, so a lost snapshot degrades to the pre-lag behavior instead of
-    /// poisoning the turn.
-    fn record_event_mirror(&self, event: Event) {
-        if let Ok(mut mirror) = self.events_mirror.write() {
-            mirror.push(event);
-        }
-    }
-
-    /// The open block `event` continues, when it continues one. The state
-    /// is only trusted while the retained list's tail still IS the block it
-    /// recorded (same seq, same class): any other push in between — even
-    /// one that bypassed the anchor — makes the fragment open a new block.
-    fn fold_target(&self, events: &[Event], event: &Event) -> Option<OpenDelta> {
-        let open = self.open_delta?;
-        let tail = events.last()?;
-        if tail.seq != open.seq || tail.turn_id != event.turn_id || tail.origin != event.origin {
-            return None;
-        }
-        let continues = match (&tail.kind, &event.kind, open.class) {
-            (
-                EventKind::ReasoningDelta { .. },
-                EventKind::ReasoningDelta { .. },
-                DeltaClass::Reasoning,
-            ) => true,
-            (
-                EventKind::TextDelta { .. },
-                EventKind::TextDelta { index, .. },
-                DeltaClass::Text { tail },
-            ) => *index == tail || tail.checked_add(1) == Some(*index),
-            _ => false,
-        };
-        continues.then_some(open)
-    }
-
-    /// Appends a continuing fragment into the open block of the retained
-    /// list and the mirror, and advances the text tail index.
-    fn fold_into_open_block(&mut self, events: &mut [Event], event: &Event, open: OpenDelta) {
-        let fragment = match &event.kind {
-            EventKind::ReasoningDelta { text } | EventKind::TextDelta { text, .. } => text.as_str(),
-            _ => return,
-        };
-        if let Some(block) = events.last_mut() {
-            append_fragment(&mut block.kind, fragment);
-        }
-        if let Ok(mut mirror) = self.events_mirror.write()
-            && let Some(block) = mirror.last_mut()
-            && block.seq == open.seq
-        {
-            append_fragment(&mut block.kind, fragment);
-        }
-        if let (DeltaClass::Text { .. }, EventKind::TextDelta { index, .. }) =
-            (open.class, &event.kind)
-        {
-            self.open_delta = Some(OpenDelta {
-                seq: open.seq,
-                class: DeltaClass::Text { tail: *index },
-            });
-        }
+    /// The push itself lives in [`EventPlane::emit`]: the tap, the retained
+    /// list, the delta fold and the mirror are ONE pipeline owned by one
+    /// field, so no sibling `impl` block can reach half of it.
+    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
+        self.events.emit(events, event);
     }
 
     /// The shared handle to the running turn's producer-side event mirror
@@ -326,45 +528,38 @@ impl AgentLoop {
     /// presentation layer's persistence.
     #[must_use]
     pub fn events_mirror(&self) -> Arc<std::sync::RwLock<Vec<Event>>> {
-        Arc::clone(&self.events_mirror)
+        self.events.mirror_handle()
     }
 
     /// Live-forwards one child record through the emit anchor (review fix
-    /// 187-F7 / 188-F6; 2026-09-25 review revision AG-2b/AG-7): the dedup
-    /// key is the record-identity fingerprint
+    /// 187-F7 / 188-F6; 2026-09-25 review revision AG-2b/AG-7): the dedup key
+    /// is the record-identity fingerprint
     /// ([`shadow_protocol::subagent_record_key`]) — attribution + timestamp +
-    /// payload, byte-identical across ALL THREE delivery faces (the
-    /// in-turn streaming relay, the per-turn harvest re-offer AND the
-    /// end-of-task drain). The former key rode the bare ts: not unique
-    /// (two distinct same-ts records swallowed each other) and the ledger's
-    /// remove-on-match let the THIRD face re-deliver what the first two had
-    /// already exchanged. The ledger is now insert-on-match — first delivery
-    /// wins and every re-offer, on any face, is consumed — and the set
-    /// clears at each turn start (spawns never outlive the turn that
-    /// spawned them), so keys cannot accumulate across a session.
+    /// payload, byte-identical across ALL THREE delivery faces (the in-turn
+    /// streaming relay, the per-turn harvest re-offer AND the end-of-task
+    /// drain). The former key rode the bare ts: not unique (two distinct
+    /// same-ts records swallowed each other) and the ledger's remove-on-match
+    /// let the THIRD face re-deliver what the first two had already exchanged.
+    /// The ledger is now insert-on-match — first delivery wins and every
+    /// re-offer, on any face, is consumed.
     ///
     /// A child's streamed fragment (2026-10-21 memory fix) is LIVE-ONLY on
-    /// this face: it reaches the bus — stamped with the parent's current
-    /// tail seq, so no consumer cursor moves — and nothing else. The parent
-    /// retained list, the mirror and the identity ledger never hold it: the
-    /// child's own records are its transcript, written to the run log on
-    /// the producer side.
+    /// this face: [`EventPlane::forward_fragment`] puts it on the bus alone.
     pub(super) async fn forward_live_event(
         &mut self,
         events: &mut Vec<Event>,
         event: Event,
     ) -> HookVerdict {
-        if is_child_fragment(&event) {
-            let mut event = event;
-            event.seq = events.last().map_or(0, |tail| tail.seq);
-            let _unused = self.event_bus.send(event);
+        let tail_seq = events.last().map_or(0, |tail| tail.seq);
+        if EventPlane::is_fragment(&event) {
+            self.events.forward_fragment(event, tail_seq);
             return HookVerdict::None;
         }
-        if let Some(key) = shadow_protocol::subagent_record_key(&event)
-            && !self.live_forwarded.insert(key)
-        {
+        if self.events.already_forwarded(&event) {
             return HookVerdict::None;
         }
+        // The record was NOT forwarded yet: `already_forwarded` claimed its
+        // key, so this is its one delivery.
         let mut event = event;
         event.seq = next_seq(events);
         self.emit_event(events, event).await
@@ -372,26 +567,9 @@ impl AgentLoop {
 
     /// The drain-face dedup check (review fix 187-F7 / 188-F6; 2026-09-25
     /// revision AG-2b/AG-7): whether the record was already live-forwarded
-    /// during a tool segment. Insert-on-match, matching
-    /// [`Self::forward_live_event`]: an absent key is claimed AND the record
-    /// delivered, a present key skips the record — a forwarded record is
-    /// never delivered twice, and records the live faces never carried are
-    /// delivered exactly here.
-    ///
-    /// A child's streamed text or reasoning is ALWAYS treated as delivered
-    /// (2026-10-21): the live face carried it and the producer-side run log
-    /// holds it, so a drain re-offer must not land it in the parent list.
-    pub(super) fn already_live_forwarded(
-        forwarded: &mut std::collections::HashSet<u64>,
-        event: &Event,
-    ) -> bool {
-        if is_child_fragment(event) {
-            return true;
-        }
-        match shadow_protocol::subagent_record_key(event) {
-            Some(key) => !forwarded.insert(key),
-            None => false,
-        }
+    /// during a tool segment, claiming its key when it was not.
+    pub(super) fn already_live_forwarded(&mut self, event: &Event) -> bool {
+        self.events.already_forwarded(event)
     }
 
     /// Re-emits a caller-owned event batch through the emit anchor (contract
@@ -432,7 +610,7 @@ impl AgentLoop {
     /// produced is retained here so callers can record or audit it.
     #[must_use]
     pub fn last_events(&self) -> &[Event] {
-        &self.last_events
+        self.events.last_events()
     }
 
     /// Injects a user message into the conversation.

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -27,8 +27,8 @@ mod title;
 mod turn;
 
 pub use self::events::DebugTraceTx;
+use self::events::EventPlane;
 pub(crate) use self::events::EventTap;
-use self::events::OpenDelta;
 // The isolation-audit surface (contract 201): the inventory constants and
 // the guard helpers are the crate's public audit face — consumed by the
 // guard tests and by future assembly-side checks.
@@ -384,30 +384,17 @@ pub struct AgentLoop {
     /// ([`Self::session_date_slot`]), so child prefixes freeze the SAME
     /// single clock read.
     date_memo: SessionDateSlot,
-    /// The events of the most recent turn, retained after a terminal error so
-    /// callers can inspect the error event a failed turn produced.
-    last_events: Vec<Event>,
-    /// The producer-side mirror of the RUNNING turn's events (contract 213
-    /// revision): written at the emit anchor, readable through a shared
-    /// handle while the turn future holds `&mut self`. The broadcast bus
-    /// loses events to a slow consumer (`Lagged`); this mirror never does,
-    /// so the presentation layer's persistence can re-baseline from it
-    /// after a lag instead of freezing until turn end.
-    events_mirror: Arc<std::sync::RwLock<Vec<Event>>>,
-    /// The open delta run at the tail of the retained list (2026-10-21
-    /// memory fix): the folded block's seq plus the latest text fragment
-    /// index. See [`Self::emit_event_unhooked`].
-    open_delta: Option<OpenDelta>,
-    /// The emission tap (2026-10-21 memory fix): observes every event the
-    /// anchor emits, fragment-granular, synchronously and in order. The
-    /// subagent runtime installs one on each child loop to stream the
-    /// child's records to the parent exactly once — replacing the 100ms
-    /// mirror-scan relay, which re-offered a folded block on every tick.
-    event_tap: Option<EventTap>,
-    /// Control-plane events (steer instructions) emitted outside a turn and
-    /// drained into the next turn's stream, so they are persisted and resumed
-    /// (contract 044).
-    pending_events: Vec<Event>,
+    /// The emission pipeline (B12): the retained failure view, the
+    /// producer-side mirror, the open-delta run, the tap, the live bus, the
+    /// control-plane queue, the live-forward ledger and the live-only debug
+    /// seq — ONE owned field, state private. The ordering invariants that
+    /// span them (mirror parity with the retained list, the open-delta run
+    /// describing the tail both share, the tap observing before the fold)
+    /// therefore cannot be broken by a sibling `impl` block reaching a bare
+    /// field: [`EventPlane::emit`] is the only writer,
+    /// [`EventPlane::re_baseline`] the only turn reset, and
+    /// [`EventPlane::drain_pending`] the only control-plane drain.
+    events: EventPlane,
     /// Queued post-dream stale notices (contract 180 2026-09-23): the
     /// background dream task cannot touch the live conversation, so it
     /// parks the composed notice here (through the recaller's observe) and
@@ -437,9 +424,6 @@ pub struct AgentLoop {
     /// its REQUIRED field from the capability table instead (shadow-144).
     max_output_tokens: Option<u64>,
     turn_counter: usize,
-    /// The live-only debug trace seq counter (contract 191): one process-
-    /// stable ordering source shared by every [`DebugTraceTx`] handle.
-    debug_seq: Arc<AtomicU64>,
     /// Dedicated compaction id counter (contract 075): each compaction round
     /// allocates a `compact-<n>` turn id from this monotonic counter so the
     /// Compaction event never shares a turn id with the next real turn.
@@ -521,14 +505,6 @@ pub struct AgentLoop {
     /// time-based micro-compaction idle check (contract 102). `None` until the
     /// first assistant reply lands.
     last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Live event bus (contract 149): every event a turn produces is
-    /// broadcast here at the same instant it enters the turn's Vec, so
-    /// presentation layers (interactive TUI) render deltas while the turn is
-    /// still running instead of replaying `last_events` after completion.
-    /// Capacity 256; `send` failures (no subscriber / lagged receivers) are
-    /// non-fatal by design — the Vec remains the single source of truth for
-    /// persistence and post-turn consumers.
-    event_bus: tokio::sync::broadcast::Sender<Event>,
     /// Lazy module-level instruction channel (contract 172): records
     /// successful `read` hits below the cwd and injects the directory
     /// chain's instruction files as tail `<system-reminder>` user messages
@@ -719,21 +695,6 @@ pub struct AgentLoop {
     /// future holds the `&mut`). Manual faces keep their host-side flag;
     /// micro rounds are mechanical-instant and never set it.
     compaction_active: Arc<std::sync::atomic::AtomicBool>,
-    /// Child records already live-forwarded during a tool segment (review
-    /// fix 187-F7 / 188-F6; 2026-09-26 doc revision AG-2b): record-identity
-    /// fingerprints ([`shadow_protocol::subagent_record_key`] — attribution
-    /// id + emit timestamp + kind payload) recorded as the select loop
-    /// emits each forwarded event. Insert-on-match, the same predicate
-    /// every delivery face applies. The two drain faces (segment tail,
-    /// turn head) skip exactly these — every child record reaches the
-    /// session stream once no matter which face delivers it, and a record
-    /// the interrupt cut out of the forwarding loop simply keeps its key
-    /// absent, so the drain still lands it (the 188-F1 harvest guarantee).
-    /// The set clears at each turn start (`run_turn`'s entry tail): spawns
-    /// never outlive the turn that spawned them, so by the time a new turn
-    /// begins every delivery face for the previous turn's spawns has run
-    /// and the keys are dead weight.
-    live_forwarded: std::collections::HashSet<u64>,
 }
 
 /// Result of one provider request phase.
@@ -830,18 +791,13 @@ impl AgentLoop {
             schema_memo: Arc::new(RwLock::new(None)),
             environment_memo: Arc::new(RwLock::new(None)),
             date_memo: Arc::new(RwLock::new(None)),
-            last_events: Vec::new(),
-            events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
-            open_delta: None,
-            event_tap: None,
-            pending_events: Vec::new(),
+            events: EventPlane::new(),
             pending_memory_notices: std::sync::Mutex::new(Vec::new()),
             cancel,
             turn_timeout: None,
             round_terminating_tools: Vec::new(),
             max_output_tokens: None,
             turn_counter: 0,
-            debug_seq: Arc::new(AtomicU64::new(0)),
             compact_counter: 0,
             rebuild_head_len: None,
             request_cache: None,
@@ -856,7 +812,6 @@ impl AgentLoop {
             file_state: crate::compaction::FileState::default(),
             session_summary_path: None,
             last_assistant_at: None,
-            event_bus: tokio::sync::broadcast::channel(256).0,
             lazy_instructions: None,
             todo_touched: false,
             turns_since_todo_touch: 0,
@@ -889,7 +844,6 @@ impl AgentLoop {
             ctx_snapshot: CtxSnapshot::new(),
             hit_rate_snapshot: HitRateSnapshot::new(),
             compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            live_forwarded: std::collections::HashSet::new(),
         };
         // The window publishes at birth: a handle taken before the first
         // turn already reports the effective window (used stays 0).
@@ -950,7 +904,7 @@ impl AgentLoop {
     /// (`RecvError::Lagged`); a returned `Closed` means the loop was dropped.
     #[must_use]
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
-        self.event_bus.subscribe()
+        self.events.subscribe()
     }
 
     /// Sets an opt-in per-turn timeout (shadow-143): unset by default, the
@@ -1070,10 +1024,10 @@ impl AgentLoop {
         self
     }
 
-    /// Installs the emission tap (see the `event_tap` field).
+    /// Installs the emission tap (see [`EventPlane`]'s `tap` field).
     #[must_use]
     pub(crate) fn with_event_tap(mut self, tap: EventTap) -> Self {
-        self.event_tap = Some(tap);
+        self.events.install_tap(tap);
         self
     }
 
@@ -1375,7 +1329,7 @@ impl AgentLoop {
             format!("[system instruction] {instruction}"),
         ));
         self.publish_ctx_snapshot();
-        self.pending_events.push(Event {
+        self.events.queue_pending(Event {
             seq: 0,
             ts: self.clock.now(),
             turn_id: self.next_turn_id(),
@@ -1566,9 +1520,9 @@ impl AgentLoop {
     #[must_use]
     pub fn debug_trace_tx(&self) -> DebugTraceTx {
         DebugTraceTx::new(
-            self.event_bus.clone(),
+            self.events.bus_sender(),
             Arc::clone(&self.clock),
-            Arc::clone(&self.debug_seq),
+            self.events.debug_seq(),
         )
     }
 

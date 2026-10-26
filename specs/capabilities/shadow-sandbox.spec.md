@@ -273,7 +273,7 @@ Linux 沙箱的长寿命行为真相库（M2 手工迁移，由 001-034 能力�
   测试:
     过滤: test_family_guard_scans_local_shell
     层级: 集成
-  当 检查 core/tooling/mod.rs 生产区域提取
+  当 检查 core/builtin/mod.rs 生产区域提取
   那么 以最后一个 `#[cfg(test)]`（trailing `mod tests` 之前）为界——SCRIPTED_SSH 缝之后的
       `local_shell`/`BashTool::run`/`ProcessGroupGuard` 均在裸收集面扫描范围内
 

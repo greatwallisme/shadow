@@ -309,20 +309,13 @@ impl AgentLoop {
         reason = "run_turn is the turn state machine: the boundary sequence (prune/alternation → sticky conversation anchor → per-turn resets → control-plane drains → head injections → provider loop) is the contract's ordering skeleton; splitting it would hide the sequence the turn contracts pin"
     )]
     pub async fn run_turn(&mut self) -> Result<Vec<Event>, LoopError> {
-        // The producer-side mirror restarts with the turn (contract 213
-        // revision): it must reflect exactly THIS turn's emitted events.
-        if let Ok(mut mirror) = self.events_mirror.write() {
-            mirror.clear();
-        }
-        self.open_delta = None;
-        // The live-forward dedup ledger restarts with the turn (2026-09-25
-        // review revision AG-2b): every spawn completes within the turn that
-        // owns it, so by the time a new turn begins all three delivery faces
-        // (relay / harvest re-offer / drain) for the previous turn's spawns
-        // are done and their keys are dead weight — insert-on-match plus this
-        // per-turn reset keeps the set bounded without remove-on-match's
-        // third-face re-delivery hole.
-        self.live_forwarded.clear();
+        // The emission pipeline restarts with the turn (contract 213
+        // revision; 2026-09-25 review revision AG-2b): the mirror reflects
+        // exactly THIS turn's emitted events, the open-delta run of the
+        // previous tail closes, and the live-forward ledger clears — every
+        // spawn completes within the turn that owns it, so its keys are dead
+        // weight by the time a new turn begins.
+        self.events.re_baseline();
         if self.is_cancelled() {
             return Err(LoopError::Cancelled);
         }
@@ -386,7 +379,7 @@ impl AgentLoop {
         // Drain control-plane events (steer) queued outside the turn, tagged
         // with this turn's id and seq so they are persisted and resumed
         // (contract 044).
-        for mut event in std::mem::take(&mut self.pending_events) {
+        for mut event in self.events.drain_pending() {
             event.seq = next_seq(&events);
             event.turn_id.clone_from(&turn_id);
             self.emit_event(&mut events, event).await;
@@ -408,7 +401,7 @@ impl AgentLoop {
         // reaches the stream exactly once whichever face delivered it.
         if let Some(runner) = self.context.subagent() {
             for mut event in runner.drain_events() {
-                if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                if self.already_live_forwarded(&event) {
                     continue;
                 }
                 event.seq = next_seq(&events);
@@ -652,7 +645,7 @@ impl AgentLoop {
         // record or audit; a successful turn does not grow it, so the retained
         // view stays the most recent failure (contract 068).
         if result.is_err() {
-            self.last_events.clone_from(&events);
+            self.events.retain_failed_turn(&events);
         }
         result.map(|()| events)
     }
@@ -1881,7 +1874,7 @@ impl AgentLoop {
         // run, then select-loops over the running tools and the receiver —
         // each child record is forwarded through the `emit_event` anchor
         // (bus + hooks + session vec) WHILE the tools are still running.
-        // The forwarded ids go into `live_forwarded`; the drains below skip
+        // The forwarded ids go into the emission plane's ledger; the drains below skip
         // exactly those events, so every child record is emitted once no
         // matter which face delivered it. A runner without a channel (test
         // doubles, the hook bridge) returns `None` and the drain stays the
@@ -2048,7 +2041,7 @@ impl AgentLoop {
             }
             if let Some(runner) = self.context.subagent() {
                 for mut event in runner.drain_events() {
-                    if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                    if self.already_live_forwarded(&event) {
                         continue;
                     }
                     event.seq = next_seq(events);
@@ -2197,7 +2190,7 @@ impl AgentLoop {
         // skipped through the same set — one emission per child record.
         if let Some(runner) = self.context.subagent() {
             for mut event in runner.drain_events() {
-                if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                if self.already_live_forwarded(&event) {
                     continue;
                 }
                 event.seq = next_seq(events);

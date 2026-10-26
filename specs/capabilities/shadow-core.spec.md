@@ -9514,3 +9514,38 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   那么 变体恰为 Main/Subagent 两个（第三个变体不得存在），
   is_subagent 必须写成 matches!(self, Self::Subagent)，
   不得由「非 Main」反推——否则将来新增变体会被静默当作 Main
+
+<!-- 来源: shadow-248-m1-event-plane -->
+### Rule: event-plane-single-emission — 事件发射管道归一个平面
+
+场景: 八字段收进单一平面且字段私有（守卫）
+  标签: critical
+  测试:
+    过滤: test_event_plane_owns_the_emission_pipeline
+    层级: 守卫
+  假设 shadow-core 的 AgentLoop 与 EventPlane 生产段源码
+  当 扫描 AgentLoop 字段表与 EventPlane 字段表
+  那么 AgentLoop 只持有 `events: EventPlane` 一个事件字段，
+  last_events / mirror / open_delta / tap / pending / debug_seq /
+  live_forwarded / bus 八个字段一个不少地留在平面内（能力全集不因归并而减少），
+  且平面字段零 pub 可见性——只能经方法触达
+
+场景: 回合重置与控制面排空各只有一处
+  测试:
+    过滤: test_event_plane_owns_the_emission_pipeline
+    层级: 守卫
+  假设 已完成 B12 归并的发射平面
+  当 扫描 run_turn 头部与各面生产段
+  那么 mirror 清空、open_delta 关闭、去重账本清空只能经 `re_baseline()` 一次完成，
+  控制面事件只能经 `drain_pending()` 排空，
+  任何面都不得直接借用去重账本或裸访问 pending 队列
+
+场景: 发射点内 tap 先于折叠观察（守卫）
+  标签: critical
+  测试:
+    过滤: test_event_plane_emit_observes_before_the_fold
+    层级: 守卫
+  假设 2026-10-21 记忆修复确立的折叠纪律
+  当 扫描 `EventPlane::emit` 函数体
+  那么 tap 的 observe 必须出现在折叠判定之前（片段按发射顺序逐片段可见），
+  广播与 Vec 压入仍在发射点内并保持 149 锚点顺序，mirror 写入同为发射点的一部分

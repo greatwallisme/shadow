@@ -75,7 +75,7 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
                     // keying on `mod tests` alone let ~26 test modules count
                     // as production callers and silently weakened the
                     // zero-caller guard). A bare `#[cfg(test)]` ITEM (the
-                    // thread_local! scripted-SSH seam at tooling/mod.rs) is
+                    // thread_local! scripted-SSH seam at builtin/mod.rs) is
                     // kept: it is a PRODUCTION-file shape — cutting on every
                     // attribute used to drop ~380 live lines behind it and
                     // false-flagged pub entries called only from that region
