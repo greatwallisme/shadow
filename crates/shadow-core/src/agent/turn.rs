@@ -359,19 +359,16 @@ impl AgentLoop {
         // Reactive recovery budgets are per-turn (contract 198): the strip
         // projection too — a later turn re-applies it on demand if the
         // overflow recurs. The mid-stream idle re-dispatch budget is NOT
-        // listed here: it re-arms per dispatch round in `drive_turn`
+        // reset here: it re-arms per dispatch round in `drive_turn`
         // (contract 216 revision).
-        self.reactive_recovery_attempted = false;
-        self.media_strip_attempted = false;
-        self.strip_images_in_request = false;
-        self.suppress_stop_hooks = false;
+        self.recovery.arm_all();
+        self.suppress_stop_hooks.arm();
         // Contract 229 review fix: the subagent feedback cap is per turn, and
         // the reset sits HERE (before the head drain) — not in `drive_turn` —
         // because a head-drain injection must count toward the cap, and
         // `drive_turn`'s head is reached only after this point.
-        self.subagent_feedback_count = 0;
-        self.subagent_feedback_cap_warned = false;
-        self.collapse_drained_this_turn = false;
+        self.injection.arm_turn();
+        self.collapse_drained_this_turn.arm();
         self.collapse_summary_failures = 0;
         self.turn_counter += 1;
         let turn_id = format!("turn-{}", self.turn_counter);
@@ -611,7 +608,7 @@ impl AgentLoop {
         // The Stop/StopFailure suppression is consumed by exactly this
         // finalization (contract 198): every later event dispatches hooks
         // normally again.
-        self.suppress_stop_hooks = false;
+        self.suppress_stop_hooks.arm();
         // Contract 184 F1: the stop face ran AWAITED inside that emit (its
         // hooks are the turn tail), so any background hook failures queued
         // mid-turn are drained now — the boundary after the awaited stop —
@@ -862,7 +859,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
         // Contract 229: the consecutive stop-block count is per turn.
-        self.stop_continuation_count = 0;
+        self.injection.stop_continuation_count = 0;
         let mut text_index = 0u32;
         // The cancel handle for the retry backoff sleep (contract 216): the
         // stream poll already races the flag; the sleep must too.
@@ -950,7 +947,7 @@ impl AgentLoop {
                             recovery_pending_success = true;
                             continue;
                         }
-                        self.suppress_stop_hooks = true;
+                        self.suppress_stop_hooks.spend();
                         let kind = classify_loop_error(&LoopError::ContextOverflow);
                         self.emit_event(
                             events,
@@ -1058,7 +1055,7 @@ impl AgentLoop {
             };
             if recovery_pending_success {
                 self.auto_compact_failures = 0;
-                self.auto_compact_breaker_notice_sent = false;
+                self.auto_compact_breaker_notice.arm();
             }
             if phase.tool_calls.is_empty() {
                 // Pure-text turn: persist the assistant reply for multi-turn
@@ -1093,9 +1090,9 @@ impl AgentLoop {
                         .await
                     {
                         HookVerdict::StopContinuation { reason }
-                            if self.stop_continuation_count < STOP_CONTINUATION_CAP =>
+                            if self.injection.stop_continuation_count < STOP_CONTINUATION_CAP =>
                         {
-                            self.stop_continuation_count += 1;
+                            self.injection.stop_continuation_count += 1;
                             Some(reason)
                         }
                         HookVerdict::StopContinuation { .. } => {
@@ -2701,7 +2698,7 @@ impl AgentLoop {
     /// counter at the boundary. The flag is an in-turn accumulator;
     /// [`Self::task_reminder_boundary`]'s drain is its only consumer.
     fn record_todo_touch(&mut self) {
-        self.todo_touched = true;
+        self.injection.todo_touched = true;
     }
 
     /// Runs the turn-boundary task reminder (contract 174 revision):
@@ -2727,12 +2724,12 @@ impl AgentLoop {
         // two reminders are always >= threshold apart — the interval floor
         // is implied by the touch window, and the old second counter was a
         // dead gate.
-        let touched = std::mem::take(&mut self.todo_touched);
-        self.turns_since_todo_touch =
-            turns_since_todo_touch_next(self.turns_since_todo_touch, touched);
+        let touched = std::mem::take(&mut self.injection.todo_touched);
+        self.injection.turns_since_todo_touch =
+            turns_since_todo_touch_next(self.injection.turns_since_todo_touch, touched);
         let reminder_allowed = self.task_reminder_enabled
             && !touched
-            && self.turns_since_todo_touch >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
+            && self.injection.turns_since_todo_touch >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
         if !reminder_allowed {
             return;
         }
@@ -2797,7 +2794,7 @@ impl AgentLoop {
         // The window restarts after a fired reminder (no-stacking rule;
         // this same reset is what keeps two reminders >= threshold apart —
         // the interval floor rides this window).
-        self.turns_since_todo_touch = 0;
+        self.injection.turns_since_todo_touch = 0;
     }
 
     /// Publishes the full task snapshot after a successful mutation
@@ -3051,9 +3048,11 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         turn_id: &str,
     ) {
-        if self.subagent_feedback_count >= STOP_CONTINUATION_CAP {
-            if !self.subagent_feedback_cap_warned {
-                self.subagent_feedback_cap_warned = true;
+        if self.injection.subagent_feedback_count >= STOP_CONTINUATION_CAP {
+            // The cap warns exactly once: `take()` is true on the FIRST
+            // dropped injection (the shot was still available), so the
+            // observable warning lands then and the rest stay silent.
+            if self.injection.subagent_feedback_cap_warned.take() {
                 let cap_event = Event {
                     seq: next_seq(events),
                     ts: self.clock.now(),
@@ -3071,7 +3070,7 @@ impl AgentLoop {
             }
             return;
         }
-        self.subagent_feedback_count += 1;
+        self.injection.subagent_feedback_count += 1;
         self.inject_hook_continuation("subagent_stop", reason, events, turn_id);
     }
 
@@ -3243,7 +3242,7 @@ impl AgentLoop {
         // placeholder for THIS request face only. The cache keeps the
         // unprojected build, the message store keeps the images — a later
         // turn re-applies the strip on demand if the overflow recurs.
-        let messages = if self.strip_images_in_request {
+        let messages = if self.recovery.strip_images.is_spent() {
             messages.into_iter().map(strip_image_parts_view).collect()
         } else {
             messages

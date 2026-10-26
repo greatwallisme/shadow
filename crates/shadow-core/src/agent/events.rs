@@ -842,7 +842,7 @@ impl AgentLoop {
         // a bang-shell replay or a steering instruction is never mistaken
         // for the operator's prompt. Taken (consumed) at the next turn's
         // prompt face.
-        self.pending_prompt_hook_text = Some(text.to_owned());
+        self.hook_plane.hand_off_prompt(text);
         Ok(self.user_prompt_event(text, Vec::new()))
     }
 
@@ -859,7 +859,7 @@ impl AgentLoop {
     /// [`Self::submit_prompt`].
     pub fn submit_expanded_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
         let event = self.submit_prompt(text)?;
-        self.pending_prompt_expansion = true;
+        self.hook_plane.arm_prompt_expansion();
         Ok(event)
     }
 
@@ -906,7 +906,7 @@ impl AgentLoop {
         }));
         self.messages.push(ChatMessage::user_parts(parts));
         self.publish_ctx_snapshot();
-        self.pending_prompt_hook_text = Some(text.to_owned());
+        self.hook_plane.hand_off_prompt(text);
         let event_images = images
             .into_iter()
             .map(|(media_type, data_base64)| UserImagePart {

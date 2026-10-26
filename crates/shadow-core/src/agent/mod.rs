@@ -39,7 +39,7 @@ pub use self::compaction::{
 // The notice-shape single source (REQ-SHADOW-041): every exit face maps
 // its drained completions through this one function.
 pub use self::hooks::rewake_notice_kind;
-use self::hooks::{HookEngine, HookVerdict};
+use self::hooks::{HookPlane, HookVerdict};
 pub use self::title::{clean_title, conversation_tail_text, generate_session_title};
 
 // The reminder's lead sentence (contract 174) lives in the prompt texts
@@ -331,6 +331,51 @@ impl CancelHandle {
     }
 }
 
+/// A one-shot gate: `Arming` while its shot is still available, `Spent`
+/// once it has been taken.
+///
+/// The loop's recovery budgets, one-notice-per-session flags and
+/// drain-at-the-boundary accumulators are all this same shape. Expressing
+/// them as an `attempted: bool` plus an implicit "is it armed?" convention
+/// leaves TWO pieces of memory for one fact — a writer that marks the shot
+/// spent while its reader still believes it is available is a state the
+/// type cannot refuse. One enum value cannot disagree with itself, so
+/// "take the shot" and "was the shot taken" are one memory (opt-core-agent
+/// §4.3; `clippy::struct_excessive_bools`'s `expect` went away with it).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OnceGate {
+    /// The one shot is still available.
+    #[default]
+    Arming,
+    /// The shot has been taken.
+    Spent,
+}
+
+impl OnceGate {
+    /// Takes the shot, returning whether it was still available — the
+    /// shape every "run this at most once" caller wants, in one step.
+    fn take(&mut self) -> bool {
+        matches!(std::mem::replace(self, Self::Spent), Self::Arming)
+    }
+
+    /// Spends the shot without asking whether it was available (a latch the
+    /// producer sets and another face consumes).
+    fn spend(&mut self) {
+        *self = Self::Spent;
+    }
+
+    /// Re-arms the gate: the per-turn reset, or the success path that lets
+    /// a future failure re-trip a one-notice latch.
+    fn arm(&mut self) {
+        *self = Self::Arming;
+    }
+
+    /// Whether the shot has been taken.
+    fn is_spent(self) -> bool {
+        matches!(self, Self::Spent)
+    }
+}
+
 /// The session-frozen LOCAL calendar day slot (review round fix): one
 /// `RwLock<Option<NaiveDate>>` shared by the parent [`AgentLoop`] and the
 /// subagent runtime, so the prompt tail and every child prefix freeze the
@@ -339,12 +384,78 @@ impl CancelHandle {
 /// (`SubagentRuntime::install_session_date_slot`).
 pub type SessionDateSlot = Arc<std::sync::RwLock<Option<chrono::NaiveDate>>>;
 
+/// The recovery plane: the overflow-recovery chain's per-turn budgets and
+/// its request-view projection (contract 198).
+///
+/// The three gates are one-shot by construction — a spent gate cannot be
+/// read as armed, so "the chain already ran its compaction" and "the chain
+/// may still run one" cannot disagree. `strip_images` is the media arm's
+/// projection latch: spending it turns the request-view strip ON for the
+/// rest of the turn, and the turn-head `arm_all` turns both off together.
+#[derive(Debug, Default)]
+struct RecoveryGates {
+    /// The full-session-compaction shot: one per turn, shared by the PTL
+    /// entry and the media escalation.
+    compacted: OnceGate,
+    /// The media-strip shot: `RequestTooLarge` sheds the request's image
+    /// parts at most once per turn before compaction escalation.
+    media_stripped: OnceGate,
+    /// The request-view projection the media shot installs: while spent,
+    /// `build_request` replaces every image part with a text placeholder.
+    /// The message STORE is never rewritten.
+    strip_images: OnceGate,
+}
+
+impl RecoveryGates {
+    /// Re-arms every recovery budget (the turn head, contract 198): both
+    /// the shots and the projection they install are per-turn. The strip is
+    /// re-applied on demand if the overflow recurs.
+    fn arm_all(&mut self) {
+        self.compacted.arm();
+        self.media_stripped.arm();
+        self.strip_images.arm();
+    }
+}
+
+/// The turn's bounded-injection gates: the counters and latches that make
+/// each per-turn injection observable exactly once, plus the turn-scoped
+/// accumulator the task-reminder boundary drains (contracts 174 / 229).
+#[derive(Debug, Default)]
+struct InjectionGates {
+    /// Successful task-tool actions this turn (contract 174): a touch
+    /// resets the idle counter so a list the model is actively updating
+    /// never earns a reminder. Drained at the turn boundary — an in-turn
+    /// read, not state.
+    todo_touched: bool,
+    /// Turns since the last successful todo-tool action (contract 174).
+    turns_since_todo_touch: u32,
+    /// Consecutive stop-block count within the CURRENT turn, bounded by
+    /// [`STOP_CONTINUATION_CAP`]; reset at every turn head (contract 229).
+    stop_continuation_count: usize,
+    /// Parent-facing subagent feedback injections this turn, bounded by
+    /// [`STOP_CONTINUATION_CAP`] (contract 229 review fix) — the same
+    /// runaway shape as the stop continuation. Reset at every turn head, in
+    /// `run_turn` BEFORE the head drain, so a head-face injection counts.
+    subagent_feedback_count: usize,
+    /// Whether the feedback-cap warning already fired this turn: exactly
+    /// one warning, not one per dropped injection.
+    subagent_feedback_cap_warned: OnceGate,
+}
+
+impl InjectionGates {
+    /// Re-arms the per-turn faces (contract 229 review fix): the counters
+    /// and the one-warning latch. `turns_since_todo_touch` deliberately
+    /// stays — it is the SESSION-scoped idle counter behind the reminder,
+    /// not a per-turn budget.
+    fn arm_turn(&mut self) {
+        self.stop_continuation_count = 0;
+        self.subagent_feedback_count = 0;
+        self.subagent_feedback_cap_warned.arm();
+    }
+}
+
 /// The agent main loop.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the loop is a state machine whose feature faces (recovery budgets, projection flags, hook suppression, collapse gates) are genuinely independent booleans; packing them into bitflags would hide the per-contract fields the specs name"
-)]
 pub struct AgentLoop {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -512,18 +623,16 @@ pub struct AgentLoop {
     /// — the untrusted-project gate (zero reads, zero injections, absolute
     /// rule) and tests that predate the channel.
     lazy_instructions: Option<Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>>,
-    /// Successful task-tool actions this turn (contract 174): a touch resets
-    /// the idle counter so a list the model is actively updating never earns a
-    /// reminder. Drained at the turn boundary — an in-turn read, not state.
-    todo_touched: bool,
     /// Whether the turn-boundary task reminder is enabled (contract 174
     /// revision: the `todo.reminder_enabled` config switch, read once at
     /// assembly by the CLI). Default on.
     task_reminder_enabled: bool,
-    /// Turns since the last successful todo-tool action (contract 174). The
-    /// session-memory counter behind the tail reminder; never persisted (the
-    /// resume path starts at zero, the v1 decision).
-    turns_since_todo_touch: u32,
+    /// The turn's bounded-injection gates (contracts 174 / 229): the
+    /// reminder's touch accumulator and idle counter, the stop-continuation
+    /// and subagent-feedback caps, and the exactly-one-warning latch — the
+    /// whole "each injection fires at most once per turn" face in one
+    /// owned field.
+    injection: InjectionGates,
     /// Consecutive failed AUTO-compaction rounds (contract 027 revision
     /// 2026-09-02): at [`crate::compaction::MAX_AUTO_COMPACTION_FAILURES`]
     /// the turn-start trigger stops dispatching provider calls. Reset by any
@@ -536,9 +645,9 @@ pub struct AgentLoop {
     /// True once the breaker-open notice has been emitted (contract 027
     /// revision 2026-09-02, b5a00b6 review C4): the give-up state must be
     /// OBSERVABLE, but one notice per session suffices — an Error event on
-    /// every over-threshold turn would spam the timeline. Cleared by the same
-    /// success that resets the counter, so a re-trip re-notices.
-    auto_compact_breaker_notice_sent: bool,
+    /// every over-threshold turn would spam the timeline. Re-armed by the
+    /// same success that resets the counter, so a re-trip re-notices.
+    auto_compact_breaker_notice: OnceGate,
     /// Whether the reactive overflow-recovery arm is installed (contract
     /// 198): only the main loop's assembly turns it on. A subagent child
     /// loop keeps it off — its truncating compactor has no recovery budget,
@@ -546,16 +655,9 @@ pub struct AgentLoop {
     /// generator's own requests (those bypass the arm by construction, but
     /// the scope rule stays explicit).
     reactive_recovery_enabled: bool,
-    /// One-shot budget for the full-session-compaction recovery action
-    /// (contract 198): set when the arm runs one, so a retry that still
-    /// overflows cannot recurse into a second. Shared by the PTL entry and
-    /// the media escalation; reset at every turn start.
-    reactive_recovery_attempted: bool,
-    /// One-shot budget for the media-strip recovery action (contract 198):
-    /// `RequestTooLarge` sheds the request's image parts at most once per
-    /// turn before the compaction escalation is allowed. Reset at every
-    /// turn start.
-    media_strip_attempted: bool,
+    /// The overflow-recovery chain's per-turn budgets and its request-view
+    /// projection (contract 198).
+    recovery: RecoveryGates,
     /// Remaining mid-stream retry budget for the CURRENT DISPATCH ROUND
     /// (contract 216 revision): when the provider's `with_idle_timeout`
     /// kills a flowing stream, the SAME request is rebuilt from the message
@@ -574,18 +676,13 @@ pub struct AgentLoop {
     /// `stream_retry_remaining` at every dispatch round; `0` keeps the
     /// single attempt with no re-sends.
     stream_retry_budget: u32,
-    /// The request-view projection for the media-strip recovery (contract
-    /// 198): while set, `build_request` replaces every image content part
-    /// with a text placeholder. The message STORE is never rewritten — a
-    /// later turn re-applies the strip on demand if the overflow recurs.
-    /// Cleared at every turn start.
-    strip_images_in_request: bool,
     /// Set when the recovery chain exhausts (contract 198): the
     /// finalization's Error and TurnCompleted events must NOT dispatch the
     /// Stop/StopFailure hook faces (the death-spiral guard — CC
-    /// query.ts:1143-1147; hooks inject more tokens each cycle). Cleared
-    /// right after the TurnCompleted emission consumes it.
-    suppress_stop_hooks: bool,
+    /// query.ts:1143-1147; hooks inject more tokens each cycle).
+    /// `Spent` IS the suppression; the TurnCompleted emission consumes it
+    /// (re-arms), so a later turn dispatches hooks normally again.
+    suppress_stop_hooks: OnceGate,
     /// The context-collapse store (contract 200): staged spans over the
     /// live store's message ranges, MEMORY-ONLY — a restart loses every
     /// span and the 027 auto-compaction remains the fallback. Empty unless
@@ -608,71 +705,23 @@ pub struct AgentLoop {
     /// staging stops. Never counted into the 027 global breaker; one
     /// success clears it.
     collapse_summary_failures: u32,
-    /// The one-shot drain transfer flag (contract 200): a real overflow
+    /// The one-shot drain transfer gate (contract 200): a real overflow
     /// drains the staged spans at most once per turn.
-    collapse_drained_this_turn: bool,
-    /// Lifecycle-hook runtime (contract 163): `None` keeps the loop on the
-    /// zero-overhead bypass — no hook check ever runs. When present, the
-    /// emit_event anchor dispatches every mapped event fire-and-forget and
-    /// `pre_tool_use` deny decisions gate the tool approval path.
-    ///
-    /// C2 interface contract (decomposition note): this field is touched
-    /// ONLY from `agent/hooks.rs`, alongside the [`HookEngine`] component
-    /// that owns the hook-side shared locks. Contract 228: the slot is
-    /// lock-wrapped so the reload apply face swaps the runner mid-session
-    /// (`swap_hooks`) while every dispatch read takes the shared lock.
-    hooks: hooks::HookSlot,
-    /// The hook-side shared state (contract 163/184): the diagnostic trail
-    /// and the background-failure queue, owned by the [`HookEngine`]
-    /// component — the loop reaches neither lock directly.
-    hook_engine: HookEngine,
-    /// The tool arguments captured at each `pre_tool_use` dispatch, keyed by
-    /// call id and replayed into the post faces' hook context: the result
-    /// event kinds carry no arguments, so a `post_tool_use` hook would see a
-    /// null `tool_input` forever — unreadable for every input-driven post
-    /// hook (the code-quality gate reads `tool_input.path`). Entries are
-    /// removed at their result dispatch; only an aborted batch can leave a
-    /// leftover, and the FIFO pool drops its oldest entry past the capture
-    /// cap (`agent/hooks.rs` owns the capture/replay mechanics and this
-    /// field's every access — the same reach rule as the slot above).
-    hook_tool_inputs: std::sync::Mutex<std::collections::VecDeque<(String, serde_json::Value)>>,
-    /// The text submitted through [`Self::submit_prompt`] (contract 076's
-    /// single entry) and not yet consumed by the prompt hook face (163
-    /// review fix F6). `Some` ONLY for real submissions — `inject` /
-    /// `inject_replay` / `steer` never touch it — so `user_prompt_submit`
-    /// observes exactly what the operator submitted, never a replay or a
-    /// steering instruction. Consumed (taken) at the next turn's prompt
-    /// face; `None` after resume.
-    pending_prompt_hook_text: Option<String>,
-    /// Contract 229: set by `submit_expanded_prompt`, taken at the turn
-    /// head — the expanded prompt fires the `user_prompt_expansion` face
-    /// before the `user_prompt_submit` face, exactly once.
-    pending_prompt_expansion: bool,
-    /// Contract 229: consecutive stop-block count within the CURRENT turn,
-    /// bounded by [`STOP_CONTINUATION_CAP`]; reset at every turn head.
-    stop_continuation_count: usize,
-    /// Contract 229 review fix: parent-facing subagent feedback injections
-    /// this turn, bounded by [`STOP_CONTINUATION_CAP`] — the same runaway
-    /// shape as the stop continuation (a batch of many blocked children must
-    /// not balloon the context linearly). Reset at every turn head (in
-    /// `run_turn`, BEFORE the head drain — a head-face injection must count).
-    subagent_feedback_count: usize,
-    /// Whether the feedback-cap warning already fired this turn: exactly one
-    /// warning, not one per dropped injection.
-    subagent_feedback_cap_warned: bool,
+    collapse_drained_this_turn: OnceGate,
+    /// The hook plane (contracts 163 / 184 / 228 / 229): the installed
+    /// runner, the hook-side shared state, the pre-face tool-input capture
+    /// pool and the two prompt-face hand-off slots — ONE owned field so the
+    /// hook face's invariants (the call-id pairing between capture and
+    /// replay, the fire-once prompt slots) cannot be violated by a sibling
+    /// `impl` block reaching a bare field. Every access goes through
+    /// [`HookPlane`]'s methods.
+    hook_plane: HookPlane,
     /// Contract 229 review fix: the `compact-<n>` turn id a pending manual
     /// grade round already announced — `compact_session` consumes it so the
     /// `pre_compact` face and the round's `Compaction` event share ONE id
     /// (the pre-fix shape burned two ids per hooked round and split the
     /// audit grouping: a ghost compact-N with no Compaction event).
     pending_compaction_turn: Option<String>,
-    /// True once the `session_start` hook face has fired in this session
-    /// (163 review fix F7): the face is session-scoped, so it fires on the
-    /// FIRST turn only, not on every `TurnStarted`. An atomic because the
-    /// dispatch anchor takes `&self` across `Send` futures (`AgentLoop`
-    /// must stay `Sync`); `Relaxed` suffices — the flag only gates a
-    /// fire-once hook face, never a memory-ordering boundary.
-    session_start_fired: std::sync::atomic::AtomicBool,
     /// Live ctx-usage snapshot (contract 176): `(used_tokens, window_tokens)`
     /// published after every message-store structural change so the
     /// presentation layer reads the current estimate mid-turn without
@@ -813,34 +862,23 @@ impl AgentLoop {
             session_summary_path: None,
             last_assistant_at: None,
             lazy_instructions: None,
-            todo_touched: false,
-            turns_since_todo_touch: 0,
             task_reminder_enabled: true,
+            injection: InjectionGates::default(),
             auto_compact_failures: 0,
-            auto_compact_breaker_notice_sent: false,
+            auto_compact_breaker_notice: OnceGate::default(),
             reactive_recovery_enabled: false,
-            reactive_recovery_attempted: false,
-            media_strip_attempted: false,
+            recovery: RecoveryGates::default(),
             stream_retry_budget: turn::STREAM_RETRY_BUDGET,
             stream_retry_remaining: turn::STREAM_RETRY_BUDGET,
-            strip_images_in_request: false,
-            suppress_stop_hooks: false,
+            suppress_stop_hooks: OnceGate::default(),
             collapse_store: crate::compaction::collapse::CollapseStore::new(),
             collapse_enabled: false,
             collapse_model: None,
             collapse_stage_tokens: None,
             collapse_summary_failures: 0,
-            collapse_drained_this_turn: false,
-            hooks: hooks::new_slot(),
-            hook_engine: HookEngine::default(),
-            hook_tool_inputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            pending_prompt_hook_text: None,
-            pending_prompt_expansion: false,
-            stop_continuation_count: 0,
-            subagent_feedback_count: 0,
-            subagent_feedback_cap_warned: false,
+            collapse_drained_this_turn: OnceGate::default(),
+            hook_plane: HookPlane::new(),
             pending_compaction_turn: None,
-            session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
             hit_rate_snapshot: HitRateSnapshot::new(),
             compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -9549,3 +9549,42 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 扫描 `EventPlane::emit` 函数体
   那么 tap 的 observe 必须出现在折叠判定之前（片段按发射顺序逐片段可见），
   广播与 Vec 压入仍在发射点内并保持 149 锚点顺序，mirror 写入同为发射点的一部分
+
+<!-- 来源: shadow-248-m2-hook-plane -->
+### Rule: hook-plane-owns-the-hook-state — hook 状态归一个平面
+
+场景: 五字段收进单一平面且字段私有（守卫）
+  标签: critical
+  测试:
+    过滤: test_hook_plane_owns_the_hook_state
+    层级: 守卫
+  假设 shadow-core 的 AgentLoop 与 HookPlane 生产段源码
+  当 扫描 AgentLoop 字段表与 HookPlane 字段表
+  那么 AgentLoop 只持有 `hook_plane: HookPlane` 一个 hook 字段，
+  runner 槽 / HookEngine / 工具入参捕获池 / 待发提示文本 /
+  展开旗标五件状态一件不少地留在平面内（能力全集不因归并而减少），
+  且平面字段零 pub 可见性——只能经方法触达
+
+场景: 捕获与重放只在平面内配对
+  标签: critical
+  测试:
+    过滤: test_hook_plane_owns_the_hook_state
+    层级: 守卫
+  假设 pre_tool_use 捕获 / post_tool_use 重放的按 call id 配对
+  当 扫描 `HookPlane::capture_tool_input` / `replay_tool_input` 与派发臂
+  那么捕获是池 push 的唯一所在、重放是池 remove 的唯一所在，
+  派发臂必须经平面的两个方法完成配对，
+  任何面都不得裸触捕获池、runner 槽或两个提示交接槽
+
+场景: 一次性门取代平坦布尔（守卫）
+  标签: critical
+  测试:
+    过滤: test_once_gates_replace_the_flat_booleans
+    层级: 守卫
+  假设 已完成的 OnceGate 迁移
+  当 扫描 AgentLoop 字段表、门组定义与 run_turn 头部
+  那么上次试验旗标、媒体条帘旗标、请求视图条帘旗标、
+  collapse 排空门、breaker 通告门、feedback 警示门与 stop hook 压制闩
+  都是 OnceGate 值而非 bool，
+  回合起始的重置只能经门组的一次 arm 完成（不得逐字段写），
+  且 AgentLoop 上不得再有 `struct_excessive_bools` 豁免

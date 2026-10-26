@@ -2,14 +2,14 @@
 //!
 //! Split from the loop file by the C1 decomposition: the hook face owns the
 //! event-to-face vocabulary, the dispatch table and the diagnostics-trail
-//! helpers. The two hook-shared locks live on the [`HookEngine`] component
-//! (C2 decomposition) — this file is their only touch face.
+//! helpers. Every piece of hook state lives on the [`HookPlane`] component
+//! (C2 decomposition, B13 extraction) — this file is its only touch face.
 
 use std::sync::Arc;
 
 use shadow_protocol::{Event, EventKind};
 
-use super::AgentLoop;
+use super::{AgentLoop, OnceGate};
 
 // The per-session cap on the awaited-hook diagnostic trail (contract 163):
 // past it the oldest lines are dropped — a hook cannot exhaust memory
@@ -24,20 +24,7 @@ const HOOK_TOOL_INPUT_CAP: usize = 64;
 /// face swaps the runner mid-session while every dispatch read takes the
 /// shared lock. `None` keeps the zero-overhead bypass (the unconfigured
 /// absolute rule).
-pub(super) type HookSlot = Arc<std::sync::RwLock<Option<Arc<shadow_hooks::HookRunner>>>>;
-
-/// Builds an empty slot (the `AgentLoop::new` initializer).
-pub(super) fn new_slot() -> HookSlot {
-    Arc::new(std::sync::RwLock::new(None))
-}
-
-/// Clones the installed runner out of the slot, `None` when unconfigured.
-/// A poisoned lock RECOVERS through `into_inner` (the same discipline
-/// `SubagentRuntime::set_specs` uses): one panicked holder must never
-/// permanently disable the whole hook dispatch chain.
-fn slot_read(slot: &HookSlot) -> Option<Arc<shadow_hooks::HookRunner>> {
-    shadow_protocol::lock::read(slot).clone()
-}
+type HookSlot = Arc<std::sync::RwLock<Option<Arc<shadow_hooks::HookRunner>>>>;
 
 /// The single `HookRewakeNotice` -> `EventKind::HookRewake` event-shape
 /// mapping (REQ-SHADOW-041): every drain face — the run exit harvest, the
@@ -129,6 +116,183 @@ impl HookEngine {
             Arc::clone(&self.diagnostics),
             Arc::clone(&self.pending_events),
         )
+    }
+}
+
+/// The hook plane (contracts 163 / 184 / 228 / 229, B13 extraction): the
+/// installed runner, the hook-side shared state, the tool-input capture
+/// pool and the two prompt-face hand-off slots.
+///
+/// The pairing across these fields IS the hook face's invariant. A
+/// `pre_tool_use` dispatch captures the call's arguments under its call id
+/// and the matching `post_tool_use` dispatch replays them; the prompt face
+/// hands one submitted text plus one expansion bit to the next turn head.
+/// Flattened as five bare fields, any sibling `impl` block could capture
+/// without replaying, replay without capturing, or hand off half the pair —
+/// the compiler would not notice. Owned as ONE field whose every access is
+/// a method, the pairing has a single place to be wrong in.
+#[derive(Debug)]
+pub(super) struct HookPlane {
+    /// The installed runner. `None` keeps the loop on the zero-overhead
+    /// bypass — no hook check ever runs. Contract 228: the slot is
+    /// lock-wrapped so the reload apply face swaps the runner mid-session
+    /// (`swap_hooks`) while every dispatch read takes the shared lock.
+    slot: HookSlot,
+    /// The hook-side shared state (contract 163/184): the diagnostic trail
+    /// and the background-failure queue — the loop reaches neither lock
+    /// directly.
+    engine: HookEngine,
+    /// The tool arguments captured at each `pre_tool_use` dispatch, keyed
+    /// by call id and replayed into the post faces' hook context: the
+    /// result event kinds carry no arguments, so a `post_tool_use` hook
+    /// would see a null `tool_input` forever — unreadable for every
+    /// input-driven post hook (the code-quality gate reads
+    /// `tool_input.path`). Entries are removed at their result dispatch;
+    /// only an aborted batch can leave a leftover, and the FIFO pool drops
+    /// its oldest entry past [`HOOK_TOOL_INPUT_CAP`].
+    tool_inputs: std::sync::Mutex<std::collections::VecDeque<(String, serde_json::Value)>>,
+    /// The text submitted through `AgentLoop::submit_prompt` (contract
+    /// 076's single entry) and not yet consumed by the prompt hook face
+    /// (163 review fix F6). `Some` ONLY for real submissions — `inject` /
+    /// `inject_replay` / `steer` never touch it — so `user_prompt_submit`
+    /// observes exactly what the operator submitted, never a replay or a
+    /// steering instruction. Consumed at the next turn's prompt face;
+    /// `None` after resume.
+    pending_prompt_text: Option<String>,
+    /// Contract 229: armed by `submit_expanded_prompt`, taken at the turn
+    /// head — the expanded prompt fires the `user_prompt_expansion` face
+    /// before the `user_prompt_submit` face, exactly once.
+    ///
+    /// The gate reads as "an expansion shot is AVAILABLE", so a fresh
+    /// session starts `Spent` (nothing is pending) and
+    /// [`Self::arm_prompt_expansion`] hands the shot back.
+    pending_prompt_expansion: OnceGate,
+    /// True once the `session_start` face has fired in this session (163
+    /// review fix F7): the face is session-scoped, so it fires on the FIRST
+    /// turn only, not on every `TurnStarted`.
+    ///
+    /// An atomic rather than an [`OnceGate`] because the dispatch anchor
+    /// takes `&self` across `Send` futures (`AgentLoop` must stay `Sync`);
+    /// `Relaxed` suffices — the flag only gates a fire-once hook face,
+    /// never a memory-ordering boundary.
+    session_start_fired: std::sync::atomic::AtomicBool,
+}
+
+impl HookPlane {
+    /// A fresh plane with no runner installed and no pending hand-offs (the
+    /// `AgentLoop::new` initializer).
+    pub(super) fn new() -> Self {
+        Self {
+            slot: Arc::new(std::sync::RwLock::new(None)),
+            engine: HookEngine::default(),
+            tool_inputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pending_prompt_text: None,
+            pending_prompt_expansion: OnceGate::Spent,
+            session_start_fired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The installed runner, `None` when unconfigured. A poisoned lock
+    /// RECOVERS through `into_inner` (the same discipline
+    /// `SubagentRuntime::set_specs` uses): one panicked holder must never
+    /// permanently disable the whole hook dispatch chain.
+    pub(super) fn runner(&self) -> Option<Arc<shadow_hooks::HookRunner>> {
+        shadow_protocol::lock::read(&self.slot).clone()
+    }
+
+    /// Whether a runner is installed — the emit anchor's zero-overhead
+    /// bypass reads this instead of the bare slot. A panicked-once slot
+    /// must not degrade into a permanent hook-less session.
+    pub(super) fn is_installed(&self) -> bool {
+        shadow_protocol::lock::read(&self.slot).is_some()
+    }
+
+    /// Installs (or clears) the runner. An empty runner stores `None` — the
+    /// same bypass the unconfigured rule installs. Takes `&self` for the
+    /// reload apply face, which holds the loop as an `Arc`.
+    pub(super) fn install(&self, runner: shadow_hooks::HookRunner) {
+        let stored = (!runner.is_empty()).then(|| Arc::new(runner));
+        *shadow_protocol::lock::write(&self.slot) = stored;
+    }
+
+    /// Captures one `pre_tool_use` call's arguments under its call id. Past
+    /// [`HOOK_TOOL_INPUT_CAP`] the OLDEST leftover is dropped — an
+    /// in-flight call is always newer than any leftover it could evict.
+    pub(super) fn capture_tool_input(&self, call_id: &str, input: &serde_json::Value) {
+        let mut inputs = shadow_protocol::lock::lock(&self.tool_inputs);
+        if inputs.len() >= HOOK_TOOL_INPUT_CAP {
+            inputs.pop_front();
+        }
+        inputs.push_back((call_id.to_owned(), input.clone()));
+    }
+
+    /// Replays the arguments captured for `call_id` at its result dispatch,
+    /// removing the entry. `None` when no capture is pending (an event kind
+    /// with no arguments of its own and no capture to replay).
+    pub(super) fn replay_tool_input(&self, call_id: &str) -> Option<serde_json::Value> {
+        let mut inputs = shadow_protocol::lock::lock(&self.tool_inputs);
+        let position = inputs.iter().position(|(id, _)| id == call_id)?;
+        inputs.remove(position).map(|(_, input)| input)
+    }
+
+    /// Hands the submitted prompt text to the next turn's prompt face
+    /// (contract 076 / 163 F6). `Some` only for a real `submit_prompt`.
+    pub(super) fn hand_off_prompt(&mut self, text: &str) {
+        self.pending_prompt_text = Some(text.to_owned());
+    }
+
+    /// Arms the `user_prompt_expansion` face for the handed-off prompt
+    /// (contract 229). Arming means the one shot is AVAILABLE
+    /// (`OnceGate::Arming` is this gate's armed state, the inverse of the
+    /// suppression latches that spend theirs to turn ON).
+    pub(super) fn arm_prompt_expansion(&mut self) {
+        self.pending_prompt_expansion.arm();
+    }
+
+    /// Takes the handed-off prompt text, leaving the slot empty (the turn
+    /// head's consume face).
+    pub(super) fn take_prompt_text(&mut self) -> Option<String> {
+        self.pending_prompt_text.take()
+    }
+
+    /// Takes the expansion arm — one shot per submission, like the prompt
+    /// text beside it.
+    pub(super) fn take_prompt_expansion(&mut self) -> bool {
+        self.pending_prompt_expansion.take()
+    }
+
+    /// Claims the session-scoped `session_start` shot: `true` exactly once
+    /// per session, `false` on every later turn.
+    pub(super) fn claim_session_start(&self) -> bool {
+        !self
+            .session_start_fired
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records one diagnostic line on the shared trail.
+    pub(super) fn push_trail(&self, line: String) {
+        self.engine.push_trail(line);
+    }
+
+    /// A snapshot of the diagnostic trail, oldest first.
+    pub(super) fn diagnostics(&self) -> Vec<String> {
+        self.engine.diagnostics()
+    }
+
+    /// Takes every queued background-failure kind, leaving the queue empty.
+    pub(super) fn take_pending_events(&self) -> Vec<EventKind> {
+        self.engine.take_pending_events()
+    }
+
+    /// Queues one background-failure kind (contract 184 F4).
+    pub(super) fn queue_event(&self, kind: EventKind) {
+        self.engine.queue_event(kind);
+    }
+
+    /// Clones of the two shared handles for a spawned observability
+    /// dispatch: `(trail, queue)`.
+    pub(super) fn handles(&self) -> (TrailHandle, QueueHandle) {
+        self.engine.handles()
     }
 }
 
@@ -527,14 +691,14 @@ impl AgentLoop {
     /// review fix F6): exactly what `submit_prompt` recorded, never a
     /// replayed bang-shell message or a steering instruction.
     pub(super) fn take_pending_prompt_hook_text(&mut self) -> Option<String> {
-        self.pending_prompt_hook_text.take()
+        self.hook_plane.take_prompt_text()
     }
 
-    /// Contract 229: takes the expansion flag armed by
+    /// Contract 229: takes the expansion arm set by
     /// `submit_expanded_prompt` — one shot per submission, like the pending
     /// prompt text beside it.
     pub(super) fn take_pending_prompt_expansion(&mut self) -> bool {
-        std::mem::take(&mut self.pending_prompt_expansion)
+        self.hook_plane.take_prompt_expansion()
     }
 
     /// The base hook context every dispatch face starts from
@@ -576,7 +740,7 @@ impl AgentLoop {
         kind: &EventKind,
         turn_id: &str,
     ) -> HookVerdict {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return HookVerdict::None;
         };
         let Some(face) = hook_face_for(kind) else {
@@ -587,7 +751,7 @@ impl AgentLoop {
         // overflow re-injects tokens into an already-full context — the
         // error → hook → retry → error death spiral claude-code guards at
         // query.ts:1143-1147.
-        if self.suppress_stop_hooks
+        if self.suppress_stop_hooks.is_spent()
             && matches!(
                 face,
                 HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
@@ -598,11 +762,7 @@ impl AgentLoop {
         // SessionStart is session-scoped (163 review fix F7): the
         // TurnStarted emission recurs every turn, but the face fires only
         // on the first turn of the session.
-        if face == HookFace::SessionStart
-            && self
-                .session_start_fired
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
+        if face == HookFace::SessionStart && !self.hook_plane.claim_session_start() {
             return HookVerdict::None;
         }
         let hook_event = face.event();
@@ -620,22 +780,13 @@ impl AgentLoop {
             call_id, arguments, ..
         } = kind
         {
-            let mut inputs = shadow_protocol::lock::lock(&self.hook_tool_inputs);
-            if inputs.len() >= HOOK_TOOL_INPUT_CAP {
-                inputs.pop_front();
-            }
-            inputs.push_back((call_id.clone(), arguments.clone()));
+            self.hook_plane.capture_tool_input(call_id, arguments);
         }
         let mut tool_input = kind.tool_call_arguments().cloned();
         if tool_input.is_none()
             && let EventKind::ToolResult { call_id, .. } = kind
         {
-            let mut inputs = shadow_protocol::lock::lock(&self.hook_tool_inputs);
-            if let Some(position) = inputs.iter().position(|(id, _)| id == call_id)
-                && let Some((_, input)) = inputs.remove(position)
-            {
-                tool_input = Some(input);
-            }
+            tool_input = self.hook_plane.replay_tool_input(call_id);
         }
         // The audited command: the `bash` call's own `command` argument on
         // the decision face, the audited operation text on the permission
@@ -678,7 +829,7 @@ impl AgentLoop {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        self.hook_engine.push_trail(render_hook_line(execution));
+                        self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                     match summary.decision {
@@ -695,7 +846,7 @@ impl AgentLoop {
                     }
                 }
                 Err(error) => {
-                    self.hook_engine
+                    self.hook_plane
                         .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
                 }
             }
@@ -711,7 +862,7 @@ impl AgentLoop {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        self.hook_engine.push_trail(render_hook_line(execution));
+                        self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                     if let shadow_hooks::HookDecision::Feedback(text) = summary.decision {
@@ -719,7 +870,7 @@ impl AgentLoop {
                     }
                 }
                 Err(error) => {
-                    self.hook_engine
+                    self.hook_plane
                         .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
                 }
             }
@@ -733,7 +884,7 @@ impl AgentLoop {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        self.hook_engine.push_trail(render_hook_line(execution));
+                        self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                     if summary.decision == shadow_hooks::HookDecision::Block {
@@ -741,7 +892,7 @@ impl AgentLoop {
                     }
                 }
                 Err(error) => {
-                    self.hook_engine
+                    self.hook_plane
                         .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
                 }
             }
@@ -778,7 +929,7 @@ impl AgentLoop {
             let injection = match &run {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        self.hook_engine.push_trail(render_hook_line(execution));
+                        self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     summary
                         .executions
@@ -856,7 +1007,7 @@ impl AgentLoop {
         // hook failure reaches the session log and the audit projection
         // instead of dying with the process.
         let runner = Arc::clone(&runner);
-        let (trail, pending) = self.hook_engine.handles();
+        let (trail, pending) = self.hook_plane.handles();
         tokio::spawn(async move {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
@@ -898,7 +1049,7 @@ impl AgentLoop {
         turn_id: &str,
     ) {
         for kind in hook_failure_events(hook_event, summary) {
-            self.hook_engine.push_trail(format!(
+            self.hook_plane.push_trail(format!(
                 "hook_failed event={} hook={} reason={}",
                 kind_hook_label(&kind),
                 kind_hook(&kind),
@@ -936,13 +1087,13 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         turn_id: &str,
     ) -> HookVerdict {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return HookVerdict::None;
         };
         // The 198 suppression covers the whole stop family on the direct
         // path too: a context-overflow recovery must not re-inject anything,
         // continuation included.
-        if self.suppress_stop_hooks
+        if self.suppress_stop_hooks.is_spent()
             && matches!(
                 face,
                 HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
@@ -954,7 +1105,7 @@ impl AgentLoop {
         match runner.run(hook_event, &context, None).await {
             Ok(summary) => {
                 for execution in &summary.executions {
-                    self.hook_engine.push_trail(render_hook_line(execution));
+                    self.hook_plane.push_trail(render_hook_line(execution));
                 }
                 self.append_hook_failures(events, hook_event, &summary, turn_id);
                 if summary.decision == shadow_hooks::HookDecision::Block {
@@ -968,7 +1119,7 @@ impl AgentLoop {
                 }
             }
             Err(error) => {
-                self.hook_engine
+                self.hook_plane
                     .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
             }
         }
@@ -991,7 +1142,7 @@ impl AgentLoop {
         event: shadow_hooks::HookEvent,
         context: shadow_hooks::HookContext,
     ) -> Result<(), String> {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return Ok(());
         };
         let run = tokio::time::timeout(
@@ -1002,7 +1153,7 @@ impl AgentLoop {
         match run {
             Ok(Ok(summary)) => {
                 for execution in &summary.executions {
-                    self.hook_engine.push_trail(render_hook_line(execution));
+                    self.hook_plane.push_trail(render_hook_line(execution));
                 }
                 for execution in &summary.executions {
                     match &execution.status {
@@ -1031,11 +1182,11 @@ impl AgentLoop {
     /// render inside the spawned task, failures queue for the nearest
     /// boundary drain, and the caller never awaits the run.
     pub(super) fn fire_face_background(&self, face: HookFace, context: shadow_hooks::HookContext) {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return;
         };
         let hook_event = face.event();
-        let (trail, pending) = self.hook_engine.handles();
+        let (trail, pending) = self.hook_plane.handles();
         tokio::spawn(async move {
             match runner.run(hook_event, &context, None).await {
                 Ok(summary) => {
@@ -1068,7 +1219,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         turn_id: &str,
     ) {
-        let kinds: Vec<EventKind> = self.hook_engine.take_pending_events();
+        let kinds: Vec<EventKind> = self.hook_plane.take_pending_events();
 
         for kind in kinds {
             self.emit_event(
@@ -1092,8 +1243,7 @@ impl AgentLoop {
     /// Same `set`-shape as [`Self::enable_lazy_instructions`]: the shared
     /// assembly owns the loop as `&mut`.
     pub fn enable_hooks(&mut self, runner: shadow_hooks::HookRunner) {
-        let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        *shadow_protocol::lock::write(&self.hooks) = stored;
+        self.hook_plane.install(runner);
     }
 
     /// Swaps the hook runner mid-session (contract 228): the reload apply
@@ -1103,8 +1253,7 @@ impl AgentLoop {
     /// bypass [`Self::enable_hooks`] installs. Takes `&self`: the apply face
     /// holds the loop as an `Arc`.
     pub fn swap_hooks(&self, runner: shadow_hooks::HookRunner) {
-        let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        *shadow_protocol::lock::write(&self.hooks) = stored;
+        self.hook_plane.install(runner);
     }
 
     /// The installed runner handle (contract 228): the reload apply face
@@ -1112,16 +1261,16 @@ impl AgentLoop {
     /// never a second registry. `None` keeps the unconfigured bypass.
     #[must_use]
     pub fn hook_runner(&self) -> Option<Arc<shadow_hooks::HookRunner>> {
-        slot_read(&self.hooks)
+        self.hook_plane.runner()
     }
 
     /// True when a runner is installed. The emit_event zero-overhead
     /// bypass reads this instead of the bare `Option` field — the swap
     /// slot's shared lock replaces the plain field read (contract 228).
-    /// Poison recovers (see [`slot_read`]): the bypass never degrades a
-    /// panicked-once slot into a permanent hook-less session.
+    /// Poison recovers (see [`HookPlane::runner`]): the bypass never
+    /// degrades a panicked-once slot into a permanent hook-less session.
     pub(super) fn hooks_installed(&self) -> bool {
-        shadow_protocol::lock::read(&self.hooks).is_some()
+        self.hook_plane.is_installed()
     }
 
     /// Folds reaped dispatch records into the pending-failure queue (the
@@ -1132,7 +1281,7 @@ impl AgentLoop {
             if reason == "ok" {
                 continue;
             }
-            self.hook_engine.queue_event(EventKind::HookFailed {
+            self.hook_plane.queue_event(EventKind::HookFailed {
                 hook: label,
                 event: event.as_str().to_owned(),
                 reason,
@@ -1141,7 +1290,7 @@ impl AgentLoop {
     }
 
     pub fn reap_background_hook_failures(&mut self) {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return;
         };
         self.record_reaped_dispatches(runner.reap_at_exit());
@@ -1158,7 +1307,7 @@ impl AgentLoop {
     /// process-exit faces keep the loud-cancel harvest.
     #[must_use]
     pub fn harvest_background_faces(&mut self) -> Vec<EventKind> {
-        if let Some(runner) = slot_read(&self.hooks) {
+        if let Some(runner) = self.hook_plane.runner() {
             let reaped = runner.reap_completed();
             self.record_reaped_dispatches(reaped);
         }
@@ -1178,7 +1327,7 @@ impl AgentLoop {
     /// completions — contract 085's non-blocking discipline is untouched.
     #[must_use]
     pub fn take_rewake_notices(&self) -> Vec<shadow_hooks::HookRewakeNotice> {
-        let Some(runner) = slot_read(&self.hooks) else {
+        let Some(runner) = self.hook_plane.runner() else {
             return Vec::new();
         };
         runner.take_rewake_notices()
@@ -1195,7 +1344,7 @@ impl AgentLoop {
     /// drops the completion notices, so the two stay welded here.
     #[must_use]
     pub fn take_pending_hook_failures(&self) -> Vec<EventKind> {
-        self.hook_engine.take_pending_events()
+        self.hook_plane.take_pending_events()
     }
 
     pub fn exit_background_harvest(&mut self) -> Vec<EventKind> {
@@ -1214,7 +1363,7 @@ impl AgentLoop {
     /// host arm retires — a session without hooks never rewakes).
     #[must_use]
     pub fn rewake_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
-        let runner = slot_read(&self.hooks)?;
+        let runner = self.hook_plane.runner()?;
         Some(runner.rewake_notify())
     }
 
@@ -1226,7 +1375,7 @@ impl AgentLoop {
     /// runner is installed.
     #[must_use]
     pub fn hook_runner_handle(&self) -> Option<Arc<shadow_hooks::HookRunner>> {
-        slot_read(&self.hooks)
+        self.hook_plane.runner()
     }
 
     /// The hook diagnostic trail (contract 163 执行留痕): rendered lines for
@@ -1235,6 +1384,6 @@ impl AgentLoop {
     /// session-lifetime state, never persisted.
     #[must_use]
     pub fn hook_diagnostics(&self) -> Vec<String> {
-        self.hook_engine.diagnostics()
+        self.hook_plane.diagnostics()
     }
 }

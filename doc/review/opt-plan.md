@@ -219,10 +219,19 @@ H 与 G 不冲突（不同 crate），I 收尾。
 
 - B12 `EventPlane`：`emit` 单点、`re_baseline`、`drain_pending` 三个方法对外，
   字段私有。验收：镜像/`open_delta`/tap 顺序一致（现有 2026-10-21 记忆修复的测试保绿）。
-- B13 `HookPlane` + `OnceGate`：4 个一次性门（`reactive_recovery_attempted`、
-  `media_strip_attempted`、`session_start_fired`、`strip_images_in_request`）迁到
-  `OnceGate`，**同时删除** `AgentLoop` 上 `clippy::struct_excessive_bools` 的 `expect`
+- B13 `HookPlane` + `OnceGate`：一次性门迁到 `OnceGate`（见下方实测），
+  **同时删除** `AgentLoop` 上 `clippy::struct_excessive_bools` 的 `expect`
   （理由消失后留着就是死注释）。
+  - **实测偏差（2026-10-25）**：本表原写「4 个门」，但只迁这 4 个后结构体仍有
+    5 个 `bool`（`suppress_stop_hooks` / `auto_compact_breaker_notice_sent` /
+    `collapse_drained_this_turn` / `subagent_feedback_cap_warned` /
+    `todo_touched`），lint 照报，`expect` 删不掉。实测把 7 个同形门一并迁入
+    （`RecoveryGates` 3 + `InjectionGates` 1 + 2 个独门），`bool` 才降到 3 个
+    （`task_reminder_enabled` / `reactive_recovery_enabled` / `collapse_enabled`
+    ——全是「装配期安装开关」，不是一次性门）。
+  - `session_start_fired` **不能**迁 `OnceGate`：派发锚以 `&self` 跨 `Send`
+    future 读它（`AgentLoop` 必须 `Sync`），只能留 `AtomicBool`；它随其余四件
+    状态一起收进 `HookPlane`，能力不变。
 - B14 其余簇（A/B/D/E/G/H/I/J）内嵌 + 按簇拆到 `agent/planes/`。
   压缩簇（E）在此只是把 19 字段收进 `CompactionState`，逻辑已在 B1 定稿。
 - 验收：`AgentLoop::new` 签名不变；100+ `pub fn` 签名不变；

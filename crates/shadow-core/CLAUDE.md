@@ -9,7 +9,9 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   `events.rs`（事件投影/提交单一发射锚 + `EventPlane` 组件，149/155/176/213：
   镜像、open-delta 折叠、tap、live 总线、控制面队列、去重账本与 debug seq 八项由
   一个私有字段持有，只有 `emit` / `re_baseline` / `drain_pending` 三个写面）、
-  `hooks.rs`（hook 派发 + `HookEngine` 组件，163/184）、
+  `hooks.rs`（hook 派发 + `HookEngine` / `HookPlane` 组件，163/184/228/229：
+  runner 槽、诊断 trail 与失败队列、pre/post 工具入参捕获池、待发提示文本与
+  展开门五件状态收在一个私有 `hook_plane`，捕获/重放只在平面内配对）、
   `compaction.rs`（回合压缩驱动 + breaker，027/102）、`turn.rs`（回合状态机 + wire 请求构建，002/091/095）、
   `CancelFlag` 组件（mod.rs，048/153 cancel/epoch 私有化）
 - `context/` — **前缀稳定纪律** + 预算（005）：latch（system prompt / tools / model / flag 集合）进入稳定前缀后禁止变异

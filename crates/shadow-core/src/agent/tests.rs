@@ -8093,7 +8093,7 @@ async fn test_stop_continuation_suppressed_on_context_recovery_exhaustion() {
     }
     assert!(marker.exists(), "the unsuppressed stop hook ran");
     // Suppressed: no dispatch, no marker growth.
-    agent.suppress_stop_hooks = true;
+    agent.suppress_stop_hooks.spend();
     let before = std::fs::read_to_string(&marker)
         .unwrap_or_default()
         .lines()
@@ -8424,6 +8424,55 @@ async fn test_subagent_stop_feedback_capped_per_turn() {
         })
         .count();
     assert_eq!(warnings, 1, "exactly one cap warning: {events:?}");
+}
+
+#[tokio::test]
+async fn test_subagent_stop_feedback_cap_warns_on_the_first_drop() {
+    // Contract 229 review fix, the boundary case the 7-child test cannot see:
+    // with exactly ONE over-cap child the warning must already fire. That
+    // fixture yields two drops, so a one-shot latch wired the wrong way round
+    // (warn only on the SECOND drop) still emits exactly one warning there —
+    // a single-drop fixture is what separates the two wirings.
+    let spec = shadow_hooks::HookSpec::new(
+        shadow_hooks::HookEvent::SubagentStop,
+        shadow_hooks::HookCommand::Command(hook_shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"check it\"}'",
+        )),
+    );
+    let (cwd, _guard) = temp_cwd();
+    let over_cap = super::turn::STOP_CONTINUATION_CAP + 1;
+    let task_call = ProviderChunk::ToolCall {
+        call_id: "call-cap-one".to_owned(),
+        tool_name: "task".to_owned(),
+        arguments: serde_json::json!({ "description": "test delegation",  "prompt": "fan out" }),
+    };
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "hooked",
+        vec![vec![task_call], vec![text_chunk("all done")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let mut context = ToolContext::new(cwd, std::env::temp_dir());
+    context.set_subagent(Some(MultiStopRunner::new(over_cap)));
+    let context = Arc::new(context);
+    let mut registry_hooks = shadow_hooks::HookRegistry::new();
+    registry_hooks.add(shadow_hooks::Hook::new(spec));
+    let mut agent = AgentLoop::new(provider, registry, context);
+    agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+    agent.inject("fan out").expect("injects");
+    let events = agent.run_turn().await.expect("turn runs");
+    let warnings = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.kind,
+                EventKind::HookFailed { hook, .. } if hook == "subagent-feedback-cap"
+            )
+        })
+        .count();
+    assert_eq!(
+        warnings, 1,
+        "the single dropped injection still warns once: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -10173,7 +10222,7 @@ async fn test_auto_compact_failures_and_trip_are_observable() {
     let _ = loop_.run_turn().await.expect("success turn");
     assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
     assert!(
-        !loop_.auto_compact_breaker_notice_sent,
+        !loop_.auto_compact_breaker_notice.is_spent(),
         "a future trip re-notices"
     );
 }
@@ -14844,7 +14893,7 @@ fn test_hook_runner_has_production_consumer_structural() {
         "the assembly setter for the hook runner exists"
     );
     assert!(
-        production.contains("slot_read(&self.hooks)"),
+        production.contains("shadow_protocol::lock::read(&self.slot).clone()"),
         "the loop reads the hook runner through the swap slot"
     );
     assert!(
@@ -16713,12 +16762,12 @@ async fn test_recovery_success_resets_breaker_counter() {
     let (mut loop_, _generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 1, Arc::new(SystemClock));
     loop_.auto_compact_failures = 2;
-    loop_.auto_compact_breaker_notice_sent = true;
+    loop_.auto_compact_breaker_notice.spend();
     loop_.inject("then success").expect("injects");
     loop_.run_turn().await.expect("the retry succeeds");
     assert_eq!(loop_.auto_compact_failures, 0, "the count resets");
     assert!(
-        !loop_.auto_compact_breaker_notice_sent,
+        !loop_.auto_compact_breaker_notice.is_spent(),
         "a future trip re-notices"
     );
 }
@@ -18478,5 +18527,258 @@ fn plane_body_has(production: &str, marker: &str) -> bool {
     match production.find(marker) {
         Some(at) => production[at..].contains('{'),
         None => false,
+    }
+}
+
+/// The field table of `pub struct AgentLoop` in `agent/mod.rs` production
+/// text — one trimmed line per field declaration, doc comments excluded.
+fn agent_loop_field_lines(production: &str) -> Vec<&str> {
+    let at = production
+        .find("pub struct AgentLoop {")
+        .expect("AgentLoop present");
+    let tail = &production[at..];
+    let body = &tail[..tail.find("\n}\n").expect("AgentLoop body closes")];
+    body.lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(',') && line.contains(':'))
+        .filter(|line| !line.starts_with("//"))
+        .collect()
+}
+
+#[test]
+fn test_hook_plane_owns_the_hook_state() {
+    // Structural guard (B13): the hook face's five pieces of state live in one
+    // private plane. What the plane buys is the PAIRING: a `pre_tool_use`
+    // dispatch captures arguments under a call id and the matching result
+    // dispatch replays them, and the prompt face hands off one text plus one
+    // expansion arm. Flattened as five bare fields those pairings are a
+    // convention; a sibling `impl` could capture without replaying and the
+    // compiler would stay silent.
+    let mod_source = include_str!("mod.rs");
+    let hooks_source = include_str!("hooks.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    let hooks_production = hooks_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(hooks_source);
+
+    // The loop holds the plane, and none of the five fields survives flat.
+    let fields = agent_loop_field_lines(mod_production);
+    assert!(
+        fields.contains(&"hook_plane: HookPlane,"),
+        "the loop holds the hook plane as ONE field: {fields:?}"
+    );
+    for banned in [
+        "hooks: hooks::HookSlot,",
+        "hook_engine: HookEngine,",
+        "hook_tool_inputs: std::sync::Mutex<",
+        "pending_prompt_hook_text: Option<String>,",
+        "pending_prompt_expansion:",
+        "session_start_fired: std::sync::atomic::AtomicBool,",
+    ] {
+        assert!(
+            !fields.iter().any(|field| field.starts_with(banned)),
+            "the flat hook field `{banned}` must not return on AgentLoop"
+        );
+    }
+
+    // The plane declares the same five pieces (plus the engine component that
+    // already owned its two locks) and reaches them only through methods: no
+    // field line carries a visibility prefix.
+    let plane_at = hooks_production
+        .find("pub(super) struct HookPlane {")
+        .expect("HookPlane present");
+    let plane_tail = &hooks_production[plane_at..];
+    let plane_body = &plane_tail[..plane_tail.find("\n}\n").expect("HookPlane body closes")];
+    let plane_fields: Vec<&str> = plane_body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(',') && line.contains(':'))
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    assert_eq!(
+        plane_fields.len(),
+        6,
+        "the plane owns the slot, the engine, the capture pool and the three \
+         hook-lifetime gates: {plane_fields:?}"
+    );
+    // Any visibility prefix counts (`pub`, `pub(super)`, `pub(crate)`): a
+    // plane field reachable from a sibling face is the regression, not the
+    // exact spelling of its visibility keyword.
+    let public_fields: Vec<&&str> = plane_fields
+        .iter()
+        .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+        .collect();
+    assert!(
+        public_fields.is_empty(),
+        "every hook-plane field is private (reached only through its methods): {public_fields:?}"
+    );
+
+    // The pairing has exactly one capture site and one replay site, and both
+    // live on the plane.
+    let capture = plane_fn_body(hooks_production, "pub(super) fn capture_tool_input(");
+    assert!(
+        capture.contains("inputs.push_back("),
+        "the capture face owns the pool push"
+    );
+    let replay = plane_fn_body(hooks_production, "pub(super) fn replay_tool_input(");
+    assert!(
+        replay.contains("inputs.remove("),
+        "the replay face owns the pool removal"
+    );
+    // No sibling face reaches the pool, the runner slot or the prompt slots.
+    let dispatch = plane_fn_body(hooks_production, "pub(super) async fn dispatch_hooks(");
+    assert!(
+        dispatch.contains("self.hook_plane.capture_tool_input(")
+            && dispatch.contains("self.hook_plane.replay_tool_input("),
+        "the dispatch arm pairs capture and replay through the plane"
+    );
+    // The plane's own definition and impl necessarily reach its fields; slice
+    // both out of the scanned text (the B12 CancelFlag treatment).
+    let plane_start = hooks_production
+        .find("pub(super) struct HookPlane {")
+        .expect("HookPlane present");
+    let plane_impl_end = {
+        let impl_start = hooks_production
+            .find("impl HookPlane {")
+            .expect("HookPlane impl present");
+        impl_start + plane_fn_body(&hooks_production[impl_start..], "impl HookPlane {").len()
+    };
+    let mut without_plane = String::with_capacity(hooks_production.len());
+    without_plane.push_str(&hooks_production[..plane_start]);
+    without_plane.push_str(&hooks_production[plane_impl_end..]);
+    for (face, text) in [
+        ("loop", mod_production),
+        ("hooks", without_plane.as_str()),
+        ("turn", include_str!("turn.rs")),
+        ("events", include_str!("events.rs")),
+    ] {
+        for banned in [
+            "self.hook_tool_inputs",
+            "self.pending_prompt_hook_text",
+            "self.pending_prompt_expansion",
+            "self.session_start_fired",
+            "self.hook_engine",
+        ] {
+            assert!(
+                !text.contains(banned),
+                "{face} face: `{banned}` must not be touched outside the hook plane"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_once_gates_replace_the_flat_booleans() {
+    // Structural guard (B13): the loop's one-shot gates are `OnceGate`
+    // values, not `bool` plus an implicit "is it still armed?" convention.
+    // Two booleans for one fact can disagree; one enum value cannot — and
+    // with the gates migrated, `clippy::struct_excessive_bools` stays off
+    // the loop WITHOUT the `expect` that used to silence it (its reason was
+    // "these are genuinely independent booleans"; once they are state
+    // machines, keeping the exemption is a dead comment).
+    let mod_source = include_str!("mod.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    let fields = agent_loop_field_lines(mod_production);
+
+    // The gates live as `OnceGate` values inside the gate groups and as the
+    // suppression latch on the loop itself.
+    assert!(
+        fields.contains(&"suppress_stop_hooks: OnceGate,"),
+        "the stop-hook suppression is a consumed latch: {fields:?}"
+    );
+    for group in ["recovery: RecoveryGates,", "injection: InjectionGates,"] {
+        assert!(
+            fields.contains(&group),
+            "the per-turn gate group `{group}` is on the loop: {fields:?}"
+        );
+    }
+    for banned in [
+        "reactive_recovery_attempted:",
+        "media_strip_attempted:",
+        "strip_images_in_request:",
+        "collapse_drained_this_turn: bool,",
+        "auto_compact_breaker_notice_sent:",
+        "subagent_feedback_cap_warned: bool,",
+        "suppress_stop_hooks: bool,",
+    ] {
+        assert!(
+            !fields.iter().any(|field| field.starts_with(banned)),
+            "the flat one-shot flag `{banned}` must not return on AgentLoop"
+        );
+    }
+    for group_field in [
+        "compacted: OnceGate,",
+        "media_stripped: OnceGate,",
+        "strip_images: OnceGate,",
+        "subagent_feedback_cap_warned: OnceGate,",
+    ] {
+        assert!(
+            mod_production.contains(group_field),
+            "the gate `{group_field}` is a OnceGate value"
+        );
+    }
+
+    // The exemption is gone, and the lint really is silent: the reason the
+    // old `expect` gave ("independent booleans") no longer describes the
+    // struct, so the comment would be a lie.
+    // Prose may name the lint (the doc comments explain WHY it went away);
+    // what must not survive is the attribute itself, in either the one-line
+    // or the multi-line form.
+    for line in mod_production.lines() {
+        if !line.contains("clippy::struct_excessive_bools") {
+            continue;
+        }
+        let trimmed = line.trim();
+        assert!(
+            !trimmed.starts_with("clippy::struct_excessive_bools")
+                && !trimmed.contains("#[expect(")
+                && !trimmed.contains("#[allow("),
+            "the struct_excessive_bools exemption left AgentLoop with its reason: {trimmed}"
+        );
+    }
+
+    // Every turn-head reset of a migrated gate goes through the group, never
+    // through a field write that could invent a half-reset state.
+    let turn_source = include_str!("turn.rs");
+    let turn_production = turn_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(turn_source);
+    let run_turn = plane_fn_body(turn_production, "pub async fn run_turn(");
+    for call in [
+        "self.recovery.arm_all()",
+        "self.injection.arm_turn()",
+        "self.collapse_drained_this_turn.arm()",
+        "self.suppress_stop_hooks.arm()",
+    ] {
+        assert!(
+            run_turn.contains(call),
+            "the turn head re-arms through `{call}`"
+        );
+    }
+    // The pre-migration open-coded reset shapes are gone from every face.
+    for banned in [
+        "self.reactive_recovery_attempted =",
+        "self.media_strip_attempted =",
+        "self.strip_images_in_request =",
+        "self.subagent_feedback_cap_warned =",
+        "self.collapse_drained_this_turn = false",
+    ] {
+        for (face, text) in [
+            ("turn", turn_production),
+            ("compaction", include_str!("compaction.rs")),
+        ] {
+            assert!(
+                !text.contains(banned),
+                "{face} face: `{banned}` is a pre-OnceGate write that must not return"
+            );
+        }
     }
 }

@@ -1002,10 +1002,9 @@ impl AgentLoop {
     /// normally — the pinned 027 scenario ("不发起 provider 调用直接跳过并
     /// 回合正常继续") is unchanged.
     async fn notice_breaker_open(&mut self, events: &mut Vec<Event>) {
-        if self.auto_compact_breaker_notice_sent {
+        if !self.auto_compact_breaker_notice.take() {
             return;
         }
-        self.auto_compact_breaker_notice_sent = true;
         let turn_id = self.compaction_turn_id();
         self.emit_event(
             events,
@@ -1318,10 +1317,9 @@ impl AgentLoop {
         if matches!(
             error,
             LoopError::Provider(ProviderError::PromptTooLong { .. })
-        ) && !self.collapse_drained_this_turn
-            && self.collapse_store.has_spans()
+        ) && self.collapse_store.has_spans()
+            && self.collapse_drained_this_turn.take()
         {
-            self.collapse_drained_this_turn = true;
             self.collapse_drain();
             return true;
         }
@@ -1332,18 +1330,17 @@ impl AgentLoop {
         if matches!(
             error,
             LoopError::Provider(ProviderError::RequestTooLarge { .. })
-        ) && !self.media_strip_attempted
-            && self.store_has_image_parts()
+        ) && self.store_has_image_parts()
+            && self.recovery.media_stripped.take()
         {
-            self.media_strip_attempted = true;
-            self.strip_images_in_request = true;
+            self.recovery.strip_images.spend();
             return true;
         }
         // Compaction arm: one full-session compaction per turn, shared by
         // the PTL entry and the media escalation. A spent budget means the
         // retry after a recovery STILL overflowed — that failure counts
         // into the breaker (contract 198: 恢复后重试仍溢出).
-        if self.reactive_recovery_attempted {
+        if !self.recovery.compacted.take() {
             self.auto_compact_failures += 1;
             if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
                 self.notice_breaker_open(events).await;
@@ -1356,7 +1353,6 @@ impl AgentLoop {
             .await;
             return false;
         }
-        self.reactive_recovery_attempted = true;
         match self.run_recovery_compaction(events).await {
             RecoveryCompaction::Retried => true,
             RecoveryCompaction::Exhausted(counted) => {
@@ -1701,7 +1697,7 @@ impl AgentLoop {
                 // revision 2026-09-02): the next failure streak restarts from
                 // zero, and a future re-trip re-notices.
                 self.auto_compact_failures = 0;
-                self.auto_compact_breaker_notice_sent = false;
+                self.auto_compact_breaker_notice.arm();
                 self.last_assistant_at = Some(self.clock.now());
                 self.end_session_compact(false);
             }
