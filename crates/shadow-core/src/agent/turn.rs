@@ -113,7 +113,6 @@ use shadow_provider::{
 use super::{
     AgentLoop, HookVerdict, LoopError, PrefixFingerprint, ProviderPhase, RequestCache, next_seq,
 };
-use crate::context::MessageStore;
 use crate::diagnostics::TurnUsage;
 use chrono::Utc;
 
@@ -332,8 +331,8 @@ impl AgentLoop {
         // ORIGINAL indices so the staged collapse spans shift with the
         // store — coordinates are maintained at every mutation, not just
         // rebuilds (who reshapes the store maintains the coordinates).
-        let pruned = self.messages.prune_orphaned_tool_calls();
-        self.collapse_store.shift_after_removals(&pruned);
+        let pruned = self.prefix.messages_mut().prune_orphaned_tool_calls();
+        self.compaction.collapse_mut().shift_after_removals(&pruned);
         self.ensure_role_alternation();
         // Contract 190 批3b修订 (third-party review DIAG-1, user verdict =
         // stable tail; review round 2 redesign): re-anchor the STICKY
@@ -344,34 +343,34 @@ impl AgentLoop {
         // a history rewrite — the node re-derives and
         // ConversationChanged fires.
         let (anchor_len, anchor_hash, node) = Self::reanchor_conversation(
-            self.messages.get(),
-            (self.conversation_anchor_len, self.conversation_anchor_hash),
-            self.conversation_node,
+            self.prefix.conversation(),
+            {
+                let (len, hash, _) = self.compaction.conversation_anchor();
+                (len, hash)
+            },
+            self.compaction.conversation_node(),
         );
-        self.conversation_anchor_len = anchor_len;
-        self.conversation_anchor_hash = anchor_hash;
-        self.conversation_node = node;
+        self.compaction
+            .set_conversation_anchor(anchor_len, anchor_hash, node);
         self.publish_ctx_snapshot();
         // The request memo is per-turn: a new turn starts from a full build so
         // no tail from the previous turn leaks into this request (contract
         // 068).
-        self.request_cache = None;
+        self.budget.drop_request_cache();
         // Reactive recovery budgets are per-turn (contract 198): the strip
         // projection too — a later turn re-applies it on demand if the
         // overflow recurs. The mid-stream idle re-dispatch budget is NOT
         // reset here: it re-arms per dispatch round in `drive_turn`
         // (contract 216 revision).
-        self.recovery.arm_all();
-        self.suppress_stop_hooks.arm();
+        self.policy.arm_turn();
         // Contract 229 review fix: the subagent feedback cap is per turn, and
         // the reset sits HERE (before the head drain) — not in `drive_turn` —
         // because a head-drain injection must count toward the cap, and
         // `drive_turn`'s head is reached only after this point.
-        self.injection.arm_turn();
-        self.collapse_drained_this_turn.arm();
-        self.collapse_summary_failures = 0;
-        self.turn_counter += 1;
-        let turn_id = format!("turn-{}", self.turn_counter);
+        self.reminders.arm_turn();
+        self.compaction.arm_collapse_drain();
+        self.compaction.clear_collapse_failures();
+        let turn_id = self.budget.advance_turn();
         let mut events = Vec::new();
         // Drain control-plane events (steer) queued outside the turn, tagged
         // with this turn's id and seq so they are persisted and resumed
@@ -396,7 +395,7 @@ impl AgentLoop {
         // live-forwarded during a tool segment are skipped (review fix
         // 187-F7): the forwarded set is the single dedup face, so a record
         // reaches the stream exactly once whichever face delivered it.
-        if let Some(runner) = self.context.subagent() {
+        if let Some(runner) = self.deps.context().subagent() {
             for mut event in runner.drain_events() {
                 if self.already_live_forwarded(&event) {
                     continue;
@@ -431,7 +430,7 @@ impl AgentLoop {
             if self.take_pending_prompt_expansion() && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::Text(prompt.clone()),
-                    ..self.hook_identity_context(self.context.cwd().get())
+                    ..self.hook_identity_context(self.deps.context().cwd().get())
                 };
                 // AWAITED, not background: the expansion face is ordered
                 // before the submit face deterministically (the spec pins
@@ -471,9 +470,7 @@ impl AgentLoop {
         // rides the tail-reminder channel (system-reminder wrap, the
         // 174/204 append face: tail-append growth keeps the cache-prefix
         // law intact) with its persisted announcement event.
-        let notices = std::mem::take(&mut *shadow_protocol::lock::lock(
-            &self.pending_memory_notices,
-        ));
+        let notices = self.reminders.take_memory_notices();
         for notice in notices {
             let body = format!(
                 "{open}{inner}{close}",
@@ -495,11 +492,11 @@ impl AgentLoop {
             // so under a system clock the stale notice's ts could land AFTER
             // TurnStarted's — the same turn's records non-monotonic. seq
             // stays the identity; ts just must not walk backwards.
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id: turn_id.clone(),
             kind: EventKind::TurnStarted {
-                model: self.provider.model().to_owned(),
-                provider: self.provider.name().to_owned(),
+                model: self.deps.provider().model().to_owned(),
+                provider: self.deps.provider().name().to_owned(),
             },
             origin: None,
         };
@@ -531,12 +528,12 @@ impl AgentLoop {
         // no built-in to collide), while its idle turns never touch the
         // built-in's store file, so the reminder would fire with no tool to
         // act on.
-        if self.registry.is_builtin("TaskCreate") {
+        if self.deps.registry().is_builtin("TaskCreate") {
             self.task_reminder_boundary(&turn_id, &mut events).await;
         }
 
         let turn_started_at = std::time::Instant::now();
-        let outcome = match self.turn_timeout {
+        let outcome = match self.policy.turn_timeout() {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
             Some(limit) => {
@@ -564,7 +561,7 @@ impl AgentLoop {
                 // wall clock already spent by the provider phases above.
                 // The old form handed staging a FRESH full `limit`, so a
                 // turn could legitimately run ~2× the configured ceiling.
-                let staged = if let Some(limit) = self.turn_timeout {
+                let staged = if let Some(limit) = self.policy.turn_timeout() {
                     let elapsed = turn_started_at.elapsed();
                     match limit.checked_sub(elapsed) {
                         Some(remaining) => {
@@ -589,12 +586,12 @@ impl AgentLoop {
         };
         let turn_completed = Event {
             seq: next_seq(&events),
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id: turn_id.clone(),
             kind: EventKind::TurnCompleted {
                 usage: self
-                    .last_turn_usage
-                    .take()
+                    .budget
+                    .take_turn_usage()
                     .map(|(hit, miss, completion)| TurnUsageReport {
                         prompt_cache_hit_tokens: hit,
                         prompt_cache_miss_tokens: miss,
@@ -608,7 +605,7 @@ impl AgentLoop {
         // The Stop/StopFailure suppression is consumed by exactly this
         // finalization (contract 198): every later event dispatches hooks
         // normally again.
-        self.suppress_stop_hooks.arm();
+        self.policy.arm_stop_hooks();
         // Contract 184 F1: the stop face ran AWAITED inside that emit (its
         // hooks are the turn tail), so any background hook failures queued
         // mid-turn are drained now — the boundary after the awaited stop —
@@ -621,7 +618,7 @@ impl AgentLoop {
         if let Err(LoopError::TimedOut) = &result {
             let timeout_event = Event {
                 seq: next_seq(&events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.clone(),
                 kind: EventKind::Error {
                     kind: "interrupted".to_owned(),
@@ -667,16 +664,17 @@ impl AgentLoop {
         // Content matching alone would stack a second assistant after a
         // trailing assistant_tool_calls announcement or a plain-text reply.
         let tail_is_assistant = self
-            .messages
-            .get()
+            .prefix
+            .conversation()
             .last()
             .is_some_and(|message| message.role == "assistant");
         if tail_is_assistant {
             return;
         }
-        self.messages
+        self.prefix
+            .messages_mut()
             .push(ChatMessage::text("assistant", placeholder));
-        self.messages.mark_sent();
+        self.prefix.messages_mut().mark_sent();
         self.publish_ctx_snapshot();
     }
 
@@ -707,8 +705,8 @@ impl AgentLoop {
         // made when a same-role pair actually exists (contract 112; a
         // per-turn unconditional clone would re-introduce the R8-confirmed
         // full-store copy class).
-        let sent = self.messages.sent_count();
-        let needs_repair = self.messages.get().windows(2).any(|pair| {
+        let sent = self.prefix.messages().sent_count();
+        let needs_repair = self.prefix.conversation().windows(2).any(|pair| {
             let role = pair[0].role.as_str();
             matches!(role, "user" | "assistant") && pair[0].role == pair[1].role
         });
@@ -718,8 +716,8 @@ impl AgentLoop {
         // The repair only ever INSERTS messages (never removes a rebuild's
         // head block), so the recorded head length shifts by the number of
         // insertions below the old boundary (contract 173 review fix).
-        let prior_head = self.rebuild_head_len;
-        let original = self.messages.get().to_vec();
+        let prior_head = self.compaction.rebuild_head_len();
+        let original = self.prefix.conversation().to_vec();
         // 2026-09-25 review revision AG-5: staged collapse spans are message
         // INDICES, so the rebuild must report where every survivor landed —
         // the map relocates each span past the fillers/culls below it
@@ -729,7 +727,7 @@ impl AgentLoop {
         // map is only built when the store actually stages spans — the
         // overwhelmingly common span-free session pays neither the O(n)
         // allocation nor the per-survivor writes.
-        let need_span_map = self.collapse_store.has_spans();
+        let need_span_map = self.compaction.collapse().has_spans();
         let mut orig_to_new: Vec<Option<usize>> = if need_span_map {
             vec![None; original.len()]
         } else {
@@ -814,13 +812,12 @@ impl AgentLoop {
         // the survivor map BEFORE the rebuilt store is committed, so the
         // next request view projects the markers over the right messages.
         if need_span_map {
-            self.collapse_store.remap_after_rebuild(&orig_to_new);
+            self.compaction
+                .collapse_mut()
+                .remap_after_rebuild(&orig_to_new);
         }
-        self.messages = MessageStore::new();
-        for message in rebuilt {
-            self.messages.push(message);
-        }
-        self.messages.mark_prefix_sent(new_sent);
+        self.prefix.replace_store(rebuilt);
+        self.prefix.messages_mut().mark_prefix_sent(new_sent);
         // The repair shifted the conversation under the usage anchor's
         // covered boundary (contract 181 revision): a gap-filler inserted
         // below it moves already-priced messages right, so slicing the tail
@@ -828,12 +825,12 @@ impl AgentLoop {
         // covered. Drop the anchor — the rebuilt store estimates in full
         // until the next usage report re-anchors (the same rule as the
         // compaction rebuild points).
-        self.usage_anchor = None;
-        self.anchor_savings_baseline = 0;
+        self.compaction.drop_pricing();
         // Insertions below the recorded boundary moved it: shift by exactly
         // the below-boundary filler count (see the accounting note above).
         if let Some(head) = prior_head {
-            self.rebuild_head_len = Some(head + head_shift);
+            self.compaction
+                .set_rebuild_head_len(Some(head + head_shift));
         }
         self.publish_ctx_snapshot();
     }
@@ -859,7 +856,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
         // Contract 229: the consecutive stop-block count is per turn.
-        self.injection.stop_continuation_count = 0;
+        self.reminders.arm_stop_continuations();
         let mut text_index = 0u32;
         // The cancel handle for the retry backoff sleep (contract 216): the
         // stream poll already races the flag; the sleep must too.
@@ -888,7 +885,7 @@ impl AgentLoop {
             // function, so a round that burned reconnects never taxes the
             // next round — the old per-turn budget surfaced a later stall
             // as "attempt 3/3" and failed the turn one stall early.
-            self.stream_retry_remaining = self.stream_retry_budget;
+            self.policy.arm_round();
             let mut retry_backoff = shadow_provider::ExponentialBackoff::new();
             // LSP diagnostics injection (contract 204, D2 定夺默认开;
             // 2026-09-17 修订): drained before EVERY provider request —
@@ -928,7 +925,7 @@ impl AgentLoop {
                     Ok(phase) => break phase,
                     Err(LoopError::Cancelled) => return Err(LoopError::Cancelled),
                     Err(error @ LoopError::Provider(_))
-                        if self.reactive_recovery_enabled
+                        if self.policy.reactive_recovery_enabled()
                             && Self::is_typed_context_overflow(&error) =>
                     {
                         // Reactive overflow recovery (contract 198): one
@@ -942,18 +939,18 @@ impl AgentLoop {
                             // The chain's re-dispatch is a NEW request: it
                             // re-arms the stream budget and ladder like any
                             // round head (contract 216 revision).
-                            self.stream_retry_remaining = self.stream_retry_budget;
+                            self.policy.arm_round();
                             retry_backoff = shadow_provider::ExponentialBackoff::new();
                             recovery_pending_success = true;
                             continue;
                         }
-                        self.suppress_stop_hooks.spend();
+                        self.policy.suppress_stop_hooks();
                         let kind = classify_loop_error(&LoopError::ContextOverflow);
                         self.emit_event(
                             events,
                             Event {
                                 seq: next_seq(events),
-                                ts: self.clock.now(),
+                                ts: self.deps.now(),
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::Error {
                                     kind,
@@ -967,7 +964,7 @@ impl AgentLoop {
                         return Err(LoopError::ContextOverflow);
                     }
                     Err(LoopError::Provider(ref error))
-                        if self.stream_retry_remaining > 0 && is_transient_stream_error(error) =>
+                        if self.policy.may_retry() && is_transient_stream_error(error) =>
                     {
                         // Mid-stream retry (contract 216), the codex
                         // `responses_retry.rs` structure: a transient
@@ -983,8 +980,7 @@ impl AgentLoop {
                         // regenerated stream renders as a fresh one. Budget
                         // exhaustion and every non-transient class fall
                         // through to the ordinary error face below.
-                        self.stream_retry_remaining -= 1;
-                        let attempt = self.stream_retry_budget - self.stream_retry_remaining;
+                        let attempt = self.policy.spend_attempt();
                         let wait = retry_backoff.next_interval();
                         // codex order: surface the reconnect face FIRST, then
                         // sleep — the user sees the retry before the wait,
@@ -1002,11 +998,11 @@ impl AgentLoop {
                             events,
                             Event {
                                 seq: next_seq(events),
-                                ts: self.clock.now(),
+                                ts: self.deps.now(),
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::StreamRetried {
                                     attempt,
-                                    max_retries: self.stream_retry_budget,
+                                    max_retries: self.policy.stream_retry_budget(),
                                 },
                                 origin: None,
                             },
@@ -1032,7 +1028,7 @@ impl AgentLoop {
                             events,
                             Event {
                                 seq: next_seq(events),
-                                ts: self.clock.now(),
+                                ts: self.deps.now(),
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::Error {
                                     kind,
@@ -1054,29 +1050,29 @@ impl AgentLoop {
                 }
             };
             if recovery_pending_success {
-                self.auto_compact_failures = 0;
-                self.auto_compact_breaker_notice.arm();
+                self.compaction.reset_auto_compact_failures();
+                self.compaction.rearm_breaker();
             }
             if phase.tool_calls.is_empty() {
                 // Pure-text turn: persist the assistant reply for multi-turn
                 // context, then freeze it (contract 005 immutability).
                 if let Some(text) = phase.assistant_text {
-                    self.messages.push(ChatMessage::text("assistant", text));
+                    self.prefix
+                        .messages_mut()
+                        .push(ChatMessage::text("assistant", text));
                     // The usage anchor already priced this reply inside
                     // `completion` (contract 181 revision): when the message
                     // lands exactly at the covered boundary, the boundary
                     // moves past it — estimating it again would double-count.
-                    if phase.covers_reply
-                        && let Some((hit, miss, completion, covered_len)) = self.usage_anchor
-                        && covered_len == self.messages.get().len() - 1
-                    {
-                        self.usage_anchor = Some((hit, miss, completion, covered_len + 1));
+                    if phase.covers_reply {
+                        let store_len = self.prefix.conversation().len();
+                        self.compaction.extend_usage_anchor(store_len);
                     }
-                    self.messages.mark_sent();
+                    self.prefix.messages_mut().mark_sent();
                     self.publish_ctx_snapshot();
                     // Track the assistant timestamp for the time-based
                     // micro-compaction idle check (contract 102).
-                    self.last_assistant_at = Some(self.clock.now());
+                    self.last_assistant_at = Some(self.deps.now());
                 }
                 // Contract 229: the stop face runs AWAITED at the pure-text
                 // completion exit — BEFORE the turn can finalize. A blocked
@@ -1084,15 +1080,14 @@ impl AgentLoop {
                 // re-enters the provider loop (claude-code loop semantics),
                 // bounded by `STOP_CONTINUATION_CAP` per turn.
                 let continuation = if self.hooks_installed() {
-                    let context = self.hook_identity_context(self.context.cwd().get());
+                    let context = self.hook_identity_context(self.deps.context().cwd().get());
                     match self
                         .fire_face_awaited(super::hooks::HookFace::Stop, context, events, turn_id)
                         .await
                     {
                         HookVerdict::StopContinuation { reason }
-                            if self.injection.stop_continuation_count < STOP_CONTINUATION_CAP =>
+                            if self.reminders.note_stop_continuation() =>
                         {
-                            self.injection.stop_continuation_count += 1;
                             Some(reason)
                         }
                         HookVerdict::StopContinuation { .. } => {
@@ -1101,7 +1096,7 @@ impl AgentLoop {
                             // loop forever on its own.
                             let cap_event = Event {
                                 seq: next_seq(events),
-                                ts: self.clock.now(),
+                                ts: self.deps.now(),
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::HookFailed {
                                     hook: "stop-continuation-cap".to_owned(),
@@ -1148,19 +1143,17 @@ impl AgentLoop {
             // follow-up request after a tool round (contract 136); the
             // capability flag — never the vendor name — decides whether the
             // field is attached at all.
-            if self.provider.capability().reasoning_replay && !phase.reasoning.is_empty() {
+            if self.deps.provider().capability().reasoning_replay && !phase.reasoning.is_empty() {
                 assistant_message.reasoning_content = Some(phase.reasoning);
             }
-            self.messages.push(assistant_message);
+            self.prefix.messages_mut().push(assistant_message);
             // Same covered-face rule as the pure-text branch (contract 181
             // revision): the tool-call announcement is the reply whose tokens
             // the usage anchor's `completion` already priced, so it joins the
             // covered face when it lands at the boundary index.
-            if phase.covers_reply
-                && let Some((hit, miss, completion, covered_len)) = self.usage_anchor
-                && covered_len == self.messages.get().len() - 1
-            {
-                self.usage_anchor = Some((hit, miss, completion, covered_len + 1));
+            if phase.covers_reply {
+                let store_len = self.prefix.conversation().len();
+                self.compaction.extend_usage_anchor(store_len);
             }
             self.publish_ctx_snapshot();
             // Freeze AFTER the tool results are backfilled: freezing before
@@ -1214,11 +1207,11 @@ impl AgentLoop {
             // the message list (the CC snapshot point), not at the loop
             // head by iteration count (review F-4).
             after_tool_results = true;
-            self.messages.mark_sent();
+            self.prefix.messages_mut().mark_sent();
             self.publish_ctx_snapshot();
             // Track the assistant timestamp for the time-based micro-compaction
             // idle check (contract 102).
-            self.last_assistant_at = Some(self.clock.now());
+            self.last_assistant_at = Some(self.deps.now());
         }
     }
 
@@ -1239,7 +1232,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::ProviderAdapted {
                         param: param.clone(),
@@ -1296,7 +1289,7 @@ impl AgentLoop {
         let outcome = tokio::select! {
             biased;
             () = wait_cancelled(Arc::clone(&cancel_flag)) => ConnectOutcome::Cancelled,
-            stream = super::stream_with_param_tolerance(&self.provider, &request, |param| {
+            stream = super::stream_with_param_tolerance(self.deps.provider(), &request, |param| {
                 adapted.push((param.to_owned(), request.model.clone()));
             }) => match stream {
                 Ok(stream) => ConnectOutcome::Stream(stream),
@@ -1344,7 +1337,7 @@ impl AgentLoop {
                         events,
                         Event {
                             seq: next_seq(events),
-                            ts: self.clock.now(),
+                            ts: self.deps.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::TextDelta {
                                 index: *text_index,
@@ -1381,7 +1374,7 @@ impl AgentLoop {
                         events,
                         Event {
                             seq: next_seq(events),
-                            ts: self.clock.now(),
+                            ts: self.deps.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::ReasoningDelta { text: text.clone() },
                             origin: None,
@@ -1413,7 +1406,7 @@ impl AgentLoop {
                     // undecidable beyond that: whether a provider
                     // re-prices the intra-turn head is provider-specific,
                     // and the window's job is to mirror reported usage.
-                    let is_first = self.cache_diagnostics.is_empty();
+                    let is_first = self.budget.cache_diagnostics().is_empty();
                     let prefix = self.prefix_fingerprint(&schema_bytes);
                     let usage = TurnUsage {
                         turn_id: turn_id.to_owned(),
@@ -1421,7 +1414,7 @@ impl AgentLoop {
                         miss_tokens: prompt_cache_miss_tokens,
                         is_first,
                         is_post_compact: false,
-                        at: self.clock.now(),
+                        at: self.deps.now(),
                         prefix: prefix.clone(),
                     };
                     // `record` returns the settled post-compaction flag and
@@ -1432,7 +1425,7 @@ impl AgentLoop {
                     // what the in-memory window holds (contract 190). Every
                     // other field lands verbatim — the anchor reads its own
                     // locals (the DIAG-6 whole-record clone is gone).
-                    let outcome = self.cache_diagnostics.record(usage);
+                    let outcome = self.budget.cache_diagnostics_mut().record(usage);
                     let settled_post_compact = outcome.settled_post_compact;
                     // The new steady-state rate reaches the ticker within
                     // one tick of the usage chunk (2026-09-10 revision of
@@ -1447,7 +1440,7 @@ impl AgentLoop {
                     // usage so a resume rebuilds the exact window.
                     let usage_event = Event {
                         seq: next_seq(events),
-                        ts: self.clock.now(),
+                        ts: self.deps.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TurnUsage {
                             prompt_cache_hit_tokens,
@@ -1482,7 +1475,7 @@ impl AgentLoop {
                             events,
                             Event {
                                 seq: next_seq(events),
-                                ts: self.clock.now(),
+                                ts: self.deps.now(),
                                 turn_id: turn_id.to_owned(),
                                 kind: EventKind::CacheBreakAlert {
                                     from_hit_rate: alert.from_hit_rate,
@@ -1499,7 +1492,7 @@ impl AgentLoop {
                     // (shadow-162 review fix): the boundary carries the same
                     // provider-truth numbers so consumers need no separate
                     // usage-frame hunt.
-                    self.last_turn_usage = Some((
+                    self.budget.record_turn_usage((
                         prompt_cache_hit_tokens,
                         prompt_cache_miss_tokens,
                         completion_tokens,
@@ -1514,19 +1507,24 @@ impl AgentLoop {
                     // so the current store length IS the request face —
                     // `sent_count` would under-cover by the unsent tail
                     // (the first phase's live prompt is unsent yet priced).
-                    self.usage_anchor = Some((
-                        prompt_cache_hit_tokens,
-                        prompt_cache_miss_tokens,
-                        completion_tokens,
-                        self.messages.get().len(),
-                    ));
                     // Contract 200 批3b修订 (C-14): the request just priced
                     // the CURRENT staged face — snapshot the savings so a
                     // stage landing after this report (turn end) is shed
                     // from the projected view exactly once, instead of the
                     // anchor carrying staged spans at their full pre-stage
-                    // size until the next report.
-                    self.anchor_savings_baseline = self.collapse_savings();
+                    // size until the next report. Anchor and baseline are
+                    // set in ONE call so they cannot disagree.
+                    let covered_len = self.prefix.conversation().len();
+                    let savings = self.collapse_savings();
+                    self.compaction.set_usage_anchor(
+                        (
+                            prompt_cache_hit_tokens,
+                            prompt_cache_miss_tokens,
+                            completion_tokens,
+                            covered_len,
+                        ),
+                        savings,
+                    );
                     // The anchor's covered face (contract 181 revision):
                     // `completion` IS the reply now streaming in — the
                     // assistant message that lands next in history must NOT
@@ -1594,7 +1592,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind: decision,
                 origin: None,
@@ -1651,7 +1649,8 @@ impl AgentLoop {
         denied_results.sort_by_key(|(order, _, _, _, _)| *order);
 
         for (_, call_id, _, _, text) in &denied_results {
-            self.messages
+            self.prefix
+                .messages_mut()
                 .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
         }
         for (_, call_id, tool_name, ok, text) in denied_results {
@@ -1659,7 +1658,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::ToolResult {
                         call_id,
@@ -1691,7 +1690,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::ToolCall {
                         call_id: call.call_id.clone(),
@@ -1723,7 +1722,7 @@ impl AgentLoop {
                     events,
                     Event {
                         seq: next_seq(events),
-                        ts: self.clock.now(),
+                        ts: self.deps.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::ToolCall {
                             call_id: call.call_id.clone(),
@@ -1804,10 +1803,15 @@ impl AgentLoop {
             {
                 // The guard stays inside this expression: the owned record
                 // comes out, the borrow does not cross the emission await.
-                let recorded = self.context.skill_activations().get().and_then(|record| {
-                    let mut state = shadow_protocol::lock::lock(record);
-                    state.record_by_model_read(path, &self.context.cwd().get())
-                });
+                let recorded = self
+                    .deps
+                    .context()
+                    .skill_activations()
+                    .get()
+                    .and_then(|record| {
+                        let mut state = shadow_protocol::lock::lock(record);
+                        state.record_by_model_read(path, &self.deps.context().cwd().get())
+                    });
                 // The record destructures by value: the event takes the
                 // fields without a second copy of each.
                 if let Some(RecordedActivation {
@@ -1819,7 +1823,7 @@ impl AgentLoop {
                         events,
                         Event {
                             seq: next_seq(events),
-                            ts: self.clock.now(),
+                            ts: self.deps.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::SkillActivated {
                                 skill: name,
@@ -1890,10 +1894,11 @@ impl AgentLoop {
         // rule at the wire level).
         let mut deferred_subagent_feedback: Vec<String> = Vec::new();
         let live_receiver = self
-            .context
+            .deps
+            .context()
             .subagent()
             .and_then(|runner| runner.take_live_receiver());
-        let orchestrator = Arc::clone(&self.orchestrator);
+        let orchestrator = Arc::clone(self.deps.orchestrator());
         // Contract 197 fix round: the per-call completion witness — the
         // orchestrator clones every outcome into it the moment it resolves,
         // so an interrupt can salvage the calls that finished even though
@@ -1907,7 +1912,7 @@ impl AgentLoop {
         // so the channel closes exactly when the batch ends.
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let tool_future = orchestrator.execute_asked_witnessed(
-            Arc::clone(&self.context),
+            Arc::clone(self.deps.context()),
             tool_calls.clone(),
             &asked_ids,
             Arc::clone(&tool_witness),
@@ -2036,7 +2041,7 @@ impl AgentLoop {
                     }
                 }
             }
-            if let Some(runner) = self.context.subagent() {
+            if let Some(runner) = self.deps.context().subagent() {
                 for mut event in runner.drain_events() {
                     if self.already_live_forwarded(&event) {
                         continue;
@@ -2063,7 +2068,7 @@ impl AgentLoop {
                 Ok(mut slot) => std::mem::take(&mut *slot),
                 Err(_) => Vec::new(),
             };
-            let outcomes = interrupted_outcomes(&self.orchestrator, &tool_calls, salvaged);
+            let outcomes = interrupted_outcomes(self.deps.orchestrator(), &tool_calls, salvaged);
             self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
                 .await;
             // Contract 229 (review fix): feedbacks collected from the salvage
@@ -2071,7 +2076,7 @@ impl AgentLoop {
             for reason in &deferred_subagent_feedback {
                 self.inject_subagent_feedback(reason, events, turn_id);
             }
-            self.messages.mark_sent();
+            self.prefix.messages_mut().mark_sent();
             self.publish_ctx_snapshot();
             return Err(LoopError::Cancelled);
         };
@@ -2107,8 +2112,8 @@ impl AgentLoop {
                 .get("task_id")
                 .and_then(serde_json::Value::as_str);
             let builtin_mutation = match call.tool_name.as_str() {
-                "TaskCreate" => self.registry.is_builtin("TaskCreate"),
-                "TaskUpdate" => self.registry.is_builtin("TaskUpdate"),
+                "TaskCreate" => self.deps.registry().is_builtin("TaskCreate"),
+                "TaskUpdate" => self.deps.registry().is_builtin("TaskUpdate"),
                 _ => false,
             };
             if builtin_mutation {
@@ -2122,7 +2127,7 @@ impl AgentLoop {
             if builtin_mutation && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::tool(Some(call.tool_name.clone())),
-                    ..self.hook_identity_context(self.context.cwd().get())
+                    ..self.hook_identity_context(self.deps.context().cwd().get())
                 };
                 match call.tool_name.as_str() {
                     "TaskCreate" => {
@@ -2166,7 +2171,7 @@ impl AgentLoop {
                 .join(", ");
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text(names),
-                ..self.hook_identity_context(self.context.cwd().get())
+                ..self.hook_identity_context(self.deps.context().cwd().get())
             };
             self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
         }
@@ -2185,7 +2190,7 @@ impl AgentLoop {
         // ordered while per-event attribution survives intact. Records the
         // select loop already live-forwarded (review fix 187-F7) are
         // skipped through the same set — one emission per child record.
-        if let Some(runner) = self.context.subagent() {
+        if let Some(runner) = self.deps.context().subagent() {
             for mut event in runner.drain_events() {
                 if self.already_live_forwarded(&event) {
                     continue;
@@ -2236,7 +2241,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::ToolCallStarted {
                     call_id: call_id.to_owned(),
@@ -2260,7 +2265,7 @@ impl AgentLoop {
         &self,
         tool_calls: &[ToolCallRequest],
     ) -> Option<std::collections::HashMap<String, String>> {
-        if !self.hooks_installed() || !self.registry.is_builtin("TaskUpdate") {
+        if !self.hooks_installed() || !self.deps.registry().is_builtin("TaskUpdate") {
             return None;
         }
         let ids: Vec<String> = tool_calls
@@ -2277,7 +2282,7 @@ impl AgentLoop {
             return None;
         }
         let session_id = self.session_id_snapshot()?;
-        let path = TaskStore::path(self.context.task_root(), &session_id);
+        let path = TaskStore::path(self.deps.context().task_root(), &session_id);
         let store = tokio::task::spawn_blocking(move || TaskStore::load(&path))
             .await
             .ok()?
@@ -2322,7 +2327,7 @@ impl AgentLoop {
                     events,
                     Event {
                         seq: next_seq(events),
-                        ts: self.clock.now(),
+                        ts: self.deps.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::ToolResult {
                             call_id: outcome.call_id.clone(),
@@ -2386,7 +2391,7 @@ impl AgentLoop {
                     events,
                     Event {
                         seq: next_seq(events),
-                        ts: self.clock.now(),
+                        ts: self.deps.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::LuaRunReport {
                             tool: report.tool.clone(),
@@ -2416,7 +2421,7 @@ impl AgentLoop {
                         events,
                         Event {
                             seq: next_seq(events),
-                            ts: self.clock.now(),
+                            ts: self.deps.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::Error {
                                 kind: "ssh_host_key".to_owned(),
@@ -2480,7 +2485,7 @@ impl AgentLoop {
                     )
                 }
             };
-            self.messages.push(message);
+            self.prefix.messages_mut().push(message);
             // Contract 179 批2修订 (third-party review C-5, user decision):
             // the spill point REGISTERS the path — a `Spilled` reference
             // means the result body lives in a file the model may re-open
@@ -2498,8 +2503,8 @@ impl AgentLoop {
                 // here would leave a half-decoded string that neither face
                 // can read (批2 review F2).
                 let file_path = path.to_owned();
-                if !self.file_state.read.contains(&file_path) {
-                    self.file_state.read.push(file_path);
+                if !self.compaction.file_state().read.contains(&file_path) {
+                    self.compaction.file_state_mut().read.push(file_path);
                 }
             }
         }
@@ -2513,7 +2518,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::HookContextInjected {
                         hook: "post_tool_use".to_owned(),
@@ -2544,7 +2549,7 @@ impl AgentLoop {
         calls: &[ToolCallRequest],
         outcomes: &[crate::toolkit::ToolCallOutcome],
     ) {
-        let Some(tracker) = self.lazy_instructions.clone() else {
+        let Some(tracker) = self.reminders.lazy().cloned() else {
             return;
         };
         let Ok(mut tracker) = tracker.lock() else {
@@ -2553,7 +2558,7 @@ impl AgentLoop {
         // The canonical cwd: `context.cwd` is trusted assembly input, but
         // the chain walk compares paths byte-wise, so both sides of the
         // comparison go through the same canonicalization (159 discipline).
-        let Ok(cwd) = std::fs::canonicalize(self.context.cwd().get()) else {
+        let Ok(cwd) = std::fs::canonicalize(self.deps.context().cwd().get()) else {
             return;
         };
         for call in calls {
@@ -2626,10 +2631,10 @@ impl AgentLoop {
     /// 227 discipline the `read` tool itself follows (review fix F7;
     /// pointer corrected from 052, review CTX-17 batch 4b).
     async fn inject_lazy_instructions(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(tracker) = self.lazy_instructions.clone() else {
+        let Some(tracker) = self.reminders.lazy().cloned() else {
             return;
         };
-        let cwd = self.context.cwd().get();
+        let cwd = self.deps.context().cwd().get();
         // The chain collection is filesystem I/O (read_dir + reads): off
         // the async worker (contract 227's spawn_blocking discipline). The
         // tracker lock is taken INSIDE the blocking closure — a
@@ -2656,7 +2661,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::LazyInstructionSkipped {
                         path: path.clone(),
@@ -2686,7 +2691,7 @@ impl AgentLoop {
     /// the set must drop with them — a post-compaction re-read re-injects
     /// the file exactly once (CC's accepted trade).
     pub(super) fn clear_lazy_injected(&self) {
-        if let Some(tracker) = self.lazy_instructions.as_ref()
+        if let Some(tracker) = self.reminders.lazy()
             && let Ok(mut tracker) = tracker.lock()
         {
             tracker.clear_injected();
@@ -2698,7 +2703,7 @@ impl AgentLoop {
     /// counter at the boundary. The flag is an in-turn accumulator;
     /// [`Self::task_reminder_boundary`]'s drain is its only consumer.
     fn record_todo_touch(&mut self) {
-        self.injection.todo_touched = true;
+        self.reminders.note_todo_touch();
     }
 
     /// Runs the turn-boundary task reminder (contract 174 revision):
@@ -2724,12 +2729,10 @@ impl AgentLoop {
         // two reminders are always >= threshold apart — the interval floor
         // is implied by the touch window, and the old second counter was a
         // dead gate.
-        let touched = std::mem::take(&mut self.injection.todo_touched);
-        self.injection.turns_since_todo_touch =
-            turns_since_todo_touch_next(self.injection.turns_since_todo_touch, touched);
-        let reminder_allowed = self.task_reminder_enabled
+        let (touched, idle_turns) = self.reminders.drain_todo_touch();
+        let reminder_allowed = self.reminders.task_reminder_enabled()
             && !touched
-            && self.injection.turns_since_todo_touch >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
+            && idle_turns >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
         if !reminder_allowed {
             return;
         }
@@ -2745,7 +2748,7 @@ impl AgentLoop {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root().clone();
+        let cwd = self.deps.context().task_root().clone();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
             TaskStore::load(&TaskStore::path(&cwd, &session_id))
@@ -2794,7 +2797,7 @@ impl AgentLoop {
         // The window restarts after a fired reminder (no-stacking rule;
         // this same reset is what keeps two reminders >= threshold apart —
         // the interval floor rides this window).
-        self.injection.turns_since_todo_touch = 0;
+        self.reminders.reset_reminder_window();
     }
 
     /// Publishes the full task snapshot after a successful mutation
@@ -2813,11 +2816,11 @@ impl AgentLoop {
         // publish face without the family present — the same face the
         // boundary and turn-end arms carry ("TaskCreate" is the family
         // anchor: all four register together).
-        if !self.registry.is_builtin("TaskCreate") {
+        if !self.deps.registry().is_builtin("TaskCreate") {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root().clone();
+        let cwd = self.deps.context().task_root().clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2843,7 +2846,7 @@ impl AgentLoop {
             events,
             Event {
                 seq,
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::TodoUpdated { tasks },
                 origin: None,
@@ -2861,11 +2864,11 @@ impl AgentLoop {
     /// Mirrors the boundary's gates: no built-in task tool, no session
     /// identity — no sweep.
     async fn turn_end_task_sweep(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        if !self.registry.is_builtin("TaskCreate") {
+        if !self.deps.registry().is_builtin("TaskCreate") {
             return;
         }
         // The store root is the session anchor (contract 230 review fix).
-        let cwd = self.context.task_root().clone();
+        let cwd = self.deps.context().task_root().clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2886,7 +2889,7 @@ impl AgentLoop {
             events,
             Event {
                 seq,
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::TodoUpdated { tasks: Vec::new() },
                 origin: None,
@@ -2905,7 +2908,7 @@ impl AgentLoop {
     /// a rebuilt request re-reads the already-appended message instead of
     /// re-draining an emptied buffer.
     fn lsp_diagnostics_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        if let Some(source) = self.context.lsp_diagnostics()
+        if let Some(source) = self.deps.context().lsp_diagnostics()
             && let Some(round) = source.drain_diagnostics_block()
         {
             let body = format!(
@@ -2939,7 +2942,7 @@ impl AgentLoop {
     /// family: the 163 `user_prompt_submit` hook stays armed only through
     /// `submit_prompt`.
     async fn changed_files_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(tracker) = self.context.read_state().cloned() else {
+        let Some(tracker) = self.deps.context().read_state().cloned() else {
             return;
         };
         // An empty ledger has nothing to scan: skip the blocking-pool hop
@@ -2968,7 +2971,7 @@ impl AgentLoop {
             if self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     payload: shadow_hooks::EventPayload::Text(file.path.display().to_string()),
-                    ..self.hook_identity_context(self.context.cwd().get())
+                    ..self.hook_identity_context(self.deps.context().cwd().get())
                 };
                 self.fire_face_background(super::hooks::HookFace::FileChanged, context);
             }
@@ -2985,7 +2988,7 @@ impl AgentLoop {
     /// `submit_prompt`'s pending channel. The host decides WHAT may inject
     /// through the source closure; core appends whatever it returns.
     fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(source) = self.context.queued_prompt_source().get() else {
+        let Some(source) = self.deps.context().queued_prompt_source().get() else {
             return;
         };
         for line in source() {
@@ -3016,14 +3019,16 @@ impl AgentLoop {
         body: String,
         kind: EventKind,
     ) {
-        self.messages.push(ChatMessage::text("user", body));
+        self.prefix
+            .messages_mut()
+            .push(ChatMessage::text("user", body));
         self.publish_ctx_snapshot();
         let seq = next_seq(events);
         self.emit_event_unhooked(
             events,
             Event {
                 seq,
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind,
                 origin: None,
@@ -3048,29 +3053,31 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         turn_id: &str,
     ) {
-        if self.injection.subagent_feedback_count >= STOP_CONTINUATION_CAP {
-            // The cap warns exactly once: `take()` is true on the FIRST
-            // dropped injection (the shot was still available), so the
-            // observable warning lands then and the rest stay silent.
-            if self.injection.subagent_feedback_cap_warned.take() {
-                let cap_event = Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::HookFailed {
-                        hook: "subagent-feedback-cap".to_owned(),
-                        event: "subagent_stop".to_owned(),
-                        reason: format!(
-                            "feedback cap {STOP_CONTINUATION_CAP} reached; further parent injections are dropped this turn"
-                        ),
-                    },
-                    origin: None,
-                };
-                self.emit_event_unhooked(events, cap_event);
+        // The cap warns exactly once: `Err(true)` is the FIRST dropped
+        // injection (the warning shot was still available), so the
+        // observable warning lands then and the rest stay silent.
+        match self.reminders.admit_subagent_feedback() {
+            Ok(()) => {}
+            Err(first_drop) => {
+                if first_drop {
+                    let cap_event = Event {
+                        seq: next_seq(events),
+                        ts: self.deps.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::HookFailed {
+                            hook: "subagent-feedback-cap".to_owned(),
+                            event: "subagent_stop".to_owned(),
+                            reason: format!(
+                                "feedback cap {STOP_CONTINUATION_CAP} reached; further parent injections are dropped this turn"
+                            ),
+                        },
+                        origin: None,
+                    };
+                    self.emit_event_unhooked(events, cap_event);
+                }
+                return;
             }
-            return;
         }
-        self.injection.subagent_feedback_count += 1;
         self.inject_hook_continuation("subagent_stop", reason, events, turn_id);
     }
 
@@ -3105,7 +3112,7 @@ impl AgentLoop {
     /// first read of an already-injected directory injects a duplicate
     /// reminder.
     pub fn seed_lazy_injected_from_events(&self, events: &[Event]) {
-        let Some(tracker) = self.lazy_instructions.as_ref() else {
+        let Some(tracker) = self.reminders.lazy() else {
             return;
         };
         // Only injections after the last compaction round count: the set
@@ -3143,7 +3150,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         call: &ToolCallRequest,
     ) -> bool {
-        let Some(gate) = self.context.permission() else {
+        let Some(gate) = self.deps.context().permission() else {
             return false;
         };
         let (tool, text) = match call.tool_name.as_str() {
@@ -3177,7 +3184,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind,
                 origin: None,
@@ -3189,7 +3196,7 @@ impl AgentLoop {
         if asked && self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Notification { text: text.clone() },
-                ..self.hook_identity_context(self.context.cwd().get())
+                ..self.hook_identity_context(self.deps.context().cwd().get())
             };
             self.fire_face_background(super::hooks::HookFace::Notification, context);
         }
@@ -3214,9 +3221,9 @@ impl AgentLoop {
         // assistant text) — byte-identical to a full rebuild, without re-copying
         // the whole prefix or re-materializing the system prompt every phase
         // (contract 076 removes the per-phase `Vec::clone` of the prefix).
-        let store = self.messages.get();
-        let revision = self.messages.revision();
-        let messages = if let Some(cache) = self.request_cache.as_ref()
+        let store = self.prefix.conversation();
+        let revision = self.prefix.messages().revision();
+        let messages = if let Some(cache) = self.budget.request_cache()
             && cache.revision == revision
             && cache.included_count <= store.len()
         {
@@ -3227,10 +3234,10 @@ impl AgentLoop {
             messages
         } else {
             let mut messages = store.to_vec();
-            if let Some(prompt) = self.context_manager.system_prompt() {
+            if let Some(prompt) = self.prefix.manager().system_prompt() {
                 messages.insert(0, ChatMessage::text("system", prompt));
             }
-            self.request_cache = Some(RequestCache {
+            self.budget.set_request_cache(RequestCache {
                 revision,
                 included_count: store.len(),
                 messages: Arc::from(messages.clone()),
@@ -3242,7 +3249,7 @@ impl AgentLoop {
         // placeholder for THIS request face only. The cache keeps the
         // unprojected build, the message store keeps the images — a later
         // turn re-applies the strip on demand if the overflow recurs.
-        let messages = if self.recovery.strip_images.is_spent() {
+        let messages = if self.policy.strips_images() {
             messages.into_iter().map(strip_image_parts_view).collect()
         } else {
             messages
@@ -3251,25 +3258,25 @@ impl AgentLoop {
         // spans become single marker messages on THIS request face only —
         // the store, the timeline and the rollout never change. The offset
         // accounts for the system prompt the full build inserted at index 0.
-        let messages = if self.collapse_store.has_spans() {
-            let offset = usize::from(self.context_manager.system_prompt().is_some());
+        let messages = if self.compaction.collapse().has_spans() {
+            let offset = usize::from(self.prefix.manager().system_prompt().is_some());
             crate::compaction::collapse::project_collapse_view(
                 messages,
-                self.collapse_store.spans(),
+                self.compaction.collapse().spans(),
                 offset,
             )
         } else {
             messages
         };
         ChatRequest {
-            model: self.provider.model().to_owned(),
+            model: self.deps.provider().model().to_owned(),
             messages,
             tools: Some(self.tools_from_schema(schema_bytes)),
             // The session output ceiling override (`[provider.<name>]
             // max_output_tokens` — shadow-144). `None` keeps the field off
             // the wire (endpoint default); Anthropic resolves its required
             // field from the capability table instead.
-            max_tokens: self.max_output_tokens,
+            max_tokens: self.budget.max_output_tokens(),
             stream: true,
             skip_cache_write: false,
         }
@@ -3280,21 +3287,17 @@ impl AgentLoop {
     /// produces different bytes and the context manager invalidates its cached
     /// entry.
     pub(super) fn schema_bytes(&self) -> Vec<u8> {
-        let mut memo = shadow_protocol::lock::write(&self.schema_memo);
-        if let Some(bytes) = memo.as_ref() {
-            return bytes.clone();
-        }
-        let raw = self.registry.schema_json();
-        let bytes = self.context_manager.tool_schema(&raw);
-        *memo = Some(bytes.clone());
-        bytes
+        self.prefix.schema_bytes(|| {
+            let raw = self.deps.registry().schema_json();
+            self.prefix.manager().tool_schema(&raw)
+        })
     }
 
     /// Parses the cached schema bytes back into the tool table sent on the
     /// wire (byte-identical to `registry.schema()`), falling back to a fresh
     /// serialization if the cache is ever unparsable.
     fn tools_from_schema(&self, schema_bytes: &[u8]) -> Vec<serde_json::Value> {
-        serde_json::from_slice(schema_bytes).unwrap_or_else(|_| self.registry.schema())
+        serde_json::from_slice(schema_bytes).unwrap_or_else(|_| self.deps.registry().schema())
     }
 
     /// The reload face's warm-up request (contract 228): the live system
@@ -3308,12 +3311,12 @@ impl AgentLoop {
     #[must_use]
     pub fn warm_up_request(&self) -> shadow_provider::ChatRequest {
         let mut messages = Vec::new();
-        if let Some(prompt) = self.context_manager.system_prompt() {
+        if let Some(prompt) = self.prefix.manager().system_prompt() {
             messages.push(shadow_provider::ChatMessage::text("system", prompt));
         }
         messages.push(shadow_provider::ChatMessage::text("user", "warm-up"));
         shadow_provider::ChatRequest {
-            model: self.provider.model().to_owned(),
+            model: self.deps.provider().model().to_owned(),
             messages,
             tools: Some(self.tools_from_schema(&self.schema_bytes())),
             max_tokens: None,
@@ -3334,15 +3337,16 @@ impl AgentLoop {
     /// 批3b修订 stable tail).
     pub(super) fn prefix_fingerprint(&self, schema_bytes: &[u8]) -> PrefixFingerprint {
         let system_prompt = self
-            .context_manager
+            .prefix
+            .manager()
             .system_prompt()
             .map_or(0, |prompt| shadow_protocol::fnv1a(prompt.as_bytes()));
         PrefixFingerprint {
             system_prompt,
             tool_schema: shadow_protocol::fnv1a(schema_bytes),
-            model: self.provider.model().to_owned(),
-            latches: self.context_manager.latches_hash(),
-            conversation: self.conversation_node,
+            model: self.deps.provider().model().to_owned(),
+            latches: self.prefix.manager().latches_hash(),
+            conversation: self.compaction.conversation_node(),
         }
     }
 }

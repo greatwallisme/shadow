@@ -14,6 +14,15 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   展开门五件状态收在一个私有 `hook_plane`，捕获/重放只在平面内配对）、
   `compaction.rs`（回合压缩驱动 + breaker，027/102）、`turn.rs`（回合状态机 + wire 请求构建，002/091/095）、
   `CancelFlag` 组件（mod.rs，048/153 cancel/epoch 私有化）
+- `agent/planes/` — `AgentLoop` 的六簇状态平面（B14，opt-core-agent §3）：`Deps`（provider/registry/
+  orchestrator/context/clock）、`PrefixState`（message store + 前缀 manager + 工具表 memo + 环境/日期
+  两个 session-frozen memo；收集只经一次性闭包，重采集只有 contract 230 `/cd` 一个入口，整库替换只有
+  `replace_store` 一处）、`BudgetState`（turn/compact 计数器 + 请求 memo + 缓存诊断 + 两个实时快照）、
+  `TurnPolicy`（回合时限 + 恢复臂与三个一次性门 + 重试阶梯 + stop hook 压制闩）、`Reminders`（dream
+  通知队列 + lazy 指令 tracker + 提醒开关 + 注入上限门组）、`CompactionState`（压缩输入 + head 边界与
+  计价锚 + 对话节点 + collapse 面 + breaker 与 live 旗标）。`AgentLoop` 因此只剩 10 个字段：
+  每簇一个平面、事件/`hook_plane` 两个既有平面，加 `cancel` 与 `last_assistant_at`；
+  平面字段全私有，只能经方法触达（`test_agent_loop_holds_one_field_per_plane` 钉住）
 - `context/` — **前缀稳定纪律** + 预算（005）：latch（system prompt / tools / model / flag 集合）进入稳定前缀后禁止变异
 - `toolkit/` + `builtin/` — 工具注册表 + 四层编排（006）与工具实现（含 image 输入）；
   glob 遍历与 grep 同语义（218：ignore walker + globset，gitignore/hidden 剪枝、

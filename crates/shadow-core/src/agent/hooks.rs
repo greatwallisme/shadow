@@ -715,7 +715,7 @@ impl AgentLoop {
             cwd,
             session_id: self.session_id_snapshot(),
             effort: self.latched("effort"),
-            session_env_dir: self.context.session_env_dir_snapshot(),
+            session_env_dir: self.deps.context().session_env_dir_snapshot(),
             ..shadow_hooks::HookContext::default()
         }
     }
@@ -751,7 +751,7 @@ impl AgentLoop {
         // overflow re-injects tokens into an already-full context — the
         // error → hook → retry → error death spiral claude-code guards at
         // query.ts:1143-1147.
-        if self.suppress_stop_hooks.is_spent()
+        if self.policy.stop_hooks_suppressed()
             && matches!(
                 face,
                 HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
@@ -820,7 +820,7 @@ impl AgentLoop {
         };
         let context = shadow_hooks::HookContext {
             payload,
-            ..self.hook_identity_context(self.context.cwd().get())
+            ..self.hook_identity_context(self.deps.context().cwd().get())
         };
         if face.is_decision() {
             // Inline awaited arm: the deny verdict gates the tool call, so
@@ -1065,7 +1065,7 @@ impl AgentLoop {
             // mid-turn persistence source and must carry every seq).
             let event = Event {
                 seq: super::next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id: turn_id.to_owned(),
                 kind,
                 origin: None,
@@ -1093,7 +1093,7 @@ impl AgentLoop {
         // The 198 suppression covers the whole stop family on the direct
         // path too: a context-overflow recovery must not re-inject anything,
         // continuation included.
-        if self.suppress_stop_hooks.is_spent()
+        if self.policy.stop_hooks_suppressed()
             && matches!(
                 face,
                 HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
@@ -1226,7 +1226,7 @@ impl AgentLoop {
                 events,
                 Event {
                     seq: super::next_seq(events),
-                    ts: self.clock.now(),
+                    ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind,
                     origin: None,

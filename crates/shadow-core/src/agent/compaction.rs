@@ -87,7 +87,7 @@ pub fn detect_shared_state_touch<T: PartialEq + std::fmt::Debug>(
 /// Returns the assembly-site description when the two loops share one
 /// compactor instance.
 pub fn audit_compactor_independence(parent: &AgentLoop, child: &AgentLoop) -> Result<(), String> {
-    let shared = match (parent.compactor.as_ref(), child.compactor.as_ref()) {
+    let shared = match (parent.compaction.compactor(), child.compaction.compactor()) {
         (Some(parent_compactor), Some(child_compactor)) => {
             std::sync::Arc::ptr_eq(parent_compactor, child_compactor)
         }
@@ -347,8 +347,8 @@ impl AgentLoop {
     /// session window (shadow-147 single-source observability).
     #[must_use]
     pub fn compaction_window(&self) -> Option<u64> {
-        self.compactor
-            .as_ref()
+        self.compaction
+            .compactor()
             .map(|compactor| compactor.context_window())
     }
 
@@ -364,9 +364,9 @@ impl AgentLoop {
         file_state: crate::compaction::FileState,
         session_summary_path: Option<std::path::PathBuf>,
     ) -> Self {
-        self.compactor = Some(compactor);
-        self.file_state = file_state;
-        self.session_summary_path = session_summary_path;
+        self.compaction.set_compactor(Some(compactor));
+        self.compaction
+            .set_round_inputs(file_state, session_summary_path);
         self
     }
 
@@ -380,8 +380,8 @@ impl AgentLoop {
         file_state: crate::compaction::FileState,
         session_summary_path: Option<std::path::PathBuf>,
     ) {
-        self.file_state = file_state;
-        self.session_summary_path = session_summary_path;
+        self.compaction
+            .set_round_inputs(file_state, session_summary_path);
     }
 
     /// Unified `/compact` + `/clear` wiring point (contract 062): marks the
@@ -394,7 +394,7 @@ impl AgentLoop {
     /// set must not remember them either.
     pub fn end_session_compact(&mut self, clear_latches: bool) {
         if clear_latches {
-            self.context_manager.reset_latches();
+            self.prefix.manager().reset_latches();
         }
         self.clear_lazy_injected();
         self.mark_post_compact();
@@ -440,7 +440,7 @@ impl AgentLoop {
                 return Err(LoopError::Cancelled);
             }
             outcome = compactor.compact(
-                self.messages.get(),
+                self.prefix.conversation(),
                 file_state,
                 session_summary_path,
                 instructions,
@@ -472,13 +472,13 @@ impl AgentLoop {
         // precedence — the pre_compact face and this event share the one
         // id; a fresh allocation otherwise.
         let turn_id = self
-            .pending_compaction_turn
-            .take()
+            .compaction
+            .take_pending_compaction_turn()
             .unwrap_or_else(|| self.compaction_turn_id());
         let events = crate::compaction::compaction_events(
             next_seq(&[]),
             &turn_id,
-            self.clock.now(),
+            self.deps.now(),
             &outcome,
             crate::compaction::CompactionReason::Manual,
         );
@@ -564,10 +564,10 @@ impl AgentLoop {
     /// manual entry fires the same face on the same id.
     pub async fn announce_manual_compaction(&mut self, events: &mut Vec<Event>) {
         let pre_turn = self.compaction_turn_id();
-        self.pending_compaction_turn = Some(pre_turn.clone());
+        self.compaction.announce_compaction_turn(pre_turn.clone());
         let context = shadow_hooks::HookContext {
             payload: shadow_hooks::EventPayload::Text("manual".to_owned()),
-            ..self.hook_identity_context(self.context.cwd().get())
+            ..self.hook_identity_context(self.deps.context().cwd().get())
         };
         self.fire_face_awaited(
             super::hooks::HookFace::PreCompact,
@@ -667,7 +667,7 @@ impl AgentLoop {
         let turn_id = self.compaction_turn_id();
         Ok(vec![Event {
             seq: next_seq(&[]),
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id,
             kind: EventKind::Compaction {
                 reason: crate::compaction::CompactionReason::Manual
@@ -714,17 +714,21 @@ impl AgentLoop {
     /// the caller emits the open-breaker notice instead, which is an
     /// observability act, not a compaction one.
     pub(super) async fn decide_compaction_trigger(&mut self) -> Option<CompactionPlan> {
-        self.compactor.as_ref()?;
+        self.compaction.compactor()?;
         // Micro housekeeping first, per the contract's arm order. The probe is
         // `micro_compact` itself — it both decides (the idle window) and does
         // the work (drains stale spans), returning `None` for an identity round.
         // It is called EXACTLY once per turn: running it again in the executor
         // would drain the same spans twice.
         let micro_fired = {
-            let compactor = self.compactor.clone()?;
-            let sent = &self.messages.get()[..self.messages.sent_count()];
+            let compactor = self.compaction.compactor_cloned()?;
+            let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()];
             compactor
-                .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
+                .micro_compact(
+                    sent,
+                    self.last_assistant_at,
+                    self.compaction.rebuild_head_len(),
+                )
                 .await
         };
         // An identity round (nothing cullable) and a Busy skip both fall through
@@ -732,18 +736,21 @@ impl AgentLoop {
         // nor barred the next stage.
         if let Ok(Some(outcome)) = micro_fired {
             return Some(
-                CompactionPlan::time(self.session_summary_path.clone()).with_outcome(outcome),
+                CompactionPlan::time(self.compaction.session_summary_path_cloned())
+                    .with_outcome(outcome),
             );
         }
         // Then the auto threshold. The judgement reads the SAME projected usage
         // total the ctx snapshot publishes (contract 181 + 200 revision): any
         // other metering would resurrect the old dual-track drift through the
         // trigger side. Only the sent prefix is compacted.
-        let compactor = self.compactor.clone()?;
+        let compactor = self.compaction.compactor_cloned()?;
         if !compactor.should_compact(self.projected_used_tokens()) {
             return None;
         }
-        Some(CompactionPlan::threshold(self.session_summary_path.clone()))
+        Some(CompactionPlan::threshold(
+            self.compaction.session_summary_path_cloned(),
+        ))
     }
 
     /// The EXECUTE layer (contracts 027 revision / 104 / 111 / 198): produces
@@ -766,7 +773,7 @@ impl AgentLoop {
         if let Some(outcome) = plan.outcome.clone() {
             return Ok(outcome);
         }
-        let Some(compactor) = self.compactor.clone() else {
+        let Some(compactor) = self.compaction.compactor_cloned() else {
             // No driver wired: nothing can run. `Busy` is the honest class (a
             // skip, never a breaker-advancing failure), and it is what the
             // recovery arm already maps a missing driver onto.
@@ -777,18 +784,22 @@ impl AgentLoop {
                 // Unreachable in practice: the decider always attaches the
                 // outcome a `Time` plan describes. Defensive because a future
                 // caller could build the plan directly.
-                let sent = &self.messages.get()[..self.messages.sent_count()];
+                let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()];
                 compactor
-                    .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
+                    .micro_compact(
+                        sent,
+                        self.last_assistant_at,
+                        self.compaction.rebuild_head_len(),
+                    )
                     .await?
                     .ok_or(crate::compaction::CompactionError::Busy)?
             }
             CompactionTrigger::Threshold => {
-                let sent = &self.messages.get()[..self.messages.sent_count()];
+                let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()];
                 compactor
                     .compact(
                         sent,
-                        &self.file_state,
+                        self.compaction.file_state(),
                         plan.session_summary_path.as_deref(),
                         None,
                     )
@@ -797,8 +808,8 @@ impl AgentLoop {
             CompactionTrigger::Manual | CompactionTrigger::OverflowRecovery => {
                 compactor
                     .compact(
-                        self.messages.get(),
-                        &self.file_state,
+                        self.prefix.conversation(),
+                        self.compaction.file_state(),
                         plan.session_summary_path.as_deref(),
                         plan.instructions.as_deref(),
                     )
@@ -854,7 +865,7 @@ impl AgentLoop {
             for event in crate::compaction::compaction_events(
                 next_seq(events),
                 &self.compaction_turn_id(),
-                self.clock.now(),
+                self.deps.now(),
                 &outcome,
                 crate::compaction::CompactionReason::Time,
             ) {
@@ -876,7 +887,9 @@ impl AgentLoop {
         // without it a sustained provider outage turns every turn into one
         // wasted summary request). A manual `/compact` never consults the
         // breaker; any successful auto round resets the count.
-        if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+        if self.compaction.auto_compact_failures()
+            >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
+        {
             self.notice_breaker_open(events).await;
             return;
         }
@@ -887,13 +900,13 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text("auto threshold".to_owned()),
-                ..self.hook_identity_context(self.context.cwd().get())
+                ..self.hook_identity_context(self.deps.context().cwd().get())
             };
             let turn = self.compaction_turn_id();
             // Contract 229 review fix: the SAME id rides the round's
             // Compaction events below (pending slot — the round here builds
             // its events inline, so the local carries it).
-            self.pending_compaction_turn = Some(turn.clone());
+            self.compaction.announce_compaction_turn(turn.clone());
             self.fire_face_awaited(super::hooks::HookFace::PreCompact, context, events, &turn)
                 .await;
         }
@@ -903,11 +916,9 @@ impl AgentLoop {
         // of the bare `run` one. Cleared on EVERY arm below (the match never
         // diverges): success, breaker-advancing failures and the Busy skip
         // alike — a stuck flag would freeze the word after the round.
-        self.compaction_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.compaction.set_active(true);
         let round = self.race_plan_with_cancel(&plan).await;
-        self.compaction_active
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.compaction.set_active(false);
         let Some(round) = round else {
             return;
         };
@@ -922,13 +933,13 @@ impl AgentLoop {
                 // Contract 229 review fix: consume the announced id — the
                 // pre_compact face and the Compaction events share it.
                 let turn_id = self
-                    .pending_compaction_turn
-                    .take()
+                    .compaction
+                    .take_pending_compaction_turn()
                     .unwrap_or_else(|| self.compaction_turn_id());
                 for event in crate::compaction::compaction_events(
                     next_seq(events),
                     &turn_id,
-                    self.clock.now(),
+                    self.deps.now(),
                     &outcome,
                     crate::compaction::CompactionReason::Threshold,
                 ) {
@@ -951,7 +962,7 @@ impl AgentLoop {
             // best-effort skip and must not advance the breaker (contract
             // 027 revision 2026-09-02).
             Err(err @ crate::compaction::CompactionError::BaseOverBudget { actual }) => {
-                self.auto_compact_failures += 1;
+                self.compaction.note_auto_compact_failure();
                 tracing::warn!(
                     actual,
                     cap = crate::compaction::COMPACT_BASE_MAX_TOKENS,
@@ -961,7 +972,7 @@ impl AgentLoop {
             }
             Err(crate::compaction::CompactionError::Busy) => {}
             Err(err @ crate::compaction::CompactionError::SummaryFailed(_)) => {
-                self.auto_compact_failures += 1;
+                self.compaction.note_auto_compact_failure();
                 self.emit_compaction_failed(events, &err).await;
             }
         }
@@ -989,9 +1000,8 @@ impl AgentLoop {
             round = self.execute_compaction_plan(plan) => Some(round),
         };
         if raced.is_none() {
-            self.compaction_active
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.pending_compaction_turn = None;
+            self.compaction.set_active(false);
+            self.compaction.clear_pending_compaction_turn();
         }
         raced
     }
@@ -1002,7 +1012,7 @@ impl AgentLoop {
     /// normally — the pinned 027 scenario ("不发起 provider 调用直接跳过并
     /// 回合正常继续") is unchanged.
     async fn notice_breaker_open(&mut self, events: &mut Vec<Event>) {
-        if !self.auto_compact_breaker_notice.take() {
+        if !self.compaction.take_breaker_notice() {
             return;
         }
         let turn_id = self.compaction_turn_id();
@@ -1010,7 +1020,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id,
                 kind: EventKind::Error {
                     kind: "compaction_breaker_open".to_owned(),
@@ -1040,7 +1050,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id,
                 kind: EventKind::Error {
                     kind: "compaction_failed".to_owned(),
@@ -1079,7 +1089,8 @@ impl AgentLoop {
     /// output caps at [`COLLAPSE_SUMMARY_CAP_TOKENS`]. Failures advance the
     /// LOCAL breaker only (never the 027 global one); one success clears it.
     pub(super) async fn collapse_stage_at_boundary(&mut self) {
-        if !self.collapse_enabled || self.collapse_summary_failures >= COLLAPSE_STAGE_FAILURE_LIMIT
+        if !self.compaction.collapse_enabled()
+            || self.compaction.collapse_summary_failures() >= COLLAPSE_STAGE_FAILURE_LIMIT
         {
             return;
         }
@@ -1089,7 +1100,7 @@ impl AgentLoop {
         // be the R8-confirmed efficiency class (contract 115), the same
         // discipline the trigger path already pins.
         let (start, end, span_tokens) = {
-            let messages = self.messages.get();
+            let messages = self.prefix.conversation();
             // 2026-09-25 review revision AG-4: a candidate overlapping an
             // already-staged span is skipped — the store holds ONE span per
             // range, so a repeated boundary neither re-pays the summary
@@ -1098,7 +1109,7 @@ impl AgentLoop {
             // auto-compact trigger point). Candidates are ascending and
             // mutually disjoint, so the first non-overlapping survivor is
             // the fresh-oldest eligible span.
-            let staged = self.collapse_store.spans();
+            let staged = self.compaction.collapse().spans();
             let Some((start, end)) =
                 crate::compaction::collapse::collapse_span_candidates(messages)
                     .into_iter()
@@ -1111,8 +1122,9 @@ impl AgentLoop {
             else {
                 return;
             };
-            let threshold = self.collapse_stage_tokens.unwrap_or_else(|| {
-                self.context_manager.budget().autocompact_threshold * COLLAPSE_STAGE_THRESHOLD_RATIO
+            let threshold = self.compaction.collapse_stage_tokens().unwrap_or_else(|| {
+                self.prefix.manager().budget().autocompact_threshold
+                    * COLLAPSE_STAGE_THRESHOLD_RATIO
                     / 100
             });
             let span_tokens = crate::compaction::estimate_tokens_messages(&messages[start..end]);
@@ -1122,9 +1134,10 @@ impl AgentLoop {
             (start, end, span_tokens)
         };
         let model = self
-            .collapse_model
-            .clone()
-            .unwrap_or_else(|| self.provider.model().to_owned());
+            .compaction
+            .collapse_settings()
+            .0
+            .map_or_else(|| self.deps.provider().model().to_owned(), str::to_owned);
         // The instruction LEADS the request: a span starts at the assistant
         // tool-call announcement, so a trailing instruction would make the
         // request assistant-first — a hard 400 on the Anthropic Messages API
@@ -1132,7 +1145,7 @@ impl AgentLoop {
         // instruction keeps a single request shape legal on every provider.
         let mut request_messages: Vec<ChatMessage> = Vec::with_capacity(end - start + 1);
         request_messages.push(ChatMessage::text("user", COLLAPSE_STAGE_PROMPT));
-        request_messages.extend_from_slice(&self.messages.get()[start..end]);
+        request_messages.extend_from_slice(&self.prefix.conversation()[start..end]);
         let request = ChatRequest {
             model,
             messages: request_messages,
@@ -1157,15 +1170,17 @@ impl AgentLoop {
                     let marker = crate::compaction::estimate_tokens(&format!(
                         "{COLLAPSE_MARKER}\n{summary}"
                     ));
-                    self.collapse_store.stage(CollapseSpan {
+                    self.compaction.collapse_mut().stage(CollapseSpan {
                         seq_range: (start, end),
                         summary,
                         savings: span_tokens.saturating_sub(marker),
                     });
-                    self.collapse_summary_failures = 0;
+                    self.compaction.clear_collapse_failures();
                     return;
                 }
-                None => self.collapse_summary_failures += 1,
+                None => {
+                    self.compaction.note_collapse_failure();
+                }
             }
         }
     }
@@ -1188,7 +1203,7 @@ impl AgentLoop {
             // Zero-config endpoint tolerance (2026-10-15): a staging
             // summary request self-heals past a param discovery silently —
             // no operator face, the adapted wire shape is the outcome.
-            streamed = super::stream_with_param_tolerance(&self.provider, &request, |_| {}) => {
+            streamed = super::stream_with_param_tolerance(self.deps.provider(), &request, |_| {}) => {
                 match streamed {
                     Ok(streaming) => streaming,
                     Err(_) => return None,
@@ -1226,12 +1241,12 @@ impl AgentLoop {
     /// Local — zero model calls and ZERO rollout events (the store is
     /// memory-only; the drain writes none either).
     pub(super) fn collapse_drain(&mut self) {
-        if !self.collapse_store.has_spans() {
+        if !self.compaction.collapse().has_spans() {
             return;
         }
-        let spans = self.collapse_store.spans().to_vec();
-        let old = self.messages.get();
-        let unsent = old.len() - self.messages.sent_count().min(old.len());
+        let spans = self.compaction.collapse().spans().to_vec();
+        let old = self.prefix.conversation();
+        let unsent = old.len() - self.prefix.messages().sent_count().min(old.len());
         let mut messages: Vec<ChatMessage> = Vec::with_capacity(old.len());
         let mut cursor = 0usize;
         for span in &spans {
@@ -1252,12 +1267,9 @@ impl AgentLoop {
         if cursor < old.len() {
             messages.extend_from_slice(&old[cursor..]);
         }
-        self.messages = crate::context::MessageStore::new();
-        for message in messages {
-            self.messages.push(message);
-        }
-        let new_sent = self.messages.get().len().saturating_sub(unsent);
-        self.messages.mark_prefix_sent(new_sent);
+        self.prefix.replace_store(messages);
+        let new_sent = self.prefix.conversation().len().saturating_sub(unsent);
+        self.prefix.messages_mut().mark_prefix_sent(new_sent);
         // 2026-09-26 review fix (AG-3 single-finalization completion): the
         // drain is a store replacement too — the recorded head boundary and
         // the priced anchor die with the replaced conversation. A surviving
@@ -1275,10 +1287,12 @@ impl AgentLoop {
     /// their marker cost, not their original cost — the projected view's
     /// estimate sits below the raw store's.
     pub(super) fn collapse_savings(&self) -> u64 {
-        if !self.collapse_enabled {
+        if !self.compaction.collapse_enabled() {
             return 0;
         }
-        crate::compaction::collapse::collapse_estimate_adjustment(self.collapse_store.spans())
+        crate::compaction::collapse::collapse_estimate_adjustment(
+            self.compaction.collapse().spans(),
+        )
     }
 
     /// Runs one step of the reactive overflow-recovery chain (contract 198)
@@ -1301,7 +1315,9 @@ impl AgentLoop {
         // Breaker gate: with the auto breaker open the recovery arm
         // finalizes without attempting anything (contract 198) — a
         // compaction behind an open breaker would defeat the breaker.
-        if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+        if self.compaction.auto_compact_failures()
+            >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
+        {
             self.emit_reactive_diagnostic(
                 events,
                 "reactive_breaker_open",
@@ -1317,8 +1333,8 @@ impl AgentLoop {
         if matches!(
             error,
             LoopError::Provider(ProviderError::PromptTooLong { .. })
-        ) && self.collapse_store.has_spans()
-            && self.collapse_drained_this_turn.take()
+        ) && self.compaction.collapse().has_spans()
+            && self.compaction.take_collapse_drain()
         {
             self.collapse_drain();
             return true;
@@ -1331,18 +1347,20 @@ impl AgentLoop {
             error,
             LoopError::Provider(ProviderError::RequestTooLarge { .. })
         ) && self.store_has_image_parts()
-            && self.recovery.media_stripped.take()
+            && self.policy.recovery().media_stripped.take()
         {
-            self.recovery.strip_images.spend();
+            self.policy.recovery().strip_images.spend();
             return true;
         }
         // Compaction arm: one full-session compaction per turn, shared by
         // the PTL entry and the media escalation. A spent budget means the
         // retry after a recovery STILL overflowed — that failure counts
         // into the breaker (contract 198: 恢复后重试仍溢出).
-        if !self.recovery.compacted.take() {
-            self.auto_compact_failures += 1;
-            if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+        if !self.policy.recovery().compacted.take() {
+            self.compaction.note_auto_compact_failure();
+            if self.compaction.auto_compact_failures()
+                >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
+            {
                 self.notice_breaker_open(events).await;
             }
             self.emit_reactive_diagnostic(
@@ -1357,7 +1375,8 @@ impl AgentLoop {
             RecoveryCompaction::Retried => true,
             RecoveryCompaction::Exhausted(counted) => {
                 if counted
-                    && self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
+                    && self.compaction.auto_compact_failures()
+                        >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
                 {
                     self.notice_breaker_open(events).await;
                 }
@@ -1375,7 +1394,7 @@ impl AgentLoop {
     /// reactive trace lives in this round's `compact-N` turn id and the
     /// `reactive_` diagnostics.
     async fn run_recovery_compaction(&mut self, events: &mut Vec<Event>) -> RecoveryCompaction {
-        let Some(compactor) = self.compactor.clone() else {
+        let Some(compactor) = self.compaction.compactor_cloned() else {
             // Nothing can fire: finalize without advancing the breaker (no
             // round ran). Only bare test loops reach this — the production
             // assembly always wires a driver.
@@ -1395,7 +1414,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 payload: shadow_hooks::EventPayload::Text("auto recovery".to_owned()),
-                ..self.hook_identity_context(self.context.cwd().get())
+                ..self.hook_identity_context(self.deps.context().cwd().get())
             };
             self.fire_face_awaited(
                 super::hooks::HookFace::PreCompact,
@@ -1424,9 +1443,9 @@ impl AgentLoop {
                     return RecoveryCompaction::Exhausted(false);
                 }
                 round = compactor.compact(
-                    self.messages.get(),
-                    &self.file_state,
-                    self.session_summary_path.as_deref(),
+                    self.prefix.conversation(),
+                    self.compaction.file_state(),
+                    self.compaction.session_summary_path(),
                     None,
                 ) => round,
             }
@@ -1437,7 +1456,9 @@ impl AgentLoop {
                 // other store-replacing faces. Its plan carries the overflow
                 // grade: whole-store input (already folded into the outcome) and
                 // file restore on (contract 198 + 179).
-                let plan = CompactionPlan::overflow_recovery(self.session_summary_path.clone());
+                let plan = CompactionPlan::overflow_recovery(
+                    self.compaction.session_summary_path_cloned(),
+                );
                 self.finalize_compaction_store(
                     &plan,
                     &outcome,
@@ -1447,7 +1468,7 @@ impl AgentLoop {
                 for event in crate::compaction::compaction_events(
                     next_seq(events),
                     &turn_id,
-                    self.clock.now(),
+                    self.deps.now(),
                     &outcome,
                     crate::compaction::CompactionReason::Manual,
                 ) {
@@ -1469,7 +1490,7 @@ impl AgentLoop {
                 RecoveryCompaction::Exhausted(false)
             }
             Err(err) => {
-                self.auto_compact_failures += 1;
+                self.compaction.note_auto_compact_failure();
                 self.emit_reactive_diagnostic(
                     events,
                     "reactive_compaction_failed",
@@ -1496,7 +1517,7 @@ impl AgentLoop {
             events,
             Event {
                 seq: next_seq(events),
-                ts: self.clock.now(),
+                ts: self.deps.now(),
                 turn_id,
                 kind: EventKind::Error {
                     kind: "compaction_failed".to_owned(),
@@ -1512,7 +1533,7 @@ impl AgentLoop {
     /// (contract 198): the media arm only spends its per-turn budget when
     /// there is something to strip.
     fn store_has_image_parts(&self) -> bool {
-        self.messages.get().iter().any(|message| {
+        self.prefix.conversation().iter().any(|message| {
             message.content_parts.as_ref().is_some_and(|parts| {
                 parts
                     .iter()
@@ -1527,7 +1548,7 @@ impl AgentLoop {
     /// provider phase of the turn freezes them with its own `mark_sent`.
     fn restore_unsent(&mut self, unsent: Vec<ChatMessage>) {
         for message in unsent {
-            self.messages.push(message);
+            self.prefix.messages_mut().push(message);
         }
         self.publish_ctx_snapshot();
     }
@@ -1562,16 +1583,11 @@ impl AgentLoop {
         head_len: Option<usize>,
         voids_read_observations: bool,
     ) {
-        self.collapse_store.clear();
-        self.usage_anchor = None;
-        self.anchor_savings_baseline = 0;
-        if let Some(len) = head_len {
-            self.messages.mark_sent();
-            self.rebuild_head_len = Some(len);
-        } else {
-            self.rebuild_head_len = None;
+        if head_len.is_some() {
+            self.prefix.messages_mut().mark_sent();
         }
-        self.request_cache = None;
+        self.compaction.forget_replaced_conversation(head_len);
+        self.budget.drop_request_cache();
         // Contract 225 (2026-09-30b): a conversation whose read results are
         // gone must not keep a freshness ledger that vouches for them —
         // clearing here is what makes the compaction faces (auto threshold,
@@ -1579,7 +1595,7 @@ impl AgentLoop {
         // honor the CC compact-clear shape. The micro-drain face passes
         // `false`: it drains staged spans in place and the read results
         // stay in the conversation.
-        if voids_read_observations && let Some(tracker) = self.context.read_state() {
+        if voids_read_observations && let Some(tracker) = self.deps.context().read_state() {
             tracker.clear();
         }
     }
@@ -1610,17 +1626,14 @@ impl AgentLoop {
         //    lives in the OLD store, and a fresh store carries none. Captured
         //    here so every preserving face gets it (contract 104).
         let unsent_tail = if plan.preserve_unsent {
-            self.messages.unsent().to_vec()
+            self.prefix.messages().unsent().to_vec()
         } else {
             Vec::new()
         };
         // 1) Rebuild the store from the outcome. A fresh store resets the
         //    revision, so the next phase builds from the compacted base
         //    (contract 066 / 068).
-        self.messages = crate::context::MessageStore::new();
-        for message in &outcome.messages {
-            self.messages.push(message.clone());
-        }
+        self.prefix.replace_store(outcome.messages.iter().cloned());
         // 2) Post-compact file restore (contract 179): rebuild rounds re-read
         //    the session's recent files into the tail so the model continues
         //    from real bodies, not the summary's retelling. Micro rounds skip —
@@ -1632,8 +1645,8 @@ impl AgentLoop {
         //    with.
         let mut restored = 0usize;
         if plan.restore_files && outcome.strategy != crate::compaction::CompactionStrategy::Micro {
-            let records = match restore {
-                RestoreFrom::Loop => &self.file_state,
+            let records: &crate::compaction::FileState = match restore {
+                RestoreFrom::Loop => self.compaction.file_state(),
                 RestoreFrom::Caller(file_state) => file_state,
             };
             let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
@@ -1642,7 +1655,7 @@ impl AgentLoop {
                 crate::compaction::restore::restore_messages(records, &reader);
             restored = restored_messages.len();
             for message in restored_messages {
-                self.messages.push(message);
+                self.prefix.messages_mut().push(message);
             }
         }
         // 3) Record the head boundary the outcome carries: the head SEGMENT of
@@ -1657,10 +1670,16 @@ impl AgentLoop {
         // 4) Merge the round's file state (contract 114) — see
         //    [`FileStateMerge`] for why the two shapes stay distinct.
         match merge {
-            FileStateMerge::Adopt(file_state) => self.file_state = file_state.clone(),
+            FileStateMerge::Adopt(file_state) => self.compaction.set_round_inputs(
+                file_state.clone(),
+                self.compaction.session_summary_path_cloned(),
+            ),
             FileStateMerge::OutcomeWhenRecorded => {
                 if !outcome.file_state.read.is_empty() || !outcome.file_state.modified.is_empty() {
-                    self.file_state = outcome.file_state.clone();
+                    self.compaction.set_round_inputs(
+                        outcome.file_state.clone(),
+                        self.compaction.session_summary_path_cloned(),
+                    );
                 }
             }
         }
@@ -1696,20 +1715,20 @@ impl AgentLoop {
                 // A successful auto round resets the breaker (contract 027
                 // revision 2026-09-02): the next failure streak restarts from
                 // zero, and a future re-trip re-notices.
-                self.auto_compact_failures = 0;
-                self.auto_compact_breaker_notice.arm();
-                self.last_assistant_at = Some(self.clock.now());
+                self.compaction.reset_auto_compact_failures();
+                self.compaction.rearm_breaker();
+                self.last_assistant_at = Some(self.deps.now());
                 self.end_session_compact(false);
             }
             CompactionTrigger::Time => {
                 // Reset the idle anchor: a now-small session must not be
                 // re-triggered by the OLD pre-compaction timestamp (contract
                 // 118).
-                self.last_assistant_at = Some(self.clock.now());
+                self.last_assistant_at = Some(self.deps.now());
                 self.end_session_compact(false);
             }
             CompactionTrigger::OverflowRecovery => {
-                self.last_assistant_at = Some(self.clock.now());
+                self.last_assistant_at = Some(self.deps.now());
                 self.end_session_compact(false);
             }
         }
@@ -1722,8 +1741,7 @@ impl AgentLoop {
     /// parse to 0 for the resume last-turn max, so a compaction never drags
     /// the resume counter (contract 075).
     fn compaction_turn_id(&mut self) -> String {
-        self.compact_counter += 1;
-        format!("compact-{}", self.compact_counter)
+        self.budget.advance_compact()
     }
 
     /// Marks the next recorded turn's usage as post-compaction (contract 051):
@@ -1732,6 +1750,8 @@ impl AgentLoop {
     pub fn mark_post_compact(&mut self) {
         let schema = self.schema_bytes();
         let prefix = self.prefix_fingerprint(&schema);
-        self.cache_diagnostics.mark_post_compact(&prefix);
+        self.budget
+            .cache_diagnostics_mut()
+            .mark_post_compact(&prefix);
     }
 }

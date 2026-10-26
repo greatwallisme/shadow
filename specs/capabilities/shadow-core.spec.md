@@ -9588,3 +9588,44 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   都是 OnceGate 值而非 bool，
   回合起始的重置只能经门组的一次 arm 完成（不得逐字段写），
   且 AgentLoop 上不得再有 `struct_excessive_bools` 豁免
+
+<!-- 来源: shadow-249-m2-agent-loop-planes -->
+### Rule: agent-loop-holds-one-field-per-plane — 循环状态按簇归平面
+
+场景: 每簇一个平面字段，字段表就是簇清单（守卫）
+  标签: critical
+  测试:
+    过滤: test_agent_loop_holds_one_field_per_plane
+    层级: 守卫
+  假设 shadow-core 的 AgentLoop 与 `agent/planes/` 各平面源码
+  当 扫描 AgentLoop 字段表与六个新平面的字段表
+  那么 AgentLoop 恰好持有十项：依赖注入（Deps）、对话与前缀（PrefixState）、
+  计量与预算（BudgetState）、回合策略（TurnPolicy）、提醒与注入（Reminders）、
+  压缩与上下文计量（CompactionState）、事件管道（EventPlane）、
+  hook 平面（HookPlane）、取消平面（CancelFlag）与上一条助手消息时刻
+  ——每簇一个字段，一个不多一个不少（能力全集不因归并而减少），
+  且六个新平面的字段零 pub 可见性——只能经方法触达
+
+场景: 冻结前缀的 memo 只能经一次性闭包写入
+  标签: critical
+  测试:
+    过滤: test_frozen_prefix_memos_collect_once
+    层级: 守卫
+  假设 PrefixState 的环境快照与本地日期两个 session-frozen memo
+  当 扫描平面实现与 `set_working_dir` 这一个例外面
+  那么收集只在首次读取时执行一次（`get_or_insert_with` 形态），
+  重采集只有 `recollect_environment` 一个入口且被 contract 230 的
+  `/cd` 面调用——任何其他面都不得直接写环境 memo，
+  否则会话中途的磁盘变化会翻转会话稳定字段、打断冻结前缀
+
+场景: 整库替换只有一个入口（守卫）
+  标签: critical
+  测试:
+    过滤: test_compaction_state_writes_single_sited
+    层级: 守卫
+  假设 压缩、恢复、`/clear` 与角色交替修复四条替换路径
+  当 扫描 agent 生产段文本
+  那么 `self.messages = ` 这类裸赋值零出现，
+  store 替换一律经 `PrefixState::replace_store`，
+  压缩面内的替换点恰好两处（finalizer 与就地 collapse 排空），
+  且两处的派生面清理都走单一的替换收尾

@@ -448,7 +448,8 @@ async fn test_usage_anchor_covers_assistant_reply() {
     // beyond the covered face is empty, so the total is exactly the
     // anchor — zero double-counted completion.
     let (used, _) = loop_.ctx_snapshot().get();
-    let (hit, miss, completion, covered_len) = loop_.usage_anchor.expect("the anchor is set");
+    let (hit, miss, completion, covered_len) =
+        loop_.compaction.usage_anchor().expect("the anchor is set");
     assert_eq!(
         covered_len, 2,
         "the boundary moved past user prompt + assistant reply"
@@ -463,7 +464,7 @@ async fn test_usage_anchor_covers_assistant_reply() {
     // report simply re-anchors from the request face.
     loop_.inject("prompt two").expect("injects");
     loop_.run_turn().await.expect("second turn runs");
-    let (_, _, _, covered_after) = loop_.usage_anchor.expect("anchor survives");
+    let (_, _, _, covered_after) = loop_.compaction.usage_anchor().expect("anchor survives");
     assert!(
         covered_after >= covered_len,
         "the boundary only moves forward: {covered_after}"
@@ -507,13 +508,13 @@ async fn test_auto_compact_trigger_uses_anchored_total() {
         anchored, published,
         "trigger and snapshot read the same anchored total: {anchored}"
     );
-    let full_estimate = crate::compaction::estimate_tokens_messages(loop_.messages.get());
+    let full_estimate = crate::compaction::estimate_tokens_messages(loop_.prefix.conversation());
     assert_ne!(
         anchored, full_estimate,
         "the two meterings genuinely differ here — equality would make the single-source pin vacuous: {anchored} vs {full_estimate}"
     );
     // The threshold judgement itself is the shared budget rule.
-    let budget = loop_.context_manager.budget();
+    let budget = loop_.prefix.manager().budget();
     assert_eq!(
         budget.over_threshold(anchored),
         anchored >= budget.autocompact_threshold,
@@ -540,21 +541,28 @@ async fn test_alternation_repair_drops_usage_anchor() {
     );
     loop_.inject("first").expect("injects");
     loop_.run_turn().await.expect("first turn runs");
-    assert!(loop_.usage_anchor.is_some(), "the anchor is set");
+    assert!(
+        loop_.compaction.usage_anchor().is_some(),
+        "the anchor is set"
+    );
     // Force a genuine `[user, user]` adjacency (the repair's trigger):
     // rebuild the store in the broken shape the timeout prune leaves
     // behind, keeping the anchor live.
-    loop_.messages = crate::context::MessageStore::new();
     loop_
-        .messages
+        .prefix
+        .replace_store(std::iter::empty::<ChatMessage>());
+    loop_
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", "question one"));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", "question two"));
-    loop_.messages.mark_prefix_sent(2);
+    loop_.prefix.messages_test_mut().mark_prefix_sent(2);
     loop_.ensure_role_alternation();
     assert!(
-        loop_.usage_anchor.is_none(),
+        loop_.compaction.usage_anchor().is_none(),
         "the repair drops the stale anchor"
     );
 }
@@ -570,7 +578,9 @@ async fn test_alternation_head_shift_counts_only_fillers_below_head() {
     // the recorded boundary.
     let (cwd, _guard) = temp_cwd();
     let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]);
-    loop_.messages = crate::context::MessageStore::new();
+    loop_
+        .prefix
+        .replace_store(std::iter::empty::<ChatMessage>());
     for text in ["u1", "a1", "u2", "u3", "u4", "u5"] {
         let role = if text.starts_with('u') {
             "user"
@@ -578,23 +588,24 @@ async fn test_alternation_head_shift_counts_only_fillers_below_head() {
             "assistant"
         };
         loop_
-            .messages
+            .prefix
+            .messages_test_mut()
             .push(shadow_provider::ChatMessage::text(role, text));
     }
-    loop_.messages.mark_prefix_sent(6);
-    loop_.rebuild_head_len = Some(3); // head block = [u1 a1 u2]
+    loop_.prefix.messages_test_mut().mark_prefix_sent(6);
+    loop_.compaction.set_rebuild_head_len_test(Some(3)); // head block = [u1 a1 u2]
     loop_.ensure_role_alternation();
     // Fillers: after u2 (original index 2 < head 3 → counts), after u3
     // and u4 (indexes 3, 4 ≥ head → must NOT count). The old whole-store
     // arithmetic shifted by 3; the correct shift is exactly 1.
     assert_eq!(
-        loop_.rebuild_head_len,
+        loop_.compaction.rebuild_head_len(),
         Some(4),
         "head shifts ONLY by the below-boundary filler: {:?}",
-        loop_.rebuild_head_len
+        loop_.compaction.rebuild_head_len()
     );
-    let head = loop_.rebuild_head_len.expect("head recorded");
-    let roles: Vec<&str> = loop_.messages.get()[..head]
+    let head = loop_.compaction.rebuild_head_len().expect("head recorded");
+    let roles: Vec<&str> = loop_.prefix.conversation()[..head]
         .iter()
         .map(|m| m.role.as_str())
         .collect();
@@ -623,20 +634,23 @@ async fn test_micro_round_records_head_segment_not_full_output() {
         crate::compaction::FileState::default(),
         None,
     );
-    loop_.messages = crate::context::MessageStore::new();
+    loop_
+        .prefix
+        .replace_store(std::iter::empty::<ChatMessage>());
     for text in ["h1", "h2", "h3", "m1", "m2", "t1", "t2"] {
         loop_
-            .messages
+            .prefix
+            .messages_test_mut()
             .push(shadow_provider::ChatMessage::text("user", text));
     }
-    loop_.messages.mark_prefix_sent(7);
-    loop_.rebuild_head_len = Some(3);
+    loop_.prefix.messages_test_mut().mark_prefix_sent(7);
+    loop_.compaction.set_rebuild_head_len_test(Some(3));
     loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
     let mut events = Vec::new();
     loop_.compact_for_turn(&mut events).await;
     let contents: Vec<String> = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .filter_map(|m| m.content.clone())
         .collect();
@@ -646,10 +660,10 @@ async fn test_micro_round_records_head_segment_not_full_output() {
         "micro round kept the head block + the tail window: {contents:?}"
     );
     assert_eq!(
-        loop_.rebuild_head_len,
+        loop_.compaction.rebuild_head_len(),
         Some(3),
         "the recorded boundary is the head SEGMENT, not the whole output: {:?}",
-        loop_.rebuild_head_len
+        loop_.compaction.rebuild_head_len()
     );
 }
 
@@ -671,17 +685,20 @@ fn exchange_calls(ids: &[&str]) -> Vec<shadow_provider::ToolCall> {
 /// per call.
 fn append_exchange(loop_: &mut AgentLoop, prompt: &str, ids: &[&str]) {
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", prompt));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::assistant_tool_calls(
             None,
             exchange_calls(ids),
         ));
     for id in ids {
         loop_
-            .messages
+            .prefix
+            .messages_test_mut()
             .push(shadow_provider::ChatMessage::tool_result(*id, "body"));
     }
 }
@@ -690,17 +707,19 @@ fn append_exchange(loop_: &mut AgentLoop, prompt: &str, ids: &[&str]) {
 /// the drain shape that arms the alternation repair.
 fn append_notice_cluster(loop_: &mut AgentLoop, first: &str, second: &str) {
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", first));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", second));
 }
 
 /// Asserts every announcer's full call-id set is answered by the tool
 /// messages immediately following it.
 fn assert_every_announcer_answered(loop_: &AgentLoop) {
-    let messages = loop_.messages.get();
+    let messages = loop_.prefix.conversation();
     let mut index = 0usize;
     while index < messages.len() {
         let Some(calls) = messages[index]
@@ -754,18 +773,20 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
     );
     // Seeded resume state: the head block protects a complete 4-call run.
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::assistant_tool_calls(
             None,
             exchange_calls(&["call-a", "call-b", "call-c", "call-d"]),
         ));
     for id in ["call-a", "call-b", "call-c", "call-d"] {
         loop_
-            .messages
+            .prefix
+            .messages_test_mut()
             .push(shadow_provider::ChatMessage::tool_result(id, "body"));
     }
-    loop_.messages.mark_prefix_sent(5);
-    loop_.rebuild_head_len = Some(5);
+    loop_.prefix.messages_test_mut().mark_prefix_sent(5);
+    loop_.compaction.set_rebuild_head_len_test(Some(5));
 
     let mut events = Vec::new();
     for turn in 0..2 {
@@ -784,12 +805,13 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
             &format!("[injected] notice {}a", turn + 1),
             &format!("[injected] notice {}b", turn + 1),
         );
-        loop_.messages.mark_prefix_sent(loop_.messages.get().len());
+        let sent = loop_.prefix.conversation().len();
+        loop_.prefix.messages_test_mut().mark_prefix_sent(sent);
         loop_.ensure_role_alternation();
-        let before = loop_.messages.get().len();
+        let before = loop_.prefix.conversation().len();
         loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
         loop_.compact_for_turn(&mut events).await;
-        let after = loop_.messages.get().len();
+        let after = loop_.prefix.conversation().len();
         assert!(
             after < before,
             "round {} culled the stale middle: {before} -> {after}",
@@ -799,9 +821,12 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
     // The head boundary keeps its segment semantics across the whole
     // chain: it still names the preserved head block, never the whole
     // store, and never a position inside an appended tool run.
-    let head = loop_.rebuild_head_len.expect("head recorded after round 2");
+    let head = loop_
+        .compaction
+        .rebuild_head_len()
+        .expect("head recorded after round 2");
     assert!(
-        head < loop_.messages.get().len(),
+        head < loop_.prefix.conversation().len(),
         "the boundary protects a prefix, not the whole store: {head}"
     );
     assert_every_announcer_answered(&loop_);
@@ -1174,7 +1199,7 @@ async fn test_spilled_result_registers_file_state() {
     // The spill path registered in the live file state (the C-5 fix):
     // the spill FILE (call-id derived), not the source document, is
     // what the post-compact restore re-reads.
-    let state = &loop_.file_state;
+    let state = loop_.compaction.file_state();
     assert!(
         state.read.iter().any(|path| path.contains("call-1")),
         "the spill path joined file_state.read: {state:?}"
@@ -1828,8 +1853,8 @@ async fn test_core_tool_loop_attaches_reasoning_on_tool_rounds() {
     loop_.inject("read it").expect("injects");
     loop_.run_turn().await.expect("turn succeeds");
     let assistant = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .find(|m| m.tool_calls.is_some())
         .expect("assistant tool-call message exists");
@@ -1861,8 +1886,8 @@ async fn test_core_plain_round_omits_reasoning() {
     loop_.inject("just answer").expect("injects");
     loop_.run_turn().await.expect("turn succeeds");
     let assistant = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .find(|m| m.role == "assistant")
         .expect("assistant message exists");
@@ -1901,8 +1926,8 @@ async fn test_core_never_attaches_when_capability_denies() {
     loop_.inject("read it").expect("injects");
     loop_.run_turn().await.expect("turn succeeds");
     let assistant = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .find(|m| m.tool_calls.is_some())
         .expect("assistant tool-call message exists");
@@ -2499,7 +2524,9 @@ fn test_clear_session_resets_conversation_state() {
     // A usage anchor left by the last provider report (178 revision
     // 2026-09-23): the ctx republish must not stay pinned at the
     // pre-clear anchored total once the conversation is gone.
-    loop_.usage_anchor = Some((4_000, 1_000, 200, 3));
+    loop_
+        .compaction
+        .set_usage_anchor_test((4_000, 1_000, 200, 3));
     assert!(!loop_.messages().is_empty());
     let (used, _window) = loop_.ctx_snapshot().get();
     assert!(used > 0, "pre-clear context is non-empty");
@@ -2533,7 +2560,9 @@ fn test_restore_messages_replaces_conversation_and_drops_anchor() {
     loop_.restore_messages(old);
     // A usage anchor left by the previous session's last provider report:
     // its covered prefix is not part of the loaded conversation.
-    loop_.usage_anchor = Some((4_000, 1_000, 200, 6));
+    loop_
+        .compaction
+        .set_usage_anchor_test((4_000, 1_000, 200, 6));
     let fresh: Vec<shadow_provider::ChatMessage> = (0..3)
         .map(|i| shadow_provider::ChatMessage::text("user", format!("new {i}")))
         .collect();
@@ -2544,7 +2573,7 @@ fn test_restore_messages_replaces_conversation_and_drops_anchor() {
         "the loaded history replaces the previous conversation, not appends"
     );
     assert!(
-        loop_.usage_anchor.is_none(),
+        loop_.compaction.usage_anchor().is_none(),
         "the anchor priced the replaced conversation and drops with it"
     );
     let (used, _window) = loop_.ctx_snapshot().get();
@@ -2798,13 +2827,13 @@ async fn test_clear_latches_resets_fingerprint() {
     // `end_session_compact(true)` resets the latches, returning the
     // fingerprint's `latches` section to the empty-set hash (contract 062).
     let (mut loop_, _guard) = usage_loop(&[(0, 2_000)]);
-    let empty = loop_.context_manager().latches_hash();
+    let empty = loop_.prefix.manager().latches_hash();
     loop_.set_latch("effort", "high").expect("latch set");
-    assert_ne!(loop_.context_manager().latches_hash(), empty);
+    assert_ne!(loop_.prefix.manager().latches_hash(), empty);
 
     loop_.end_session_compact(true);
     assert_eq!(
-        loop_.context_manager().latches_hash(),
+        loop_.prefix.manager().latches_hash(),
         empty,
         "clearing latches returns the hash to the empty-set value"
     );
@@ -2899,12 +2928,16 @@ async fn test_conversation_fingerprint_stable_under_append() {
     // at every turn entry; the sent store itself is append-immutable).
     let (mut rebuilt, _guard2) = usage_loop(&[(0, 2_000)]);
     rebuilt
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::text("user", "historical q"));
-    rebuilt.messages.push(shadow_provider::ChatMessage::text(
-        "assistant",
-        "a different historical answer",
-    ));
+    rebuilt
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "assistant",
+            "a different historical answer",
+        ));
     rebuilt.inject("next").expect("injects");
     let rebuilt_turn = rebuilt.run_turn().await.expect("rebuilt turn");
     let rebuilt_nodes = fingerprint_of(&rebuilt_turn);
@@ -3229,13 +3262,13 @@ async fn test_effort_reflip_changes_fingerprint() {
     // flip keep changing the hash — first-write-wins would freeze the
     // first tier and blind every later one.
     let (loop_, _guard) = usage_loop(&[]);
-    let empty = loop_.context_manager().latches_hash();
+    let empty = loop_.prefix.manager().latches_hash();
     loop_.set_effort(shadow_provider::EffortLevel::Low);
-    let low = loop_.context_manager().latches_hash();
+    let low = loop_.prefix.manager().latches_hash();
     loop_.set_effort(shadow_provider::EffortLevel::High);
-    let high = loop_.context_manager().latches_hash();
+    let high = loop_.prefix.manager().latches_hash();
     loop_.set_effort(shadow_provider::EffortLevel::Max);
-    let max = loop_.context_manager().latches_hash();
+    let max = loop_.prefix.manager().latches_hash();
     assert_ne!(empty, low, "the first tier leaves the empty-set hash");
     assert_ne!(low, high, "the second flip re-hashes");
     assert_ne!(high, max, "the third flip re-hashes again");
@@ -3252,13 +3285,13 @@ async fn test_clear_resets_effort_latch() {
     // 190): the table empties and the fingerprint returns to the
     // empty-set hash.
     let (mut loop_, _guard) = usage_loop(&[]);
-    let empty = loop_.context_manager().latches_hash();
+    let empty = loop_.prefix.manager().latches_hash();
     loop_.set_effort(shadow_provider::EffortLevel::High);
-    assert_ne!(loop_.context_manager().latches_hash(), empty);
+    assert_ne!(loop_.prefix.manager().latches_hash(), empty);
 
     loop_.clear_session();
     assert_eq!(
-        loop_.context_manager().latches_hash(),
+        loop_.prefix.manager().latches_hash(),
         empty,
         "clearing returns the hash to the empty-set value"
     );
@@ -3282,7 +3315,7 @@ async fn test_toolset_change_rebuilds_system_prompt_via_loop() {
 
     assert_ne!(before, after, "rebuild changes the system-prompt hash");
     assert_eq!(
-        loop_.context_manager().system_prompt().as_deref(),
+        loop_.prefix.manager().system_prompt().as_deref(),
         Some("tools: read, edit"),
         "the rebuilt prompt is served on the next request"
     );
@@ -3294,12 +3327,12 @@ async fn test_system_prompt_stable_when_toolset_unchanged() {
     // (contract 062): the rebuild path does not break freeze semantics.
     let (mut loop_, _guard) = usage_loop(&[(0, 2_000), (0, 2_000)]);
     loop_.set_system_prompt("frozen".to_owned());
-    let hashes = loop_.context_manager().system_prompt();
+    let hashes = loop_.prefix.manager().system_prompt();
     for message in ["one", "two"] {
         loop_.inject(message).expect("injects");
         loop_.run_turn().await.expect("turn");
         assert_eq!(
-            loop_.context_manager().system_prompt(),
+            loop_.prefix.manager().system_prompt(),
             hashes,
             "prompt bytes unchanged across turns"
         );
@@ -5456,7 +5489,7 @@ fn test_budget_builders_commute_on_resolved_pair() {
         .with_context_window(500_000)
         .with_max_output_tokens(Some(8_000));
     for agent in [&output_first, &window_first] {
-        let budget = agent.context_manager.budget();
+        let budget = agent.prefix.manager().budget();
         assert_eq!(budget.context_window, 500_000);
         assert_eq!(
             budget.effective_window,
@@ -5473,7 +5506,7 @@ fn test_budget_builders_commute_on_resolved_pair() {
     // still follows the override INSTEAD of the capability default — on
     // the birth window (the capability pair AgentLoop::new installed).
     let output_only = build().with_max_output_tokens(Some(8_000));
-    let budget = output_only.context_manager.budget();
+    let budget = output_only.prefix.manager().budget();
     assert_eq!(
         budget.effective_window,
         capability_window - 8_000,
@@ -6124,11 +6157,14 @@ async fn test_failure_after_assistant_text_no_placeholder() {
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("go").expect("injects");
-    loop_.messages.push(shadow_provider::ChatMessage::text(
-        "assistant",
-        "previous reply",
-    ));
-    loop_.messages.mark_sent();
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "assistant",
+            "previous reply",
+        ));
+    loop_.prefix.messages_test_mut().mark_sent();
     let before = loop_.messages().len();
     loop_.inject_assistant_failure_placeholder(&super::LoopError::Provider(
         shadow_provider::ProviderError::Upstream {
@@ -6169,7 +6205,8 @@ async fn test_failure_after_assistant_tool_calls_no_placeholder() {
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_.inject("go").expect("injects");
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::assistant_tool_calls(
             None,
             vec![shadow_provider::ToolCall {
@@ -6181,7 +6218,7 @@ async fn test_failure_after_assistant_tool_calls_no_placeholder() {
                 },
             }],
         ));
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     let before = loop_.messages().len();
     loop_.inject_assistant_failure_placeholder(&super::LoopError::Provider(
         shadow_provider::ProviderError::Upstream {
@@ -6351,9 +6388,10 @@ async fn test_prune_orphan_restores_alternation() {
     )
     .with_turn_timeout(Duration::from_millis(30));
     loop_.inject("first question").expect("injects");
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(shadow_provider::ChatMessage::assistant_tool_calls(
             None,
             vec![shadow_provider::ToolCall {
@@ -6436,12 +6474,15 @@ async fn test_assistant_run_converges_to_one() {
         context,
     );
     loop_.inject("go").expect("injects");
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     for i in 0..3 {
-        loop_.messages.push(shadow_provider::ChatMessage::text(
-            "assistant",
-            format!("remnant {i}"),
-        ));
+        loop_
+            .prefix
+            .messages_test_mut()
+            .push(shadow_provider::ChatMessage::text(
+                "assistant",
+                format!("remnant {i}"),
+            ));
     }
     loop_.inject("follow up").expect("injects again");
     let _ = loop_.run_turn().await.expect("turn succeeds");
@@ -6483,8 +6524,8 @@ fn test_alternation_scan_precedes_copy() {
         .split("fn ensure_role_alternation")
         .nth(1)
         .unwrap_or_default();
-    let scan = repair.find("needs_repair = self.messages.get().windows(2)");
-    let copy = repair.find("let original = self.messages.get().to_vec();");
+    let scan = repair.find("needs_repair = self.prefix.conversation().windows(2)");
+    let copy = repair.find("let original = self.prefix.conversation().to_vec();");
     assert!(
         scan.is_some_and(|s| copy.is_some_and(|c| s < c)),
         "the borrow scan precedes the store copy"
@@ -8093,7 +8134,7 @@ async fn test_stop_continuation_suppressed_on_context_recovery_exhaustion() {
     }
     assert!(marker.exists(), "the unsuppressed stop hook ran");
     // Suppressed: no dispatch, no marker growth.
-    agent.suppress_stop_hooks.spend();
+    agent.policy.suppress_stop_hooks();
     let before = std::fs::read_to_string(&marker)
         .unwrap_or_default()
         .lines()
@@ -10217,12 +10258,18 @@ async fn test_auto_compact_failures_and_trip_are_observable() {
     // streak) so the success round can actually dispatch behind the
     // breaker gate.
     generator.set_fail(false);
-    loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1;
+    loop_
+        .compaction
+        .set_auto_compact_failures(crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1);
     loop_.inject("observe 6 success").expect("injects");
     let _ = loop_.run_turn().await.expect("success turn");
-    assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
+    assert_eq!(
+        loop_.compaction.auto_compact_failures(),
+        0,
+        "success resets the count"
+    );
     assert!(
-        !loop_.auto_compact_breaker_notice.is_spent(),
+        !loop_.compaction.breaker_notice_spent(),
         "a future trip re-notices"
     );
 }
@@ -10251,7 +10298,7 @@ async fn test_auto_compact_circuit_breaker_after_consecutive_failures() {
     let after_third = generator.calls();
     assert_eq!(after_third, dispatched + 3);
     assert_eq!(
-        loop_.auto_compact_failures,
+        loop_.compaction.auto_compact_failures(),
         crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
         "three consecutive failures open the breaker"
     );
@@ -10289,7 +10336,10 @@ async fn test_manual_compact_restores_recent_files() {
         modified: vec![],
     };
     loop_.inject("manual round").expect("injects");
-    let compactor = loop_.compactor.clone().expect("compactor wired");
+    let compactor = loop_
+        .compaction
+        .compactor_cloned()
+        .expect("compactor wired");
     let result = loop_
         .compact_session(&compactor, &file_state, None, None)
         .await;
@@ -10299,8 +10349,8 @@ async fn test_manual_compact_restores_recent_files() {
         "the manual round emits its compaction event"
     );
     let restored = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .filter_map(|message| message.content.as_deref())
         .find(|content| content.contains("Contents of"))
@@ -10309,8 +10359,8 @@ async fn test_manual_compact_restores_recent_files() {
         restored,
         "the manual round restores the file body: {:?}",
         loop_
-            .messages
-            .get()
+            .prefix
+            .conversation()
             .iter()
             .map(|message| message.content.as_deref().unwrap_or_default())
             .collect::<Vec<_>>()
@@ -10325,11 +10375,16 @@ async fn test_manual_compact_not_gated_by_auto_breaker() {
     // revision 2026-09-02).
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, generator) = loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
-    loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES;
+    loop_
+        .compaction
+        .set_auto_compact_failures(crate::compaction::MAX_AUTO_COMPACTION_FAILURES);
     generator.set_fail(true);
     loop_.inject("manual round").expect("injects");
-    let compactor = loop_.compactor.clone().expect("compactor wired");
-    let file_state = loop_.file_state.clone();
+    let compactor = loop_
+        .compaction
+        .compactor_cloned()
+        .expect("compactor wired");
+    let file_state = loop_.compaction.file_state().clone();
     let result = loop_
         .compact_session(&compactor, &file_state, None, None)
         .await;
@@ -10353,11 +10408,15 @@ async fn test_auto_compact_breaker_resets_on_success() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, generator) = loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
     fill_past_threshold(&mut loop_).await;
-    loop_.auto_compact_failures = 2;
+    loop_.compaction.set_auto_compact_failures(2);
     generator.set_fail(false);
     loop_.inject("success round").expect("injects");
     let _ = loop_.run_turn().await.expect("success round runs");
-    assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
+    assert_eq!(
+        loop_.compaction.auto_compact_failures(),
+        0,
+        "success resets the count"
+    );
     // A following failure starts a NEW streak at 1. The injected turn
     // keeps the projected view over the derived threshold on its own
     // (compaction C-10 re-anchor): the success round's rebuild shrinks
@@ -10369,7 +10428,8 @@ async fn test_auto_compact_breaker_resets_on_success() {
         .expect("injects");
     let _ = loop_.run_turn().await.expect("failure round runs");
     assert_eq!(
-        loop_.auto_compact_failures, 1,
+        loop_.compaction.auto_compact_failures(),
+        1,
         "a post-success failure starts a fresh streak"
     );
 }
@@ -10389,9 +10449,10 @@ async fn test_small_window_compaction_fails_explicitly_over_budget() {
         .expect("injects");
     let events = loop_.run_turn().await.expect("the turn still completes");
     assert_eq!(
-        loop_.auto_compact_failures, 1,
+        loop_.compaction.auto_compact_failures(),
+        1,
         "the derived-cap overshoot advances the breaker: {}",
-        loop_.auto_compact_failures
+        loop_.compaction.auto_compact_failures()
     );
     assert!(
         events.iter().any(|e| matches!(
@@ -10617,7 +10678,7 @@ fn test_compaction_state_writes_single_sited() {
         "the finalizer must be found (the guard's slice)"
     );
     assert!(
-        finalizer.contains("self.messages = crate::context::MessageStore::new()"),
+        finalizer.contains("self.prefix.replace_store("),
         "the finalizer rebuilds the store"
     );
     assert!(
@@ -10631,8 +10692,15 @@ fn test_compaction_state_writes_single_sited() {
     // sent-boundary discipline (`mark_prefix_sent`) and deliberately passes
     // `None` to the replacement tail — it is not a round and must not be routed
     // through a finalizer that would mark the store fully sent.
+    // B14 moved the store into `PrefixState`, whose `replace_store` is the ONE
+    // replacement face — so the count below must (a) still be exactly two in
+    // this face, and (b) go through that method rather than a bare assignment.
+    assert!(
+        !production.contains("self.messages = "),
+        "no face assigns the store directly any more (the plane owns replacement)"
+    );
     let writes: Vec<&str> = production
-        .match_indices("self.messages = ")
+        .match_indices("self.prefix.replace_store(")
         .map(|(at, _)| &production[at..(at + 60).min(production.len())])
         .collect();
     assert_eq!(
@@ -10644,7 +10712,7 @@ fn test_compaction_state_writes_single_sited() {
     let in_finalizer = production
         .split("fn finalize_compaction_store")
         .nth(1)
-        .map_or(0, |rest| rest.matches("self.messages = ").count());
+        .map_or(0, |rest| rest.matches("self.prefix.replace_store(").count());
     assert_eq!(
         in_finalizer, 1,
         "exactly one of the two writes belongs to the finalizer"
@@ -10754,7 +10822,9 @@ fn test_compact_for_turn_no_full_copy_when_idle() {
         "the decider must be found (the guard's slice)"
     );
     assert!(
-        decider.contains("let sent = &self.messages.get()[..self.messages.sent_count()]"),
+        decider.contains(
+            "let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()]"
+        ),
         "the triggers consume borrowed slices"
     );
     assert_eq!(
@@ -11310,7 +11380,7 @@ fn spilled_path() -> String {
 /// so the production source stays free of a cfg(test) accessor that a
 /// source-scan guard would trip on.
 fn file_state_of(loop_: &AgentLoop) -> &crate::compaction::FileState {
-    &loop_.file_state
+    loop_.compaction.file_state()
 }
 
 /// Fills the store past the auto-compaction threshold so a prior round
@@ -11389,7 +11459,7 @@ async fn test_post_compact_restore_counts_toward_threshold() {
     // test pins the rebuild-side contract (drop anchor → estimate the
     // rebuilt store including the restore body), so the anchor stays
     // dropped by not feeding further usage.
-    loop_.usage_anchor = None;
+    loop_.compaction.drop_pricing();
     loop_.publish_ctx_snapshot();
     let restored_present = loop_
         .messages()
@@ -11400,7 +11470,7 @@ async fn test_post_compact_restore_counts_toward_threshold() {
         restored_present,
         "the restore message is part of the counted store"
     );
-    let (used, _window) = loop_.ctx_snapshot.get();
+    let (used, _window) = loop_.ctx_snapshot().get();
     let without_restore = crate::compaction::estimate_tokens_messages(
         &loop_
             .messages()
@@ -11821,12 +11891,15 @@ async fn test_agent_without_session_dir_still_wires() {
     let (mut agent, _wired) =
         crate::subagent::wire_runtime_capabilities(provider, registry, &context);
     assert!(
-        agent.context.subagent().is_some(),
+        agent.deps.context().subagent().is_some(),
         "the task runner is attached"
     );
-    assert!(agent.compactor.is_some(), "the compactor is attached");
     assert!(
-        agent.session_summary_path.is_none(),
+        agent.compaction.compactor().is_some(),
+        "the compactor is attached"
+    );
+    assert!(
+        agent.compaction.session_summary_path().is_none(),
         "no session directory -> None summary path"
     );
     agent.inject("go").expect("injects");
@@ -12486,7 +12559,8 @@ async fn test_ask_park_outlives_the_exec_timeout() {
     // window, the turn still parks (the field report's "30 秒后执行
     // 失败" shape, compressed).
     let mut loop_ = ask_agent(Some(Arc::new(ParkedGate)));
-    let context = Arc::get_mut(&mut loop_.context).expect("unique arc before the turn pins it");
+    let context =
+        Arc::get_mut(loop_.deps.context_mut()).expect("unique arc before the turn pins it");
     context.set_timeout(Duration::from_millis(50));
     let mut run = Box::pin(loop_.run_turn());
     let raced = tokio::select! {
@@ -16597,25 +16671,31 @@ async fn test_media_overflow_strips_images_then_retries() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, generator, provider) =
         recovery_loop(cwd, OverflowKind::RequestTooLarge, 1, Arc::new(SystemClock));
-    loop_.messages.push(ChatMessage::user_parts(vec![
-        shadow_provider::ContentPart::Text {
-            text: "look at this".to_owned(),
-        },
-        shadow_provider::ContentPart::Image {
-            media_type: "image/png".to_owned(),
-            data: "AAAA".to_owned(),
-            width: Some(8),
-            height: Some(8),
-        },
-    ]));
-    loop_.messages.push(ChatMessage::user_parts(vec![
-        shadow_provider::ContentPart::Image {
-            media_type: "image/png".to_owned(),
-            data: "BBBB".to_owned(),
-            width: None,
-            height: None,
-        },
-    ]));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Text {
+                text: "look at this".to_owned(),
+            },
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+                width: Some(8),
+                height: Some(8),
+            },
+        ]));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "BBBB".to_owned(),
+                width: None,
+                height: None,
+            },
+        ]));
     loop_.inject("describe it").expect("injects");
     let events = loop_.run_turn().await.expect("the strip retry succeeds");
     assert_eq!(
@@ -16659,15 +16739,12 @@ async fn test_media_overflow_strips_images_then_retries() {
         "the mixed message keeps its text part verbatim"
     );
     assert!(
-        loop_
-            .messages
-            .get()
-            .iter()
-            .any(
-                |message| message.content_parts.as_ref().is_some_and(|parts| parts
-                    .iter()
-                    .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. })))
-            ),
+        loop_.prefix.conversation().iter().any(|message| message
+            .content_parts
+            .as_ref()
+            .is_some_and(|parts| parts
+                .iter()
+                .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. })))),
         "the store keeps the image: the projection never rewrites storage"
     );
 }
@@ -16680,17 +16757,20 @@ async fn test_media_stripped_retry_still_overflow_compacts() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, generator, provider) =
         recovery_loop(cwd, OverflowKind::RequestTooLarge, 2, Arc::new(SystemClock));
-    loop_.messages.push(ChatMessage::user_parts(vec![
-        shadow_provider::ContentPart::Text {
-            text: "look".to_owned(),
-        },
-        shadow_provider::ContentPart::Image {
-            media_type: "image/png".to_owned(),
-            data: "AAAA".to_owned(),
-            width: None,
-            height: None,
-        },
-    ]));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Text {
+                text: "look".to_owned(),
+            },
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+                width: None,
+                height: None,
+            },
+        ]));
     loop_.inject("still failing").expect("injects");
     loop_
         .run_turn()
@@ -16712,7 +16792,9 @@ async fn test_breaker_open_skips_recovery_arm() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, generator, provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
-    loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES;
+    loop_
+        .compaction
+        .set_auto_compact_failures(crate::compaction::MAX_AUTO_COMPACTION_FAILURES);
     loop_.inject("behind the breaker").expect("injects");
     let error = loop_.run_turn().await.expect_err("finalizes");
     assert!(matches!(error, LoopError::ContextOverflow));
@@ -16736,11 +16818,13 @@ async fn test_recovery_failure_counts_into_auto_breaker() {
     let (mut loop_, generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
     generator.set_fail(true);
-    loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1;
+    loop_
+        .compaction
+        .set_auto_compact_failures(crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1);
     loop_.inject("one to trip").expect("injects");
     let _ = loop_.run_turn().await;
     assert_eq!(
-        loop_.auto_compact_failures,
+        loop_.compaction.auto_compact_failures(),
         crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
         "the failed round advanced the breaker"
     );
@@ -16761,13 +16845,17 @@ async fn test_recovery_success_resets_breaker_counter() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, _generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 1, Arc::new(SystemClock));
-    loop_.auto_compact_failures = 2;
-    loop_.auto_compact_breaker_notice.spend();
+    loop_.compaction.set_auto_compact_failures(2);
+    loop_.compaction.take_breaker_notice();
     loop_.inject("then success").expect("injects");
     loop_.run_turn().await.expect("the retry succeeds");
-    assert_eq!(loop_.auto_compact_failures, 0, "the count resets");
+    assert_eq!(
+        loop_.compaction.auto_compact_failures(),
+        0,
+        "the count resets"
+    );
     assert!(
-        !loop_.auto_compact_breaker_notice.is_spent(),
+        !loop_.compaction.breaker_notice_spent(),
         "a future trip re-notices"
     );
 }
@@ -16799,7 +16887,8 @@ async fn test_recovery_preserves_role_structure() {
     .with_reactive_recovery();
     loop_.inject("first user turn").expect("injects");
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("assistant", "an earlier reply"));
     let _ = loop_.run_turn().await.expect("recovered");
     let inputs = generator.recorded();
@@ -16894,7 +16983,7 @@ async fn test_partial_runs_post_compact_restore() {
     );
     loop_.inject("first user turn").expect("injects");
     loop_.inject("second user turn").expect("injects");
-    let messages = loop_.messages.get().to_vec();
+    let messages = loop_.prefix.conversation().to_vec();
     let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
     let file_state = crate::compaction::FileState {
         read: vec![file.display().to_string()],
@@ -16916,15 +17005,15 @@ async fn test_partial_runs_post_compact_restore() {
         EventKind::Compaction { mode: Some(mode), pivot_seq: Some(1), .. } if mode == "from"
     )));
     assert!(
-        loop_.messages.get().iter().any(|message| message
+        loop_.prefix.conversation().iter().any(|message| message
             .content
             .as_deref()
             .is_some_and(|content| content.contains("restored body"))),
         "the restore segment is present"
     );
     assert_eq!(
-        loop_.rebuild_head_len,
-        Some(loop_.messages.get().len()),
+        loop_.compaction.rebuild_head_len(),
+        Some(loop_.prefix.conversation().len()),
         "head_len counts the restore segment"
     );
 }
@@ -16936,11 +17025,11 @@ async fn test_pivot_at_end_rejected() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, _generator) = loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
     loop_.inject("only message").expect("injects");
-    let before = loop_.messages.get().to_vec();
-    let revision_before = loop_.messages.revision();
+    let before = loop_.prefix.conversation().to_vec();
+    let revision_before = loop_.prefix.messages().revision();
     let messages = before.clone();
     let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
-    let compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+    let compactor = Arc::clone(loop_.compaction.compactor().as_ref().expect("wired"));
     let error = loop_
         .compact_partial_session(
             &compactor,
@@ -16956,8 +17045,12 @@ async fn test_pivot_at_end_rejected() {
         error.to_string().contains("not a live message"),
         "the error names the pivot: {error}"
     );
-    assert_eq!(loop_.messages.get(), before, "the store is untouched");
-    assert_eq!(loop_.messages.revision(), revision_before);
+    assert_eq!(
+        loop_.prefix.conversation(),
+        before,
+        "the store is untouched"
+    );
+    assert_eq!(loop_.prefix.messages().revision(), revision_before);
 }
 
 #[tokio::test]
@@ -16969,11 +17062,11 @@ async fn test_partial_failure_atomic_no_events() {
     generator.set_fail(true);
     loop_.inject("first user turn").expect("injects");
     loop_.inject("second user turn").expect("injects");
-    let before = loop_.messages.get().to_vec();
-    let revision_before = loop_.messages.revision();
+    let before = loop_.prefix.conversation().to_vec();
+    let revision_before = loop_.prefix.messages().revision();
     let messages = before.clone();
     let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
-    let compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+    let compactor = Arc::clone(loop_.compaction.compactor().as_ref().expect("wired"));
     let error = loop_
         .compact_partial_session(
             &compactor,
@@ -16986,8 +17079,12 @@ async fn test_partial_failure_atomic_no_events() {
         .await
         .expect_err("failing generator");
     assert!(error.to_string().contains("generator down"));
-    assert_eq!(loop_.messages.get(), before, "the store is byte-identical");
-    assert_eq!(loop_.messages.revision(), revision_before);
+    assert_eq!(
+        loop_.prefix.conversation(),
+        before,
+        "the store is byte-identical"
+    );
+    assert_eq!(loop_.prefix.messages().revision(), revision_before);
 }
 
 // --- contract 200: context collapse --------------------------------------
@@ -17111,13 +17208,16 @@ fn collapse_probe_loop(
 fn stage_seed_conversation(loop_: &mut AgentLoop) {
     // One user opener + FOUR complete tool rounds: the first two are
     // aged, the last two keep the tail fresh (contract 200 aging).
-    loop_.messages.push(ChatMessage::text("user", "opener"));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("user", "opener"));
     for id in ["a", "b", "c", "d"] {
         for message in tool_round_messages(id) {
-            loop_.messages.push(message);
+            loop_.prefix.messages_test_mut().push(message);
         }
     }
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
 }
 
 #[tokio::test]
@@ -17130,11 +17230,13 @@ async fn test_projected_tokens_counts_stage_savings_with_anchor() {
     let (cwd, _guard) = temp_cwd();
     let clock: Arc<dyn super::Clock> = Arc::new(SystemClock);
     let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock);
-    loop_.collapse_enabled = true;
+    loop_
+        .compaction
+        .install_collapse(shadow_config::CollapseSettings::default());
     loop_.inject("hello").expect("injects");
     let _ = loop_.run_turn().await.expect("turn");
     assert!(
-        loop_.usage_anchor.is_some(),
+        loop_.compaction.usage_anchor().is_some(),
         "the usage chunk anchored the session"
     );
     assert_eq!(
@@ -17150,7 +17252,8 @@ async fn test_projected_tokens_counts_stage_savings_with_anchor() {
     );
     // A stage lands AFTER the pricing (the turn-end face).
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (0, 1),
             summary: "collapsed".to_owned(),
@@ -17163,7 +17266,10 @@ async fn test_projected_tokens_counts_stage_savings_with_anchor() {
     );
     // The next usage chunk re-prices the projected face: the snapshot
     // moves, the shed returns to zero.
-    loop_.anchor_savings_baseline = loop_.collapse_savings();
+    loop_.compaction.set_usage_anchor(
+        loop_.compaction.usage_anchor().expect("anchor set"),
+        loop_.collapse_savings(),
+    );
     assert_eq!(
         loop_.projected_used_tokens(),
         anchored,
@@ -17182,13 +17288,14 @@ async fn test_staged_summary_computed_at_turn_boundary() {
     loop_.collapse_stage_at_boundary().await;
     assert_eq!(provider.calls(), 1, "one small staging request");
     assert!(
-        loop_.collapse_store.has_spans(),
+        loop_.compaction.collapse().has_spans(),
         "the span joined the store"
     );
     // The run merges the two AGED groups (a+b); c+d stay verbatim.
-    assert_eq!(loop_.collapse_store.spans()[0].seq_range, (1, 5));
+    assert_eq!(loop_.compaction.collapse().spans()[0].seq_range, (1, 5));
     assert_eq!(
-        loop_.collapse_summary_failures, 0,
+        loop_.compaction.collapse_summary_failures(),
+        0,
         "success clears the streak"
     );
 }
@@ -17211,18 +17318,19 @@ async fn test_repeated_boundaries_stage_span_once() {
         "the same span stages exactly one summary request across boundaries"
     );
     assert_eq!(
-        loop_.collapse_store.spans().len(),
+        loop_.compaction.collapse().spans().len(),
         1,
         "the store holds one span per range"
     );
     assert_eq!(
         loop_
-            .collapse_store
+            .compaction
+            .collapse()
             .spans()
             .iter()
             .map(|span| span.savings)
             .sum::<u64>(),
-        loop_.collapse_store.spans()[0].savings,
+        loop_.compaction.collapse().spans()[0].savings,
         "savings count once per range"
     );
 }
@@ -17238,7 +17346,7 @@ async fn test_manual_compact_resets_collapse_store() {
     let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
     loop_.collapse_stage_at_boundary().await;
-    assert!(loop_.collapse_store.has_spans(), "a span is staged");
+    assert!(loop_.compaction.collapse().has_spans(), "a span is staged");
     let compactor = crate::compaction::Compactor::truncating_with_window(
         128_000,
         crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
@@ -17253,7 +17361,7 @@ async fn test_manual_compact_resets_collapse_store() {
         .await
         .expect("manual compaction succeeds");
     assert!(
-        !loop_.collapse_store.has_spans(),
+        !loop_.compaction.collapse().has_spans(),
         "the rebuilt store carries no stale span"
     );
     assert!(provider.calls() >= 1);
@@ -17272,20 +17380,22 @@ async fn test_collapse_drain_invalidates_rebuild_head_bound() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
-    loop_.rebuild_head_len = Some(loop_.messages.get().len() + 50);
+    loop_
+        .compaction
+        .set_rebuild_head_len_test(Some(loop_.prefix.conversation().len() + 50));
     loop_.collapse_stage_at_boundary().await;
-    assert!(loop_.collapse_store.has_spans(), "a span is staged");
+    assert!(loop_.compaction.collapse().has_spans(), "a span is staged");
     loop_.collapse_drain();
     assert!(
-        loop_.rebuild_head_len.is_none(),
+        loop_.compaction.rebuild_head_len().is_none(),
         "the stale head boundary dies with the replaced store"
     );
     assert!(
-        loop_.usage_anchor.is_none(),
+        loop_.compaction.usage_anchor().is_none(),
         "the priced anchor dies with the replaced store"
     );
     assert!(
-        !loop_.collapse_store.has_spans(),
+        !loop_.compaction.collapse().has_spans(),
         "the drained store carries no stale span"
     );
     assert!(provider.calls() >= 1);
@@ -17357,7 +17467,8 @@ async fn test_projection_counts_into_token_budget() {
     stage_seed_conversation(&mut loop_);
     let raw = loop_.anchored_used_tokens();
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (1, 3),
             summary: "summary".to_owned(),
@@ -17380,17 +17491,18 @@ async fn test_collapse_projection_leaves_storage_untouched() {
     let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (1, 3),
             summary: "summary".to_owned(),
             savings: 10,
         });
-    let before = loop_.messages.get().to_vec();
+    let before = loop_.prefix.conversation().to_vec();
     let schema = loop_.schema_bytes();
     let request = loop_.build_request(&schema);
     assert_eq!(
-        loop_.messages.get(),
+        loop_.prefix.conversation(),
         before.as_slice(),
         "the store is byte-identical after the request build"
     );
@@ -17417,7 +17529,8 @@ async fn test_clear_session_resets_collapse_store() {
     let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (1, 5),
             summary: "stale".to_owned(),
@@ -17425,7 +17538,7 @@ async fn test_clear_session_resets_collapse_store() {
         });
     loop_.clear_session();
     assert!(
-        !loop_.collapse_store.has_spans(),
+        !loop_.compaction.collapse().has_spans(),
         "the store reset with the conversation"
     );
     // The metering path that used to index the empty store runs clean.
@@ -17442,7 +17555,7 @@ async fn test_staging_request_leads_with_the_user_instruction() {
     let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
     loop_.collapse_stage_at_boundary().await;
-    assert!(loop_.collapse_store.has_spans(), "staging succeeded");
+    assert!(loop_.compaction.collapse().has_spans(), "staging succeeded");
     let requests = provider.requests();
     let staging = requests.last().expect("the staging request");
     assert_eq!(
@@ -17465,15 +17578,18 @@ async fn test_real_ptl_drains_staged_spans_once() {
     let (mut loop_, _generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 2, Arc::new(SystemClock));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("assistant", "earlier work"));
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("user", "staged body"));
-    loop_.messages.mark_prefix_sent(2);
+    loop_.prefix.messages_test_mut().mark_prefix_sent(2);
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (2, 3),
             summary: "staged".to_owned(),
@@ -17482,8 +17598,8 @@ async fn test_real_ptl_drains_staged_spans_once() {
     loop_.inject("overflow now").expect("injects");
     let events = loop_.run_turn().await.expect("drain + compaction recover");
     let markers = loop_
-        .messages
-        .get()
+        .prefix
+        .conversation()
         .iter()
         .filter(|message| {
             message
@@ -17510,13 +17626,16 @@ async fn test_span_summary_failure_local_breaker() {
     // (contract 200).
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
-    loop_.messages.push(ChatMessage::text("user", "opener"));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("user", "opener"));
     for id in ["a", "b", "c"] {
         for message in tool_round_messages(id) {
-            loop_.messages.push(message);
+            loop_.prefix.messages_test_mut().push(message);
         }
     }
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     provider.set_fail(true);
     loop_.collapse_stage_at_boundary().await;
     assert_eq!(
@@ -17524,9 +17643,9 @@ async fn test_span_summary_failure_local_breaker() {
         3,
         "the span's retry burst dispatches three attempts"
     );
-    assert_eq!(loop_.collapse_summary_failures, 3);
+    assert_eq!(loop_.compaction.collapse_summary_failures(), 3);
     assert!(
-        !loop_.collapse_store.has_spans(),
+        !loop_.compaction.collapse().has_spans(),
         "no span staged behind failures"
     );
     loop_.collapse_stage_at_boundary().await;
@@ -17537,12 +17656,16 @@ async fn test_span_summary_failure_local_breaker() {
     );
     // The flag is turn-level: the next turn's boundary retries, and one
     // success clears the streak (contract 200).
-    loop_.collapse_summary_failures = 0;
+    loop_.compaction.set_collapse_summary_failures(0);
     provider.set_fail(false);
     loop_.collapse_stage_at_boundary().await;
     assert_eq!(provider.calls(), 4);
-    assert_eq!(loop_.collapse_summary_failures, 0, "success resets");
-    assert!(loop_.collapse_store.has_spans());
+    assert_eq!(
+        loop_.compaction.collapse_summary_failures(),
+        0,
+        "success resets"
+    );
+    assert!(loop_.compaction.collapse().has_spans());
 }
 
 #[tokio::test]
@@ -17553,11 +17676,14 @@ async fn test_collapse_store_ephemeral_on_restart() {
     let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
     loop_.collapse_stage_at_boundary().await;
-    assert!(loop_.collapse_store.has_spans());
+    assert!(loop_.compaction.collapse().has_spans());
     // "Restart": a fresh loop of the same shape.
     let (cwd, _guard2) = temp_cwd();
     let (restarted, _provider2) = collapse_probe_loop(cwd, Arc::new(SystemClock));
-    assert!(!restarted.collapse_store.has_spans(), "the store died");
+    assert!(
+        !restarted.compaction.collapse().has_spans(),
+        "the store died"
+    );
 }
 
 #[tokio::test]
@@ -17581,7 +17707,7 @@ async fn test_collapse_disabled_in_subagent() {
     stage_seed_conversation(&mut loop_);
     loop_.collapse_stage_at_boundary().await;
     assert_eq!(provider.calls(), 0, "no staging behind a disabled face");
-    assert!(!loop_.collapse_store.has_spans());
+    assert!(!loop_.compaction.collapse().has_spans());
 }
 
 #[tokio::test]
@@ -17600,13 +17726,14 @@ async fn test_collapse_model_config_single_source() {
     // The mid-test override writes the fields directly: assembly-time
     // configuration goes through the atomic `with_collapse` face, and
     // reconfiguring a live loop is not a production operation.
-    loop_.collapse_model = Some("collapse-model-x".to_owned());
-    loop_.collapse_stage_tokens = Some(1);
+    loop_
+        .compaction
+        .set_collapse_overrides(Some("collapse-model-x".to_owned()), Some(1));
     // 2026-09-25 review revision AG-4: a repeated boundary no longer
     // re-stages the already-staged span, so the override assertion
     // stages a FRESH span — the store is cleared to present the same
     // seed as a new-eligible range.
-    loop_.collapse_store.clear();
+    loop_.compaction.collapse_mut().clear();
     loop_.collapse_stage_at_boundary().await;
     assert_eq!(
         provider.models().last(),
@@ -17669,11 +17796,13 @@ async fn test_projection_break_emits_cache_break_alert() {
         .with_clock(Arc::new(SystemClock))
         .with_collapse(shadow_config::CollapseSettings::default());
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("assistant", "old work ".repeat(400)));
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (0, 1),
             summary: "collapsed summary".to_owned(),
@@ -17701,29 +17830,35 @@ async fn test_drain_adds_no_rollout_events() {
     let (mut loop_, _generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("user", "staged body"));
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("assistant", "unsent live prompt"));
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (0, 1),
             summary: "staged".to_owned(),
             savings: 1,
         });
-    let before = loop_.messages.get().to_vec();
+    let before = loop_.prefix.conversation().to_vec();
     loop_.collapse_drain();
-    assert_eq!(loop_.messages.get().len(), before.len());
-    assert!(loop_.messages.get().iter().any(|message| {
+    assert_eq!(loop_.prefix.conversation().len(), before.len());
+    assert!(loop_.prefix.conversation().iter().any(|message| {
         message
             .content
             .as_deref()
             .is_some_and(|content| content.starts_with("[collapsed context]"))
     }));
-    assert!(!loop_.collapse_store.has_spans(), "the store drained");
+    assert!(
+        !loop_.compaction.collapse().has_spans(),
+        "the store drained"
+    );
 }
 
 #[tokio::test]
@@ -17734,11 +17869,13 @@ async fn test_drain_insufficient_falls_through_to_recovery() {
     let (mut loop_, generator, _provider) =
         recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
     loop_
-        .messages
+        .prefix
+        .messages_test_mut()
         .push(ChatMessage::text("user", "staged body"));
-    loop_.messages.mark_sent();
+    loop_.prefix.messages_test_mut().mark_sent();
     loop_
-        .collapse_store
+        .compaction
+        .collapse_mut()
         .stage(crate::compaction::collapse::CollapseSpan {
             seq_range: (0, 1),
             summary: "staged".to_owned(),
@@ -17799,7 +17936,7 @@ async fn test_subagent_compact_uses_own_compactor() {
         None,
     );
     parent.inject("parent conversation").expect("injects");
-    let parent_store_before = parent.messages.get().to_vec();
+    let parent_store_before = parent.prefix.conversation().to_vec();
     // The child: the EXACT construction the spawn site uses (subagent
     // mod.rs:946-949) — fresh loop + its own truncating compactor.
     let mut child = AgentLoop::new(parent_provider, registry, context).with_compactor(
@@ -17811,7 +17948,13 @@ async fn test_subagent_compact_uses_own_compactor() {
         None,
     );
     child.inject("child conversation").expect("injects");
-    let child_compactor = Arc::clone(child.compactor.as_ref().expect("own compactor"));
+    let child_compactor = Arc::clone(
+        child
+            .compaction
+            .compactor()
+            .as_ref()
+            .expect("own compactor"),
+    );
     child
         .compact_session(
             &child_compactor,
@@ -17822,7 +17965,7 @@ async fn test_subagent_compact_uses_own_compactor() {
         .await
         .expect("child compaction runs on its own instance");
     assert_eq!(
-        parent.messages.get(),
+        parent.prefix.conversation(),
         parent_store_before,
         "the main loop's store is untouched by the child's compaction"
     );
@@ -17968,9 +18111,9 @@ async fn test_main_compact_resets_only_enumerated_state() {
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, _generator) = loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
     loop_.inject("before compact").expect("injects");
-    let turn_counter_before = loop_.turn_counter;
-    let provider_before = loop_.provider.name().to_owned();
-    let compacted_compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+    let turn_counter_before = loop_.budget.turn_counter();
+    let provider_before = loop_.deps.provider().name().to_owned();
+    let compacted_compactor = Arc::clone(loop_.compaction.compactor().as_ref().expect("wired"));
     let _ = loop_
         .compact_session(
             &compacted_compactor,
@@ -17980,14 +18123,25 @@ async fn test_main_compact_resets_only_enumerated_state() {
         )
         .await
         .expect("compact runs");
-    assert!(loop_.rebuild_head_len.is_some(), "head boundary recorded");
-    assert!(loop_.usage_anchor.is_none(), "anchor dropped");
-    assert!(loop_.request_cache.is_none(), "request memo dropped");
+    assert!(
+        loop_.compaction.rebuild_head_len().is_some(),
+        "head boundary recorded"
+    );
+    assert!(loop_.compaction.usage_anchor().is_none(), "anchor dropped");
+    assert!(
+        loop_.budget.request_cache().is_none(),
+        "request memo dropped"
+    );
     assert_eq!(
-        loop_.turn_counter, turn_counter_before,
+        loop_.budget.turn_counter(),
+        turn_counter_before,
         "not a compact face"
     );
-    assert_eq!(loop_.provider.name(), provider_before, "not a compact face");
+    assert_eq!(
+        loop_.deps.provider().name(),
+        provider_before,
+        "not a compact face"
+    );
     assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 9);
     assert_eq!(AUDITED_SHARED_SURFACES.len(), 10);
 }
@@ -18687,18 +18841,21 @@ fn test_once_gates_replace_the_flat_booleans() {
         .unwrap_or(mod_source);
     let fields = agent_loop_field_lines(mod_production);
 
-    // The gates live as `OnceGate` values inside the gate groups and as the
-    // suppression latch on the loop itself.
-    assert!(
-        fields.contains(&"suppress_stop_hooks: OnceGate,"),
-        "the stop-hook suppression is a consumed latch: {fields:?}"
-    );
-    for group in ["recovery: RecoveryGates,", "injection: InjectionGates,"] {
+    // The gates live as `OnceGate` values inside their planes: the recovery
+    // trio and the suppression latch in `TurnPolicy` (B14 moved both out of
+    // the loop struct; the guards follow the state, they do not weaken),
+    // the injection caps in `InjectionGates`.
+    let policy_source = include_str!("planes/policy.rs");
+    for gate in ["recovery: RecoveryGates,", "suppress_stop_hooks: OnceGate,"] {
         assert!(
-            fields.contains(&group),
-            "the per-turn gate group `{group}` is on the loop: {fields:?}"
+            policy_source.contains(gate),
+            "the turn-policy plane carries the gate `{gate}`"
         );
     }
+    assert!(
+        include_str!("planes/reminders.rs").contains("injection: InjectionGates,"),
+        "the per-turn injection caps are still one group, now inside the reminder plane"
+    );
     for banned in [
         "reactive_recovery_attempted:",
         "media_strip_attempted:",
@@ -18717,13 +18874,20 @@ fn test_once_gates_replace_the_flat_booleans() {
         "compacted: OnceGate,",
         "media_stripped: OnceGate,",
         "strip_images: OnceGate,",
-        "subagent_feedback_cap_warned: OnceGate,",
     ] {
         assert!(
             mod_production.contains(group_field),
             "the gate `{group_field}` is a OnceGate value"
         );
     }
+    assert!(
+        mod_production.contains("subagent_feedback_cap_warned: OnceGate,"),
+        "the feedback warning latch is a OnceGate value"
+    );
+    assert!(
+        include_str!("planes/reminders.rs").contains("subagent_feedback_cap_warned.take()"),
+        "the warning latch is consumed by the plane's own admission face"
+    );
 
     // The exemption is gone, and the lint really is silent: the reason the
     // old `expect` gave ("independent booleans") no longer describes the
@@ -18753,10 +18917,9 @@ fn test_once_gates_replace_the_flat_booleans() {
         .unwrap_or(turn_source);
     let run_turn = plane_fn_body(turn_production, "pub async fn run_turn(");
     for call in [
-        "self.recovery.arm_all()",
-        "self.injection.arm_turn()",
-        "self.collapse_drained_this_turn.arm()",
-        "self.suppress_stop_hooks.arm()",
+        "self.policy.arm_turn()",
+        "self.reminders.arm_turn()",
+        "self.compaction.arm_collapse_drain()",
     ] {
         assert!(
             run_turn.contains(call),
@@ -18778,6 +18941,171 @@ fn test_once_gates_replace_the_flat_booleans() {
             assert!(
                 !text.contains(banned),
                 "{face} face: `{banned}` is a pre-OnceGate write that must not return"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_gate_planes_sit_on_the_loop_as_single_fields() {
+    // The second half of the B13 gate guard, split out by B14 so each test
+    // stays inside the pedantic line budget: the gates did not merely move,
+    // they moved INTO planes — and each plane is ONE field on the loop, so a
+    // future edit cannot re-flatten a gate beside its siblings.
+    let mod_source = include_str!("mod.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    let fields = agent_loop_field_lines(mod_production);
+    for plane in ["policy: TurnPolicy,", "reminders: Reminders,"] {
+        assert!(
+            fields.contains(&plane),
+            "the loop holds `{plane}` as ONE field: {fields:?}"
+        );
+    }
+    for gone in [
+        "recovery: RecoveryGates,",
+        "suppress_stop_hooks: OnceGate,",
+        "injection: InjectionGates,",
+    ] {
+        assert!(
+            !fields.contains(&gone),
+            "`{gone}` moved into its plane and must not sit flat on the loop"
+        );
+    }
+}
+
+#[test]
+fn test_agent_loop_holds_one_field_per_plane() {
+    // Structural guard (B14, opt-core-agent §3 / §六): the loop's state is
+    // clustered into planes, one field each, so a sibling `impl` block cannot
+    // reach across a cluster boundary. The field count is the invariant worth
+    // pinning: it is what makes "which part owns this state" answerable from
+    // the struct alone.
+    let mod_source = include_str!("mod.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    let fields = agent_loop_field_lines(mod_production);
+    let expected = [
+        "deps: Deps,",
+        "prefix: PrefixState,",
+        "budget: BudgetState,",
+        "policy: TurnPolicy,",
+        "reminders: Reminders,",
+        "compaction: CompactionState,",
+        "events: EventPlane,",
+        "hook_plane: HookPlane,",
+        "cancel: CancelFlag,",
+        "last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,",
+    ];
+    assert_eq!(
+        fields.len(),
+        expected.len(),
+        "the loop holds exactly one field per plane: {fields:?}"
+    );
+    for field in expected {
+        assert!(
+            fields.contains(&field),
+            "the plane field `{field}` is declared exactly once: {fields:?}"
+        );
+    }
+
+    // Every plane's own state is private: no field line inside the struct
+    // carries a visibility prefix, so a sibling face reaches the plane only
+    // through its methods (the same discipline EventPlane / HookPlane carry).
+    for (plane, source) in [
+        ("Deps", include_str!("planes/deps.rs")),
+        ("PrefixState", include_str!("planes/prefix.rs")),
+        ("BudgetState", include_str!("planes/budget.rs")),
+        ("TurnPolicy", include_str!("planes/policy.rs")),
+        ("Reminders", include_str!("planes/reminders.rs")),
+        (
+            "CompactionState",
+            include_str!("planes/compaction_state.rs"),
+        ),
+    ] {
+        let marker = format!("pub(crate) struct {plane} {{");
+        let at = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("the plane `{plane}` is declared"));
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").expect("plane body closes")];
+        let public: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.ends_with(',') && line.contains(':'))
+            .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+            .collect();
+        assert!(
+            public.is_empty(),
+            "every `{plane}` field is private (reached only through its methods): {public:?}"
+        );
+    }
+}
+
+#[test]
+fn test_frozen_prefix_memos_collect_once() {
+    // Structural guard (B14, opt-core-agent §八): the environment snapshot and
+    // the LOCAL date are session-frozen (contracts 158 / 206). Re-collecting
+    // either mid-session would let an on-disk change flip a session-stable
+    // field and break the frozen prefix — the repo's first law. The planes put
+    // the collection behind write-once closures, so this guard pins the two
+    // mechanisms the law rests on: the insert-once form, and the ONE named
+    // exception (contract 230's `/cd`).
+    let prefix = include_str!("planes/prefix.rs");
+    // Slice EACH accessor's own body: asserting on the whole file would let one
+    // memo's insert-once form vouch for the other's.
+    for memo in ["frozen_environment", "frozen_date"] {
+        let body = plane_fn_body(prefix, &format!("pub(crate) fn {memo}("));
+        assert!(
+            body.contains("get_or_insert_with"),
+            "`{memo}` inserts exactly once (a re-collect is not expressible): {body}"
+        );
+    }
+
+    // The sanctioned overwrite exists once, is named for its exception, and
+    // its only caller is `set_working_dir`.
+    let mod_source = include_str!("mod.rs");
+    let mod_production = mod_source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(mod_source);
+    assert_eq!(
+        mod_production
+            .matches("self.prefix.recollect_environment(")
+            .count(),
+        1,
+        "the environment re-collect has exactly one caller (contract 230 `/cd`)"
+    );
+    let cd = plane_fn_body(mod_production, "pub async fn set_working_dir(");
+    assert!(
+        cd.contains("self.prefix.recollect_environment("),
+        "that caller is the working-directory swap"
+    );
+    // And no face reaches the memo locks directly any more: the plane is the
+    // only place a frozen memo is read or written.
+    for face in ["turn.rs", "events.rs", "compaction.rs", "hooks.rs"] {
+        let source = match face {
+            "turn.rs" => include_str!("turn.rs"),
+            "events.rs" => include_str!("events.rs"),
+            "compaction.rs" => include_str!("compaction.rs"),
+            _ => include_str!("hooks.rs"),
+        };
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        for banned in [
+            "self.environment_memo",
+            "self.date_memo",
+            "self.schema_memo",
+        ] {
+            assert!(
+                !production.contains(banned),
+                "{face}: `{banned}` moved into PrefixState and must not be reached flat"
             );
         }
     }

@@ -598,7 +598,7 @@ impl AgentLoop {
         index: usize,
         content: String,
     ) -> Result<(), crate::context::ImmutabilityError> {
-        let outcome = self.messages.try_mutate(index, content);
+        let outcome = self.prefix.messages_mut().try_mutate(index, content);
         if outcome.is_ok() {
             self.publish_ctx_snapshot();
         }
@@ -622,7 +622,9 @@ impl AgentLoop {
         if message.trim().is_empty() {
             return Err(LoopError::InvalidInject("message is empty".to_owned()));
         }
-        self.messages.push(ChatMessage::text("user", message));
+        self.prefix
+            .messages_mut()
+            .push(ChatMessage::text("user", message));
         self.publish_ctx_snapshot();
         Ok(())
     }
@@ -670,11 +672,11 @@ impl AgentLoop {
     /// what killed the 12x drift: a 436K-char image base64 estimated
     /// ~109K tokens against ~2179 actually charged (the reported bug).
     pub(super) fn publish_ctx_snapshot(&self) {
-        let window = self.context_manager.budget().effective_window;
+        let window = self.prefix.manager().budget().effective_window;
         // The collapse projection counts into the estimate (contract 200):
         // staged spans meter at their marker cost on the projected view.
         let used = self.projected_used_tokens();
-        self.ctx_snapshot.publish(used, window);
+        self.budget.publish_ctx(used, window);
     }
 
     /// Publishes the steady-state hit rate onto the atomic snapshot handle
@@ -684,11 +686,7 @@ impl AgentLoop {
     /// estimate. Runs after every `cache_diagnostics.record` so the ticker
     /// sees the new rate within one 100ms tick of the usage chunk arriving.
     pub(super) fn publish_hit_rate_snapshot(&self) {
-        self.hit_rate_snapshot.publish(
-            self.cache_diagnostics
-                .steady_state_hit_rate()
-                .map(|rate| ((rate * 1_000.0).round() as u32).min(1_000)),
-        );
+        self.budget.publish_hit_rate();
     }
 
     /// The projected-view usage total (contract 200 revision): THE single
@@ -700,7 +698,7 @@ impl AgentLoop {
     /// raw-store estimate that still prices span bodies, and the staged
     /// savings come off exactly once.
     pub(super) fn projected_used_tokens(&self) -> u64 {
-        if self.usage_anchor.is_some() {
+        if self.compaction.usage_anchor().is_some() {
             // Contract 200 批3b修订 (third-party review C-14): the anchor
             // prices the staged face AS THE REQUEST SAW IT — a stage that
             // landed after that report is shed here exactly once (the
@@ -710,7 +708,7 @@ impl AgentLoop {
             // estimate.
             self.anchored_used_tokens().saturating_sub(
                 self.collapse_savings()
-                    .saturating_sub(self.anchor_savings_baseline),
+                    .saturating_sub(self.compaction.anchor_savings_baseline()),
             )
         } else {
             self.anchored_used_tokens()
@@ -724,19 +722,19 @@ impl AgentLoop {
     /// [`Self::projected_used_tokens`] is what both the display and the
     /// trigger read (contract 181 + 200 revision).
     pub(super) fn anchored_used_tokens(&self) -> u64 {
-        match self.usage_anchor {
+        match self.compaction.usage_anchor() {
             Some((hit, miss, completion, covered_len)) => {
                 // The provider priced everything UP TO its report (the
                 // covered prefix, images included); everything AFTER it —
                 // sent or not: post-report tool rounds, compaction restore
                 // messages, the live prompt — estimates locally on top.
-                let store = self.messages.get();
+                let store = self.prefix.conversation();
                 let start = covered_len.min(store.len());
                 hit + miss
                     + completion
                     + crate::compaction::estimate_tokens_messages(&store[start..])
             }
-            None => crate::compaction::estimate_tokens_messages(self.messages.get()),
+            None => crate::compaction::estimate_tokens_messages(self.prefix.conversation()),
         }
     }
 
@@ -759,11 +757,11 @@ impl AgentLoop {
             // 2026-09-25 review revision AG-9: stamps from the loop's OWN
             // injected clock, not a fresh `session_clock()` — the doc
             // promise "same clock as the loop's own events" only holds when
-            // both ride `self.clock`, and an injected fixed clock would
+            // both ride `self.deps.clock()`, and an injected fixed clock would
             // otherwise see envelope timestamps jump to wall-clock time
             // (breaking same-turn ts monotonicity for run-log ordering,
             // attribution and deterministic replay assertions).
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id: self.last_turn_id(),
             kind,
             origin: None,
@@ -789,16 +787,13 @@ impl AgentLoop {
     /// rebuilds apply. On a fresh loop (boot resume, the memory/dream child
     /// loops) each drop is a no-op.
     pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
-        self.messages = crate::context::MessageStore::new();
+        self.prefix.replace_store(messages);
         // Every conversation-derived surface drops with the replaced store
         // (contract 200 single finalization; 178 anchor rule) — the reset
         // arm of the shared tail; the loaded history owns its sent
         // discipline through `mark_sent` below.
         self.finish_store_replacement(None, true);
-        for message in messages {
-            self.messages.push(message);
-        }
-        self.messages.mark_sent();
+        self.prefix.messages_mut().mark_sent();
         self.publish_ctx_snapshot();
     }
 
@@ -810,7 +805,7 @@ impl AgentLoop {
     pub fn user_prompt_event(&self, text: &str, images: Vec<UserImagePart>) -> Event {
         Event {
             seq: 0,
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id: self.next_turn_id(),
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
@@ -904,7 +899,9 @@ impl AgentLoop {
                 height,
             }
         }));
-        self.messages.push(ChatMessage::user_parts(parts));
+        self.prefix
+            .messages_mut()
+            .push(ChatMessage::user_parts(parts));
         self.publish_ctx_snapshot();
         self.hook_plane.hand_off_prompt(text);
         let event_images = images

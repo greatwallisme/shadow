@@ -5,7 +5,6 @@
 //! and no vendor-specific provider code lives here.
 
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -23,6 +22,7 @@ use crate::toolkit::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrato
 mod compaction;
 mod events;
 mod hooks;
+mod planes;
 mod title;
 mod turn;
 
@@ -40,6 +40,7 @@ pub use self::compaction::{
 // its drained completions through this one function.
 pub use self::hooks::rewake_notice_kind;
 use self::hooks::{HookPlane, HookVerdict};
+use self::planes::{BudgetState, CompactionState, Deps, PrefixState, Reminders, TurnPolicy};
 pub use self::title::{clean_title, conversation_tail_text, generate_session_title};
 
 // The reminder's lead sentence (contract 174) lives in the prompt texts
@@ -457,44 +458,42 @@ impl InjectionGates {
 /// The agent main loop.
 #[derive(Debug)]
 pub struct AgentLoop {
-    provider: Arc<dyn Provider>,
-    registry: Arc<ToolRegistry>,
-    orchestrator: Arc<ToolOrchestrator>,
-    context: Arc<ToolContext>,
-    clock: Arc<dyn Clock>,
-    /// Conversation storage enforcing assistant-message immutability after
-    /// send (contract 005 / 039): once a turn's assistant reply is pushed, it
-    /// is frozen and can no longer be mutated.
-    messages: MessageStore,
-    /// Prefix-stability manager: freezes the system prompt, caches the tool
-    /// schema once per session and builds the byte-stable wire prefix. Every
-    /// request and fingerprint is built through this single source (contract
-    /// 005 / 039) — the loop never rebuilds the prefix independently.
-    context_manager: Arc<ContextManager>,
-    /// Memoized serialized tool table, so the schema is serialized once per
-    /// session instead of once per request (contract 039).
-    schema_memo: Arc<RwLock<Option<Vec<u8>>>>,
-    /// The session-frozen environment snapshot (contract 158 review
-    /// revision): collected on the first assembly and reused verbatim by
-    /// every recomposition (the 062/159 fingerprint rebuild re-composes the
-    /// prompt but must never re-collect — re-collection would let an
-    /// on-disk change like a removed `.git` flip a session-stable field
-    /// mid-session and break the frozen prefix). The ONE sanctioned
-    /// overwrite is contract 230's `set_working_dir`: the operator moved
-    /// the session, so the snapshot rebuilds for the new directory.
-    environment_memo: Arc<RwLock<Option<crate::prompt::SessionPromptContext>>>,
-    /// The session-frozen LOCAL calendar day (review fix PR-3): read once
-    /// at the first prompt composition and reused verbatim — the prompt
-    /// tail's date rides the environment snapshot under the Full profile
-    /// and this memo directly under the Minimal profile (which skips
-    /// environment collection, contract 206). `ContextManager::current_date`
-    /// is the separate session-frozen UTC accessor — it enters neither the
-    /// fingerprint nor the request body (contract 005 revision; CTX-10
-    /// retirement, batch 4b).
-    /// Production wiring shares this slot with the subagent runtime
-    /// ([`Self::session_date_slot`]), so child prefixes freeze the SAME
-    /// single clock read.
-    date_memo: SessionDateSlot,
+    /// The injected dependencies (cluster A, B14): provider, registry,
+    /// orchestrator, tool context and clock — installed at construction and
+    /// reached immutably from every face.
+    deps: Deps,
+    /// The conversation-and-prefix plane (cluster B, B14): the message store,
+    /// the prefix manager, the serialized tool table and the two
+    /// session-frozen snapshots. The frozen memos are reached only through
+    /// closures that run ONCE, and the store replacement is ONE method — the
+    /// two invariants the cache-prefix law rests on.
+    prefix: PrefixState,
+    /// The meter-and-budget plane (cluster D, B14): the turn / compaction id
+    /// counters, the request memo, the cache-usage recorder with its two live
+    /// publication handles, this turn's usage report and the output ceiling.
+    /// Its `/clear` reset is ONE method because the counters, the memo and
+    /// the usage window must restart together.
+    budget: BudgetState,
+    /// The turn policy plane (cluster G, B14): the whole-turn wall clock, the
+    /// reactive overflow-recovery arm with its one-shot gates, the mid-stream
+    /// retry ladder and the stop-hook suppression latch. The retry budget is
+    /// ONE type here because its halves are only meaningful as
+    /// `budget - remaining` — the attempt number the `StreamRetried` event
+    /// reports — so a caller cannot re-arm one half and read the other.
+    policy: TurnPolicy,
+    /// The injection-and-reminder plane (cluster H, B14): the queued
+    /// post-dream notices, the lazy instruction tracker, the task-reminder
+    /// switch and the turn's bounded-injection gates. The caps live behind
+    /// count-and-warn methods here, so "count up to the cap, warn exactly
+    /// once" cannot be re-derived wrongly by a new call site.
+    reminders: Reminders,
+    /// The compaction-and-metering plane (cluster E, B14): the round's
+    /// inputs, the head boundary with the priced anchor, the sticky
+    /// conversation node, the collapse face, and the auto breaker with its
+    /// live `compacting` flag. The derived faces are dropped TOGETHER
+    /// ([`CompactionState::finish_store_replacement`]) because a surviving
+    /// half re-prices the wrong conversation.
+    compaction: CompactionState,
     /// The emission pipeline (B12): the retained failure view, the
     /// producer-side mirror, the open-delta run, the tap, the live bus, the
     /// control-plane queue, the live-forward ledger and the live-only debug
@@ -506,208 +505,14 @@ pub struct AgentLoop {
     /// [`EventPlane::re_baseline`] the only turn reset, and
     /// [`EventPlane::drain_pending`] the only control-plane drain.
     events: EventPlane,
-    /// Queued post-dream stale notices (contract 180 2026-09-23): the
-    /// background dream task cannot touch the live conversation, so it
-    /// parks the composed notice here (through the recaller's observe) and
-    /// the NEXT turn head drains it through the tail-reminder channel —
-    /// tail-append growth, the cache-prefix law intact at every assembly
-    /// point. Interior-mutable: the parking side holds only `&AgentLoop`.
-    pending_memory_notices: std::sync::Mutex<Vec<crate::memory::MemoryStaleNotice>>,
     /// Cancellation plane (contracts 048/153): flag + generation, owned by
     /// the [`CancelFlag`] component — the consistency protocol (epoch-guarded
     /// reset) lives there, and the loop reaches it only through its methods.
     cancel: CancelFlag,
-    /// Opt-in whole-turn wall clock (`None` by default — the reference
-    /// harnesses bound a turn by provider idle timeouts and the context
-    /// window, never a whole-turn deadline; shadow-143). When set, the turn
-    /// ends as `TimedOut` with an `interrupted` error event.
-    turn_timeout: Option<Duration>,
-    /// Tool names whose successful call ENDS the turn's tool-round loop
-    /// (2026-10-20). Empty by default: a plain loop keeps the shadow-143
-    /// "no iteration ceiling" semantics. Armed by the delegation path, where
-    /// the child is given a reporting tool precisely so that submitting its
-    /// deliverable IS the terminal state — without it a finder has no way to
-    /// signal completion and can only keep searching.
-    round_terminating_tools: Vec<String>,
-    /// Session output ceiling override (`[provider.<name>] max_output_tokens`
-    /// config key). `None` keeps `ChatRequest::max_tokens` off the wire so
-    /// DeepSeek/OpenAI endpoints apply their own default; Anthropic resolves
-    /// its REQUIRED field from the capability table instead (shadow-144).
-    max_output_tokens: Option<u64>,
-    turn_counter: usize,
-    /// Dedicated compaction id counter (contract 075): each compaction round
-    /// allocates a `compact-<n>` turn id from this monotonic counter so the
-    /// Compaction event never shares a turn id with the next real turn.
-    compact_counter: usize,
-    /// The length of the head-protected block a rebuild round installed
-    /// (contract 173 review fix): `[file state]` + summary + keep region.
-    /// `None` before the first rebuild and after `/clear`-class resets. This
-    /// is the PRIMARY source for micro-compaction's head boundary — produced
-    /// where the shape is known exactly — while compaction's own lexical
-    /// walk (`rebuild_head_end`) stays as the resume/lost-provenance
-    /// fallback. Deriving this boundary lexically is ambiguous (the first
-    /// kept message may share the summary's role), which is why the loop
-    /// records it instead of re-guessing it later.
-    rebuild_head_len: Option<usize>,
-    /// Per-turn request memoization (contract 068): the request messages built
-    /// at the previous provider phase, so a multi-phase turn appends only the
-    /// messages the store gained since instead of re-cloning the whole
-    /// conversation every phase. Reset at the start of each turn; never shared
-    /// across turns.
-    request_cache: Option<RequestCache>,
-    /// Per-session cache usage recorder (contract 020). Fed from the
-    /// providers' terminal usage chunks; read via [`AgentLoop::cache_diagnostics`].
-    cache_diagnostics: CacheDiagnostics,
-    /// The provider's usage report from the most recent provider phase of the
-    /// CURRENT turn (shadow-162 review fix): captured where the
-    /// `TurnUsage` event is emitted and consumed by the turn's
-    /// `TurnCompleted` terminal event, so the boundary is self-contained.
-    /// `take`n at the turn end; a turn whose provider never reported usage
-    /// carries `None`.
-    last_turn_usage: Option<(u64, u64, u64)>,
-    /// The durable usage anchor for the ctx snapshot (contract 181
-    /// revision): the most recent provider report paired with the store
-    /// length it covered, RETAINED across turns (`last_turn_usage` is
-    /// `take`n at `TurnCompleted` — the anchor must survive it). Messages
-    /// BEYOND the covered length (post-report tool rounds, compaction
-    /// restore messages, new prompts) estimate locally on top.
-    usage_anchor: Option<(u64, u64, u64, usize)>,
-    /// The [`Self::collapse_savings`] snapshot taken when the anchor was
-    /// last priced (contract 200 批3b修订, third-party review C-14): a
-    /// collapse stage lands at TURN END — after the request the anchor
-    /// prices — so the anchor's total still carries the newly staged spans
-    /// at full size. The projected view sheds exactly the savings that
-    /// appeared SINCE the anchor was set; the next usage chunk re-prices
-    /// the projected face and re-snapshots. Kept in sync with the anchor:
-    /// set at the pricing site, cleared where the anchor is dropped.
-    anchor_savings_baseline: u64,
-    /// The conversation node of the prefix fingerprint (contract 190 批3b
-    /// 修订, third-party review DIAG-1, user verdict = stable tail): a
-    /// STICKY hash of the stable conversation prefix, re-anchored only when
-    /// the prefix is REWRITTEN. At every `run_turn` entry the stable
-    /// prefix (the store minus this turn's just-injected prompt) is folded
-    /// into a rolling digest; if the messages up to the anchored length
-    /// still fold to the anchored hash the store has only APPENDED — the
-    /// node stays (a provider prefix cache is append-tolerant, so
-    /// TtlExpired / IdleGap / ServerSide stay attributable). A hash
-    /// mismatch or a shorter prefix means a history rewrite (compact /
-    /// rewind / resume reconstruction): the node re-derives and
-    /// ConversationChanged fires. (The first cut hashed only the previous
-    /// turn's tail message per turn — real replies differ turn over turn,
-    /// so the node still moved and the causes stayed masked; the sticky
-    /// prefix anchor is what actually pins append-invariance.)
-    conversation_node: u64,
-    /// The anchored stable-prefix length feeding [`Self::conversation_node`].
-    conversation_anchor_len: usize,
-    /// The rolling digest of `messages[..conversation_anchor_len]`.
-    conversation_anchor_hash: u64,
-    /// The production compaction driver (contract 102): when present, the turn
-    /// start drives time-based micro-compaction and the auto-compaction
-    /// threshold so `micro_compact` / `should_compact` are no longer
-    /// test-only. `None` in tests that do not wire a compactor.
-    compactor: Option<Arc<crate::compaction::Compactor>>,
-    /// The file state carried into an auto-compaction round (tracks paths the
-    /// session read/modified). Rebuilt by the CLI per session; empty in tests.
-    file_state: crate::compaction::FileState,
-    /// The session summary path consulted by the session-memory strategy
-    /// during auto-compaction; `None` falls back to the full strategy.
-    session_summary_path: Option<std::path::PathBuf>,
     /// When the most recent assistant message was produced; feeds the
     /// time-based micro-compaction idle check (contract 102). `None` until the
     /// first assistant reply lands.
     last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Lazy module-level instruction channel (contract 172): records
-    /// successful `read` hits below the cwd and injects the directory
-    /// chain's instruction files as tail `<system-reminder>` user messages
-    /// at the start of the next turn. `None` disables the channel entirely
-    /// — the untrusted-project gate (zero reads, zero injections, absolute
-    /// rule) and tests that predate the channel.
-    lazy_instructions: Option<Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>>,
-    /// Whether the turn-boundary task reminder is enabled (contract 174
-    /// revision: the `todo.reminder_enabled` config switch, read once at
-    /// assembly by the CLI). Default on.
-    task_reminder_enabled: bool,
-    /// The turn's bounded-injection gates (contracts 174 / 229): the
-    /// reminder's touch accumulator and idle counter, the stop-continuation
-    /// and subagent-feedback caps, and the exactly-one-warning latch — the
-    /// whole "each injection fires at most once per turn" face in one
-    /// owned field.
-    injection: InjectionGates,
-    /// Consecutive failed AUTO-compaction rounds (contract 027 revision
-    /// 2026-09-02): at [`crate::compaction::MAX_AUTO_COMPACTION_FAILURES`]
-    /// the turn-start trigger stops dispatching provider calls. Reset by any
-    /// successful auto round; never advanced by `Busy` (a concurrent round
-    /// is not a failure) and never consulted by manual `/compact`. Session-
-    /// scoped like the breaker it mirrors; not persisted (a resume starts
-    /// with a fresh provider session, the same v1 reasoning as
-    /// `turns_since_todo_touch`).
-    auto_compact_failures: u32,
-    /// True once the breaker-open notice has been emitted (contract 027
-    /// revision 2026-09-02, b5a00b6 review C4): the give-up state must be
-    /// OBSERVABLE, but one notice per session suffices — an Error event on
-    /// every over-threshold turn would spam the timeline. Re-armed by the
-    /// same success that resets the counter, so a re-trip re-notices.
-    auto_compact_breaker_notice: OnceGate,
-    /// Whether the reactive overflow-recovery arm is installed (contract
-    /// 198): only the main loop's assembly turns it on. A subagent child
-    /// loop keeps it off — its truncating compactor has no recovery budget,
-    /// and a nested recovery arm could recurse through the summary
-    /// generator's own requests (those bypass the arm by construction, but
-    /// the scope rule stays explicit).
-    reactive_recovery_enabled: bool,
-    /// The overflow-recovery chain's per-turn budgets and its request-view
-    /// projection (contract 198).
-    recovery: RecoveryGates,
-    /// Remaining mid-stream retry budget for the CURRENT DISPATCH ROUND
-    /// (contract 216 revision): when the provider's `with_idle_timeout`
-    /// kills a flowing stream, the SAME request is rebuilt from the message
-    /// store and re-sent after a bounded exponential backoff — the codex
-    /// `responses_retry.rs` structure. Identical bytes keep the warm cache
-    /// prefix, so a transient gateway stall heals instead of killing the
-    /// turn (the 2026-09-20 Ark incident: five healthy-but-stalled streams
-    /// died at the 30s mark, every manual resubmit succeeded). Re-armed at
-    /// every dispatch round in `drive_turn` — codex declares its retry
-    /// state inside the per-sampling-step function, so one round's stalls
-    /// never tax the next; the subagent loop inherits the same budget.
-    stream_retry_remaining: u32,
-    /// The configured mid-stream retry budget (contract 216): the
-    /// `[provider.<name>] stream_max_retries` config value, defaulting to
-    /// [`turn::STREAM_RETRY_BUDGET`]. Re-armed into
-    /// `stream_retry_remaining` at every dispatch round; `0` keeps the
-    /// single attempt with no re-sends.
-    stream_retry_budget: u32,
-    /// Set when the recovery chain exhausts (contract 198): the
-    /// finalization's Error and TurnCompleted events must NOT dispatch the
-    /// Stop/StopFailure hook faces (the death-spiral guard — CC
-    /// query.ts:1143-1147; hooks inject more tokens each cycle).
-    /// `Spent` IS the suppression; the TurnCompleted emission consumes it
-    /// (re-arms), so a later turn dispatches hooks normally again.
-    suppress_stop_hooks: OnceGate,
-    /// The context-collapse store (contract 200): staged spans over the
-    /// live store's message ranges, MEMORY-ONLY — a restart loses every
-    /// span and the 027 auto-compaction remains the fallback. Empty unless
-    /// the collapse face is enabled on this loop.
-    collapse_store: crate::compaction::collapse::CollapseStore,
-    /// Whether the collapse face is installed (contract 200 scope rule):
-    /// only the main loop's assembly enables it; subagent child loops never
-    /// stage and never drain.
-    collapse_enabled: bool,
-    /// `compaction.collapse_model` (contract 200): the span summary
-    /// request's model override. `None` keeps the main model through its
-    /// single source.
-    collapse_model: Option<String>,
-    /// `compaction.collapse_stage_tokens` (contract 200): the staging
-    /// threshold override. `None` derives 70% of the auto-compaction
-    /// threshold from the ContextBudget.
-    collapse_stage_tokens: Option<u64>,
-    /// The LOCAL staging breaker (contract 200): consecutive span-summary
-    /// failures; at [`crate::compaction::collapse::COLLAPSE_STAGE_FAILURE_LIMIT`]
-    /// staging stops. Never counted into the 027 global breaker; one
-    /// success clears it.
-    collapse_summary_failures: u32,
-    /// The one-shot drain transfer gate (contract 200): a real overflow
-    /// drains the staged spans at most once per turn.
-    collapse_drained_this_turn: OnceGate,
     /// The hook plane (contracts 163 / 184 / 228 / 229): the installed
     /// runner, the hook-side shared state, the pre-face tool-input capture
     /// pool and the two prompt-face hand-off slots — ONE owned field so the
@@ -716,34 +521,6 @@ pub struct AgentLoop {
     /// `impl` block reaching a bare field. Every access goes through
     /// [`HookPlane`]'s methods.
     hook_plane: HookPlane,
-    /// Contract 229 review fix: the `compact-<n>` turn id a pending manual
-    /// grade round already announced — `compact_session` consumes it so the
-    /// `pre_compact` face and the round's `Compaction` event share ONE id
-    /// (the pre-fix shape burned two ids per hooked round and split the
-    /// audit grouping: a ghost compact-N with no Compaction event).
-    pending_compaction_turn: Option<String>,
-    /// Live ctx-usage snapshot (contract 176): `(used_tokens, window_tokens)`
-    /// published after every message-store structural change so the
-    /// presentation layer reads the current estimate mid-turn without
-    /// borrowing the agent (the pinned `run_turn` future holds the `&mut`).
-    /// `estimate_tokens_messages` stays the single estimation source — the
-    /// snapshot is only its publication channel. Cheap: one u64 multiply/add
-    /// per store mutation, no allocation.
-    ctx_snapshot: CtxSnapshot,
-    /// Live hit-rate snapshot (2026-09-10 revision of contract 176):
-    /// tenths-of-a-percent steady-state rate published after every
-    /// diagnostics record so the ticker refreshes the footer mid-turn
-    /// without borrowing the agent. `CacheDiagnostics` stays the single
-    /// computation source — the snapshot is only its publication channel.
-    hit_rate_snapshot: HitRateSnapshot,
-    /// Live compaction-round flag (contract 027 revision 2026-09-29b): set
-    /// for the duration of an AUTO threshold round's summary request and
-    /// cleared on both outcomes, so the TUI turn ticker lights the dedicated
-    /// `compacting` word mid-turn without borrowing the agent (the same
-    /// live-handle family as the ctx/hit snapshots — the pinned `run_turn`
-    /// future holds the `&mut`). Manual faces keep their host-side flag;
-    /// micro rounds are mechanical-instant and never set it.
-    compaction_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Result of one provider request phase.
@@ -821,67 +598,31 @@ impl AgentLoop {
         let capability_window = capability.context_window;
         let capability_max_output = capability.max_output_tokens;
         let loop_ = Self {
-            provider,
-            registry,
             // `Arc` (review fix 187-F7 live forwarding): the tool segment's
             // select loop clones the handle out so the running tools hold a
             // future that does NOT borrow `self`, while the loop still
             // emits live-forwarded child events through `emit_event` mid-
             // segment. Cheap — the orchestrator is an immutable registry +
             // limits pair.
-            orchestrator: Arc::new(orchestrator),
-            context,
-            clock: Arc::new(SystemClock),
-            messages: MessageStore::new(),
-            context_manager: Arc::new(ContextManager::new(
+            deps: Deps::new(
+                provider,
+                registry,
+                Arc::new(orchestrator),
+                context,
+                Arc::new(SystemClock),
+            ),
+            prefix: PrefixState::new(Arc::new(ContextManager::new(
                 capability_window,
                 capability_max_output,
-            )),
-            schema_memo: Arc::new(RwLock::new(None)),
-            environment_memo: Arc::new(RwLock::new(None)),
-            date_memo: Arc::new(RwLock::new(None)),
+            ))),
+            budget: BudgetState::new(),
+            policy: TurnPolicy::new(turn::STREAM_RETRY_BUDGET),
+            reminders: Reminders::new(),
+            compaction: CompactionState::new(),
             events: EventPlane::new(),
-            pending_memory_notices: std::sync::Mutex::new(Vec::new()),
             cancel,
-            turn_timeout: None,
-            round_terminating_tools: Vec::new(),
-            max_output_tokens: None,
-            turn_counter: 0,
-            compact_counter: 0,
-            rebuild_head_len: None,
-            request_cache: None,
-            cache_diagnostics: CacheDiagnostics::new(),
-            last_turn_usage: None,
-            usage_anchor: None,
-            anchor_savings_baseline: 0,
-            conversation_node: 0,
-            conversation_anchor_len: 0,
-            conversation_anchor_hash: 0,
-            compactor: None,
-            file_state: crate::compaction::FileState::default(),
-            session_summary_path: None,
             last_assistant_at: None,
-            lazy_instructions: None,
-            task_reminder_enabled: true,
-            injection: InjectionGates::default(),
-            auto_compact_failures: 0,
-            auto_compact_breaker_notice: OnceGate::default(),
-            reactive_recovery_enabled: false,
-            recovery: RecoveryGates::default(),
-            stream_retry_budget: turn::STREAM_RETRY_BUDGET,
-            stream_retry_remaining: turn::STREAM_RETRY_BUDGET,
-            suppress_stop_hooks: OnceGate::default(),
-            collapse_store: crate::compaction::collapse::CollapseStore::new(),
-            collapse_enabled: false,
-            collapse_model: None,
-            collapse_stage_tokens: None,
-            collapse_summary_failures: 0,
-            collapse_drained_this_turn: OnceGate::default(),
             hook_plane: HookPlane::new(),
-            pending_compaction_turn: None,
-            ctx_snapshot: CtxSnapshot::new(),
-            hit_rate_snapshot: HitRateSnapshot::new(),
-            compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // The window publishes at birth: a handle taken before the first
         // turn already reports the effective window (used stays 0).
@@ -897,7 +638,7 @@ impl AgentLoop {
     /// scope rule is contract-pinned, not incidental).
     #[must_use]
     pub fn with_reactive_recovery(mut self) -> Self {
-        self.reactive_recovery_enabled = true;
+        self.policy.install_reactive_recovery();
         self
     }
 
@@ -913,9 +654,7 @@ impl AgentLoop {
     /// entries stage on silent defaults (2026-10-13 batch-6 #6).
     #[must_use]
     pub fn with_collapse(mut self, settings: shadow_config::CollapseSettings) -> Self {
-        self.collapse_enabled = true;
-        self.collapse_model = settings.collapse_model;
-        self.collapse_stage_tokens = settings.collapse_stage_tokens;
+        self.compaction.install_collapse(settings);
         self
     }
 
@@ -926,13 +665,13 @@ impl AgentLoop {
     /// entry-point guards pin the source text instead).
     #[must_use]
     pub fn collapse_settings(&self) -> (Option<&str>, Option<u64>) {
-        (self.collapse_model.as_deref(), self.collapse_stage_tokens)
+        self.compaction.collapse_settings()
     }
 
     /// Installs a clock (deterministic tests).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
+        self.deps.set_clock(clock);
         self
     }
 
@@ -950,7 +689,7 @@ impl AgentLoop {
     /// context window.
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
-        self.turn_timeout = Some(timeout);
+        self.policy.set_turn_timeout(timeout);
         self
     }
 
@@ -961,7 +700,7 @@ impl AgentLoop {
     /// funnel (run / interactive / serve).
     #[must_use]
     pub fn with_stream_retry_budget(mut self, budget: u32) -> Self {
-        self.stream_retry_budget = budget;
+        self.policy.set_stream_retry_budget(budget);
         self
     }
 
@@ -970,7 +709,7 @@ impl AgentLoop {
     /// loop's built-in constant.
     #[must_use]
     pub fn stream_retry_budget(&self) -> u32 {
-        self.stream_retry_budget
+        self.policy.stream_retry_budget()
     }
 
     /// Overrides the session context window (the
@@ -1007,8 +746,8 @@ impl AgentLoop {
     /// call BEFORE seeding the system prompt or any latch state.
     #[must_use]
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u64>) -> Self {
-        self.max_output_tokens = max_output_tokens;
-        let context_window = self.context_manager.budget().context_window;
+        self.budget.set_max_output_tokens(max_output_tokens);
+        let context_window = self.prefix.manager().budget().context_window;
         self.rebuild_budget(context_window, self.resolved_max_output_tokens());
         self
     }
@@ -1021,11 +760,14 @@ impl AgentLoop {
     /// half would run threshold judgements on the birth budget (shadow-147;
     /// contract 144 revision 2026-09-26 review fix F3).
     fn rebuild_budget(&mut self, context_window: u64, max_output_tokens: u64) {
-        self.context_manager = Arc::new(ContextManager::new(context_window, max_output_tokens));
-        if let Some(compactor) = self.compactor.take() {
-            self.compactor = Some(Arc::new(
+        self.prefix.set_manager(Arc::new(ContextManager::new(
+            context_window,
+            max_output_tokens,
+        )));
+        if let Some(compactor) = self.compaction.take_compactor() {
+            self.compaction.set_compactor(Some(Arc::new(
                 compactor.resized_for_window(context_window, max_output_tokens),
-            ));
+            )));
         }
         self.publish_ctx_snapshot();
     }
@@ -1033,7 +775,7 @@ impl AgentLoop {
     /// The resolved context window backing this session's budget.
     #[must_use]
     pub fn context_window(&self) -> u64 {
-        self.context_manager.budget().context_window
+        self.prefix.manager().budget().context_window
     }
 
     /// The resolved output ceiling backing this session's budget: the config
@@ -1042,14 +784,15 @@ impl AgentLoop {
     /// budget consumer shares one shape (144 revision 2026-09-26).
     #[must_use]
     pub fn resolved_max_output_tokens(&self) -> u64 {
-        self.max_output_tokens
-            .unwrap_or_else(|| self.provider.capability().max_output_tokens)
+        self.budget
+            .max_output_tokens()
+            .unwrap_or_else(|| self.deps.provider().capability().max_output_tokens)
     }
 
     /// The opt-in whole-turn timeout (`None` when unbounded — shadow-143).
     #[must_use]
     pub fn turn_timeout(&self) -> Option<Duration> {
-        self.turn_timeout
+        self.policy.turn_timeout()
     }
 
     /// Arms the tools whose successful call terminates this loop's tool-round
@@ -1058,7 +801,7 @@ impl AgentLoop {
     /// empty list keeps a bare loop's shadow-143 semantics (no ceiling).
     #[must_use]
     pub fn with_round_terminating_tools(mut self, tools: Vec<String>) -> Self {
-        self.round_terminating_tools = tools;
+        self.budget.set_round_terminating_tools(tools);
         self
     }
 
@@ -1073,9 +816,7 @@ impl AgentLoop {
     /// [`Self::with_round_terminating_tools`]).
     #[must_use]
     pub fn terminates_round(&self, tool_name: &str) -> bool {
-        self.round_terminating_tools
-            .iter()
-            .any(|armed| armed == tool_name)
+        self.budget.terminates_round(tool_name)
     }
 
     /// The session output ceiling override feeding every outgoing request
@@ -1083,14 +824,14 @@ impl AgentLoop {
     /// shadow-144); embedders and tests inspect the applied limits.
     #[must_use]
     pub fn max_output_tokens(&self) -> Option<u64> {
-        self.max_output_tokens
+        self.budget.max_output_tokens()
     }
 
     /// Installs a prefix-stability manager (contract 039). Tests wire a shared
     /// manager so the loop's wire prefix and fingerprint are observable.
     #[must_use]
     pub fn with_context_manager(mut self, manager: Arc<ContextManager>) -> Self {
-        self.context_manager = manager;
+        self.prefix.set_manager(manager);
         self.publish_ctx_snapshot();
         self
     }
@@ -1106,7 +847,7 @@ impl AgentLoop {
         mut self,
         tracker: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
     ) -> Self {
-        self.lazy_instructions = Some(tracker);
+        self.reminders.install_lazy(tracker);
         self
     }
 
@@ -1117,7 +858,7 @@ impl AgentLoop {
         &mut self,
         tracker: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
     ) {
-        self.lazy_instructions = Some(tracker);
+        self.reminders.install_lazy(tracker);
     }
 
     /// The number of paths currently held in the lazy-injection dedup set
@@ -1127,14 +868,14 @@ impl AgentLoop {
     /// armed the tracker (contract 205 review F1).
     #[must_use]
     pub fn lazy_injected_count(&self) -> Option<usize> {
-        let tracker = self.lazy_instructions.as_ref()?;
+        let tracker = self.reminders.lazy()?;
         Some(shadow_protocol::lock::lock(tracker).injected_len())
     }
 
     /// The prefix-stability manager this loop builds requests through.
     #[must_use]
     pub fn context_manager(&self) -> &ContextManager {
-        &self.context_manager
+        self.prefix.manager()
     }
 
     /// The tool registry this session runs with (contract 158): the shared
@@ -1143,7 +884,7 @@ impl AgentLoop {
     /// table cannot drift.
     #[must_use]
     pub fn registry(&self) -> &Arc<ToolRegistry> {
-        &self.registry
+        self.deps.registry()
     }
 
     /// The session's tool context (contract 158): the shared assembly reads
@@ -1151,7 +892,7 @@ impl AgentLoop {
     /// the same context the tools execute against.
     #[must_use]
     pub fn tool_context(&self) -> &Arc<ToolContext> {
-        &self.context
+        self.deps.context()
     }
 
     /// The session-frozen prompt context (contract 158 review revision):
@@ -1165,9 +906,8 @@ impl AgentLoop {
     #[must_use]
     pub fn frozen_prompt_context(&self) -> crate::prompt::SessionPromptContext {
         let date = self.frozen_session_date();
-        let mut memo = shadow_protocol::lock::write(&self.environment_memo);
-        memo.get_or_insert_with(|| {
-            let mut context = crate::prompt::collect_context(&self.context.cwd().get());
+        self.prefix.frozen_environment(|| {
+            let mut context = crate::prompt::collect_context(&self.deps.context().cwd().get());
             // The date stamp lives INSIDE the insertion closure (review
             // round fix): the collect_context clock read is overwritten once
             // at insert and never again — the memo keeps write-once
@@ -1175,7 +915,6 @@ impl AgentLoop {
             context.date = date;
             context
         })
-        .clone()
     }
 
     /// The session-frozen LOCAL calendar day (review fix PR-3): read once
@@ -1184,8 +923,7 @@ impl AgentLoop {
     /// it directly instead of paying the snapshot's discovery probes.
     #[must_use]
     pub fn frozen_session_date(&self) -> chrono::NaiveDate {
-        let mut memo = shadow_protocol::lock::write(&self.date_memo);
-        *memo.get_or_insert_with(crate::prompt::assembly_local_date)
+        self.prefix.frozen_date(crate::prompt::assembly_local_date)
     }
 
     /// Re-points the session working directory (contract 230, the core half
@@ -1209,11 +947,11 @@ impl AgentLoop {
         &self,
         dir: std::path::PathBuf,
     ) -> Result<std::path::PathBuf, String> {
-        let old = self.context.cwd().get();
-        self.context.cwd().set(dir.clone());
+        let old = self.deps.context().cwd().get();
+        self.deps.context().cwd().set(dir.clone());
         let mut context = crate::prompt::collect_context(&dir);
         context.date = self.frozen_session_date();
-        *shadow_protocol::lock::write(&self.environment_memo) = Some(context);
+        self.prefix.recollect_environment(context);
         let hook_context = shadow_hooks::HookContext {
             payload: shadow_hooks::EventPayload::CwdChanged {
                 from: old.clone(),
@@ -1238,7 +976,7 @@ impl AgentLoop {
         &self,
         dir: std::path::PathBuf,
     ) -> Result<Vec<std::path::PathBuf>, String> {
-        let dirs = self.context.additional_dirs().insert(dir.clone());
+        let dirs = self.deps.context().additional_dirs().insert(dir.clone());
         let hook_context = shadow_hooks::HookContext {
             payload: shadow_hooks::EventPayload::DirAdded {
                 dir,
@@ -1247,7 +985,7 @@ impl AgentLoop {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
             },
-            ..self.hook_identity_context(self.context.cwd().get())
+            ..self.hook_identity_context(self.deps.context().cwd().get())
         };
         self.fire_host_event(shadow_hooks::HookEvent::DirAdded, hook_context)
             .await?;
@@ -1263,21 +1001,21 @@ impl AgentLoop {
     /// reads could still straddle local midnight).
     #[must_use]
     pub fn session_date_slot(&self) -> SessionDateSlot {
-        Arc::clone(&self.date_memo)
+        self.prefix.date_slot()
     }
 
     /// Freezes the session system prompt (contract 005). The CLI wires trusted
     /// project instructions here (contract 042); a second call is a no-op once
     /// the prompt is latched.
     pub fn set_system_prompt(&self, prompt: String) {
-        self.context_manager.set_system_prompt(prompt);
+        self.prefix.manager().set_system_prompt(prompt);
     }
 
     /// Enables or disables the turn-boundary task reminder (contract 174
     /// revision): the CLI assembly reads `todo.reminder_enabled` once and
     /// installs it here. Default on.
     pub fn set_task_reminder_enabled(&mut self, enabled: bool) {
-        self.task_reminder_enabled = enabled;
+        self.reminders.set_task_reminder_enabled(enabled);
     }
 
     /// The live session id snapshot (contract 174 revision): the current
@@ -1286,7 +1024,7 @@ impl AgentLoop {
     /// the cell mid-session. Delegates to the context's single read face
     /// (the poison semantics live in one place).
     fn session_id_snapshot(&self) -> Option<String> {
-        self.context.session_id_snapshot()
+        self.deps.context().session_id_snapshot()
     }
 
     /// Latches a mutable session flag (contract 005 / 062). First write wins
@@ -1298,13 +1036,13 @@ impl AgentLoop {
         if key.is_empty() {
             return Err(LoopError::EmptyLatchKey);
         }
-        Ok(self.context_manager.latch(key, value))
+        Ok(self.prefix.manager().latch(key, value))
     }
 
     /// The latched value for `key`, if any.
     #[must_use]
     pub fn latched(&self, key: &str) -> Option<String> {
-        self.context_manager.latched(key)
+        self.prefix.manager().latched(key)
     }
 
     /// Requests cancellation; the current turn aborts at the next checkpoint.
@@ -1346,7 +1084,7 @@ impl AgentLoop {
     /// recaller's observe, holding only `&AgentLoop`) needs no mutable
     /// access to the loop.
     pub fn queue_memory_notice(&self, notice: crate::memory::MemoryStaleNotice) {
-        shadow_protocol::lock::lock(&self.pending_memory_notices).push(notice);
+        self.reminders.queue_memory_notice(notice);
     }
 
     /// Applies a steering instruction to the conversation.
@@ -1362,14 +1100,14 @@ impl AgentLoop {
         if instruction.trim().is_empty() {
             return Err(LoopError::InvalidInject("instruction is empty".to_owned()));
         }
-        self.messages.push(ChatMessage::text(
+        self.prefix.messages_mut().push(ChatMessage::text(
             "user",
             format!("[system instruction] {instruction}"),
         ));
         self.publish_ctx_snapshot();
         self.events.queue_pending(Event {
             seq: 0,
-            ts: self.clock.now(),
+            ts: self.deps.now(),
             turn_id: self.next_turn_id(),
             kind: EventKind::Steer {
                 instruction: instruction.to_owned(),
@@ -1382,7 +1120,7 @@ impl AgentLoop {
     /// The current conversation messages.
     #[must_use]
     pub fn messages(&self) -> &[ChatMessage] {
-        self.messages.get()
+        self.prefix.conversation()
     }
 
     /// Clears the live conversation entirely (`/clear`, contract 178): the
@@ -1397,7 +1135,7 @@ impl AgentLoop {
     /// fork (`SessionStore::fork(.., Some(0))`), and the operator-facing
     /// feedback is the CLI's timeline notice.
     pub fn clear_session(&mut self) {
-        self.messages = crate::context::MessageStore::new();
+        self.prefix.replace_store(std::iter::empty::<ChatMessage>());
         // The cleared conversation drops every derived surface with it
         // (contract 200 single finalization; 178 anchor rule) — the reset
         // arm of the shared tail: staged spans, request memo, head boundary
@@ -1406,13 +1144,11 @@ impl AgentLoop {
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.
-        if let Some(source) = self.context.lsp_diagnostics() {
+        if let Some(source) = self.deps.context().lsp_diagnostics() {
             source.reset_diagnostics();
         }
         self.end_session_compact(true);
-        self.turn_counter = 0;
-        self.compact_counter = 0;
-        self.cache_diagnostics = CacheDiagnostics::new();
+        self.budget.reset_session();
         self.publish_hit_rate_snapshot();
         self.publish_ctx_snapshot();
     }
@@ -1424,14 +1160,14 @@ impl AgentLoop {
     /// freeze semantics are untouched. The schema memo is dropped so the next
     /// request re-reads the (changed) tool table from the registry.
     pub fn toolset_changed_rebuild(&self, prompt: String) {
-        self.context_manager.rebuild_system_prompt(prompt);
-        *shadow_protocol::lock::write(&self.schema_memo) = None;
+        self.prefix.manager().rebuild_system_prompt(prompt);
+        self.prefix.drop_schema_memo();
     }
 
     /// The conversation store; read for resume and immutability checks.
     #[must_use]
     pub fn message_store(&self) -> &MessageStore {
-        &self.messages
+        self.prefix.messages()
     }
 
     /// A shared handle to the live ctx-usage snapshot (contract 176): clone
@@ -1440,7 +1176,7 @@ impl AgentLoop {
     /// `estimate_tokens_messages` (the single source) at each publication.
     #[must_use]
     pub fn ctx_snapshot(&self) -> CtxSnapshot {
-        self.ctx_snapshot.clone()
+        self.budget.ctx_snapshot()
     }
 
     /// A shared handle to the live steady-state hit-rate snapshot (2026-09-10
@@ -1450,7 +1186,7 @@ impl AgentLoop {
     /// impossible while the turn runs, so the atomics are the only channel.
     #[must_use]
     pub fn hit_rate_snapshot(&self) -> HitRateSnapshot {
-        self.hit_rate_snapshot.clone()
+        self.budget.hit_rate_snapshot()
     }
 
     /// The live compaction-round handle (contract 027 revision 2026-09-29b):
@@ -1460,7 +1196,7 @@ impl AgentLoop {
     /// summary request is in flight.
     #[must_use]
     pub fn compaction_active_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.compaction_active)
+        self.compaction.active_handle()
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -1468,7 +1204,7 @@ impl AgentLoop {
     /// hit rate and break attribution from here.
     #[must_use]
     pub fn cache_diagnostics(&self) -> &CacheDiagnostics {
-        &self.cache_diagnostics
+        self.budget.cache_diagnostics()
     }
 
     /// Rebuilds the cache-diagnostics window from a resumed session's
@@ -1493,7 +1229,7 @@ impl AgentLoop {
         // held, so the footer resumes the same collapsed rate instead of
         // re-diluting a break the operator already watched.
         restored.fold_breaks();
-        self.cache_diagnostics = restored;
+        self.budget.set_cache_diagnostics(restored);
         self.publish_hit_rate_snapshot();
     }
 
@@ -1508,7 +1244,7 @@ impl AgentLoop {
     /// state (session headers, fork metadata) instead of hardcoding a name.
     #[must_use]
     pub fn model(&self) -> &str {
-        self.provider.model()
+        self.deps.provider().model()
     }
 
     /// The provider handle (contract 192): one clone point for host-side
@@ -1516,7 +1252,7 @@ impl AgentLoop {
     /// loop streams on, never a second provider instance.
     #[must_use]
     pub fn provider_handle(&self) -> Arc<dyn Provider> {
-        Arc::clone(&self.provider)
+        Arc::clone(self.deps.provider())
     }
 
     /// Swaps the provider's reasoning effort for the rest of the session
@@ -1533,21 +1269,23 @@ impl AgentLoop {
     /// every later break against the pre-compaction baseline to
     /// `LatchFlipped`.
     pub fn set_effort(&self, effort: shadow_provider::EffortLevel) {
-        self.provider.set_effort(effort);
-        self.context_manager
+        self.deps.provider().set_effort(effort);
+        self.prefix
+            .manager()
             .latch_override("effort", effort.as_str());
         // The Bash-child export face (REQ-SHADOW-042-CORE): the same write
         // mirrors into the shared context cell, so the very next command
         // sees the flipped level. Three faces, ONE write function — the
         // faces cannot drift because they cannot be written apart.
-        self.context
+        self.deps
+            .context()
             .set_effort_level(Some(effort.as_str().to_owned()));
     }
 
     /// The turn id the next `run_turn` will produce.
     #[must_use]
     pub fn next_turn_id(&self) -> String {
-        format!("turn-{}", self.turn_counter + 1)
+        self.budget.next_turn_id()
     }
 
     /// The live-only debug forwarding handle (contract 191): the `--debug`
@@ -1559,7 +1297,7 @@ impl AgentLoop {
     pub fn debug_trace_tx(&self) -> DebugTraceTx {
         DebugTraceTx::new(
             self.events.bus_sender(),
-            Arc::clone(&self.clock),
+            Arc::clone(self.deps.clock()),
             self.events.debug_seq(),
         )
     }
@@ -1579,13 +1317,13 @@ impl AgentLoop {
     /// inference also produced via `unwrap_or_default`).
     #[must_use]
     pub fn last_turn_id(&self) -> String {
-        format!("turn-{}", self.turn_counter)
+        self.budget.last_turn_id()
     }
 
     /// Seeds the per-turn counter (used when resuming a session so the new
     /// turn keeps a turn id that does not collide with the stored ones).
     pub fn set_turn_counter(&mut self, counter: usize) {
-        self.turn_counter = counter;
+        self.budget.set_turn_counter(counter);
     }
 
     /// Seeds the compaction counter on resume (contract 117): the resume
@@ -1594,7 +1332,7 @@ impl AgentLoop {
     /// never reuses a `compact-N` turn id a previous run already recorded
     /// (the `compact-*` id family lifecycle = create + resume seeding).
     pub fn set_compact_counter(&mut self, counter: usize) {
-        self.compact_counter = counter;
+        self.budget.set_compact_counter(counter);
     }
 }
 
