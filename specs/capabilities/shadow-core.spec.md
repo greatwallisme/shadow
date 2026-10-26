@@ -9503,3 +9503,14 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 外部模块读取权限门、超时或调用来源
   那么 只能经 permission()/timeout()/origin() 访问器读取，
   不得直接触达域内字段
+
+场景: 调用来源枚举恰为两变体且判定按变体测试
+  标签: critical
+  测试:
+    过滤: test_call_origin_is_an_exhaustive_two_variant_enum
+    层级: 守卫
+  假设 shadow-core 的 CallOrigin 生产段源码
+  当 扫描枚举变体与其 is_subagent 判定体
+  那么 变体恰为 Main/Subagent 两个（第三个变体不得存在），
+  is_subagent 必须写成 matches!(self, Self::Subagent)，
+  不得由「非 Main」反推——否则将来新增变体会被静默当作 Main

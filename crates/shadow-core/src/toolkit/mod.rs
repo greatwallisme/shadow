@@ -3255,12 +3255,64 @@ mod tests {
             "cancel stays the OnceLock turn-cancel cell (contract 153)"
         );
         assert!(
+            !production.contains(concat!("subagent_", "face: bool")),
+            "no bool face marker may return (the enum replaced it)"
+        );
+    }
+
+    #[test]
+    fn test_call_origin_is_an_exhaustive_two_variant_enum() {
+        // Structural guard (B11, the `CallOrigin` half): the call face is
+        // exactly `Main` and `Subagent`, mutually exclusive and exhaustive.
+        // A third variant would be a face no writer ever sets, and
+        // `matches!(.., Self::Subagent)` would then classify it as `Main`
+        // silently, with no compiler complaint — the same hole the settable
+        // bool had. The predicate is pinned too: it must TEST for `Subagent`,
+        // never infer it from the absence of `Main`, because those two forms
+        // agree only while the variant list above stays exactly two long.
+        let source = include_str!("mod.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
             production.contains("pub enum CallOrigin"),
             "the call face stays an exhaustive enum, never a settable bool"
         );
+        let enum_at = production
+            .find("pub enum CallOrigin {")
+            .expect("CallOrigin present");
+        let enum_tail = &production[enum_at..];
+        let enum_body = &enum_tail[..enum_tail.find("\n}\n").expect("CallOrigin body closes")];
+        let variants: Vec<&str> = enum_body
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_suffix(','))
+            .map(str::trim)
+            .filter(|word| {
+                word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .collect();
+        assert_eq!(
+            variants,
+            ["Main", "Subagent"],
+            "the call face is exactly two exhaustive variants"
+        );
+        let is_subagent_at = production
+            .find("pub fn is_subagent(self) -> bool {")
+            .expect("is_subagent present");
+        let is_subagent_tail = &production[is_subagent_at..];
+        let is_subagent_body = &is_subagent_tail[..is_subagent_tail
+            .find("\n    }\n")
+            .expect("is_subagent body closes")];
         assert!(
-            !production.contains(concat!("subagent_", "face: bool")),
-            "no bool face marker may return (the enum replaced it)"
+            is_subagent_body.contains("matches!(self, Self::Subagent)"),
+            "is_subagent must test for Subagent, not infer it from non-Main"
+        );
+        assert!(
+            !is_subagent_body.contains("Self::Main"),
+            "a non-Main inference turns a future third variant into a false Main"
         );
     }
 }
