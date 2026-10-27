@@ -402,11 +402,27 @@ async fn test_failed_continue_proceeds() {
     assert!(summary.has_errors(), "the failure is recorded");
 }
 
+/// A RAII cleanup guard for a temp fixture path (file or directory): removed
+/// when the guard drops, so a test run leaves nothing under the system temp
+/// dir even when an assertion fails mid-test.
+struct TempPathGuard(std::path::PathBuf);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_async_hook_non_blocking() {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let marker = std::env::temp_dir().join(format!("shadow-hook-async-{}-{n}", std::process::id()));
+    let _marker_guard = TempPathGuard(marker.clone());
     let _ = std::fs::remove_file(&marker);
 
     let mut registry = HookRegistry::new();
@@ -435,7 +451,6 @@ async fn test_async_hook_non_blocking() {
     // The background task completes on its own.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(marker.exists(), "the background hook completed");
-    let _ = std::fs::remove_file(&marker);
 }
 
 #[tokio::test]
@@ -451,6 +466,7 @@ async fn test_in_flight_registry_stays_bounded() {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
+    let _bounded_guard = TempPathGuard(path.clone());
     let _ = std::fs::remove_file(&path);
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(
@@ -1887,6 +1903,7 @@ async fn test_hook_bare_name_resolves_via_seeded_path() {
     // After env_clear, PATH is seeded so a bare program name resolves even
     // when the whitelist does not include PATH (contract 079).
     let dir = std::env::temp_dir().join(format!("shadow-hook-path-{}", std::process::id()));
+    let _dir_guard = TempPathGuard(dir.clone());
     std::fs::create_dir_all(&dir).expect("dir creates");
     write_dummy_hook(&dir);
     let program = if cfg!(windows) {
@@ -1923,7 +1940,6 @@ async fn test_hook_bare_name_resolves_via_seeded_path() {
         "the bare name resolved via the seeded PATH: {:?}",
         summary.executions[0].status
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2204,6 +2220,7 @@ async fn test_async_cwd_changed_carries_payload() {
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let marker =
         std::env::temp_dir().join(format!("shadow-hook-async-cwd-{}-{n}", std::process::id()));
+    let _marker_guard = TempPathGuard(marker.clone());
     let _ = std::fs::remove_file(&marker);
 
     let mut registry = HookRegistry::new();
