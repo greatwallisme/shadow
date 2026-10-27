@@ -2275,6 +2275,103 @@ impl EffortLevel {
     }
 }
 
+/// Everything the renderer DERIVES from the model and memoizes.
+///
+/// Held as one field on [`Model`] so the invalidation rule lives next to the
+/// caches it governs. Before this, seven fields sat flat on the model and the
+/// rule was a convention: any fold that changed the task snapshot had to
+/// remember to bump `tasks_generation`, and any content mutation had to
+/// remember to clear the wrapped-height memo. The compiler checked neither.
+///
+/// `Default` matters: `Model` derives it, and a zeroed cache must mean "nothing
+/// memoized yet" — which it does, since every `Option` starts `None`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RenderCache {
+    tasks: TasksCache,
+    height: HeightCache,
+}
+
+/// The task panel's memoized rows and active form (contract 174 revision).
+#[derive(Debug, Default, Clone)]
+struct TasksCache {
+    /// The snapshot version both caches key on.
+    generation: u64,
+    /// Panel rows keyed on (generation, row budget) with the build time: the
+    /// fold path rebuilds them when the snapshot or the terminal-height bucket
+    /// changes, and the linger staleness cap (1s) re-sorts them when the
+    /// recently-completed window crosses a row out.
+    rows: Option<(u64, u16, std::time::Instant, Vec<Line<'static>>)>,
+    /// The active task's display form, keyed on generation.
+    active_form: Option<(u64, Option<String>)>,
+}
+
+/// The scroll bound's memo (contract 071) plus the pane dimensions it keys on.
+#[derive(Debug, Clone)]
+struct HeightCache {
+    /// Content pane width (columns), set by the renderer each frame — the
+    /// wrapped-height bound depends on it (contract 052).
+    width: u16,
+    /// Content pane height (rows), set by the renderer each frame.
+    height: u16,
+    /// The bound measured by the RENDERER from its own rendered lines, seeded
+    /// every draw (the terminal single source). `None` before the first frame
+    /// — key handling then falls back to the per-arm estimate until the first
+    /// draw lands.
+    measured: std::cell::Cell<Option<usize>>,
+    /// Memoized wrapped height keyed by the width it was computed at
+    /// (contract 071): the scroll bound is recomputed only after content
+    /// changes or a resize, not on every keypress-driven redraw. Interior-
+    /// mutable because the read path seeds the cache.
+    wrapped: std::cell::Cell<Option<(u16, usize)>>,
+}
+
+/// The pre-cache defaults were `content_width: 80` / `content_height: 24`
+/// (`Model::new`). A derived `Default` would zero them and a model that has
+/// not been drawn yet would measure its content at width 1 — every line
+/// wrapping to five rows and the scroll bound jumping from 1 to 10. These
+/// values are load-bearing, so they are written out rather than derived.
+impl Default for HeightCache {
+    fn default() -> Self {
+        Self {
+            width: 80,
+            height: 24,
+            measured: std::cell::Cell::new(None),
+            wrapped: std::cell::Cell::new(None),
+        }
+    }
+}
+
+impl RenderCache {
+    /// THE task-snapshot invalidation point.
+    ///
+    /// Every fold that changes `Model::tasks` calls this instead of bumping a
+    /// bare counter, so a new fold site cannot forget the two caches that
+    /// depend on the snapshot. The old shape was a comment on the field
+    /// ("Bumped by every snapshot fold") plus three lines each fold site had
+    /// to repeat.
+    pub(crate) fn tasks_changed(&mut self) {
+        self.tasks.generation = self.tasks.generation.wrapping_add(1);
+        self.tasks.active_form = None;
+        self.tasks.rows = None;
+    }
+
+    /// Records a new content-pane size and drops the memos only when it
+    /// actually moved.
+    ///
+    /// The pre-existing `reset_wrapped_height_cache` was an unconditional
+    /// clear whose CALLERS had to decide whether a resize happened; folding
+    /// the comparison in here is what makes "width changed -> invalidate" a
+    /// single fact instead of a rule to remember.
+    pub(crate) fn resize(&mut self, width: u16, height: u16) {
+        if (width, height) != (self.height.width, self.height.height) {
+            self.height.width = width;
+            self.height.height = height;
+            self.height.measured.set(None);
+            self.height.wrapped.set(None);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -2356,18 +2453,9 @@ pub struct Model {
     /// Whether the task panel is open (Ctrl+T; auto-collapsed when a fold
     /// delivers an empty snapshot).
     pub tasks_panel_open: bool,
-    /// Bumped by every snapshot fold — the cache key for the panel rows
-    /// and the activity form, so a quiet stream of frames re-uses the
-    /// built rows instead of re-sorting and re-allocating per draw
-    /// (contract 174 revision, 2026-09-25 cleanup).
-    tasks_generation: u64,
-    /// Cached panel rows keyed on (generation, row budget) with the build
-    /// time: the fold path rebuilds them when the snapshot or the
-    /// terminal-height bucket changes, and the linger staleness cap (1s)
-    /// re-sorts them when the recently-completed window crosses a row out.
-    tasks_rows_cache: Option<(u64, u16, std::time::Instant, Vec<Line<'static>>)>,
-    /// Cached activity form keyed on generation.
-    tasks_active_form_cache: Option<(u64, Option<String>)>,
+    /// The renderer's derived state (row/form memos, pane size, scroll-bound
+    /// memo) — one field so the invalidation rules live with the caches.
+    cache: RenderCache,
     /// When each task was last seen completed — the recent-completion
     /// ordering anchor inside the completed band (newest first).
     pub tasks_completed_seen: Vec<(String, std::time::Instant)>,
@@ -2461,21 +2549,6 @@ pub struct Model {
     /// Whether the view auto-follows the newest streamed content; a manual
     /// scroll pauses it (contract 052).
     follow: bool,
-    /// Content pane width (columns), set by the renderer each frame — the
-    /// wrapped-height scroll bound depends on it (contract 052).
-    content_width: u16,
-    /// Content pane height (rows), set by the renderer each frame.
-    content_height: u16,
-    /// The bound measured by the RENDERER from its own rendered lines,
-    /// seeded every draw (the terminal single source). `None` before the
-    /// first frame — key handling then falls back to the per-arm estimate
-    /// until the first draw lands.
-    measured_height: std::cell::Cell<Option<usize>>,
-    /// Memoized `wrapped_height` keyed by the width it was computed at
-    /// (contract 071): the scroll bound is recomputed only after content
-    /// changes or a resize, not on every keypress-driven redraw. Interior-
-    /// mutable because `wrapped_height(&self)` seeds the cache on a read.
-    wrapped_height_cache: std::cell::Cell<Option<(u16, usize)>>,
 }
 
 /// The blink half-cycle in ticks (contract 131 revision): every ticker that
@@ -3518,15 +3591,9 @@ impl Model {
             usage_in: 0,
             usage_out: 0,
             follow: true,
-            content_width: 80,
-            content_height: 24,
-            measured_height: std::cell::Cell::new(None),
-            wrapped_height_cache: std::cell::Cell::new(None),
+            cache: RenderCache::default(),
             tasks: Vec::new(),
             tasks_panel_open: false,
-            tasks_generation: 0,
-            tasks_rows_cache: None,
-            tasks_active_form_cache: None,
             tasks_completed_seen: Vec::new(),
         }
     }
@@ -3534,15 +3601,17 @@ impl Model {
     /// Invalidates the memoized wrapped height (contract 071): every content
     /// mutation path calls this, so the cache can never serve a stale bound.
     fn invalidate_wrapped_height(&mut self) {
-        self.wrapped_height_cache.set(None);
+        self.cache.height.wrapped.set(None);
     }
 
     /// Test visibility into the memo state: the cached (width, height) pair
     /// when a value is cached for the current width (contract 071).
     #[cfg(test)]
     pub(crate) fn wrapped_height_cache_debug(&self) -> Option<usize> {
-        let width = self.content_width.max(1);
-        self.wrapped_height_cache
+        let width = self.cache.height.width.max(1);
+        self.cache
+            .height
+            .wrapped
             .get()
             .filter(|(w, _)| *w == width)
             .map(|(_, h)| h)
@@ -5065,7 +5134,7 @@ impl Model {
 
     /// Seeds the renderer-measured bound (called by the draw path).
     fn set_measured_height(&self, measured: usize) {
-        self.measured_height.set(Some(measured));
+        self.cache.height.measured.set(Some(measured));
     }
 
     /// The highest useful scroll offset: wrapped content height minus the
@@ -5073,11 +5142,13 @@ impl Model {
     #[must_use]
     pub fn max_scroll(&self) -> u16 {
         let height = self
-            .measured_height
+            .cache
+            .height
+            .measured
             .get()
             .unwrap_or_else(|| self.wrapped_height());
         height
-            .saturating_sub(self.content_height.max(1) as usize)
+            .saturating_sub(self.cache.height.height.max(1) as usize)
             .min(height.saturating_sub(1)) as u16
     }
 
@@ -5091,8 +5162,8 @@ impl Model {
     /// mutation calls `invalidate_wrapped_height`.
     #[must_use]
     pub fn wrapped_height(&self) -> usize {
-        let width_u16 = self.content_width.max(1);
-        if let Some((cached_width, cached)) = self.wrapped_height_cache.get()
+        let width_u16 = self.cache.height.width.max(1);
+        if let Some((cached_width, cached)) = self.cache.height.wrapped.get()
             && cached_width == width_u16
         {
             return cached;
@@ -5103,7 +5174,7 @@ impl Model {
             .iter()
             .map(|block| Self::block_rows(block, width, |card| self.task_card_stream_tails(card)))
             .sum::<usize>();
-        self.wrapped_height_cache.set(Some((width_u16, height)));
+        self.cache.height.wrapped.set(Some((width_u16, height)));
         height
     }
 
@@ -5354,10 +5425,10 @@ impl Model {
         seen.retain(|(id, _)| tasks.iter().any(|t| &t.id == id && t.is_completed()));
         self.tasks_completed_seen = seen;
         self.tasks = tasks.to_vec();
-        // The caches key on this generation: both rebuild on the next read
-        // instead of serving a stale snapshot's rows.
-        self.tasks_generation = self.tasks_generation.wrapping_add(1);
-        self.tasks_active_form_cache = None;
+        // THE invalidation point (see `RenderCache::tasks_changed`): both
+        // memos rebuild on the next read instead of serving a stale
+        // snapshot's rows.
+        self.cache.tasks_changed();
         self.tasks_panel_open = !tasks.is_empty();
     }
 
@@ -5389,9 +5460,11 @@ impl Model {
     /// cached form instead of re-scanning per draw.
     #[must_use]
     pub fn task_active_form(&mut self) -> Option<&str> {
-        let generation = self.tasks_generation;
+        let generation = self.cache.tasks.generation;
         if self
-            .tasks_active_form_cache
+            .cache
+            .tasks
+            .active_form
             .as_ref()
             .is_none_or(|(cached_generation, _)| *cached_generation != generation)
         {
@@ -5401,9 +5474,11 @@ impl Model {
                 .filter(|t| t.is_in_progress())
                 .min_by_key(|t| task_id_rank(&t.id))
                 .map(|t| t.active_form.clone().unwrap_or_else(|| t.subject.clone()));
-            self.tasks_active_form_cache = Some((generation, computed));
+            self.cache.tasks.active_form = Some((generation, computed));
         }
-        self.tasks_active_form_cache
+        self.cache
+            .tasks
+            .active_form
             .as_ref()
             .and_then(|(_, cached)| cached.as_deref())
     }
@@ -5414,7 +5489,7 @@ impl Model {
         self.pending_text.clear();
         self.scroll = 0;
         self.follow = true;
-        self.measured_height.set(None);
+        self.cache.height.measured.set(None);
         self.invalidate_wrapped_height();
     }
 
@@ -5700,7 +5775,7 @@ impl Renderer {
         // HEIGHT is patched below, once the layout knows the content pane's
         // real rows (the same single-source discipline; the frame-height bug
         // froze answers mid-way before).
-        model.content_width = area.width;
+        model.cache.resize(area.width, model.cache.height.height);
 
         let help_height = if model.help {
             u16::try_from(HELP_ROWS.len()).unwrap_or(0)
@@ -5833,7 +5908,7 @@ impl Renderer {
         // The scroll bound's height is the CONTENT PANE's real rows — the
         // layout's verdict, not the frame's (the fix for the undercounted
         // max_scroll above).
-        model.content_height = content.height;
+        model.cache.resize(model.cache.height.width, content.height);
         // The content pane is the full frame width everywhere: render, wrap
         // measurement and the scroll bound all share this one area (the
         // single-source discipline behind the blank-tail fixes). The earlier
@@ -5844,7 +5919,9 @@ impl Renderer {
         // whatever the renderer would draw, the clamp counts — one source,
         // no per-arm estimator to drift (blank-tail defect class removed).
         // Measured at the pane the content actually renders in.
-        model.content_width = content_area.width;
+        model
+            .cache
+            .resize(content_area.width, model.cache.height.height);
         let measured = Self::measured_content_height(model, content_area.width);
         model.set_measured_height(measured);
         // The card zone (contract 010 2026-09-29 revision): the only region
@@ -6743,14 +6820,14 @@ impl Renderer {
             return &[];
         }
         let budget = height.saturating_sub(14).clamp(3, 5).min(budget_cap);
-        let generation = model.tasks_generation;
+        let generation = model.cache.tasks.generation;
         let now = std::time::Instant::now();
-        if let Some((cached_generation, cached_budget, built_at, _)) = &model.tasks_rows_cache
+        if let Some((cached_generation, cached_budget, built_at, _)) = &model.cache.tasks.rows
             && *cached_generation == generation
             && *cached_budget == budget
             && now.duration_since(*built_at) < std::time::Duration::from_secs(1)
         {
-            return &model.tasks_rows_cache.as_ref().expect("checked").3;
+            return &model.cache.tasks.rows.as_ref().expect("checked").3;
         }
         let completed_rank = |id: &str| -> Option<std::time::Instant> {
             model
@@ -6849,8 +6926,8 @@ impl Renderer {
             ),
             Some(self.palette.dim),
         )));
-        model.tasks_rows_cache = Some((generation, budget, now, rows));
-        &model.tasks_rows_cache.as_ref().expect("just cached").3
+        model.cache.tasks.rows = Some((generation, budget, now, rows));
+        &model.cache.tasks.rows.as_ref().expect("just cached").3
     }
 
     /// The task panel (contract 174 revision, 2026-09-24; docked since the
@@ -7684,7 +7761,7 @@ impl Renderer {
         // the same numbers wrapped_height memoizes — never a full line
         // build. Width is seeded first so a stale content_width cannot
         // serve mixed-width rows.
-        let prior = model.content_width.max(1);
+        let prior = model.cache.height.width.max(1);
         if prior != width.max(1) {
             let height = model
                 .blocks
@@ -7842,7 +7919,7 @@ impl Renderer {
         // The caller seeds model.content_width before the frame; a
         // mismatched width here falls back to a direct walk at the
         // requested width without poisoning the model's memo.
-        if model.content_width.max(1) != width_u16 {
+        if model.cache.height.width.max(1) != width_u16 {
             let total: usize = model
                 .blocks
                 .iter()
@@ -10696,8 +10773,8 @@ mod tests {
         // scroll bound must reach the last wrapped row, not just row 0
         // (contract 052).
         let mut model = Model::new();
-        model.content_width = 80;
-        model.content_height = 5;
+        model.cache.height.width = 80;
+        model.cache.height.height = 5;
         model.apply(text_delta(0, &"x".repeat(3000)));
         model.flush_text();
         let wrapped = model.wrapped_height();
@@ -10722,8 +10799,8 @@ mod tests {
         // Two rows of content in a tall viewport: the scroll bound is zero, so
         // scrolling never exposes blank rows below the content (contract 052).
         let mut model = Model::new();
-        model.content_width = 80;
-        model.content_height = 17;
+        model.cache.height.width = 80;
+        model.cache.height.height = 17;
         model.apply(text_delta(0, "a"));
         model.apply(text_delta(1, "b"));
         model.flush_text();
@@ -10737,8 +10814,8 @@ mod tests {
         // While the user has not manually scrolled, auto-follow stays on and
         // the bottom grows with new streamed content (contract 052).
         let mut model = Model::new();
-        model.content_width = 80;
-        model.content_height = 5;
+        model.cache.height.width = 80;
+        model.cache.height.height = 5;
         for i in 0..30 {
             model.apply(text_delta(i, &format!("line {i}\n")));
         }
@@ -10760,8 +10837,8 @@ mod tests {
         // A manual up-scroll pauses auto-follow; new streamed content does not
         // yank the view back to the bottom (contract 052).
         let mut model = Model::new();
-        model.content_width = 80;
-        model.content_height = 5;
+        model.cache.height.width = 80;
+        model.cache.height.height = 5;
         for i in 0..30 {
             model.apply(text_delta(i, &format!("line {i}\n")));
         }
@@ -10909,8 +10986,8 @@ mod tests {
         }
         model.apply(tool_call());
         model.apply(tool_result_ok());
-        model.content_width = 40;
-        model.content_height = 5;
+        model.cache.height.width = 40;
+        model.cache.height.height = 5;
         model.scroll_by(-100);
         model.scroll_by(100);
         let max = model.max_scroll();
@@ -11569,6 +11646,126 @@ mod tests {
     }
 
     #[test]
+    fn test_render_cache_is_the_single_invalidation_point() {
+        // The structural point of batch B19: the derived state lives in ONE
+        // field and every task-snapshot fold goes through `tasks_changed`.
+        // Two failure modes this pins:
+        //  - a new fold site bumping a bare counter (the caches keyed on it
+        //    would go stale silently), and
+        //  - the cache fields drifting back onto `Model`, where the
+        //    invalidation rule returns to being a comment.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("render source readable");
+        let non_test = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        // One bump site, and it must be INSIDE `tasks_changed` — counting
+        // occurrences alone was not enough: a fold site that restates the
+        // three lines still yields a count of one once the helper's body is
+        // (wrongly) inlined there. The mutation probe found exactly that.
+        let bump = "self.tasks.generation = self.tasks.generation.wrapping_add(1)";
+        assert_eq!(
+            non_test.matches(bump).count(),
+            1,
+            "the generation bump appears once"
+        );
+        let helper_start = non_test
+            .find("pub(crate) fn tasks_changed(&mut self) {")
+            .expect("RenderCache::tasks_changed exists");
+        let helper_body = &non_test[helper_start..];
+        let helper_body = &helper_body[..helper_body
+            .find("\n    }\n")
+            .expect("the helper closes at method indent")];
+        assert!(
+            helper_body.contains(bump)
+                && helper_body.contains("self.tasks.rows = None")
+                && helper_body.contains("self.tasks.active_form = None"),
+            "the whole invalidation trio lives inside tasks_changed: {helper_body}"
+        );
+        // The pane size is written only through `resize`, which is what makes
+        // "width changed -> invalidate" one fact instead of a caller's choice.
+        let model_struct = &non_test[non_test.find("pub struct Model {").expect("Model exists")..];
+        let model_body = &model_struct[..model_struct
+            .find("\n}\n")
+            .expect("Model closes at column 0")];
+        for gone in [
+            "content_width",
+            "content_height",
+            "measured_height",
+            "wrapped_height_cache",
+            "tasks_generation",
+            "tasks_rows_cache",
+            "tasks_active_form_cache",
+        ] {
+            assert!(
+                !model_body.contains(gone),
+                "{gone} must not sit flat on Model (batch B19 moved it into RenderCache)"
+            );
+        }
+        assert!(
+            model_body.contains("cache: RenderCache"),
+            "Model holds exactly one cache field"
+        );
+    }
+
+    #[test]
+    fn test_render_cache_default_preserves_pre_split_dimensions() {
+        // A regression this batch actually hit: the pane dimensions used to be
+        // seeded by `Model::new` (80x24). A DERIVED Default zeroed them, so a
+        // model that had not been drawn yet measured its content at width 1 —
+        // every line wrapped to several rows and the scroll bound jumped
+        // (test_scroll_clamped_to_content caught it).
+        let default = Model::default();
+        assert_eq!(
+            default.cache.height.width, 80,
+            "Model::default() keeps the 80-column pane"
+        );
+        assert_eq!(
+            default.cache.height.height, 24,
+            "Model::default() keeps the 24-row pane"
+        );
+        let fresh = Model::new();
+        assert_eq!(fresh.cache.height.width, default.cache.height.width);
+        assert_eq!(fresh.cache.height.height, default.cache.height.height);
+    }
+
+    #[test]
+    fn test_resize_invalidates_only_on_change() {
+        // `resize` replaces an unconditional clear whose callers had to judge
+        // whether anything moved. The judgment now lives inside it, so it has
+        // to be exact in both directions.
+        let mut cache = super::RenderCache::default();
+        cache.height.wrapped.set(Some((80, 42)));
+        cache.height.measured.set(Some(42));
+        cache.resize(80, 24);
+        assert_eq!(
+            cache.height.wrapped.get(),
+            Some((80, 42)),
+            "an identical size keeps the memo"
+        );
+        cache.resize(100, 24);
+        assert_eq!(
+            cache.height.wrapped.get(),
+            None,
+            "a width change drops the wrapped memo"
+        );
+        assert_eq!(
+            cache.height.measured.get(),
+            None,
+            "a width change drops the measured bound too"
+        );
+        cache.height.wrapped.set(Some((100, 42)));
+        cache.resize(100, 30);
+        assert_eq!(
+            cache.height.wrapped.get(),
+            None,
+            "a height change drops the memo as well"
+        );
+    }
+
+    #[test]
     fn test_unchanged_render_reuses_cache() {
         // With unchanged content the second wrapped_height read is served from
         // the cache: the recomputation count stays at one (observable via the
@@ -11613,7 +11810,7 @@ mod tests {
         // Appending text invalidates the cache: the next read reflects the new
         // total height, not the stale cached value (contract 071).
         let mut model = Model::new();
-        model.content_width = 10;
+        model.cache.height.width = 10;
         model.apply(text_delta(0, "short"));
         model.flush_text();
         let before = model.wrapped_height();
@@ -11634,11 +11831,11 @@ mod tests {
         // A width change recomputes: wrapping a long line at a narrower width
         // yields more rows (contract 071).
         let mut model = Model::new();
-        model.content_width = 40;
+        model.cache.height.width = 40;
         model.apply(text_delta(0, &"y".repeat(80)));
         model.flush_text();
         let wide = model.wrapped_height();
-        model.content_width = 10;
+        model.cache.height.width = 10;
         let narrow = model.wrapped_height();
         assert!(
             narrow > wide,
@@ -13154,8 +13351,8 @@ mod tests {
         // any other timeline content (contract 052/071).
         let mut model = Model::new();
         model.apply(turn_started());
-        model.content_width = 60;
-        model.content_height = 2;
+        model.cache.height.width = 60;
+        model.cache.height.height = 2;
         let baseline = model.wrapped_height();
         model.apply(reasoning_delta(&"a".repeat(300)));
         let after = model.wrapped_height();
@@ -13285,8 +13482,8 @@ mod tests {
         // 140): the old ceil-over-characters estimate collapsed many short
         // lines into a handful of phantom rows.
         let mut model = Model::new();
-        model.content_width = 40;
-        model.content_height = 20;
+        model.cache.height.width = 40;
+        model.cache.height.height = 20;
         let text = (0..100)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
@@ -13306,8 +13503,8 @@ mod tests {
             format!("{} ", "-".repeat(70)).repeat(3),
         ];
         let mut streamed = Model::new();
-        streamed.content_width = 50;
-        streamed.content_height = 30;
+        streamed.cache.height.width = 50;
+        streamed.cache.height.height = 30;
         let mut previous = 0;
         for part in &parts {
             streamed.apply(reasoning_delta(part));
@@ -13316,8 +13513,8 @@ mod tests {
             previous = current;
         }
         let mut single = Model::new();
-        single.content_width = 50;
-        single.content_height = 30;
+        single.cache.height.width = 50;
+        single.cache.height.height = 30;
         single.apply(reasoning_delta(&parts.concat()));
         assert_eq!(
             streamed.wrapped_height(),
@@ -15207,10 +15404,10 @@ mod tests {
         let counter = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let wide_rows = counter.footer_lines(&model, 120).len();
         render_lines(&mut model, 120, 12);
-        let wide_content = model.content_height;
+        let wide_content = model.cache.height.height;
         let narrow_rows = counter.footer_lines(&model, 30).len();
         render_lines(&mut model, 30, 12);
-        let narrow_content = model.content_height;
+        let narrow_content = model.cache.height.height;
         assert_eq!(wide_rows, 1, "wide footer still one row");
         assert!(narrow_rows > 1, "narrow footer packs: {narrow_rows}");
         let Ok(extra) = u16::try_from(narrow_rows - wide_rows) else {
@@ -15978,7 +16175,7 @@ mod tests {
             "content starts at column 0 on a wide screen: {first_content:?}"
         );
         // The bound's width is the frame width (single-source measurement).
-        assert_eq!(model.content_width, 140);
+        assert_eq!(model.cache.height.width, 140);
     }
 
     #[test]
@@ -15986,8 +16183,8 @@ mod tests {
         // Contract 131 / 071: a resize re-clamps the scroll on the new
         // wrapped height without losing the user's position.
         let mut model = Model::new();
-        model.content_width = 100;
-        model.content_height = 5;
+        model.cache.height.width = 100;
+        model.cache.height.height = 5;
         for i in 0..40 {
             model.apply(text_delta(i, &format!("line {i}\n")));
         }
@@ -15998,12 +16195,12 @@ mod tests {
         assert!(pinned > 0, "scrolled up: {pinned}");
         // Narrow resize grows the wrapped height; the scroll stays clamped
         // and the position is not reset to the top.
-        model.content_width = 50;
+        model.cache.height.width = 50;
         let after_narrow = model.max_scroll();
         assert!(after_narrow >= pinned, "clamp grows with the wrap");
         // Back to wide: still at a valid position, never 0 unless content
         // fits.
-        model.content_width = 100;
+        model.cache.height.width = 100;
         let after_wide = model.scroll.min(model.max_scroll());
         assert_eq!(after_wide, pinned.min(model.max_scroll()));
     }
@@ -16527,7 +16724,7 @@ mod tests {
         // and the cached wrapped height and card lines stay valid
         // (contract 071).
         let mut model = Model::new();
-        model.content_width = 20;
+        model.cache.height.width = 20;
         model.apply(text_delta(0, "cached"));
         model.flush_text();
         model.apply(tool_call());
@@ -16635,7 +16832,7 @@ mod tests {
         // zero re-wraps between the two reads (probe: the per-block debug
         // handle reports a hit for every block).
         let mut model = model_all_variants();
-        model.content_width = 100;
+        model.cache.height.width = 100;
         let first = model.wrapped_height();
         assert!(first > 0);
         assert_eq!(
@@ -16664,7 +16861,7 @@ mod tests {
             model.apply(text_delta(0, &format!("历史回答 {i}，一段足够长的文本。")));
             model.flush_text();
         }
-        model.content_width = 100;
+        model.cache.height.width = 100;
         let before = model.wrapped_height();
         let historical = cacheable_blocks(&model) - 1;
         assert_eq!(
@@ -16693,10 +16890,10 @@ mod tests {
         // a monotone-narrower check that a wrong-but-monotone height
         // would pass).
         let mut model = model_all_variants();
-        model.content_width = 100;
+        model.cache.height.width = 100;
         let wide = model.wrapped_height();
         assert_eq!(model.block_height_cache_hits(100), cacheable_blocks(&model));
-        model.content_width = 40;
+        model.cache.height.width = 40;
         let narrow = model.wrapped_height();
         assert!(
             narrow >= wide,
@@ -16710,7 +16907,7 @@ mod tests {
         // The equality clause: a fresh model of the same blocks that never
         // cached anything must measure the same per-block rows at 40.
         let mut fresh = model_all_variants();
-        fresh.content_width = 40;
+        fresh.cache.height.width = 40;
         let fresh_rows: Vec<usize> = fresh
             .blocks
             .iter()
@@ -16743,8 +16940,8 @@ mod tests {
         }
         model.apply(text_delta(0, &"尾部流式内容。".repeat(40)));
         model.flush_text();
-        model.content_width = 100;
-        model.content_height = 40;
+        model.cache.height.width = 100;
+        model.cache.height.height = 40;
         model.follow = true;
         let stats = Renderer::new(Palette::default(), ColorMode::TrueColor)
             .viewport_frame_stats(&mut model, 100, 40);
@@ -16775,8 +16972,8 @@ mod tests {
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(user_prompt(&"汉".repeat(20)));
-        model.content_width = 40;
-        model.content_height = 10;
+        model.cache.height.width = 40;
+        model.cache.height.height = 10;
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         // The measured per-block rows must equal the drawn line count of
         // the same block at the same width.
@@ -16810,8 +17007,8 @@ mod tests {
         // the chrome is identical by construction, so only the content
         // path's bytes are compared.
         let mut model = model_all_variants();
-        model.content_width = 40;
-        model.content_height = 6;
+        model.cache.height.width = 40;
+        model.cache.height.height = 6;
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         for follow in [true, false] {
             for scroll in [0u16, 1, 3, 20] {
@@ -17180,7 +17377,7 @@ mod tests {
         terminal
             .draw(|frame| renderer.draw(frame, &mut model))
             .expect("draw frame");
-        let pane_width = model.content_width;
+        let pane_width = model.cache.height.width;
         let bound = model.wrapped_height();
         let measured: usize = model
             .blocks
@@ -17496,7 +17693,7 @@ mod command_text_render_177 {
         )));
         model.apply(inline_result(120));
         // collapsed
-        model.content_width = 100;
+        model.cache.height.width = 100;
         let collapsed_est = model.wrapped_height();
         let collapsed_lines = render_lines(&mut model, 100, 200);
         let collapsed_rendered = collapsed_lines
@@ -19010,7 +19207,7 @@ mod dream_tests {
         model.apply(usage_event(3, "sub-9", 350, 4_500));
         model.apply(subagent_stop(4, "sub-9", true));
         model.apply(subagent_start(5, "sub-10"));
-        model.content_width = 40;
+        model.cache.height.width = 40;
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         // Review fix (2026-09-14): the pin renders THROUGH the live
         // substitution arm — the pending task card is live, so both blink
@@ -19237,7 +19434,7 @@ mod dream_tests {
         model.apply(task_card(1, "call-a", "first"));
         model.apply(task_card(2, "call-b", "second"));
         model.apply(subagent_start(3, "sub-1"));
-        model.content_width = 40;
+        model.cache.height.width = 40;
         let second_rows = Model::block_rows(block_of(&model, "call-b"), 40, |_| Vec::new());
         model.apply(subagent_stop(4, "sub-1", true));
         // card-b holds no rows: its row family is identical before and after

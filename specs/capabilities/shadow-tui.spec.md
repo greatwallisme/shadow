@@ -2820,3 +2820,32 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 逐次写入时间线
   那么 时间线恰两行告警（每类一行）
   并且 memory_growth 行携带最新 RSS 与 CPU 读数，cpu_sustained 行携带其 CPU 读数
+
+<!-- 来源: shadow-tui-b19-render-cache -->
+### Rule: derived-state-one-field — 渲染派生状态收进单个缓存字段
+
+场景: 任务快照失效只有一处（critical）
+  标签: critical
+  测试:
+    过滤: test_render_cache_is_the_single_invalidation_point
+    层级: 守卫
+  假设 render/mod.rs 生产段源码
+  当 扫描 Model 字段表与任务快照折叠点
+  那么 七个派生字段不得平铺在 Model 上、递增语句只在 tasks_changed 体内、
+    Model 只持有一个 cache 字段
+
+场景: 未绘制时的面板尺寸保持原值
+  测试:
+    过滤: test_render_cache_default_preserves_pre_split_dimensions
+    层级: 守卫
+  假设 未经渲染的 Model
+  当 读取 Model::default() 与 Model::new() 的面板尺寸
+  那么 两者均为 80x24（派生 Default 会清零，使内容按 1 列换行）
+
+场景: 尺寸变化的失效只在变化时发生
+  测试:
+    过滤: test_resize_invalidates_only_on_change
+    层级: 单元
+  假设 缓存里已有换行高度与实测高度
+  当 以相同尺寸调用 resize、再以变宽、再以变高调用
+  那么 相同尺寸保留缓存，任一分量变化都丢弃两份缓存
