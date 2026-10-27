@@ -253,7 +253,7 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
-    let mut registry = if startup_profile.is_minimal() {
+    let registry = if startup_profile.is_minimal() {
         shadow_core::builtin::minimal_core_registry()
     } else {
         builtin_registry()
@@ -280,13 +280,16 @@ pub async fn run(
     }
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
+    // Contract 207: under Minimal the loader is never constructed — the
+    // directory sources are skipped outright, so zero definitions load.
     let rpc_project_trusted = config
         .as_ref()
         .is_some_and(shadow_config::Config::project_trusted);
-    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
+    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs_for_profile(
         &cwd,
         crate::run::global_agents_dir(),
         rpc_project_trusted,
+        startup_profile,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     // Same permission gate and sandbox routing as `run` (contract 032: one
@@ -351,47 +354,38 @@ pub async fn run(
     // checkpoint line could ever index the backup blobs — the engine
     // stands down for this face instead of leaking unindexed blobs.
     .without_file_history();
-    // Contract-156 registration rides the resolved context (same order as
-    // `run` / interactive): web_search enters the table only with a resolved
-    // provider credential.
-    shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
-    // Contract 161: declared MCP servers connect here (same order and
-    // degradation semantics as `run` / interactive). The reports ride the
-    // `mcp.servers` rpc method (contract 183).
-    let (mcp_reports, _mcp_failed, _wiring_warnings) =
-        crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
-    let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
-    let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());
-    // Contract 164: user Lua tool scripts register last (the double-gated
-    // experimental channel), same failure semantics as `run` / interactive.
-    let flags = match crate::run::flag_state_from(config.as_ref()) {
-        Ok(flags) => flags,
-        Err(e) => {
-            crate::err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
-    // REQ-SHADOW-043-CLI: the hooks bridge below; rpc has no command face,
-    // so unconsumed commands warn through the shared narrowing diagnostic.
-    let lua_load = match crate::run::wire_lua_into_registry(
-        &mut registry,
-        &flags,
-        config.as_ref(),
-        &cwd,
+    // Contract 156/161/183/203/204/207 and contract 164: the extension stage
+    // (web tools → awaited MCP aggregate → LSP → Lua) lives in ONE shared home
+    // now. The MCP reports ride the `mcp.servers` rpc method (contract 183),
+    // and this face has no command dispatcher, so script-registered commands
+    // warn once per script.
+    let crate::assembly::extensions::WiredExtensions {
+        registry,
+        context,
+        lsp_manager,
+        mcp_reports,
+        lua_load,
+        // The rpc loop holds no FlagState (contract 221's `/experimental` is an
+        // interactive command); the wiring still installs it for the Lua gate.
+        ..
+    } = match crate::assembly::extensions::wire_headless(
+        registry,
+        context,
+        &crate::assembly::extensions::ExtensionFaces {
+            config: config.as_ref(),
+            profile: startup_profile,
+            cwd: &cwd,
+            consumes_lua_commands: false,
+        },
     )
     .await
     {
-        Ok(load) => load,
+        Ok(wired) => wired,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));
             return ExitCode::from(2);
         }
     };
-    // The load warnings print inside the wire (one sink); the rpc face has
-    // no command dispatcher, so the script-registered commands are the
-    // unconsumed channel — reported once per script.
-    crate::run::warn_unconsumed_lua_commands(&lua_load);
-    let registry = Arc::new(registry);
     let limits = match shadow_config::resolve_session_limits(
         provider.capability().context_window,
         config.as_ref(),
@@ -465,10 +459,11 @@ pub async fn run(
     for warning in &lua_hook_warnings {
         crate::err_out(format!("shadow: warning: lua hook: {warning}"));
     }
-    if let Err(e) = crate::run::apply_hooks(
+    if let Err(e) = crate::run::apply_hooks_for_profile(
         &mut agent,
         &wired_context,
         config.as_ref(),
+        startup_profile,
         true,
         &lua_hook_specs,
     ) {
@@ -484,7 +479,11 @@ pub async fn run(
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
     let (memory_store, memory_settings, session_layers) =
-        match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
+        match crate::run::apply_memory_instructions_for_profile(
+            &mut agent,
+            config.as_ref(),
+            startup_profile,
+        ) {
             Ok(triple) => triple,
             Err(e) => {
                 crate::err_out(format!("shadow: {e}"));
@@ -537,8 +536,17 @@ pub async fn run(
     // Reload lines ride stderr (the protocol diagnostics channel); the
     // JSON-RPC outbound lane never carries them.
     let rpc_reload_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let (mut reload_rx, _reload_watcher_stop) =
-        crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
+    // Contract 207 Minimal gate (the interactive assembly's own shape): a
+    // Minimal session starts ZERO background faces, so the extension watcher
+    // is never armed — no skills/agents rescan thread, no config hot-apply.
+    // The `Option` carries the same retire signal interactive's select arm
+    // reads: a closed channel disables the consumer after one warning.
+    let (mut reload_rx, _reload_watcher_stop) = if startup_profile.is_minimal() {
+        (None, None)
+    } else {
+        let (rx, stop) = crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
+        (Some(rx), Some(stop))
+    };
     let reload_context = Arc::clone(&wired_context);
     // Contract 229 review fix: the layers live in a shared slot so a
     // /reload round's patched listing (ReloadOutcome::applied_layers)
@@ -555,12 +563,24 @@ pub async fn run(
     // existing key as Added and phantom-report config drift on every
     // signal. All three advance only with an APPLIED class or a CONSUMED
     // drift observation (the rejection face keeps them stale).
-    let initial_skills = crate::run::skills_rescan(
-        &rpc_reload_cwd,
-        crate::completion::global_skills_dir(),
-        rpc_project_trusted,
-    )
-    .skills;
+    //
+    // Contract 207: Minimal discovers no skills at boot, so its baseline is
+    // empty — rescanning here would fingerprint a listing the assembly
+    // deliberately withheld (the interactive face's `discover_skills` gate).
+    let initial_skills = if startup_profile.is_minimal() {
+        Vec::new()
+    } else {
+        crate::run::skills_rescan(
+            &rpc_reload_cwd,
+            crate::completion::global_skills_dir(),
+            rpc_project_trusted,
+        )
+        .skills
+    };
+    // The auto face rescans under the session's OWN profile — a Minimal
+    // session's reload must not resurface the skills/agents layers the
+    // assembly withheld (contract 207).
+    let reload_profile = startup_profile;
     let reload_baseline = Arc::new(std::sync::RwLock::new(ReloadBaselines {
         skills: initial_skills,
         config_text: std::fs::read_to_string(rpc_reload_cwd.join("shadow.toml")).ok(),
@@ -571,74 +591,81 @@ pub async fn run(
         hinted_config_text: None,
     }));
     let reload_trusted = rpc_project_trusted;
-    tokio::spawn(async move {
-        while let Some(()) = reload_rx.recv().await {
-            let baseline = shadow_protocol::lock::read(&reload_baseline).clone();
-            let guard = reload_shared.lock().await;
-            let face = crate::reload::ReloadFace {
-                agent: &guard,
-                tool_context: &reload_context,
-                // The rpc assembly awaits the MCP aggregate before the loop:
-                // the registry is final here.
-                final_registry: Some(guard.registry().as_ref()),
-                layers: Some(shadow_protocol::lock::lock(&reload_layers).clone()),
-                baseline_skills: &baseline.skills,
-                // The auto face never applies the config classes — the
-                // real texts only feed the drift hint (once per edit).
-                config_text: baseline.config_text.as_deref(),
-                local_config_text: baseline.local_config_text.as_deref(),
-                hinted_config_text: baseline.hinted_config_text.as_deref(),
-                runtime_mode: shadow_tui::render::PermissionMode::Ask,
-                profile: shadow_protocol::StartupProfile::Full,
-                project_trusted: reload_trusted,
-                no_approve: false,
-                global_skills_dir: crate::completion::global_skills_dir(),
-                global_agents_dir: crate::run::global_agents_dir(),
-                // Commands are a manual-only class (the 228 security gate):
-                // the rpc auto face carries the empty seam.
-                global_commands_dir: None,
-                reserved_command_names: Vec::new(),
-                lua_hooks: Vec::new(),
-                // This is the auto face (never rescans Lua), so no flag
-                // latch is needed.
-                flags: None,
-                commands_baseline: Vec::new(),
-                auto: true,
-            };
-            let outcome = crate::reload::apply_session_reload(face).await;
-            drop(guard);
-            {
-                let mut baseline = shadow_protocol::lock::write(&reload_baseline);
-                if let Some(applied) = outcome.applied_skills {
-                    baseline.skills = applied;
+    // A Minimal session has no arm to serve (the watcher never started), so
+    // the consumer task is not spawned at all — not spawned-and-idle.
+    if let Some(mut reload_rx) = reload_rx.take() {
+        tokio::spawn(async move {
+            while let Some(()) = reload_rx.recv().await {
+                let baseline = shadow_protocol::lock::read(&reload_baseline).clone();
+                let guard = reload_shared.lock().await;
+                let face = crate::reload::ReloadFace {
+                    agent: &guard,
+                    tool_context: &reload_context,
+                    // The rpc assembly awaits the MCP aggregate before the loop:
+                    // the registry is final here.
+                    final_registry: Some(guard.registry().as_ref()),
+                    layers: Some(shadow_protocol::lock::lock(&reload_layers).clone()),
+                    baseline_skills: &baseline.skills,
+                    // The auto face never applies the config classes — the
+                    // real texts only feed the drift hint (once per edit).
+                    config_text: baseline.config_text.as_deref(),
+                    local_config_text: baseline.local_config_text.as_deref(),
+                    hinted_config_text: baseline.hinted_config_text.as_deref(),
+                    runtime_mode: shadow_tui::render::PermissionMode::Ask,
+                    // Contract 207: the auto face rescans under the session's
+                    // OWN profile — a Minimal session's reload must not
+                    // resurface the skills/agents layers the assembly withheld.
+                    profile: reload_profile,
+                    project_trusted: reload_trusted,
+                    no_approve: false,
+                    global_skills_dir: crate::completion::global_skills_dir(),
+                    global_agents_dir: crate::run::global_agents_dir(),
+                    // Commands are a manual-only class (the 228 security gate):
+                    // the rpc auto face carries the empty seam.
+                    global_commands_dir: None,
+                    reserved_command_names: Vec::new(),
+                    lua_hooks: Vec::new(),
+                    // This is the auto face (never rescans Lua), so no flag
+                    // latch is needed.
+                    flags: None,
+                    commands_baseline: Vec::new(),
+                    auto: true,
+                };
+                let outcome = crate::reload::apply_session_reload(face).await;
+                drop(guard);
+                {
+                    let mut baseline = shadow_protocol::lock::write(&reload_baseline);
+                    if let Some(applied) = outcome.applied_skills {
+                        baseline.skills = applied;
+                    }
+                    if let Some(text) = outcome.applied_config_text {
+                        baseline.config_text = Some(text);
+                    }
+                    if let Some(text) = outcome.applied_local_config_text {
+                        baseline.local_config_text = Some(text);
+                    }
+                    if let Some(text) = outcome.hinted_config_text {
+                        baseline.hinted_config_text = Some(text);
+                    }
+                    if let Some(layers) = outcome.applied_layers {
+                        *shadow_protocol::lock::lock(&reload_layers) = layers;
+                    }
                 }
-                if let Some(text) = outcome.applied_config_text {
-                    baseline.config_text = Some(text);
+                for line in outcome.warnings {
+                    crate::err_out(format!("shadow: {line}"));
                 }
-                if let Some(text) = outcome.applied_local_config_text {
-                    baseline.local_config_text = Some(text);
-                }
-                if let Some(text) = outcome.hinted_config_text {
-                    baseline.hinted_config_text = Some(text);
-                }
-                if let Some(layers) = outcome.applied_layers {
-                    *shadow_protocol::lock::lock(&reload_layers) = layers;
+                for line in outcome.infos {
+                    crate::err_out(format!("shadow: {line}"));
                 }
             }
-            for line in outcome.warnings {
-                crate::err_out(format!("shadow: {line}"));
-            }
-            for line in outcome.infos {
-                crate::err_out(format!("shadow: {line}"));
-            }
-        }
-        // The detection thread is gone (creation failure or channel close):
-        // the auto-apply face is dead for the rest of the session — say so
-        // on the diagnostics channel instead of dying silently.
-        crate::err_out(
-            "shadow: extension watcher unavailable; skill/agent/config auto-apply disabled",
-        );
-    });
+            // The detection thread is gone (creation failure or channel close):
+            // the auto-apply face is dead for the rest of the session — say so
+            // on the diagnostics channel instead of dying silently.
+            crate::err_out(
+                "shadow: extension watcher unavailable; skill/agent/config auto-apply disabled",
+            );
+        });
+    }
 
     // Contract 189 mixed dispatch (2026-09-11 review fix): state methods
     // ride ONE ordered queue drained by a single worker — stdin arrival
@@ -2227,5 +2254,169 @@ mod tests {
                 method.name
             );
         }
+    }
+
+    /// What one profiled wiring run produced, in the terms the contract is
+    /// written in: the final tool table, whether the MCP wiring was ATTEMPTED
+    /// at all, and whether an LSP manager exists.
+    struct WiredShape {
+        names: Vec<String>,
+        /// True when the declared MCP server reached the wiring face. The
+        /// fixture's server cannot complete an MCP handshake, so the observable
+        /// evidence of an ATTEMPT is the failure warning it produces — a closed
+        /// gate produces neither a report nor a warning.
+        mcp_attempted: bool,
+        has_lsp: bool,
+    }
+
+    /// A profiled `wire_headless` run over a project that DECLARES every
+    /// extension face: an MCP server, an `[lsp]` server, and a loadable Lua
+    /// script.
+    ///
+    /// Contract 207's own claim is "Minimal starts no extension face", and the
+    /// only way to falsify a claim about a wire table is to look at the table.
+    /// A source scan would pass on a gate that sits above a call that moved.
+    async fn wired_extension_names(
+        profile: shadow_protocol::StartupProfile,
+        tag: &str,
+    ) -> WiredShape {
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-rpc-207-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock reads")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".shadow").join("lua").join("probe"))
+            .expect("lua dir creates");
+        std::fs::write(
+            dir.join(".shadow").join("lua").join("probe").join("init.lua"),
+            "shadow.register_tool(\"lua_probe_207\", \"probe\", {}, function() return \"ok\" end)\n",
+        )
+        .expect("lua script writes");
+        // Every declared face needs its real precondition satisfied, or the
+        // Full control below would be vacuous — a face that silently
+        // declines to register (no credential, untrusted project) looks
+        // exactly like a closed gate.
+        //
+        // - `web_search` enters only with a resolved target, which the entry
+        //   point normally resolves from `[web.search.*]` and hands to the
+        //   context; the wiring trusts that resolved value.
+        // - Lua needs BOTH `[lua] enabled` and the experimental flag, and the
+        //   project `.shadow/lua/` tier additionally needs a TRUSTED project.
+        // - The declared MCP server must be a command that actually starts,
+        //   so the wiring yields a real report rather than a spawn failure.
+        let global = toml::from_str::<toml::Table>(
+            "[lua]\nenabled = true\n\n[flags]\nexperimental_lua = true\n\n\
+             [lsp.servers.probe]\ncommand = \"definitely-not-a-binary-207\"\n\n\
+             [lsp.servers.probe.extension_to_language]\nrs = \"rust\"\n\n\
+             [mcp.servers.probe]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exec cat\"]\n",
+        )
+        .expect("parses the extension table");
+        let config = shadow_config::ConfigLoader::new(std::sync::Arc::new(
+            std::collections::BTreeMap::new(),
+        ))
+        .with_global(global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("config loads");
+        let registry = if profile.is_minimal() {
+            shadow_core::builtin::minimal_core_registry()
+        } else {
+            builtin_registry()
+        };
+        let mut context = ToolContext::new(dir.clone(), std::env::temp_dir());
+        context.set_web_search(Some(shadow_core::toolkit::WebSearchTarget {
+            provider: "tavily".to_owned(),
+            api_key: "probe-key-207".to_owned(),
+            base_url: "https://api.tavily.com/search".to_owned(),
+        }));
+        let wired = crate::assembly::extensions::wire_headless(
+            registry,
+            context,
+            &crate::assembly::extensions::ExtensionFaces {
+                config: Some(&config),
+                profile,
+                cwd: &dir,
+                consumes_lua_commands: false,
+            },
+        )
+        .await
+        .expect("the extension stage wires");
+        let mut names: Vec<String> = wired.registry.names();
+        names.sort();
+        let lsp_registered = wired.registry.get("lsp").is_some();
+        let has_lsp = wired.lsp_manager.is_some();
+        assert_eq!(
+            lsp_registered, has_lsp,
+            "the route tool and the manager face must agree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // The declared MCP server is `/bin/sh -c "exec cat"`, which starts but
+        // cannot complete an MCP handshake — so an ATTEMPTED wiring always
+        // leaves at least one warning, while a closed gate leaves none.
+        let mcp_attempted = !wired.mcp_wiring_warnings.is_empty() || !wired.mcp_reports.is_empty();
+        WiredShape {
+            names,
+            mcp_attempted,
+            has_lsp,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_minimal_headless_wiring_closes_every_extension_face() {
+        // Contract 207 for the HEADLESS face (run / rpc / serve share this
+        // stage): under Minimal the wiring is closed — no web tools, no MCP
+        // reports, no LSP manager, no Lua tool. This is the behaviour the
+        // `rpc` entry lacked until it consumed the profile at all.
+        let wired = wired_extension_names(shadow_protocol::StartupProfile::Minimal, "min").await;
+        assert_eq!(
+            wired.names,
+            vec![
+                "bash".to_owned(),
+                "edit".to_owned(),
+                "glob".to_owned(),
+                "grep".to_owned(),
+                "read".to_owned(),
+                "write".to_owned(),
+            ],
+            "Minimal leaves exactly the core six: {:?}",
+            wired.names
+        );
+        assert!(!wired.mcp_attempted, "no MCP server was even attempted");
+        assert!(!wired.has_lsp, "no LSP manager was constructed");
+        assert!(
+            !wired.names.iter().any(|name| name == "web_search"
+                || name == "web_fetch"
+                || name == "lua_probe_207"
+                || name == "lsp"),
+            "no extension face registers under Minimal: {:?}",
+            wired.names
+        );
+    }
+
+    #[tokio::test]
+    async fn test_full_headless_wiring_keeps_every_extension_face() {
+        // The control that proves the fixture really declares each face, so
+        // the Minimal assertion above is not vacuous. A gate that closed on
+        // both profiles would satisfy the test above and break Full.
+        let wired = wired_extension_names(shadow_protocol::StartupProfile::Full, "full").await;
+        for expected in ["web_search", "web_fetch", "lsp", "lua_probe_207"] {
+            assert!(
+                wired.names.iter().any(|name| name == expected),
+                "{expected} registers under Full: {:?}",
+                wired.names
+            );
+        }
+        assert!(wired.has_lsp, "Full constructs the LSP manager");
+        // The declared MCP server cannot handshake (the command does not
+        // exist), so what matters is that the wiring was ATTEMPTED and
+        // reported — a closed gate reports nothing at all.
+        assert!(
+            wired.mcp_attempted,
+            "the declared MCP server reaches the wiring face under Full"
+        );
     }
 }

@@ -245,6 +245,11 @@ H 与 G 不冲突（不同 crate），I 收尾。
 - B16：`drive_turn`（1,311 行）→ `snapshot` / `drive` / `settle`。
 - B17：`SessionAssembly::build` 抽取（`build_agent` 385 行）。
   装配顺序**逐行照搬**，否则会动缓存前缀。
+  分两阶段：`interactive` 先行（cd20577）；`run` / `rpc` / `serve` 的装配并入
+  `assembly/extensions.rs`（`wire_interactive` / `wire_headless` 两个函数，各自的
+  注册顺序逐字照搬）。**四入口的扩展顺序本就不同**（interactive 是 LSP →
+  后台 MCP，另三家是 MCP → LSP），因此不合并成一条序列；该差异由
+  `test_extension_registration_order_is_pinned` 按字节位置钉住。
 - B18：`KeyOwner` 从 `Model` 面板状态派生，`event_loop`（2,313 行）按 owner 分层。
   两阶段借用（决定用 `&Model`、执行才取 `&mut`）。
 - 验收（B15-B18）：每步 `cli_contract` + `pty_e2e`（4,117 行终端行为测试）+
@@ -299,8 +304,13 @@ H 与 G 不冲突（不同 crate），I 收尾。
 
 | 批次 | 状态 |
 | --- | --- |
-| B0 | 进行中 |
-| B1 - B20 | 待开工 |
+| B0 | 完成 |
+| B1 - B16 | 完成 |
+| B17 | 完成（两阶段：`interactive` 先行 cd20577；`run` / `rpc` / `serve` 并入共享扩展装配层） |
+| B18 - B20 | 完成 |
+
+全部 20 批已落地。回填说明（2026-10-25）：本表此前长期停在「B0 进行中 /
+B1-B20 待开工」未回填，与 `progress.md` 台账和提交历史不符；现按实际状态补齐。
 
 ## 六、何以此顺序（与 opt-index 的对应）
 

@@ -1350,20 +1350,49 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
         .next()
         .unwrap_or(&assembly_source);
 
-    // The assembly starts the wiring (never registers).
+    // The assembly starts the wiring (never registers). Batch B17 phase 2
+    // moved the START into the shared extension stage, so build_agent now
+    // delegates: the "starts it" half is pinned on `wire_interactive`, and
+    // "never registers" is pinned on both.
     let build_start = assembly_production
         .find("pub(crate) async fn build_agent(")
         .expect("build_agent present");
     let build_agent = &assembly_production[build_start..];
     assert!(
-        build_agent.contains("mcp_background_wiring_for_profile"),
-        "build_agent starts the background wiring"
+        build_agent.contains("extensions::wire_interactive("),
+        "build_agent assembles through the interactive extension stage"
     );
     assert!(
         !build_agent.contains("land_mcp_wiring")
             && !build_agent.contains("register_wired")
             && !build_agent.contains("register_mcp_tools"),
         "build_agent never registers MCP tools directly"
+    );
+    let extensions_source =
+        std::fs::read_to_string(manifest.join("src").join("assembly").join("extensions.rs"))
+            .unwrap_or_else(|e| panic!("extensions.rs readable: {e}"));
+    let extensions_production = extensions_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&extensions_source);
+    let interactive_start = extensions_production
+        .find("pub(crate) async fn wire_interactive(")
+        .expect("wire_interactive present");
+    let interactive_end = extensions_production[interactive_start..]
+        .find("\n/// Wires a one-shot entry's extensions")
+        .map_or(extensions_production.len(), |offset| {
+            interactive_start + offset
+        });
+    let wire_interactive = &extensions_production[interactive_start..interactive_end];
+    assert!(
+        wire_interactive.contains("mcp_background_wiring_for_profile"),
+        "the interactive extension stage starts the background wiring"
+    );
+    assert!(
+        !wire_interactive.contains("land_mcp_wiring")
+            && !wire_interactive.contains("register_wired")
+            && !wire_interactive.contains("register_mcp_tools"),
+        "the interactive extension stage never registers MCP tools directly"
     );
 
     // The wiring ARM's body owns the registration decisions. Batch B18 moved
@@ -1584,16 +1613,52 @@ fn test_rpc_serve_entries_await_mcp_semantics() {
     // `wire_mcp_into_registry` (the aggregate await) with no background
     // split in either file.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for entry in ["rpc.rs", "serve.rs"] {
+    // Batch B17 phase 2: the aggregate await moved into the shared extension
+    // stage (`wire_headless`), so the await itself is pinned there and each
+    // entry is pinned to delegating into that stage — the old per-file copy
+    // assertion would now pass vacuously (the call moved, not disappeared).
+    let extensions_source =
+        std::fs::read_to_string(manifest.join("src").join("assembly").join("extensions.rs"))
+            .unwrap_or_else(|e| panic!("extensions.rs readable: {e}"));
+    let production = extensions_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&extensions_source);
+    let headless_start = production
+        .find("pub(crate) async fn wire_headless(")
+        .expect("wire_headless present");
+    let headless_end = production[headless_start..]
+        .find("\n/// Contract 156 / 206 / 207")
+        .map_or(production.len(), |offset| headless_start + offset);
+    let wire_headless = &production[headless_start..headless_end];
+    assert!(
+        wire_headless.contains("wire_mcp_into_registry(&registry, faces.config).await"),
+        "the headless extension stage awaits the aggregate wiring face"
+    );
+    assert!(
+        !wire_headless.contains("start_mcp_background_wiring")
+            && !wire_headless.contains("mcp_background_wiring_for_profile"),
+        "the headless extension stage never routes through the interactive background face"
+    );
+    for (entry, anchor) in [
+        ("rpc.rs", "pub async fn run("),
+        ("serve.rs", "async fn assemble_driver("),
+    ] {
         let source = std::fs::read_to_string(manifest.join("src").join(entry))
             .unwrap_or_else(|e| panic!("{entry} readable: {e}"));
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let start = production
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{entry}: `{anchor}` present"));
+        let rest = &production[start..];
+        let body = &rest[..rest.find("\n}\n").unwrap_or(rest.len())];
         assert!(
-            production.contains("wire_mcp_into_registry(&registry, config.as_ref()).await"),
-            "{entry} awaits the aggregate wiring face before its first request"
+            body.contains("wire_headless("),
+            "{entry} awaits the aggregate wiring face through the shared stage"
         );
         assert!(
-            !production.contains("start_mcp_background_wiring"),
+            !body.contains("start_mcp_background_wiring")
+                && !body.contains("mcp_background_wiring_for_profile"),
             "{entry} never routes through the interactive background face"
         );
     }

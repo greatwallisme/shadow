@@ -407,7 +407,7 @@ async fn assemble_driver(
     let diag_inputs = crate::diag::DiagInputs::resolve(config.as_ref())?;
     let provider =
         crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
-    let mut registry = if startup_profile.is_minimal() {
+    let registry = if startup_profile.is_minimal() {
         shadow_core::builtin::minimal_core_registry()
     } else {
         shadow_core::builtin::builtin_registry()
@@ -553,57 +553,36 @@ async fn assemble_driver(
                 lines.into_iter().map(|entry| entry.text).collect()
             }
         })));
-    // Contract-156 registration rides the resolved context; contract 206
-    // keeps both web tools outside the Minimal core six — the registration
-    // face stays Full-only.
-    if !startup_profile.is_minimal() {
-        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
-    }
-    // Contract 183's reports ride the interactive/rpc `mcp.servers` face;
-    // SERVE has no such frame (its `ClientMessage`/`ServerFrame` carry no
-    // MCP surface), so the three wiring returns are dropped here — the
-    // comment used to claim otherwise (batch 4c2, third-party review
-    // NEW-5/SV-3). Contract 207: Minimal skips the wiring entirely — zero
-    // connections, zero MCP tools, zero prompt recomposition.
-    if !startup_profile.is_minimal() {
-        let (_mcp_reports, _mcp_failed, _wiring_warnings) =
-            crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
-    }
-    // Contract 204 lifecycle note (review round D3): the serve manager's
-    // lifetime is the PROCESS lifetime — sessions do not reap it (the route
-    // table and registry outlive any one session by design, and serve has
-    // no natural exit funnel); process shutdown relies on kill_on_drop. A
-    // zero-`[lsp]` deployment never constructs one. Contract 207: Minimal
-    // attaches neither face — no route entry, no edit-sync hook, no
-    // diagnostics source, no server process can ever spawn.
-    let lsp_manager = if startup_profile.is_minimal() {
-        None
-    } else {
-        crate::run::wire_lsp_into_registry(&registry, config.as_ref())
-    };
-    let context = if startup_profile.is_minimal() {
-        context
-    } else {
-        crate::run::attach_lsp_faces(context, lsp_manager.as_ref())
-    };
-    // Contract 164: user Lua tool scripts register last (the double-gated
-    // experimental channel), same failure semantics as `run` / rpc.
-    // Contract 207: Minimal treats the experimental channel as off — the
-    // flag state is an input of that channel alone, so under Minimal it is
-    // neither computed nor validated (the same off face as the wiring).
-    // REQ-SHADOW-043-CLI: the hooks bridge below (serve consumes the hook
-    // channel); the command channel is interactive-only, so unconsumed
-    // commands warn through the shared narrowing diagnostic.
-    let mut lua_load = shadow_lua::UserToolsLoad::default();
-    if !startup_profile.is_minimal() {
-        let flags = crate::run::flag_state_from(config.as_ref())?;
-        lua_load = crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)
-            .await?;
-    }
-    // The load warnings print inside the wire (one sink); the serve face
-    // has no command dispatcher, so the script-registered commands are the
-    // unconsumed channel — reported once per script.
-    crate::run::warn_unconsumed_lua_commands(&lua_load);
+    // Contract 156/183/203/204/207 and contract 164: the extension stage
+    // (web tools → awaited MCP aggregate → LSP → Lua) lives in ONE shared home
+    // now. Contract 183's reports ride the interactive/rpc `mcp.servers` frame
+    // only — SERVE has no such frame (`ClientMessage`/`ServerFrame` carry no
+    // MCP surface), so its three wiring returns are dropped. The command
+    // channel is interactive-only, so script-registered commands warn once per
+    // script. Contract 204 lifecycle note (review round D3): the serve
+    // manager's lifetime is the PROCESS lifetime — sessions do not reap it
+    // (the route table and registry outlive any one session by design, and
+    // serve has no natural exit funnel); process shutdown relies on
+    // kill_on_drop.
+    let crate::assembly::extensions::WiredExtensions {
+        registry,
+        context,
+        // Contract 204 (review round D3): no session reaps the LSP manager — its
+        // lifetime is the PROCESS lifetime (kill_on_drop is the backstop), so
+        // the assembly only attaches its faces and the handle rides `..`.
+        lua_load,
+        ..
+    } = crate::assembly::extensions::wire_headless(
+        registry,
+        context,
+        &crate::assembly::extensions::ExtensionFaces {
+            config: config.as_ref(),
+            profile: startup_profile,
+            cwd: &cwd,
+            consumes_lua_commands: false,
+        },
+    )
+    .await?;
     let (lua_hook_specs, lua_hook_warnings) = crate::run::lua_hook_specs(&lua_load);
     for warning in &lua_hook_warnings {
         crate::err_out(format!("shadow: warning: lua hook: {warning}"));

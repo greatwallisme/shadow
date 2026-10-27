@@ -94,8 +94,12 @@ Full 剖面全部装配路径逐字节不变。
 <!-- shadow-server/tests/serve.rs：跨 crate 结构守卫 needle 更新至 _for_profile 装配名（守卫意图不变）。 -->
 <!-- tests/invariant_guards.rs：两个结构守卫 needle 同步（build_provider_for_profile / -->
 <!-- mcp_background_wiring_for_profile 装配名），守卫意图（precheck 先序、后台接线归属）不变。 -->
-<!-- rpc 不在 Allowed：rpc::run 无 profile 参数（205 修订按 193 定为工厂断言面）， -->
+<!-- rpc 当年不在 Allowed：rpc::run 无 profile 参数（205 修订按 193 定为工厂断言面）， -->
 <!-- 传输协议面属排除范围；其保持的 Full 委托调用经 run.rs 的 *_for_profile wrapper 模式零 ripple。 -->
+<!-- 2026-10-25 补记（本契约已归档，此处只作历史指针）：该排除的两个前提都已失效——rpc::run 现在 -->
+<!-- 收 startup_profile，Full 委托 wrapper 也全部删除，于是 rpc 面在 206/207 里被漏了两代：实测 -->
+<!-- `--minimal rpc` 仍连 MCP、注册 LSP、加载 Lua、且提示词带全部发现层。补齐见 -->
+<!-- specs/capabilities/shadow-cli.spec.md 的 shadow-207 规则新增三场景。 -->
 
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/interactive.rs

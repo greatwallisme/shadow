@@ -5073,7 +5073,31 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 单元
   假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
   当 dispatch 折叠启动剖面
-  那么 Minimal 折叠到达 rpc 调用且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订二：rpc 无会话文件故无头面，亦无空置穿层参数，组装层消费随 206/207 落地）
+  那么 Minimal 折叠到达 rpc 调用且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订二：rpc 无会话文件故无头面，亦无空置穿层参数；2026-10-25 补齐：组装层消费已由本规则后续三场景落地，不再是悬空承诺）
+
+场景: Minimal 下 headless 扩展装配全关
+  测试:
+    过滤: test_minimal_headless_wiring_closes_every_extension_face
+    层级: 单元
+  假设 Minimal 剖面且配置声明了 MCP 服务器、[lsp.servers] 与可加载的 Lua 脚本
+  当 共享扩展装配阶段（wire_headless，run / rpc / serve 共用）执行完成
+  那么 最终工具表恰为核心六件（bash/read/edit/write/glob/grep），web_search/web_fetch/lsp/Lua 脚本工具零注册，MCP 零尝试、LSP 管理器零构造
+
+场景: Full 下 headless 扩展装配全留
+  测试:
+    过滤: test_full_headless_wiring_keeps_every_extension_face
+    层级: 单元
+  假设 同一配置夹具以 Full 剖面装配
+  当 共享扩展装配阶段执行完成
+  那么 web_search、web_fetch、lsp 与 Lua 脚本工具均注册，MCP 接线确有尝试且 LSP 管理器存在（上一条的证伪对偶：门控若对两面同时关闭会在此变红）
+
+场景: 扩展门控只读剖面
+  测试:
+    过滤: test_minimal_skips_lsp_faces
+    层级: 守卫
+  假设 crates/shadow-cli/src/assembly/extensions.rs 生产段源码
+  当 检查 extension_gates_open 的实现
+  那么 该谓词体恰为 !faces.profile.is_minimal()，且不存在任何按入口分叉的门控枚举（MinimalGate 已删除——它正是 rpc 面漂出 207 两代的机制）
 
 场景: 非会话子命令拒绝 --minimal
   测试:

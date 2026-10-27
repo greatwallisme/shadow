@@ -15,17 +15,25 @@
 //! `pty_e2e` guard the wire bytes; this module doc records why they matter
 //! here.
 //!
-//! The other three entries (`run` / `rpc` / `serve`) still assemble in their
-//! own files. Their orders genuinely DIFFER from this face — this one wires LSP
-//! before the background MCP handshake while those await MCP first — so
-//! unifying them is a separate batch with its own verification, not a
-//! mechanical move.
+//! The EXTENSION stage (web tools / MCP / LSP / Lua) has ONE home for all four
+//! entries: [`extensions::wire_interactive`] and [`extensions::wire_headless`].
+//! They are two functions rather than one because the sequences genuinely
+//! DIFFER — the interactive face wires LSP before starting the background MCP
+//! handshake while the other three await the MCP aggregate first — and folding
+//! them together would move three entries' wire bytes. Each body is a
+//! transcription of the sequence that entry already had.
+//!
+//! What stays local to each entry is everything that differs in CONTENT rather
+//! than in position: the approval/question gates, `without_file_history`, the
+//! additional-dir seed, the persistence faces and each entry's error reporter.
 
 use shadow_core::agent::AgentLoop;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::err_out;
+
+pub(crate) mod extensions;
 
 #[derive(Debug, Default)]
 pub(crate) struct StartupFace {
@@ -151,7 +159,7 @@ pub(crate) async fn build_agent(
         resume.as_deref(),
         startup_profile,
     );
-    let mut registry = if effective_profile.is_minimal() {
+    let registry = if effective_profile.is_minimal() {
         shadow_core::builtin::minimal_core_registry()
     } else {
         shadow_core::builtin::builtin_registry()
@@ -210,70 +218,31 @@ pub(crate) async fn build_agent(
         web_search,
         accepts_images,
     );
-    // Contract-156 registration rides the resolved context (same order as
-    // `run` / rpc): web_search enters the table only with a resolved
-    // provider credential. Contract 207: both web tools sit outside the
-    // Minimal core six — the registration face stays Full-only.
-    if !effective_profile.is_minimal() {
-        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
-    }
-    // Contract 203/204: the LSP manager registers the `lsp` tool (route
-    // table only — lazy spawn on the first file access) and rides the
-    // context faces: the edit-sync hook (subagent contexts inherit it) and
-    // the turn-boundary diagnostics source (main loop ONLY — the child
-    // builder skips the field). Zero `[lsp]` config leaves everything
-    // untouched (the zero-surface face). Contract 207: Minimal attaches
-    // neither face — no route entry, no edit-sync hook, no diagnostics
-    // source, no server process can ever spawn.
-    let lsp_manager = if effective_profile.is_minimal() {
-        None
-    } else {
-        crate::run::wire_lsp_into_registry(&registry, config.as_ref())
-    };
-    let context = if effective_profile.is_minimal() {
-        context
-    } else {
-        crate::run::attach_lsp_faces(context, lsp_manager.as_ref())
-    };
-    // Contract 186: declared MCP servers NO LONGER block the first frame.
-    // The interactive entry resolves the declaration here and hands the
-    // concurrent handshakes to a background task; the event loop's wiring
-    // arm lands the registration, the prompt rebuild and the timeline
-    // notice when each batch is ready (run/rpc/serve keep the aggregate
-    // await face — their one-shot execution needs the full table first).
-    // Contract 207: Minimal skips the wiring entirely — zero connections,
-    // zero MCP tools, zero prompt recomposition.
-    let mut mcp_background = crate::run::mcp_background_wiring_for_profile(
-        &registry,
-        config.as_ref(),
-        effective_profile,
-    );
-    // Contract 164: user Lua tool scripts register last (the double-gated
-    // experimental channel), same failure semantics as `run` / rpc.
-    // Contract 207: Minimal treats the experimental channel as off — the
-    // flag state is an input of that channel alone, so under Minimal it is
-    // neither computed nor validated (the same off face as the wiring).
-    // Contract 221: the flag state outlives the wiring now — the loop holds
-    // it for `/experimental` — but under Minimal it is still neither
-    // computed nor validated (contract 207: the flag state is an input of
-    // the experimental channel alone).
-    let flags = if effective_profile.is_minimal() {
-        None
-    } else {
-        Some(crate::run::flag_state_from(config.as_ref())?)
-    };
-    // REQ-SHADOW-043-CLI: the load carries the command/hook payloads — the
-    // hooks bridge into the registry below, the commands ride the assembly
-    // to the dispatcher (and stay for the reload swap face).
-    let lua_load = if let Some(flags) = flags.as_ref() {
-        crate::run::wire_lua_into_registry(&mut registry, flags, config.as_ref(), &cwd).await?
-    } else {
-        shadow_lua::UserToolsLoad::default()
-    };
-    // The load warnings print inside the wire (one sink); this face
-    // consumes BOTH channels (commands wire into the dispatcher, hooks
-    // bridge into the runner), so nothing is unconsumed here.
-    let registry = Arc::new(registry);
+    // Contract 156/186/203/204/207 and contract 164: the whole extension
+    // stage (web tools → LSP route table → LSP context faces → background
+    // MCP handshake → Lua) lives in ONE shared home. This face gets its own
+    // wire order and consumes both Lua channels (commands wire into the
+    // dispatcher, hooks bridge into the runner), so nothing is unconsumed.
+    let extensions::InteractiveExtensions {
+        wired,
+        background: mcp_background,
+    } = extensions::wire_interactive(
+        registry,
+        context,
+        &extensions::ExtensionFaces {
+            config: config.as_ref(),
+            profile: effective_profile,
+            cwd: &cwd,
+            consumes_lua_commands: true,
+        },
+    )
+    .await?;
+    let registry = wired.registry;
+    let context = wired.context;
+    let lsp_manager = wired.lsp_manager;
+    let flags = wired.flags;
+    let lua_load = wired.lua_load;
+    let mut mcp_background = mcp_background;
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).
     let context = match approval_gate {

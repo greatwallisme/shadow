@@ -9467,15 +9467,41 @@ mod tests {
             .find("pub(crate) async fn build_agent(")
             .expect("build_agent present");
         let build_agent = &production[build_start..];
+        // Batch B17 phase 2: the extension stage moved into
+        // `assembly/extensions.rs`, so the "never awaits the aggregate" half is
+        // asserted there (on `wire_interactive`, the interactive sequence) and
+        // the "starts the background wiring" half on `build_agent`'s call.
+        let extensions = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/assembly/extensions.rs"
+        ))
+        .expect("extension stage readable");
+        let production = extensions
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&extensions);
+        let interactive_start = production
+            .find("pub(crate) async fn wire_interactive(")
+            .expect("wire_interactive present");
+        // Bound the slice to THIS function: the sibling `wire_headless` does
+        // await the aggregate, and an open-ended slice would read it.
+        let interactive_end = production[interactive_start..]
+            .find("\n/// Wires a one-shot entry's extensions")
+            .map_or(production.len(), |offset| interactive_start + offset);
+        let wire_interactive = &production[interactive_start..interactive_end];
         assert!(
-            !build_agent.contains("wire_mcp_into_registry"),
-            "build_agent never awaits the aggregate MCP wiring"
+            !wire_interactive.contains("wire_mcp_into_registry"),
+            "the interactive sequence never awaits the aggregate MCP wiring"
         );
         assert!(
-            build_agent.contains("mcp_background_wiring_for_profile"),
-            "build_agent starts the background wiring instead (through the \
-             contract-207 profile wrapper, which delegates to \
+            wire_interactive.contains("mcp_background_wiring_for_profile"),
+            "the interactive sequence starts the background wiring instead \
+             (through the contract-207 profile wrapper, which delegates to \
              start_mcp_background_wiring on Full)"
+        );
+        assert!(
+            build_agent.contains("extensions::wire_interactive("),
+            "build_agent assembles through the interactive extension stage"
         );
         // A delayed handshake outlives the START call: the returned wiring
         // reports itself as still pending (not empty).

@@ -2622,26 +2622,12 @@ pub(crate) fn lua_hook_specs(
 /// the config layer merge follow). The built-in
 /// `general-purpose` spec is reserved — a colliding definition is skipped
 /// with a startup warning; a parse failure warns and skips that file only.
-pub(crate) fn discover_agent_specs(
-    cwd: &std::path::Path,
-    global_dir: Option<std::path::PathBuf>,
-    trusted: bool,
-) -> (Vec<shadow_core::subagent::SubagentSpec>, Vec<String>) {
-    discover_agent_specs_for_profile(
-        cwd,
-        global_dir,
-        trusted,
-        shadow_protocol::StartupProfile::Full,
-    )
-}
-
-/// [`discover_agent_specs`] under an explicit startup profile (contract
-/// 207): Minimal skips the directory sources entirely — the loader is never
-/// constructed, so zero agent definitions load and no parse warning can
-/// exist. Derivation itself stays structurally impossible: the `task` tool
-/// sits outside the Minimal core six (contract 206), so a spawn request is
-/// an unknown-tool error. The entry point without a profile face (rpc)
-/// keeps the Full-delegating wrapper unchanged.
+///
+/// Contract 207: Minimal skips the directory sources entirely — the loader
+/// is never constructed, so zero agent definitions load and no parse warning
+/// can exist. Derivation itself stays structurally impossible: the `task`
+/// tool sits outside the Minimal core six (contract 206), so a spawn request
+/// is an unknown-tool error.
 pub(crate) fn discover_agent_specs_for_profile(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
@@ -2772,30 +2758,12 @@ pub(crate) fn report_agent_tool_warnings(
 }
 
 /// Returns the first hook-section diagnostic (naming the event and the
-pub(crate) fn apply_hooks(
-    agent: &mut shadow_core::agent::AgentLoop,
-    wired_context: &std::sync::Arc<shadow_core::toolkit::ToolContext>,
-    config: Option<&shadow_config::Config>,
-    reload_producer: bool,
-    lua_hooks: &[shadow_hooks::HookSpec],
-) -> Result<(), String> {
-    apply_hooks_for_profile(
-        agent,
-        wired_context,
-        config,
-        shadow_protocol::StartupProfile::Full,
-        reload_producer,
-        lua_hooks,
-    )
-}
-
 /// [`apply_hooks`] under an explicit startup profile (contract 207): the
 /// section is still RESOLVED under Minimal (a misconfigured hook section
 /// keeps failing the startup through the same precheck discipline), then
 /// the assembled registry is hard-disabled — the zero-execution equivalent
 /// face of `HookRegistry::disable_all`, so every `HookEvent` dispatch is a
-/// no-op without a second hook mechanism. The entry point without a
-/// profile face (rpc) keeps the Full-delegating wrapper unchanged.
+/// no-op without a second hook mechanism.
 pub(crate) fn apply_hooks_for_profile(
     agent: &mut shadow_core::agent::AgentLoop,
     wired_context: &std::sync::Arc<shadow_core::toolkit::ToolContext>,
@@ -3751,28 +3719,12 @@ fn open_memory_store_in(
 ///
 /// Returns the classified `[memory]` resolution error (invalid cadence keys
 /// are startup errors, never silent defaults).
-pub(crate) fn apply_memory_instructions(
-    agent: &mut AgentLoop,
-    config: Option<&shadow_config::Config>,
-) -> Result<
-    (
-        Option<shadow_memory::MemoryStore>,
-        Option<shadow_config::MemorySettings>,
-        SessionPromptLayers,
-    ),
-    String,
-> {
-    apply_memory_instructions_for_profile(agent, config, shadow_protocol::StartupProfile::Full)
-}
-
-/// [`apply_memory_instructions`] under an explicit startup profile
-/// (contract 206/207). Minimal closes the whole memory pipeline BEFORE any
-/// store exists: the store directory is never created, `[memory]` settings
-/// are never resolved, the index is never read — the `(None, _)` disabled
-/// semantics the entries already build their recaller over, so extraction,
-/// dream and recall produce zero events and zero file writes. Full keeps
-/// the single-read assembly below; the entry point without a profile face
-/// (rpc) keeps calling the Full-delegating wrapper unchanged.
+///
+/// Contract 206/207: Minimal closes the whole memory pipeline BEFORE any
+/// store exists — the store directory is never created, `[memory]` settings
+/// are never resolved, the index is never read. The `(None, _)` disabled
+/// semantics are what the entries already build their recaller over, so
+/// extraction, dream and recall produce zero events and zero file writes.
 pub(crate) fn apply_memory_instructions_for_profile(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
@@ -4662,7 +4614,7 @@ pub async fn run(
     // search hint, under the EFFECTIVE profile (the header wins on
     // resume). Extension wiring (MCP / LSP / Lua) is contract 207's gate;
     // the execution layer never sees a profile.
-    let mut registry = if effective_profile.is_minimal() {
+    let registry = if effective_profile.is_minimal() {
         shadow_core::builtin::minimal_core_registry()
     } else {
         builtin_registry()
@@ -4740,71 +4692,35 @@ pub async fn run(
         web_search,
         accepts_images,
     );
-    // Contract-156 registration rides the resolved context: web_search is
-    // only in the table when the entry point resolved a provider credential.
-    // Contract 206: both web tools sit outside the Minimal core six — the
-    // registration face stays Full-only, under the EFFECTIVE profile.
-    if !effective_profile.is_minimal() {
-        shadow_core::builtin::register_web_tools(&mut registry, context.web_search().is_some());
-    }
-    // Contract 161: declared MCP servers connect here, after the built-ins
-    // (registration order 内建 → 扩展 → MCP); per-server failures degrade
-    // that server only. Contract 207: Minimal skips the wiring entirely —
-    // zero connections, zero MCP tools, zero prompt recomposition.
-    // Contract 012 事件流 (review finding MC-4): the failures map to
-    // session error events once the session exists below (through
-    // `append_wiring_error_events`); registration diagnostics never enter
-    // the stream — their class is not one of the three wiring-failure
-    // kinds.
-    let mcp_wiring_warnings: Vec<shadow_mcp::McpWiringWarning> = if effective_profile.is_minimal() {
-        Vec::new()
-    } else {
-        wire_mcp_into_registry(&registry, config.as_ref()).await.2
+    // Contract 156/161/203/204/207 and contract 164: the extension stage
+    // (web tools → awaited MCP aggregate → LSP → Lua) lives in ONE shared home
+    // now. This face awaits MCP before LSP — its own wire order, kept explicit
+    // through `wire_headless` rather than folded into the interactive one — and
+    // it owns no command dispatcher, so script-registered commands warn once
+    // per script.
+    let crate::assembly::extensions::WiredExtensions {
+        registry,
+        context,
+        lsp_manager,
+        mcp_wiring_warnings,
+        flags: _flags,
+        lua_load,
+        ..
+    } = match crate::assembly::extensions::wire_headless(
+        registry,
+        context,
+        &crate::assembly::extensions::ExtensionFaces {
+            config: config.as_ref(),
+            profile: effective_profile,
+            cwd: &cwd,
+            consumes_lua_commands: false,
+        },
+    )
+    .await
+    {
+        Ok(wired) => wired,
+        Err(e) => return fail(json, &e, 2),
     };
-    // Contract 203/204: the LSP manager registers the `lsp` tool next (route
-    // table only — no server process at startup, lazy spawn on first file
-    // access) and rides the context faces (edit-sync hook + turn-boundary
-    // diagnostics source); zero `[lsp]` config registers nothing.
-    // Contract 207: Minimal attaches neither face — no route entry, no
-    // edit-sync hook, no diagnostics source, so `LspDiagnosticsInjected`
-    // can never be produced and no server process can ever spawn.
-    let lsp_manager = if effective_profile.is_minimal() {
-        None
-    } else {
-        wire_lsp_into_registry(&registry, config.as_ref())
-    };
-    let context = if effective_profile.is_minimal() {
-        context
-    } else {
-        attach_lsp_faces(context, lsp_manager.as_ref())
-    };
-    // Contract 164: user Lua tool scripts register last — a double-gated
-    // (config + flag) experimental channel behind every first-class face.
-    // Contract 207: Minimal treats the experimental channel as off — the
-    // flag state is an input of that channel alone, so under Minimal it is
-    // neither computed nor validated (no `[flags]` parse failure and no
-    // expired-flag warning can exist where the channel itself never opens).
-    // REQ-SHADOW-043-CLI: the hooks bridge below; a headless run has no
-    // command face, so unconsumed commands warn through the shared
-    // narrowing diagnostic instead of a blanket "ignored" line. Under
-    // Minimal the channel never opens and the default (empty) load rides.
-    let mut lua_load = shadow_lua::UserToolsLoad::default();
-    if !effective_profile.is_minimal() {
-        let flags = match flag_state_from(config.as_ref()) {
-            Ok(flags) => flags,
-            Err(e) => return fail(json, &e, 2),
-        };
-        lua_load = match wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
-        {
-            Ok(load) => load,
-            Err(e) => return fail(json, &e, 2),
-        };
-        // The load warnings print inside the wire (one sink); this face has
-        // no command dispatcher, so the script-registered commands are the
-        // unconsumed channel — reported once per script.
-        warn_unconsumed_lua_commands(&lua_load);
-    }
-    let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent
     // runs with (shadow-148).
@@ -5809,10 +5725,10 @@ mod tests {
     use shadow_provider::openai::EffortLevel;
 
     use super::{
-        apply_session_limits, assistant_text, build_provider_for_profile, discover_agent_specs,
-        flag_state_from, lua_fs_roots_paths, lua_limits_from_settings, reconstruct_messages,
-        reconstruct_messages_stamped, resolve_effort, wire_lua_into_registry,
-        wire_lua_into_registry_with_global_dir,
+        apply_session_limits, assistant_text, build_provider_for_profile,
+        discover_agent_specs_for_profile, flag_state_from, lua_fs_roots_paths,
+        lua_limits_from_settings, reconstruct_messages, reconstruct_messages_stamped,
+        resolve_effort, wire_lua_into_registry, wire_lua_into_registry_with_global_dir,
     };
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -11699,12 +11615,12 @@ mod tests {
             "---\nname: local-only\ndescription: From the project\n---\nLocal body.\n",
         )
         .expect("definition writes");
-        let (specs, _) = discover_agent_specs(&dir, None, false);
+        let (specs, _) = discover_agent_specs_for_profile(&dir, None, false, StartupProfile::Full);
         assert!(
             !specs.iter().any(|spec| spec.name == "local-only"),
             "untrusted project definitions are not bridged: {specs:?}"
         );
-        let (specs, _) = discover_agent_specs(&dir, None, true);
+        let (specs, _) = discover_agent_specs_for_profile(&dir, None, true, StartupProfile::Full);
         assert!(
             specs.iter().any(|spec| spec.name == "local-only"),
             "trusted project definitions bridge: {specs:?}"
@@ -11762,7 +11678,8 @@ mod tests {
         std::fs::write(agents_dir.join("broken.md"), "no frontmatter here\n")
             .expect("broken definition writes");
 
-        let (specs, warnings) = discover_agent_specs(&dir, None, true);
+        let (specs, warnings) =
+            discover_agent_specs_for_profile(&dir, None, true, StartupProfile::Full);
         let spec = specs
             .iter()
             .find(|spec| spec.name == "deploy-check")
@@ -11792,7 +11709,8 @@ mod tests {
             "---\ndescription: x\n---\n\n",
         )
         .expect("writes");
-        let (specs, warnings) = discover_agent_specs(&dir, None, true);
+        let (specs, warnings) =
+            discover_agent_specs_for_profile(&dir, None, true, StartupProfile::Full);
         assert!(specs.is_empty(), "nothing registers: {specs:?}");
         assert!(
             warnings.iter().any(|w| w.contains("missing-name.md")),
@@ -13471,8 +13389,12 @@ shadow.register_tool(
         // The restored order: assembly FIRST (arms the tracker), then the
         // resume seed — the dedup set ends up holding the injected path.
         let mut agent = wired_agent(&dir);
-        super::apply_memory_instructions(&mut agent, Some(&config))
-            .expect("the assembly arms the tracker");
+        super::apply_memory_instructions_for_profile(
+            &mut agent,
+            Some(&config),
+            StartupProfile::Full,
+        )
+        .expect("the assembly arms the tracker");
         assert_eq!(
             agent.lazy_injected_count(),
             Some(0),
@@ -14241,12 +14163,18 @@ shadow.register_tool(
             .to_owned()
     }
 
-    /// Asserts the profile gate rides the wiring call: the text preceding
-    /// the call site of `call` mentions `is_minimal` within the same
-    /// statement block. The call-site gate IS the spec's mechanism — this
-    /// pins it against silent reordering (fmt-stable: the needle is the
-    /// call expression, the window is the enclosing statement).
-    fn assert_call_gated_207(file: &str, call: &str) {
+    /// Asserts the profile gate rides the wiring call: the text preceding the
+    /// call site of `call` mentions `gate` within the same statement block. The
+    /// call-site gate IS the spec's mechanism — this pins it against silent
+    /// reordering (fmt-stable: the needle is the call expression, the window is
+    /// the enclosing statement).
+    ///
+    /// `gate` is a parameter rather than a fixed `is_minimal` because after
+    /// batch B17 phase 2 the three entries' gates live in one shared home,
+    /// where each site reads `extension_gates_open(faces)` and that predicate in
+    /// turn closes under Minimal. Asserting the expression keeps the guard
+    /// pinned to the real mechanism instead of to one spelling of it.
+    fn assert_call_gated_by_207(file: &str, call: &str, gate: &str) {
         let production = production_of_207(file);
         let pos = production
             .find(call)
@@ -14260,9 +14188,21 @@ shadow.register_tool(
             start -= 1;
         }
         assert!(
-            production[start..pos].contains("is_minimal"),
+            production[start..pos].contains(gate),
             "{file}: `{call}` must sit behind the profile gate (contract 207)"
         );
+    }
+
+    /// The BODY of the entry point a file owns, so a "this entry must not
+    /// wire X itself" assertion reads the entry rather than the file that also
+    /// defines the shared helper. `anchor` is the entry's signature prefix.
+    fn entry_body_207(file: &str, anchor: &str) -> String {
+        let production = production_of_207(file);
+        let start = production
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{file}: `{anchor}` present"));
+        let rest = &production[start..];
+        rest[..rest.find("\n}\n").unwrap_or(rest.len())].to_owned()
     }
 
     /// Waits up to ~2s for `predicate` (background faces land
@@ -14664,6 +14604,75 @@ shadow.register_tool(
         );
     }
 
+    /// The cache-prefix guard (batch B17 phase 2).
+    ///
+    /// `ToolRegistry` is an `IndexMap`, so the provider's `tools` array is
+    /// emitted in REGISTRATION order — reordering two registrations moves the
+    /// cache prefix (AGENTS.md red line, contract 006 §7.1). The extension stage
+    /// now has one home for four entries, which makes an accidental reorder a
+    /// one-line edit away. This pins each sequence by BYTE POSITION of the
+    /// registration calls, in the order the entries shipped with:
+    ///
+    /// - `wire_interactive`: web → LSP → background MCP start → Lua
+    /// - `wire_headless`:    web → awaited MCP → LSP → Lua
+    ///
+    /// The two differ on purpose (committed behavior, not a cleanup target).
+    #[test]
+    fn test_extension_registration_order_is_pinned() {
+        let production = production_of_207("assembly/extensions.rs");
+        let offsets = |body: &str, needles: &[&str]| -> Vec<usize> {
+            needles
+                .iter()
+                .map(|needle| {
+                    body.find(needle)
+                        .unwrap_or_else(|| panic!("`{needle}` present in the extension stage"))
+                })
+                .collect()
+        };
+        let assert_ordered = |label: &str, body: &str, needles: &[&str]| {
+            let positions = offsets(body, needles);
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{label}: registration order must be {needles:?} — got positions {positions:?} \
+                 (the tool table is an IndexMap, so this IS the wire byte order)"
+            );
+        };
+
+        let interactive_start = production
+            .find("pub(crate) async fn wire_interactive(")
+            .expect("wire_interactive present");
+        let interactive_end = production[interactive_start..]
+            .find("\n/// Wires a one-shot entry's extensions")
+            .map_or(production.len(), |offset| interactive_start + offset);
+        assert_ordered(
+            "wire_interactive",
+            &production[interactive_start..interactive_end],
+            &[
+                "register_web_tools(&mut registry, &context, faces);",
+                "wire_lsp(&registry, context, faces)",
+                "crate::run::mcp_background_wiring_for_profile(",
+                "wire_lua(&mut registry, faces).await",
+            ],
+        );
+
+        let headless_start = production
+            .find("pub(crate) async fn wire_headless(")
+            .expect("wire_headless present");
+        let headless_end = production[headless_start..]
+            .find("\n/// Contract 156 / 206 / 207")
+            .map_or(production.len(), |offset| headless_start + offset);
+        assert_ordered(
+            "wire_headless",
+            &production[headless_start..headless_end],
+            &[
+                "register_web_tools(&mut registry, &context, faces);",
+                "crate::run::wire_mcp_into_registry(",
+                "wire_lsp(&registry, context, faces)",
+                "wire_lua(&mut registry, faces).await",
+            ],
+        );
+    }
+
     #[test]
     fn test_minimal_skips_lsp_faces() {
         // Contract 207: Minimal attaches neither LSP face. The behavioral
@@ -14694,18 +14703,55 @@ shadow.register_tool(
             minimal_registry.get("lsp").is_none(),
             "the Minimal registry carries no lsp route"
         );
-        assert_call_gated_207(
-            "run.rs",
-            "wire_lsp_into_registry(&registry, config.as_ref())",
+        // Batch B17 phase 2: the three entries' LSP gate now lives in ONE
+        // shared home — `assembly/extensions.rs` — so the gate is asserted
+        // there (once) instead of once per entry copy. The two helper calls
+        // must stay behind `extension_gates_open`, and that predicate must
+        // still close under the Minimal profile for the honoring entries.
+        assert_call_gated_by_207(
+            "assembly/extensions.rs",
+            "crate::run::wire_lsp_into_registry(registry, faces.config)",
+            "extension_gates_open(faces)",
         );
-        assert_call_gated_207("run.rs", "attach_lsp_faces(context, lsp_manager.as_ref())");
-        assert_call_gated_207(
-            "assembly/mod.rs",
-            "crate::run::wire_lsp_into_registry(&registry",
+        assert_call_gated_by_207(
+            "assembly/extensions.rs",
+            "crate::run::attach_lsp_faces(context, lsp_manager.as_ref())",
+            "extension_gates_open(faces)",
         );
-        assert_call_gated_207("assembly/mod.rs", "crate::run::attach_lsp_faces(context");
-        assert_call_gated_207("serve.rs", "crate::run::wire_lsp_into_registry(&registry");
-        assert_call_gated_207("serve.rs", "crate::run::attach_lsp_faces(context");
+        // Contract 207 closure, and the shape that keeps it true for every
+        // entry: the gate reads the PROFILE and nothing else. An entry-keyed
+        // variant (the removed `MinimalGate` enum, whose `rpc` arm returned
+        // `true` unconditionally) is what let one face drift out of the
+        // contract for two releases, so the absence of any such knob is
+        // asserted, not just the presence of the predicate.
+        let extensions = production_of_207("assembly/extensions.rs");
+        assert!(
+            extensions.contains("fn extension_gates_open(faces: &ExtensionFaces<'_>) -> bool {\n    !faces.profile.is_minimal()\n}"),
+            "the extension gate must be the profile predicate ALONE"
+        );
+        assert!(
+            !extensions.contains("enum MinimalGate"),
+            "no per-entry gate knob may exist — every entry closes under Minimal"
+        );
+        // No entry may bypass the shared home with its own LSP wiring. Asserted
+        // on each entry's BODY (the files still define the shared helpers, and
+        // `run.rs` defines all of them for the others).
+        for (file, anchor) in [
+            ("run.rs", "pub async fn run("),
+            ("rpc.rs", "pub async fn run("),
+            ("serve.rs", "async fn assemble_driver("),
+            ("assembly/mod.rs", "pub(crate) async fn build_agent("),
+        ] {
+            let body = entry_body_207(file, anchor);
+            assert!(
+                !body.contains("wire_lsp_into_registry("),
+                "{file} must wire LSP through the shared extension stage"
+            );
+            assert!(
+                !body.contains("attach_lsp_faces("),
+                "{file} must attach the LSP faces through the shared extension stage"
+            );
+        }
     }
 
     #[test]
@@ -15075,28 +15121,39 @@ shadow.register_tool(
             full_registry.get("session_greeter").is_some(),
             "control: the channel registers under Full"
         );
-        assert_call_gated_207(
-            "run.rs",
-            "wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)",
+        // Batch B17 phase 2: the Lua gate moved into the shared home with the
+        // rest of the extension stage, so the gate is asserted once there. Both
+        // the flag resolution and the wire ride the same predicate.
+        assert_call_gated_by_207(
+            "assembly/extensions.rs",
+            "crate::run::wire_lua_into_registry(registry, &flags, faces.config, faces.cwd)",
+            "extension_gates_open(faces)",
         );
-        assert_call_gated_207(
-            "assembly/mod.rs",
-            "crate::run::wire_lua_into_registry(&mut registry",
-        );
-        assert_call_gated_207(
-            "serve.rs",
-            "crate::run::wire_lua_into_registry(&mut registry",
+        assert_call_gated_by_207(
+            "assembly/extensions.rs",
+            "crate::run::flag_state_from(faces.config)?",
+            "extension_gates_open(faces)",
         );
         // Contract 207 review fix: the flag state is an input of the Lua
-        // channel alone — under Minimal it is neither computed nor
-        // validated, so the call site itself sits behind the profile gate
-        // in all three entries.
-        assert_call_gated_207("run.rs", "flag_state_from(config.as_ref())");
-        assert_call_gated_207(
-            "assembly/mod.rs",
-            "crate::run::flag_state_from(config.as_ref())",
-        );
-        assert_call_gated_207("serve.rs", "crate::run::flag_state_from(config.as_ref())");
+        // channel alone — under Minimal it is neither computed nor validated.
+        // No entry may resolve it outside the shared stage (asserted on each
+        // entry's body; `run.rs` still defines the helper itself).
+        for (file, anchor) in [
+            ("run.rs", "pub async fn run("),
+            ("rpc.rs", "pub async fn run("),
+            ("serve.rs", "async fn assemble_driver("),
+            ("assembly/mod.rs", "pub(crate) async fn build_agent("),
+        ] {
+            let body = entry_body_207(file, anchor);
+            assert!(
+                !body.contains("flag_state_from("),
+                "{file} must resolve the flag state through the shared extension stage"
+            );
+            assert!(
+                !body.contains("wire_lua_into_registry("),
+                "{file} must wire Lua through the shared extension stage"
+            );
+        }
     }
 
     #[test]
