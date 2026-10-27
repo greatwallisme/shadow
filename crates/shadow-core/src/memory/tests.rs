@@ -1419,7 +1419,7 @@ fn test_path_within_fallback_denies_parent_escape() {
     // existing `root/sub/../../x` spelling used to pass raw component
     // starts_with while actually landing OUTSIDE the root; it is denied
     // now (the path never has to exist for the boundary to judge it).
-    let root = std::env::temp_dir().join("shadow-mem-escape-root");
+    let (root, _root_guard) = guarded_temp("escape-root");
     std::fs::create_dir_all(&root).expect("root mkdir");
     let inside = root.join("inside.txt");
     std::fs::write(&inside, b"x").expect("inside file");
