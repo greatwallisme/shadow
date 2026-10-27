@@ -224,14 +224,18 @@ fn settings(every_n: u64) -> MemorySettings {
 }
 
 /// Assembles the parent loop the recaller forks from.
+///
+/// The spill directory is guarded: the returned [`TempGuard`] owns it, so every
+/// caller must bind it (`_guard`) or the directory outlives the test run. The
+/// guard is returned last so destructuring keeps it alive for the whole test.
 fn assembled_agent(
     provider: Arc<dyn Provider>,
-) -> (AgentLoop, Arc<ToolRegistry>, Arc<ToolContext>) {
+) -> (AgentLoop, Arc<ToolRegistry>, Arc<ToolContext>, TempGuard) {
     let registry = Arc::new(crate::builtin::builtin_registry());
-    let spill = temp_base("spill");
+    let (spill, guard) = guarded_temp("spill");
     let context = Arc::new(ToolContext::new(spill.clone(), spill));
     let agent = AgentLoop::new(provider, Arc::clone(&registry), Arc::clone(&context));
-    (agent, registry, context)
+    (agent, registry, context, guard)
 }
 
 fn recaller_over(
@@ -241,7 +245,8 @@ fn recaller_over(
 ) -> (MemoryRecaller, AgentLoop, TempGuard) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Scripted::new(script(store.dir())));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let recaller = MemoryRecaller::new(
         store,
         settings(every_n),
@@ -359,7 +364,8 @@ async fn test_auto_extract_disabled_zero_writes() {
     // auto_extract=false: quiet turns land, zero files, zero spawns.
     let (store, _guard) = guarded_store("off");
     let provider = Arc::new(Scripted::new(Vec::new()));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
     let recaller = MemoryRecaller::new(
@@ -501,7 +507,8 @@ async fn test_inflight_coalesce_and_exit_drain() {
     }
     responses.extend(Scripted::writing(store.dir()));
     let provider = Arc::new(Scripted::new(responses));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let recaller = MemoryRecaller::new(
         store,
         settings(1),
@@ -1376,7 +1383,8 @@ async fn test_drain_surfaces_accumulated_denials() {
         terminal_usage(),
     ]];
     let provider = Arc::new(Scripted::new(responses));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let recaller = MemoryRecaller::new(
         store,
         settings(1),
@@ -1750,7 +1758,7 @@ async fn test_memory_child_denies_out_of_set_tools_at_run() {
     });
     let parent = recaller.registry_handle();
     let child = super::restricted_child_registry(&parent);
-    let spill = temp_base("child-deny-run-ctx");
+    let (spill, _spill_guard) = guarded_temp("child-deny-run-ctx");
     let ctx = ToolContext::new(spill.clone(), spill);
     let denied = child.get("task").expect("task rides the table");
     let outcome = denied
@@ -2635,7 +2643,8 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
     let provider = Arc::new(Scripted::new(vec![super::tests::Scripted::quiet(
         "user-role",
     )]));
-    let (agent, registry, context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let session_cwd = context.cwd().get();
     assert!(
         session_cwd != std::env::current_dir().expect("process cwd"),
@@ -3281,7 +3290,7 @@ async fn test_noninteractive_auto_extract_off_by_default() {
     let build = |tag: &str, noninteractive: bool| {
         let (store, guard) = guarded_store(tag);
         let provider = Arc::new(Scripted::new(Scripted::writing(store.dir())));
-        let (agent, registry, _context) =
+        let (agent, registry, _context, _guard) =
             assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
         let mut cfg = settings(1);
         cfg.auto_extract_noninteractive = noninteractive;
@@ -3441,7 +3450,8 @@ fn dream_arm_over(
 ) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("dream report")]));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
     let recaller = MemoryRecaller::new(
@@ -3580,7 +3590,8 @@ async fn test_turn_end_dream_skip_under_lock() {
     // not trigger — the held-lock skip is what the arm's fire path meets.
     std::fs::write(store.lock_path(), chrono::Utc::now().to_rfc3339()).expect("hold the lock");
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("never reached")]));
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let recaller = MemoryRecaller::new(
         store,
         settings(1),
@@ -3686,7 +3697,8 @@ fn stalled_dream_arm(
 ) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Stalled);
-    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (agent, registry, _context, _guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
     cfg.dream_timeout_secs = 1;
@@ -4100,7 +4112,7 @@ async fn test_stale_notice_topics_sanitized() {
     // cannot smuggle a fake tag close or bidi override into the prompt.
     let (store, _guard) = guarded_store("stale-sanitize");
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
-    let (mut agent, registry, _context) =
+    let (mut agent, registry, _context, _guard) =
         assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
@@ -4156,7 +4168,7 @@ async fn test_stale_notice_injected_at_next_turn_head() {
     // the cache-prefix law intact.
     let (store, _guard) = guarded_store("stale-notice");
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
-    let (mut agent, registry, _context) =
+    let (mut agent, registry, _context, _guard) =
         assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
@@ -4225,7 +4237,7 @@ async fn test_turn_started_ts_not_earlier_than_stale_notice() {
     // would have been.
     let (store, _guard) = guarded_store("stale-ts");
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
-    let (mut agent, registry, _context) =
+    let (mut agent, registry, _context, _guard) =
         assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
@@ -4328,7 +4340,7 @@ async fn test_stale_notices_queue_not_slot() {
     // slot overwrite dropped the earlier notice.
     let (store, _guard) = guarded_store("stale-queue");
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
-    let (mut agent, registry, _context) =
+    let (mut agent, registry, _context, _guard) =
         assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
     cfg.auto_extract = false;
