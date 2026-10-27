@@ -301,14 +301,21 @@ mod tests {
     fn temp_auth(content: &str) -> (PathBuf, TempFileGuard) {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("shadow-cred-tests-{}", std::process::id()));
+        // The directory is unique per call, not per process: tests run in
+        // parallel threads and the guard removes this directory on drop, so a
+        // PID-shared dir would delete a sibling test's fixture mid-run.
+        let dir =
+            std::env::temp_dir().join(format!("shadow-cred-tests-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir creates");
-        let path = dir.join(format!("auth-{n}.toml"));
+        let path = dir.join("auth.toml");
         std::fs::write(&path, content).expect("auth file writes");
         (path.clone(), TempFileGuard { path })
     }
 
-    /// Removes a temp file on drop.
+    /// Removes a temp file on drop, plus its containing directory when that
+    /// directory was created for this fixture alone (the PID-keyed
+    /// `shadow-cred-tests-*` dir): removing only the file left one empty
+    /// directory behind per test run.
     struct TempFileGuard {
         path: PathBuf,
     }
@@ -316,6 +323,14 @@ mod tests {
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+            if let Some(dir) = self.path.parent()
+                && dir
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("shadow-cred-tests-"))
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 
