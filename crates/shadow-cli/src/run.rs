@@ -11838,7 +11838,7 @@ mod tests {
     fn test_lua_fs_roots_paths_anchor_and_reject() {
         // REQ-SHADOW-037-FSROOTS: relative entries anchor at the cwd,
         // absolute entries pass through, `..` components are named errors.
-        let cwd = std::env::temp_dir();
+        let (cwd, _cwd_guard) = temp_dir();
         let absolute = cwd.join("shadow-fs-root-absolute");
         std::fs::create_dir_all(&absolute).expect("absolute root creates");
         std::fs::create_dir_all(cwd.join("assets")).expect("relative root creates");
