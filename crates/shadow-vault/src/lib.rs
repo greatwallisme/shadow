@@ -496,11 +496,23 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    fn test_dir(tag: &str) -> PathBuf {
+    /// A RAII cleanup guard for test fixture directories: the directory (vault
+    /// file and any sibling) is removed when the guard drops, so a test run
+    /// leaves nothing under the system temp dir.
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_dir(tag: &str) -> (PathBuf, TempDirGuard) {
         let dir = std::env::temp_dir().join(format!("shadow-vault-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("test dir creation");
-        dir
+        let guard = TempDirGuard(dir.clone());
+        (dir, guard)
     }
 
     fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
@@ -514,7 +526,7 @@ mod tests {
 
     #[test]
     fn test_vault_roundtrip_set_get() {
-        let dir = test_dir("roundtrip");
+        let (dir, _guard) = test_dir("roundtrip");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("db-password", "s3cret-value").expect("set");
@@ -531,7 +543,7 @@ mod tests {
 
     #[test]
     fn test_vault_ciphertext_hides_names_and_values() {
-        let dir = test_dir("ciphertext");
+        let (dir, _guard) = test_dir("ciphertext");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("db-password", "s3cret-value").expect("set");
@@ -550,7 +562,7 @@ mod tests {
 
     #[test]
     fn test_vault_wrong_passphrase_rejected() {
-        let dir = test_dir("wrongpass");
+        let (dir, _guard) = test_dir("wrongpass");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("k", "v").expect("set");
@@ -567,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_vault_corrupt_file_classified_reject() {
-        let dir = test_dir("corrupt");
+        let (dir, _guard) = test_dir("corrupt");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("db-password", "v").expect("set");
@@ -611,7 +623,7 @@ mod tests {
 
     #[test]
     fn test_vault_aad_scope_binding_rejected() {
-        let dir = test_dir("aadscope");
+        let (dir, _guard) = test_dir("aadscope");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("k", "v").expect("set");
@@ -626,7 +638,7 @@ mod tests {
 
     #[test]
     fn test_vault_atomic_write_and_permissions() {
-        let dir = test_dir("atomic");
+        let (dir, _guard) = test_dir("atomic");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::Project, "pass-alpha").expect("create");
         vault.set("k", "v").expect("set");
@@ -658,7 +670,7 @@ mod tests {
 
     #[test]
     fn test_vault_locked_operations_rejected() {
-        let dir = test_dir("locked");
+        let (dir, _guard) = test_dir("locked");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("k", "v").expect("set");
@@ -677,7 +689,7 @@ mod tests {
 
     #[test]
     fn test_vault_passwd_rotation_invalidates_old() {
-        let dir = test_dir("passwd");
+        let (dir, _guard) = test_dir("passwd");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("k", "kept-value").expect("set");
@@ -732,7 +744,7 @@ mod tests {
     fn test_vault_oversized_kdf_params_classified_not_aborted() {
         // A corrupt or crafted header (kdf_m = u32::MAX) must fail
         // classified at unlock — never a multi-GiB allocation abort.
-        let dir = test_dir("kdfcap");
+        let (dir, _guard) = test_dir("kdfcap");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         vault.set("k", "v").expect("set");
@@ -755,7 +767,7 @@ mod tests {
     fn test_vault_scheme_prefixed_entry_name_refused() {
         // An entry literally named `vault://…` would be unreachable through
         // every reference face, so `set` refuses it at the name gate.
-        let dir = test_dir("schemename");
+        let (dir, _guard) = test_dir("schemename");
         let path = dir.join("vault.enc");
         let mut vault = VaultFile::create(&path, Scope::User, "pass-alpha").expect("create");
         assert!(matches!(
