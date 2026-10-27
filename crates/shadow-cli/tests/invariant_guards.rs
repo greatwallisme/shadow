@@ -766,13 +766,16 @@ fn test_guard_fork_session_id_consumed_after_fix() {
     // compact command binds the fork result (match arm) and the event loop
     // writes the returned child id back into its active session pointer
     // (contract 073).
-    let interactive =
-        std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src/interactive.rs"))
-            .expect("interactive readable");
-    let non_test = interactive
-        .split("\n#[cfg(test)]")
-        .next()
-        .unwrap_or(&interactive);
+    // Batch B18: the compact write-back moved to `interactive/input/panels.rs`
+    // (the direction overlay's key handler), so the scan reads both files.
+    let mut non_test = String::new();
+    for file in ["interactive.rs", "interactive/input/panels.rs"] {
+        let text =
+            std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src").join(file))
+                .unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        non_test.push_str(text.split("\n#[cfg(test)]").next().unwrap_or(&text));
+        non_test.push('\n');
+    }
     // The command's fork is consumed (match arm).
     assert!(
         non_test.contains("match store.fork("),
@@ -791,13 +794,18 @@ fn test_compact_command_signature_requires_session_slot() {
     // CompactOutcome (the write-back channel), and every non-test production
     // caller of run_compact_command consumes the outcome's session_id on the
     // success path — a caller that drops it fails here (contract 073).
-    let interactive =
-        std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src/interactive.rs"))
-            .expect("interactive readable");
-    let non_test = interactive
-        .split("\n#[cfg(test)]")
-        .next()
-        .unwrap_or(&interactive);
+    // Batch B18: the partial-compact dispatch (the direction overlay's key
+    // handler) moved into `interactive/input/panels.rs`, so both files are
+    // read — the count would otherwise read 0 switches and pass on an empty
+    // haystack.
+    let mut non_test = String::new();
+    for file in ["interactive.rs", "interactive/input/panels.rs"] {
+        let text =
+            std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src").join(file))
+                .unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        non_test.push_str(text.split("\n#[cfg(test)]").next().unwrap_or(&text));
+        non_test.push('\n');
+    }
     assert!(
         non_test.contains("pub(crate) struct CompactOutcome"),
         "the compact command exposes a session-slot outcome type"
@@ -1337,9 +1345,6 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
     let assembly_source =
         std::fs::read_to_string(manifest.join("src").join("assembly").join("mod.rs"))
             .expect("assembly readable");
-    let source = std::fs::read_to_string(manifest.join("src").join("interactive.rs"))
-        .expect("interactive readable");
-    let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
     let assembly_production = assembly_source
         .split("\n#[cfg(test)]")
         .next()
@@ -1361,20 +1366,34 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
         "build_agent never registers MCP tools directly"
     );
 
-    // The wiring arm owns the registration decisions. The needle must
-    // match the REAL source text (`IdleWake::McpWiring(joined) => {`): an
-    // rsplit that misses returns the whole file as the "arm", which would
-    // pass vacuously (contract 186 revision: a guard whose needle matches
-    // nothing is a broken guard, not a passing one).
-    let needle = "IdleWake::McpWiring(joined) => {";
-    assert!(
-        production.contains(needle),
-        "guard needle {needle:?} matches the real arm text — the arm was renamed, update the guard"
-    );
-    let arm = production
-        .rsplit(needle)
+    // The wiring ARM's body owns the registration decisions. Batch B18 moved
+    // that body out of the inline `IdleWake::McpWiring` arm into the
+    // `mcp_wiring` handler, so the needle is now the handler's own signature.
+    // The assertion keeps its shape: a needle that matches nothing FAILS
+    // instead of returning the whole file and passing vacuously (contract 186
+    // revision: a guard whose needle matches nothing is a broken guard).
+    let layout_source = std::fs::read_to_string(
+        manifest
+            .join("src")
+            .join("interactive")
+            .join("input")
+            .join("wake")
+            .join("apply.rs"),
+    )
+    .expect("wake apply readable");
+    let layout = layout_source
+        .split("\n#[cfg(test)]")
         .next()
-        .expect("rsplit yields a part");
+        .unwrap_or(&layout_source);
+    let needle = "fn mcp_wiring(";
+    assert!(
+        layout.contains(needle),
+        "guard needle {needle:?} matches the real handler text — the handler was renamed, update the guard"
+    );
+    let arm = layout
+        .split(needle)
+        .nth(1)
+        .expect("the handler exists once");
     assert!(
         arm.contains("land_mcp_wiring"),
         "the wiring arm lands the registration inside the loop"
@@ -2102,53 +2121,78 @@ fn test_fork_sites_classified_for_task_store() {
     // fork's last failable step (contract 073, no half-switched state), so
     // a fixed line window cannot see them — the guard classifies each fork
     // by its enclosing function body instead.
-    let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"));
-    let production = source
-        .split("\n#[cfg(test)]")
-        .next()
-        .expect("production segment exists");
-    let lines: Vec<&str> = production.lines().collect();
+    // Batch B18: the keyboard layer split into `interactive/input/`, and the
+    // /resume picker's fork went with it. The scan therefore walks FILE BY
+    // FILE — concatenating the layer first would let one file's trailing
+    // function swallow the next file's header, and the `enclosing` resolution
+    // below depends on real file boundaries.
+    let mut files: Vec<String> = Vec::new();
+    for file in [
+        "interactive.rs",
+        "interactive/routes.rs",
+        "interactive/input/mod.rs",
+        "interactive/input/editor.rs",
+        "interactive/input/panels.rs",
+        "interactive/input/overlays.rs",
+        "interactive/input/menu.rs",
+    ] {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join(file),
+        )
+        .unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        files.push(
+            text.split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&text)
+                .to_owned(),
+        );
+    }
     let is_top_level_fn =
         |l: &str| !l.starts_with(' ') && l.contains("fn ") && !l.trim_start().starts_with("//");
     let mut classified = 0;
     let mut clear_forks = 0;
-    for (index, line) in lines.iter().enumerate() {
-        if !line.contains(".fork(") {
-            continue;
-        }
-        // The enclosing function: the nearest top-level `fn` header at or
-        // above the fork site; the body runs to the next top-level header.
-        let enclosing = lines[..=index]
-            .iter()
-            .rev()
-            .find(|l| is_top_level_fn(l))
-            .map(|l| l.trim().to_owned())
-            .unwrap_or_default();
-        let mut end = lines.len();
-        for (j, l) in lines.iter().enumerate().skip(index + 1) {
-            if is_top_level_fn(l) {
-                end = j;
-                break;
+    for production in &files {
+        let lines: Vec<&str> = production.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains(".fork(") {
+                continue;
             }
-        }
-        let body: String = lines[index..end].join("\n");
-        if enclosing.contains("run_clear_command") {
-            assert!(
-                body.contains("set_session_id"),
-                "the /clear fork re-points the identity cell"
-            );
-            assert!(
-                !body.contains("carry_over"),
-                "the /clear fork must NOT carry the task store"
-            );
-            clear_forks += 1;
-        } else {
-            assert!(
-                body.contains("carry_over") || body.contains("carry_then_refold("),
-                "a continuation fork inside `{enclosing}` must carry the task store \
+            // The enclosing function: the nearest top-level `fn` header at or
+            // above the fork site; the body runs to the next top-level header.
+            let enclosing = lines[..=index]
+                .iter()
+                .rev()
+                .find(|l| is_top_level_fn(l))
+                .map(|l| l.trim().to_owned())
+                .unwrap_or_default();
+            let mut end = lines.len();
+            for (j, l) in lines.iter().enumerate().skip(index + 1) {
+                if is_top_level_fn(l) {
+                    end = j;
+                    break;
+                }
+            }
+            let body: String = lines[index..end].join("\n");
+            if enclosing.contains("run_clear_command") {
+                assert!(
+                    body.contains("set_session_id"),
+                    "the /clear fork re-points the identity cell"
+                );
+                assert!(
+                    !body.contains("carry_over"),
+                    "the /clear fork must NOT carry the task store"
+                );
+                clear_forks += 1;
+            } else {
+                assert!(
+                    body.contains("carry_over") || body.contains("carry_then_refold("),
+                    "a continuation fork inside `{enclosing}` must carry the task store \
                  (contract 174 revision) — directly or through the carry-and-refold tail"
-            );
-            classified += 1;
+                );
+                classified += 1;
+            }
         }
     }
     assert!(
@@ -2250,16 +2294,27 @@ fn test_minimal_session_never_arms_reload_watcher() {
     // detection thread retires the arm after ONE warning (a closed channel
     // resolves instantly and would otherwise win every select — the
     // 97afaf5 F2 hot-loop shape).
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interactive.rs"),
+    // Batch B18: the select arm moved to `input/wake/mod.rs`, the spawn gate
+    // stayed in the loop's setup — the guard reads both.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(manifest.join("src/interactive.rs"))
+        .expect("interactive source reads");
+    let wake = std::fs::read_to_string(
+        manifest
+            .join("src")
+            .join("interactive")
+            .join("input")
+            .join("wake")
+            .join("mod.rs"),
     )
-    .expect("interactive source reads");
+    .expect("wake select reads");
     assert!(
         source.contains(
             "let (reload_signal_rx, reload_watcher_stop) = if startup_profile.is_minimal() {"
         ),
         "the watcher spawn is gated on the Minimal profile"
     );
+    let source = format!("{source}\n{wake}");
     assert!(
         source.contains("}, if reload_signal_rx.is_some() => {"),
         "the select arm carries the existence precondition"

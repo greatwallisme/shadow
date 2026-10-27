@@ -24,6 +24,7 @@ use shadow_tui::render::{Activity, Model, Palette, QuestionKey, Renderer};
 use crate::assembly::{StartupFace, TuiAssembly};
 use crate::{err_out, out};
 
+mod input;
 mod routes;
 
 use routes::{RouteCtx, dispatch_route};
@@ -3453,7 +3454,7 @@ async fn event_loop(
         mut memory_rx,
         memory_tx,
         tool_context,
-        mut shutdown_rx,
+        shutdown_rx,
         hangup_tx,
         store,
         history,
@@ -3724,7 +3725,11 @@ async fn event_loop(
     // REQ-SHADOW-047: the alert arm's open gate (closed-channel hot-spin guard).
     let mut diag_alerts_open = true;
 
-    loop {
+    // Every exit breaks out of THIS loop so the retirement tail below runs:
+    // the field doc promises "session teardown retires the whole set", and a
+    // `return Ok(())` from inside would skip it (batch B18 made the select's
+    // exit faces explicit, which is what surfaced the skip).
+    'idle: loop {
         refresh_stats(agent, model, &branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
@@ -3757,1987 +3762,181 @@ async fn event_loop(
         // shadow-145 — the idle loop used to never observe it and the process
         // survived a dead terminal forever).
         if *shutdown_rx.borrow() {
-            return Ok(());
+            break 'idle;
         }
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131). The shutdown watch rides the SAME
         // select: a hangup while idle must break this loop within moments —
         // waiting on `rx.recv()` alone parked the process for up to an hour
         // per iteration with nobody consuming the flipped watch (shadow-145).
-        // REQ-SHADOW-041: the completion wake source, re-read PER
-        // ITERATION — a /reload swaps the runner mid-session and an old
-        // handle would go silent forever. `None` (no hooks) retires the arm.
-        let rewake_notify = agent.rewake_notify();
-        // 2026-10-19: the detached-delegation completion wake, re-read PER
-        // ITERATION for the same reason (a /reload swaps the runner).
-        let delegation_notify = agent
-            .tool_context()
-            .subagent()
-            .and_then(|runner| runner.completion_notify_internal());
-        // Whether a DETACHED delegation is live right now (2026-10-22). Gates
-        // the band's idle clock below: with no detached child the arm retires
-        // entirely, so an idle session pays no wake and no extra paint.
-        let band_running = agent
-            .tool_context()
-            .subagent()
-            .is_some_and(|runner| !runner.running_delegations().is_empty());
-        let idle = tokio::select! {
-            () = async {
-                let _ = shutdown_rx.changed().await;
-            } => {
-                // The 2026-10-14 detached-dream discipline: the hangup asks a
-                // running pass to stop before the session closes — best-effort
-                // (the 2026-10-15 review truthing): the settle lands only when
-                // the funnel's drains outlast the round; otherwise the
-                // teardown drops the pass and its lock releases through the
-                // Drop guard.
-                if let Some(bg) = dream.as_ref() {
-                    bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return Ok(());
-            }
-            // Contract 152's quiet-period refresh needs a WAKE SOURCE: with
-            // only the receive arm below, the loop parked on rx.recv() for
-            // up to an hour after the last keystroke and the live menu never
-            // rendered (the "fuzzy matching is dead" regression). Armed ONLY
-            // while dirty, anchored on the same instant the head-of-loop
-            // check compares against.
-            () = tokio::time::sleep_until(tokio::time::Instant::from_std(
-                last_key_at + std::time::Duration::from_millis(120),
-            )),
-              if completion_dirty =>
-            {
-                IdleWake::Debounce
-            }
-            recv = tokio::time::timeout(
-                if router.exit_pending {
-                    std::time::Duration::from_secs(3)
-                } else {
-                    std::time::Duration::from_hours(1)
-                },
-                rx.recv(),
-            ) => IdleWake::Event(recv),
-            // Late park while no turn runs (contract 169 revision): an ask
-            // parked in a turn that completed in the same wake window. The
-            // idle loop consumes the signal so a stale dialog never survives
-            // into the next turn; the slot is denied on the next turn's
-            // reset, and a still-live park resolves via its dropped-sender
-            // semantics when the turn future unwinds.
-            signal = notify_rx.recv() => {
-                // The gate's sender outlives the interactive session, so the
-                // channel never closes while this loop runs; a `None` would
-                // mean teardown, which the shutdown arm already owns.
-                signal.expect("gate sender outlives the interactive session");
-                IdleWake::Approval
-            }
-            // The question dialog's late-park arm (contract 189): same
-            // window discipline as the approval arm above.
-            signal = question_rx.recv() => {
-                signal.expect("question gate sender outlives the session");
-                IdleWake::Question
-            }
-            // REQ-SHADOW-047-CLI: a diagnostics alert outside any turn —
-            // see `surface_diag_alert`. The gate flag retires the arm when
-            // the channel closes — a closed receiver is instantly ready and
-            // would spin the idle loop hot (the 97afaf5 F2 lesson).
-            alert = diag_alert_rx.recv(), if diag_alerts_open => {
-                match alert {
-                    Some(alert) => surface_diag_alert(model, debug_tx.as_ref(), &alert),
-                    None => diag_alerts_open = false,
-                }
-                IdleWake::DiagAlert
-            }
-            // The turn-end memory arms' live arm (contract 180 2026-09-23):
-            // drain every queued banner/lifecycle event onto the model —
-            // the dream status and the Saved/Improved banner render even
-            // while idle.
-            memory_event = memory_rx.recv() => {
-                match memory_event {
-                    Some(event) => {
-                        model.apply(event);
-                        while let Ok(more) = memory_rx.try_recv() {
-                            model.apply(more);
-                        }
-                    }
-                    // The sink sender lives in the recaller wiring, which
-                    // outlives the loop; a None means teardown already won.
-                    None => return Ok(()),
-                }
-                IdleWake::Memory
-            }
-            // The detached manual dream's completion arm (the 2026-10-14
-            // revision): the pass settles (or the operator's Esc stop fired
-            // and it settled) — land the finished half, the report notice
-            // and the persisted pair, then free the slot. The arm future
-            // borrows the handle through `&mut` and NEVER takes the slot:
-            // taking on first poll would read `dream = None` for the whole
-            // await and blind the idle Esc arm (the field bug the tmux
-            // smoke caught — the stop marker sat unreachable mid-pass).
-            joined = async {
-                match dream.as_mut() {
-                    Some(bg) => Some((&mut bg.task).await),
-                    None => None,
-                }
-            }, if dream.is_some() => {
-                let report = match joined {
-                    Some(Ok(inner)) => dream_report_from(inner),
-                    // A panicked pass degrades to the failed face — the
-                    // lifecycle pair still closes (the started half is on
-                    // hand), never an open dreaming... segment.
-                    Some(Err(join)) => DreamReport {
-                        text: format!("dream: failed ({join})"),
-                        ok: false,
-                    },
-                    // Unreachable: the precondition armed only with a slot.
-                    None => DreamReport {
-                        text: "dream: failed (the pass vanished)".to_owned(),
-                        ok: false,
-                    },
-                };
-                let finished = shadow_core::memory::dream_finished_event(report.ok, &report.text);
-                // Taking here is safe: the arm future that borrowed the slot
-                // was dropped when the select resolved, and the Esc arm only
-                // reads the slot between polls.
-                let bg = dream.take();
-                // The pair belongs to the session the pass STARTED under (the
-                // 2026-10-15 review): a /clear or /resume mid-pass swaps the
-                // live session id, and persisting against the swapped id
-                // would land the lifecycle in a session the pass never ran
-                // on. The timeline projection stays with the live session —
-                // a switched session gets the report as a plain notice, since
-                // its timeline holds no DreamStarted segment for the finished
-                // half to clear.
-                let started_session = bg.as_ref().and_then(|bg| bg.session_id.clone());
-                if started_session.as_deref() == session_id.as_deref() {
-                    model.apply(finished.clone());
-                    model.flush_text();
-                } else {
-                    model.info_notice(report.text.clone());
-                    model.flush_text();
-                }
-                let started = bg.map_or_else(
-                    || {
-                        shadow_core::memory::dream_started_event(
-                            shadow_core::agent::session_clock().now(),
-                            "manual",
-                        )
-                    },
-                    |bg| bg.started,
-                );
-                let paired_session = started_session.or_else(|| session_id.clone());
-                if let (Some(store), Some(session_id)) =
-                    (store.as_ref(), paired_session.as_deref())
-                    && let Err(error) = store.append_batch(session_id, &[started, finished])
-                {
-                    model.error_notice(format!("Error persisting dream events: {error}"));
-                }
-                IdleWake::Memory
-            }
-            // The 191 stderr drain arm (2026-09-23 face): forward every
-            // retained live-only trace row to stderr — the memory arms' gate
-            // decisions reach the redirected --debug log even while idle.
-            // The `if` precondition is load-bearing (the same shape as the
-            // mcp arm below): without `--debug` the receiver is None and an
-            // ungated arm future would resolve instantly, winning every
-            // select and spinning the idle loop hot (97afaf5 review F2).
-            debug_row = async {
-                match debug_rx.as_mut() {
-                    Some(rx) => Some(rx.recv().await),
-                    None => None,
-                }
-            }, if debug_rx.is_some() => {
-                // Forward the row that woke the arm through the one line
-                // shape, then drain everything still retained through the
-                // run side's shared helper — its loop is Lagged-tolerant
-                // (the review fix its doc pins), which this arm's old
-                // single-recv inline shape silently wasn't (97afaf5
-                // review F8).
-                if let Some(Ok(event)) = debug_row
-                    && let shadow_protocol::EventKind::DebugTrace { category, message } =
-                        event.kind
-                {
-                    crate::err_out(crate::run::debug_trace_line(&category, &message));
-                }
-                if let Some(rx) = debug_rx.as_mut() {
-                    crate::run::drain_debug_traces_to_stderr(rx);
-                }
-                IdleWake::Debounce
-            }
-            // The arm future must CONSTRUCT safely even after the task was
-            // consumed (tokio::select! builds every arm expression before
-            // the preconditions gate polling): a taken handle rides
-            // `pending()`, which never fires, and the precondition skips
-            // polling it entirely. The await is wrapped so a JoinHandle is
-            // never polled after completion (tokio panics on that): the
-            // winning wake TAKES the handle inside the arm body, so the
-            // next select sees `None`.
-            outcome = async {
-                match mcp_background.outcomes.as_mut() {
-                    Some(task) => Some(task.await.unwrap_or_default()),
-                    None => None,
-                }
-            }, if !mcp_background.is_empty() => {
-                // The task handle is consumed so the select condition goes
-                // quiet and the handle is never polled again.
-                mcp_background.outcomes = None;
-                IdleWake::McpWiring(outcome)
-            }
-            // The extension watcher's detection signal (contract 228): the
-            // apply runs in the wake handler below, never in the thread.
-            // The arm future rides `pending()` when retired so a consumed
-            // receiver can never resolve instantly and spin the loop (the
-            // 97afaf5 F2 shape; the precondition skips polling entirely).
-            reload_signal = async {
-                match reload_signal_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if reload_signal_rx.is_some() => {
-                if reload_signal.is_none() {
-                    // The detection thread is gone (creation failure —
-                    // inotify limits, unreadable cwd — or channel close):
-                    // warn once and retire the arm.
-                    model.warn_notice(
-                        "extension watcher unavailable; skill/agent/config auto-apply disabled"
-                            .to_owned(),
-                    );
-                    reload_signal_rx = None;
-                    IdleWake::Debounce
-                } else {
-                    IdleWake::AutoReload
-                }
-            }
-            // Contract 232: the additional roots' combined signal — any
-            // per-root watcher forwards into one channel, so ONE arm wakes
-            // the same auto-apply face no matter how many roots joined.
-            additional_signal = async {
-                match additional_signal_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if additional_signal_rx.is_some() => {
-                if additional_signal.is_none() {
-                    // Every forwarder is gone (all senders dropped with the
-                    // loop): retire the arm rather than spin.
-                    additional_signal_rx = None;
-                    IdleWake::Debounce
-                } else {
-                    IdleWake::AutoReload
-                }
-            }
-            // REQ-SHADOW-041: the asyncrewake completion wake. Read PER
-            // ITERATION — a /reload swaps the runner mid-session and an old
-            // handle would go silent forever. Payload-free on purpose: the
-            // drain face is the single authority over WHAT arrived.
-            () = async {
-                match rewake_notify.as_ref() {
-                    Some(notify) => notify.notified().await,
-                    None => std::future::pending().await,
-                }
-            }, if rewake_notify.is_some() => {
-                IdleWake::Rewake
-            }
-            // 2026-10-19: a detached `task` delegation finished while idle.
-            // Same per-iteration re-read as the rewake arm (a /reload swaps
-            // the runner). It resolves to the SAME `Rewake` disposition: the
-            // arm drains both sources, so one submission path serves them.
-            () = async {
-                match delegation_notify.as_ref() {
-                    Some(notify) => notify.notified().await,
-                    None => std::future::pending().await,
-                }
-            }, if delegation_notify.is_some() => {
-                IdleWake::Rewake
-            }
-            // The background-delegation band's idle clock (2026-10-22): the
-            // idle loop otherwise draws only on keys, so without a wake the
-            // pinned band would freeze (its elapsed clock and its very
-            // existence) until the operator typed something. The relay is
-            // hooked to no event — a detached child's records never reach
-            // this process's model — so a slow poll is the only way the band
-            // can appear, age and disappear while the session sits idle.
-            // Armed ONLY while a background delegation is live (the same
-            // gated-arm discipline as the debounce above): no children, no
-            // wake, no wasted paint.
-            () = tokio::time::sleep(BACKGROUND_BAND_TICK), if band_running => {
-                IdleWake::BandTick
+        // The wake layer owns the wait (opt-cli §2.4, batch B18): the
+        // select's arm order IS the idle discipline (the completion debounce
+        // before the key feed, the shutdown watch on every wait), and the
+        // handlers that act on a wake live beside it in `input::wake`.
+        let wake = {
+            let mut key_ctx = input::KeyCtx {
+                agent,
+                model,
+                terminal: &mut terminal,
+                renderer: &renderer,
+                store: &store,
+                session_id,
+                runtime_effort,
+                runtime_mode,
+                prompt: &mut prompt,
+                router: &mut router,
+                menu: &mut menu,
+                completion_dirty: &mut completion_dirty,
+                last_key_at: &mut last_key_at,
+                memory_rx: &mut memory_rx,
+                debug_rx: &mut debug_rx,
+                diag_alerts_open: &mut diag_alerts_open,
+                additional_signal_rx: &mut additional_signal_rx,
+                history_entries: &mut history_entries,
+                history_entries_session: &mut history_entries_session,
+                history_nav: &mut history_nav,
+                history: &history,
+                exec_counter: &mut exec_counter,
+                rx: &mut rx,
+                shutdown_rx: shutdown_rx.clone(),
+                tool_context,
+                recaller,
+                recaller_shared: recaller_shared.clone(),
+                memory_arms,
+                memory_tx: memory_tx.clone(),
+                dream: &mut dream,
+                dispatcher: &mut dispatcher,
+                flags,
+                command_profile,
+                sources: &mut sources,
+                cwd: &cwd,
+                mcp_background: &mut mcp_background,
+                mcp_reports: &mut mcp_reports,
+                mcp_failed: &mut mcp_failed,
+                mcp_face: &mut mcp_face,
+                resume_all: &mut resume_all,
+                rename_target: &mut rename_target,
+                rewind_checkpoints: &mut rewind_checkpoints,
+                skills: &mut skills,
+                config_text: &mut config_text,
+                local_config_text: &mut local_config_text,
+                hinted_config_text: &mut hinted_config_text,
+                lua_commands: &mut lua_commands,
+                lua_hooks: &mut lua_hooks,
+                commands_baseline: &mut commands_baseline,
+                no_approve,
+                project_trusted,
+                approval_gate,
+                question_gate,
+                notify_rx: &mut notify_rx,
+                question_rx: &mut question_rx,
+                cancel: &cancel,
+                debug_tx: &debug_tx,
+                title_pending: &mut title_pending,
+                rewake_chain: &rewake_chain,
+                diag: &diag,
+                diag_alert_rx: &mut diag_alert_rx,
+                reload_signal_rx: &mut reload_signal_rx,
+                reload_watcher_stop: &mut reload_watcher_stop,
+                additional_signal_tx: additional_signal_tx.clone(),
+                additional_watcher_stops: &mut additional_watcher_stops,
+                branch: &mut branch,
+            };
+            match input::wake::select(&mut key_ctx).await {
+                Some(idle) => input::wake::apply::land(&mut key_ctx, idle).await?,
+                // The select itself decided the session is over (the hangup
+                // watch fired, or the memory sink's sender was dropped).
+                None => break 'idle,
             }
         };
-        let event = match idle {
-            IdleWake::Debounce => {
-                continue;
-            }
-            IdleWake::BandTick => {
-                // The select arm above re-polled the runner through the next
-                // loop head's `refresh_stats`; this wake exists only so the
-                // frame repaints while the session sits idle. `continue`
-                // re-enters the head-of-loop draw with the fresh row set.
-                continue;
-            }
-            IdleWake::Memory => {
-                // Applied in the select arm above; the head-of-loop draw
-                // renders the new state.
-                continue;
-            }
-            IdleWake::DiagAlert => {
-                // Persisted and applied in the select arm above (the Memory
-                // arm's discipline); the head-of-loop draw renders it.
-                continue;
-            }
-            IdleWake::Approval => {
-                // Queue revision (2026-10-23) — the D2 fix. This arm used to
-                // CLEAR the dialog and wait for the next turn's reset to deny
-                // the park. That was written when "no turn owns the gate
-                // while idle" was true; since detached delegations landed
-                // (2026-10-19) a background child DOES own it while idle, so
-                // the old shape hung the child silently until the operator's
-                // next keystroke denied it.
-                //
-                // The decision itself lives in `idle_approval_wake` so it is
-                // reachable from a test: the defect was invisible precisely
-                // because the arm was inline in a 16k-line loop.
-                idle_approval_wake(approval_gate, model);
-                continue;
-            }
-            IdleWake::Question => {
-                // The question twin, same revision: render the front question
-                // instead of dropping the signal. A dead parker's entry is
-                // pruned by the gate, so this cannot resurrect a stale
-                // dialog.
-                sync_question_dialog(question_gate, model);
-                continue;
-            }
-            IdleWake::AutoReload => {
-                // Contract 228: the watcher detected a skills / agents
-                // change. The RESTRICTED auto-apply runs inline (idle only,
-                // the same `&mut agent` discipline as the wiring arm): the
-                // non-privileged classes only — the security gate keeps
-                // permission / settings / hooks / commands manual-only, so
-                // an external file edit can never silently widen the
-                // session. Every line lands as a timeline notice; a
-                // requires-restart key change surfaces the /reload hint.
-                let face = crate::reload::ReloadFace {
-                    agent,
-                    tool_context,
-                    final_registry: mcp_background
-                        .outcomes
-                        .is_none()
-                        .then(|| agent.registry().as_ref()),
-                    layers: mcp_background.layers.clone(),
-                    baseline_skills: &skills,
-                    config_text: config_text.as_deref(),
-                    local_config_text: local_config_text.as_deref(),
-                    hinted_config_text: hinted_config_text.as_deref(),
-                    no_approve,
-                    runtime_mode: *runtime_mode,
-                    profile: model.startup_profile,
-                    project_trusted,
-                    global_skills_dir: crate::completion::global_skills_dir(),
-                    global_agents_dir: crate::run::global_agents_dir(),
-                    // Commands are a manual-only class (the 228 security
-                    // gate): the auto face carries the empty seam.
-                    global_commands_dir: None,
-                    reserved_command_names: Vec::new(),
-                    lua_hooks: lua_hooks.clone(),
-                    // The auto face never rescans Lua (an executable class
-                    // stays on the operator's explicit /reload), so it needs
-                    // no flag latch.
-                    flags: None,
-                    commands_baseline: Vec::new(),
-                    auto: true,
-                };
-                let outcome = crate::reload::apply_session_reload(face).await;
-                for line in outcome.warnings {
-                    model.warn_notice(line);
-                }
-                for line in outcome.infos {
-                    model.info_notice(line);
-                }
-                // Contract 229 review fix: the patched layers adopt into the
-                // live snapshot — the auto face's skills/agents swap must be
-                // visible to later /cd and MCP-late-wiring rebuilds.
-                if let Some(layers) = outcome.applied_layers {
-                    mcp_background.layers = Some(layers);
-                }
-                // The baseline advances ONLY with an applied class
-                // (contract 228): a rejected round keeps the previous
-                // definitions, so the next detection must still diff
-                // against them. The auto face also CONSUMES config drift
-                // observations (hint-once-per-edit, 2026-10-02 review fix).
-                if let Some(applied) = outcome.applied_skills {
-                    skills = applied;
-                }
-                if let Some(text) = outcome.applied_config_text {
-                    config_text = Some(text);
-                }
-                if let Some(text) = outcome.applied_local_config_text {
-                    local_config_text = Some(text);
-                }
-                if let Some(text) = outcome.hinted_config_text {
-                    hinted_config_text = Some(text);
-                }
-                // Applied in the wake arm; the head-of-loop draw renders
-                // the new state (the same re-entry the Memory arm takes).
-                continue;
-            }
-            IdleWake::McpWiring(joined) => {
-                // Contract 186: the background handshakes are ready. The
-                // registration, the prompt rebuild and the timeline notices
-                // all happen HERE, inside the loop (the registry write and
-                // the `&mut agent` both belong to the loop side). The
-                // outcome arrived through the arm future above; the handle
-                // slot is already cleared so it can never be polled again.
-                let outcomes = joined.unwrap_or_default();
-                let (reports, failed, wiring_warnings, face) =
-                    crate::run::land_mcp_wiring_with_face(
-                        agent.registry(),
-                        &mcp_background.servers,
-                        outcomes,
-                        &mcp_background.reserved,
-                        crate::run::McpWarningsFace::Timeline,
-                        mcp_background.t0_hub.as_ref(),
-                    );
-                mcp_reports = reports;
-                mcp_failed = failed;
-                // Contract 226: each advertised prompt registers as a slash
-                // command (the CC `mcp__<server>__<prompt>` spelling), and
-                // the completion sources rebuild so the menu lists them —
-                // the menu snapshot predates the landing, and a prompt
-                // invisible to completion is unreachable in practice.
-                mcp_face = face;
-                let skipped_prompts =
-                    register_mcp_prompt_commands(&mut dispatcher, &mcp_face.prompts);
-                for name in &skipped_prompts {
-                    // First registration wins (2026-10-01 review fix): a
-                    // colliding name is a notice, never a silent overwrite.
-                    model.warn_notice(format!(
-                        "mcp prompt command `{name}` collides with an existing command; skipped"
-                    ));
-                }
-                if !mcp_face.prompts.is_empty() {
-                    sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
-                }
-                // Wiring warnings land on the timeline (contract 186
-                // revision): a raw stderr write inside the alternate screen
-                // corrupts the ratatui grid offset, so the 077 collision
-                // skips and per-server failure details ride the notice
-                // channel like every other in-session diagnostic.
-                for warning in &wiring_warnings {
-                    model.warn_notice(format!(
-                        "mcp {}: {} ({})",
-                        warning.server, warning.kind, warning.message
-                    ));
-                }
-                // Agents audit AG-3, the deferred face: the registry is
-                // final NOW (the handshake tools just landed) — the
-                // definition tool-name verification runs here and rides the
-                // same timeline face as the wiring warnings above (never a
-                // raw stderr write inside the alternate screen).
-                // S6 (2026-10-06 收口评审): the audit reads the LIVE spec
-                // set — boot's `mcp_background.agent_specs` goes stale the
-                // moment a reload swaps definitions, and the deferred NA-2
-                // check would then audit a snapshot that missed the swap.
-                let live_specs = agent.tool_context().subagent().map_or_else(
-                    || mcp_background.agent_specs.clone(),
-                    |runner| runner.specs_snapshot(),
-                );
-                for warning in crate::run::agent_tool_warnings(&live_specs, agent.registry()) {
-                    model.warn_notice(warning);
-                }
-                // Catalog-cache hits were on the wire since T0 (reserved
-                // slots now connected) — no notice, the prefix never moved.
-                // Catalog-MISS servers are genuinely new to the table.
-                let reserved_names: std::collections::HashSet<String> =
-                    mcp_background.reserved_names().into_iter().collect();
-                for report in mcp_reports
-                    .iter()
-                    .filter(|r| !reserved_names.contains(&r.name))
-                {
-                    model.warn_notice(format!(
-                        "mcp {} ready ({} tools)",
-                        report.name,
-                        report.tools.len()
-                    ));
-                }
-                for name in &mcp_failed {
-                    model.warn_notice(format!("mcp {name} failed"));
-                }
-                // Contract 012 事件流 (review finding MC-4): the same
-                // failures ride the session stream through the same mapping
-                // face the run entry uses (one single source, never a second
-                // mapping) — visible to audit and a later resume.
-                if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_ref()) {
-                    crate::run::append_wiring_error_events(store, sid, &wiring_warnings);
-                }
-                // Only a GENUINE registration (a catalog-miss server whose
-                // tools just landed) — or a verification correction (a
-                // catalog-hit server whose toolset changed, MC-2) — moves
-                // the wire table: an all-hit landing with agreement
-                // re-connected reserved slots in place — the prefix bytes
-                // are unchanged, so the schema memo stays valid and the
-                // rebuild is skipped (contract 186 zero-rebuild face).
-                let toolset_changed_reports: Vec<&shadow_mcp::McpServerReport> = mcp_reports
-                    .iter()
-                    .filter(|report| report.toolset_changed)
-                    .collect();
-                let landed_new_tools = mcp_reports
-                    .iter()
-                    .any(|report| !reserved_names.contains(&report.name))
-                    || !toolset_changed_reports.is_empty();
-                if landed_new_tools {
-                    // The assembly snapshot must exist by now (build_agent
-                    // fills it before the loop starts); a missing snapshot
-                    // degrades to a notice instead of panicking the
-                    // session (contract 186 revision).
-                    if let Some(layers) = mcp_background.layers.clone() {
-                        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
-                        agent.toolset_changed_rebuild(rebuilt);
-                        // Post-handshake verification corrections (contract
-                        // 186 revision, review finding MC-2): a catalog hit
-                        // whose fresh tools/list disagreed with the cached
-                        // table dropped its stale reserved slots and
-                        // re-registered — the operator is told the toolset
-                        // moved, never silently corrected. The notice fires
-                        // ONLY where the rebuild actually happened (review
-                        // fix): the defensive deferred arm above already
-                        // says "rebuild skipped", and pairing it with
-                        // "table rebuilt" would contradict itself while the
-                        // stale table stayed.
-                        for notice in toolset_changed_notices(mcp_reports.iter()) {
-                            model.warn_notice(notice);
-                        }
-                    } else {
-                        model.warn_notice(
-                            "mcp wiring landed before prompt assembly; rebuild skipped".to_owned(),
-                        );
-                    }
-                }
-                // This deferred arm does not rebuild the completion menu
-                // (contract 183 revision): the wiring landed BEFORE the
-                // prompt face existed, so there is nothing new to list —
-                // the JoinHandle landing arm owns the post-landing rebuild
-                // (contract 226: the menu carries the mcp prompt commands).
-                continue;
-            }
-            IdleWake::Rewake => {
-                // Two wake sources share one submission path (2026-10-19):
-                // - Rewake (REQ-SHADOW-041): a background HOOK completed; its
-                //   blocking notices become turns.
-                // - A detached `task` child finished; its product becomes a
-                //   turn so the model reads it without waiting for the
-                //   operator's next keystroke.
-                // The persistence and rendering faces differ; the
-                // history/route/queue sequence does not, so the drain below
-                // pools both into one body list.
-                // REQ-SHADOW-041: the drain face persists EVERY completion as
-                // a `hook_rewake` event and renders it; the first blocking
-                // body takes the user submission path VERBATIM (history +
-                // submit_route + the 223 chain), the rest queue behind it.
-                // The chain cap is the drain helper's count — past it the
-                // completion stays event-only with the named diagnostic.
-                let notices = agent.take_rewake_notices();
-                if !notices.is_empty() {
-                    log_rewake_events(
-                        agent,
-                        model,
-                        store.as_ref(),
-                        session_id.as_deref(),
-                        &notices,
-                    );
-                }
-                let mut warn = |line: String| model.warn_notice(line);
-                let mut bodies = rewake_bodies_from(&notices, rewake_chain.as_ref(), &mut warn);
-                // Delegation completions share the chain cap (2026-10-20
-                // review, finding 15): every background-driven turn must
-                // count, or a model re-dispatching a detached child each
-                // follow-up turn self-sustains an unattended chain the hook
-                // guard never saw. Unlike the ephemeral hook notices the
-                // completions live in the runner's persistent queue, so at
-                // the cap the lossless move is to NOT drain: the results wait
-                // for the submit arm below, which delivers them the moment
-                // the operator speaks (that arm also resets the counter).
-                if let Some(runner) = agent.tool_context().subagent() {
-                    let queued = runner.queued_completions();
-                    if delegation_wake_admits(queued, rewake_chain.as_ref(), &mut warn) {
-                        let completions = runner.take_completions();
-                        // Per-body parity with the hook half: the admitted
-                        // batch counts in full, so the cap stops the NEXT
-                        // unattended wake. A completion landing between the
-                        // peek and the take rides this wake — bounded by one
-                        // batch, exact on the counter.
-                        let taken = u32::try_from(completions.len()).unwrap_or(u32::MAX);
-                        rewake_chain.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
-                        bodies.extend(completions.iter().map(delegation_completion_body));
-                    }
-                }
-                if bodies.is_empty() {
-                    // A spurious wake (the drains are authoritative).
-                    continue;
-                }
-                for extra in bodies.iter().skip(1) {
-                    // Every body on this arm is a HARNESS fact (a hook
-                    // rewake notice or a delegation completion): it queues
-                    // as harness origin, so the preview, the interrupt
-                    // restore and prompt history all skip it.
-                    if !model.queued.push_harness(extra.clone()) {
-                        model.warn_notice(
-                            "background completion dropped: the queued-input queue is full"
-                                .to_owned(),
-                        );
-                    }
-                }
-                let Some(first) = bodies.into_iter().next() else {
-                    continue;
-                };
-                // The submission sequence, single-source with the submit
-                // arm above: route, then the 223 chain — a driven turn
-                // hands its queued head back through the same route. The
-                // 196 history record is deliberately ABSENT here: a
-                // blocking rewake/completion body is a harness fact
-                // (REQ-SHADOW-041's "来源标注 harness"), and recording it
-                // as an accepted submission put multi-KB reminder blocks
-                // into history.jsonl, from where Up recalled them into the
-                // input bar as if the operator had typed them (the
-                // 2026-10-22 user report).
-                let mut pending = Some(shadow_core::toolkit::QueuedPrompt {
-                    text: first,
-                    origin: shadow_core::toolkit::QueuedOrigin::Harness,
-                });
-                'rewake: while let Some(entry) = pending.take() {
-                    let line = entry.text.clone();
-                    // A queued OPERATOR line can also reach this chain (the
-                    // queue's next head after a handled command). It IS an
-                    // accepted submission — record it like the idle Enter
-                    // arm; a harness body records nothing (above).
-                    record_drained_submission(
-                        history.as_ref(),
-                        session_id.as_deref(),
-                        &entry,
-                        &mut history_nav,
-                        &mut history_entries_session,
-                    );
-                    // The queue shrank: one Input frame repaints the preview
-                    // count before the next turn occupies the loop (176) —
-                    // the same parity the 223 chain applies to its own pops.
-                    if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                        terminal.draw(|frame| renderer.draw(frame, model))?;
-                    }
-                    let outcome = submit_route(
-                        &line,
-                        agent,
-                        model,
-                        &mut terminal,
-                        &renderer,
-                        store.as_ref(),
-                        session_id,
-                        runtime_effort,
-                        &mut prompt,
-                        &mut router,
-                        &mut exec_counter,
-                        &mut rx,
-                        shutdown_rx.clone(),
-                        tool_context,
-                        recaller,
-                        &mut dream,
-                        memory_tx.as_ref(),
-                        &dispatcher,
-                        flags,
-                        command_profile,
-                        &sources,
-                        &mut mcp_background,
-                        &mcp_reports,
-                        &mcp_failed,
-                        &mcp_face,
-                        &mut resume_all,
-                        &mut rename_target,
-                        &mut rewind_checkpoints,
-                        &mut skills,
-                        &mut config_text,
-                        &mut local_config_text,
-                        &mut hinted_config_text,
-                        no_approve,
-                        project_trusted,
-                        &lua_hooks,
-                        &mut commands_baseline,
-                        runtime_mode,
-                        &mut reload_signal_rx,
-                        &mut reload_watcher_stop,
-                        additional_signal_tx.as_ref(),
-                        &mut additional_watcher_stops,
-                        !model.startup_profile.is_minimal(),
-                        &mut branch,
-                    )
-                    .await;
-                    match outcome {
-                        RouteOutcome::Exit => {
-                            // The 2026-10-15 review: an Exit outcome is a
-                            // stop face too — the running pass is asked to
-                            // settle before the funnel runs. Best-effort:
-                            // the marker ends it at its next round boundary;
-                            // a pass still mid-round at teardown is dropped,
-                            // its lock released through the Drop guard.
-                            if let Some(bg) = dream.as_ref() {
-                                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            return Ok(());
-                        }
-                        RouteOutcome::Reloaded(rescanned) => {
-                            {
-                                // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
-                                // `.shadow/lua/`, so an edited script finally reaches the command
-                                // table and the hook runner. `None` keeps the boot bindings (auto
-                                // face, disabled channel, or a broken script already warned).
-                                if let Some(fresh) = rescanned {
-                                    {
-                                        lua_commands = fresh.commands;
-                                        lua_hooks = fresh.hooks;
-                                    }
-                                }
-                                commands_baseline = swap_command_table(
-                                    &mut dispatcher,
-                                    &agent.tool_context().cwd().get(),
-                                    project_trusted,
-                                    &lua_commands,
-                                    &skills,
-                                    command_profile,
-                                    model,
-                                    &mut sources,
-                                    crate::run::global_commands_dir().as_deref(),
-                                );
-                            }
-                        }
-                        RouteOutcome::Handled => match model.queued.pop_first() {
-                            Some(next) => pending = Some(next),
-                            None => break 'rewake,
-                        },
-                        RouteOutcome::Turn(effective) => {
-                            match drive_turn(
-                                &effective,
-                                entry.origin,
-                                agent,
-                                model,
-                                &mut terminal,
-                                &renderer,
-                                store.as_ref(),
-                                session_id.as_deref(),
-                                &branch,
-                                approval_gate,
-                                &mut notify_rx,
-                                question_gate,
-                                &mut question_rx,
-                                tool_context,
-                                recaller_shared.clone(),
-                                memory_arms,
-                                history.as_ref(),
-                                &mut rx,
-                                shutdown_rx.clone(),
-                                &cancel,
-                                &mut router,
-                                &mut prompt,
-                                &mut history_nav,
-                                debug_tx.as_ref(),
-                                &mut title_pending,
-                                &rewake_chain,
-                                diag.as_ref(),
-                                &mut diag_alert_rx,
-                            )
-                            .await
-                            {
-                                TurnDrive::Exit => return Ok(()),
-                                TurnDrive::Handled => break 'rewake,
-                                TurnDrive::Queued(next) => pending = Some(next),
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            IdleWake::Event(recv) => match recv {
-                Ok(Some(event)) => {
-                    last_key_at = std::time::Instant::now();
-                    event
-                }
-                // The reader thread ended: exit the loop.
-                Ok(None) => break,
-                // Timeout: disarm the exit confirmation and keep waiting.
-                Err(_) => {
-                    router.exit_pending = false;
-                    continue;
-                }
+        let event = match wake {
+            input::wake::Wake::Reenter => continue,
+            input::wake::Wake::Exit => break 'idle,
+            input::wake::Wake::Event(event) => event,
+        };
+        // The key's owner is named first (opt-cli §2.4, batch B18): the
+        // decision borrows `&Model` only, so the handlers below can take
+        // `&mut` without the entanglement the inline ladder created. The
+        // precedence (direction overlay above the pivot, a modal above the
+        // menu, the question dialog's own fallthrough) lives in
+        // `input::key_owner`.
+        let has_menu = input::menu::claims_keys(menu.as_ref(), router);
+        let owner = input::key_owner(model, router, has_menu, dream.is_some(), &event);
+        let flow = input::dispatch(
+            input::KeyCtx {
+                agent,
+                model,
+                terminal: &mut terminal,
+                renderer: &renderer,
+                store: &store,
+                session_id,
+                runtime_effort,
+                runtime_mode,
+                prompt: &mut prompt,
+                router: &mut router,
+                menu: &mut menu,
+                completion_dirty: &mut completion_dirty,
+                last_key_at: &mut last_key_at,
+                memory_rx: &mut memory_rx,
+                debug_rx: &mut debug_rx,
+                diag_alerts_open: &mut diag_alerts_open,
+                additional_signal_rx: &mut additional_signal_rx,
+                history_entries: &mut history_entries,
+                history_entries_session: &mut history_entries_session,
+                history_nav: &mut history_nav,
+                history: &history,
+                exec_counter: &mut exec_counter,
+                rx: &mut rx,
+                shutdown_rx: shutdown_rx.clone(),
+                tool_context,
+                recaller,
+                recaller_shared: recaller_shared.clone(),
+                memory_arms,
+                memory_tx: memory_tx.clone(),
+                dream: &mut dream,
+                dispatcher: &mut dispatcher,
+                flags,
+                command_profile,
+                sources: &mut sources,
+                cwd: &cwd,
+                mcp_background: &mut mcp_background,
+                mcp_reports: &mut mcp_reports,
+                mcp_failed: &mut mcp_failed,
+                mcp_face: &mut mcp_face,
+                resume_all: &mut resume_all,
+                rename_target: &mut rename_target,
+                rewind_checkpoints: &mut rewind_checkpoints,
+                skills: &mut skills,
+                config_text: &mut config_text,
+                local_config_text: &mut local_config_text,
+                hinted_config_text: &mut hinted_config_text,
+                lua_commands: &mut lua_commands,
+                lua_hooks: &mut lua_hooks,
+                commands_baseline: &mut commands_baseline,
+                no_approve,
+                project_trusted,
+                approval_gate,
+                question_gate,
+                notify_rx: &mut notify_rx,
+                question_rx: &mut question_rx,
+                cancel: &cancel,
+                debug_tx: &debug_tx,
+                title_pending: &mut title_pending,
+                rewake_chain: &rewake_chain,
+                diag: &diag,
+                diag_alert_rx: &mut diag_alert_rx,
+                reload_signal_rx: &mut reload_signal_rx,
+                reload_watcher_stop: &mut reload_watcher_stop,
+                additional_signal_tx: additional_signal_tx.clone(),
+                additional_watcher_stops: &mut additional_watcher_stops,
+                branch: &mut branch,
             },
-        };
-        // The partial-compact direction overlay owns the keyboard FIRST
-        // (contract 199): it stacks on top of the pivot picker. `1`/`2`
-        // pick the direction and run the round under the same spinner the
-        // full /compact uses; Esc pops back to the list.
-        if model.compact_direction.is_some() {
-            match shadow_tui::render::compact_direction_key(&event) {
-                Some(shadow_tui::render::CompactDirectionKey::Back) => {
-                    model.compact_direction = None;
-                }
-                Some(
-                    key @ (shadow_tui::render::CompactDirectionKey::From
-                    | shadow_tui::render::CompactDirectionKey::UpTo),
-                ) => {
-                    let Some(pivot) = model.compact_direction.take().map(|panel| panel.seq) else {
-                        continue;
-                    };
-                    let direction = match key {
-                        shadow_tui::render::CompactDirectionKey::From => {
-                            shadow_core::compaction::PartialDirection::From
-                        }
-                        _ => shadow_core::compaction::PartialDirection::UpTo,
-                    };
-                    model.compact_pivot = None;
-                    model.activity = Activity {
-                        running: true,
-                        compacting: true,
-                        streaming: false,
-                        ..model.activity
-                    };
-                    let started = std::time::Instant::now();
-                    let sid = session_id.clone();
-                    // The future lives in a block so its agent borrow ends
-                    // before the outcome arm: the carry-failure fold there
-                    // reads the store through `agent` again (contract 174
-                    // revision).
-                    let result = {
-                        let partial_fut = run_partial_compact_command(
-                            agent,
-                            store.as_ref(),
-                            sid.as_deref(),
-                            direction,
-                            pivot,
-                        );
-                        tokio::pin!(partial_fut);
-                        loop {
-                            let elapsed = started.elapsed().as_secs();
-                            tokio::select! {
-                                biased;
-                                result_candidate = &mut partial_fut => {
-                                    break result_candidate;
-                                }
-                                _ = shutdown_rx.changed() => {
-                                    let _ = shutdown_rx.borrow();
-                                    break Err("partial compaction canceled.".to_owned());
-                                }
-                                () = tokio::time::sleep(std::time::Duration::from_millis(
-                                    COMPACT_SPINNER_TICK_MS,
-                                )) => {
-                                    model.activity = model.activity.advance(elapsed);
-                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                                }
-                            }
-                        }
-                    };
-                    model.activity = Activity {
-                        running: false,
-                        compacting: false,
-                        ..model.activity
-                    };
-                    match result {
-                        Ok(outcome) => {
-                            if let Some(child) = outcome.session_id {
-                                *session_id = Some(child);
-                            }
-                            // The memory wiring follows the fork (contract
-                            // 160 revision, the H-2 fix): the compacted
-                            // continuation owns the subsequent lifecycle
-                            // persistence and is the id the count gate
-                            // excludes.
-                            crate::rewire_memory_session(
-                                recaller,
-                                store.as_ref(),
-                                session_id.as_deref(),
-                                memory_tx.as_ref(),
-                            );
-                            // A failed carry switched the identity onto an
-                            // empty child store: fold the child's on-disk
-                            // truth so display and store leave in lockstep —
-                            // the same semantics the rewind / picker refold
-                            // carry (contract 174 revision); the pivot notice
-                            // already reports that the list did not move.
-                            if outcome.task_carry_warning.is_some()
-                                && let Some(active_id) = session_id.as_deref()
-                            {
-                                // Contract 230 review fix: session-anchored root.
-                                let cwd = agent.tool_context().task_root().clone();
-                                reconcile_task_display(&cwd, model, active_id);
-                            }
-                            shadow_tui::render::insert_pivot_notice(
-                                &mut model.blocks,
-                                pivot,
-                                outcome.notice,
-                            );
-                            model.flush_text();
-                        }
-                        Err(e) => {
-                            model.error_notice(format!("Error compacting conversation: {e}"));
-                        }
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The partial-compact pivot picker owns the keyboard exclusively
-        // (contract 199): up/down or j/k move, Enter opens the direction
-        // overlay, Esc/Ctrl-C cancels, every unlisted key is swallowed.
-        if model.compact_pivot.is_some() {
-            match shadow_tui::render::compact_pivot_key(&event) {
-                Some(shadow_tui::render::CompactPivotKey::Up) => {
-                    if let Some(picker) = model.compact_pivot.as_mut() {
-                        picker.move_up();
-                    }
-                }
-                Some(shadow_tui::render::CompactPivotKey::Down) => {
-                    if let Some(picker) = model.compact_pivot.as_mut() {
-                        picker.move_down();
-                    }
-                }
-                Some(shadow_tui::render::CompactPivotKey::Close) => {
-                    model.compact_pivot = None;
-                }
-                Some(shadow_tui::render::CompactPivotKey::Confirm) => {
-                    let selected = model
-                        .compact_pivot
-                        .as_ref()
-                        .and_then(shadow_tui::render::RewindPickerPanel::selected_seq);
-                    if let Some(seq) = selected {
-                        model.compact_direction =
-                            Some(shadow_tui::render::CompactDirectionPanel { seq });
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The `/rewind` three-choice view owns the keyboard FIRST
-        // (contract 193): it stacks on top of the picker, so its keys
-        // outrank the list's. Up/Down navigate, Enter executes the
-        // selected rewind, Esc pops back to the list, and every other key
-        // is swallowed — the modal discipline.
-        if model.rewind_choice.is_some() {
-            match shadow_tui::render::rewind_choice_key(&event) {
-                Some(shadow_tui::render::RewindChoiceKey::Up) => {
-                    if let Some(choice) = model.rewind_choice.as_mut() {
-                        choice.move_up();
-                    }
-                }
-                Some(shadow_tui::render::RewindChoiceKey::Down) => {
-                    if let Some(choice) = model.rewind_choice.as_mut() {
-                        choice.move_down();
-                    }
-                }
-                Some(shadow_tui::render::RewindChoiceKey::Back) => {
-                    model.rewind_choice = None;
-                }
-                Some(shadow_tui::render::RewindChoiceKey::Confirm) => {
-                    let selected = model.rewind_choice.as_ref().and_then(|choice| {
-                        choice
-                            .selected_option()
-                            .map(|label| (choice.seq, label.to_owned()))
-                    });
-                    model.rewind_choice = None;
-                    model.rewind_picker = None;
-                    let checkpoints = std::mem::take(&mut rewind_checkpoints);
-                    if let Some((seq, label)) = selected {
-                        let mode = rewind_mode(&label);
-                        let refill = execute_rewind(
-                            agent,
-                            store.as_ref(),
-                            session_id,
-                            model,
-                            &checkpoints,
-                            seq,
-                            mode,
-                            recaller,
-                            memory_tx.as_ref(),
-                            project_trusted,
-                            mcp_background.layers.as_ref(),
-                        );
-                        if let Some(text) = refill {
-                            prompt.clear();
-                            prompt.insert(&text);
-                        }
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The `/rewind` picker owns the keyboard exclusively (contract
-        // 193): type-to-filter drives the row list, Enter opens the
-        // three-choice view over the selected checkpoint, Esc/Ctrl-C
-        // closes, and every unlisted key is swallowed.
-        if model.rewind_picker.is_some() {
-            match shadow_tui::render::rewind_picker_key(&event) {
-                Some(shadow_tui::render::RewindPickerKey::Up) => {
-                    if let Some(picker) = model.rewind_picker.as_mut() {
-                        picker.move_up();
-                    }
-                }
-                Some(shadow_tui::render::RewindPickerKey::Down) => {
-                    if let Some(picker) = model.rewind_picker.as_mut() {
-                        picker.move_down();
-                    }
-                }
-                Some(shadow_tui::render::RewindPickerKey::FilterPush(c)) => {
-                    if let Some(picker) = model.rewind_picker.as_mut() {
-                        picker.filter.push(c);
-                    }
-                    refresh_rewind_rows(model, &rewind_checkpoints);
-                }
-                Some(shadow_tui::render::RewindPickerKey::FilterPop) => {
-                    if let Some(picker) = model.rewind_picker.as_mut() {
-                        picker.filter.pop();
-                    }
-                    refresh_rewind_rows(model, &rewind_checkpoints);
-                }
-                Some(shadow_tui::render::RewindPickerKey::Close) => {
-                    model.rewind_picker = None;
-                    rewind_checkpoints.clear();
-                }
-                Some(shadow_tui::render::RewindPickerKey::Confirm) => {
-                    let selected = model
-                        .rewind_picker
-                        .as_ref()
-                        .and_then(shadow_tui::render::RewindPickerPanel::selected_seq);
-                    if let Some(seq) = selected {
-                        let has_files = rewind_checkpoints
-                            .iter()
-                            .find(|checkpoint| checkpoint.seq == seq)
-                            .is_some_and(|checkpoint| !checkpoint.files.is_empty());
-                        model.rewind_choice = Some(shadow_tui::render::RewindChoicePanel {
-                            seq,
-                            options: rewind_choice_options(has_files),
-                            selected: 0,
-                        });
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The subagent live view owns the keyboard exclusively (contract
-        // 213): ↑/↓ and PageUp/PageDown scroll, Tab switches rows within
-        // the owning card, `x` stops the selected delegation (2026-10-20),
-        // Esc/Ctrl-C/Ctrl-R close — every other key is swallowed, the same
-        // modal discipline the `/mcp` panel uses. The check sits before the
-        // other modals' dispatch it stacks against: a modal outranks a
-        // menu, and an open view outranks the router. The dispatch itself is
-        // the single-source helper (one arm shared by the idle loop, the
-        // bang exec loop and the turn loop); the runner is read here
-        // because only the host holds it.
-        if model.subagent_view.is_some() {
-            dispatch_subagent_view_key_with(model, &event, agent.tool_context().subagent());
-            continue;
-        }
-        // The `/resume` picker owns the keyboard exclusively (contract
-        // 192): type-to-filter drives the row list, Ctrl-chords act
-        // (Ctrl+V preview / Ctrl+R rename / Ctrl+F fork), Enter resumes,
-        // Esc/Ctrl-C closes — and every unlisted key is swallowed, the
-        // same modal discipline the `/mcp` panel uses. The check sits
-        // BEFORE the completion menu: a modal outranks a menu.
-        if model.resume_picker.is_some() {
-            match shadow_tui::render::resume_picker_key(&event) {
-                Some(shadow_tui::render::ResumePickerKey::Up) => {
-                    if let Some(picker) = model.resume_picker.as_mut() {
-                        picker.move_up();
-                    }
-                }
-                Some(shadow_tui::render::ResumePickerKey::Down) => {
-                    if let Some(picker) = model.resume_picker.as_mut() {
-                        picker.move_down();
-                    }
-                }
-                Some(shadow_tui::render::ResumePickerKey::FilterPush(c)) => {
-                    if let Some(picker) = model.resume_picker.as_mut() {
-                        picker.filter.push(c);
-                    }
-                    refresh_resume_rows(model, &resume_all);
-                }
-                Some(shadow_tui::render::ResumePickerKey::FilterPop) => {
-                    if let Some(picker) = model.resume_picker.as_mut() {
-                        picker.filter.pop();
-                    }
-                    refresh_resume_rows(model, &resume_all);
-                }
-                Some(shadow_tui::render::ResumePickerKey::Preview) => {
-                    if let Some(picker) = model.resume_picker.as_mut()
-                        && picker.preview.take().is_none()
-                        && let Some(selected) = picker.selected_session_id()
-                    {
-                        picker.preview = store
-                            .as_ref()
-                            .and_then(|store| session_preview_lines(store, selected).ok());
-                    }
-                }
-                Some(shadow_tui::render::ResumePickerKey::Close) => {
-                    model.resume_picker = None;
-                    resume_all.clear();
-                }
-                Some(shadow_tui::render::ResumePickerKey::Rename) => {
-                    let selected = model
-                        .resume_picker
-                        .as_ref()
-                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
-                    model.resume_picker = None;
-                    resume_all.clear();
-                    if let Some(id) = selected {
-                        rename_target = Some(id);
-                        prompt.clear();
-                        prompt.insert("/rename ");
-                    }
-                }
-                Some(shadow_tui::render::ResumePickerKey::Fork) => {
-                    let selected = model
-                        .resume_picker
-                        .as_ref()
-                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
-                    model.resume_picker = None;
-                    resume_all.clear();
-                    if let (Some(store), Some(parent_id)) = (store.as_ref(), selected) {
-                        let forked = store
-                            .session_last_seq(&parent_id)
-                            .map_err(|e| e.to_string())
-                            .and_then(|last| {
-                                store
-                                    .fork(&parent_id, agent.model(), Some(last))
-                                    .map_err(|e| e.to_string())
-                            })
-                            .and_then(|child| {
-                                resume_into_session(
-                                    agent,
-                                    store,
-                                    session_id,
-                                    model,
-                                    &child,
-                                    recaller,
-                                    memory_tx.as_ref(),
-                                    project_trusted,
-                                    mcp_background.layers.as_ref(),
-                                )
-                                .map(|notice| {
-                                    // Contract 174 revision: resuming
-                                    // CONTINUES the work — the carry (and
-                                    // the display refold) lands only AFTER
-                                    // the resume fully succeeded (contract
-                                    // 073, no half-switched state).
-                                    carry_then_refold(
-                                        agent,
-                                        model,
-                                        &parent_id,
-                                        &child,
-                                        "the forked session",
-                                    );
-                                    // Contract 225 fork disposition: the
-                                    // resumed conversation's observations
-                                    // are void — the model re-reads before
-                                    // its next write.
-                                    agent.tool_context().clear_read_state();
-                                    let parent8: String = parent_id.chars().take(8).collect();
-                                    format!("Forked from {parent8} · {notice}")
-                                })
-                            });
-                        match forked {
-                            Ok(notice) => {
-                                model.info_notice(notice);
-                                rearm_additional_watchers(
-                                    agent,
-                                    additional_signal_tx.as_ref(),
-                                    &mut additional_watcher_stops,
-                                );
-                            }
-                            Err(e) => model.error_notice(format!("Error forking: {e}")),
-                        }
-                    }
-                }
-                Some(shadow_tui::render::ResumePickerKey::Confirm) => {
-                    let selected = model
-                        .resume_picker
-                        .as_ref()
-                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
-                    // A degraded row refuses the resume (contract 194): the
-                    // picker stays open so the operator can pick another.
-                    if let Some(notice) = picker_refusal_notice(&resume_all, selected.as_deref()) {
-                        model.error_notice(notice);
-                    } else {
-                        model.resume_picker = None;
-                        resume_all.clear();
-                        if let (Some(store), Some(id)) = (store.as_ref(), selected) {
-                            match resume_into_session(
-                                agent,
-                                store,
-                                session_id,
-                                model,
-                                &id,
-                                recaller,
-                                memory_tx.as_ref(),
-                                project_trusted,
-                                mcp_background.layers.as_ref(),
-                            ) {
-                                Ok(notice) => {
-                                    // Contract 225 fork disposition (the
-                                    // 2026-09-30b review fix): the Confirm
-                                    // arm switches the conversation to a
-                                    // session that never held the old
-                                    // reads — same void as the fork arm.
-                                    agent.tool_context().clear_read_state();
-                                    model.info_notice(notice);
-                                    rearm_additional_watchers(
-                                        agent,
-                                        additional_signal_tx.as_ref(),
-                                        &mut additional_watcher_stops,
-                                    );
-                                }
-                                Err(e) => model.error_notice(format!("Error resuming: {e}")),
-                            }
-                        }
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The `/mcp` panel owns the keyboard exclusively (contract 183
-        // revision): while open, the existing menu vocabulary navigates it
-        // (Up/Down move, Enter/Tab expand, Esc closes — plus Ctrl-C closing
-        // so the modal can never trap the operator) and every other key is
-        // swallowed, the same modal discipline the approval view uses. The
-        // check sits BEFORE the completion menu: a modal outranks a menu.
-        if model.mcp_panel.is_some() {
-            match shadow_tui::render::mcp_panel_key(&event) {
-                Some(shadow_tui::render::McpPanelKey::Up) => {
-                    if let Some(panel) = model.mcp_panel.as_mut() {
-                        panel.move_up();
-                    }
-                }
-                Some(shadow_tui::render::McpPanelKey::Down) => {
-                    if let Some(panel) = model.mcp_panel.as_mut() {
-                        panel.move_down();
-                    }
-                }
-                Some(shadow_tui::render::McpPanelKey::Toggle) => {
-                    if let Some(panel) = model.mcp_panel.as_mut() {
-                        panel.toggle();
-                    }
-                }
-                Some(shadow_tui::render::McpPanelKey::Close) => {
-                    model.mcp_panel = None;
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The `/vault` panel owns the keyboard exclusively while open
-        // (REQ-SHADOW-040-TUI): while the unlock row is open every
-        // printable key — SHIFT included — is passphrase input, Enter
-        // submits (an empty buffer SKIPS, never a doomed attempt), Esc
-        // cancels the row, a second Esc or Ctrl-C closes the panel; `l`
-        // locks an unlocked store. The same modal discipline as `/mcp`,
-        // so a passphrase character can never leak into the editor line,
-        // the scrollback or the session log.
-        if model.vault_panel.is_some() {
-            let unlocking = model
-                .vault_panel
-                .as_ref()
-                .is_some_and(|panel| panel.unlocking);
-            match shadow_tui::render::vault_panel_key(&event, unlocking) {
-                Some(shadow_tui::render::VaultPanelKey::Close) => {
-                    model.vault_panel = None;
-                }
-                Some(shadow_tui::render::VaultPanelKey::CancelUnlock) => {
-                    if let Some(panel) = model.vault_panel.as_mut() {
-                        panel.cancel_unlock();
-                    }
-                }
-                Some(shadow_tui::render::VaultPanelKey::UnlockInput) => {
-                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.locked) {
-                        panel.open_unlock_input();
-                    }
-                }
-                Some(shadow_tui::render::VaultPanelKey::Char(ch)) => {
-                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
-                    {
-                        panel.push_passphrase_char(ch);
-                    }
-                }
-                Some(shadow_tui::render::VaultPanelKey::Backspace) => {
-                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
-                    {
-                        panel.pop_passphrase_char();
-                    }
-                }
-                Some(shadow_tui::render::VaultPanelKey::Unlock) => {
-                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| panel.unlocking)
-                    {
-                        let passphrase = panel.take_passphrase();
-                        if passphrase.is_empty() {
-                            // An empty submit is the skip face (the
-                            // startup prompt's discipline), never a
-                            // doomed decrypt attempt.
-                            panel.cancel_unlock();
-                        } else {
-                            crate::vault_cmd::vault_panel_unlock(panel, &passphrase);
-                        }
-                    }
-                }
-                Some(shadow_tui::render::VaultPanelKey::Lock) => {
-                    if let Some(panel) = model.vault_panel.as_mut().filter(|panel| !panel.locked) {
-                        crate::vault_cmd::vault_panel_lock(panel);
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        // The `/status` panel owns the keyboard exclusively (contract 190):
-        // a static snapshot with a close-only vocabulary (Esc/Ctrl-C) — the
-        // same modal discipline the `/mcp` panel uses, so every other key is
-        // swallowed while it is open.
-        if model.status_panel.is_some() {
-            if matches!(
-                shadow_tui::render::status_panel_key(&event),
-                Some(shadow_tui::render::StatusPanelKey::Close)
-            ) {
-                model.status_panel = None;
-            }
-            continue;
-        }
-        // Contract 142: with an open menu the navigation keys belong to
-        // completion first — Up/Down move the selection, Tab applies without
-        // submitting, Enter applies and a command selection falls through to
-        // submission on this same key, Esc closes without touching the text.
-        if !router.exit_pending
-            && menu.as_ref().is_some_and(|(state, _)| !state.is_empty())
-            && let Some(nav) = crate::completion::nav_key(&event)
-        {
-            match nav {
-                crate::completion::KeyNav::Up => {
-                    if let Some((state, _)) = menu.as_mut() {
-                        state.move_up();
-                    }
-                    continue;
-                }
-                crate::completion::KeyNav::Down => {
-                    if let Some((state, _)) = menu.as_mut() {
-                        state.move_down();
-                    }
-                    continue;
-                }
-                crate::completion::KeyNav::ApplyTab => {
-                    if let Some((state, kinds)) = &menu {
-                        let _ = crate::completion::apply_selection(&mut prompt, state, kinds);
-                    }
-                    menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
-                    continue;
-                }
-                crate::completion::KeyNav::ApplyEnter => {
-                    let outcome = menu.as_ref().and_then(|(state, kinds)| {
-                        crate::completion::apply_selection(&mut prompt, state, kinds)
-                    });
-                    let submits =
-                        matches!(outcome, Some(crate::completion::ApplyOutcome::Submit(_)));
-                    if submits {
-                        // Fall through: this same Enter now submits the
-                        // line through the ordinary path (command arm or
-                        // unknown-command notice).
-                        menu = None;
-                    } else {
-                        menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
-                        continue;
-                    }
-                }
-                crate::completion::KeyNav::Close => {
-                    menu = None;
-                    continue;
-                }
-            }
-        }
-        // An open approval view owns the keyboard exclusively (contract 153
-        // / 169 revision): the dialog exists exactly while an ask is parked,
-        // so `model.approval` is the single routing source. While the view is
-        // open it owns the keyboard EXCLUSIVELY (contract 169 revision: the
-        // rest of this loop is not reached at all) — unlisted keys are
-        // swallowed here, never leaked into the editor or any other handler.
-        if model.approval.is_some() {
-            if let Some(view_key) = approval_view_key(&event, true) {
-                match view_key {
-                    ApprovalKey::Navigate(down) => {
-                        // The render source IS the selection state: the pane
-                        // must repaint the row this move produces, or Enter
-                        // later answers a row the operator never saw.
-                        model.approval_selected = approval_step(model.approval_selected, down);
-                    }
-                    ApprovalKey::Confirm => {
-                        apply_approval_key(
-                            approval_gate,
-                            tool_context,
-                            model,
-                            approval_confirmed(model.approval_selected),
-                        );
-                    }
-                    ApprovalKey::CancelRequest => {
-                        let _resolved = approval_gate.resolve(shadow_core::toolkit::Approval::Deny);
-                        // Queue revision (2026-10-23): retiring one ask
-                        // promotes the next from the same resync (closing the
-                        // pane only when the queue is empty).
-                        sync_approval_dialog(approval_gate, model);
-                    }
-                    other => {
-                        apply_approval_key(approval_gate, tool_context, model, other);
-                    }
-                }
-            }
-            continue;
-        }
-        // The question dialog owns the keyboard exclusively while open
-        // (contract 189, the same mode-exclusivity discipline): unlisted
-        // keys are swallowed here, never leaked into the editor — typing
-        // feeds the Other input, navigation walks the dialog.
-        if route_question_key(question_gate, model, &event) {
-            continue;
-        }
-        // Esc closes the open task panel BEFORE the pure router (contract
-        // 174 revision, the single-source dispatch): the panel is a
-        // non-modal overlay, so its Esc takes precedence over the idle
-        // prompt-line clear. The router stays pure (contract 131) — it
-        // cannot see model state.
-        if dispatch_task_panel_key(model, &event, true) {
-            continue;
-        }
-        // Esc stops the detached manual dream BEFORE the pure router (the
-        // 2026-10-14 revision): the pass is background, so the idle router
-        // would read the key as inert — the same pre-router dispatch shape
-        // the task panel and the bang cancel use. The marker ends the pass
-        // at its next round boundary with a full settle; the completion arm
-        // lands the canceled face.
-        if dream.is_some() && is_bang_cancel_key(&event) {
-            // The notice rides the false->true flip only (the 2026-10-15
-            // review): re-presses while a pass is already stopping stay
-            // quiet. The load-then-store pair is benign — this loop is the
-            // marker's only writer, and the worst race is one repeated
-            // notice.
-            let fresh_stop = dream
-                .as_ref()
-                .is_some_and(|bg| !bg.stop.load(std::sync::atomic::Ordering::Relaxed));
-            if let Some(bg) = dream.as_ref() {
-                bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            if fresh_stop {
-                model.info_notice("dream: stopping (the pass will settle)".to_owned());
-            }
-            if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                terminal.draw(|frame| renderer.draw(frame, model))?;
-            }
-            continue;
-        }
-        // All key routing goes through the pure reducer (contract 131): the
-        // loop is a thin shell that executes the returned action.
-        let action = key_router(&event, &mut router, false, prompt.text(), prompt.cursor());
-        match action {
-            UiAction::Scroll(delta) => model.scroll_by(delta),
-            UiAction::Exit => {
-                // Contract 184 F4 + REQ-SHADOW-041 exit parity: the key exit runs
-                // the same background harvest the /quit route does — a completion
-                // or a failure racing the exit key would die with the process.
-                // The detached dream is a stop face here too (the 2026-10-15
-                // review): the marker asks the pass to settle. Best-effort —
-                // a pass still mid-round at teardown is dropped, its lock
-                // released through the Drop guard.
-                if let Some(bg) = dream.as_ref() {
-                    bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                let kinds = agent.exit_background_harvest();
-                persist_exit_batch(agent, model, store.as_ref(), session_id.as_deref(), kinds);
-                return Ok(());
-            }
-            UiAction::Interrupt | UiAction::None => {}
-            UiAction::ToggleLatestTool => {
-                if let Some(call_id) = model.toggle_latest_tool() {
-                    hydrate_task_card_streams(
-                        model,
-                        store.as_ref(),
-                        session_id.as_deref(),
-                        &call_id,
-                    );
-                }
-            }
-            UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
-            UiAction::OpenSubagentView => {
-                // Open over the newest card's latest row. Only reachable
-                // with the view CLOSED: while it is open, Ctrl-R classifies
-                // as Close in the modal dispatch before this router
-                // (contract 213).
-                //
-                // A refused open is REPORTED (2026-10-22 review fix): the
-                // boolean used to be discarded, so a press that opened
-                // nothing looked identical to a broken key — which is exactly
-                // how this read during the background-band diagnosis.
-                if !model.open_subagent_view() {
-                    model.info_notice(
-                        "no delegation to show (Ctrl-R lists running subagents)".to_owned(),
-                    );
-                }
-                hydrate_subagent_view_logs(model, store.as_ref(), session_id.as_deref());
-            }
-            UiAction::CycleMode => {
-                cycle_runtime_mode(tool_context, runtime_mode);
-                model.permission_mode = *runtime_mode;
-            }
-            UiAction::CaretLeft => prompt.left(),
-            UiAction::CaretRight => prompt.right(),
-            UiAction::CaretHome => prompt.line_home(),
-            UiAction::CaretEnd => prompt.line_end(),
-            UiAction::Newline { eat_backslash } => {
-                prompt.newline(eat_backslash);
-                completion_dirty = true;
-            }
-            UiAction::CaretUp => {
-                prompt.caret_up();
-            }
-            UiAction::CaretDown => {
-                prompt.caret_down();
-            }
-            UiAction::KillToLineStart => {
-                prompt.kill_to_line_start();
-                completion_dirty = true;
-            }
-            UiAction::HistoryPrevious | UiAction::HistoryNext => {
-                // Contract 196: recall walks the session-scoped snapshot
-                // (current session first); the installed text replaces the
-                // whole buffer, caret at the tail (LineEdit::replace_text).
-                // No log (no session store) degrades to a no-op.
-                if let Some(log) = history.as_ref() {
-                    if history_entries_session.as_deref() != session_id.as_deref() {
-                        history_entries = log.recent(session_id.as_deref().unwrap_or(""));
-                        history_entries_session = session_id.clone();
-                    }
-                    let installed = history_nav.walk(
-                        &history_entries,
-                        matches!(action, UiAction::HistoryPrevious),
-                        prompt.text(),
-                    );
-                    if let Some(text) = installed {
-                        prompt.replace_text(&text);
-                        // Recalled text is NOT typed input (contract 196
-                        // revision 2026-09-29): it must not open the
-                        // completion menu — a slash-command entry would open
-                        // it, and with the menu open Up/Down belong to the
-                        // menu (142), permanently trapping the recall walk.
-                        // Closing an already-open menu keeps one owner for
-                        // the keys until the next real edit.
-                        menu = None;
-                        // The recall also VOIDS a pending edit-dirty (196
-                        // revision 2026-09-29c): the Debounce wake (152) is
-                        // armed while the flag lives, so a survivor from an
-                        // edit inside the 120ms window before Up re-runs the
-                        // completion refresh on the RECALLED text ~120ms
-                        // later — a slash entry pops the menu with no further
-                        // keystroke and the hijack returns.
-                        completion_dirty = false;
-                    }
-                }
-            }
-            UiAction::DeleteForward => {
-                prompt.delete_forward();
-                completion_dirty = true;
-            }
-            UiAction::HelpToggle => model.help = !model.help,
-            UiAction::Submit(text) => {
-                let text = text.trim().to_owned();
-                prompt.clear();
-                menu = None;
-                // Contract 223 2026-09-29b revision (review F-11): the
-                // completion-dirty flag must not survive the turn boundary.
-                // It arms the idle-loop head's auto-refresh (120ms after the
-                // last key) — with 223's live mid-turn editor and interrupt
-                // restore, slash-prefixed text can sit in the editor at turn
-                // end, and a stale flag would pop the completion menu with
-                // zero keystrokes (the 902d26d Up/Down hijack shape). The
-                // 902d26d fix cleared the flag on the recall arm; the submit
-                // is the other arm of the same discipline.
-                completion_dirty = false;
-                // REQ-SHADOW-041: a real user submission resets the
-                // chained-rewake counter (the shared atomic the turn
-                // driver and the mid-turn source also see).
-                rewake_chain.store(0, std::sync::atomic::Ordering::Relaxed);
-                // The finding-15 deferral's other half: completions the idle
-                // arm refused at the cap are still in the runner's queue, and
-                // the counter just reset — drain them NOW behind the
-                // operator's turn (attended delivery; the 223 chain drives
-                // them after it). This wake-less path is the only guaranteed
-                // delivery point once a wake was refused: the completion
-                // notify already fired and will not fire again for what sits
-                // in the queue.
-                if let Some(runner) = agent.tool_context().subagent() {
-                    for body in runner
-                        .take_completions()
-                        .iter()
-                        .map(delegation_completion_body)
-                    {
-                        if !model.queued.push_harness(body) {
-                            model.warn_notice(
-                                "background completion dropped: the queued-input queue is full"
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                }
-                // The submit leaves the input bar in the SAME frame: the
-                // render copy syncs here, because the 176 rework removed the
-                // turn-loop-head draw — the turn loop's only sync point is
-                // the mid-turn input arm, so the submitted text would
-                // otherwise sit in the bar for the whole turn (it read as a
-                // missed Enter). The Input wake class keeps this an immediate
-                // draw; one frame per submit, the tick discipline untouched.
-                model.prompt.clear();
-                model.prompt.push_str(prompt.text());
-                model.prompt_caret = prompt.cursor();
-                model.completion = None;
-                if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                    terminal.draw(|frame| renderer.draw(frame, model))?;
-                }
-                if text.is_empty() {
-                    continue;
-                }
-                // Contract 196: the accepted submission enters the project
-                // history verbatim (before any slash/skill expansion), and
-                // navigation resets to the draft position.
-                crate::history::record(
-                    history.as_ref(),
-                    &text,
-                    session_id.as_deref(),
-                    chrono::Utc::now(),
-                );
-                // The snapshot is stale the moment the submission landed on
-                // disk: the next recall re-reads it with the new newest
-                // entry (contract 196 fix round; the ritual is the shared
-                // `invalidate_history_recall` helper, review F-2).
-                invalidate_history_recall(&mut history_nav, &mut history_entries_session);
-                let outcome = submit_route(
-                    &text,
-                    agent,
-                    model,
-                    &mut terminal,
-                    &renderer,
-                    store.as_ref(),
-                    session_id,
-                    runtime_effort,
-                    &mut prompt,
-                    &mut router,
-                    &mut exec_counter,
-                    &mut rx,
-                    shutdown_rx.clone(),
-                    tool_context,
-                    recaller,
-                    &mut dream,
-                    memory_tx.as_ref(),
-                    &dispatcher,
-                    flags,
-                    command_profile,
-                    &sources,
-                    &mut mcp_background,
-                    &mcp_reports,
-                    &mcp_failed,
-                    &mcp_face,
-                    &mut resume_all,
-                    &mut rename_target,
-                    &mut rewind_checkpoints,
-                    &mut skills,
-                    &mut config_text,
-                    &mut local_config_text,
-                    &mut hinted_config_text,
-                    no_approve,
-                    project_trusted,
-                    &lua_hooks,
-                    &mut commands_baseline,
-                    runtime_mode,
-                    &mut reload_signal_rx,
-                    &mut reload_watcher_stop,
-                    additional_signal_tx.as_ref(),
-                    &mut additional_watcher_stops,
-                    !model.startup_profile.is_minimal(),
-                    &mut branch,
-                )
-                .await;
-                match outcome {
-                    RouteOutcome::Exit => {
-                        // The 2026-10-15 review: an Exit outcome is a
-                        // stop face too — the running pass is asked to
-                        // settle before the funnel runs. Best-effort:
-                        // the marker ends it at its next round boundary;
-                        // a pass still mid-round at teardown is dropped,
-                        // its lock released through the Drop guard.
-                        if let Some(bg) = dream.as_ref() {
-                            bg.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        return Ok(());
-                    }
-                    // A host-handled line NEVER reaches the provider — the
-                    // control-plane boundary every reference harness draws
-                    // (codex `InputResult::Command` never becomes a
-                    // `Submitted` turn; CC's non-prompt command types never
-                    // reach the model). `/effort`, `/clear`, `/mcp`,
-                    // `/compact`, the memory pair, dispatcher commands and
-                    // `!` runs end here: no user_prompt event, no session
-                    // append, no turn. The submit-arm extraction regression
-                    // (2026-09-10) grouped this arm with `Turn`, so every
-                    // command's own text was re-submitted through
-                    // `drive_turn` — the shape is pinned by
-                    // test_handled_route_never_reaches_drive_turn.
-                    RouteOutcome::Reloaded(rescanned) => {
-                        {
-                            // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
-                            // `.shadow/lua/`, so an edited script finally reaches the command
-                            // table and the hook runner. `None` keeps the boot bindings (auto
-                            // face, disabled channel, or a broken script already warned).
-                            if let Some(fresh) = rescanned {
-                                {
-                                    lua_commands = fresh.commands;
-                                    lua_hooks = fresh.hooks;
-                                }
-                            }
-                            commands_baseline = swap_command_table(
-                                &mut dispatcher,
-                                &agent.tool_context().cwd().get(),
-                                project_trusted,
-                                &lua_commands,
-                                &skills,
-                                command_profile,
-                                model,
-                                &mut sources,
-                                crate::run::global_commands_dir().as_deref(),
-                            );
-                        }
-                    }
-                    RouteOutcome::Handled => {}
-                    // Only a genuine Prompt route drives a turn: submission,
-                    // live broadcast consumption and terminal persistence
-                    // live in `drive_turn` (extracted verbatim from this
-                    // arm). The carried text is the EFFECTIVE prompt — a
-                    // skill line arrives here already expanded (contract
-                    // 142 revision).
-                    RouteOutcome::Turn(effective) => {
-                        // Contract 223: the drain chain. A turn that finishes
-                        // with a non-empty queue hands its head line back and
-                        // the SAME submit path runs it — history record,
-                        // route_submit routing (commands route as commands,
-                        // prompts drive turns) and the render sync all stay
-                        // single-source with the idle Enter path.
-                        // Contract 223 2026-09-29b revision (review F-1):
-                        // "queue drained, then idle" is the hard exit — a
-                        // drained COMMAND (`Handled`) does not strand the
-                        // lines behind it; the chain keeps popping head
-                        // lines until the queue is empty. The only exits are
-                        // a session exit and an empty queue (`TurnDrive::
-                        // Handled` implies an empty queue: every drive_turn
-                        // exit that leaves lines queued carries the next
-                        // head as `Queued` instead).
-                        let mut effective = effective;
-                        // The operator's own submission (the idle Enter arm
-                        // reaches here) is a USER prompt: history was already
-                        // recorded above and the memory faces run.
-                        let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
-                        'chain: loop {
-                            match drive_turn(
-                                &effective,
-                                chain_origin,
-                                agent,
-                                model,
-                                &mut terminal,
-                                &renderer,
-                                store.as_ref(),
-                                session_id.as_deref(),
-                                &branch,
-                                approval_gate,
-                                &mut notify_rx,
-                                question_gate,
-                                &mut question_rx,
-                                tool_context,
-                                recaller_shared.clone(),
-                                memory_arms,
-                                history.as_ref(),
-                                &mut rx,
-                                shutdown_rx.clone(),
-                                &cancel,
-                                &mut router,
-                                &mut prompt,
-                                &mut history_nav,
-                                debug_tx.as_ref(),
-                                &mut title_pending,
-                                &rewake_chain,
-                                diag.as_ref(),
-                                &mut diag_alert_rx,
-                            )
-                            .await
-                            {
-                                TurnDrive::Exit => return Ok(()),
-                                TurnDrive::Handled => break,
-                                TurnDrive::Queued(next) => {
-                                    // Only an OPERATOR line is an accepted
-                                    // submission: it enters the project
-                                    // history exactly like an Enter'd line
-                                    // (contract 196), and navigation resets
-                                    // to the draft position. A harness body
-                                    // (blocking rewake / delegation
-                                    // completion) rides the same chain to
-                                    // reach the model but records NOTHING —
-                                    // that record is what put multi-KB
-                                    // `<system-reminder>` blocks into
-                                    // history.jsonl and into Up recall (the
-                                    // 2026-10-22 user report).
-                                    let mut next = next;
-                                    loop {
-                                        record_drained_submission(
-                                            history.as_ref(),
-                                            session_id.as_deref(),
-                                            &next,
-                                            &mut history_nav,
-                                            &mut history_entries_session,
-                                        );
-                                        // The queue shrank: one Input frame
-                                        // repaints the preview count before the
-                                        // next turn occupies the loop (176).
-                                        if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                                            terminal.draw(|frame| renderer.draw(frame, model))?;
-                                        }
-                                        let line = next.text.clone();
-                                        chain_origin = next.origin;
-                                        match submit_route(
-                                            &line,
-                                            agent,
-                                            model,
-                                            &mut terminal,
-                                            &renderer,
-                                            store.as_ref(),
-                                            session_id,
-                                            runtime_effort,
-                                            &mut prompt,
-                                            &mut router,
-                                            &mut exec_counter,
-                                            &mut rx,
-                                            shutdown_rx.clone(),
-                                            tool_context,
-                                            recaller,
-                                            &mut dream,
-                                            memory_tx.as_ref(),
-                                            &dispatcher,
-                                            flags,
-                                            command_profile,
-                                            &sources,
-                                            &mut mcp_background,
-                                            &mcp_reports,
-                                            &mcp_failed,
-                                            &mcp_face,
-                                            &mut resume_all,
-                                            &mut rename_target,
-                                            &mut rewind_checkpoints,
-                                            &mut skills,
-                                            &mut config_text,
-                                            &mut local_config_text,
-                                            &mut hinted_config_text,
-                                            no_approve,
-                                            project_trusted,
-                                            &lua_hooks,
-                                            &mut commands_baseline,
-                                            runtime_mode,
-                                            &mut reload_signal_rx,
-                                            &mut reload_watcher_stop,
-                                            additional_signal_tx.as_ref(),
-                                            &mut additional_watcher_stops,
-                                            !model.startup_profile.is_minimal(),
-                                            &mut branch,
-                                        )
-                                        .await
-                                        {
-                                            RouteOutcome::Exit => {
-                                                // The 2026-10-15 review: an Exit outcome is a
-                                                // stop face too — the running pass is asked to
-                                                // settle before the funnel runs. Best-effort:
-                                                // the marker ends it at its next round boundary;
-                                                // a pass still mid-round at teardown is dropped,
-                                                // its lock released through the Drop guard.
-                                                if let Some(bg) = dream.as_ref() {
-                                                    bg.stop.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                }
-                                                return Ok(());
-                                            }
-                                            RouteOutcome::Reloaded(rescanned) => {
-                                                // REQ-SHADOW-043-CLI (2026-10-24): a manual /reload re-scanned
-                                                // `.shadow/lua/`, so an edited script finally reaches the command
-                                                // table and the hook runner. `None` keeps the boot bindings (auto
-                                                // face, disabled channel, or a broken script already warned).
-                                                if let Some(fresh) = rescanned {
-                                                    lua_commands = fresh.commands;
-                                                    lua_hooks = fresh.hooks;
-                                                }
-                                                commands_baseline = swap_command_table(
-                                                    &mut dispatcher,
-                                                    &agent.tool_context().cwd().get(),
-                                                    project_trusted,
-                                                    &lua_commands,
-                                                    &skills,
-                                                    command_profile,
-                                                    model,
-                                                    &mut sources,
-                                                    crate::run::global_commands_dir().as_deref(),
-                                                );
-                                            }
-                                            RouteOutcome::Handled => {
-                                                // Contract 223 2026-09-29b
-                                                // revision (review F-1): a
-                                                // command drained and ran —
-                                                // the FIFO keeps flowing; the
-                                                // queue's next head (when any)
-                                                // takes the same path, empty
-                                                // queue returns to idle.
-                                                match model.queued.pop_first() {
-                                                    Some(entry) => next = entry,
-                                                    None => break 'chain,
-                                                }
-                                            }
-                                            RouteOutcome::Turn(next_effective) => {
-                                                effective = next_effective;
-                                                continue 'chain;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // Contract 224 review F-2 (+196): the turn and its
-                        // drain chain are over — the recall snapshot went
-                        // stale whenever a consumption point recorded
-                        // history.jsonl behind this loop's back (the 224
-                        // mid-turn injection records inside core's source
-                        // closure). Invalidate here so the next Up re-reads
-                        // the log: the injected line becomes recallable at
-                        // the same face the idle submit and the drained
-                        // line already had.
-                        invalidate_history_recall(&mut history_nav, &mut history_entries_session);
-                    }
-                }
-            }
-            UiAction::Char(c) => {
-                prompt.insert(&c.to_string());
-                completion_dirty = true;
-            }
-            // Pasted text joins the prompt wholesale — newlines stay in the
-            // string (Enter submits them; the input line renders them as
-            // spaces so the box never grows).
-            UiAction::Insert(text) => {
-                prompt.insert(&text);
-                completion_dirty = true;
-            }
-            UiAction::Backspace => {
-                prompt.backspace();
-                completion_dirty = true;
-            }
+            owner,
+            &event,
+        )
+        .await?;
+        if flow == input::InputFlow::Exit {
+            return Ok(());
         }
     }
     // The extension watchers retire with the LOOP, not with the process
@@ -9824,6 +8023,59 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    /// The interactive face's whole PRODUCTION source, concatenated in a
+    /// fixed order (batch B18 split the keyboard layer into
+    /// `interactive/input/`).
+    ///
+    /// Structural guards that pin "where does this live" must see every file
+    /// the layer occupies — scanning only `interactive.rs` would have gone
+    /// VACUOUS after the split rather than red, and a guard that passes on an
+    /// empty haystack is worse than no guard. The order is the module order
+    /// (parent first, then its children) so a multi-needle guard reads in the
+    /// sequence a maintainer would.
+    ///
+    /// The test-only segments are cut per file at the file's OWN first
+    /// `#[cfg(test)]`, exactly like the single-file guards did.
+    /// The `rewake` handler's body (batch B18 moved it out of the inline
+    /// `IdleWake::Rewake` arm into `input/wake/apply.rs`).
+    ///
+    /// Every guard that pinned "what the idle rewake arm does" now scans
+    /// THIS slice. It resolves by the function that owns the body rather than
+    /// by the arm literal, so no later reshuffle of the dispatch match can
+    /// make the guards vacuously pass on an empty haystack.
+    fn rewake_handler_body() -> String {
+        let production = interactive_production();
+        let start = production
+            .find("async fn rewake(")
+            .expect("the rewake handler exists");
+        let body = &production[start..];
+        body[..body.find("\n}\n").expect("the handler closes at column 0")].to_owned()
+    }
+
+    fn interactive_production() -> String {
+        const FILES: &[&str] = &[
+            "interactive.rs",
+            "interactive/routes.rs",
+            "interactive/input/mod.rs",
+            "interactive/input/editor.rs",
+            "interactive/input/panels.rs",
+            "interactive/input/overlays.rs",
+            "interactive/input/menu.rs",
+            "interactive/input/wake/mod.rs",
+            "interactive/input/wake/apply.rs",
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = String::new();
+        for file in FILES {
+            let source = std::fs::read_to_string(root.join(file))
+                .unwrap_or_else(|error| panic!("{file} must be readable: {error}"));
+            let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            out.push_str(production);
+            out.push('\n');
+        }
+        out
+    }
+
     use super::{
         StartupFace, completion_slash_entries, host_args_notice, mcp_pending_count,
         reconcile_unclean_notice, toolset_changed_notices,
@@ -10284,6 +8536,100 @@ mod tests {
         assert!(
             checked >= 5,
             "unexpectedly few cli sources scanned ({checked}) — directory layout drifted"
+        );
+    }
+
+    // --- batch B18: the keyboard owner (opt-cli §2.4) ---
+
+    #[test]
+    fn test_key_owner_precedence_follows_the_panel_ladder() {
+        // The precedence is BEHAVIOUR, not style: the direction overlay
+        // stacks on the pivot picker, the rewind choice stacks on the picker,
+        // and every modal outranks the completion menu. A reordering that
+        // only reads like a tidy-up silently hands a key to the wrong
+        // surface, so each step of the ladder is pinned here.
+        use super::input::{KeyOwner, ModalKind, key_owner};
+        let esc = press(KeyCode::Esc);
+        let router = RouterState::default();
+        let mut model = shadow_tui::render::Model::new();
+        assert_eq!(
+            key_owner(&model, router, false, false, &esc),
+            KeyOwner::Editor,
+            "an untouched model hands keys to the editor"
+        );
+        // The two overlay pairs.
+        model.compact_pivot = Some(shadow_tui::render::RewindPickerPanel {
+            rows: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+        });
+        model.compact_direction = Some(shadow_tui::render::CompactDirectionPanel { seq: 1 });
+        assert_eq!(
+            key_owner(&model, router, false, false, &esc),
+            KeyOwner::Modal(ModalKind::CompactDirection),
+            "the direction overlay outranks the pivot picker it stacks on"
+        );
+        model.compact_direction = None;
+        assert_eq!(
+            key_owner(&model, router, false, false, &esc),
+            KeyOwner::Modal(ModalKind::CompactPivot)
+        );
+        model.compact_pivot = None;
+        // A modal outranks an open completion menu.
+        model.mcp_panel = Some(shadow_tui::render::McpPanel {
+            servers: Vec::new(),
+            failed: Vec::new(),
+            connecting: 0,
+            cursor: 0,
+            expanded: None,
+        });
+        assert_eq!(
+            key_owner(&model, router, true, false, &press(KeyCode::Up)),
+            KeyOwner::Modal(ModalKind::McpPanel),
+            "a modal outranks the menu even for the menu's own navigation key"
+        );
+        model.mcp_panel = None;
+        assert_eq!(
+            key_owner(&model, router, true, false, &press(KeyCode::Up)),
+            KeyOwner::Completion,
+            "with no modal, the menu owns its navigation keys"
+        );
+        // An armed exit confirmation retires the menu's claim (contract 131).
+        let armed = RouterState { exit_pending: true };
+        assert_eq!(
+            key_owner(&model, armed, true, false, &press(KeyCode::Up)),
+            KeyOwner::Editor,
+            "an armed quit takes the keys back from the menu"
+        );
+    }
+
+    #[test]
+    fn test_key_owner_decides_before_taking_any_mutable_face() {
+        // The two-phase split is the whole point of the batch: the decision
+        // borrows `&Model` and NOTHING else. Encoded as a signature
+        // assertion, because the moment a future edit makes `key_owner` take
+        // `&mut`, the borrow entanglement opt-cli §六 risk 1 describes comes
+        // straight back — and it would still compile.
+        let production = interactive_production();
+        let head = production
+            .split("pub(super) fn key_owner(")
+            .nth(1)
+            .expect("key_owner exists in the layer");
+        let signature = &head[..head.find('{').expect("the signature opens a body")];
+        assert!(
+            signature.contains("model: &Model"),
+            "the owner decision borrows the model immutably: {signature}"
+        );
+        assert!(
+            !signature.contains("&mut"),
+            "the owner decision takes no mutable face at all: {signature}"
+        );
+        // And the decision has no side effects: no assignment to the model.
+        let body = &head[head.find('{').expect("body")..];
+        let body = &body[..body.find("\n}\n").expect("the function closes")];
+        assert!(
+            !body.contains("model.") || !body.contains(" = "),
+            "key_owner decides, it never mutates"
         );
     }
 
@@ -13714,19 +12060,12 @@ mod tests {
     // the operator's own turn.
     #[test]
     fn test_delegation_completions_share_rewake_chain_cap() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
-        let start = production
-            .find("IdleWake::Rewake => {")
-            .expect("the idle rewake wake arm exists");
-        let arm = &production[start
-            ..production
-                .find("IdleWake::Event(recv) => match recv")
-                .expect("the wake arm ends at the next arm")];
+        // Batch B18: the rewake handler and the submit arm both live outside
+        // this file now, so the module-wide scan backs both halves.
+        let production = interactive_production();
+        let production = production.as_str();
+        let arm = rewake_handler_body();
+        let arm = arm.as_str();
         let gate = arm
             .find("delegation_wake_admits(")
             .expect("the delegation drain is chain-capped");
@@ -13758,19 +12097,10 @@ mod tests {
     // queued source, completion-arm event minting, and BOTH reset faces).
     #[test]
     fn test_idle_rewake_blocking_opens_new_turn() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
-        let start = production
-            .find("IdleWake::Rewake => {")
-            .expect("the idle rewake wake arm exists");
-        let arm = &production[start
-            ..production
-                .find("IdleWake::Event(recv) => match recv")
-                .expect("the wake arm ends at the next arm")];
+        // Batch B18: the rewake handler moved into `input/wake/apply.rs` as
+        // its own function; the slice is resolved by that function's name.
+        let arm = rewake_handler_body();
+        let arm = arm.as_str();
         assert!(
             arm.contains("agent.take_rewake_notices()"),
             "the idle face drains through the agent face"
@@ -13865,12 +12195,10 @@ mod tests {
 
     #[test]
     fn test_user_input_resets_rewake_chain_cap() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        // Batch B18: the submit arm lives in `interactive/input/editor.rs`;
+        // the mid-turn closure stays in this file's turn driver.
+        let production = interactive_production();
+        let production = production.as_str();
         // BOTH reset faces store zero into the shared atomic: a real user
         // submission (the idle submit arm) and a mid-turn injected user
         // line (the queued source closure — its captured clone spells the
@@ -13916,12 +12244,10 @@ mod tests {
         // `&mut agent`) and polls the pre-cloned runner handle on its tick.
         // Removing either call leaves the band frozen for that loop's whole
         // mode, which is exactly the field defect this pins.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        // Batch B18: the idle gate moved to the wake layer's select, so the
+        // scan covers the whole interactive module.
+        let production = interactive_production();
+        let production = production.as_str();
         let polls = production.matches("running_delegations()").count();
         assert_eq!(
             polls, 3,
@@ -15137,12 +13463,11 @@ mod tests {
         // binding would move the internal row invisibly while the pane's
         // marker stayed on Yes (the shipped symptom: up/down looked dead
         // and Enter answered an unseen row).
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source readable");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        // Batch B18: the approval arms moved to `interactive/input/`, so the
+        // scan reads the whole layer (a single-file scan would pass on an
+        // empty haystack instead of failing).
+        let production = interactive_production();
+        let production = production.as_str();
         assert!(
             !production.contains("approval_selection"),
             "no detached selection state may exist: the render source model.approval_selected is the single row state"
@@ -15538,8 +13863,9 @@ mod tests {
         // Guard (contract 150): the stats assembly path never estimates
         // tokens from text — provider truth via TurnUsage events is the only
         // source. estimate_tokens stays legitimate in the compaction driver.
-        let interactive = include_str!("interactive.rs");
-        let prod = interactive.split("mod tests").next().unwrap_or("");
+        // Batch B18: the keyboard layer split; scan the whole layer.
+        let interactive = interactive_production();
+        let prod = interactive.as_str();
         assert!(
             !prod.contains("estimate_tokens(text)"),
             "stats path must not estimate from text deltas"
@@ -15592,15 +13918,23 @@ mod tests {
         // test_submit_arm_syncs_render_copy discipline: the loop's outcome
         // match keeps the two routes in separate arms and the `drive_turn`
         // call nested inside the Turn arm.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-        assert!(
-            !non_test.contains("RouteOutcome::Turn | RouteOutcome::Handled")
-                && !non_test.contains("RouteOutcome::Handled | RouteOutcome::Turn"),
-            "Handled must not share a match arm with Turn: a handled command would be re-submitted as a prompt"
-        );
+        // Batch B18: the routing sites now live in `interactive/input/`, so
+        // the scan covers the whole layer.
+        let non_test = interactive_production();
+        let non_test = non_test.as_str();
+        // The arm-level rule, not a spelling match: ANY line that names both
+        // `Turn` and `Handled` is the defect, whatever the separator or the
+        // variant's payload. (Batch B18's mutation probe collapsed them as
+        // `Turn(_) | Handled` and the former two-literal check passed — a
+        // guard that knows only two spellings is a guard with a hole.)
+        for line in non_test.lines() {
+            assert!(
+                !(line.contains("RouteOutcome::Turn") && line.contains("RouteOutcome::Handled")),
+                "Handled must not share a match arm with Turn (a handled command would \
+                 be re-submitted as a prompt): {}",
+                line.trim()
+            );
+        }
         // REQ-SHADOW-041: the idle rewake arm routes bodies through the same
         // discipline, so the whole-file first-occurrence scan would anchor on
         // the WRONG site — both routings are checked inside their OWN arm
@@ -15629,12 +13963,8 @@ mod tests {
         // the wake handler's own routing site is checked in ITS slice: its
         // drive_turn call must also nest inside its own Turn arm, with the
         // Handled arm popping the queue instead of re-submitting.
-        let wake_slice = &non_test[non_test
-            .find("IdleWake::Rewake => {")
-            .expect("the idle rewake wake arm exists")..];
-        let wake_slice = &wake_slice[..wake_slice
-            .find("IdleWake::Event(recv)")
-            .expect("the wake arm ends at the next arm")];
+        let wake_owned = rewake_handler_body();
+        let wake_slice = wake_owned.as_str();
         let wake_turn = wake_slice
             .find("RouteOutcome::Turn(effective) => {")
             .expect("the wake arm's Turn arm is its own block");
@@ -15733,10 +14063,9 @@ mod tests {
         // the Submit arm is the only point that clears the render copy before
         // the turn runs — skipping it painted the submitted text in the input
         // bar for the whole turn (field report: it read as a missed Enter).
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        // Batch B18: the Submit arm moved to `interactive/input/editor.rs`.
+        let non_test = interactive_production();
+        let non_test = non_test.as_str();
         let arm = non_test
             .split("UiAction::Submit(text) => {")
             .nth(1)
@@ -16713,10 +15042,9 @@ mod tests {
         // with a non-empty checkpoint). The needle is WHITESPACE-FLATTENED
         // (the fmt-folding lesson): rustfmt must never silently break the
         // guard.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        // Batch B18: the two /resume arms moved to `interactive/input/`;
+        // the clear/compact/partial-compact/rewind faces stay here.
+        let production = interactive_production();
         let flat: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         let clears = flat.matches("clear_read_state();").count();
         assert_eq!(
@@ -16733,10 +15061,9 @@ mod tests {
         // the key with zero feedback. The needle is the arm HEAD, not the
         // body: the bang arm is a brace-form body, so a body-shaped needle
         // would leave it unpinned.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        // Batch B18: the idle arm moved to `interactive/input/editor.rs`.
+        let production = interactive_production();
+        let production = production.as_str();
         let arms = production.matches("UiAction::ToggleTaskPanel").count();
         assert!(
             arms >= 3,
@@ -16752,10 +15079,10 @@ mod tests {
         // the arm refolds the moved list once the carry lands. One reconcile
         // call per fork arm (rewind + picker), always preceded by the carry
         // in the same arm body.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        // Batch B18: the picker arms moved to `interactive/input/`; the
+        // helper and the rewind arm stay here.
+        let production = interactive_production();
+        let production = production.as_str();
         // One definition plus exactly two call sites (rewind + picker); the
         // picker call is rustfmt-wrapped so the bare-name needle covers both
         // shapes.
@@ -19832,12 +18159,9 @@ mod tests {
         // arm, the Quit arm and the hangup arm each set the cooperative
         // marker; the idle completion arm lands the typed report, the
         // finished half and the pair.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("source readable");
-        // The handlers moved to the `routes` module (batch B15): the arm
-        // anchors follow them, the assertions do not change. The stop faces
-        // stay in this file's event loop, so that scan still reads this one.
+        // The handlers moved to the `routes` module (batch B15) and the stop
+        // faces to the key/wake layers (batch B18): the scan reads the whole
+        // interactive module, so every anchor still lands on real text.
         let routes = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/interactive/routes.rs"
@@ -19870,14 +18194,17 @@ mod tests {
         // The completion arm: the typed report flows through the shared
         // mapping and the typed-ok face rides the core single-source
         // constructor (the L-4 retire of the hand-built Event).
-        let completion_start = source
+        // Batch B18: the detached completion arm is a select arm, so it lives
+        // in `input/wake/mod.rs` and the module-wide scan reaches it.
+        let production = interactive_production();
+        let completion_start = production
             .find("joined = async {")
             .expect("the detached completion arm exists");
-        let completion_end = source[completion_start..]
+        let completion_end = production[completion_start..]
             .find("IdleWake::Memory")
             .map(|pos| completion_start + pos)
             .expect("the completion arm is bounded by its wake");
-        let completion = &source[completion_start..completion_end];
+        let completion = &production[completion_start..completion_end];
         assert!(
             completion.contains("dream_report_from("),
             "the completion arm maps the outcome through the shared wording"
@@ -19891,8 +18218,12 @@ mod tests {
             completion.contains("append_batch(session_id, &[started, finished])"),
             "the completion arm persists the pair when the pass settles"
         );
-        // The stop faces: Esc, /quit and the hangup each set the marker.
-        let stop_faces = source.matches("bg.stop.store(true").count();
+        // The stop faces: Esc, /quit and the hangup each set the marker. They
+        // span three files now (the route, the key overlay, the wake select),
+        // so the count reads the whole module.
+        let stop_faces = interactive_production()
+            .matches("bg.stop.store(true")
+            .count();
         assert!(
             stop_faces >= 3,
             "Esc, Quit and hangup each stop the detached pass: {stop_faces}"

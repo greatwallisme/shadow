@@ -6013,3 +6013,31 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 默认特性构建
   当 检查 cfg
   那么 profiling feature 关闭且 pprof 不在依赖图
+
+<!-- 来源: shadow-cli-b18-key-owner -->
+### Rule: key-owner — 键盘归属由 Model 面板状态派生
+
+场景: 单一面板独占键盘（critical）
+  标签: critical
+  测试:
+    过滤: test_key_owner_precedence_follows_the_panel_ladder
+    层级: 单元
+  假设 Model 的模态面板字段如契约 199/193/213/192/183/040/190/153 所示
+  当 依次询问各面板打开时的按键归属
+  那么 方向叠层优先于其下的 pivot，任一模态优先于补全菜单，退出确认挂起时菜单让位
+
+场景: 决定与执行为两个阶段
+  测试:
+    过滤: test_key_owner_decides_before_taking_any_mutable_face
+    层级: 守卫
+  假设 interactive 键盘层源码
+  当 扫描归属判定函数的签名与函数体
+  那么 签名只借 &Model 不含 &mut，函数体不写任何 model 字段
+
+场景: 提交路径不因归属分层而改变
+  测试:
+    过滤: test_handled_route_never_reaches_drive_turn
+    层级: 守卫
+  假设 interactive 键盘层源码
+  当 扫描各路由分支
+  那么 Handled 与 Turn 不得同处一个分支，drive_turn 只嵌在 Turn 分支内
