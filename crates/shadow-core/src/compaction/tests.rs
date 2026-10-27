@@ -15,6 +15,25 @@ use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
 use crate::diagnostics::{CacheDiagnostics, TurnUsage};
 
+/// A RAII cleanup guard for temp summary directories: the directory is removed
+/// when the guard drops, so a test run leaves nothing under the system temp dir.
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A unique temp directory plus the guard that owns it. Callers bind the guard
+/// (even as `_guard`) so the directory outlives the test body.
+fn temp_dir(tag: &str) -> (std::path::PathBuf, TempDirGuard) {
+    let dir = std::env::temp_dir().join(format!("shadow-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let guard = TempDirGuard(dir.clone());
+    (dir, guard)
+}
+
 fn compactor() -> Compactor {
     Compactor::new(
         ContextBudget::new(200_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS),
@@ -127,8 +146,7 @@ async fn test_summary_cap_20k() {
 
 #[tokio::test]
 async fn test_session_memory_first() {
-    let dir = std::env::temp_dir().join(format!("shadow-compact-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("compact");
     // A disk summary clearing BOTH gate arms (contract 173 批3b修订 C-11:
     // the gate counts blank-line-separated message segments AND the token
     // floor): session-memory wins.
@@ -680,8 +698,7 @@ async fn test_micro_compaction_snaps_head_off_split_tool_run() {
 async fn test_compaction_failure_fallback() {
     // Session memory below the preservation minimum falls back to full
     // compaction without an error.
-    let dir = std::env::temp_dir().join(format!("shadow-compact-fb-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("compact-fb");
     let summary_path = session_summary_path(&dir);
     std::fs::write(&summary_path, "thin summary\n").expect("write summary");
     let compactor = compactor();
@@ -912,8 +929,7 @@ async fn test_session_memory_summary_capped() {
     // uncapped via the session-memory strategy (the compacted context would
     // exceed the pre-compaction one). After the fix it is capped to the
     // reserved window (contract 098).
-    let dir = std::env::temp_dir().join(format!("shadow-compact-cjk-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("compact-cjk");
     let summary_path = session_summary_path(&dir);
     // 360k Latin bytes (~90k tokens) across 6 blank-line-separated segments
     // to clear both gate arms (contract 173 批3b修订 C-11).
@@ -992,8 +1008,7 @@ async fn test_session_memory_and_full_share_cap() {
     // Both strategies cap the carried SUMMARY to SUMMARY_CAP_TOKENS (contract
     // 098): neither lets an over-cap summary through. The contract-173 keep
     // region is a separate budget and is excluded from the assertion.
-    let dir = std::env::temp_dir().join(format!("shadow-compact-share-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("compact-share");
     let summary_path = session_summary_path(&dir);
     let summary = (0..8)
         .map(|i| format!("line {i}: {}", "中".repeat(30_000)))
@@ -1794,8 +1809,7 @@ async fn test_compact_base_within_budget_cap() {
     // conversation whose keep region fills to 20k): the rebuilt base stays
     // under COMPACT_BASE_MAX_TOKENS and the in-place assertion holds
     // (contract 173 stacked-cap arithmetic).
-    let dir = std::env::temp_dir().join(format!("shadow-compact-base-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("compact-base");
     let summary_path = session_summary_path(&dir);
     let summary = format!("{}\n{}", "中".repeat(25_000), "\n".repeat(6));
     std::fs::write(&summary_path, &summary).expect("write summary");
@@ -1848,8 +1862,7 @@ async fn test_corrupt_disk_summary_falls_back_to_full() {
     // fails, the session-memory gate never passes, and the FULL strategy
     // produces a successful rebuild without the disk bytes entering context
     // (contract 173 fallback decision).
-    let dir = std::env::temp_dir().join(format!("shadow-corrupt-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("corrupt");
     let summary_path = session_summary_path(&dir);
     std::fs::write(&summary_path, [0xFF, 0xFE, 0xC3, 0x28]).expect("corrupt bytes");
     let compactor = compactor();
@@ -1884,8 +1897,7 @@ fn is_summary_message_only_corrupt(outcome: &super::CompactionOutcome) -> bool {
 async fn test_session_memory_path_same_shape() {
     // Both strategies emit the SAME message shape: a user-role summary with
     // the same leading sentence and marker (contract 173 no-role-drift rule).
-    let dir = std::env::temp_dir().join(format!("shadow-shape-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (dir, _guard) = temp_dir("shape");
     let summary_path = session_summary_path(&dir);
     let summary = (0..8)
         .map(|i| format!("turn {i}: did something substantial"))
