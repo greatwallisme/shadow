@@ -26,6 +26,20 @@ agent-spec lifecycle --code . specs/capabilities/<crate>.spec.md
 
 - 信任门陷阱：`SHADOW_TRUST_PROJECT` 会被 spawn 的子进程继承，trust 语义集成测试（默认未受信）必须显式 `env_remove`，否则产生机器相关假失败
 
+### agent-spec 的射程限制（实测，2026-10-25）
+
+- **`lifecycle` 只吃单个 spec**：多给一个路径即 `unexpected argument`，glob 也不展开
+  （报 `No such file or directory`）。`lint` 才支持 `*.spec.md` 批量。
+- **单份耗时差异极大**：实测 `shadow-core` **8 分 28 秒**、`shadow-cli` 8.1 分、
+  `shadow-provider` 3.2 分、`shadow-tui` 2.3 分，其余多在 1 分内；29 份串起来约 **32 分钟**。
+- **必须分批跑**：任何批量循环（`for f in specs/capabilities/*.spec.md`）都要拆到
+  单次调用 10 分钟以内，否则会被工具超时整组杀掉，表现为**静默中断**——输出文件
+  为 0 字节、连循环里的 `echo` 都不回显。判据：循环停在同一位置且该位置前后耗时
+  之和跨过 600 秒。
+- **`--layers lint,boundary` 不省时间**：实测 spawn 次数完全相同（9,677 次），
+  只省约 2 秒——耗时在「每个 scenario 都重跑整个 workspace 的全部测试二进制」，
+  不在哪一层。想省时间只能减少 spec 份数或按 crate 缩小射程，不能靠 `--layers`。
+
 ## 代码纪律（异于 Rust 默认）
 
 - clippy 零警告零错误才算完成；不允许 file 级 `#![allow]/#![expect]`，item 级必须带 reason

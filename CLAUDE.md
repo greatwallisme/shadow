@@ -124,11 +124,12 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 
 # agent-spec 工作流（核心工具链）
 
-工具：`agent-spec`（CLI，`/root/.cargo/bin/agent-spec`）。路径配置在 `.agent-spec/config.yaml`（specs / knowledge）。
+工具：`agent-spec`（CLI，`~/.cargo/bin/agent-spec`，实测 1.4.0）。路径配置在 `.agent-spec/config.yaml`（specs / knowledge）。
 
 质量门禁（**零警告零错误为硬性标准**，不因测试通过而放宽 lint）：
 ```bash
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 232 任务合约（滚动台账以 agent-spec audit 为准）；project.spec.md 无场景属正常，排除
+agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 29 份活合约（task 合约已全部归档）
+agent-spec lint --min-score 0.7 .agent-spec/archive/specs/shadow-*.spec.md   # 233 份归档 task 合约，需显式给路径
 agent-spec lint-knowledge --gate                          # knowledge 语料
 agent-spec requirements graph --gate                      # KLL 依赖图
 agent-spec requirements plan --gate                       # KLL 计划 DAG
@@ -138,9 +139,15 @@ agent-spec requirements plan --gate                       # KLL 计划 DAG
 ```bash
 agent-spec audit                                          # 库健康度总览（specs/rules/scenarios/open questions）
 agent-spec graph --spec-dir specs                         # 合约依赖 DOT（归档库历史口径，capability 无 depends 链）
-agent-spec lifecycle --code . <spec>                     # 实现某合约后跑：lint → verify → report（一律 --code .）
+agent-spec lifecycle --code . <单个 spec>                 # 实现某合约后跑：lint → verify → report（一律 --code .；只吃单个路径，不展开 glob）
 agent-spec trace <req-id>                                 # 需求 → 满足规格 → 场景 → 裁决 追踪
 ```
+
+**`lifecycle` 耗时实测（2026-10-25）**：单份 `shadow-core` 8 分 28 秒、`shadow-cli` 8.1 分、
+`shadow-provider` 3.2 分、`shadow-tui` 2.3 分，29 份串跑约 32 分钟。批量循环必须拆到
+单次 10 分钟以内，否则被工具超时整组杀掉并表现为静默中断（输出文件 0 字节、循环里的
+`echo` 也不回显）。`--layers lint,boundary` 不省时间（spawn 次数不变，只省约 2 秒）——
+耗时在「每个 scenario 重跑整个 workspace 的全部测试二进制」。
 
 # 技术栈与硬约束（来自 `specs/project.spec.md` + `doc/hld.md`）
 
