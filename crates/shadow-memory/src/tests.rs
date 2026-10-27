@@ -5,18 +5,34 @@ use super::{
     index_line, truncate_index,
 };
 
-fn temp_base() -> std::path::PathBuf {
+/// A RAII cleanup guard for temp fixture directories: the directory (store
+/// index, lock file and every topic file) is removed when the guard drops, so a
+/// test run leaves nothing under the system temp dir.
+struct TempGuard(std::path::PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_base() -> (std::path::PathBuf, TempGuard) {
     // Each test gets its own directory: tests run in parallel threads within
     // one process, and a shared store would race on the index and the lock.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("shadow-memory-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp base");
-    dir
+    let guard = TempGuard(dir.clone());
+    (dir, guard)
 }
 
-fn store() -> MemoryStore {
-    MemoryStore::open(&temp_base()).expect("store opens")
+/// A store over a guarded temp directory: the guard owns the directory, so the
+/// caller must bind it (even as `_guard`) for the whole test.
+fn store() -> (MemoryStore, TempGuard) {
+    let (dir, guard) = temp_base();
+    let store = MemoryStore::open(&dir).expect("store opens");
+    (store, guard)
 }
 
 fn entry(name: &str, description: &str, kind: MemoryType, body: &str) -> MemoryEntry {
@@ -111,7 +127,7 @@ fn test_theme_file_frontmatter_survives_bom_and_crlf() {
 
 #[test]
 fn test_memory_index_limit() {
-    let store = store();
+    let (store, _guard) = store();
     // Fill the index to the cap.
     let lines: Vec<String> = (0..INDEX_MAX_LINES)
         .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
@@ -150,7 +166,7 @@ fn test_auto_consolidate_on_session_end() {
     // The automatic sink: a session end with corrections and preferences
     // writes topic files and index lines through the same store API the
     // restricted fork subagent uses.
-    let store = store();
+    let (store, _guard) = store();
     let sink = |entries: Vec<MemoryEntry>| {
         for e in entries {
             store.append(&e).expect("append");
@@ -218,7 +234,7 @@ fn test_memory_name_rejects_path_traversal() {
         "tab\there",
         "",
     ] {
-        let store = store();
+        let (store, _guard) = store();
         let result = store.append(&entry(bad, "d", MemoryType::Project, "body"));
         assert!(
             matches!(result, Err(MemoryError::InvalidName(_))),
@@ -227,7 +243,7 @@ fn test_memory_name_rejects_path_traversal() {
     }
     // No traversal landing appeared outside the store: the store dir holds no
     // `evil.md` at its parent.
-    let store = store();
+    let (store, _guard) = store();
     let _ = store.append(&entry("../evil", "d", MemoryType::Project, "body"));
     assert!(
         !store
@@ -244,7 +260,7 @@ fn test_memory_legal_name_passthrough() {
     // rewrites, contract 103).
     for good in ["memory-project", "shadow-m3-review", "a", "A_b-9"] {
         assert_eq!(safe_topic_name(good).as_deref(), Some(good));
-        let store = store();
+        let (store, _guard) = store();
         store
             .append(&entry(good, "d", MemoryType::Project, "body"))
             .expect("legal name appends");
@@ -259,7 +275,7 @@ fn test_memory_dream_phase_sanitizes_names_too() {
     // refused there too (contract 103, single source). The settle reads the
     // store back through `MemoryEntry::from_markdown` + `safe_topic_name`,
     // so a planted traversal file must fail the settle's validation step.
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry("legit-topic", "d", MemoryType::Project, "body"))
         .expect("legal append");
@@ -324,7 +340,7 @@ fn test_append_and_index_109() {
 fn test_append_and_index() {
     // Zero-regression for contract 103: a legal append lands the topic file
     // and its index line under the sanitized store directory.
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry(
             "alpha-topic",
@@ -361,7 +377,7 @@ fn test_append_same_topic_dedups_index() {
     // Re-appending the same topic replaces its index line instead of piling
     // up duplicates (the old line format `(name)` never matched the dedup
     // search `(name.md)` — contract 109).
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry(
             "alpha-topic",
@@ -399,7 +415,7 @@ fn test_append_trimmed_name_index_matches_file() {
     // index line and the dedup key all use the SAME trimmed name (contract
     // 109 coordinate unity — the old code wrote the trimmed file but indexed
     // the raw name).
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry(
             " padded ",
@@ -428,7 +444,7 @@ fn test_index_file_lines_uniform_format() {
     // Every index line is the unified `(name.md)` form — no bare `(name)`
     // lines from the old append format may mix in (contract 109 file-output
     // dimension).
-    let store = store();
+    let (store, _guard) = store();
     for topic in ["one-topic", "two-topic", "three-topic"] {
         store
             .append(&entry(topic, "hook", MemoryType::Project, "body"))
@@ -499,7 +515,7 @@ fn test_append_dedup_key_not_forged_by_description() {
     // slot, never a substring of the whole line — a model-written
     // description naming another topic must not be able to replace that
     // topic's index line.
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry(
             "b",
@@ -604,7 +620,7 @@ fn test_truncate_index_empty_input_zero_lines() {
 fn test_write_index_capped_returns_pruned_count() {
     // Review MEM-5: the write-time eviction is a RETURNED count, never a
     // silent loss — `append` surfaces it to the caller the same way.
-    let store = store();
+    let (store, _guard) = store();
     let lines: Vec<String> = (0..INDEX_MAX_LINES + 3)
         .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
         .collect();
@@ -793,7 +809,7 @@ fn test_consolidate_lock() {
     // The lock discipline the LLM dream pass inherits (025): a fresh lock
     // file blocks acquisition; a stale one (>1h) is broken. `run_dream` in
     // shadow-core consumes this exact file shape.
-    let store = store();
+    let (store, _guard) = store();
     let now = chrono::Utc::now();
     // Fresh lock: an exclusive-create attempt fails with AlreadyExists (the
     // "busy" verdict the dream driver maps to its skip outcome).
@@ -880,7 +896,7 @@ fn test_append_leaves_no_staging_residue() {
     // tmp+rename face — a completed append leaves no `.tmp` sibling beside
     // the target, and the file is fully-formed (rename publishes complete
     // bytes only).
-    let store = store();
+    let (store, _guard) = store();
     store
         .append(&entry("durable-topic", "hook", MemoryType::Project, "body"))
         .expect("append");
@@ -904,7 +920,7 @@ fn test_oversized_index_cjk_cut_still_reads_lines() {
     // an EMPTY read, and an `append` that wrote the empty index back
     // (every topic line wiped). The lossy byte decode keeps the lines
     // before the cut, and an append after the read preserves them.
-    let store = store();
+    let (store, _guard) = store();
     let line = format!("- [主题]({}) — 中文描述钩子\n", "cjk-topic");
     // The 1-byte prefix shifts the cap cut INTO a multi-byte character —
     // an aligned cut lands between characters and never reproduces the
@@ -939,7 +955,7 @@ fn test_oversized_index_read_is_bounded() {
     // unboundedly — the reader stops at the write-side byte cap. The
     // store is NOT required to behave as if the file were absent (the
     // lines within the cap are real), only the load must be bounded.
-    let store = store();
+    let (store, _guard) = store();
     let oversized = "x".repeat(super::INDEX_MAX_BYTES * 4);
     std::fs::write(store.index_path(), oversized).expect("writes");
     let index = store.read_index();
@@ -955,7 +971,7 @@ fn test_write_index_capped_prunes_oldest_first() {
     // ORDER (the head drains first) and the result respects both caps.
     // The O(n) complexity face is pinned structurally below (a behavioral
     // probe at this size cannot tell a drain from a remove(0) loop).
-    let store = store();
+    let (store, _guard) = store();
     let lines: Vec<String> = (0..INDEX_MAX_LINES * 5)
         .map(|i| index_line(&format!("topic-{i:04}"), "hook"))
         .collect();
