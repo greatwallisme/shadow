@@ -5,6 +5,16 @@ use std::path::{Path, PathBuf};
 use shadow_core::toolkit::SandboxGate as _;
 use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig};
 
+/// A RAII cleanup guard for a test fixture directory: removed on drop so a test
+/// run leaves nothing under the system temp dir.
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn workspace() -> PathBuf {
     PathBuf::from("/workspace/project")
 }
@@ -294,6 +304,8 @@ async fn test_tool_routed_to_isolation() {
     // additional roots got in review F-5 — so a synthetic path would no
     // longer appear in the volume list.
     let workspace = std::env::temp_dir().join("shadow-sandbox-container-wrap-test");
+    let _workspace_guard = TempDirGuard(workspace.clone());
+    let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(&workspace).expect("creates the workspace root");
     let config = SandboxConfig {
         mode: Mode::Container,
@@ -1480,6 +1492,8 @@ async fn test_non_utf8_mount_path_fails_init() {
     // mounting a DIFFERENT path. The init gate refuses it loudly.
     use std::os::unix::ffi::OsStrExt as _;
     let mut root = std::env::temp_dir().join("shadow-sb11");
+    let _root_guard = TempDirGuard(std::env::temp_dir().join("shadow-sb11"));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("creates root");
     root.push(std::ffi::OsStr::from_bytes(b"bad-\xFF-path"));
     let config = SandboxConfig {
