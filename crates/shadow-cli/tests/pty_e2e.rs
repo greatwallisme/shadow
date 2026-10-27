@@ -42,10 +42,18 @@ struct OutputReader {
     /// Holds the process-wide PTY slot for as long as this reader (and the
     /// child behind it) lives — see [`PTY_SLOT`].
     _pty_slot: MutexGuard<'static, ()>,
+    /// Owns the per-spawn hermetic root until the reader drops. The child's
+    /// `HOME` (and, on ambient spawns, its cwd) live there, so the directory
+    /// must outlive the child — dropping it with the `spawn_*` frame would
+    /// delete a directory the running child still uses, and dropping it never
+    /// (the pre-guard shape) leaked one root per spawn.
+    _root: Option<ProjectDirGuard>,
 }
 
 impl OutputReader {
-    fn spawn(mut stdout: ChildStdout) -> Self {
+    /// Takes ownership of the fixture root the spawned child is configured
+    /// against (`None` when the caller keeps the root itself).
+    fn spawn_owning(mut stdout: ChildStdout, root: Option<ProjectDirGuard>) -> Self {
         let pty_slot = PTY_SLOT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -66,6 +74,7 @@ impl OutputReader {
         Self {
             buffer,
             _pty_slot: pty_slot,
+            _root: root,
         }
     }
 
@@ -95,7 +104,7 @@ fn spawn_shadow() -> (Child, OutputReader) {
 /// loaded-run findings had boot needles (`"default"`) and the `/mcp`
 /// empty-state premise break under a nonstandard invocation cwd. Sessions
 /// land under the root too, so parallel spawns never share a session dir.
-fn hermetic_root(tag: &str) -> std::path::PathBuf {
+fn hermetic_root(tag: &str) -> (std::path::PathBuf, ProjectDirGuard) {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
         "shadow-pty-hermetic-{tag}-{}-{}",
@@ -103,7 +112,7 @@ fn hermetic_root(tag: &str) -> std::path::PathBuf {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
     std::fs::create_dir_all(&root).expect("hermetic root creates");
-    root
+    (root.clone(), ProjectDirGuard { path: root })
 }
 
 /// [`spawn_shadow`] with an explicit working directory and project-trust
@@ -114,7 +123,7 @@ fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, Output
     // Hermetic environment: `HOME` always moves to the per-spawn root; the
     // ambient `.` cwd moves with it, while an explicit fixture dir keeps
     // its own cwd (the fixture's configs ARE the test's data).
-    let root = hermetic_root("plain");
+    let (root, root_guard) = hermetic_root("plain");
     let ambient = dir == std::path::Path::new(".");
     let cwd = if ambient {
         root.clone()
@@ -146,7 +155,7 @@ fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, Output
         command.env("SHADOW_TRUST_PROJECT", "1");
     }
     let mut child = command.spawn().expect("script spawns shadow in a pty");
-    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    let reader = OutputReader::spawn_owning(child.stdout.take().expect("stdout"), Some(root_guard));
     (child, reader)
 }
 
@@ -924,7 +933,7 @@ fn test_pty_resize_redraws_idle_tui() {
     // kernel delivers a real SIGWINCH plus a real size change.
     // Hermetic environment (2026-09-15 findings, see [`hermetic_root`]):
     // the boot needle below depends on the no-config baseline.
-    let root = hermetic_root("resize");
+    let (root, root_guard) = hermetic_root("resize");
     let spawned = Instant::now();
     let mut child = Command::new("script")
         .args([
@@ -944,7 +953,7 @@ fn test_pty_resize_redraws_idle_tui() {
         .spawn()
         .expect("script spawns shadow in a pty");
     let pgid = child.id() as libc::pid_t;
-    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    let reader = OutputReader::spawn_owning(child.stdout.take().expect("stdout"), Some(root_guard));
     let _guard = ChildGuard(Some(child));
 
     // The snapshot must predate the winsize change: ANY later byte growth
@@ -1722,7 +1731,7 @@ fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
     // `HOME` always moves to the per-spawn root; an absent `cwd` means the
     // AMBIENT invocation directory, which moves there too — an explicit
     // fixture cwd keeps its own dir.
-    let root = hermetic_root(&format!("gw-{}", cfg.log_tag));
+    let (root, root_guard) = hermetic_root(&format!("gw-{}", cfg.log_tag));
     let cwd = cfg
         .cwd
         .map_or_else(|| root.clone(), std::path::Path::to_path_buf);
@@ -1753,7 +1762,7 @@ fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
         })
         .current_dir(&cwd);
     let mut child = command.spawn().expect("script spawns shadow in a pty");
-    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    let reader = OutputReader::spawn_owning(child.stdout.take().expect("stdout"), Some(root_guard));
     (child, reader)
 }
 
@@ -3724,8 +3733,8 @@ fn spawn_shadow_with_args_in(
     dir: &std::path::Path,
     extra_args: &[&str],
     tag: &str,
-) -> (Child, OutputReader, std::path::PathBuf) {
-    let root = hermetic_root(tag);
+) -> (Child, OutputReader) {
+    let (root, root_guard) = hermetic_root(tag);
     // Contract 207 (review 2026-09-25 PR-1): the OS-keyring credential
     // source is retired — a configured keyring source fails the assembly in
     // BOTH profiles — and the Minimal profile fails the assembly with an
@@ -3756,8 +3765,8 @@ fn spawn_shadow_with_args_in(
         .current_dir(dir)
         .spawn()
         .expect("script spawns shadow in a pty");
-    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
-    (child, reader, root)
+    let reader = OutputReader::spawn_owning(child.stdout.take().expect("stdout"), Some(root_guard));
+    (child, reader)
 }
 
 #[test]
@@ -3766,8 +3775,8 @@ fn test_minimal_interactive_assembles_with_profile() {
     // footer's mode segment, and the fresh session's header records
     // "minimal". The session file is written synchronously at assembly, so
     // the header is read while the session is live.
-    let dir = hermetic_root("minimal-cwd");
-    let (child, reader, _root) = spawn_shadow_with_args_in(&dir, &["--minimal"], "minimal");
+    let (dir, _root_guard) = hermetic_root("minimal-cwd");
+    let (child, reader) = spawn_shadow_with_args_in(&dir, &["--minimal"], "minimal");
     let guard = ChildGuard(Some(child));
     let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(
@@ -4025,7 +4034,7 @@ async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
     // the assertions run; the mock MCP server rides the PROJECT config
     // layer (`mcp.servers` is not a security key).
     let gateway = live_stream_gateway::start().await;
-    let fixture = hermetic_root("226-jsonl");
+    let (fixture, _fixture_guard) = hermetic_root("226-jsonl");
     std::fs::write(
         fixture.join("shadow.toml"),
         format!("[mcp.servers.mock]\ncommand = \"{}\"\n", mcp_mock_exe()),
