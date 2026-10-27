@@ -10585,6 +10585,11 @@ mod tests {
             std::fs::create_dir_all(&path).expect("dir creates");
             Self { path }
         }
+
+        /// The guarded directory path (lives until the guard drops).
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
     }
 
     impl Drop for TempDirGuard {
@@ -11652,7 +11657,7 @@ mod tests {
         // channel the bare `--resume` face uses), an unknown value is the
         // classified startup error, and the run face's candidate listing
         // sees every hit through the same single title matcher.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         for prompt in ["first", "second"] {
             let id = store
                 .create("m", shadow_protocol::StartupProfile::Full)
@@ -19097,12 +19102,18 @@ mod tests {
         AgentLoop::new(provider, registry, context)
     }
 
-    fn temp_store() -> (shadow_rollout::SessionStore, std::path::PathBuf) {
+    /// A session store over a guarded temp project directory.
+    ///
+    /// The returned [`TempDirGuard`] owns the directory: every caller binds it
+    /// (even as `_guard`) so the store's session files are removed when the
+    /// test ends. The guard must outlive the store — declaring it in the same
+    /// `let` is enough, since the tuple is destructured in declaration order.
+    fn temp_store() -> (shadow_rollout::SessionStore, TempDirGuard) {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("shadow-192-cli-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir creates");
-        (shadow_rollout::SessionStore::new(&dir), dir)
+        let guard = TempDirGuard::new(&format!("192-cli-{n}"));
+        let store = shadow_rollout::SessionStore::new(guard.path());
+        (store, guard)
     }
 
     fn prompt_event(text: &str) -> shadow_protocol::Event {
@@ -19133,7 +19144,7 @@ mod tests {
 
     #[test]
     fn test_resume_picker_lists_sessions_mtime_desc() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let older = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -19179,7 +19190,7 @@ mod tests {
 
     #[test]
     fn test_resume_picker_enter_resumes_same_id() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -19216,8 +19227,8 @@ mod tests {
         // session's leftovers) and the prompt RECOMPOSES over the restored
         // layer — slot text alone never reaches the model, and a stale
         // layer cannot survive a switch.
-        let (store, dir) = temp_store();
-        let additional_tree = dir.join("resumed-tree");
+        let (store, guard) = temp_store();
+        let additional_tree = guard.path().join("resumed-tree");
         std::fs::create_dir_all(&additional_tree).expect("tree dir");
         std::fs::write(additional_tree.join("AGENTS.md"), "resumed-tree guidance\n")
             .expect("guidance file");
@@ -19238,7 +19249,7 @@ mod tests {
                 }],
             )
             .expect("snapshot lands");
-        let leaked = dir.join("previous-session-tree");
+        let leaked = guard.path().join("previous-session-tree");
         std::fs::create_dir_all(&leaked).expect("leak dir");
         let mut agent = resume_test_agent();
         // The PREVIOUS session's tool domain, the shape the switch must
@@ -19307,7 +19318,7 @@ mod tests {
         // marker at the TARGET session's own header — the boot-time
         // injection alone left the bar showing the stale profile after a
         // switch.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let minimal_id = store
             .create("m", shadow_protocol::StartupProfile::Minimal)
             .expect("creates");
@@ -19345,7 +19356,7 @@ mod tests {
         // them — a reset AFTER the replay wiped exactly those totals and
         // the footer showed zero for a session that had already spent
         // tokens, while no reset would leak the previous session's flow.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20166,7 +20177,7 @@ mod tests {
 
     #[test]
     fn test_resume_arg_uuid_resumes_directly() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20181,7 +20192,7 @@ mod tests {
 
     #[test]
     fn test_rename_writes_user_title_event() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20202,7 +20213,7 @@ mod tests {
     fn test_resume_flag_without_value_opens_picker() {
         // The pre-open face: an EMPTY prefill is still a picker open over
         // the store (the same call `event_loop` makes at startup).
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20216,7 +20227,7 @@ mod tests {
 
     #[test]
     fn test_picker_fork_keys_new_session_id() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let parent = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20246,7 +20257,7 @@ mod tests {
 
     #[test]
     fn test_picker_preview_renders_tail() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20273,7 +20284,7 @@ mod tests {
     fn test_resume_interrupted_turn_notice() {
         // Tail = TurnStarted with no completion reads as interrupted; a
         // completed tail does not.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20301,7 +20312,7 @@ mod tests {
 
     #[test]
     fn test_resume_unknown_id_error_notice() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         assert_eq!(
             super::resolve_resume_arg(&store, "01980b1a-0000-7000-8000-00000000dead"),
             super::ResumeMatch::NotFound
@@ -20319,7 +20330,7 @@ mod tests {
         // folding corruption into "no session matches" reported a falsehood
         // (the file IS in the project). A genuinely absent id stays the
         // true NotFound.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20349,7 +20360,7 @@ mod tests {
 
     #[test]
     fn test_resume_ambiguous_title_prefills_picker() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         for _ in 0..2 {
             let id = store
                 .create("m", shadow_protocol::StartupProfile::Full)
@@ -20829,7 +20840,7 @@ mod tests {
 
     #[test]
     fn test_resume_picker_empty_store() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let mut model = Model::new();
         let all = super::open_resume_picker(&store, &mut model, None);
         let picker = model.resume_picker.as_ref().expect("picker still opens");
@@ -20852,7 +20863,7 @@ mod tests {
         // is computed BEFORE the startup sweep runs — when the sweep
         // deletes the stale candidate it names, the notice goes with it;
         // a candidate the sweep spares keeps its notice.
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let stale = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates stale");
@@ -20899,7 +20910,7 @@ mod tests {
         // The funnel face: a session WITH content earns the close record
         // and the hint; a header-only session stays bare (nothing to
         // resume).
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20936,7 +20947,7 @@ mod tests {
 
     #[test]
     fn test_auto_title_after_first_turn() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -20986,7 +20997,7 @@ mod tests {
 
     #[test]
     fn test_continue_flag_resumes_most_recent() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let older = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -21006,13 +21017,13 @@ mod tests {
             super::continue_target(&store.session_summaries()).expect("stable")
         );
         // An empty store is the classified error shape (None).
-        let (empty, _dir2) = temp_store();
+        let (empty, _guard2) = temp_store();
         assert!(super::continue_target(&empty.session_summaries()).is_none());
     }
 
     #[test]
     fn test_auto_title_failure_falls_back() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -21054,7 +21065,7 @@ mod tests {
     #[test]
     fn test_continue_target_uses_facts_path() {
         use std::io::{Seek, SeekFrom, Write as _};
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let older = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -21097,7 +21108,7 @@ mod tests {
 
     #[test]
     fn test_continue_target_skips_corrupt_row() {
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let older = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
@@ -21139,7 +21150,7 @@ mod tests {
     #[test]
     fn test_picker_renders_degraded_row_and_refuses_enter() {
         use std::io::{Seek, Write as _};
-        let (store, _dir) = temp_store();
+        let (store, _guard) = temp_store();
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
             .expect("creates");
