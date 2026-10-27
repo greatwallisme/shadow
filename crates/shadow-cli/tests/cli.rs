@@ -1982,9 +1982,12 @@ fn test_run_classified_startup_failure_leaves_no_session_file() {
 /// and the deliberate trust pin re-set after it; the earlier
 /// `SHADOW_CONFIG_DIR` entry was an inert variable no production code
 /// reads and is retired (review 6f5c037 F-1).
-fn sandboxed_rpc_command(label: &str) -> AsyncCommand {
+fn sandboxed_rpc_command(label: &str) -> (AsyncCommand, TempGuard) {
     let sandbox = std::env::temp_dir().join(format!("shadow-rpc-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
+    let guard = TempGuard {
+        path: sandbox.clone(),
+    };
     let mut command = AsyncCommand::new(binary());
     strip_ambient_shadow_env(&mut command);
     command
@@ -1992,7 +1995,7 @@ fn sandboxed_rpc_command(label: &str) -> AsyncCommand {
         .env("SHADOW_TRUST_PROJECT", "1")
         .env("HOME", &sandbox)
         .env("USERPROFILE", &sandbox);
-    command
+    (command, guard)
 }
 
 #[tokio::test]
@@ -2007,7 +2010,8 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
     // global config carries a strict-but-unset credential would otherwise
     // kill the child at startup and report as an I/O panic instead of a
     // clean suite run (2026-09-28 review F-3).
-    let mut child = sandboxed_rpc_command("conformance")
+    let (mut conformance_cmd, _conformance_sandbox) = sandboxed_rpc_command("conformance");
+    let mut child = conformance_cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2093,7 +2097,7 @@ async fn test_rpc_client_drives_real_shadow_rpc() {
     // run carrying the real-Event interrupt marker (SD-3 shape on the wire).
     // The same config sandbox as the suite driver above, via the shared
     // helper.
-    let mut command = sandboxed_rpc_command("client");
+    let (mut command, _client_sandbox) = sandboxed_rpc_command("client");
     let mut client = RpcClient::spawn(&mut command).expect("shadow rpc spawns");
     let ping = tokio::time::timeout(
         Duration::from_secs(10),

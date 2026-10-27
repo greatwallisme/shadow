@@ -954,12 +954,23 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A RAII cleanup guard for a test fixture directory: removed on drop, so a
+    /// test run leaves nothing under the system temp dir.
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> (PathBuf, TempDirGuard) {
         let dir =
             std::env::temp_dir().join(format!("shadow-vault-cmd-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("test dir creation");
-        dir
+        let guard = TempDirGuard(dir.clone());
+        (dir, guard)
     }
 
     fn paths_in(dir: &Path) -> ScopePaths {
@@ -979,7 +990,7 @@ mod tests {
 
     #[test]
     fn test_vault_cli_get_prints_metadata_only() {
-        let dir = temp_dir("get-meta");
+        let (dir, _dir_guard) = temp_dir("get-meta");
         let paths = paths_in(&dir);
         let user = user_path(&paths);
         let mut store = VaultFile::create(&user, Scope::User, "pass-alpha").expect("create");
@@ -999,7 +1010,7 @@ mod tests {
 
     #[test]
     fn test_vault_run_injects_env_without_echo() {
-        let dir = temp_dir("run-inject");
+        let (dir, _dir_guard) = temp_dir("run-inject");
         let paths = paths_in(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
@@ -1035,7 +1046,7 @@ mod tests {
 
     #[test]
     fn test_vault_run_unknown_name_fails() {
-        let dir = temp_dir("run-missing");
+        let (dir, _dir_guard) = temp_dir("run-missing");
         let paths = paths_in(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
@@ -1054,7 +1065,7 @@ mod tests {
         // classified no-vault-file failure — none of them may CREATE an
         // empty store as a side effect (only `set` opens the creation
         // path).
-        let dir = temp_dir("absent-store");
+        let (dir, _dir_guard) = temp_dir("absent-store");
         let paths = paths_in(&dir);
         let read = static_reader("pass-alpha");
         for name in ["get", "remove"] {
@@ -1080,7 +1091,7 @@ mod tests {
 
     #[test]
     fn test_vault_run_env_spec_shape_gates() {
-        let dir = temp_dir("spec-gates");
+        let (dir, _dir_guard) = temp_dir("spec-gates");
         let paths = paths_in(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
@@ -1120,7 +1131,7 @@ mod tests {
         // The rotation answers its OWN prompts (rotate prefix) for the new
         // secret — the store's current passphrase only unlocks. After the
         // rotation the old passphrase is dead and the new one opens.
-        let dir = temp_dir("passwd-rotate");
+        let (dir, _dir_guard) = temp_dir("passwd-rotate");
         let paths = paths_in(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-old").expect("create");
@@ -1155,7 +1166,7 @@ mod tests {
 
     #[test]
     fn test_vault_cli_global_scope_selection() {
-        let dir = temp_dir("global-scope");
+        let (dir, _dir_guard) = temp_dir("global-scope");
         let paths = paths_in(&dir);
         let read = static_reader("pass-alpha");
         cmd_set(&paths, true, "k", &read)
@@ -1219,7 +1230,7 @@ mod tests {
 
     #[test]
     fn test_vault_startup_prompt_skippable() {
-        let dir = temp_dir("startup-skip");
+        let (dir, _dir_guard) = temp_dir("startup-skip");
         let paths = paths_in(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
@@ -1262,7 +1273,7 @@ mod tests {
         // A project `set` guarantees the `.gitignore` line: appended after
         // existing content, idempotent across sets, never written for the
         // user store.
-        let dir = temp_dir("gitignore-guard");
+        let (dir, _dir_guard) = temp_dir("gitignore-guard");
         let paths = paths_in(&dir);
         std::fs::create_dir_all(dir.join("proj")).expect("proj dir");
         std::fs::write(dir.join("proj/.gitignore"), "target/\n").expect("pre-existing");
@@ -1297,7 +1308,7 @@ mod tests {
         );
 
         // A fresh project (no .gitignore yet) gets one created.
-        let dir2 = temp_dir("gitignore-guard-fresh");
+        let (dir2, _dir2_guard) = temp_dir("gitignore-guard-fresh");
         let paths2 = paths_in(&dir2);
         cmd_set(&paths2, false, "k", &static_reader("p")).expect("fresh set");
         let created =
@@ -1307,7 +1318,7 @@ mod tests {
 
     #[test]
     fn test_vault_startup_unignored_project_vault_warns() {
-        let dir = temp_dir("unignored-warn");
+        let (dir, _dir_guard) = temp_dir("unignored-warn");
         let paths = paths_in(&dir);
         // No store yet → silent regardless of anything else.
         assert!(unignored_project_vault_warning(&paths).is_none());
@@ -1452,17 +1463,28 @@ pub(crate) fn vault_panel_lock(panel: &mut shadow_tui::render::VaultPanel) {
 mod vault_panel_tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A RAII cleanup guard for a test fixture directory: removed on drop, so a
+    /// test run leaves nothing under the system temp dir.
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> (PathBuf, TempDirGuard) {
         let dir =
             std::env::temp_dir().join(format!("shadow-vault-tui-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("test dir creates");
-        dir
+        let guard = TempDirGuard(dir.clone());
+        (dir, guard)
     }
 
     #[test]
     fn test_vault_unlock_failure_retryable() {
-        let dir = temp_dir("unlock-retry");
+        let (dir, _dir_guard) = temp_dir("unlock-retry");
         let paths = ScopePaths::resolve(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
@@ -1506,7 +1528,7 @@ mod vault_panel_tests {
         // later resolution failures). Both paths stay inside the temp dir —
         // `ScopePaths::resolve` would aim the user slot at the REAL home
         // store, and `create` overwrites.
-        let dir = temp_dir("partial-unlock");
+        let (dir, _dir_guard) = temp_dir("partial-unlock");
         // Both slots inside the temp dir (the same shape `mod tests`'
         // `paths_in` builds; this module has no access to it).
         let paths = ScopePaths {
@@ -1535,7 +1557,7 @@ mod vault_panel_tests {
         );
 
         // Zero existing stores: a named failure, never a blank line.
-        let empty_dir = temp_dir("partial-none");
+        let (empty_dir, _empty_dir_guard) = temp_dir("partial-none");
         let empty_paths = ScopePaths::resolve(&empty_dir);
         let source = Arc::new(FileVaultSource::new(&empty_paths));
         let mut panel = shadow_tui::render::VaultPanel::default();
@@ -1551,7 +1573,7 @@ mod vault_panel_tests {
 
     #[test]
     fn test_vault_tui_lock_clears_session_key() {
-        let dir = temp_dir("lock-clear");
+        let (dir, _dir_guard) = temp_dir("lock-clear");
         let paths = ScopePaths::resolve(&dir);
         let project = paths.project.clone();
         let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
