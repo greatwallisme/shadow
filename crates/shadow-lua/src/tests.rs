@@ -2741,13 +2741,82 @@ fn test_planning_newest_plan_by_name_when_no_pointer() {
 }
 
 #[test]
-fn test_planning_no_plan_injects_nothing() {
+fn test_planning_no_plan_injects_setup_not_a_fabricated_view() {
+    // CONTRACT CHANGE 2026-10-28. The old contract was "no plan → silence",
+    // and silence was exactly the defect: a project with no planning files is
+    // the one moment the model must be told how to create them, and the plugin
+    // used to say nothing at all.
+    //
+    // The new contract: no fabricated plan view, but a SETUP block carrying
+    // the creation rules and the three skeletons. It must not pretend a plan
+    // exists, and it must not repeat every turn (fingerprint suppression).
     let (load, project, _guard) = planning_load();
     let binding = hook_for(&load, "user_prompt_submit");
-    let context = json!({ "event": "user_prompt_submit", "cwd": project }).to_string();
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-0000000000dd",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(!out.is_empty(), "the setup block is emitted");
+    assert!(out.contains("SETUP NEEDED"), "it is named as setup: {out}");
     assert!(
-        call_hook(binding, &context).is_empty(),
-        "no plan → no injection, never a fabricated view"
+        !out.contains("ACTIVE PLAN"),
+        "no plan view is fabricated: {out}"
+    );
+    // The three skeletons and the two literal parser markers must be present —
+    // that is the whole point (the model cannot know them otherwise).
+    for needle in [
+        "task_plan.md",
+        "findings.md",
+        "progress.md",
+        "### Phase",
+        "- **Status:**",
+        "shadow.fs.mkdir",
+    ] {
+        assert!(out.contains(needle), "the setup block carries `{needle}`");
+    }
+    // Suppressed on the next turn: it is a state signal, not a per-turn noise.
+    let again = call_hook(binding, &context);
+    assert!(
+        again.is_empty(),
+        "the setup block is emitted once per session: {again}"
+    );
+}
+
+#[test]
+fn test_planning_missing_companion_files_are_reported_but_absent_ones_only() {
+    // A plan exists but findings.md/progress.md are missing: the view still
+    // injects normally, and the setup block names ONLY the missing files (a
+    // file already on disk must not have its skeleton shoved at the model).
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    std::fs::write(
+        project
+            .join(".planning")
+            .join("2026-10-24-probe")
+            .join("progress.md"),
+        "# Progress Log\n",
+    )
+    .expect("progress writes");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-0000000000ee",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(out.contains("ACTIVE PLAN"), "the view still injects: {out}");
+    assert!(out.contains("SETUP NEEDED"), "the gap is reported: {out}");
+    assert!(
+        out.contains("findings.md"),
+        "the missing file is named: {out}"
+    );
+    assert!(
+        !out.contains("kind=progress.md"),
+        "a file already on disk gets no skeleton: {out}"
     );
 }
 
@@ -3069,6 +3138,397 @@ fn test_planning_plan_command_without_plan_explains() {
         "the empty state is explained, not silent: {text}"
     );
     let _ = project;
+}
+
+#[tokio::test]
+async fn test_planning_plan_init_creates_parseable_files_without_overwriting() {
+    // The 2026-10-28 gap, closed end to end: the plugin itself must be able to
+    // create the three files, and what it creates must be PARSEABLE by its own
+    // parser (otherwise the templates are decoration). Before `shadow.fs.mkdir`
+    // existed this was structurally impossible — `write_file` never creates
+    // parents.
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_init")
+        .map(|(_, tool)| tool)
+        .expect("plan_init registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    let slug = "2026-10-28-init-probe";
+
+    let output = tool
+        .run(&ctx, json!({ "slug": slug }))
+        .await
+        .expect("the tool runs");
+    let text = output.text;
+    assert!(text.contains("wrote"), "it reports what it wrote: {text}");
+
+    let dir = project.join(".planning").join(slug);
+    for name in ["task_plan.md", "findings.md", "progress.md"] {
+        assert!(
+            dir.join(name).is_file(),
+            "`{name}` is created under the plan directory"
+        );
+    }
+    // The active-plan pointer is written, so the resolver finds it by name.
+    assert_eq!(
+        std::fs::read_to_string(project.join(".planning").join(".active_plan"))
+            .expect("pointer writes")
+            .trim(),
+        slug,
+        "the pointer names the new plan"
+    );
+
+    // The generated plan must PARSE. Prove it through the plugin's own face:
+    // a fresh load on this project must report 5 phases with 1 in_progress and
+    // 4 pending. A skeleton with misspelled markers would read 0/0 and the
+    // phase counts would never move.
+    let lua_root = project.parent().expect("fixture root").join("lua");
+    let mut recheck = ToolRegistry::new();
+    let reloaded = crate::register_user_tools_ext(
+        &mut recheck,
+        &lua_root,
+        std::slice::from_ref(&project),
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    );
+    let hook = hook_for(&reloaded, "user_prompt_submit");
+    let view = call_hook(
+        hook,
+        &json!({
+            "event": "user_prompt_submit",
+            "cwd": project,
+            "session_id": "01a00000-0000-7000-8000-0000000000ff",
+        })
+        .to_string(),
+    );
+    assert!(
+        view.contains("phases: 0/5 complete, 1 in_progress, 4 pending"),
+        "the generated skeleton parses into real phase counts: {view}"
+    );
+
+    // Idempotence: a second run must NOT overwrite the operator's edits.
+    std::fs::write(dir.join("task_plan.md"), "# edited by the operator\n").expect("edit lands");
+    let again = tool
+        .run(&ctx, json!({ "slug": slug }))
+        .await
+        .expect("the tool runs again");
+    assert!(
+        again.text.contains("kept existing"),
+        "existing files are kept, not replaced: {}",
+        again.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("task_plan.md")).expect("reads"),
+        "# edited by the operator\n",
+        "the operator's content survives"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_init_refuses_to_steal_the_pointer_from_an_open_plan() {
+    // The defect this closes, measured on this repo: `plan_init` overwrote
+    // `.planning/.active_plan` unconditionally, so one misjudged call made the
+    // project's active plan vanish from every injection face — silently. The
+    // real tree had `2026-10-21-debug-runtime-perf-monitoring` sitting with one
+    // pending phase while five sibling plans were finished: exactly the state a
+    // blind overwrite would have hidden.
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    // An OPEN plan owns the pointer.
+    seed_plan(
+        &project,
+        "2026-10-20-still-open",
+        "# Task Plan: open\n\n## Phases\n\n\
+         ### Phase 1: A\n\n- **Status:** complete\n\n\
+         ### Phase 2: B\n\n- **Status:** pending\n",
+    );
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        "2026-10-20-still-open\n",
+    )
+    .expect("pointer writes");
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_init")
+        .map(|(_, tool)| tool)
+        .expect("plan_init registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+
+    let out = tool
+        .run(&ctx, json!({ "slug": "2026-10-28-new-thing" }))
+        .await
+        .expect("the tool answers");
+    assert!(
+        out.text.contains("refused to take over"),
+        "the takeover is refused: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("2026-10-20-still-open") && out.text.contains("1 pending"),
+        "the refusal names the open plan and what remains: {}",
+        out.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".planning").join(".active_plan"))
+            .expect("pointer reads")
+            .trim(),
+        "2026-10-20-still-open",
+        "the pointer did NOT move"
+    );
+    // The files themselves were still written — the refusal is about the
+    // pointer, not about losing the work the caller asked for.
+    assert!(
+        project
+            .join(".planning")
+            .join("2026-10-28-new-thing")
+            .join("task_plan.md")
+            .is_file(),
+        "the requested files exist even though the pointer was protected"
+    );
+
+    // switch=true moves it deliberately.
+    let forced = tool
+        .run(
+            &ctx,
+            json!({ "slug": "2026-10-28-new-thing", "switch": true }),
+        )
+        .await
+        .expect("the tool answers");
+    assert!(
+        forced.text.contains("was 2026-10-20-still-open"),
+        "the deliberate switch reports the old owner: {}",
+        forced.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".planning").join(".active_plan"))
+            .expect("pointer reads")
+            .trim(),
+        "2026-10-28-new-thing",
+        "the explicit switch moved the pointer"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_init_switches_from_a_finished_plan_without_friction() {
+    // A finished plan is not a lock: moving on is the normal rhythm and must
+    // not require the escape hatch. This is the complement of the refusal test
+    // — without it, "protect the pointer" would degrade into "never switch".
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    // A genuinely FINISHED plan: every phase complete, nothing pending.
+    // (SAMPLE_PLAN alone leaves `Phase 3` pending — flipping only the
+    // in_progress one would still look open and the refusal would fire.)
+    seed_plan(
+        &project,
+        "2026-10-20-finished",
+        "# Task Plan: finished\n\n## Phases\n\n\
+         ### Phase 1: A\n\n- **Status:** complete\n\n\
+         ### Phase 2: B\n\n- **Status:** complete\n",
+    );
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        "2026-10-20-finished\n",
+    )
+    .expect("pointer writes");
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_init")
+        .map(|(_, tool)| tool)
+        .expect("plan_init registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    let out = tool
+        .run(&ctx, json!({ "slug": "2026-10-28-follow-up" }))
+        .await
+        .expect("the tool answers");
+    assert!(
+        !out.text.contains("refused"),
+        "a finished plan does not block the switch: {}",
+        out.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".planning").join(".active_plan"))
+            .expect("pointer reads")
+            .trim(),
+        "2026-10-28-follow-up",
+        "the pointer moved to the new plan"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_init_is_idempotent_on_the_active_slug() {
+    // Re-running plan_init on the plan that is ALREADY active must not report a
+    // switch (it is not one) and must not disturb the pointer.
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    let slug = "2026-10-24-probe";
+    seed_plan(&project, slug, SAMPLE_PLAN);
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        format!("{slug}\n"),
+    )
+    .expect("pointer writes");
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_init")
+        .map(|(_, tool)| tool)
+        .expect("plan_init registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    let out = tool
+        .run(&ctx, json!({ "slug": slug }))
+        .await
+        .expect("the tool answers");
+    assert!(
+        out.text.contains("kept existing"),
+        "nothing is rewritten: {}",
+        out.text
+    );
+    assert!(!out.text.contains("refused"), "no refusal: {}", out.text);
+    assert!(
+        !out.text.contains("was "),
+        "no switch is reported: {}",
+        out.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".planning").join(".active_plan"))
+            .expect("pointer reads")
+            .trim(),
+        slug,
+        "the pointer is untouched"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_init_rejects_an_unusable_slug() {
+    // The slug becomes a path component: `..` and separators must not get
+    // through (same shape rule the resolver applies to `.active_plan`).
+    let (_load, _project, _guard, registry) = planning_load_with_registry();
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_init")
+        .map(|(_, tool)| tool)
+        .expect("plan_init registered");
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    for slug in ["../escape", "a/b", ".hidden"] {
+        let output = tool
+            .run(&ctx, json!({ "slug": slug }))
+            .await
+            .expect("the tool answers instead of erroring");
+        assert!(
+            output.text.contains("not usable"),
+            "`{slug}` is refused: {}",
+            output.text
+        );
+    }
+}
+
+#[test]
+fn test_planning_injection_lists_other_plans_so_reuse_vs_new_is_decidable() {
+    // The 2026-10-28 gap: the header named only the ACTIVE plan, so a model
+    // had no way to tell whether more plans existed. Measured on this repo:
+    // six plan directories, five finished and one still carrying a pending
+    // phase — and the injection mentioned none of the other five.
+    //
+    // The fix lists slug + phase counts for every plan. Completion counts are
+    // FACTS, not a recommendation: the decision (append a phase vs create a new
+    // directory) depends on the goals, which only the model can read.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    seed_plan(
+        &project,
+        "2026-10-20-older-done",
+        "# Task Plan: older\n\n## Phases\n\n\
+         ### Phase 1: A\n\n- **Status:** complete\n\n\
+         ### Phase 2: B\n\n- **Status:** pending\n",
+    );
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        "2026-10-24-probe\n",
+    )
+    .expect("pointer writes");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-000000000111",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("plans under .planning/ (2)"),
+        "the inventory lists both: {out}"
+    );
+    assert!(
+        out.contains("2026-10-24-probe: 1/3 done, 1 in_progress, 1 pending  <- active"),
+        "the active plan is counted and marked: {out}"
+    );
+    assert!(
+        out.contains("2026-10-20-older-done: 1/2 done, 1 pending"),
+        "the other plan's real state is visible: {out}"
+    );
+    assert!(
+        out.contains("Decide from the GOALs above"),
+        "the rule names goals, not completion counts: {out}"
+    );
+}
+
+#[test]
+fn test_planning_inventory_is_byte_stable_across_turns() {
+    // The inventory rides the injection fingerprint, so it must be derived from
+    // CONTENT only. Anything time-derived (mtime, clock) would make every turn
+    // inject again and cut the provider prefix each time.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    seed_plan(
+        &project,
+        "2026-10-20-older-done",
+        "# Task Plan: older\n\n## Phases\n\n### Phase 1: A\n\n- **Status:** complete\n",
+    );
+    let binding = hook_for(&load, "user_prompt_submit");
+    let ctx = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-000000000222",
+    })
+    .to_string();
+    let first = call_hook(binding, &ctx);
+    assert!(first.contains("plans under"), "the inventory is present");
+    // Touch both plan files (mtime moves, content does not) — the view must
+    // still be suppressed, which proves no time value reached the fingerprint.
+    for slug in ["2026-10-24-probe", "2026-10-20-older-done"] {
+        let path = project.join(".planning").join(slug).join("task_plan.md");
+        let body = std::fs::read_to_string(&path).expect("reads");
+        std::fs::write(&path, body).expect("rewrites");
+    }
+    let second = call_hook(binding, &ctx);
+    assert!(
+        second.is_empty(),
+        "an mtime-only change must not re-inject: {second}"
+    );
+}
+
+#[test]
+fn test_planning_inventory_is_omitted_for_a_single_plan() {
+    // One plan carries zero information ("which plan?" — the only one), so the
+    // block is skipped and those bytes are not spent every turn.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-000000000333",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(!out.is_empty(), "the view still injects");
+    assert!(
+        !out.contains("plans under .planning/"),
+        "a single plan needs no inventory block: {out}"
+    );
 }
 
 #[test]
@@ -3594,6 +4054,99 @@ fn test_planning_view_suppression_is_per_session() {
         !other.is_empty(),
         "session B still gets its own injection: {other}"
     );
+}
+
+#[test]
+fn test_planning_state_never_lands_in_the_install_directory_or_a_shared_file() {
+    // The 2026-10-28 defect: state was ONE file in the MODULE directory, so a
+    // plugin installed at `~/.shadow/lua` had every project and every session
+    // reading and rewriting the same file (measured: 109 keys, 54 session ids,
+    // 2 plan directories in one file).
+    //
+    // The fix is a session-scoped file inside the project. This test pins the
+    // two properties that matter: each session gets its own file, and nothing
+    // is written into the install directory.
+    let (load, project, _guard) = planning_load();
+    let module_dir = {
+        let binding = hook_for(&load, "user_prompt_submit");
+        binding.script.parent().expect("module dir").to_path_buf()
+    };
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let binding = hook_for(&load, "user_prompt_submit");
+    let sessions = [
+        "01a00000-0000-7000-8000-0000000000aa",
+        "01a00000-0000-7000-8000-0000000000bb",
+    ];
+    for session in sessions {
+        let context = json!({
+            "event": "user_prompt_submit",
+            "cwd": project,
+            "session_id": session,
+        })
+        .to_string();
+        assert!(!call_hook(binding, &context).is_empty(), "the turn injects");
+    }
+    for session in sessions {
+        let path = project
+            .join(".shadow")
+            .join("pwf-state")
+            .join(format!("{session}.json"));
+        assert!(
+            path.is_file(),
+            "session {session} keeps its own state file: {}",
+            path.display()
+        );
+    }
+    // And NOTHING lands in the install directory — neither the old shared
+    // `.pwf_state` nor a per-session shard beside it.
+    let strays: Vec<String> = std::fs::read_dir(&module_dir)
+        .expect("module dir reads")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("pwf_state"))
+        .collect();
+    assert!(
+        strays.is_empty(),
+        "the install directory holds no state: {strays:?}"
+    );
+}
+
+#[test]
+fn test_planning_state_survives_a_process_restart() {
+    // The reason state is NOT in a Lua table: `session_id` is durable (uuid v7
+    // in the session header, replayed by `store.resume`), so a resumed session
+    // must still see its own suppression mark. A second LOAD of the plugin
+    // shares the session id but nothing in memory — exactly what a restart
+    // looks like.
+    let (load_a, project, guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let session = "01a00000-0000-7000-8000-0000000000cc";
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": session,
+    })
+    .to_string();
+    let first = call_hook(hook_for(&load_a, "user_prompt_submit"), &context);
+    assert!(!first.is_empty(), "the first process injects");
+    drop(load_a);
+    // A second load = a fresh VM (a restart), same project and session.
+    let lua_root = project.parent().expect("fixture root").join("lua");
+    let mut registry = ToolRegistry::new();
+    let load_b = crate::register_user_tools_ext(
+        &mut registry,
+        &lua_root,
+        std::slice::from_ref(&project),
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+        None,
+    );
+    let second = call_hook(hook_for(&load_b, "user_prompt_submit"), &context);
+    assert!(
+        second.is_empty(),
+        "a resumed session is still suppressed (state outlived the process): {second}"
+    );
+    drop(guard);
 }
 
 #[test]

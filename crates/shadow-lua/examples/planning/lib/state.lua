@@ -1,24 +1,58 @@
 -- planning-with-files 的 shadow lua 移植：跨调用状态。
 --
--- shadow 的 lua hook 从 2026-10-24 起能在 context 文档里拿到 `session_id`
--- （`shadow-hooks` 的 `context_document` 下发；此前只有命令 hook 的
--- `SHADOW_SESSION_ID` 环境变量，lua 侧无环境，故当时不可见）。键因此按
--- **会话 + 计划路径** 取（见 init.lua 的 `view_key`）：同项目里两个并行会话
--- 互不吞掉对方的状态。session_id 缺席时退化为纯计划路径键——那时并行会话
--- 本来就无法区分，退化是诚实的，不是静默降级。
+-- 状态必须**跨进程**活下来：`session_id` 是持久化的（uuid v7 写进会话文件头，
+-- `store.resume(id)` 靠它重放整条链），进程退出后 `--resume` 归来还是同一个 id。
+-- 视图抑制的指纹、连续阻断计数、并行写守卫的基线，都是「下次启动还要记得」的东西。
 --
--- 落点：模块目录（shadow.fs 的新文件只能落主根 = 模块目录），文件名以点
--- 开头，不进计划目录、不污染项目。一个状态文件保存全部键，读-改-写整文件
--- （stdlib 无 append）。
+-- 落点因此必须是**会话私有 + 项目本地**：`.shadow/pwf-state/<session>.json`。
+-- 三个被否掉的落点及其理由（都会重犯同一个错，所以写死在这里）：
+--
+--   - 模块目录（2026-10-28 之前的实现）：插件装到 ~/.shadow/lua 后被多个项目
+--     共写。实测一个 .pwf_state 里挤了 109 个键 / 54 个 session_id / 2 个计划
+--     目录 —— 跨项目、跨会话全糊在一个文件里。
+--   - 项目的 .planning/：那是**每项目**共享，而这里的语义是**每会话**；两个并发
+--     会话在整文件读-改-写上互相覆盖，且会给 CC 侧留一个它不认识的垃圾文件。
+--   - Lua 内存表：进程一死全丢，与上面的持久化需求直接冲突。
+--
+-- 为什么不放 `.shadow/sessions/<id>/`（位置语义上最贴切）：2026-10-28 起
+-- `.shadow/sessions/**` 与 `.shadow/audit/**` 进了沙箱写面的取证面 denylist
+-- （改写它们等于伪造历史与审计），插件状态不能占用被保护的面。
+--
+-- 没有 session_id 时退化为 `.shadow/pwf-state/_no-session.json`：此时同一项目
+-- 的并发会话无法区分，退化是诚实的，且不再跨项目串味。
 
 local state = {}
 
-local STATE_FILE = ".pwf_state"
+local STATE_DIR = ".shadow/pwf-state"
+local NO_SESSION = "_no-session"
+
+-- 会话 id 直接进路径，必须先筛形状：只放行 uuid 会出现的字符，杜绝 `..` 与
+-- 路径分隔符经会话 id 混进路径。
+local function safe_session(session)
+  if type(session) ~= "string" or session == "" then
+    return nil
+  end
+  if not session:match("^[%w%-_]+$") then
+    return nil
+  end
+  return session
+end
+
+-- 当前状态文件路径。目录在首次使用时创建（`shadow.fs.mkdir` 是 2026-10-28 才
+-- 有的面，更老的宿主上它会失败，此时退回模块目录下的同名文件，行为不变）。
+function state.path_for(session)
+  local leaf = safe_session(session) or NO_SESSION
+  local ok = pcall(shadow.fs.mkdir, STATE_DIR)
+  if ok then
+    return STATE_DIR .. "/" .. leaf .. ".json"
+  end
+  return ".pwf_state." .. leaf
+end
 
 -- 解析状态文件为 table；不存在或损坏都退回空表（状态是提示性的，
 -- 绝不能让一个坏文件阻断注入）。
-local function load()
-  local ok, text = pcall(shadow.fs.read_file, STATE_FILE)
+local function load(path)
+  local ok, text = pcall(shadow.fs.read_file, path)
   if not ok or type(text) ~= "string" or text == "" then
     return {}
   end
@@ -29,12 +63,12 @@ local function load()
   return decoded
 end
 
-local function save(tbl)
+local function save(path, tbl)
   local ok, encoded = pcall(shadow.json.encode, tbl)
   if not ok then
     return false
   end
-  local written = pcall(shadow.fs.write_file, STATE_FILE, encoded)
+  local written = pcall(shadow.fs.write_file, path, encoded)
   return written
 end
 
@@ -44,8 +78,8 @@ end
 --   - 计划内容变了 → 指纹变 → 注入一次
 --   - 只是同一内容被再次读到 → 指纹同 → 不注入
 --   - 换了计划（或视图模式） → 指纹变 → 注入一次
-function state.mark_view(key, fingerprint)
-  local data = load()
+function state.mark_view(path, key, fingerprint)
+  local data = load(path)
   local views = data.views
   if type(views) ~= "table" then
     views = {}
@@ -55,14 +89,14 @@ function state.mark_view(key, fingerprint)
     return false
   end
   views[key] = fingerprint
-  save(data)
+  save(path, data)
   return true
 end
 
 -- 并行写守卫：记录某计划路径上次看到的 (勾选数, 完成阶段数)。
 -- 返回 prev_checked, prev_complete（无记录时返回 nil, nil），并写入本次值。
-function state.rotate_progress(key, checked, complete)
-  local data = load()
+function state.rotate_progress(path, key, checked, complete)
+  local data = load(path)
   local progress = data.progress
   if type(progress) ~= "table" then
     progress = {}
@@ -79,14 +113,14 @@ function state.rotate_progress(key, checked, complete)
     end
   end
   progress[key] = { checked = checked, complete = complete }
-  save(data)
+  save(path, data)
   return prev_checked, prev_complete
 end
 
 -- stop 门禁的连续阻断计数（shadow 的 core 帽是每回合 5 次，比 CC 的 20 更紧，
 -- 所以本插件自带一个持久计数 + 停滞检测作为第二道闸）。
-function state.take_stop_counter(key)
-  local data = load()
+function state.take_stop_counter(path, key)
+  local data = load(path)
   local stops = data.stops
   if type(stops) ~= "table" then
     stops = {}
@@ -106,22 +140,17 @@ function state.take_stop_counter(key)
   return blocks, last_ledger
 end
 
-function state.set_stop_counter(key, blocks, progress)
-  local data = load()
+function state.set_stop_counter(path, key, blocks, progress)
+  local data = load(path)
   local stops = data.stops
   if type(stops) ~= "table" then
     stops = {}
     data.stops = stops
   end
   stops[key] = { blocks = blocks, last_progress = progress }
-  save(data)
+  save(path, data)
 end
 
--- 本模块自测用：清空状态。
-function state.clear()
-  save({})
-end
-
-state.STATE_FILE = STATE_FILE
+state.STATE_DIR = STATE_DIR
 
 return state

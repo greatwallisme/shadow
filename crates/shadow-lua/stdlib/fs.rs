@@ -117,6 +117,16 @@ pub(super) fn install(
             let target = resolve_write(&write_roots, &path)?;
             let deadline = Deadline::new(sandbox_timeout);
             deadline.check()?;
+            // The denylist gate. `resolve_write` returns a path under exactly
+            // one of `write_roots`; pick THAT root so the component match is
+            // measured from the same base the write will land in.
+            if let Some(real) = write_roots
+                .iter()
+                .filter(|root| target.starts_with(root))
+                .find_map(|root| std::fs::canonicalize(root).ok())
+            {
+                deny_sensitive(&real, &target)?;
+            }
             std::fs::write(&target, content.as_bytes())
                 .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
             Ok(())
@@ -154,7 +164,185 @@ pub(super) fn install(
             stat_entry(lua, &stat_roots, &path, sandbox_timeout)
         })?,
     )?;
+    install_mkdir(lua, &fs, roots, sandbox_timeout)?;
     Ok(fs)
+}
+
+/// The `mkdir` face (2026-10-28). Before it existed a Lua plugin had NO way to
+/// create a directory: `write_file` cannot make parents and `shadow.process`
+/// (the only face that could run `mkdir`) is Global-tier only, so a project
+/// plugin could not persist anything into the project.
+fn install_mkdir(
+    lua: &Lua,
+    fs: &Table,
+    roots: &Arc<Vec<PathBuf>>,
+    sandbox_timeout: Duration,
+) -> Result<(), SandboxError> {
+    let mkdir_roots = Arc::clone(roots);
+    fs.set(
+        "mkdir",
+        lua.create_function(move |_lua, path: String| {
+            let deadline = Deadline::new(sandbox_timeout);
+            deadline.check()?;
+            mkdir_entry(&mkdir_roots, &path, sandbox_timeout)
+        })?,
+    )?;
+    Ok(())
+}
+
+/// The `shadow.fs.mkdir` body: creates `input` (all missing levels) under an
+/// anchor root, verifying as it goes (REQ-SHADOW-037-FSROOTS).
+///
+/// ANCHOR: when no component of the path exists yet, "the nearest root" is
+/// meaningless — every root exists, so every root qualifies. Creation
+/// therefore anchors on the SESSION PROJECT ROOT (`roots[1]`), falling back to
+/// the primary root when the sequence has only one entry. The principle:
+/// observable writes follow the read-face root order, but an UNOBSERVABLE
+/// creation must declare its anchor — and the project root is the declared
+/// anchor for project artifacts. This is structural, not incidental:
+/// `extra_roots` always begins with the session cwd (`run.rs`), and the
+/// sandbox builds `roots = [module dir] ++ extra_roots`, so `roots[1]` IS the
+/// project root.
+///
+/// The deepest canonically-resolvable ancestor is verified in-bounds
+/// first — a symlinked ancestor cannot hide, because it resolves for real. Every
+/// component below it does not exist yet, so it cannot be a symlink. Each level
+/// is then created with `create_dir` (never `create_dir_all`, which would build
+/// through an unverified chain) and re-canonicalized before the next step, so a
+/// concurrent swap is caught on the very next level. The residual window between
+/// one verify and its `create_dir` is the same TOCTOU class the read face
+/// documents as out of scope for the in-process v1 sandbox; it is bounded here
+/// by the per-level recheck and undone by the rollback below.
+///
+/// On any failure the levels this call created are removed again (an already
+/// existing directory is never removed — only what we made).
+fn mkdir_entry(
+    roots: &[PathBuf],
+    input: &str,
+    sandbox_timeout: Duration,
+) -> Result<(), mlua::Error> {
+    checked_shape(input)?;
+    let relative = Path::new(input);
+    if relative.as_os_str().is_empty() {
+        return Err(mlua::Error::RuntimeError("mkdir: empty path".to_owned()));
+    }
+
+    // Which root owns this creation? A root that ALREADY HOLDS the parent
+    // directory wins (that is "create where it lives", the read-face order);
+    // otherwise the declared anchor is the project root.
+    //
+    // The existence test is load-bearing and must not lean on
+    // `canonical_within`: that predicate returns `true` for the first missing
+    // component (it only claims a verified in-bounds PREFIX), so using it
+    // alone would hand every root the parent and always pick the module
+    // directory — the exact defect this face exists to fix.
+    let anchor_index = {
+        let mut chosen = None;
+        if let Some(parent) = relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            for (index, root) in roots.iter().enumerate() {
+                let Ok(real_root) = std::fs::canonicalize(root) else {
+                    continue;
+                };
+                let parent_on_disk = root.join(parent);
+                let parent_is_dir = std::fs::symlink_metadata(&parent_on_disk)
+                    .is_ok_and(|meta| meta.file_type().is_dir());
+                if parent_is_dir && canonical_within(&real_root, parent) {
+                    chosen = Some(index);
+                    break;
+                }
+            }
+        }
+        chosen.unwrap_or(usize::from(roots.len() > 1))
+    };
+    let root = &roots[anchor_index];
+    let real_root = std::fs::canonicalize(root).map_err(|error| {
+        mlua::Error::RuntimeError(format!("sandbox root is not readable: {error}"))
+    })?;
+
+    // The deepest existing prefix must verify in-bounds; from there the whole
+    // remaining chain is verified to stay inside the root.
+    let target = root.join(relative);
+    let mut probe = target.as_path();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if probe.symlink_metadata().is_ok() {
+            break;
+        }
+        let (Some(parent), Some(name)) = (probe.parent(), probe.file_name()) else {
+            return Err(escape_error(input));
+        };
+        missing.push(name.to_os_string());
+        probe = parent;
+    }
+    let real_prefix = std::fs::canonicalize(probe)
+        .map_err(|error| mlua::Error::RuntimeError(format!("{}: {error}", probe.display())))?;
+    if !real_prefix.starts_with(&real_root) {
+        return Err(escape_error(input));
+    }
+    if missing.is_empty() {
+        // Already there. Idempotent success only when it is a directory.
+        return match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(()),
+            Ok(_) => Err(mlua::Error::RuntimeError(format!(
+                "{}: exists and is not a directory",
+                target.display()
+            ))),
+            Err(error) => Err(mlua::Error::RuntimeError(format!(
+                "{}: {error}",
+                target.display()
+            ))),
+        };
+    }
+
+    // Build from the deepest existing prefix outward, one level at a time.
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut cursor = probe.to_path_buf();
+    for name in missing.iter().rev() {
+        cursor = cursor.join(name);
+        // The denylist gate rides every level: a protected directory must not
+        // be CREATED either, not just written into.
+        if let Err(error) = deny_sensitive(&real_root, &cursor) {
+            rollback_mkdir(&created);
+            return Err(error);
+        }
+        let deadline = Deadline::new(sandbox_timeout);
+        deadline.check()?;
+        if let Err(error) = std::fs::create_dir(&cursor) {
+            rollback_mkdir(&created);
+            return Err(mlua::Error::RuntimeError(format!(
+                "{}: {error}",
+                cursor.display()
+            )));
+        }
+        created.push(cursor.clone());
+        // Re-verify the level we just made: a race that slipped a symlink in
+        // between the check above and this create is caught RIGHT HERE,
+        // before anything is built on top of it.
+        let Ok(real) = std::fs::canonicalize(&cursor) else {
+            rollback_mkdir(&created);
+            return Err(mlua::Error::RuntimeError(format!(
+                "{}: created but cannot be verified",
+                cursor.display()
+            )));
+        };
+        if !real.starts_with(&real_root) || !real.is_dir() {
+            rollback_mkdir(&created);
+            return Err(escape_error(input));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the levels one `mkdir` call created, deepest first. Best-effort by
+/// necessity — the caller is already returning an error — but a level that
+/// cannot be removed is left in place rather than blocking the report.
+fn rollback_mkdir(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
 }
 
 /// The `shadow.fs.stat` body: one metadata probe under the read-root order.
@@ -265,10 +453,23 @@ fn resolve_read(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error> 
     )))
 }
 
-/// Write-face resolution: an existing in-bounds target is rewritten in place
-/// (same order as the read face); a brand-new path lands in the PRIMARY
-/// root — but only when it stays in-bounds there, so a dangling in-root
-/// symlink is still rejected instead of being written through.
+/// Write-face resolution, three ordered branches (REQ-SHADOW-037-FSROOTS):
+///
+/// 1. An existing in-bounds target is rewritten in place (same root order as
+///    the read face).
+/// 2. A target whose PARENT directory already exists and is in-bounds is
+///    created at that parent — the mkdir-era branch: once a plugin has created
+///    `.planning/<slug>/`, its plan files must land THERE, not in the primary
+///    root. This is not a widening of trust: the parent chain is fully
+///    observable, so it carries the same evidence strength as branch 1.
+/// 3. Anything else lands in the PRIMARY root — but only when it stays
+///    in-bounds there, so a dangling in-root symlink is still rejected instead
+///    of being written through.
+///
+/// Branch 2 needs its OWN existence test. `canonical_within` returns `true`
+/// for the first missing component (a verified in-bounds prefix is all it
+/// claims), so relying on it alone would let branch 2 swallow branch 3 and
+/// send every flat new path into a parent that is not there.
 fn resolve_write(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error> {
     checked_shape(input)?;
     for root in roots {
@@ -281,6 +482,21 @@ fn resolve_write(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error>
             return Ok(root.join(input));
         }
     }
+    // Branch 2: the parent exists as a real directory under a root.
+    let input_path = Path::new(input);
+    if let Some(parent) = input_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        for root in roots {
+            let Ok(real_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            let parent_on_disk = root.join(parent);
+            let parent_is_dir = std::fs::symlink_metadata(&parent_on_disk)
+                .is_ok_and(|meta| meta.file_type().is_dir());
+            if parent_is_dir && canonical_within(&real_root, parent) {
+                return Ok(root.join(input));
+            }
+        }
+    }
     let primary = &roots[0];
     let real_root = std::fs::canonicalize(primary)
         .map_err(|e| mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}")))?;
@@ -288,6 +504,109 @@ fn resolve_write(roots: &[PathBuf], input: &str) -> Result<PathBuf, mlua::Error>
         Ok(primary.join(input))
     } else {
         Err(escape_error(input))
+    }
+}
+
+/// Where a path WOULD land, for a target that need not exist yet: the deepest
+/// canonicalizable ancestor resolved for real, with the not-yet-existing
+/// remainder rejoined lexically.
+///
+/// A symlinked ancestor is therefore resolved (`.git` reached through a link
+/// is judged AS `.git`), while a component that does not exist is taken at
+/// face value — nothing can hide beneath a component that has no directory
+/// entry. Without this, the denylist below would be bypassable by
+/// `root/link -> .git`.
+fn canonical_probe(target: &Path) -> PathBuf {
+    let mut cursor = target.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cursor) {
+            let mut out = real;
+            for name in tail.iter().rev() {
+                out.push(name);
+            }
+            return out;
+        }
+        let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) else {
+            // Reached the filesystem root (or a bare relative name) with no
+            // canonicalizable ancestor: fall back to the lexical path. The
+            // caller's shape check already rejected everything that could
+            // escape through it.
+            return target.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        cursor = parent.to_path_buf();
+    }
+}
+
+/// The write-face denylist: paths whose CONTENT is an execution surface, a
+/// credential, or evidence. Returns the TIER NAME (used in the error) or
+/// `None` when the target is ordinary.
+///
+/// Matching is component-level, never a substring — `my.git` is an ordinary
+/// directory name while `.git` is not — and case-insensitive, because NTFS
+/// is: `.GIT/config` must be refused on Windows or the rule is Linux-only.
+/// It runs on the canonical probe, so an in-bounds symlink pointing into a
+/// protected directory cannot launder the path.
+///
+/// Only the WRITE face consults this. Reading `.git/config` is not
+/// privilege escalation, and reading `vault.enc` yields ciphertext.
+fn sensitive_path_reason(real_root: &Path, target: &Path) -> Option<&'static str> {
+    let probe = canonical_probe(target);
+    let relative = probe.strip_prefix(real_root).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    // Tier 1 — execution surface. A file under `.git/hooks/` is executed by
+    // the next git command, and `.git/config` carries `core.hooksPath`,
+    // `core.pager` and `core.sshCommand`, which are execution too.
+    if let Some(git) = parts.iter().position(|part| part == ".git") {
+        let rest = &parts[git + 1..];
+        let hooks = rest.first().is_some_and(|first| first == "hooks");
+        let config = rest.len() == 1 && rest[0] == "config";
+        if hooks || config {
+            return Some("git-execution-surface");
+        }
+    }
+
+    // Tier 2 — credentials. `vault.enc` is the encrypted credential store at
+    // both the project and user tier; `.shadow.local/` holds the trusted
+    // local config layer, whose `shadow.toml` carries provider API keys.
+    if parts.iter().any(|part| part == "vault.enc") {
+        return Some("credential-store");
+    }
+    if parts.iter().any(|part| part == ".shadow.local") {
+        return Some("credential-store");
+    }
+
+    // Tier 3 — evidence. The session JSONL chain and the audit log ARE the
+    // record of what happened; rewriting them forges history and audit.
+    if let Some(shadow) = parts.iter().position(|part| part == ".shadow") {
+        let rest = &parts[shadow + 1..];
+        if rest
+            .first()
+            .is_some_and(|first| first == "sessions" || first == "audit")
+        {
+            return Some("evidence-store");
+        }
+    }
+    None
+}
+
+/// [`sensitive_path_reason`] as the refusal every write-side face returns.
+fn deny_sensitive(real_root: &Path, target: &Path) -> Result<(), mlua::Error> {
+    match sensitive_path_reason(real_root, target) {
+        Some(tier) => Err(mlua::Error::RuntimeError(format!(
+            "{}: refused — this is a protected {tier}; the sandbox write face \
+             never touches it",
+            target.display()
+        ))),
+        None => Ok(()),
     }
 }
 

@@ -41,8 +41,21 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 - **文件根**：`LuaSandbox.roots: Vec<PathBuf>` 有序根序列——主根=模块目录（require 搜索根），
   其后=项目根与 `lua.fs_roots` 追加根（安全键：`SecurityKeyPolicy::LuaFsRoots`，
   project 层剥除记违规；`..` 成分与不存在的路径装配期具名拒绝）。fs 读面依序试根取首个存在者
-  （界外目标统一 not-found，无存在性 oracle；全根不可读时具名报错）；写已有就地写、新文件落主根
-  （主根界内性复查保留 dangling-link 拒绝）；glob 跨根展开同名合并（全根不可读具名报错）
+  （界外目标统一 not-found，无存在性 oracle；全根不可读时具名报错）；写面三分支定落点
+  （已存在就地写 → 父目录存在则写在父目录下 → 其余落主根，主根界内性复查保留 dangling-link
+  拒绝；分支② MUST 单独判父目录真实为目录，`canonical_within` 对缺失成分返 true 会吞掉分支③）；
+  glob 跨根展开同名合并（全根不可读具名报错）
+- **创建面**（2026-10-28）：`shadow.fs.mkdir(path)` 多级创建，**锚点=项目根 `roots[1]`**——路径
+  无可观察成分时「就近选根」无意义（每个根都存在），故不可观察的创建必须声明锚点；某根已持父目录
+  时按读面根序取首个。安全性=先 canonicalize **最深已存在前缀**验界内（其下成分不存在故不可能为
+  链接），再逐级 `create_dir` 且**每级重新 canonicalize 复验**（竞态无确定性黑盒触发，故结构守卫
+  `test_structural_native_faces_carry_deadline` 钉住循环内顺序），失败/被拒**回滚**本次已建级
+  （已存在目录不删）。此前 Lua 插件结构性地无法在项目内建任何新路径：`write_file` 不建父目录，
+  而唯一能跑 `mkdir` 的 `shadow.process` 仅 Global tier
+- **敏感路径判定**（2026-10-28）：写面与 mkdir 共用 `sensitive_path_reason`，三档具名拒绝——
+  执行面 `.git/hooks/**`/`.git/config`、凭据 `vault.enc`/`.shadow.local/**`、取证
+  `.shadow/sessions/**`/`.shadow/audit/**`。**成分级**（`my.git` 不命中）、**大小写不敏感**（NTFS
+  语义，`.GIT` 同样命中）、**canonicalize 之后**判定（界内链接不得洗白）。读面不受约束
 - **require**（`modules.rs`）：`install_require` 宿主实现；点分段 `[A-Za-z0-9_-]` 形状校验
   结构性排除遍历（错误回显过帽+控制字符消毒）；`<root>/a/b.lua` → `<root>/a/b/init.lua`
   （单段名仅目录形态）；per-VM 命名注册表缓存 + Lua 5.4 package.loaded 纪律

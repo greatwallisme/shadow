@@ -23,6 +23,7 @@ local plan = require("lib.plan")
 local frame = require("lib.frame")
 local state = require("lib.state")
 local catchup = require("lib.catchup")
+local templates = require("lib.templates")
 
 -- 注入体的标签前缀：事件行与审计面读它。
 local LABEL = "planning-with-files"
@@ -36,11 +37,11 @@ local PROGRESS_TAIL_LINES = 20
 -- 辅助，不该靠打满宿主帽来工作。
 local STOP_BLOCK_CAP = 3
 
--- 状态键：会话 + 计划路径。session_id 缺席时（宿主无会话 id）退化为纯计划
--- 路径键——那时并行会话本来就无法区分，退化是诚实的，不是静默降级。
-local function view_key(session, plan_path, suffix)
-  local prefix = type(session) == "string" and session ~= "" and session or "no-session"
-  return table.concat({ prefix, "\0", plan_path, "\0", suffix }, "")
+-- 状态键：计划路径 + 用途后缀。**不含会话**——状态文件本身已经是按会话分片的
+-- （见 lib/state.lua 的 path_for），再把会话写进键就是双重冗余，且让
+-- 「换会话后状态还在」这类误读更容易发生。
+local function view_key(plan_path, suffix)
+  return table.concat({ plan_path, "\0", suffix }, "")
 end
 
 -- 解析 context 文档（hook 与 command 共用的入口面）。
@@ -69,7 +70,45 @@ local function load_plan(cwd)
   return dir, scope, how, view, text
 end
 
--- 组装一次完整注入体：计划视图 + progress 尾 + gated 模式下的门禁提示。
+-- 计划清单块：同一个项目里还有哪些计划、各自完成到哪。
+--
+-- 2026-10-28 缺口：注入头只报**当前**计划（`ACTIVE PLAN dir=…`），模型看不到
+-- 另外 5 个，于是「复用还是新建」只能猜。清单把事实摆出来。
+--
+-- 只列 slug + 阶段计数，不列正文、不列 mtime（mtime 每回合都变会让指纹失效）。
+local function inventory_block(active_dir)
+  local rows, omitted = resolve.inventory()
+  if #rows <= 1 then
+    -- 只有一个计划时清单没有信息量，省掉这些字节。
+    return nil
+  end
+  local lines = { string.format("plans under .planning/ (%d):", #rows + omitted) }
+  for _, row in ipairs(rows) do
+    local suffix
+    if type(row.total) == "number" and row.total > 0 then
+      suffix = string.format("%d/%d done", row.complete, row.total)
+      if row.in_progress > 0 then
+        suffix = suffix .. string.format(", %d in_progress", row.in_progress)
+      end
+      if row.pending > 0 then
+        suffix = suffix .. string.format(", %d pending", row.pending)
+      end
+    else
+      suffix = "no phase markers"
+    end
+    local marker = (".planning/" .. row.slug) == active_dir and "  <- active" or ""
+    lines[#lines + 1] = string.format("  - %s: %s%s", row.slug, suffix, marker)
+  end
+  if omitted > 0 then
+    lines[#lines + 1] = string.format("  (+%d older plans not listed)", omitted)
+  end
+  lines[#lines + 1] = "Decide from the GOALs above, not from completion counts: "
+    .. "a request that continues an existing plan's goal appends a phase "
+    .. "(plan_update); a different goal gets a new plan directory."
+  return table.concat(lines, "\n")
+end
+
+-- 组装一次完整注入体：计划视图 + 计划清单 + progress 尾。
 -- 返回 body 与本次的视图指纹输入（mode 决定指纹，模式变了要重新注入）。
 local function compose_injection(dir, scope, how, view, text, head_lines)
   local mode = view.structured and "smart" or "head"
@@ -92,6 +131,10 @@ local function compose_injection(dir, scope, how, view, text, head_lines)
       view.pending
     ),
   }
+  local inventory = inventory_block(dir)
+  if inventory then
+    sections[#sections + 1] = inventory
+  end
 
   -- progress 尾。时间戳已归一，同一进度跨回合字节稳定。
   local progress_text = resolve.read(dir, "progress.md")
@@ -121,8 +164,9 @@ end
 
 -- 并行写守卫：勾选数或完成阶段数下降 = 磁盘上已有的工作消失了。
 -- 只报不拦（advisory），用户可见一行，指向 git diff。
-local function progress_regression_notice(dir, view, key)
+local function progress_regression_notice(dir, view, state_path, key)
   local prev_checked, prev_complete = state.rotate_progress(
+    state_path,
     key,
     view.checked,
     view.complete
@@ -154,6 +198,68 @@ local function progress_regression_notice(dir, view, key)
   )
 end
 
+-- 缺失文件的建库指引。
+--
+-- 2026-10-28 现场缺陷：插件从不告诉模型三份文件怎么建——上游 514 行 SKILL.md
+-- 与 templates/ 整个没移植，模型只能猜，而猜错的后果是静默的（`### Phase` 与
+-- `**Status:**` 是解析契约，写错则阶段计数恒为 0/0）。这里把规程与骨架直接送到
+-- 模型面前，不必翻 Lua 源码。
+--
+-- 只在**文件缺失时**出，且缺什么报什么：这是状态信号，补齐后自然消失，所以
+-- 不会让注入体在稳态下逐回合变化（缓存纪律）。
+local function missing_files_notice(dir)
+  local missing = {}
+  if dir == nil then
+    -- No plan directory at all: every file is missing, and the directory
+    -- itself has to be created first.
+    for _, entry in ipairs(templates.FILES) do
+      missing[#missing + 1] = entry.name
+    end
+  else
+    for _, entry in ipairs(templates.FILES) do
+      if resolve.read(dir, entry.name) == nil then
+        missing[#missing + 1] = entry.name
+      end
+    end
+  end
+  if #missing == 0 then
+    return nil
+  end
+
+  local where = dir or ".planning/<YYYY-MM-DD-slug>"
+  local sections = {
+    string.format(
+      "[%s] SETUP NEEDED: no plan is active and %s %s missing in %s. Create "
+        .. "the directory first, then write %s from the skeletons below.",
+      LABEL,
+      table.concat(missing, ", "),
+      #missing == 1 and "is" or "are",
+      where,
+      #missing == 1 and "it" or "them"
+    ),
+    templates.RULES,
+  }
+  -- 只附缺失文件的骨架：齐全的文件不重复占预算。
+  for _, entry in ipairs(templates.FILES) do
+    for _, name in ipairs(missing) do
+      if entry.name == name then
+        sections[#sections + 1] = frame.wrap(entry.name, entry.body, {})
+      end
+    end
+  end
+  local contract = {}
+  for _, row in ipairs(templates.CONTRACT) do
+    contract[#contract + 1] = string.format(
+      "- %s — %s. Update: %s.",
+      row.name,
+      row.purpose,
+      row.when
+    )
+  end
+  sections[#sections + 1] = "File contract:\n" .. table.concat(contract, "\n")
+  return table.concat(sections, "\n\n")
+end
+
 -- ---------------------------------------------------------------------------
 -- ① 回合起始注入：user_prompt_submit
 -- ---------------------------------------------------------------------------
@@ -161,16 +267,30 @@ end
 -- 返回值会成为回合提交原文之后的一条 system-reminder 附加消息。
 --
 -- 视图抑制生效时返回 nil（不注入），这是缓存纪律：同一份计划在同一视图模式下
--- 只注入一次，直到内容真的变了。抑制按**会话**键（context 文档的 session_id，
--- 2026-10-24 起 lua 可见）：同一项目里两个并行会话互不吞掉对方的注入。
+-- 只注入一次，直到内容真的变了。抑制按**会话**隔离——但隔离由状态文件路径承担
+-- （`state.path_for(session)` 每会话一个文件），键里不再重复携带会话 id。
 shadow.register_hook("user_prompt_submit", function(args)
   local ok, result = pcall(function()
     local payload = decode_context(args.context)
     local cwd = payload and payload.cwd or nil
     local session = payload and payload.session_id or nil
+    local state_path = state.path_for(session)
     local dir, scope, how, view, text = load_plan(cwd)
     if not dir then
-      return nil
+      -- No plan at all. This is the case the OLD implementation answered with
+      -- silence, which is exactly backwards: a project with no planning files
+      -- is the one moment the model must be told how to create them. Suppress
+      -- by fingerprint like every other injection, so the setup block appears
+      -- once per session instead of on every turn.
+      local notice = missing_files_notice(nil)
+      if not notice then
+        return nil
+      end
+      local key = view_key("(no-plan)", "setup")
+      if not state.mark_view(state_path, key, frame.fingerprint(key, "setup", notice)) then
+        return nil
+      end
+      return notice
     end
     local body, fingerprint = compose_injection(
       dir,
@@ -180,16 +300,23 @@ shadow.register_hook("user_prompt_submit", function(args)
       text,
       PROMPT_HEAD_LINES
     )
+    -- A plan exists but its companion files are missing: append the setup
+    -- block. It rides the fingerprint, so the view refreshes once when the
+    -- files appear and then goes quiet.
+    local setup = missing_files_notice(dir)
+    if setup then
+      body = body .. "\n\n" .. setup
+      fingerprint = fingerprint .. "\0" .. frame.fingerprint("setup", dir, setup)
+    end
     -- 并行写守卫：在注入前轮换计数，本回合就能报出上一回合以来的丢失。
-    -- 键含会话：两个会话各自的"上次看到的进度"必须分开记，否则一方看到另一方
-    -- 的计数就会误报倒退。
     local regression = progress_regression_notice(
       dir,
       view,
-      view_key(session, resolve.file(dir, "task_plan.md"), "guard")
+      state_path,
+      view_key(resolve.file(dir, "task_plan.md"), "guard")
     )
-    local key = view_key(session, resolve.file(dir, "task_plan.md"), "prompt")
-    if not state.mark_view(key, fingerprint) then
+    local key = view_key(resolve.file(dir, "task_plan.md"), "prompt")
+    if not state.mark_view(state_path, key, fingerprint) then
       -- 视图没变：不注入正文，但回归告警仍要出（它是独立信号）。
       return regression
     end
@@ -266,7 +393,8 @@ shadow.register_hook("post_tool_use", function(args)
     local regression = progress_regression_notice(
       dir,
       view,
-      view_key(payload.session_id, resolve.file(dir, "task_plan.md"), "guard")
+      state.path_for(payload.session_id),
+      view_key(resolve.file(dir, "task_plan.md"), "guard")
     )
     if regression then
       return { decision = "block", reason = regression }
@@ -310,8 +438,9 @@ shadow.register_hook("stop", function(args)
       return nil
     end
 
-    local key = view_key(session, resolve.file(dir, "task_plan.md"), "stop")
-    local blocks, last_progress = state.take_stop_counter(key)
+    local state_path = state.path_for(session)
+    local key = view_key(resolve.file(dir, "task_plan.md"), "stop")
+    local blocks, last_progress = state.take_stop_counter(state_path, key)
     -- 进展信号用勾选数 + 完成阶段数之和：两者都只会增。
     local progress = view.checked + view.complete
 
@@ -340,7 +469,7 @@ shadow.register_hook("stop", function(args)
       return nil
     end
 
-    state.set_stop_counter(key, blocks + 1, progress)
+    state.set_stop_counter(state_path, key, blocks + 1, progress)
     -- 阻断：reason 成为续跑指令。只带阶段名，绝不带计划正文。
     return {
       decision = "block",
@@ -420,6 +549,184 @@ shadow.register_command("plan", function(args)
   end
   return result
 end)
+
+-- ---------------------------------------------------------------------------
+-- ⑤-a 建库入口：plan_init
+-- ---------------------------------------------------------------------------
+-- 2026-10-28 现场缺陷的另一半：插件以前只会**提醒**"keep task_plan.md in sync"，
+-- 却没有任何面告诉模型这三份文件长什么样。上游靠 514 行 SKILL.md + templates/
+-- 三个骨架，移植时整个漏掉。现在机制自带：
+--
+--   - 目录不存在 → 先 `shadow.fs.mkdir`（这是 2026-10-28 才有的沙箱面；
+--     `write_file` 从不建父目录，所以在此之前插件结构性地无法自举）；
+--   - 已存在的文件一律**不覆盖**（`overwrite` 显式 opt-in），因为覆盖用户正在
+--     写的计划是最伤人的失败模式；
+--   - 写成功的同时把 slug 落进 `.planning/.active_plan`，否则解析面只能按 mtime
+--     猜最新的计划目录。
+shadow.register_tool(
+  "plan_init",
+  "Create the three planning files (task_plan.md, findings.md, progress.md) in "
+    .. "a plan directory, from the canonical skeletons. Creates the directory "
+    .. "first, never overwrites an existing file unless `overwrite` is true, and "
+    .. "points .planning/.active_plan at the new plan. Returns what it wrote.",
+  {
+    type = "object",
+    properties = {
+      slug = {
+        type = "string",
+        description = "Plan directory name under .planning/, e.g. "
+          .. "'2026-10-28-my-task'. Omit to initialize the project root "
+          .. "(legacy layout).",
+      },
+      overwrite = {
+        type = "boolean",
+        description = "Replace files that already exist. Default false: existing "
+          .. "planning files are never touched.",
+      },
+      switch = {
+        type = "boolean",
+        description = "Move .planning/.active_plan to the new plan even when the "
+          .. "current plan still has unfinished phases. Default false: an open "
+          .. "plan keeps the pointer and the call reports what to finish first.",
+      },
+    },
+  },
+  function(args)
+    local ok, result = pcall(function()
+      local slug = type(args) == "table" and args.slug or nil
+      local overwrite = type(args) == "table" and args.overwrite == true
+      local dir
+      if type(slug) == "string" and slug ~= "" then
+        if not resolve.slug_is_valid(slug) then
+          return string.format(
+            "slug '%s' is not usable: it must start with a letter or digit and "
+              .. "contain only letters, digits, '.', '_' or '-'",
+            slug
+          )
+        end
+        dir = ".planning/" .. slug
+        local made, mkdir_error = pcall(shadow.fs.mkdir, dir)
+        if not made then
+          return string.format(
+            "could not create %s: %s. Create it with your own tools "
+              .. "(`mkdir -p %s`) and re-run plan_init.",
+            dir,
+            tostring(mkdir_error),
+            dir
+          )
+        end
+      else
+        dir = "."
+        slug = nil
+      end
+
+      local written = {}
+      local skipped = {}
+      for _, entry in ipairs(templates.FILES) do
+        local target = resolve.file(dir, entry.name)
+        local existing = resolve.read(dir, entry.name)
+        if existing ~= nil and not overwrite then
+          skipped[#skipped + 1] = entry.name
+        else
+          local wrote, write_error = pcall(shadow.fs.write_file, target, entry.body)
+          if not wrote then
+            return string.format(
+              "writing %s failed: %s (written so far: %s)",
+              target,
+              tostring(write_error),
+              #written > 0 and table.concat(written, ", ") or "none"
+            )
+          end
+          written[#written + 1] = entry.name
+        end
+      end
+
+      -- Point the resolver at the new plan — but NEVER silently steal the
+      -- pointer from a plan that is still open.
+      --
+      -- 2026-10-28 defect fixed here: the pointer used to be overwritten
+      -- unconditionally. One wrong `plan_init` and the project's active plan
+      -- vanished from every injection face, silently. Measured on this repo:
+      -- `2026-10-21-debug-runtime-perf-monitoring` still carried one pending
+      -- phase while five sibling plans were finished — exactly the state a
+      -- blind overwrite would have hidden.
+      --
+      -- Three cases, decided by whether the CURRENT plan is finished:
+      --   same slug            → idempotent, leave the pointer alone
+      --   current is finished  → switch, and say so
+      --   current still open   → refuse, name it, require switch=true
+      local pointer_note = ""
+      local refused
+      if slug then
+        local current = nil
+        local active_ok, active_text = pcall(shadow.fs.read_file, ".planning/.active_plan")
+        if active_ok and type(active_text) == "string" then
+          current = active_text:gsub("^%s+", ""):gsub("%s+$", "")
+          if current == "" then
+            current = nil
+          end
+        end
+        local switch = type(args) == "table" and args.switch == true
+        if current == nil or current == slug then
+          local pointed = pcall(shadow.fs.write_file, ".planning/.active_plan", slug)
+          pointer_note = pointed
+              and string.format(" .planning/.active_plan → %s.", slug)
+            or " (.active_plan could not be written; select the plan explicitly.)"
+        else
+          local counts = resolve.plan_counts(".planning/" .. current)
+          local open = counts ~= nil
+            and (counts.pending > 0 or counts.in_progress > 0)
+          if open and not switch then
+            refused = string.format(
+              "refused to take over .planning/.active_plan: plan '%s' is still "
+                .. "open (%d/%d done, %d in_progress, %d pending). Files were "
+                .. "written to %s, but the pointer is unchanged. Either finish "
+                .. "or continue that plan, or pass switch=true to move the "
+                .. "pointer deliberately.",
+              current,
+              counts.complete,
+              counts.total,
+              counts.in_progress,
+              counts.pending,
+              dir
+            )
+          else
+            local pointed = pcall(shadow.fs.write_file, ".planning/.active_plan", slug)
+            pointer_note = pointed
+                and string.format(
+                  " .planning/.active_plan → %s (was %s).",
+                  slug,
+                  current
+                )
+              or " (.active_plan could not be written; select the plan explicitly.)"
+          end
+        end
+      end
+
+      local parts = {}
+      if #written > 0 then
+        parts[#parts + 1] = "wrote " .. table.concat(written, ", ")
+      end
+      if #skipped > 0 then
+        parts[#parts + 1] = "kept existing " .. table.concat(skipped, ", ")
+      end
+      if refused then
+        return refused
+      end
+      return string.format(
+        "%s in %s.%s Next: fill in ## Goal and the phases, then keep "
+          .. "**Status:** current as you work.",
+        table.concat(parts, "; "),
+        dir,
+        pointer_note
+      )
+    end)
+    if not ok then
+      return string.format("plan_init failed: %s", tostring(result))
+    end
+    return result
+  end
+)
 
 -- ---------------------------------------------------------------------------
 -- ⑤ 模型改状态的入口：plan_update

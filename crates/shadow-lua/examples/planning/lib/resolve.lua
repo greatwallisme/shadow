@@ -8,6 +8,13 @@
 
 local resolve = {}
 
+-- 状态字面量的单一来源在 plan.lua（plan.lua 自身零依赖，不会成环）。
+local plan = require("lib.plan")
+
+local STATUS_COMPLETE = plan.STATUS_COMPLETE
+local STATUS_IN_PROGRESS = plan.STATUS_IN_PROGRESS
+local STATUS_PENDING = plan.STATUS_PENDING
+
 -- 计划 slug 的安全标识：拒绝空串、路径分隔符、前导点。与 CC 的
 -- `^[A-Za-z0-9_][A-Za-z0-9._-]*$` 同形——挡住 .active_plan 的垃圾内容。
 local function slug_is_valid(slug)
@@ -99,6 +106,72 @@ local function list_slugs()
   end
   return names
 end
+
+-- 计划清单：每个计划目录的 slug 与阶段计数。
+--
+-- 用途（2026-10-28）：模型在注入头里只能看到**当前**计划，看不到同一个项目里
+-- 还有哪些计划、各自完成到什么程度，于是「这次该复用既有计划还是新建」只能猜。
+-- 这份清单把事实送到它眼前；判断仍由它做——机制不该替模型读 Goal。
+--
+-- **只取内容派生信息（slug + 阶段计数），绝不取 mtime**：清单进入注入体并参与
+-- 指纹，一旦带上时间就每回合都变，provider 前缀缓存会被逐回合切断。
+--
+-- 成本：要读每个计划的 task_plan.md 全文（真实 6 份约 49KB）。计划多到明显拖慢
+-- 每回合注入时只展示最近 MAX_LISTED 份，并在尾部标注被省略的数量。
+local MAX_LISTED = 12
+
+local function plan_counts(dir)
+  local text = read_or_nil(dir .. "/task_plan.md")
+  if not text then
+    return nil
+  end
+  local total, complete, in_progress, pending = 0, 0, 0, 0
+  for line in text:gmatch("[^\n]*") do
+    if line:match("^###%s+Phase") then
+      total = total + 1
+    end
+    -- 一个阶段只认第一次出现的状态行（与 plan.parse 同口径）。
+    if line:find(STATUS_COMPLETE, 1, true) then
+      complete = complete + 1
+    elseif line:find(STATUS_IN_PROGRESS, 1, true) then
+      in_progress = in_progress + 1
+    elseif line:find(STATUS_PENDING, 1, true) then
+      pending = pending + 1
+    end
+  end
+  return {
+    total = total,
+    complete = complete,
+    in_progress = in_progress,
+    pending = pending,
+  }
+end
+
+-- 返回 rows, omitted：
+--   rows    = { {slug=, total=, complete=, in_progress=, pending=}, ... } 最新在前
+--   omitted = 因为超出 MAX_LISTED 而未列出的计划数
+-- 读不到计数的条目仍列出（slug 在、计数为 nil）——「有个计划但它没按格式写」
+-- 本身就是模型需要知道的事实。
+function resolve.inventory()
+  local names = list_slugs()
+  local rows = {}
+  for index, slug in ipairs(names) do
+    if index <= MAX_LISTED then
+      local counts = plan_counts(".planning/" .. slug)
+      rows[#rows + 1] = {
+        slug = slug,
+        total = counts and counts.total or nil,
+        complete = counts and counts.complete or nil,
+        in_progress = counts and counts.in_progress or nil,
+        pending = counts and counts.pending or nil,
+      }
+    end
+  end
+  return rows, math.max(0, #names - MAX_LISTED)
+end
+
+resolve.MAX_LISTED = MAX_LISTED
+resolve.plan_counts = plan_counts
 
 -- 解析本会话应当使用的计划目录。
 --

@@ -240,6 +240,344 @@ fn test_glob_expands_across_roots() {
 }
 
 #[test]
+fn test_fs_write_new_file_lands_in_existing_parent_directory() {
+    // Branch 2 (REQ-SHADOW-037-FSROOTS): once a directory exists under the
+    // project root, a NEW file inside it lands THERE — not in the primary
+    // root. Without this branch a plugin could mkdir `.planning/<slug>/` and
+    // still have its plan files written into the install directory.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::create_dir_all(project_dir.join(".planning").join("probe")).expect("plan dir");
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    sandbox
+        .exec(r##"shadow.fs.write_file(".planning/probe/task_plan.md", "# Plan")"##)
+        .expect("the nested new file writes");
+    assert!(
+        project_dir.join(".planning/probe/task_plan.md").exists(),
+        "the file lands beside its existing parent, under the project root"
+    );
+    assert!(
+        !script_dir.join(".planning").exists(),
+        "nothing is created in the install directory"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_missing_parent_still_fails_without_creating_it() {
+    // An absent parent still fails ENOENT on the PRIMARY-root branch — the
+    // write face never creates parents implicitly (that is `mkdir`'s job).
+    // This pins the legacy behaviour so a future "convenience" `create_dir_all`
+    // inside `write_file` is caught here instead of silently changing where
+    // every plugin's first write lands.
+    //
+    // Note this case cannot separate branch 2 from branch 3: with the parent
+    // absent under every root, both resolve to `<primary>/no-such-parent/…`.
+    // The mutation that drops branch 2's existence test is caught by
+    // `test_fs_write_new_file_lands_in_existing_parent_directory` instead,
+    // where the parent exists under the project root only.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    let error = sandbox
+        .exec(r#"shadow.fs.write_file("no-such-parent/leaf.txt", "v")"#)
+        .expect_err("an absent parent still fails, as it always did");
+    let message = error.to_string();
+    assert!(
+        message.contains(&script_dir.display().to_string()),
+        "the path resolved against the PRIMARY root: {message}"
+    );
+    assert!(
+        !project_dir.join("no-such-parent").exists(),
+        "the project root is not touched"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_mkdir_creates_multiple_levels_under_the_project_root() {
+    // REQ-SHADOW-037-FSROOTS: the ANCHOR rule. When no component of the path
+    // exists yet, "the nearest root" is meaningless — every root exists — so
+    // creation anchors on the SESSION PROJECT ROOT (roots[1]) instead of the
+    // module directory. Without this a plugin asking to create
+    // `.planning/<slug>/` would create it inside its own install directory,
+    // which is the very defect this face exists to fix.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    sandbox
+        .exec(r#"shadow.fs.mkdir(".planning/2026-10-28-probe")"#)
+        .expect("the nested directory chain is created");
+    assert!(
+        project_dir.join(".planning/2026-10-28-probe").is_dir(),
+        "both levels land under the project root"
+    );
+    assert!(
+        !script_dir.join(".planning").exists(),
+        "the install directory is untouched"
+    );
+    // And a new file inside it now resolves there (branch 2 of resolve_write).
+    sandbox
+        .exec(r##"shadow.fs.write_file(".planning/2026-10-28-probe/task_plan.md", "# P")"##)
+        .expect("the plan file writes beside its parent");
+    assert!(
+        project_dir
+            .join(".planning/2026-10-28-probe/task_plan.md")
+            .is_file(),
+        "the plan file lands in the project, not the install directory"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_mkdir_is_idempotent_and_rejects_a_file_target() {
+    // An existing directory is a success (plugins call this defensively);
+    // an existing FILE at the path is a named error, not a silent no-op.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::create_dir_all(project_dir.join("exists")).expect("dir");
+    std::fs::write(project_dir.join("a-file"), "x").expect("file");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    sandbox
+        .exec(r#"shadow.fs.mkdir("exists")"#)
+        .expect("an existing directory is idempotent success");
+    let error = sandbox
+        .exec(r#"shadow.fs.mkdir("a-file")"#)
+        .expect_err("a file is not a directory");
+    assert!(
+        error.to_string().contains("not a directory"),
+        "the refusal is named: {error}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_mkdir_rejects_escape_shapes() {
+    // The shape check is NOT relaxed for creation: absolute paths and parent
+    // traversal are refused exactly as on the read/write faces.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir.clone(), vec![project_dir.clone()]);
+    for code in [
+        r#"shadow.fs.mkdir("../escape")"#,
+        r#"shadow.fs.mkdir("/tmp/shadow-absolute-escape")"#,
+    ] {
+        let error = sandbox.exec(code).expect_err("the escape shape is refused");
+        assert!(
+            error.to_string().contains("escapes the sandbox root"),
+            "`{code}` is refused by shape: {error}"
+        );
+    }
+    assert!(
+        !script_dir.join("..").join("escape").exists(),
+        "nothing was created outside"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_mkdir_denies_protected_directories() {
+    // The denylist rides CREATION too: a protected directory must not be
+    // created by the sandbox, not merely be unwritable afterwards.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    for (path, tier) in [
+        (".git/hooks", "git-execution-surface"),
+        (".shadow/sessions", "evidence-store"),
+    ] {
+        let error = sandbox
+            .exec(&format!(r#"shadow.fs.mkdir("{path}")"#))
+            .expect_err("the protected directory is not created");
+        assert!(
+            error.to_string().contains(tier),
+            "`{path}` is refused as {tier}: {error}"
+        );
+    }
+    assert!(
+        !project_dir.join(".git").join("hooks").exists(),
+        "the git hooks directory was not created"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_fs_mkdir_refuses_through_a_symlinked_ancestor_out_of_bounds() {
+    // The deepest existing ancestor is canonicalized for real, so a link that
+    // leaves the roots cannot carry a creation out with it.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let outside = std::env::temp_dir().join(format!(
+        "shadow-mkdir-outside-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::os::unix::fs::symlink(&outside, project_dir.join("leak")).expect("link");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    let error = sandbox
+        .exec(r#"shadow.fs.mkdir("leak/deeper/still")"#)
+        .expect_err("creation through an out-of-bounds link is refused");
+    assert!(
+        error.to_string().contains("escapes the sandbox root"),
+        "the link is caught by the prefix canonicalization: {error}"
+    );
+    assert!(
+        !outside.join("deeper").exists(),
+        "nothing was created outside the roots"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_mkdir_rolls_back_levels_created_before_a_refusal() {
+    // The denylist rides EVERY level, not just the target, and a refusal in
+    // the middle of a chain must not leave the levels already created behind.
+    // `.planning/probe/.git/hooks` creates two ordinary levels and then hits
+    // the protected `.git`, so the rollback path is exercised for real.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let (project_clone, sandbox_dir) = (project_dir.clone(), script_dir);
+    let sandbox = sandbox_with_roots(sandbox_dir, vec![project_clone]);
+    let error = sandbox
+        .exec(r#"shadow.fs.mkdir(".planning/probe/.git/hooks")"#)
+        .expect_err("the protected component is refused mid-chain");
+    assert!(
+        error.to_string().contains("git-execution-surface"),
+        "the refusal names the tier: {error}"
+    );
+    assert!(
+        !project_dir.join(".planning").exists(),
+        "the levels created before the refusal were rolled back"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_denies_git_execution_surface() {
+    // Tier 1 of the write denylist: a file under `.git/hooks/` is executed by
+    // the next git command, and `.git/config` carries `core.hooksPath` /
+    // `core.pager` / `core.sshCommand` — also execution. Before this gate the
+    // sandbox write face had NO denylist at all, so both were writable.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::create_dir_all(project_dir.join(".git").join("hooks")).expect("git dirs");
+    std::fs::write(project_dir.join(".git").join("config"), "[core]\n").expect("git config");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    for (path, label) in [
+        (".git/config", "git config (core.hooksPath et al.)"),
+        (
+            ".git/hooks/pre-commit",
+            "git hook (runs on the next git command)",
+        ),
+    ] {
+        let error = sandbox
+            .exec(&format!(r#"shadow.fs.write_file("{path}", "x")"#))
+            .expect_err("the git execution surface is refused");
+        assert!(
+            error.to_string().contains("git-execution-surface"),
+            "{label} is named in the refusal: {error}"
+        );
+    }
+    // The hook file must not have been created by the refused call.
+    assert!(
+        !project_dir.join(".git/hooks/pre-commit").exists(),
+        "the refused write created nothing"
+    );
+    // A sibling that merely LOOKS like the protected name stays writable
+    // (component-level matching, not substring).
+    std::fs::create_dir_all(project_dir.join("my.git")).expect("lookalike dir");
+    std::fs::write(project_dir.join("my.git").join("config"), "x").expect("lookalike file");
+    sandbox
+        .exec(r#"shadow.fs.write_file("my.git/config", "y")"#)
+        .expect("`my.git` is an ordinary directory name and stays writable");
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_denies_credential_and_evidence_stores() {
+    // Tier 2 (credentials) and tier 3 (evidence). `vault.enc` is the encrypted
+    // credential store; `.shadow.local/` is the trusted layer whose
+    // `shadow.toml` carries provider API keys; `.shadow/sessions/` and
+    // `.shadow/audit/` ARE the record of what happened, so rewriting them
+    // forges history and audit.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    for (path, tier) in [
+        (".shadow/vault.enc", "credential-store"),
+        (".shadow.local/shadow.toml", "credential-store"),
+        (".shadow/sessions/abc.jsonl", "evidence-store"),
+        (".shadow/audit/abc.jsonl", "evidence-store"),
+    ] {
+        let error = sandbox
+            .exec(&format!(r#"shadow.fs.write_file("{path}", "x")"#))
+            .expect_err("the protected store is refused");
+        assert!(
+            error.to_string().contains(tier),
+            "`{path}` is refused as {tier}: {error}"
+        );
+    }
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+fn test_fs_write_denylist_is_case_insensitive() {
+    // NTFS is case-insensitive, so `.GIT` reaches the same file as `.git`.
+    // Without the fold this rule would be Linux-only while looking correct.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::create_dir_all(project_dir.join(".GIT").join("hooks")).expect("git dirs");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    let error = sandbox
+        .exec(r#"shadow.fs.write_file(".GIT/hooks/pre-commit", "x")"#)
+        .expect_err("the case variant is refused");
+    assert!(
+        error.to_string().contains("git-execution-surface"),
+        "the fold catches `.GIT`: {error}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_fs_write_denylist_cannot_be_laundered_through_a_symlink() {
+    // The denylist runs on the CANONICAL probe, so an in-bounds link pointing
+    // into `.git` is judged as `.git` — otherwise `ln -s .git g` would launder
+    // the whole list.
+    let (script_dir, script_guard) = temp_root();
+    let (project_dir, project_guard) = temp_root();
+    std::fs::create_dir_all(project_dir.join(".git")).expect("git dir");
+    std::fs::write(project_dir.join(".git").join("config"), "[core]\n").expect("git config");
+    std::os::unix::fs::symlink(project_dir.join(".git"), project_dir.join("g")).expect("link");
+    let sandbox = sandbox_with_roots(script_dir, vec![project_dir.clone()]);
+    let error = sandbox
+        .exec(r#"shadow.fs.write_file("g/config", "x")"#)
+        .expect_err("the symlink does not launder the path");
+    assert!(
+        error.to_string().contains("git-execution-surface"),
+        "the link resolves to `.git` and is refused: {error}"
+    );
+    drop(script_guard);
+    drop(project_guard);
+}
+
+#[test]
 fn test_fs_escape_shapes_still_rejected_multiroot() {
     // REQ-SHADOW-037-FSROOTS: the shape rejections hold against the whole
     // root sequence, not just the first root.
@@ -1086,6 +1424,34 @@ fn test_structural_native_faces_carry_deadline() {
     assert!(
         decode_check < decode_end,
         "the deadline check lives inside the decompress loop"
+    );
+    // mkdir's per-level re-verification (REQ-SHADOW-037-FSROOTS). The race it
+    // closes is a concurrent symlink swapped in between the in-bounds check
+    // and `create_dir` — no deterministic black-box trigger exists, so the
+    // shape is pinned structurally instead: the canonicalize + in-bounds
+    // assertion must sit INSIDE the level loop, after the create and before
+    // the next iteration. Collapsing it (or hoisting it out of the loop) is
+    // exactly the mutation that leaves creation unverified.
+    let mkdir_start = fs_source
+        .find("fn mkdir_entry(")
+        .expect("the mkdir body is present");
+    let mkdir_body = &fs_source[mkdir_start..];
+    let create_at = mkdir_body
+        .find("std::fs::create_dir(&cursor)")
+        .expect("the per-level create");
+    let reverify_at = mkdir_body[create_at..]
+        .find("std::fs::canonicalize(&cursor)")
+        .expect("each created level is re-canonicalized");
+    let rollback_at = mkdir_body[create_at..]
+        .find("fn rollback_mkdir")
+        .expect("the loop ends before the rollback helper");
+    assert!(
+        reverify_at < rollback_at,
+        "the re-verification lives inside the level loop, not after it"
+    );
+    assert!(
+        mkdir_body[create_at..reverify_at + create_at].contains("created.push("),
+        "the level is recorded for rollback BEFORE it is re-verified"
     );
 }
 

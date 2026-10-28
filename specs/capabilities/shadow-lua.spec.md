@@ -664,6 +664,109 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 脚本 `shadow.fs.write_file` 全新相对路径
   Then 文件落在脚本目录（主根）而非项目根
 
+场景: 新文件写在已存在的父目录下（2026-10-28）
+  测试:
+    过滤: test_fs_write_new_file_lands_in_existing_parent_directory
+    层级: 单元
+  Given 项目根下存在 `.planning/probe/` 目录
+  当 脚本 `shadow.fs.write_file(".planning/probe/task_plan.md", 内容)`
+  Then 文件写在项目根下的该父目录内，脚本目录不产生 `.planning/`
+
+场景: 父目录不存在时不隐式创建（2026-10-28）
+  测试:
+    过滤: test_fs_write_missing_parent_still_fails_without_creating_it
+    层级: 单元
+  当 脚本 `shadow.fs.write_file("no-such-parent/leaf.txt", 内容)`
+  Then 写面不创建父目录，路径仍按主根解析并失败（创建父目录是 mkdir 的职责）
+
+场景: mkdir 多级创建锚定项目根（2026-10-28）
+  标签: critical
+  测试:
+    过滤: test_fs_mkdir_creates_multiple_levels_under_the_project_root
+    层级: 单元
+  Given 根序列=[脚本目录, 项目根] 且路径任何成分都不存在
+  当 脚本 `shadow.fs.mkdir(".planning/2026-10-28-probe")`
+  Then 两级目录均建在项目根下，脚本目录不被触碰
+
+场景: mkdir 幂等且拒绝非目录目标（2026-10-28）
+  测试:
+    过滤: test_fs_mkdir_is_idempotent_and_rejects_a_file_target
+    层级: 单元
+  Given 项目根下已存在目录 exists 与文件 a-file
+  当 脚本分别 `shadow.fs.mkdir("exists")` 与 `shadow.fs.mkdir("a-file")`
+  Then 前者成功且后者具名报错「not a directory」
+
+场景: mkdir 逃逸形状仍拒（2026-10-28）
+  测试:
+    过滤: test_fs_mkdir_rejects_escape_shapes
+    层级: 单元
+  当 脚本 `shadow.fs.mkdir("../escape")` 或 `shadow.fs.mkdir("/tmp/...")`
+  Then 具名拒绝（形状校验未因创建面放宽）
+
+场景: mkdir 不创建受保护目录（2026-10-28）
+  测试:
+    过滤: test_fs_mkdir_denies_protected_directories
+    层级: 单元
+  当 脚本 `shadow.fs.mkdir(".git/hooks")` 或 `shadow.fs.mkdir(".shadow/sessions")`
+  Then 分别以 git-execution-surface / evidence-store 具名拒绝，目录未被创建
+
+场景: mkdir 经界外符号链接的祖先被拒（2026-10-28）
+  测试:
+    过滤: test_fs_mkdir_refuses_through_a_symlinked_ancestor_out_of_bounds
+    层级: 单元
+  Given 项目根内 link 指向两根之外的目录
+  当 脚本 `shadow.fs.mkdir("leak/deeper/still")`
+  Then 具名拒绝且界外未创建任何目录
+
+场景: mkdir 中途被拒时回滚已建级（2026-10-28）
+  测试:
+    过滤: test_fs_mkdir_rolls_back_levels_created_before_a_refusal
+    层级: 单元
+  当 脚本 `shadow.fs.mkdir(".planning/probe/.git/hooks")`
+  Then 受保护成分被拒，且先前已建的 `.planning` 级被回滚移除
+
+场景: mkdir 逐级复验形状守卫（2026-10-28）
+  测试:
+    过滤: test_structural_native_faces_carry_deadline
+    层级: 结构
+  Given `stdlib/fs.rs` 源码
+  当 检查 `mkdir_entry` 的层级循环
+  Then 每级 create 之后 MUST 有 canonicalize 复验，且该复验在循环内（竞态无确定性黑盒触发，故钉结构）
+
+场景: 写面拒绝 git 执行面（2026-10-28）
+  标签: critical
+  测试:
+    过滤: test_fs_write_denies_git_execution_surface
+    层级: 单元
+  Given 项目根下存在 `.git/config` 与 `.git/hooks/`
+  当 脚本 `shadow.fs.write_file` 写入 `.git/config` 或 `.git/hooks/pre-commit`
+  Then 以 git-execution-surface 具名拒绝，且 `my.git/config` 一类同名子串仍可写
+
+场景: 写面拒绝凭据与取证存储（2026-10-28）
+  标签: critical
+  测试:
+    过滤: test_fs_write_denies_credential_and_evidence_stores
+    层级: 单元
+  当 脚本 `shadow.fs.write_file` 写入 `.shadow/vault.enc`、`.shadow.local/shadow.toml`、
+     `.shadow/sessions/<id>.jsonl` 或 `.shadow/audit/<id>.jsonl`
+  Then 分别以 credential-store / evidence-store 具名拒绝
+
+场景: 敏感路径判定大小写不敏感（2026-10-28）
+  测试:
+    过滤: test_fs_write_denylist_is_case_insensitive
+    层级: 单元
+  Given 项目根下存在 `.GIT/hooks/`
+  当 脚本 `shadow.fs.write_file(".GIT/hooks/pre-commit", 内容)`
+  Then 以 git-execution-surface 具名拒绝（NTFS 大小写不敏感语义）
+
+场景: 敏感路径判定不可经符号链接洗白（2026-10-28）
+  测试:
+    过滤: test_fs_write_denylist_cannot_be_laundered_through_a_symlink
+    层级: 单元
+  Given 项目根内 `g` 链接指向同根的 `.git` 目录
+  当 脚本 `shadow.fs.write_file("g/config", 内容)`
+  Then 以 git-execution-surface 具名拒绝（判定在 canonicalize 之后）
+
 场景: symlink 逐根走查
   测试:
     过滤: test_fs_symlink_escape_rejected_across_roots
@@ -940,13 +1043,105 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 解析执行
   Then 选中字典序最大的那个（日期序等价 mtime 序）（输出：selected_by 与目录名）
 
-场景: 无计划时零注入
+场景: 无计划时下发建库规程而非静默
   测试:
-    过滤: test_planning_no_plan_injects_nothing
+    过滤: test_planning_no_plan_injects_setup_not_a_fabricated_view
     层级: 集成
-  假设 项目无计划文件
+  假设 项目无任何计划文件
   当 `user_prompt_submit` 触发
-  Then 输出为空，绝不伪造计划视图（输出：注入正文）
+  Then 输出 SETUP NEEDED 块（含建库规程、`### Phase` 与 `**Status:**` 解析契约、三份骨架），
+    且绝不伪造 ACTIVE PLAN 视图；同一会话第二次触发不再重复（指纹抑制）
+
+场景: 缺失的伴随文件逐个上报
+  测试:
+    过滤: test_planning_missing_companion_files_are_reported_but_absent_ones_only
+    层级: 集成
+  假设 存在 `task_plan.md` 与 `progress.md`、缺 `findings.md`
+  当 `user_prompt_submit` 触发
+  Then 正常注入计划视图外加上 SETUP 块，且只附缺失文件的骨架（已存在的文件不重复给骨架）
+
+场景: plan_init 建出可解析且不覆盖的文件
+  测试:
+    过滤: test_planning_plan_init_creates_parseable_files_without_overwriting
+    层级: 集成
+  假设 项目无计划目录
+  当 调用 `plan_init` 工具（slug 合法）
+  Then 目录与三份文件被创建、`.active_plan` 指向该 slug、生成的 task_plan.md 解析出
+    5 阶段（1 in_progress / 4 pending）；再次调用保留已有文件不动
+
+场景: plan_init 拒绝不可用 slug
+  测试:
+    过滤: test_planning_plan_init_rejects_an_unusable_slug
+    层级: 集成
+  当 以 `../escape`、`a/b`、`.hidden` 调用 `plan_init`
+  Then 逐个具名「not usable」拒绝（slug 不得携带路径穿越与分隔符）
+
+场景: 注入列出其它计划以便判断复用还是新建
+  标签: critical
+  测试:
+    过滤: test_planning_injection_lists_other_plans_so_reuse_vs_new_is_decidable
+    层级: 集成
+  假设 项目内有两个计划目录，`.active_plan` 指向其一
+  当 `user_prompt_submit` 触发
+  Then 注入体含 `plans under .planning/ (2)` 清单，逐条给出 slug 与阶段计数，
+    active 那行标 `<- active`，并声明判据是 Goal 而非完成数
+
+场景: 清单字节跨回合稳定（不读 mtime）
+  测试:
+    过滤: test_planning_inventory_is_byte_stable_across_turns
+    层级: 集成
+  假设 计划内容不变、仅文件 mtime 变化
+  当 `user_prompt_submit` 再次触发
+  Then 不重新注入（指纹只由内容派生；带时间的清单会逐回合切断前缀缓存）
+
+场景: 单计划时省略清单
+  测试:
+    过滤: test_planning_inventory_is_omitted_for_a_single_plan
+    层级: 集成
+  假设 项目内只有一个计划目录
+  当 `user_prompt_submit` 触发
+  Then 注入正常计划视图但不含清单块（单计划无信息量，不花这些字节）
+
+场景: plan_init 不抢占未完成计划的指针（critical）
+  标签: critical
+  测试:
+    过滤: test_planning_plan_init_refuses_to_steal_the_pointer_from_an_open_plan
+    层级: 集成
+  假设 `.active_plan` 指向一个仍有 pending 阶段的计划
+  当 以新 slug 调用 `plan_init`（未传 `switch`）
+  Then 具名拒绝并说明当前计划与剩余项，文件照建但指针不动；传 `switch=true` 才移动并报告旧属主
+
+场景: plan_init 在已完成计划上正常切换
+  测试:
+    过滤: test_planning_plan_init_switches_from_a_finished_plan_without_friction
+    层级: 集成
+  假设 `.active_plan` 指向的计划所有阶段均已 complete
+  当 以新 slug 调用 `plan_init`
+  Then 不拒绝，指针切到新计划（已完成的计划不是锁）
+
+场景: plan_init 对当前 slug 幂等
+  测试:
+    过滤: test_planning_plan_init_is_idempotent_on_the_active_slug
+    层级: 集成
+  假设 `.active_plan` 已指向该 slug
+  当 以同一 slug 调用 `plan_init`
+  Then 保留已有文件、不报切换、指针不变
+
+场景: 状态按会话落在项目内且不写安装目录
+  测试:
+    过滤: test_planning_state_never_lands_in_the_install_directory_or_a_shared_file
+    层级: 集成
+  假设 同一项目内两个会话各自触发注入
+  当 解析插件状态文件
+  Then 每个会话一份 `.shadow/pwf-state/<session>.json`，模块安装目录内无任何状态文件
+
+场景: 状态跨进程存活
+  测试:
+    过滤: test_planning_state_survives_a_process_restart
+    层级: 集成
+  假设 同一项目与 session_id，插件被重新装载（等价于进程重启）
+  当 `user_prompt_submit` 再次触发
+  Then 视图抑制仍生效（状态未随进程消失而丢失）
 
 场景: 项目根旧式布局仍可读
   测试:
