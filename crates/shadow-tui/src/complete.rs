@@ -73,20 +73,73 @@ impl CompletionState {
     }
 }
 
-/// The query after an `@` trigger (contract 142): the token must start at
-/// the line head or follow whitespace, so `email@x` never triggers while
-/// `see @rea` does. Returns the raw partial after `@` (may be empty).
-/// Whitespace scanning walks CHAR boundaries — a byte-offset +1 inside a
-/// multi-byte space (full-width U+3000, NBSP) would panic the slice.
+/// One live `@` mention in the buffer: the token's byte range and the query
+/// the menu should rank against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionToken {
+    /// Byte offset where the mention's token starts — always the `@` itself.
+    pub start: usize,
+    /// Byte offset just past the token's last character — the replace end.
+    pub end: usize,
+    /// The effective query: the drill prefix accumulated between the token's
+    /// leading `@` and its last `@`, followed by the typed partial.
+    pub query: String,
+}
+
+/// The live `@` mention under `caret` (contract 142), or `None` when the
+/// caret's token carries none.
+///
+/// Three properties:
+///
+/// * The token is found by CARET, not by "the last whitespace of the whole
+///   buffer", so a mention typed mid-sentence completes. A caret parked past
+///   the token's end sits in the NEXT token, which carries no `@` — the
+///   mention is closed rather than resurrected.
+/// * The token must START with `@`, so `email@x` / `src/@na` stay literal
+///   text (the pre-revision boundary rule, unchanged).
+/// * A mention that already carries an applied path keeps the menu alive:
+///   `@crates/x/@comp` ranks `comp` under the `crates/x/` prefix instead of
+///   reading as one dead query. A directory apply deliberately inserts no
+///   separator (`@src/` — that IS the drill-down), so this is the shape the
+///   operator reaches by applying a directory and typing the next segment.
+///
+/// Scanning walks CHAR boundaries — a byte offset +1 inside a multi-byte
+/// space (full-width U+3000, NBSP) would panic the slice.
 #[must_use]
-pub fn at_query(text: &str) -> Option<String> {
-    let start = match text.char_indices().rev().find(|(_, ch)| ch.is_whitespace()) {
+pub fn at_mention_at(text: &str, caret: usize) -> Option<MentionToken> {
+    let caret = caret.min(text.len());
+    let start = match text[..caret]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+    {
         Some((byte_index, ch)) => byte_index + ch.len_utf8(),
         None => 0,
     };
-    let token = &text[start..];
-    let rest = token.strip_prefix('@')?;
-    Some(rest.to_owned())
+    let end = text[caret..]
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(text.len(), |(offset, _)| caret + offset);
+    let token = &text[start..end];
+    token.strip_prefix('@')?;
+    // Everything before the LAST `@` is the drill prefix; the last `@` opens
+    // the live partial. A single `@` (the ordinary shape) makes it empty.
+    let mut partial_at = 0;
+    for (offset, ch) in token.char_indices() {
+        if ch == '@' {
+            partial_at = offset;
+        }
+    }
+    let prefix = if partial_at > 0 {
+        &token[1..partial_at]
+    } else {
+        ""
+    };
+    Some(MentionToken {
+        start,
+        end,
+        query: format!("{prefix}{}", &token[partial_at + 1..]),
+    })
 }
 
 /// The query after a `/` trigger (contract 142): the whole buffer is one
@@ -189,11 +242,41 @@ mod tests {
     fn test_at_query_trigger_boundaries() {
         // The trigger fires only for an @ token at line head or after
         // whitespace (contract 142): mid-word @ stays literal text.
-        assert_eq!(at_query("@Re").as_deref(), Some("Re"));
-        assert_eq!(at_query("see @rea").as_deref(), Some("rea"));
-        assert_eq!(at_query("src/@na").as_deref(), None);
-        assert_eq!(at_query("plain"), None);
-        assert_eq!(at_query("@").as_deref(), Some(""));
+        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.query);
+        assert_eq!(q("@Re").as_deref(), Some("Re"));
+        assert_eq!(q("see @rea").as_deref(), Some("rea"));
+        assert_eq!(q("src/@na"), None);
+        assert_eq!(q("email@x"), None, "a mid-word @ never triggers");
+        assert_eq!(q("plain"), None);
+        assert_eq!(q("@").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_at_mention_located_by_caret_not_by_buffer_tail() {
+        // Contract 142 revision 2026-10-29: the mention is the token under
+        // the CARET. The pre-revision form read the buffer's last token, so a
+        // mention typed mid-sentence could never open the menu and one typed
+        // at the head was invisible to a caret parked elsewhere.
+        let text = "see @RE and keep this";
+        let at_re = at_mention_at(text, "see @RE".len()).expect("caret inside the mention");
+        assert_eq!(at_re.query, "RE");
+        assert_eq!((at_re.start, at_re.end), (4, 7));
+        assert!(
+            at_mention_at(text, text.len()).is_none(),
+            "a caret on the token to the right belongs to a token with no @"
+        );
+    }
+
+    #[test]
+    fn test_second_at_carries_the_applied_prefix_as_drill() {
+        // A directory apply inserts `@src/` with no separator (that IS the
+        // drill-down), so a following `@` lands in the same token. The
+        // leading `@` still gates the trigger, and the text between the two
+        // `@`s becomes the drill prefix of the query.
+        let text = "@crates/shadow-cli/src/@comp";
+        let mention = at_mention_at(text, text.len()).expect("the token still starts with @");
+        assert_eq!(mention.query, "crates/shadow-cli/src/comp");
+        assert_eq!((mention.start, mention.end), (0, text.len()));
     }
 
     #[test]
@@ -202,12 +285,23 @@ mod tests {
         // @ token must slice on a CHAR boundary — byte+1 would panic
         // (contract 142 review fix; this is the IME path).
         assert_eq!(
-            at_query("\u{4f60}\u{597d}\u{3000}@rea").as_deref(),
+            at_mention_at(
+                "\u{4f60}\u{597d}\u{3000}@rea",
+                "\u{4f60}\u{597d}\u{3000}@rea".len()
+            )
+            .map(|m| m.query)
+            .as_deref(),
             Some("rea"),
             "full-width space then @token"
         );
-        assert_eq!(at_query("a\u{00a0}@x").as_deref(), Some("x"), "NBSP");
-        assert_eq!(at_query("\u{3000}").as_deref(), None);
+        assert_eq!(
+            at_mention_at("a\u{00a0}@x", "a\u{00a0}@x".len())
+                .map(|m| m.query)
+                .as_deref(),
+            Some("x"),
+            "NBSP"
+        );
+        assert_eq!(at_mention_at("\u{3000}", "\u{3000}".len()), None);
     }
 
     #[test]

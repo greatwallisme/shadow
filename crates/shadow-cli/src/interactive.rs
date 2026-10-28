@@ -2195,7 +2195,7 @@ async fn event_loop(
         refresh_stats(agent, model, &branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
-            menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
+            menu = crate::completion::refresh(prompt.text(), prompt.cursor(), &sources, &cwd);
         }
         sync_frame(model, &prompt, &mut history_nav, router, menu.as_ref());
         terminal.draw(|frame| renderer.draw(frame, model))?;

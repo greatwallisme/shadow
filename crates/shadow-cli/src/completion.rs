@@ -13,7 +13,8 @@ use std::sync::Arc;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use shadow_skills::Skill;
 use shadow_tui::complete::{
-    CompletionItem, CompletionState, at_query, fuzzy_score, rank_files, slash_query,
+    CompletionItem, CompletionState, MentionToken, at_mention_at, fuzzy_score, rank_files,
+    slash_query,
 };
 
 /// How an applied menu item reaches the prompt (contract 142): commands
@@ -117,27 +118,25 @@ fn scan_skipped(name: &str) -> bool {
 /// bounded without debounce.
 pub const SCAN_ENTRY_CAP: usize = 100;
 
-/// Maximum directory depth of one file scan (contract 142 decision).
-pub const SCAN_MAX_DEPTH: usize = 8;
-
-/// Scans the project tree from `root` (contract 142): relative paths with
-/// `/` separators, directories carrying a trailing slash, hidden and build
-/// directories skipped, capped at [`SCAN_ENTRY_CAP`] entries and
-/// [`SCAN_MAX_DEPTH`] levels. Deterministic: entries are visited in
-/// sorted order.
+/// Lists the immediate children of `root` (contract 142 revision
+/// 2026-10-29): relative paths with `/` separators, directories carrying a
+/// trailing slash, hidden and build directories skipped, capped at
+/// [`SCAN_ENTRY_CAP`] entries. Deterministic: entries are visited in sorted
+/// order.
+///
+/// ONE LEVEL ONLY — no recursion. The pre-revision scan was a depth-first
+/// walk, so on a repository whose first subdirectory alone holds more than
+/// [`SCAN_ENTRY_CAP`] entries the cap filled inside it and every later
+/// TOP-LEVEL entry vanished from the menu (measured on this repo: `doc/`,
+/// `docs/`, `knowledge/`, `specs/`, `scripts/` were all unreachable at the
+/// root while `crates/` itself still listed). Depth was never what made a
+/// deep path reachable — the `@base/` drill-down below does that, because
+/// the base directory becomes the scan root — so listing one level keeps
+/// every directory discoverable at the level where it lives.
 #[must_use]
 fn scan_project_files(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    scan_dir(root, root, 0, &mut out);
-    out
-}
-
-fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if out.len() >= SCAN_ENTRY_CAP {
-        return;
-    }
-    let Ok(dir_entries) = std::fs::read_dir(dir) else {
-        return;
+    let Ok(dir_entries) = std::fs::read_dir(root) else {
+        return Vec::new();
     };
     // Bound the RAW collection too (contract 142, 2026-08-22 revision): a
     // single directory with 100k entries must not be materialized and
@@ -153,9 +152,10 @@ fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
         }
     }
     entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut out = Vec::new();
     for entry in entries {
         if out.len() >= SCAN_ENTRY_CAP {
-            return;
+            break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if scan_skipped(&name) {
@@ -167,16 +167,13 @@ fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
             Err(_) => full.to_string_lossy().into_owned(),
         }
         .replace('\\', "/");
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
             out.push(format!("{rel}/"));
-            if depth + 1 < SCAN_MAX_DEPTH {
-                scan_dir(root, &entry.path(), depth + 1, out);
-            }
         } else {
             out.push(rel);
         }
     }
+    out
 }
 
 /// The text one applied file candidate inserts (contract 142): a directory
@@ -285,6 +282,7 @@ pub fn nav_key(event: &Event) -> Option<KeyNav> {
 #[must_use]
 pub fn refresh(
     prompt: &str,
+    caret: usize,
     sources: &CompletionSources,
     cwd: &Path,
 ) -> Option<(CompletionState, Vec<ItemKind>)> {
@@ -309,7 +307,8 @@ pub fn refresh(
         let kinds = matched.into_iter().map(|(_, _, kind)| kind).collect();
         return Some((CompletionState::new(items), kinds));
     }
-    if let Some(query) = at_query(prompt) {
+    if let Some(mention) = at_mention_at(prompt, caret) {
+        let query = mention.query;
         // `@src/foo` drills into the base directory (contract 142): the
         // segments before the last `/` become the scan root, so a deep path
         // is reachable no matter how many entries the repo root has, and
@@ -363,8 +362,22 @@ pub fn apply_selection(
     let label = state.selected_label()?.to_owned();
     match kinds.get(state.selected)? {
         ItemKind::File => {
-            prompt.replace_text(&truncate_at_token(prompt.text(), '@'));
-            prompt.insert(&file_insert_text(&label));
+            // Replace exactly the live mention's range (contract 142 revision
+            // 2026-10-29): the pre-revision form truncated from the last `@`
+            // to the END of the buffer, so a mention applied mid-sentence
+            // silently ate every character to its right. The mention is
+            // recomputed from the caret here rather than carried through the
+            // menu state, so the apply always matches the buffer it edits.
+            let insert = file_insert_text(&label);
+            match at_mention_at(prompt.text(), prompt.cursor()) {
+                Some(MentionToken { start, end, .. }) => {
+                    prompt.replace_range(start, end, &insert);
+                }
+                // No live mention (the caret moved off the token between the
+                // menu refresh and this apply): append rather than destroy
+                // text the operator may have typed since.
+                None => prompt.insert(&insert),
+            }
             Some(ApplyOutcome::Text)
         }
         ItemKind::Skill { name, .. } => {
@@ -382,24 +395,6 @@ pub fn apply_selection(
             prompt.replace_text(&label);
             Some(ApplyOutcome::Submit(label))
         }
-    }
-}
-
-/// The prompt truncated back to the last `@` token start (line head or after
-/// whitespace), so a file application replaces the whole partial mention.
-/// Returns the kept prefix instead of mutating: the caller applies it through
-/// [`crate::editing::LineEdit::replace_text`], keeping the caret in sync.
-fn truncate_at_token(prompt: &str, trigger: char) -> String {
-    let chars: Vec<char> = prompt.chars().collect();
-    let cut = chars
-        .iter()
-        .enumerate()
-        .filter(|(index, ch)| **ch == trigger && (*index == 0 || chars[index - 1].is_whitespace()))
-        .map(|(index, _)| index)
-        .next_back();
-    match cut {
-        Some(index) => chars[..index].iter().collect(),
-        None => prompt.to_owned(),
     }
 }
 
@@ -489,7 +484,8 @@ mod tests {
         write(&dir, "README.md");
         write(&dir, "src/lib.rs");
         let sources = sources_with(&["status"]);
-        let (state, kinds) = refresh("@Re", &sources, &dir).expect("the @ token opens the menu");
+        let (state, kinds) =
+            refresh("@Re", "@Re".len(), &sources, &dir).expect("the @ token opens the menu");
         assert_eq!(state.selected_label(), Some("README.md"));
         assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
         let _ = fs::remove_dir_all(&dir);
@@ -504,7 +500,7 @@ mod tests {
         write(&dir, "main.rs.bak");
         write(&dir, "my_main_helper.rs");
         let sources = sources_with(&[]);
-        let (state, _) = refresh("@main", &sources, &dir).expect("menu opens");
+        let (state, _) = refresh("@main", "@main".len(), &sources, &dir).expect("menu opens");
         let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -558,13 +554,139 @@ mod tests {
     }
 
     #[test]
+    fn test_second_mention_after_directory_opens_its_own_menu() {
+        // The operator's report (2026-10-29): a directory apply leaves
+        // `@crates/x/` with NO separator (the drill-down discipline), so the
+        // next `@` used to glue onto the same token and the menu never opened
+        // — `@crates/x/@comp` read as one query for `crates/x/@comp`.
+        // The token's LAST `@` now opens the mention, so the second one
+        // completes against the whole line.
+        let (dir, _guard) = temp_root("second-at");
+        write(&dir, "crates/shadow-cli/src/completion.rs");
+        let sources = sources_with(&[]);
+        let line = "@crates/shadow-cli/src/@comp";
+        let (state, kinds) =
+            refresh(line, line.len(), &sources, &dir).expect("the second @ opens its own menu");
+        assert_eq!(
+            state.selected_label(),
+            Some("crates/shadow-cli/src/completion.rs")
+        );
+        assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mid_sentence_mention_completes_and_keeps_its_tail() {
+        // The caret locates the token (contract 142 revision 2026-10-29), so
+        // a mention typed mid-sentence completes; applying it replaces ONLY
+        // the mention's range — the pre-revision form truncated to the end of
+        // the buffer and destroyed everything to the right of the `@`.
+        let (dir, _guard) = temp_root("mid-sentence");
+        write(&dir, "README.md");
+        let sources = sources_with(&[]);
+        let mut prompt = LineEdit::from_text("see @RE and keep this tail");
+        // Caret right after "RE" (byte 7).
+        let caret = "see @RE".len();
+        prompt.replace_range(caret, caret, "");
+        let (state, kinds) =
+            refresh(prompt.text(), prompt.cursor(), &sources, &dir).expect("mid-sentence menu");
+        assert_eq!(state.selected_label(), Some("README.md"));
+        let _ = apply_selection(&mut prompt, &state, &kinds);
+        assert_eq!(prompt.text(), "see README.md  and keep this tail");
+        assert_eq!(
+            prompt.cursor(),
+            "see README.md ".len(),
+            "caret lands after the insertion, before the preserved tail"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mention_closes_once_caret_leaves_the_token() {
+        // A caret parked past the token's end belongs to the NEXT token, which
+        // carries no `@` — the mention is closed rather than resurrected from
+        // a token the caret has left.
+        let (dir, _guard) = temp_root("caret-left");
+        write(&dir, "README.md");
+        let sources = sources_with(&[]);
+        let line = "see @README trailing";
+        assert!(
+            refresh(line, line.len(), &sources, &dir).is_none(),
+            "caret on the token to the right of the mention"
+        );
+        assert!(
+            refresh(line, "see @RE".len(), &sources, &dir).is_some(),
+            "caret inside the mention keeps it live"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_root_listing_reaches_every_top_level_directory() {
+        // Contract 142 revision 2026-10-29: the scan lists ONE level. The
+        // pre-revision depth-first walk filled the 100-entry cap inside the
+        // first alphabetically-early subdirectory, so later TOP-LEVEL entries
+        // were unreachable from the root (measured on this repository: `doc/`,
+        // `docs/`, `knowledge/`, `specs/`, `scripts/` all missed while
+        // `crates/` listed).
+        let (dir, _guard) = temp_root("root-listing");
+        // An alphabetically early subtree that alone exceeds the cap — the
+        // exact shape that starved the old walk.
+        for i in 0..(SCAN_ENTRY_CAP + 20) {
+            write(&dir, &format!("aaa/f{i:04}.txt"));
+        }
+        write(&dir, "doc/note.md");
+        write(&dir, "specs/capability.spec.md");
+        let scanned = scan_project_files(&dir);
+        assert_eq!(
+            scanned,
+            vec!["aaa/".to_owned(), "doc/".to_owned(), "specs/".to_owned()],
+            "every top-level entry listed, exactly one level deep: {scanned:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_directory_drill_down_still_reaches_deep_paths() {
+        // The drill-down is what makes a deep path reachable now that the
+        // scan is one level: `@base/` roots the NEXT listing at `base`, so
+        // nested levels are reached one step at a time.
+        let (dir, _guard) = temp_root("drill");
+        write(&dir, "src/agent/loop.rs");
+        let sources = sources_with(&[]);
+        let root = refresh("@src", "@src".len(), &sources, &dir).expect("level 1");
+        assert_eq!(root.0.selected_label(), Some("src/"));
+        let level2 = refresh("@src/", "@src/".len(), &sources, &dir).expect("level 2");
+        assert_eq!(level2.0.selected_label(), Some("src/agent/"));
+        let level3 = refresh("@src/agent/", "@src/agent/".len(), &sources, &dir).expect("level 3");
+        assert_eq!(level3.0.selected_label(), Some("src/agent/loop.rs"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_no_match_yields_empty_menu() {
         // No candidate means no menu (contract 142): the loop renders
         // nothing instead of an empty popup.
         let (dir, _guard) = temp_root("no-match");
         write(&dir, "README.md");
-        assert!(refresh("@zzz_no_such", &sources_with(&[]), &dir).is_none());
-        assert!(refresh("plain prompt", &sources_with(&["status"]), &dir).is_none());
+        assert!(
+            refresh(
+                "@zzz_no_such",
+                "@zzz_no_such".len(),
+                &sources_with(&[]),
+                &dir
+            )
+            .is_none()
+        );
+        assert!(
+            refresh(
+                "plain prompt",
+                "plain prompt".len(),
+                &sources_with(&["status"]),
+                &dir
+            )
+            .is_none()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -586,7 +708,15 @@ mod tests {
             }),
             "hidden and build dirs excluded: {scanned:?}"
         );
-        assert!(scanned.contains(&"src/i.md".to_owned()));
+        // The 2026-10-29 revision made the scan one level deep: the skipped
+        // entries would have been the only deeper ones anyway, so `src/`
+        // must be listed and `src/i.md` must NOT (its level is the drill-down
+        // scan's job, not the root listing's).
+        assert!(scanned.contains(&"src/".to_owned()), "{scanned:?}");
+        assert!(
+            !scanned.contains(&"src/i.md".to_owned()),
+            "the root listing stops at one level: {scanned:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -603,7 +733,8 @@ mod tests {
         }
         write(&dir, "src/agent/loop.rs");
         let sources = sources_with(&[]);
-        let (state, kinds) = refresh("@src/agent/lo", &sources, &dir).expect("menu opens");
+        let (state, kinds) =
+            refresh("@src/agent/lo", "@src/agent/lo".len(), &sources, &dir).expect("menu opens");
         assert_eq!(state.selected_label(), Some("src/agent/loop.rs"));
         assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
         let _ = fs::remove_dir_all(&dir);
@@ -625,7 +756,7 @@ mod tests {
             ],
             &skills,
         );
-        let (state, kinds) = refresh("/", &sources, Path::new(".")).expect("menu opens");
+        let (state, kinds) = refresh("/", "/".len(), &sources, Path::new(".")).expect("menu opens");
         let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
         assert!(
             labels.contains(&"/status") && labels.contains(&"/deploy"),
@@ -646,7 +777,8 @@ mod tests {
             ],
             &[],
         );
-        let (state, kinds) = refresh("/cmp", &sources, Path::new(".")).expect("menu opens");
+        let (state, kinds) =
+            refresh("/cmp", "/cmp".len(), &sources, Path::new(".")).expect("menu opens");
         assert_eq!(state.selected_label(), Some("/compact"));
         assert_eq!(kinds.first(), Some(&ItemKind::Command));
     }
@@ -795,8 +927,9 @@ mod tests {
             &[],
         );
         for query in ["d", "m", "mcp"] {
+            let line = format!("/{query}");
             // A closed menu (no match at all) proves the absence too.
-            if let Some((state, _)) = refresh(&format!("/{query}"), &sources, Path::new(".")) {
+            if let Some((state, _)) = refresh(&line, line.len(), &sources, Path::new(".")) {
                 assert!(
                     !state
                         .items
@@ -807,7 +940,8 @@ mod tests {
                 );
             }
         }
-        let (state, _) = refresh("/mcp", &sources, Path::new(".")).expect("menu opens");
+        let (state, _) =
+            refresh("/mcp", "/mcp".len(), &sources, Path::new(".")).expect("menu opens");
         assert!(
             state.items.iter().any(|item| item.label == "/mcp"),
             "the /mcp command stays discoverable: {:?}",

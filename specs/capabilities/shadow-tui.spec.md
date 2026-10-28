@@ -1218,8 +1218,56 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
     过滤: test_hidden_and_build_dirs_excluded
     层级: 集成
   假设 cwd 下存在 .git/HEAD、target/debug/shadow、node_modules/pkg/index.js
-  当 以 "@i" 取候选
+  当 取目录候选
   那么 候选不含 .git、target、node_modules 下的任何路径
+  并且 一级目录（如 src/）照常出现，其下的文件不在根层候选内（2026-10-29
+    修订：扫描只列当前层，深层靠 @base/ 下钻）
+
+场景: 目录应用后第二个 @ 弹出自己的候选（2026-10-29 修订）
+  （操作员报告「无法多次 @，只有一次生效」的现场形状：目录应用刻意不带
+    分隔符，下钻靠它；随之而来的 @ 于是落进同一 token，旧实现把整段当成
+    一个查询，菜单再也不弹。修订后 token 必须以 @ 开头（边界规则不变），
+    token 内最后一个 @ 之前的文本成为下钻前缀并入查询）
+  测试:
+    过滤: test_second_mention_after_directory_opens_its_own_menu
+    层级: 集成
+  测试:
+    过滤: test_second_at_carries_the_applied_prefix_as_drill
+    层级: 单元
+  测试:
+    过滤: test_mention_closes_once_caret_leaves_the_token
+    层级: 集成
+  假设 cwd 下存在 crates/shadow-cli/src/completion.rs
+  当 输入 "@crates/shadow-cli/src/@comp"
+  那么 菜单给出 crates/shadow-cli/src/completion.rs（第二个 @ 独立开菜单）
+
+场景: 句中提及按光标定位且应用只替换该提及（2026-10-29 修订）
+  （旧实现两处都不对：触发查询只看「缓冲最后一个空白之后的 token」，因此
+    句中提及永远不弹菜单；应用时 truncate_at_token 从最后一个 @ 一直切到
+    缓冲末尾，把提及右侧的正文一起删掉。修订后按光标定位 token，应用只替换
+    该 token 的字节区间，caret 落在插入文本末尾）
+  测试:
+    过滤: test_mid_sentence_mention_completes_and_keeps_its_tail
+    层级: 集成
+  测试:
+    过滤: test_at_mention_located_by_caret_not_by_buffer_tail
+    层级: 单元
+  假设 cwd 下存在 README.md
+  当 输入 "see @RE and keep this tail" 且光标停在 "RE" 之后取候选并应用
+  那么 缓冲变为 "see README.md  and keep this tail"（尾部正文保留）
+
+场景: 根目录列举覆盖全部顶层条目（2026-10-29 修订）
+  （旧扫描是深度优先递归：本仓 crates/ 子树一上来就吃满 100 条上限，导致
+    doc/、docs/、knowledge/、specs/、scripts/、tui_crop/ 这些顶层目录在根 @
+    下全部搜不到——操作员报告的「@ 对文件夹无效」正是这个形状。修订后扫描
+    只列当前层一级条目，深度由 @base/ 下钻逐步推进。代价：根 @ 不再直接列出
+    深层文件，须逐层下钻）
+  测试:
+    过滤: test_root_listing_reaches_every_top_level_directory
+    层级: 集成
+  假设 cwd 下 aaa/ 子目录本身就超过 100 条，另有 doc/ 与 specs/
+  当 取根目录候选
+  那么 候选恰为 aaa/、doc/、specs/ 三个一级条目（不漏顶层，也不下钻）
 
 场景: 路径前缀查询按基目录下钻扫描
   测试:
@@ -1228,6 +1276,14 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 cwd 的 src/agent/ 下存在 loop.rs 且仓库根另有 100 个字典序更早的条目
   当 输入 "@src/agent/lo" 取候选
   那么 候选含 src/agent/loop.rs（基目录下钻不受根 cap 截断影响）
+
+场景: 逐层下钻可达深层路径（2026-10-29 修订）
+  测试:
+    过滤: test_directory_drill_down_still_reaches_deep_paths
+    层级: 集成
+  假设 cwd 下存在 src/agent/loop.rs
+  当 依次以 "@src"、"@src/"、"@src/agent/" 取候选
+  那么 三级候选的首项依次为 src/、src/agent/、src/agent/loop.rs
 
 场景: 多字节空白后触发不 panic
   测试:

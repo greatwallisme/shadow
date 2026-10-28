@@ -47,7 +47,7 @@ pub(super) fn dispatch(
             if let Some((state, kinds)) = &*menu {
                 let _ = crate::completion::apply_selection(prompt, state, kinds);
             }
-            *menu = crate::completion::refresh(prompt.text(), sources, cwd);
+            *menu = crate::completion::refresh(prompt.text(), prompt.cursor(), sources, cwd);
             true
         }
         crate::completion::KeyNav::ApplyEnter => {
@@ -61,7 +61,7 @@ pub(super) fn dispatch(
                 *menu = None;
                 false
             } else {
-                *menu = crate::completion::refresh(prompt.text(), sources, cwd);
+                *menu = crate::completion::refresh(prompt.text(), prompt.cursor(), sources, cwd);
                 true
             }
         }

@@ -45,6 +45,24 @@ impl LineEdit {
         self.cursor = self.buffer.len();
     }
 
+    /// Replaces the byte range `start..end` with `text`, caret at the tail of
+    /// the inserted text (completion apply): one editor operation, so the
+    /// caret can never be stranded at the old offset. Both bounds are clamped
+    /// forward/backward onto char boundaries, so a stale offset from a menu
+    /// refreshed against an earlier buffer can never panic the slice.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let mut start = start.min(self.buffer.len());
+        while start < self.buffer.len() && !self.buffer.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = end.max(start).min(self.buffer.len());
+        while end > start && !self.buffer.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.buffer.replace_range(start..end, text);
+        self.cursor = start + text.len();
+    }
+
     /// Replaces the whole buffer, caret to the end (submit / clear paths).
     #[must_use]
     pub fn from_text(text: impl Into<String>) -> Self {
