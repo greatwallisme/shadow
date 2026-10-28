@@ -576,19 +576,47 @@ fn execution_label(
     }
 }
 
-fn render_hook_line(execution: &shadow_hooks::HookExecution) -> String {
+/// Renders one hook's block reason for a single panel row: whitespace is
+/// collapsed (the panel draws ONE line per execution, so an embedded newline
+/// would fabricate extra rows) and the text is capped on a char boundary.
+///
+/// The cap exists because the reason is operator-or-plugin supplied and
+/// uncapped in the announcement: without it a hook that echoes a whole file
+/// into `reason` pushes the cache and resource sections off the status card.
+fn render_reason(reason: &str) -> String {
+    const MAX_REASON_CHARS: usize = 120;
+    let collapsed = shadow_sanitize::collapse_whitespace(reason);
+    let mut out: String = collapsed.chars().take(MAX_REASON_CHARS).collect();
+    if collapsed.chars().count() > MAX_REASON_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+pub(super) fn render_hook_line(execution: &shadow_hooks::HookExecution) -> String {
     let label = execution_label(execution, execution.event);
     // C3 turned this trail into an operator-facing panel section, so the exit
     // code reads as a NUMBER: `format!("{exit_code:?}")` printed the Rust
     // Option debug form (`exit=Some(0)`), which is fine in a debug log and
     // wrong on a panel. `None` (signal death) keeps its own word rather than
     // `exit=none`, which would read as exit code zero.
+    //
+    // The block REASON rides the row too: `denial_reason` already sends it to
+    // the model on the deny face, so a row that said only "blocked" made the
+    // operator ask "blocked why" about a value the loop already held. It is
+    // whitespace-collapsed and capped because the panel draws one row per
+    // execution — a multi-line or 10 KB reason would corrupt the section.
     let status = match &execution.status {
         shadow_hooks::HookStatus::Ran { exit_code, .. } => match exit_code {
             Some(code) => format!("exit {code}"),
             None => "killed by signal".to_owned(),
         },
-        shadow_hooks::HookStatus::Blocked { .. } => "blocked".to_owned(),
+        shadow_hooks::HookStatus::Blocked { reason } => match reason {
+            Some(reason) if !reason.trim().is_empty() => {
+                format!("blocked: {}", render_reason(reason))
+            }
+            _ => "blocked".to_owned(),
+        },
         shadow_hooks::HookStatus::TimedOut => "timed out".to_owned(),
         shadow_hooks::HookStatus::Failed { message } => format!("failed: {message}"),
         shadow_hooks::HookStatus::SpawnedAsync => "async".to_owned(),

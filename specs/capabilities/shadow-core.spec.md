@@ -9657,3 +9657,75 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   store 替换一律经 `PrefixState::replace_store`，
   压缩面内的替换点恰好两处（finalizer 与就地 collapse 排空），
   且两处的派生面清理都走单一的替换收尾
+
+场景: agent 生产段全树无裸 store 赋值（守卫）
+  标签: critical
+  测试:
+    过滤: test_no_agent_production_face_assigns_the_store_directly
+    层级: 守卫
+  假设 `agent/` 目录的全部生产源文件（`mod.rs` / `turn.rs` / `compaction.rs` /
+    `hooks.rs` / `events.rs` / `title.rs` / `planes/*` 十二个文件）
+  当 逐个文件扫描生产段（切掉 `#[cfg(test)]` 之后的部分）
+  那么 除了 `planes/prefix.rs` 内 `replace_store` 自身的函数体之外，
+    `self.messages = ` 这类裸赋值零出现——替换必须经 `PrefixState::replace_store`，
+    因为只有那一处同时丢弃派生状态（collapse 坐标、计价锚、请求 memo、重建边界），
+    裸赋值会让这些派生面继续描述一份已不存在的对话
+
+<!-- 来源: 2026-10-28 第三轮审核取证（opt-compact2 / opt-core-agent2）后的压缩不变量与留痕修订 -->
+### Rule: compaction-atomicity — 压缩轮的原子性与单次恢复
+
+场景: 成功轮的状态写回与计数推进必须成对（守卫）
+  标签: critical
+  测试:
+    过滤: test_every_finalized_round_advances_the_counters
+    层级: 守卫
+  假设 四条替换对话的回合面（手动整轮 / 局部 / auto 驱动 / 溢出恢复）
+  当 扫描每个面的函数体
+  那么 每个面内 `finalize_compaction_store(` 的调用次数必须等于
+    `apply_compaction_counters(` 的调用次数，且全文件的 finalize 调用必须全部落在
+    一张具名面表之内——只走 finalizer 不走计数器的后果是 post-compact 复温标记、
+    breaker 与空闲锚全部继续描述压缩前的对话，且没有任何事件或日志会说出这件事
+
+场景: 失败的 auto 轮不留下半应用的写回
+  标签: critical
+  测试:
+    过滤: test_auto_compact_summary_failure_leaves_the_store_untouched
+    层级: 单元
+  假设 已越过阈值的会话与必定失败的摘要生成器
+  当 回合运行、auto 轮失败
+  那么 store 的既有消息逐条不变、重建边界不变、计价三元组（命中/未命中/补全）
+    不被重算或清空，仅有 `compaction_failed` 事件；本轮自己的回复仍正常追加
+    ——失败的压缩是尽力而为的跳过，不是半重建
+
+场景: 未发提示在重建后恰好恢复一次
+  标签: critical
+  测试:
+    过滤: test_compaction_restores_the_unsent_tail_exactly_once
+    层级: 单元
+  假设 一个越阈值的会话与一条待发的用户提示
+  当 一轮完整压缩替换 store
+  那么 该提示在 store 中恰好出现一次、压缩摘要消息也恰好一条
+    ——重复恢复会把操作者的提示重发一遍，丢失恢复会吞掉它，
+    两种形状都不会改变摘要条数，所以只有数提示本身才能抓住
+
+场景: 阻断留痕携带原因而非只有判定
+  标签: critical
+  测试:
+    过滤: test_blocked_hook_row_carries_the_reason_on_the_panel
+    层级: 单元
+  假设 一个 `pre_tool_use` 钩子公告 `{"decision":"blocked","reason":"…"}`
+  当 经真实派发锚点运行并读取执行留痕
+  那么 该行写明原因（`blocked: <原因>`）而非只有 `blocked`
+    ——`denial_reason` 已经把原因送给模型，留痕若丢掉它就是让操作者对
+    一个循环早已持有的值再问一次「为什么被拦」
+
+场景: 阻断原因渲染为单行且有上限
+  测试:
+    过滤: test_blocked_hook_reason_renders_as_one_short_row
+    层级: 单元
+  假设 一个含换行与超长正文的 reason（以及一个无 reason 的阻断）
+  当 渲染留痕行
+  那么 空白被折叠成单行（面板一条执行一行，换行会伪造出多余行）、
+    长度截断在 120 字并带省略号（原因由插件提供且无上限，不截会顶掉
+    卡顶的缓存与资源段），无原因时保留裸 `blocked` 而不印空分隔符
+

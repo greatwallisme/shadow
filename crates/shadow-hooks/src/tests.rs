@@ -1942,16 +1942,36 @@ async fn test_hook_bare_name_resolves_via_seeded_path() {
     );
 }
 
+/// The grandchild probe token for [`test_hook_timeout_kills_process_group`].
+///
+/// `pgrep -f` is a SUBSTRING match, so a bare `sleep 300` observes every other
+/// process on the machine that happens to carry that string — including a
+/// concurrently running copy of a sibling test, and a developer's own shell.
+/// The M1.4 alias split already paid for this lesson in shadow-sandbox (see
+/// `test_sandbox_unbounded_output_capped_with_magic`): each instance gets its
+/// own token, and the token is neither a prefix nor a suffix of any existing
+/// magic string.
+const PROCESS_GROUP_PROBE_TOKEN: &str = "hooks-pgroup-tk";
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_hook_timeout_kills_process_group() {
-    // `sh -c "sleep 300 &"` survives its parent shell; the timeout must kill
-    // the whole process group so no grandchild outlives the hook (contract
-    // 079, aligned with the shadow-lua process module).
+    // `sh -c "sleep N &"` survives its parent shell; the timeout must kill the
+    // whole process group so no grandchild outlives the hook (contract 079,
+    // aligned with the shadow-lua process module).
+    //
+    // `#[cfg(unix)]` because the two things this test is built from are
+    // unix-only: `sh -c` (Windows runs `cmd /C`) and `pgrep`. Ungated, the test
+    // failed to COMPILE-or-run on Windows for reasons that have nothing to do
+    // with the invariant — the platform kill path is exercised by the
+    // job-object arm of the same guard and has its own suite there.
+    let script =
+        format!("sh -c 'while :; do sleep 1; done #{PROCESS_GROUP_PROBE_TOKEN}' & sleep 4000");
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(
         HookSpec::new(
             HookEvent::SessionStart,
-            HookCommand::Command(shell_argv("sh -c 'sleep 300' & echo started; sleep 300")),
+            HookCommand::Command(shell_argv(&script)),
         )
         .timeout(Duration::from_millis(500)),
     ));
@@ -1961,19 +1981,39 @@ async fn test_hook_timeout_kills_process_group() {
         .await
         .expect("runs");
     assert_eq!(summary.executions[0].status, HookStatus::TimedOut);
-    // The process-group kill is synchronous inside the guard's drop; give
-    // the scheduler a beat, then prove no `sleep 300` from this test lives.
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let output = std::process::Command::new("pgrep")
-        .arg("-f")
-        .arg("sleep 300")
-        .output()
-        .expect("pgrep runs");
-    let alive = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        !alive.lines().any(|line| !line.trim().is_empty()),
-        "no surviving grandchild: {alive}"
-    );
+    // The probe observes the BACKGROUNDED shell — a grandchild of the hook's
+    // own `sh -c`, whose argv carries the token inside the `-c` string. That is
+    // the whole point: the direct child is reaped by `kill_on_drop` alone, so
+    // only a surviving GRANDCHILD can prove the process-GROUP kill.
+    //
+    // A single fixed-delay snapshot raced the teardown under load (it flapped
+    // red on a machine whose scheduler was busy). The observation is therefore
+    // a bounded poll: the kill is still required, the deadline is just generous
+    // enough that the assertion measures survival rather than timing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = std::process::Command::new("pgrep")
+            .arg("-af")
+            .arg(PROCESS_GROUP_PROBE_TOKEN)
+            .output()
+            .expect("pgrep runs");
+        let alive = String::from_utf8_lossy(&output.stdout).into_owned();
+        // `pgrep -af` prints the command line too, so a leftover is identified
+        // in the failure message instead of arriving as a bare pid.
+        let alive = alive
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if alive.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a grandchild carrying `{PROCESS_GROUP_PROBE_TOKEN}` outlived the timeout: {alive}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]

@@ -10275,6 +10275,128 @@ async fn test_auto_compact_failures_and_trip_are_observable() {
 }
 
 #[tokio::test]
+async fn test_auto_compact_summary_failure_leaves_the_store_untouched() {
+    // Invariant (third-party review opt-compact2 §5 P2, item "failure path
+    // leaves state unchanged"): recovery from a failed AUTO round must be
+    // ATOMIC. The manual partial face already pins this
+    // (`test_partial_failure_atomic_no_events`); the AUTO threshold face did
+    // not, so a future refactor could leave a half-applied rebuild behind a
+    // summary failure and only the events would look right.
+    //
+    // The store, its revision AND the derived after-state faces are all
+    // compared: a rebuild that was rolled back in the store but not in the
+    // anchor / head boundary would still corrupt the next request.
+    let (cwd, _guard) = temp_cwd();
+    let (mut loop_, generator) = loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
+    fill_past_threshold(&mut loop_).await;
+    generator.set_fail(true);
+    loop_.inject("failure probe").expect("injects");
+    // Snapshot AFTER the inject so the unsent prompt is part of the baseline.
+    let before = loop_.prefix.conversation().to_vec();
+    let revision_before = loop_.prefix.messages().revision();
+    let head_before = loop_.compaction.rebuild_head_len();
+    let anchor_before = loop_.compaction.usage_anchor();
+    let events = loop_.run_turn().await.expect("the turn still completes");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { kind, .. } if kind == "compaction_failed"
+        )),
+        "the failure is observable as a compaction_failed event"
+    );
+    // The turn's own provider exchange appends to the store, so compare only
+    // the PREFIX the round would have replaced: a failed round must not have
+    // rewritten any of it.
+    let after = loop_.prefix.conversation();
+    assert!(
+        after.len() > before.len(),
+        "the turn still ran (the failed round is best-effort)"
+    );
+    for (index, message) in before.iter().enumerate() {
+        assert_eq!(
+            &after[index], message,
+            "message {index} must be untouched by the failed round"
+        );
+    }
+    assert!(
+        loop_.prefix.messages().revision() >= revision_before,
+        "the retry revision only advances with the turn's own writes"
+    );
+    assert_eq!(
+        loop_.compaction.rebuild_head_len(),
+        head_before,
+        "a failed round records no rebuild boundary"
+    );
+    assert_eq!(
+        loop_
+            .compaction
+            .usage_anchor()
+            .map(|(hit, miss, completion, _)| { (hit, miss, completion) }),
+        anchor_before.map(|(hit, miss, completion, _)| (hit, miss, completion)),
+        "a failed round must not re-price or drop the anchor (its COVERED LENGTH legitimately \
+         grows with this turn's own reply, so only the priced triple is compared)"
+    );
+}
+
+#[tokio::test]
+async fn test_compaction_restores_the_unsent_tail_exactly_once() {
+    // Invariant (opt-compact2 §5 P2, "unsent restored exactly once"): the
+    // preserving faces capture the tail from the OLD store and re-append it
+    // AFTER the head boundary. A double restore would duplicate the operator's
+    // prompt; a missed restore would drop it.
+    //
+    // The store is pre-filled through `restore_messages` and the test runs
+    // EXACTLY ONE turn, so exactly one round can fire. A fill loop would let a
+    // duplicated tail compound across rounds and open the breaker, which would
+    // make this go red for a reason that has nothing to do with the invariant.
+    let (cwd, _guard) = temp_cwd();
+    let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
+    let history: Vec<shadow_provider::ChatMessage> = (0..50)
+        .map(|i| {
+            shadow_provider::ChatMessage::text(
+                "user",
+                format!("turn {i} {}", "filler ".repeat(1600)),
+            )
+        })
+        .collect();
+    loop_.restore_messages(history);
+    loop_.inject("UNIQUE_TAIL_TOKEN").expect("injects");
+    let events = loop_.run_turn().await.expect("turn succeeds");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Compaction { strategy, .. } if strategy != "micro"
+        )),
+        "exactly one full round fires: {events:?}"
+    );
+    let occurrences = loop_
+        .messages()
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("UNIQUE_TAIL_TOKEN"))
+        })
+        .count();
+    assert_eq!(
+        occurrences, 1,
+        "the unsent tail is restored exactly once (a duplicate would re-send the prompt)"
+    );
+    // The summary marker appears once: the rebuild installs one summary, and a
+    // second restore path would have inserted a second.
+    let markers = loop_
+        .messages()
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("[compacted session summary]"))
+        })
+        .count();
+    assert_eq!(markers, 1, "exactly one compacted-summary message");
+}
+
+#[tokio::test]
 async fn test_auto_compact_circuit_breaker_after_consecutive_failures() {
     // After MAX_AUTO_COMPACTION_FAILURES consecutive failed auto rounds
     // the trigger stops dispatching the generator (the dispatch COUNT
@@ -10695,10 +10817,6 @@ fn test_compaction_state_writes_single_sited() {
     // B14 moved the store into `PrefixState`, whose `replace_store` is the ONE
     // replacement face — so the count below must (a) still be exactly two in
     // this face, and (b) go through that method rather than a bare assignment.
-    assert!(
-        !production.contains("self.messages = "),
-        "no face assigns the store directly any more (the plane owns replacement)"
-    );
     let writes: Vec<&str> = production
         .match_indices("self.prefix.replace_store(")
         .map(|(at, _)| &production[at..(at + 60).min(production.len())])
@@ -10717,6 +10835,113 @@ fn test_compaction_state_writes_single_sited() {
         in_finalizer, 1,
         "exactly one of the two writes belongs to the finalizer"
     );
+
+    // The three DERIVED-STATE resets moved into their planes with B14, so
+    // "is a bare `self.messages = ` present here" is no longer a property
+    // this file can violate: those needles count ZERO in `compaction.rs` and
+    // could never match again. Anchoring on a permanently-absent string is
+    // worse than no guard — it reads green while permitting anything.
+    //
+    // Re-anchored on the property the move was FOR: the reset tail is the
+    // single place a replaced conversation drops its derived state. Each
+    // primitive must therefore appear EXACTLY ONCE in this face AND inside
+    // `finish_store_replacement` — a second call in a branch means a path
+    // resets outside the tail, and a missing one means the tail rotted.
+    let tail = fn_body_at(production, "fn finish_store_replacement(");
+    for primitive in [
+        "self.compaction.forget_replaced_conversation(",
+        "self.budget.drop_request_cache(",
+    ] {
+        let total = production.matches(primitive).count();
+        assert_eq!(
+            total, 1,
+            "`{primitive}` must be called from exactly one place in the compaction face \
+             (a branch resetting derived state on its own is the drift this pins)"
+        );
+        assert!(
+            tail.contains(primitive),
+            "`{primitive}` must live inside the shared reset tail"
+        );
+    }
+    // The store mutators stay behind the plane accessor: a `messages_mut()`
+    // write is legal only for the sent-boundary discipline and the tail's
+    // push loops, never as an ad-hoc store edit by a round that skipped the
+    // finalizer.
+    let tail_pushes = tail.matches("self.prefix.messages_mut()").count();
+    assert!(
+        tail_pushes >= 1,
+        "the reset tail records the sent boundary and pads the restored head"
+    );
+    assert!(
+        !production.contains("self.prefix.messages = "),
+        "the store is only ever replaced through `replace_store` (the plane owns the field)"
+    );
+
+    // The merge step consumes `set_round_inputs` inside the finalizer only —
+    // every other occurrence in this face is an INPUT setter (`with_compactor`
+    // / `set_compaction_inputs`), which configures a round rather than
+    // applying one.
+    let merge_owner = fn_body_at(production, "fn finalize_compaction_store(");
+    assert!(
+        merge_owner
+            .matches("self.compaction.set_round_inputs(")
+            .count()
+            >= 1,
+        "the finalizer merges the round's file state"
+    );
+}
+
+/// Every production source file of the `agent/` module tree — the scope the
+/// spec scenario `整库替换只有一个入口` names ("扫描 agent 生产段文本", not one
+/// file). A new submodule must be added here; the guard below asserts the
+/// table is non-trivial so an emptied table cannot pass silently.
+fn agent_production_sources() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("mod.rs", include_str!("mod.rs")),
+        ("turn.rs", include_str!("turn.rs")),
+        ("compaction.rs", include_str!("compaction.rs")),
+        ("hooks.rs", include_str!("hooks.rs")),
+        ("events.rs", include_str!("events.rs")),
+        ("title.rs", include_str!("title.rs")),
+        ("planes/prefix.rs", include_str!("planes/prefix.rs")),
+        ("planes/budget.rs", include_str!("planes/budget.rs")),
+        (
+            "planes/compaction_state.rs",
+            include_str!("planes/compaction_state.rs"),
+        ),
+        ("planes/policy.rs", include_str!("planes/policy.rs")),
+        ("planes/reminders.rs", include_str!("planes/reminders.rs")),
+        ("planes/deps.rs", include_str!("planes/deps.rs")),
+    ]
+}
+
+#[test]
+fn test_no_agent_production_face_assigns_the_store_directly() {
+    // The spec scenario `整库替换只有一个入口` requires the scan to cover the
+    // agent PRODUCTION TREE and assert that a bare `self.messages = ` never
+    // appears. Reading only `compaction.rs` (as the guard used to) satisfied
+    // the letter while leaving every sibling file unexamined — and after B14
+    // the needle could not match in `compaction.rs` at all, so that assertion
+    // had gone permanently green for a reason unrelated to the property.
+    //
+    // The replacement face is `PrefixState::replace_store`, and the ONE
+    // legitimate bare assignment is inside that method's own body.
+    let sources = agent_production_sources();
+    assert!(
+        sources.len() >= 10,
+        "the agent production tree has more than a handful of files"
+    );
+    for (name, source) in sources {
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let occurrences = production.matches("self.messages = ").count();
+        let allowed = usize::from(name == "planes/prefix.rs");
+        assert_eq!(
+            occurrences, allowed,
+            "`{name}` assigns the message store directly {occurrences} time(s); every \
+             replacement must go through `PrefixState::replace_store` (the only face that \
+             also drops the derived state), except replace_store's own body"
+        );
+    }
 }
 
 #[test]
@@ -10754,6 +10979,69 @@ fn test_every_trigger_ends_in_the_same_finalizer() {
     assert!(
         driver.matches("self.finalize_compaction_store(").count() >= 2,
         "both auto arms (micro, threshold) finalize through the shared point"
+    );
+}
+
+/// The compaction faces this crate owns, one row per store-replacing round
+/// (contracts 102 / 104 / 111 / 179 / 198). The counters guard below walks
+/// these by name rather than scanning the whole file: a new round face must
+/// add its row, which is the moment the pairing has to be re-checked.
+const FINALIZED_ROUND_FACES: [&str; 4] = [
+    "pub async fn compact_session",
+    "pub async fn compact_partial_session",
+    "pub(super) async fn compact_for_turn",
+    "async fn run_recovery_compaction",
+];
+
+#[test]
+fn test_every_finalized_round_advances_the_counters() {
+    // Structural guard (third-party review opt-compact2 §5, P0 item 2 restated
+    // on the code that actually exists): the failed approach was to demand a
+    // single `handle_compaction_failure`. What genuinely drifts is the other
+    // half — `apply_compaction_counters` is what marks the post-compact
+    // re-warm, resets the breaker and clears the lazy dedup set. A round that
+    // finalizes the STORE but skips the counters leaves a session that has
+    // been compacted while the cache-miss accounting, the idle anchor and the
+    // breaker still describe the old conversation. That failure is silent:
+    // no test, event or log names it.
+    //
+    // The invariant is a PAIRING, so it is pinned as one: per face, the number
+    // of finalizer calls must equal the number of counter calls. Both arms of
+    // the auto driver legitimately carry one each, which is why the assertion
+    // is equality rather than "exactly one".
+    let source = include_str!("compaction.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    for face in FINALIZED_ROUND_FACES {
+        let body = fn_body_at(production, face);
+        let finalized = body.matches("self.finalize_compaction_store(").count();
+        let counted = body.matches("self.apply_compaction_counters(").count();
+        assert!(
+            finalized >= 1,
+            "{face} must finalize through the shared store write point"
+        );
+        assert_eq!(
+            counted, finalized,
+            "{face} must advance the counters once per finalize (a store replacement without \
+             its counters after-state leaves the re-warm mark, the breaker and the idle anchor \
+             describing the pre-compaction conversation)"
+        );
+    }
+    // No face outside the table may finalize: a new store-replacing path has to
+    // be added to `FINALIZED_ROUND_FACES` (and thereby to this pairing check).
+    let total = production
+        .matches("self.finalize_compaction_store(")
+        .count();
+    let in_faces: usize = FINALIZED_ROUND_FACES
+        .iter()
+        .map(|face| {
+            fn_body_at(production, face)
+                .matches("self.finalize_compaction_store(")
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        total, in_faces,
+        "every finalizer call must live in a face listed in FINALIZED_ROUND_FACES"
     );
 }
 
@@ -15069,6 +15357,94 @@ async fn test_stop_hook_awaited_before_turn_returns() {
     assert!(
         trail.iter().any(|line| line.contains("stop ·")),
         "the awaited stop hook's line is on the trail before returning: {trail:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_hook_row_carries_the_reason_on_the_panel() {
+    // The `/status` panel row for a blocking hook must say WHY. `denial_reason`
+    // already ships the announced reason to the model on the deny face, so a
+    // row reading only "blocked" hid a value the loop already held — the
+    // operator's natural next question ("blocked why") had no answer on the
+    // one surface built to answer it.
+    //
+    // Driven through the real dispatch anchor rather than by calling the
+    // renderer: a renderer that exists but is never fed the field is exactly
+    // the bug being fixed.
+    let (mut agent, guard) = hooked_agent(
+        shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PreToolUse,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"read the diff first\"}'",
+            )),
+        ),
+        vec![],
+    );
+    let started = EventKind::ToolCall {
+        call_id: "call-1".to_owned(),
+        tool_name: "read".to_owned(),
+        arguments: serde_json::json!({ "path": "x" }),
+    };
+    let mut sink = Vec::new();
+    let verdict = agent.dispatch_hooks(&mut sink, &started, "turn-1").await;
+    assert!(
+        matches!(verdict, super::HookVerdict::Deny(_)),
+        "the blocked announcement vetoes: {verdict:?}"
+    );
+    let trail = agent.hook_diagnostics();
+    let row = trail
+        .iter()
+        .find(|line| line.contains("pre_tool_use"))
+        .unwrap_or_else(|| panic!("a pre_tool_use row is on the trail: {trail:?}"));
+    assert!(
+        row.contains("blocked: read the diff first"),
+        "the row names the reason, not just the verdict: {row}"
+    );
+    let _ = guard;
+}
+
+#[tokio::test]
+async fn test_blocked_hook_reason_renders_as_one_short_row() {
+    // The reason is plugin-supplied and uncapped, and the panel draws ONE row
+    // per execution on a card whose overflow window clips the HEAD. So the
+    // renderer must collapse whitespace (an embedded newline would fabricate
+    // extra rows) and cap the length (a hook echoing a file would push the
+    // cache and resource sections off the card).
+    let long_reason = format!("line one\nline two\t{}", "x".repeat(500));
+    let execution = shadow_hooks::HookExecution {
+        event: shadow_hooks::HookEvent::PreToolUse,
+        kind: "command",
+        matcher: None,
+        status: shadow_hooks::HookStatus::Blocked {
+            reason: Some(long_reason),
+        },
+        label: String::new(),
+        duration: None,
+    };
+    let row = super::hooks::render_hook_line(&execution);
+    assert!(
+        !row.contains('\n'),
+        "the reason is collapsed onto the row's single line: {row}"
+    );
+    assert!(
+        row.contains("blocked: line one line two"),
+        "the collapsed reason is kept: {row}"
+    );
+    assert!(
+        row.chars().count() < 200,
+        "the row stays narrow enough for the panel: {} chars",
+        row.chars().count()
+    );
+    // A reasonless block keeps the bare word rather than printing an empty
+    // separator.
+    let bare = shadow_hooks::HookExecution {
+        status: shadow_hooks::HookStatus::Blocked { reason: None },
+        ..execution.clone()
+    };
+    assert!(
+        super::hooks::render_hook_line(&bare).ends_with("blocked"),
+        "a reasonless block reads `blocked`: {}",
+        super::hooks::render_hook_line(&bare)
     );
 }
 

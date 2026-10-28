@@ -410,10 +410,11 @@ impl AgentLoop {
     /// operator's `/compact` focus text, forwarded to the summary generator
     /// (contract 027 revision).
     ///
-    /// The rebuild application mirrors the AUTO path (`apply_compaction_outcome`,
-    /// contract 179 revision 2026-09-02): a manual round is the same rebuild
-    /// strategy, so it restores recent files identically — b5a00b6 review C5
-    /// (the spec's "含 auto 与 manual" was implemented for one path only).
+    /// The rebuild application mirrors the AUTO path
+    /// ([`Self::finalize_compaction_store`], contract 179 revision
+    /// 2026-09-02): a manual round is the same rebuild strategy, so it
+    /// restores recent files identically — b5a00b6 review C5 (the spec's
+    /// "含 auto 与 manual" was implemented for one path only).
     ///
     /// # Errors
     ///

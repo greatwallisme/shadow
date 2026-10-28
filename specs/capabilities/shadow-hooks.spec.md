@@ -258,9 +258,15 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   测试:
     过滤: test_hook_timeout_kills_process_group
     层级: 单元
-  假设 hook 命令 `sh -c "sleep 300 &"` 且 hook 超时设为 0.5s
+  假设 hook 命令在后台派生一个携唯一探针 token 的孙进程，且 hook 超时设为 0.5s
   当 hook 执行超时
-  那么 shell 与后台 sleep 均被终止（进程组 kill；用例自证孙进程在宽限期内退出）
+  那么 shell 与后台孙进程均被终止（进程组 kill；用例以有界轮询自证孙进程退出）
+  <!--
+    平台边界：场景由 `#[cfg(unix)]` 用例证明——前提里的 `sh -c` 与探针 `pgrep`
+    都是 unix 面（Windows 走 `cmd /C` 与 job object）。探针 token 唯一化是
+    M1.4 纪律：`pgrep -f` 是子串匹配，裸 `sleep 300` 会观测到并行实例与操作者
+    自己的进程。
+  -->
 
 场景: 信号杀死判失败语义不回归（负例）
   测试:
