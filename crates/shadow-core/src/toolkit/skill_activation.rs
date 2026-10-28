@@ -168,21 +168,33 @@ impl SkillActivationState {
 
     /// The skills activated in this session, in first-seen order.
     ///
-    /// `#[cfg(test)]`: the record is a session log — every production face
-    /// only WRITES to it (the turn loop's read detection and the CLI's
-    /// slash submission), so a reader shipped to production would be the
-    /// dead-mechanism shape `guard_zero_production_caller` refuses and
-    /// `dead_code` flags. Tests assert on it; a future surface that renders
-    /// the set promotes it together with its caller.
-    #[cfg(test)]
+    /// Promoted out of `#[cfg(test)]` on 2026-10-27 together with its first
+    /// production reader — the `/status` panel's skill section. The earlier
+    /// doc said a reader would ship "together with its caller"; this IS that
+    /// caller, so the accessor is no longer a dead mechanism.
     #[must_use]
-    pub(crate) fn activated(&self) -> &[String] {
+    pub fn activated(&self) -> &[String] {
         &self.activated
+    }
+
+    /// The discovered skills that are NOT yet activated, in snapshot order.
+    ///
+    /// The `/status` panel shows both sides: an operator needs to see what
+    /// is loaded AND what is available, or an empty activation list reads as
+    /// "this session has no skills".
+    #[must_use]
+    pub fn available(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| !self.activated.iter().any(|active| active == name))
+            .collect()
     }
 
     /// Whether `name` was activated in this session.
     ///
-    /// `#[cfg(test)]` for the same reason as [`Self::activated`].
+    /// `#[cfg(test)]` for the same reason as [`Self::activated`] was: no
+    /// production face asks a yes/no question about one skill yet.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn is_activated(&self, name: &str) -> bool {
@@ -236,6 +248,33 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// plain tests). Locks are short and never held across an await; a poisoned
 /// guard is recovered (the state is a plain log, not an invariant bearer).
 pub type SharedSkillActivations = std::sync::Arc<std::sync::Mutex<SkillActivationState>>;
+
+/// The snapshot a `/status` face renders: what is loaded this session versus
+/// what could still be activated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillActivationSummary {
+    /// Activated skills, first-seen order.
+    pub activated: Vec<String>,
+    /// Discovered skills not yet activated, snapshot order.
+    pub available: Vec<String>,
+}
+
+impl SkillActivationSummary {
+    /// Reads a shared record under its short lock. A poisoned guard recovers
+    /// the state (it is a plain log, not an invariant bearer); a context
+    /// without a skills face yields the empty summary.
+    #[must_use]
+    pub fn read(record: Option<&SharedSkillActivations>) -> Self {
+        let Some(record) = record else {
+            return Self::default();
+        };
+        let state = shadow_protocol::lock::lock(record);
+        Self {
+            activated: state.activated().to_vec(),
+            available: state.available().into_iter().map(str::to_owned).collect(),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

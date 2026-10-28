@@ -957,6 +957,18 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   当 载入配置
   Then 载入报错且报错文本列出 `sync` / `async` / `asyncrewake` 全部合法词汇
 
+### Rule: hook-name-key — 钩子的操作者可见名字
+
+场景: name 键解析、缺省与拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_config_name_resolves_and_rejects_blank
+    层级: 单元
+  假设 `[hooks.<event>]` 分别声明 `name = "audit"`、不声明、声明空白串、声明非字符串
+  当 载入配置
+  Then 第一种解析出该名字；缺省为无名（保持旧渲染）；空白与错误类型各自报具名错误
+    （配置解析只读已知键，`name` 在加键前会被静默忽略——那是最糟的形态，看着像配了）
+
 <!-- 来源: REQ-SHADOW-042-CONFIG -->
 ### Rule: hooks-session-env-key — session_env 配置键
 

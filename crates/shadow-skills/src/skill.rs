@@ -1,5 +1,6 @@
 //! Agent Skills: SKILL.md parsing and the skill model (contract 017).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -37,6 +38,38 @@ pub struct Skill {
     /// `version`, rendered into the listing row (metadata for the model and
     /// the operator; no runtime behavior reads it).
     pub version: Option<String>,
+    /// `license`: the license covering the skill, either an SPDX-style name
+    /// or a reference to a bundled license file (Agent Skills spec). Like
+    /// `version` this is DECLARATIVE metadata — no runtime path reads it,
+    /// and it is deliberately not rendered into the model-facing listing row
+    /// (it would spend listing budget on a provenance fact the model never
+    /// acts on). An absent field is `None`, not an empty string.
+    pub license: Option<String>,
+    /// `compatibility`: the skill's environment requirements — intended
+    /// product, required system packages, network access (Agent Skills
+    /// spec, ≤ 500 characters). Declarative like `license`: no runtime
+    /// path reads it and it is deliberately not rendered into the
+    /// model-facing listing row (the model never acts on it before loading
+    /// the skill; the body states what the procedure actually needs). An
+    /// absent or empty value is `None`.
+    pub compatibility: Option<String>,
+    /// `metadata`: the Agent Skills spec's free-form `string -> string`
+    /// mapping for properties the spec does not define (author, homepage,
+    /// tags, ...). DECLARATIVE like `license`/`compatibility`: no runtime
+    /// path reads it and it is not rendered into the listing row. Absent
+    /// (or an empty block) is an empty map. Keys keep their authored
+    /// spelling; the map is ordered so a fingerprint over it is stable.
+    ///
+    /// The value is the spec's INDENTED block form (`metadata:` followed by
+    /// two-space-indented `key: value` lines — see [`parse_fields`]); values
+    /// are kept verbatim (quotes included, like `description`), an entry
+    /// with an empty key or value is dropped, and a duplicate key follows
+    /// the same last-assignment-wins rule as the scalar fields. An inline
+    /// value (`metadata: {author: x}`), a JSON-style nested object, or a
+    /// block scalar (`|` / `>`) is NOT parsed and leaves the map empty —
+    /// the spec vocabulary here is a flat string map, and silently inventing
+    /// a wider grammar would misread authored content.
+    pub metadata: BTreeMap<String, String>,
     /// `allowed-tools`: a DECLARATIVE list of the tools the skill's own
     /// procedure relies on. Contract 234 retired the enforcement contract
     /// 217 had built on it, so **no runtime path gates a tool call on this
@@ -164,6 +197,9 @@ struct SkillMeta {
     description: Option<String>,
     when_to_use: Option<String>,
     version: Option<String>,
+    license: Option<String>,
+    compatibility: Option<String>,
+    metadata: BTreeMap<String, String>,
     allowed_tools: Vec<String>,
     paths: Vec<String>,
     user_invocable: Option<bool>,
@@ -197,6 +233,9 @@ pub fn parse_skill(path: &Path, content: &str) -> Result<Skill, SkillError> {
         description,
         when_to_use: meta.when_to_use,
         version: meta.version,
+        license: meta.license.filter(|l| !l.is_empty()),
+        compatibility: meta.compatibility.filter(|c| !c.is_empty()),
+        metadata: meta.metadata,
         allowed_tools: meta.allowed_tools,
         paths: meta.paths,
         user_invocable: meta.user_invocable.unwrap_or(true),
@@ -221,12 +260,49 @@ fn parse_frontmatter(path: &Path, content: &str) -> Result<(SkillMeta, String), 
 }
 
 /// Parses `key: value` frontmatter lines into metadata.
+///
+/// One key has a BLOCK form: `metadata:` opens a block whose entries are
+/// `key: value` lines indented under it (the Agent Skills spec's flat
+/// `string -> string` map). A top-level line closes the block. Blank lines
+/// neither open nor close it. Lines indented DEEPER than the block's own
+/// entries are a nested value the flat map cannot hold, so they are not
+/// flattened into bogus keys.
 fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError> {
     let mut meta = SkillMeta::default();
-    for line in frontmatter.lines() {
-        let line = line.trim();
+    // `metadata:` block state: whether one is open, and the indentation depth
+    // of its first entry (learned from that line, since the header itself is
+    // unindented).
+    let mut in_metadata = false;
+    let mut metadata_base: Option<usize> = None;
+    for raw in frontmatter.lines() {
+        let line = raw.trim();
         if line.is_empty() {
             continue;
+        }
+        let indent = leading_indent(raw);
+        if in_metadata {
+            if indent == 0 {
+                in_metadata = false;
+                metadata_base = None;
+            } else {
+                let base = *metadata_base.get_or_insert(indent);
+                // An entry indented deeper than the block's first entry is a
+                // nested value the flat map cannot hold: not flattened into
+                // bogus keys.
+                if indent <= base
+                    && let Some((entry_key, entry_value)) = line.split_once(':')
+                {
+                    let entry_key = entry_key.trim();
+                    let entry_value = entry_value.trim();
+                    // A value-less entry has nothing to carry; the map's
+                    // "absent means empty" state covers it.
+                    if !entry_key.is_empty() && !entry_value.is_empty() {
+                        meta.metadata
+                            .insert(entry_key.to_owned(), entry_value.to_owned());
+                    }
+                }
+                continue;
+            }
         }
         let Some((key, value)) = line.split_once(':') else {
             return Err(SkillError::InvalidValue {
@@ -250,6 +326,16 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
                 }
             }
             "version" => meta.version = Some(value.to_owned()),
+            "license" => meta.license = Some(value.to_owned()),
+            "compatibility" => meta.compatibility = Some(value.to_owned()),
+            "metadata" => {
+                // The header carries no inline value in the spec's block
+                // form. A non-empty value here is an inline mapping the flat
+                // grammar does not read; the block (if any) still parses
+                // below, so the header neither errors nor invents entries.
+                in_metadata = value.is_empty();
+                metadata_base = None;
+            }
             "allowed-tools" | "allowed_tools" => {
                 meta.allowed_tools = shadow_frontmatter::parse_list(value);
             }
@@ -278,6 +364,22 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
         }
     }
     Ok(meta)
+}
+
+/// Counts a raw frontmatter line's leading whitespace in COLUMNS (a tab
+/// advances to the next multiple of 8), so an all-tab file and an all-space
+/// file order their entries the same way. Only the relative depth matters
+/// here: entries of one `metadata:` block must land at the same depth.
+fn leading_indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|ch| ch.is_whitespace())
+        .fold(0, |column, ch| {
+            if ch == '\t' {
+                column + 8 - column % 8
+            } else {
+                column + 1
+            }
+        })
 }
 
 /// Parses the `paths` field through the shared list syntax and validates

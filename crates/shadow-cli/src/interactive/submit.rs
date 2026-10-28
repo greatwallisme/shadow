@@ -1,0 +1,980 @@
+//! The submit and command-table cluster: the line classifier, the
+//! `SubmitRoute` grammar, the slash/host command tables, and the `!` harness
+//! shell. (The MCP prompt expansion and the two command-table REBUILDS live in
+//! [`super::mcp_face`] — those mutate the table, this module only reads it.)
+//!
+//! This is the "what did the operator just type" layer. It is pure: every
+//! entry takes the raw line (or the event it produced) and returns a typed
+//! route or a rendered event — no turn driving, no session mutation beyond the
+//! event the caller applies.
+//!
+//! THE BODIES ARE MOVED VERBATIM (opt-cli §四 target). Only the four-space
+//! de-indent is mechanical. The command tables and the route grammar are
+//! frozen surface (`cli_contract`, contract 009/223), so a reordered arm here
+//! would be a behaviour change, not a refactor.
+
+use std::path::PathBuf;
+
+use crossterm::event::Event;
+use std::str::FromStr as _;
+
+use crossterm::event::{KeyCode, KeyEventKind};
+use shadow_core::agent::{AgentLoop, Clock as _, SystemClock};
+use shadow_core::builtin::run_shell_direct;
+use shadow_tui::render::Model;
+
+use super::{HOST_QUIT_SLASH, HOST_SLASH_TABLE, MINIMAL_FILTERED_BUILTINS, MINIMAL_FILTERED_HOST};
+
+/// The outcome of a submitted prompt line (contract 131): `/quit` and
+/// `/exit` exit, everything else is a prompt (the `/compact` command keeps
+/// its existing path in the loop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// The submitted line was a quit command.
+    Quit,
+    /// The submitted line is an ordinary prompt.
+    Prompt,
+}
+
+/// Classifies a submitted line as a quit command or a prompt (pure).
+#[must_use]
+pub fn classify_submit(line: &str) -> SubmitOutcome {
+    // S14 (2026-10-06 收口评审): the tokenizer is the parse_command_line
+    // single source — the hand-rolled prefix strip treated `/quit now` as a
+    // prompt (the "name" was the whole tail), while every other host face
+    // parsed `quit`.
+    let name = shadow_commands::parse_command_line(line).map_or("", |(name, _)| name);
+    if HOST_QUIT_SLASH.contains(&name) {
+        SubmitOutcome::Quit
+    } else {
+        SubmitOutcome::Prompt
+    }
+}
+
+/// Whether `name` stays registered on the builtin command face for
+/// `profile` (contract 207) — the denylist definition of the filter. The
+/// constructor realizes it as the retained allowlist; the whole-set test
+/// (`test_minimal_command_surface_filtered`) pins the two against each
+/// other, so a builtin added to the stock table turns the drift loud
+/// instead of silently absent under Minimal.
+#[must_use]
+pub(crate) fn builtin_command_allowed(
+    profile: shadow_protocol::StartupProfile,
+    name: &str,
+) -> bool {
+    !(profile.is_minimal() && MINIMAL_FILTERED_BUILTINS.contains(&name))
+}
+
+/// Whether `name` stays registered on the host-routed command face for
+/// `profile` (contract 207) — the single predicate the completion menu,
+/// the host-args notice and the `/mcp` route arm consume.
+#[must_use]
+pub(crate) fn host_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
+    !(profile.is_minimal() && MINIMAL_FILTERED_HOST.contains(&name))
+}
+
+/// The dispatcher for one session profile (contract 207): Full is the
+/// stock builtin table verbatim (`CommandDispatcher::new`); Minimal walks
+/// the SAME full stock enumeration and drops the names the
+/// [`builtin_command_allowed`] filter denies, so the denylist stays the
+/// single production source of the filter and `dispatch` itself answers
+/// the unknown-command error (no post-dispatch veto, no second command
+/// table). Minimal now LITERALLY derives from the stock table (commands
+/// N-4, 批4c1), so nothing can "silently miss" — what the whole-set test
+/// pins instead is the RETAINED literal set and the denylist's effect, so
+/// a denylist regression or an accidental stock-table removal turns red.
+#[must_use]
+pub(crate) fn dispatcher_for_profile(
+    profile: shadow_protocol::StartupProfile,
+) -> shadow_commands::CommandDispatcher {
+    if !profile.is_minimal() {
+        return shadow_commands::CommandDispatcher::new();
+    }
+    // Minimal now LITERALLY derives from the stock table (commands N-4,
+    // 批4c1): walk `CommandDispatcher::new()`'s own registration and drop
+    // the names the filter denies. The previous hand-written ten-name list
+    // was a second command table the denylist could not see into — a
+    // builtin could only be caught by the whole-set test after the fact.
+    let stock = shadow_commands::CommandDispatcher::new();
+    let mut dispatcher = shadow_commands::CommandDispatcher::default();
+    for name in stock.names() {
+        if !builtin_command_allowed(profile, name) {
+            continue;
+        }
+        if let Some(command) = stock.get(name) {
+            dispatcher.register(name, command.clone());
+        }
+    }
+    dispatcher
+}
+
+/// Renders a filtered command line through the dispatcher (contract 207):
+/// the three filtered route arms (`/dream`, `/remember`, `/mcp`) hand the
+/// name back to the registry so a Minimal session sees the exact
+/// unknown-command shape any unregistered name produces — never a
+/// domain-specific notice that would betray the filter.
+pub(crate) async fn render_filtered_dispatch(
+    dispatcher: &shadow_commands::CommandDispatcher,
+    name: &str,
+    model: &mut Model,
+) {
+    match dispatcher.dispatch(name, "").await {
+        // The filtered route arms only ever hand BUILT-IN names back (the
+        // Minimal filter domain); a custom expansion would mean a custom
+        // command claimed a filtered host name, which the assembly's
+        // built-in protection forbids. The notice face covers both payload
+        // shapes without inventing a second route.
+        shadow_commands::CommandResult::Output(text)
+        | shadow_commands::CommandResult::Expansion(text) => model.info_notice(text),
+        shadow_commands::CommandResult::Error(e) => {
+            model.apply(transient_error_event("command", &e.to_string()));
+        }
+    }
+}
+
+/// The full slash-command universe offered to the completion menu
+/// (contract 142 revision): the dispatcher entries (name + description)
+/// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
+/// on a name collision (it registered the name first, so its meaning never
+/// changes). One assembly point so the menu, the fuzzy matcher and the
+/// event loop cannot drift apart.
+#[must_use]
+pub fn completion_slash_entries(
+    dispatcher_entries: &[(String, String)],
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Vec<(String, String)> {
+    let mut entries = dispatcher_entries.to_vec();
+    for host in HOST_SLASH_TABLE
+        .iter()
+        .filter(|entry| entry.visible && host_command_allowed(startup_profile, entry.name))
+    {
+        if !entries.iter().any(|(name, _)| name == host.name) {
+            entries.push((host.name.to_owned(), host.description.to_owned()));
+        }
+    }
+    entries
+}
+
+/// The Command arm's skill decision (contract 142 revision): `Some` when
+/// the line's command token names a user-invocable skill the dispatcher
+/// does not claim — the returned text is the expanded skill submission;
+/// `None` keeps the dispatcher path. Pure, so the priority order
+/// (built-ins, already decided by `route_submit`, then dispatcher, then
+/// skills) is directly testable: an existing command's meaning never
+/// changes when a skill shares its name.
+#[must_use]
+pub fn skill_line_override<'a>(
+    line: &str,
+    dispatcher_names: impl IntoIterator<Item = &'a str>,
+    sources: &crate::completion::CompletionSources,
+) -> Option<String> {
+    let name = shadow_commands::parse_command_line(line)?.0;
+    if dispatcher_names.into_iter().any(|known| known == name) {
+        return None;
+    }
+    crate::completion::expand_skill_line(line, sources)
+}
+
+/// The Command arm's host-argument decision (contract 183 revision): `Some`
+/// carries the accurate notice for a HOST-only slash command submitted WITH
+/// arguments. Every [`HOST_SLASH_TABLE`] entry is argument-free (hidden
+/// aliases included — hidden means "not in the menu", never "takes
+/// arguments"), so the honest answer is "takes no arguments" — the
+/// dispatcher's generic "unknown command `/name`" would deny a command the
+/// host itself routes, which misdirects the operator (the review finding:
+/// `/mcp docs-rs` reported `/mcp` as unknown while bare `/mcp` opens the
+/// panel). `None` keeps the dispatcher path: a dispatcher-claimed name keeps
+/// its own argument handling, the arg-less form never reaches the Command
+/// arm (earlier host routes), and a guarded token (`/mcpdocs`) or the colon
+/// form (`/mcp:docs-rs`, one whole unknown token) is genuinely unknown.
+/// Pure, so the host-vs-dispatcher priority is directly testable.
+#[must_use]
+pub(crate) fn host_args_notice<'a>(
+    line: &str,
+    dispatcher_names: impl IntoIterator<Item = &'a str>,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Option<String> {
+    let (token, rest) = shadow_commands::parse_command_line(line)?;
+    if token.is_empty() {
+        return None;
+    }
+    if rest.trim().is_empty() || dispatcher_names.into_iter().any(|known| known == token) {
+        return None;
+    }
+    HOST_SLASH_TABLE
+        .iter()
+        .any(|entry| entry.name == token && host_command_allowed(startup_profile, entry.name))
+        .then(|| format!("`/{token}` takes no arguments — submit `/{token}` alone"))
+}
+
+/// Where a submitted line routes (contracts 141/142): the quit commands keep
+/// their existing priority, `/compact` keeps its host-driven compaction path,
+/// a `!` / `!!` line becomes a direct shell exec, any other slash line goes
+/// to the command dispatcher, and everything else stays an ordinary prompt.
+/// Pure, so the routing table is directly testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRoute {
+    /// The submitted line was a quit command.
+    Quit,
+    /// The compaction command (host-driven path, contract 066): carries the
+    /// operator's optional focus text (`/compact [instructions]`, contract
+    /// 027 revision).
+    Compact(
+        /// The text after `/compact` (`None` when absent).
+        Option<String>,
+    ),
+    /// The partial-compact pivot picker (contract 199): `/compact select` —
+    /// the EXACT word only; `/compact selectable` keeps the full-round
+    /// custom-instruction semantics above.
+    CompactSelect,
+    /// The clear command (contract 178): a fresh conversation in a fresh
+    /// session file — the claude-code `/clear` (`/reset` / `/new`) parity.
+    Clear,
+    /// The dream command (host-driven memory consolidation, contract 160).
+    Dream,
+    /// The remember command with its text body (host-driven manual memory
+    /// append, contract 160); empty text is a usage error at the host arm.
+    Remember(
+        /// The text after `/remember` (may be empty — the host reports the
+        /// usage error).
+        String,
+    ),
+    /// A direct shell exec; `excluded` is the `!!` variant whose output never
+    /// enters the model context.
+    Bang {
+        /// Exclude the output from model-context replay (`!!`).
+        excluded: bool,
+        /// The command body without its prefix.
+        command: String,
+    },
+    /// A slash command for the dispatcher (`/name args`).
+    Command(
+        /// The full command line as submitted.
+        String,
+    ),
+    /// The effort command (contract 182): runtime reasoning-effort adjust,
+    /// host-driven like `/compact` — carries the parsed level (`None` when
+    /// absent: the show-current form) or the usage error text.
+    Effort(Result<Option<shadow_provider::EffortLevel>, String>),
+    /// The MCP panel command (contract 183 revision): a purely local
+    /// presentation — all wired servers (or the empty state), tools expanded
+    /// in the panel. No model turn, no session event. Parameter forms are
+    /// retired: `/mcp` alone is the route.
+    Mcp,
+    /// The status command (contract 190): the cache-diagnostics panel — a
+    /// purely local floating-card snapshot fed by the live window's
+    /// `status_text`. No model turn, no session event; the dispatcher's
+    /// `status` builtin stays the non-interactive fallback.
+    Status,
+    /// The vault panel command (REQ-SHADOW-040-TUI): a purely local
+    /// read-only entry inventory plus the in-panel masked unlock input. No
+    /// model turn, no session event; the CLI `shadow vault` face stays the
+    /// management surface.
+    Vault,
+    /// The reload command (contract 228): re-scans the hot-reload classes
+    /// and swaps the live faces. Host-driven like `/effort` — the
+    /// dispatcher's `reload` builtin stays the non-interactive usage
+    /// fallback. No argument form.
+    Reload,
+    /// The resume command (contract 192): `None` opens the picker, `Some`
+    /// resolves the argument by the UUID-title grammar — an exact hit
+    /// resumes directly, an ambiguous title opens the picker prefilled.
+    /// Idle-only: the mid-turn submit arm refuses the route with a notice.
+    Resume(
+        /// The text after `/resume` (`None` when absent).
+        Option<String>,
+    ),
+    /// The rename command (contract 192): sets the session title via a
+    /// `user`-sourced `session_title_set` record. Empty text is the
+    /// show-current form. The target is the ACTIVE session unless a picker
+    /// rename staged one.
+    Rename(
+        /// The title text (may be empty — the host shows the current title).
+        String,
+    ),
+    /// The rewind command (contract 193): opens the checkpoint picker
+    /// (idle-only; the mid-turn submit arm refuses with a notice). No
+    /// argument form exists — any trailing text is ignored, the `/status`
+    /// discipline.
+    Rewind,
+    /// The experimental command (contract 221): browse and toggle the
+    /// runtime feature flags — a purely local state read/write, no model
+    /// turn, no session event. Carries the parsed action or the usage
+    /// error text; the host arm holds the session's flag state.
+    Experimental(Result<ExperimentalAction, String>),
+    /// The cd command (contract 230): move the session working directory
+    /// through the shared slot, re-assemble the prompt and re-root the
+    /// extension watcher. `None` is the bare show-current form; the
+    /// argument resolves at the apply arm (a bad path is an arm-level
+    /// error). Idle-only like `/reload`.
+    Cd(
+        /// The text after `/cd` (`None` when absent).
+        Option<String>,
+    ),
+    /// The add-dir command (contract 232): join a directory to the
+    /// session's additional working-directory set through the shared slot,
+    /// extend the sandbox boundary, re-assemble the prompt and arm an
+    /// extension watcher for the new root. `None` is the bare show-list
+    /// form; the argument resolves at the apply arm (a bad path is an
+    /// arm-level error). Idle-only like `/cd`.
+    AddDir(
+        /// The text after `/add-dir` (`None` when absent).
+        Option<String>,
+    ),
+    /// An ordinary prompt (the only route that can reach the provider).
+    Prompt,
+}
+
+/// One parsed `/experimental` action (contract 221): the argument grammar
+/// of the runtime flag surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExperimentalAction {
+    /// `/experimental` — render the catalogue.
+    List,
+    /// `/experimental <name>` — flip the named flag.
+    Flip {
+        /// The flag name.
+        name: String,
+    },
+    /// `/experimental <name> on|off` — set the named flag explicitly.
+    Set {
+        /// The flag name.
+        name: String,
+        /// The explicit target value.
+        value: bool,
+    },
+}
+
+/// Advances the runtime permission mode by one shift+tab step (contract
+/// 182): `ask ⇄ allow` shuttle; `never` is not in the cycle — it only ever
+/// exists as the configured starting point (or the `--no-approve` fold,
+/// review C1), and one press leaves it for `ask` (the CC `bypass → default`
+/// leave semantics). The write goes through the SAME single-source mapping
+/// the startup assembly uses (review C2 — no second match table), and
+/// nothing is persisted.
+pub(crate) fn cycle_runtime_mode(
+    context: &shadow_core::ToolContext,
+    mode: &mut shadow_tui::render::PermissionMode,
+) {
+    let next = match mode {
+        shadow_tui::render::PermissionMode::Ask => shadow_tui::render::PermissionMode::Allow,
+        _ => shadow_tui::render::PermissionMode::Ask,
+    };
+    // The display vocabulary's labels are the mode-string vocabulary: the
+    // label feeds the single source instead of a parallel table.
+    let (policy, never) = crate::approval_policy_for_mode(next.label());
+    if let Some(gate) = context.permission() {
+        gate.set_policy(policy);
+        gate.set_no_approve(never);
+    }
+    *mode = next;
+}
+
+/// The status-bar display mode for one runtime mode string (contract 182):
+/// the injection-side projection through the single-source mapping. When the
+/// `--no-approve` flag is present in an `ask` session, the fold is to
+/// `never` — the deny the flag installs IS the never mode (the equivalence
+/// documented on `permission_model`), so the bar shows the live gate's
+/// truth (review C1). Under `allow` the allow policy dominates the gate and
+/// the display stays `allow`.
+#[must_use]
+pub(crate) fn display_mode(mode: &str, no_approve: bool) -> shadow_tui::render::PermissionMode {
+    if no_approve && mode != "allow" {
+        return shadow_tui::render::PermissionMode::Never;
+    }
+    match crate::approval_policy_for_mode(mode) {
+        (shadow_execpolicy::ApprovalPolicy::Never, _) => shadow_tui::render::PermissionMode::Allow,
+        (_, true) => shadow_tui::render::PermissionMode::Never,
+        _ => shadow_tui::render::PermissionMode::Ask,
+    }
+}
+
+/// Projects the provider effort vocabulary onto the status-bar display
+/// vocabulary (contract 182): the two enums are deliberately separate so
+/// `shadow-tui` never depends on the provider crate.
+#[must_use]
+pub(crate) fn cli_effort_to_display(
+    effort: shadow_provider::EffortLevel,
+) -> shadow_tui::render::EffortLevel {
+    match effort {
+        shadow_provider::EffortLevel::Low => shadow_tui::render::EffortLevel::Low,
+        shadow_provider::EffortLevel::Medium => shadow_tui::render::EffortLevel::Medium,
+        shadow_provider::EffortLevel::High => shadow_tui::render::EffortLevel::High,
+        shadow_provider::EffortLevel::Max => shadow_tui::render::EffortLevel::Max,
+    }
+}
+
+/// The `/experimental` usage error for an unparseable argument (contract
+/// 221): names the offending token and restates the grammar.
+pub(crate) fn experimental_usage(offending: &str) -> String {
+    format!("invalid argument `{offending}` (usage: /experimental [<name> [on|off]])")
+}
+
+/// Parses the `/experimental` argument tail (contract 221): no argument is
+/// the list form, `<name>` flips, `<name> on|off` sets, anything else is
+/// the usage error the host arm renders.
+pub(crate) fn parse_experimental(arg: &str) -> Result<ExperimentalAction, String> {
+    if arg.is_empty() {
+        return Ok(ExperimentalAction::List);
+    }
+    let mut parts = arg.split_whitespace();
+    let name = parts.next().unwrap_or_default();
+    match parts.next() {
+        None => Ok(ExperimentalAction::Flip {
+            name: name.to_owned(),
+        }),
+        Some("on") => match parts.next() {
+            None => Ok(ExperimentalAction::Set {
+                name: name.to_owned(),
+                value: true,
+            }),
+            Some(extra) => Err(experimental_usage(extra)),
+        },
+        Some("off") => match parts.next() {
+            None => Ok(ExperimentalAction::Set {
+                name: name.to_owned(),
+                value: false,
+            }),
+            Some(extra) => Err(experimental_usage(extra)),
+        },
+        Some(value) => Err(experimental_usage(value)),
+    }
+}
+
+/// The `/experimental` route (contract 221), `None` when the line is not
+/// this command — the same word-boundary rule as `/effort`:
+/// "/experimentalfoo" is NOT this command.
+pub(crate) fn experimental_route(trimmed: &str) -> Option<SubmitRoute> {
+    let rest = trimmed
+        .strip_prefix("/experimental")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))?;
+    // Parse here so the route carries the outcome — the host arm only
+    // applies state and renders.
+    Some(SubmitRoute::Experimental(parse_experimental(rest.trim())))
+}
+
+/// Runs one parsed `/experimental` action against the session's flag state
+/// (contract 221). Pure over the flag state so every output face is
+/// directly testable. The Minimal filter face is NOT here — it lives once,
+/// in the host arm's `render_filtered_dispatch`, ahead of the parse
+/// outcome. Errors are named, never silent.
+pub(crate) fn experimental_output(
+    state: &shadow_flags::FlagState,
+    action: &ExperimentalAction,
+) -> Result<String, String> {
+    let now = chrono::Utc::now();
+    match action {
+        ExperimentalAction::List => Ok(shadow_flags::ExperimentalCommand::render(state, now)),
+        ExperimentalAction::Flip { name } => {
+            let value = !state.is_enabled(name);
+            shadow_flags::ExperimentalCommand::apply(state, name, value, now)
+                .map_err(|error| error.to_string())
+        }
+        ExperimentalAction::Set { name, value } => {
+            shadow_flags::ExperimentalCommand::apply(state, name, *value, now)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one routing table per submitted line: the arm ORDER is the priority contract (141/142/160/178/207/221), and splitting the table hides it"
+)]
+#[must_use]
+pub(crate) fn route_submit(line: &str) -> SubmitRoute {
+    if matches!(classify_submit(line), SubmitOutcome::Quit) {
+        return SubmitRoute::Quit;
+    }
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("/compact") {
+        // Word-boundary rule (the /dream discipline): "/compactfoo" is NOT
+        // the compact command — it falls through to the generic slash arm.
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let instructions = rest.trim();
+            // The pivot-picker subcommand is the EXACT word (contract 199):
+            // any other argument keeps the full-round custom-instruction
+            // semantics — "/compact selectable" compacts with that focus.
+            if instructions == "select" {
+                return SubmitRoute::CompactSelect;
+            }
+            return SubmitRoute::Compact(
+                (!instructions.is_empty()).then(|| instructions.to_owned()),
+            );
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/clear")
+        .or_else(|| trimmed.strip_prefix("/reset"))
+        .or_else(|| trimmed.strip_prefix("/new"))
+    {
+        // `/reset` and `/new` are /clear aliases (the claude-code parity; no
+        // independent command exists under either name).
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return SubmitRoute::Clear;
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/dream")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Same word-boundary rule as `/remember`: "/dreamxyz" is NOT the
+        // dream command (it falls through to the generic slash arm, where a
+        // user-defined command or the unknown-command notice handles it) —
+        // a bare prefix match would hijack every /dream* line into running
+        // a consolidation pass.
+        let _ = rest;
+        return SubmitRoute::Dream;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/remember")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return SubmitRoute::Remember(rest.trim().to_owned());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/effort")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 182: parse here so the route carries the outcome — the
+        // host arm only applies state and renders the notice. An absent
+        // argument is the show-current form (`None`); an unparseable one is
+        // the usage error the host arm renders.
+        let arg = rest.trim();
+        let parsed = if arg.is_empty() {
+            Ok(None)
+        } else {
+            shadow_provider::EffortLevel::from_str(arg)
+                .map(Some)
+                .map_err(|_original| {
+                    format!("invalid effort level `{arg}` (valid: low / medium / high / max)")
+                })
+        };
+        return SubmitRoute::Effort(parsed);
+    }
+    if let Some(route) = experimental_route(trimmed) {
+        return route;
+    }
+    if trimmed == "/mcp" {
+        // Contract 183 revision: the local MCP panel — `/mcp` alone is the
+        // route; the `/mcp:<name>` / `/mcp <name>` parameter forms are
+        // retired and fall through to the generic slash arm, where the
+        // host-args notice answers the space form ("takes no arguments" —
+        // never the dispatcher's misleading "unknown command `/mcp`") and
+        // "/mcpdocs" / the colon form stay genuinely unknown the way they
+        // always were.
+        return SubmitRoute::Mcp;
+    }
+    if trimmed == "/vault" {
+        // REQ-SHADOW-040-TUI: the local vault panel — `/vault` alone is
+        // the route (no argument forms).
+        return SubmitRoute::Vault;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/status")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 190: the host-intercepted status panel — it must win over
+        // the generic slash arm so the interactive `/status` never reaches
+        // the dispatcher's readiness receipt. Same word-boundary guard:
+        // "/statusxyz" is NOT this command. Arguments are ignored (the
+        // panel has no parameter form), the `/clear` discipline.
+        let _ = rest;
+        return SubmitRoute::Status;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/resume")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 192: same word-boundary rule as `/remember` —
+        // "/resumefoo" is NOT this command. No argument is the picker form.
+        let arg = rest.trim();
+        return SubmitRoute::Resume((!arg.is_empty()).then(|| arg.to_owned()));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/rename")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return SubmitRoute::Rename(rest.trim().to_owned());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/rewind")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 193: same word-boundary rule — "/rewindfoo" is NOT this
+        // command. Arguments are ignored (the picker has no parameter
+        // form), the `/status` discipline.
+        let _ = rest;
+        return SubmitRoute::Rewind;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/reload")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 228: same word-boundary rule — "/reloadfoo" is NOT this
+        // command. No argument form (the reload face takes none).
+        let _ = rest;
+        return SubmitRoute::Reload;
+    }
+    // The `/cd` family (2026-10-03 review F-21): one loop over the
+    // word-boundary commands — the 230 review flagged the boundary rule as
+    // the trap a second hand-rolled copy would diverge on. `None` is the
+    // bare form; the argument resolves at the apply arm.
+    for (word, is_cd) in [("/cd", true), ("/add-dir", false)] {
+        if let Some(rest) = trimmed
+            .strip_prefix(word)
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let arg = rest.trim();
+            let arg = (!arg.is_empty()).then(|| arg.to_owned());
+            return if is_cd {
+                SubmitRoute::Cd(arg)
+            } else {
+                SubmitRoute::AddDir(arg)
+            };
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("!!") {
+        return SubmitRoute::Bang {
+            excluded: true,
+            command: rest.trim().to_owned(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('!') {
+        return SubmitRoute::Bang {
+            excluded: false,
+            command: rest.trim().to_owned(),
+        };
+    }
+    if trimmed.starts_with('/') {
+        return SubmitRoute::Command(trimmed.to_owned());
+    }
+    SubmitRoute::Prompt
+}
+
+/// The rejection notice for a refused `!` submission (contract 141): rendered
+/// through the existing error projection so it is visible in the timeline —
+/// never persisted and never spawned.
+pub(crate) fn bang_rejection_event(message: &str) -> shadow_protocol::Event {
+    transient_error_event("bash_exec", message)
+}
+
+/// A transient operator-facing error event (contracts 141/142): rendered
+/// through the error projection so it is visible in the timeline — never
+/// persisted and never sent to the provider. Timestamps come from the core
+/// clock face, the same authority every persisted event uses.
+pub(crate) fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 0,
+        ts: SystemClock.now(),
+        turn_id: String::new(),
+        kind: shadow_protocol::EventKind::Error {
+            kind: kind.to_owned(),
+            message: message.to_owned(),
+        },
+        origin: None,
+    }
+}
+
+/// The `/mcp` panel snapshot (contract 183 revision): converts the wiring
+/// reports into the render layer's panel state — pure, so the row model is
+/// directly testable. The conversion lives HERE because `shadow-tui` does
+/// not depend on the mcp crate.
+///
+/// `connecting` (contract 186 revision) is the count of declared servers
+/// whose handshakes are still in flight; failed servers ride the panel as
+/// non-navigable rows so an unreachable server never silently disappears.
+pub(crate) fn mcp_panel_from(
+    reports: &[shadow_mcp::McpServerReport],
+    failed: &[String],
+    connecting: usize,
+) -> shadow_tui::render::McpPanel {
+    shadow_tui::render::McpPanel {
+        servers: reports
+            .iter()
+            .map(|report| shadow_tui::render::McpPanelServer {
+                name: report.name.clone(),
+                transport: report.transport.to_owned(),
+                trusted: report.trusted,
+                tools: report
+                    .tools
+                    .iter()
+                    .map(|tool| shadow_tui::render::McpPanelTool {
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        failed: failed.to_vec(),
+        connecting,
+        cursor: 0,
+        expanded: None,
+    }
+}
+
+/// The pending-handshake count for the `/mcp` panel (contract 186
+/// revision): declared servers that have neither landed a report nor been
+/// reported failed, while the background wiring is still live. Zero once
+/// the landing fired, so the connecting state can never linger.
+pub(crate) fn mcp_pending_count(
+    background: &crate::run::McpBackgroundWiring,
+    reports: &[shadow_mcp::McpServerReport],
+    failed: &[String],
+) -> usize {
+    if background.outcomes.is_none() {
+        return 0;
+    }
+    background
+        .servers
+        .iter()
+        .filter(|server| {
+            !reports.iter().any(|report| report.name == server.name)
+                && !failed.iter().any(|name| name == &server.name)
+        })
+        .count()
+}
+
+/// Discovers invocable skills for the slash menu (contract 142): the project
+/// tree plus the global directory, gated by project trust like every other
+/// project-content surface. Parse errors are diagnostics, not fatal.
+/// Contract 207: Minimal skips the discovery face entirely — zero
+/// `SkillLoader` calls, so the menu's skill area is empty and no parse
+/// diagnostic can exist. The trust bit rides the assembly's ONE config read
+/// (the [`TuiAssembly`] field) — a second `load_config()` here was duplicate
+/// I/O, a TOCTOU window and a masked startup failure (shadow-cli review
+/// CLI-9, the same shape the effort path retired).
+pub(crate) fn discover_skills(
+    startup_profile: shadow_protocol::StartupProfile,
+    project_trusted: bool,
+) -> (Vec<shadow_skills::Skill>, Vec<String>) {
+    if startup_profile.is_minimal() {
+        return (Vec::new(), Vec::new());
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // The resolver's None ("no home determinable") passes through untouched:
+    // the loader then skips the global tier entirely — never a CWD-relative
+    // stand-in, which would let a repo-supplied directory impersonate the
+    // operator's globals (review 2026-09-01 on commit 082b5d2).
+    let loader = shadow_skills::SkillLoader::new(
+        cwd,
+        crate::completion::global_skills_dir(),
+        project_trusted,
+    );
+    let (skills, mut errors) = loader.discover();
+    // The untrusted skip hint rides the same notice channel, single-sourced
+    // on the loader: without it a trust-gated skip is indistinguishable
+    // from "no skills exist" (contract 086 observability family).
+    if let Some(hint) = loader.untrusted_skip_diagnostic() {
+        errors.push(hint);
+    }
+    // The errors ride back to the caller: discovery runs INSIDE the alternate
+    // screen, so raw stderr here would corrupt the ratatui grid — the caller
+    // surfaces them as timeline notices instead.
+    (skills, errors)
+}
+
+/// The busy rejection for a second `!` while one is in flight (contract 141):
+/// one command at a time; the operator cancels with Esc first.
+#[must_use]
+pub fn bang_busy_rejection() -> shadow_protocol::Event {
+    bang_rejection_event("a `!` command is already running; press Esc to cancel it first")
+}
+
+/// Guards a direct-exec start (contract 141): an empty command body is
+/// rejected before any spawn attempt.
+///
+/// # Errors
+///
+/// Returns the rejection message for the caller to surface as a visible
+/// error event instead of spawning.
+pub fn start_bang_guard(command: &str) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("`!` needs a command body".to_owned());
+    }
+    Ok(())
+}
+
+/// One finished `!` direct exec's terminal state (contract 141).
+#[derive(Debug, Clone)]
+pub struct BangResult {
+    /// Captured combined output; the shared truncation marker is stamped when
+    /// the byte cap latched (head preserved, tool collection semantics).
+    pub output: String,
+    /// The shell exit code; `None` when cancelled or timed out.
+    pub exit_code: Option<i32>,
+    /// True when the run was killed at the execution-timeout deadline —
+    /// distinguishable from a user cancellation only through this flag
+    /// (contract 141 review fix).
+    pub timed_out: bool,
+}
+
+/// Runs one direct-exec command to its terminal state (contract 141): the
+/// shared local-shell face with NO permission gate and NO sandbox — user
+/// explicit input IS the authorization — bounded by the shared default tool
+/// timeout. Cancelling drops the run future, whose armed process-group guard
+/// kills the whole group; the cancelled result keeps no partial output and no
+/// exit code.
+///
+/// This function holds no agent/provider handle, so a direct exec cannot
+/// reach the provider by construction (the submission never queries). The
+/// timeout is caller-chosen so tests can exercise the deadline path fast.
+///
+/// # Errors
+///
+/// Returns the diagnostic when the platform cannot spawn a POSIX shell.
+pub async fn run_bang_command(
+    command: String,
+    run_timeout: std::time::Duration,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<BangResult, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let run = run_shell_direct(&command, &cwd, run_timeout);
+    tokio::pin!(run);
+    tokio::select! {
+        out = &mut run => match out {
+            Ok(child) => Ok(BangResult {
+                output: child.output,
+                exit_code: child.exit_code,
+                timed_out: child.timed_out,
+            }),
+            Err(e) => Err(e.to_string()),
+        },
+        () = async { let _ = cancel_rx.await; } => {
+            Ok(BangResult {
+                output: String::new(),
+                exit_code: None,
+                timed_out: false,
+            })
+        }
+    }
+}
+
+/// Builds the terminal-state event of one direct exec (contract 141): one
+/// event per run carrying command, output, status and the exclude flag. `seq`
+/// is a placeholder — the session store assigns the real append order on
+/// persist.
+#[must_use]
+pub fn bash_exec_event(
+    turn_id: &str,
+    command: &str,
+    excluded: bool,
+    result: &BangResult,
+) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 0,
+        ts: SystemClock.now(),
+        turn_id: turn_id.to_owned(),
+        kind: shadow_protocol::EventKind::BashExec {
+            command: command.to_owned(),
+            output: result.output.clone(),
+            exit_code: result.exit_code,
+            excluded,
+            timed_out: result.timed_out,
+        },
+        origin: None,
+    }
+}
+
+/// The contract-234 slash activation RECORD: the operator's explicit
+/// `/skill-name` submit is one of the two face every skill shares (the
+/// ONLY face a `disable-model-invocation` skill has — its model read face
+/// is closed). Resolves the line's command token against the assembly-time
+/// snapshot; returns the record event to persist and render, `None` when
+/// the line carries no slash token, the session has no skills face, or the
+/// skill was already activated (re-submitting an active skill, an unknown
+/// or opted-out name). Observation only — no tool call is gated on it.
+/// `seq` is a placeholder — the store assigns the real append order on
+/// persist.
+#[must_use]
+pub(crate) fn skill_slash_activation_event(
+    agent: &AgentLoop,
+    line: &str,
+) -> Option<shadow_protocol::Event> {
+    let name = shadow_commands::parse_command_line(line)?.0;
+    let record = agent.tool_context().skill_activations().get()?;
+    let mut state = shadow_protocol::lock::lock(record);
+    let active = state.record_by_slash(name)?;
+    // The record destructures by value: the event takes the fields without
+    // a second copy of each.
+    let shadow_core::toolkit::RecordedActivation {
+        name: skill,
+        allowed_tools,
+    } = active;
+    Some(shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "skill".to_owned(),
+        kind: shadow_protocol::EventKind::SkillActivated {
+            skill,
+            source: "slash".to_owned(),
+            allowed_tools,
+        },
+        origin: None,
+    })
+}
+
+/// The captured output of one terminal-state BashExec event (the driver's
+/// live-injection step reads the terminal state back off the built event).
+#[must_use]
+pub(crate) fn event_output(event: &shadow_protocol::Event) -> &str {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { output, .. } => output,
+        _ => "",
+    }
+}
+
+/// The exit code of one terminal-state BashExec event.
+#[must_use]
+pub(crate) fn event_exit_code(event: &shadow_protocol::Event) -> Option<i32> {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { exit_code, .. } => *exit_code,
+        _ => None,
+    }
+}
+
+/// Whether one terminal-state BashExec event was a timeout kill.
+#[must_use]
+pub(crate) fn event_timed_out(event: &shadow_protocol::Event) -> bool {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { timed_out, .. } => *timed_out,
+        _ => false,
+    }
+}
+
+/// True when the key event is the Esc cancel for a running direct exec
+/// (contract 141). Kept OUT of [`key_router`] deliberately: the frozen key
+/// surface (contract 130) gains no idle binding — Esc means cancel ONLY while
+/// a direct exec is in flight, so the loop checks this before the reducer.
+#[must_use]
+pub(crate) fn is_bang_cancel_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
+}
+
+/// The git branch short name of `cwd`, or its short directory name outside
+/// a repository (for the footer stats; never fails). Contract 230 review
+/// fix: the label derives from the SESSION cwd — the process cwd never
+/// moves in this codebase (no `process.chdir` discipline), so the pre-fix
+/// one-shot process read pinned the footer label to the launch directory
+/// forever, `/cd` invisible.
+pub(crate) fn current_branch_in(cwd: &std::path::Path) -> String {
+    std::process::Command::new("git")
+        .args([
+            "-C",
+            &cwd.to_string_lossy(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            cwd.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+}

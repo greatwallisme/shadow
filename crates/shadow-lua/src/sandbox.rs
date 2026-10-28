@@ -826,19 +826,22 @@ fn install_registrars(
     let regs = Arc::clone(registrations);
     shadow.set(
         "register_hook",
-        lua.create_function(move |lua, (event, function): (String, mlua::Function)| {
-            let key = lua
-                .create_registry_value(function)
-                .map_err(mlua::Error::external)?;
-            let mut guard = regs
-                .lock()
-                .map_err(|_poisoned| mlua::Error::external("registration lock poisoned"))?;
-            guard.hooks.push(crate::register::RegisteredHook {
-                event,
-                function: key,
-            });
-            Ok(())
-        })?,
+        lua.create_function(
+            move |lua, (event, function, name): (String, mlua::Function, Option<String>)| {
+                let key = lua
+                    .create_registry_value(function)
+                    .map_err(mlua::Error::external)?;
+                let mut guard = regs
+                    .lock()
+                    .map_err(|_poisoned| mlua::Error::external("registration lock poisoned"))?;
+                guard.hooks.push(crate::register::RegisteredHook {
+                    event,
+                    function: key,
+                    name,
+                });
+                Ok(())
+            },
+        )?,
     )?;
     let regs = Arc::clone(registrations);
     shadow.set(

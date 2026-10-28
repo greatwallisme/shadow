@@ -23,6 +23,13 @@ pub struct RegisteredHook {
     pub event: String,
     /// Registry handle to the Lua callable.
     pub function: mlua::RegistryKey,
+    /// The optional THIRD argument naming the hook within its module
+    /// (`shadow.register_hook(event, fn, "lint")`). A module may register
+    /// several hooks on one event, and without a name the operator-facing
+    /// label could only say "this module ran on post_tool_use" — the same
+    /// sentence for every one of them. `None` falls back to the module name
+    /// alone.
+    pub name: Option<String>,
 }
 
 /// A slash command a script registered via `shadow.register_command`.

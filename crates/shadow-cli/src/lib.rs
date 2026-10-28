@@ -1541,6 +1541,10 @@ enabled = false
 # matcher = "bash*"
 # timeout_ms = 3000
 # mode = "async"                   # 可选：sync（默认，派发流等待）| async（后台执行）| asyncrewake（后台+完成通告，blocking 完成唤起 agent）
+# name = "guard"                   # 可选：这条 hook 的操作者可见名字。同一事件在
+#                                  # 多层/多个 lua 插件上各挂一条时（都很常见），
+#                                  # 不命名则时间线与 /status 只能显示 "config"，
+#                                  # 无法区分是哪条在跑；命名后显示为 "guard"。
 # [hooks.user_prompt_submit.http]
 # url = "https://audit.example/prompt"
 # method = "POST"

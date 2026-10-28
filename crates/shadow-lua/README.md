@@ -92,8 +92,11 @@ shadow.register_tool(
 （模型收到的是文本，不是 Lua 对象）。
 
 `shadow.register_command` 注册斜杠命令（REQ-SHADOW-043：命令通道消费，批 6 起 live）。
-`shadow.register_hook(event, fn)` 注册生命周期钩子：`event` 是 hooks 事件词表的
-snake_case 名（如 `post_tool_use`），处理函数收一参
+`shadow.register_hook(event, fn[, name])` 注册生命周期钩子：`event` 是 hooks 事件词表的
+snake_case 名（如 `post_tool_use`）。第三个参数可选，给这条 hook 在模块内命名
+（`shadow.register_hook("post_tool_use", lint, "lint")`）——操作者界面上的归属显示为
+`<模块名>#<name>`；不给就只显示模块名。一个模块在同一事件上挂多条 hook 时，
+命名是唯一能把它们区分开的手段。处理函数收一参
 `{ context = <context JSON 字符串> }`（与命令 hook 的 stdin 文档同形，字段见
 `crates/shadow-hooks` 的 context document）；返回 nil 或字符串 = 放行（exit 0），
 返回 table = 序列化为 stdout，且 `decision = "block"|"blocked"` 时按 exit 2
@@ -151,12 +154,16 @@ Global 级免的只有项目信任门——不需要 `SHADOW_TRUST_PROJECT=1`。
 
 | 面 | 对应 CC | 行为 |
 | --- | --- | --- |
-| `user_prompt_submit` hook | UserPromptSubmit 注入 | 回合起始注入计划视图 |
-| `post_tool_use` hook | PostToolUse 提醒 | 计划文件写后同步提醒 + 并行写守卫 |
-| `stop` hook | Stop 完成门 | **仅 `.mode` 含 `gate` 时**阻断 |
+| `user_prompt_submit` hook（`inject-plan`） | UserPromptSubmit 注入 | 回合起始注入计划视图 |
+| `post_tool_use` hook（`sync-reminder`） | PostToolUse 提醒 | 计划文件写后同步提醒 + 并行写守卫 |
+| `stop` hook（`completion-gate`） | Stop 完成门 | **仅 `.mode` 含 `gate` 时**阻断 |
 | `/plan` 命令 | `/plan` | 操作员显式拉取，不受视图抑制 |
 | `plan_update` 工具 | 模型编辑 task_plan.md | 语义化改阶段状态 / Next Step，原地逐行替换 |
 | `/session-catchup` 命令 | `session-catchup.py` | 跨会话补课：no-history / metadata / replay |
+
+括号里是各 hook 的 `register_hook` 名字：它们让 `/status` 与时间线上的归属显示为
+`planning#inject-plan` 这种形态。同一事件上装多个插件时（例如全局装了
+`code-quality`，两者都在 `post_tool_use` 上挂钩），名字是唯一能把它们区分开的东西。
 
 **格式与 CC 逐字节兼容**：`### Phase` 标题、`**Status:** complete` 字面量、
 `- [ ]` 勾选框沿用 CC 拼写。`.planning/` 已 gitignore，CC 与 shadow 共读同一份计划。

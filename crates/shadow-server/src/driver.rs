@@ -493,6 +493,11 @@ impl ServeDriver for ServeHarness {
             let prompt_event = guard
                 .submit_prompt_with_images(text, images)
                 .map_err(|e| SubmitError::Invalid(e.to_string()))?;
+            // C2: an accepted client prompt is serve's attended submission —
+            // it re-arms the unattended completion chain.
+            if let Some(runner) = guard.context().subagent() {
+                runner.reset_completion_chain();
+            }
             // Subscribe BEFORE `start` so no event can race the
             // subscription (F5: the live bus feeds the stream DURING the
             // turn).
@@ -579,8 +584,62 @@ impl ServeDriver for ServeHarness {
                             // The turn ended; drain whatever the bus still
                             // holds so the stream tail is never truncated
                             // behind the completion arm.
-                            while let Ok(event) = live.try_recv() {
-                                forwarder.forward(&tx, event).await;
+                            //
+                            // A ring OVERRUN is the case the old drain missed
+                            // (2026-10-28): `try_recv` answers `Lagged(n)` once
+                            // the receiver has fallen out of the 256-slot ring,
+                            // and the loop treated that as "nothing left". A
+                            // turn that streams more than 256 events while the
+                            // select keeps preferring the drive arm loses its
+                            // TAIL that way — including `turn_completed`, so
+                            // the connection saw a stream end without its
+                            // boundary and (correctly, by contract) closed,
+                            // resetting the socket under the client.
+                            //
+                            // The authoritative recovery is the turn's own
+                            // returned batch: every emitted event lands there
+                            // (`EventPlane::emit` pushes to both faces), so the
+                            // events the ring dropped are recoverable by seq.
+                            let mut ring_overran = false;
+                            loop {
+                                match live.try_recv() {
+                                    Ok(event) => forwarder.forward(&tx, event).await,
+                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(
+                                        skipped,
+                                    )) => {
+                                        // Keep draining: the ring keeps its
+                                        // newest slots, so the loop continues
+                                        // from the surviving head.
+                                        ring_overran = true;
+                                        forwarder
+                                            .forward(
+                                                &tx,
+                                                stream_gap_event(format!(
+                                                    "the stream fell {skipped} more events                                                      behind; the session file keeps the                                                      full stream"
+                                                )),
+                                            )
+                                            .await;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if ring_overran
+                                && let Ok(events) = result.as_ref()
+                            {
+                                // Replay the authoritative tail past whatever
+                                // the ring still had: forward every returned
+                                // event the live bus could not deliver. The
+                                // transport dedups nothing, so the replay is
+                                // anchored to the LAST delivered seq and only
+                                // forwards what comes after it.
+                                if let Some(last) = forwarder.last_forwarded_seq()
+                                    && let Some(cut) =
+                                        events.iter().position(|event| event.seq > last)
+                                {
+                                    for event in &events[cut..] {
+                                        forwarder.forward(&tx, event.clone()).await;
+                                    }
+                                }
                             }
                             break Some(result);
                         }
@@ -666,6 +725,17 @@ impl ServeDriver for ServeHarness {
                 drop(guard);
                 for line in delivery.failure_lines() {
                     tracing::warn!("{line}");
+                }
+                // C2 chain gate: serve never drives a turn on its own, so a
+                // refusal costs nothing here — but it must be visible, or an
+                // operator would see results stop arriving with no cause.
+                if delivery.chain_refused > 0 {
+                    tracing::warn!(
+                        "{} background delegation completion(s) held back — {} consecutive turns \
+                         were driven by completions alone; the next client turn delivers them",
+                        delivery.chain_refused,
+                        shadow_core::subagent::MAX_UNATTENDED_COMPLETION_CHAIN,
+                    );
                 }
                 if !completed.is_empty() {
                     persist_logged(&store, &session_id, &completed, false);
@@ -760,11 +830,21 @@ struct TurnForwarder {
     lagging: bool,
     pending_gap: bool,
     dropped: u64,
+    /// The highest event seq actually handed to the sink. The ring-overrun
+    /// replay reads it to know where the delivered prefix ends, so the
+    /// authoritative tail is appended without re-sending anything twice.
+    last_seq: Option<u64>,
 }
 
 impl TurnForwarder {
     fn new() -> Self {
         Self::default()
+    }
+
+    /// The highest seq this forwarder has DELIVERED, `None` when nothing has
+    /// gone out yet.
+    fn last_forwarded_seq(&self) -> Option<u64> {
+        self.last_seq
     }
 
     /// Forwards one event with the production budgets.
@@ -839,6 +919,7 @@ impl TurnForwarder {
                     // stall that never materialized into a loss: no hole,
                     // no announce — the frame (or boundary) alone goes out.
                     self.pending_gap = false;
+                    self.last_seq = Some(event.seq);
                     permit.send(event);
                     self.rearm_if_drained(tx);
                     return;
@@ -890,8 +971,12 @@ impl TurnForwarder {
                 }
             }
         }
+        let seq = event.seq;
         match tx.try_send(event) {
-            Ok(()) => self.rearm_if_drained(tx),
+            Ok(()) => {
+                self.last_seq = Some(seq);
+                self.rearm_if_drained(tx);
+            }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_skipped)) => self.dropped += 1,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -1237,4 +1322,59 @@ mod forwarder_tests {
     }
 
     const _: () = assert!(LAG_EXIT_CAPACITY == 32);
+    #[tokio::test]
+    async fn test_forwarder_records_the_last_delivered_seq() {
+        // The ring-overrun replay reads `last_forwarded_seq` to know where the
+        // delivered prefix ends (a turn that outruns the 256-slot bus ring
+        // loses its tail, including `turn_completed`, and the authoritative
+        // returned batch is the recovery). The anchor must therefore advance
+        // ONLY on a real delivery: a stalled (dropped) frame must NOT move it,
+        // or the replay would skip the very events it exists to restore.
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        let mut forwarder = TurnForwarder::new();
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            None,
+            "nothing delivered yet"
+        );
+
+        let mut first = probe_event(0);
+        first.seq = 7;
+        forwarder
+            .forward_with(
+                &tx,
+                first,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            Some(7),
+            "a delivered frame advances the anchor"
+        );
+        let _ = rx.recv().await.expect("frame landed");
+
+        // Fill the queue so the next send stalls out of its budget, then
+        // forward one more: it is dropped (not delivered), so the anchor must
+        // stay at the last real delivery.
+        while tx.capacity() > 0 {
+            tx.try_send(probe_event(1)).expect("fill");
+        }
+        let mut dropped = probe_event(2);
+        dropped.seq = 99;
+        forwarder
+            .forward_with(
+                &tx,
+                dropped,
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            )
+            .await;
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            Some(7),
+            "a frame that never reached the sink must not move the anchor"
+        );
+    }
 }

@@ -136,4 +136,4 @@ shadow.register_hook("post_tool_use", function(args)
     return nil
   end
   return scan(rel, lang, content)
-end)
+end, "scan")

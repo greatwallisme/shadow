@@ -4172,7 +4172,10 @@ impl Model {
             // content the model received (persisted + replayed elsewhere);
             // the timeline only surfaces THAT it was injected.
             EventKind::HookContextInjected { ref hook, .. } => {
-                self.push_notice(Notice::info(format!("Hook context injected: {hook}")));
+                self.push_notice(Notice::info(format!(
+                    "Hook context injected: {}",
+                    shadow_protocol::hook_attribution(hook)
+                )));
             }
             // Contract 225: an externally-changed tracked file folded to an
             // info notice — the body itself is conversation content the
@@ -4221,7 +4224,8 @@ impl Model {
                 ref reason,
             } => {
                 self.push_notice(Notice::warn(format!(
-                    "hook {hook} failed on {event}: {reason}"
+                    "hook {} failed on {event}: {reason}",
+                    shadow_protocol::hook_attribution(hook)
                 )));
             }
             // REQ-SHADOW-041: an asyncrewake completion is an activity-row
@@ -4235,7 +4239,10 @@ impl Model {
                 blocking,
                 ..
             } => {
-                let face = format!("background hook {hook} finished: {outcome}");
+                let face = format!(
+                    "background hook {} finished: {outcome}",
+                    shadow_protocol::hook_attribution(hook)
+                );
                 if blocking {
                     self.push_notice(Notice::warn(format!("{face} (woke the agent)")));
                 } else {
@@ -18085,9 +18092,16 @@ mod dream_tests {
             1,
             r#"{"type":"hook_failed","hook":"hooks.pre_tool_use","event":"pre_tool_use","reason":"non-zero exit 7"}"#,
         ));
+        // The stored label is the config PATH (`hooks.pre_tool_use`); the
+        // operator-facing row names the hook's attribution instead, so the
+        // raw machine coordinate must not leak onto the timeline.
         assert!(
-            last_notice_contains(&model, "hooks.pre_tool_use"),
-            "the notice names the hook"
+            last_notice_contains(&model, "hook config failed on pre_tool_use"),
+            "the notice names the hook's attribution and its event"
+        );
+        assert!(
+            !last_notice_contains(&model, "hooks.pre_tool_use"),
+            "the config path never renders as a name"
         );
         assert!(
             last_notice_contains(&model, "non-zero exit 7"),
@@ -18115,8 +18129,8 @@ mod dream_tests {
             r#"{"type":"hook_rewake","hook":"hooks.session_start","event":"session_start","outcome":"failed: exit 2","blocking":true,"output":"child stdout tail"}"#,
         ));
         assert!(
-            last_notice_contains(&model, "background hook hooks.session_start"),
-            "the activity row names the hook"
+            last_notice_contains(&model, "background hook config finished"),
+            "the activity row names the hook's attribution"
         );
         assert!(
             last_notice_contains(&model, "failed: exit 2"),
@@ -18142,7 +18156,7 @@ mod dream_tests {
             r#"{"type":"hook_rewake","hook":"hooks.post_tool_use","event":"post_tool_use","outcome":"ok","blocking":false,"output":null}"#,
         ));
         assert!(
-            last_notice_contains(&model, "background hook hooks.post_tool_use finished: ok"),
+            last_notice_contains(&model, "background hook config finished: ok"),
             "the silent row carries the completion shape"
         );
         assert!(

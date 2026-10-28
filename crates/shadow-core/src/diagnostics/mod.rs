@@ -284,6 +284,18 @@ impl CacheDiagnostics {
         self.post_compact_pending = Some(prefix.clone());
     }
 
+    /// Whether the post-compaction exclusion is armed (C1 guard).
+    ///
+    /// The exclusion is consumed by the first matching `record`, so a live
+    /// reader cannot distinguish "armed" from "already spent" through any
+    /// public accessor — the steady hit rate folds both. The guard needs the
+    /// raw flag to prove a round armed it at all.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn post_compact_armed(&self) -> bool {
+        self.post_compact_pending.is_some()
+    }
+
     /// The number of recorded turns.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 
 use super::{
-    ApplyPatchTool, BashTool, EditTool, GlobTool, GrepTool, LsTool, ReadTool, SshTool,
+    ApplyPatchTool, BashTool, EditTool, GlobTool, GrepTool, LsTool, ReadTool, SshTool, StatTool,
     TaskCreateTool, TaskGetTool, TaskListTool, TaskTool, TaskUpdateTool, WebFetchTool,
     WebSearchTool, WriteTool,
 };
@@ -95,6 +95,12 @@ impl SearchHint for BashTool {
 impl SearchHint for SshTool {
     fn search_hint(&self) -> &'static str {
         "Run a command on, or read or write a file on, the configured remote host."
+    }
+}
+
+impl SearchHint for StatTool {
+    fn search_hint(&self) -> &'static str {
+        "Report one path's type, size, modification time, mode and symlink target without reading it."
     }
 }
 
@@ -225,11 +231,12 @@ mod tests {
 
     /// Every built-in tool with its authored hint, in `builtin_registry`
     /// insertion order (ten core tools, the four task tools from 174,
-    /// contract 189's ask tool, the code-review reporting tool, and the
-    /// per-delegation stop tool appended 2026-10-20 — seventeen total; the
-    /// former "fixed eleven" comment predated the task-tool family). The name list doubles as the registry-shape guard: a tool
-    /// added to `builtin_registry` without a line here goes red on the
-    /// name-set assert below.
+    /// contract 189's ask tool, the code-review reporting tool, the
+    /// per-delegation stop tool appended 2026-10-20, and the read-only
+    /// `stat` tool appended 2026-10-28 — eighteen total; the former "fixed
+    /// eleven" comment predated the task-tool family). The name list doubles
+    /// as the registry-shape guard: a tool added to `builtin_registry`
+    /// without a line here goes red on the name-set assert below.
     fn builtin_hint_pairs() -> Vec<(&'static str, &'static str)> {
         vec![
             ("read", ReadTool.search_hint()),
@@ -252,6 +259,7 @@ mod tests {
                 crate::builtin::report_findings::ReportFindingsTool.search_hint(),
             ),
             ("TaskStop", crate::builtin::TaskStopTool.search_hint()),
+            ("stat", StatTool.search_hint()),
         ]
     }
 

@@ -820,6 +820,24 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 loader 装载该目录
   Then 结果含该 hook 载荷且事件名一致（输出：载荷事件名集合）
 
+场景: 仓库自带的示例插件给每条 hook 命名
+  测试:
+    过滤: test_shipped_examples_name_every_hook
+    层级: 守卫
+  假设 `examples/code-quality` 与 `examples/planning` 是操作者照抄的来源
+  当 统计两处的 `shadow.register_hook` 调用与带名字的收尾
+  Then 数量相等（未命名的示例会教出无法区分同事件多 hook 的形态；planning 与
+    全局安装的 code-quality 都挂在 `post_tool_use` 上，正是名字要解决的撞车）
+
+场景: hook 可带可选名字，供操作者界面区分同模块多条 hook
+  测试:
+    过滤: test_lua_register_hook_accepts_an_optional_name
+    层级: 单元
+  假设 脚本在同一事件上注册两条 hook，其中一条传第三个参数 `"second-hook"`
+  当 装载该模块
+  Then 第一条的 `name` 为 None、第二条逐字记录为 `second-hook`（同一事件上的多条
+    hook 否则在任何操作者面上都无法区分）
+
 场景: 诊断收窄为未消费通道
   测试:
     过滤: test_stored_registration_warning_narrowed_to_unconsumed

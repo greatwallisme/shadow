@@ -2970,7 +2970,17 @@ async fn read_to_completion_231(
                     return frames;
                 }
             }
-            Err(()) => panic!("the turn stream ended before its completion frame"),
+            // The elapsed time and the frame count are the two facts that
+            // tell the three failure shapes apart when this goes red: a read
+            // TIMEOUT (elapsed at the bound), a server-side CLOSE (fast, some
+            // frames), and a lost tail after a ring overrun (fast, and the
+            // frames stop short of the boundary).
+            Err(()) => panic!(
+                "the turn stream ended before its completion frame \
+                 (elapsed={:?}, frames_seen={})",
+                started.elapsed(),
+                frames.len()
+            ),
         }
     }
     panic!("the turn never completed within the bound");

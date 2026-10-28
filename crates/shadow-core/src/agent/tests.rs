@@ -14585,7 +14585,7 @@ async fn test_observability_hook_runs_and_records() {
         trail = agent.hook_diagnostics();
         if trail
             .iter()
-            .any(|line| line.contains("user_prompt_submit") && line.contains("ms)"))
+            .any(|line| line.contains("user_prompt_submit") && line.contains("ms"))
         {
             break;
         }
@@ -14593,8 +14593,8 @@ async fn test_observability_hook_runs_and_records() {
     }
     assert!(
         trail.iter().any(|line| line.contains("user_prompt_submit")
-            && line.contains("exit=Some(0)")
-            && line.contains("ms)")),
+            && line.contains("exit 0")
+            && line.contains("ms")),
         "the record carries event name, exit state and duration: {trail:?}"
     );
 }
@@ -14631,13 +14631,13 @@ async fn test_hook_failure_and_timeout_nonblocking() {
     let mut trail = Vec::new();
     for _ in 0..100 {
         trail = agent.hook_diagnostics();
-        if trail.iter().any(|line| line.contains("timed_out")) {
+        if trail.iter().any(|line| line.contains("timed out")) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        trail.iter().any(|line| line.contains("timed_out")),
+        trail.iter().any(|line| line.contains("timed out")),
         "the timeout is visible in the trail: {trail:?}"
     );
 
@@ -15016,17 +15016,14 @@ async fn test_session_start_hook_fires_once_per_session() {
     let mut trail = Vec::new();
     for _ in 0..100 {
         trail = agent.hook_diagnostics();
-        if trail
-            .iter()
-            .any(|line| line.contains("event=session_start"))
-        {
+        if trail.iter().any(|line| line.contains("session_start ·")) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let lines = trail
         .iter()
-        .filter(|line| line.contains("event=session_start"))
+        .filter(|line| line.contains("session_start ·"))
         .count();
     assert_eq!(
         lines, 1,
@@ -15070,7 +15067,7 @@ async fn test_stop_hook_awaited_before_turn_returns() {
     // the trail would still be empty right here.
     let trail = agent.hook_diagnostics();
     assert!(
-        trail.iter().any(|line| line.contains("event=stop")),
+        trail.iter().any(|line| line.contains("stop ·")),
         "the awaited stop hook's line is on the trail before returning: {trail:?}"
     );
 }
@@ -15112,13 +15109,13 @@ async fn test_manual_compact_fires_post_compact_hook() {
     let mut trail = Vec::new();
     for _ in 0..100 {
         trail = agent.hook_diagnostics();
-        if trail.iter().any(|line| line.contains("event=post_compact")) {
+        if trail.iter().any(|line| line.contains("post_compact ·")) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        trail.iter().any(|line| line.contains("event=post_compact")),
+        trail.iter().any(|line| line.contains("post_compact ·")),
         "the post_compact hook fired on the manual round: {trail:?}"
     );
 }
@@ -18144,6 +18141,259 @@ async fn test_main_compact_resets_only_enumerated_state() {
     );
     assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 9);
     assert_eq!(AUDITED_SHARED_SURFACES.len(), 10);
+}
+
+/// One row of the [`MAIN_COMPACT_RESET_SURFACES`] table-driven guard (C1).
+///
+/// Each row pairs a surface NAME with two probes over the same loop: `dirty`
+/// reports the state a stale face would carry, `clean` reports the state the
+/// finalizer must leave behind. The guard requires `dirty` to hold before the
+/// round (proving the probe actually observes the face — an always-false
+/// `dirty` would make the `clean` half vacuous) and `clean` to hold after it.
+struct ResetSurfaceProbe {
+    /// The surface name, byte-identical to its [`MAIN_COMPACT_RESET_SURFACES`]
+    /// entry — the guard cross-checks the two lists position by position.
+    surface: &'static str,
+    /// Whether the face carries pre-round state that the finalizer must clear.
+    dirty: fn(&AgentLoop) -> bool,
+    /// Whether the face holds its post-finalization state.
+    clean: fn(&AgentLoop) -> bool,
+}
+
+/// The per-surface probes, in [`MAIN_COMPACT_RESET_SURFACES`] order.
+///
+/// Adding a surface to the constant without a probe here (or vice versa) is a
+/// compile-error-free but guard-red condition: the lengths diverge.
+const RESET_SURFACE_PROBES: [ResetSurfaceProbe; 9] = [
+    ResetSurfaceProbe {
+        surface: "message-store",
+        // A stale store keeps the pre-round conversation verbatim.
+        dirty: |loop_| {
+            loop_.prefix.conversation().iter().all(|message| {
+                !message
+                    .content_text()
+                    .contains("[compacted session summary]")
+            })
+        },
+        // The rebuild replaced it with summary + keep region.
+        clean: |loop_| {
+            loop_.prefix.conversation().iter().any(|message| {
+                message
+                    .content_text()
+                    .contains("[compacted session summary]")
+            })
+        },
+    },
+    ResetSurfaceProbe {
+        surface: "request-cache",
+        // Filled by the turn that ran before the round.
+        dirty: |loop_| loop_.budget.request_cache().is_some(),
+        clean: |loop_| loop_.budget.request_cache().is_none(),
+    },
+    ResetSurfaceProbe {
+        surface: "usage-anchor",
+        dirty: |loop_| loop_.compaction.usage_anchor().is_some(),
+        clean: |loop_| loop_.compaction.usage_anchor().is_none(),
+    },
+    ResetSurfaceProbe {
+        surface: "rebuild-head-len",
+        // The pre-round boundary describes the OLD store's shape.
+        dirty: |loop_| loop_.compaction.rebuild_head_len() == Some(usize::MAX),
+        clean: |loop_| {
+            loop_
+                .compaction
+                .rebuild_head_len()
+                .is_some_and(|head| head != usize::MAX)
+        },
+    },
+    ResetSurfaceProbe {
+        surface: "file-state",
+        // The round's outcome replaces the ledger (FileStateMerge::Adopt).
+        dirty: |loop_| {
+            loop_
+                .compaction
+                .file_state()
+                .read
+                .contains(&"stale.txt".to_owned())
+        },
+        clean: |loop_| {
+            !loop_
+                .compaction
+                .file_state()
+                .read
+                .contains(&"stale.txt".to_owned())
+        },
+    },
+    ResetSurfaceProbe {
+        surface: "cache-diagnostics-baseline",
+        // The ONLY surface whose reset is an ARM rather than a CLEAR: the
+        // round marks the next recorded turn as the post-compaction cold
+        // re-warm (contract 051) and republishes the hit-rate channel. The
+        // recorded window itself must SURVIVE — clearing it would throw away
+        // the steady-state rate the footer shows. So the face is "dirty"
+        // before the round precisely because the exclusion is not yet armed.
+        dirty: |loop_| !loop_.budget.cache_diagnostics().post_compact_armed(),
+        clean: |loop_| loop_.budget.cache_diagnostics().post_compact_armed(),
+    },
+    ResetSurfaceProbe {
+        surface: "lazy-injected-set",
+        dirty: |loop_| loop_.lazy_injected_count() == Some(1),
+        clean: |loop_| loop_.lazy_injected_count() == Some(0),
+    },
+    ResetSurfaceProbe {
+        surface: "collapse-store",
+        dirty: |loop_| loop_.compaction.collapse().has_spans(),
+        clean: |loop_| !loop_.compaction.collapse().has_spans(),
+    },
+    ResetSurfaceProbe {
+        surface: "read-state-ledger",
+        // Contract 225: the compacted conversation no longer holds the
+        // results the ledger vouches for.
+        dirty: |loop_| {
+            loop_
+                .deps
+                .context()
+                .read_state()
+                .is_some_and(|tracker| !tracker.is_empty())
+        },
+        clean: |loop_| {
+            loop_
+                .deps
+                .context()
+                .read_state()
+                .is_some_and(|tracker| tracker.is_empty())
+        },
+    },
+];
+
+#[test]
+fn test_reset_surface_probes_match_the_enumeration() {
+    // C1 (second-round audit, opt-compact.md §6.2), half one: the invariant
+    // list `MAIN_COMPACT_RESET_SURFACES` used to be prose — the only assertion
+    // on it was `len() == 9`, so a round that forgot one surface stayed green.
+    //
+    // Table discipline: the names must match the constant POSITION BY
+    // POSITION. A new constant entry without a probe, a renamed entry, or a
+    // reordered pair all go red here — which is the point: the constant is the
+    // single source and the probe list is its executable half.
+    assert_eq!(
+        RESET_SURFACE_PROBES.len(),
+        MAIN_COMPACT_RESET_SURFACES.len(),
+        "every enumerated surface needs exactly one probe"
+    );
+    for (position, (probe, surface)) in RESET_SURFACE_PROBES
+        .iter()
+        .zip(MAIN_COMPACT_RESET_SURFACES)
+        .enumerate()
+    {
+        assert_eq!(
+            probe.surface, surface,
+            "probe #{position} must describe `{surface}` (the constant is the single source)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_every_enumerated_reset_surface_has_a_probe_and_clears() {
+    // C1 half two: run all nine probes across a real manual round.
+    //
+    // Every face is dirtied FIRST and asserted dirty: without that half the
+    // `clean` assertions could pass on a face the round never touched at all
+    // (the always-green failure mode this guard exists to kill).
+    let (cwd, _guard) = temp_cwd();
+    // The file ledger and the read ledger are dirtied through the loop's own
+    // callers, the lazy set through its tracker: every face must carry state
+    // BEFORE the round, or its `clean` half would be vacuous.
+    let observed = cwd.join("observed.txt");
+    std::fs::write(&observed, "model read this\n").expect("writes");
+    let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
+    tracker.record_read(&observed, "model read this\n", None, None);
+    let lazy: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>> = Arc::new(
+        std::sync::Mutex::new(shadow_instructions::LazyTracker::trusted()),
+    );
+    let dirty_file_state = crate::compaction::FileState {
+        read: vec!["stale.txt".to_owned()],
+        modified: Vec::new(),
+    };
+
+    let context = Arc::new(
+        ToolContext::new(cwd.clone(), std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+    );
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![
+            vec![
+                text_chunk("answer"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 90_000,
+                    completion_tokens: 0,
+                },
+            ];
+            16
+        ],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let compactor = Arc::new(crate::compaction::Compactor::new(
+        crate::context::ContextBudget::new(
+            200_000,
+            crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        ),
+        Arc::new(crate::compaction::TruncatingGenerator),
+    ));
+    let mut loop_ = AgentLoop::new(provider, registry, context)
+        .with_clock(Arc::new(SystemClock))
+        .with_compactor(compactor, dirty_file_state, None);
+    loop_.reminders.install_lazy(Arc::clone(&lazy));
+    shadow_protocol::lock::lock(&lazy).seed_injected([cwd.join("AGENTS.md").as_path()]);
+    // Two turns: the first fills the request memo (the second turn's build),
+    // the second prices the usage anchor from its usage chunk.
+    loop_.inject("first question").expect("injects");
+    let _ = loop_.run_turn().await.expect("first turn");
+    loop_.inject("second question").expect("injects");
+    let _ = loop_.run_turn().await.expect("second turn");
+    // The head boundary and the collapse store are armed directly: they are
+    // the two faces a turn alone does not necessarily leave set.
+    loop_.compaction.set_rebuild_head_len_test(Some(usize::MAX));
+    loop_
+        .compaction
+        .collapse_mut()
+        .stage(crate::compaction::collapse::CollapseSpan {
+            seq_range: (0, 1),
+            summary: "a staged span the round must clear".to_owned(),
+            savings: 1,
+        });
+    assert!(
+        loop_.compaction.collapse().has_spans(),
+        "a collapse span is staged for the round to clear"
+    );
+
+    for probe in &RESET_SURFACE_PROBES {
+        assert!(
+            (probe.dirty)(&loop_),
+            "`{}` must carry pre-round state, or its clear check proves nothing",
+            probe.surface
+        );
+    }
+
+    let compactor = Arc::clone(loop_.compaction.compactor().expect("wired"));
+    loop_
+        .compact_session(
+            &compactor,
+            &crate::compaction::FileState::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("manual round runs");
+
+    for probe in &RESET_SURFACE_PROBES {
+        assert!(
+            (probe.clean)(&loop_),
+            "`{}` must hold its post-finalization state",
+            probe.surface
+        );
+    }
 }
 
 #[tokio::test]

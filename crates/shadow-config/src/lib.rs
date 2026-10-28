@@ -3236,6 +3236,16 @@ pub struct HookEntry {
     pub event: String,
     /// The optional tool/command matcher.
     pub matcher: Option<String>,
+    /// The optional operator-facing NAME for this hook inside its event
+    /// (`[hooks.<event>] name = "lint"`).
+    ///
+    /// An event section carries exactly one hook, but the SAME event may be
+    /// configured again in a lower-priority layer, and Lua plugins register
+    /// on the same events — so several hooks can run for one event and the
+    /// operator faces could only render them identically (`config`, or their
+    /// absolute script path). The name is what makes a timeline row say
+    /// which one ran. Optional: an unnamed hook keeps its previous rendering.
+    pub name: Option<String>,
     /// The hook command declaration (one of the four forms).
     pub command: HookCommandDeclaration,
     /// The execution timeout in milliseconds; defaults to
@@ -3526,6 +3536,7 @@ fn resolve_hook_entry_with_form(
     Ok(HookEntry {
         event: event.to_owned(),
         matcher: resolve_hook_matcher(event, table)?,
+        name: resolve_hook_name(event, table)?,
         timeout_ms: resolve_hook_timeout_ms(event, table)?,
         failure_policy: resolve_hook_failure_policy(event, table)?,
         on_timeout: resolve_hook_on_timeout(event, table)?,
@@ -3647,6 +3658,23 @@ fn resolve_hook_matcher(event: &str, table: &toml::Table) -> Result<Option<Strin
         Some(other) => Err(format!(
             "hooks.{event}.matcher must be a string, got `{other}`"
         )),
+    }
+}
+
+/// Reads the optional `name` — the operator-facing identity of this hook
+/// inside its event. A blank or whitespace-only value is REJECTED rather
+/// than silently treated as absent: an operator who wrote `name = "  "` meant
+/// to name the hook, and quietly dropping it would leave the very ambiguity
+/// the key exists to remove.
+fn resolve_hook_name(event: &str, table: &toml::Table) -> Result<Option<String>, String> {
+    let key = format!("hooks.{event}.name");
+    match table.get("name") {
+        None => Ok(None),
+        Some(toml::Value::String(name)) if name.trim().is_empty() => Err(format!(
+            "{key} must not be blank (omit the key to leave the hook unnamed)"
+        )),
+        Some(toml::Value::String(name)) => Ok(Some(name.clone())),
+        Some(other) => Err(format!("{key} must be a string, got `{other}`")),
     }
 }
 
@@ -4289,6 +4317,57 @@ pub(crate) mod tests {
             error.contains("`sync`, `async` or `asyncrewake`") && error.contains("hooks.stop.mode"),
             "the classified error names the key and all three spellings: {error}"
         );
+    }
+
+    #[test]
+    fn test_hook_config_name_resolves_and_rejects_blank() {
+        // `[hooks.<event>] name = "..."` is the operator-facing identity of a
+        // hook inside its event. It exists because an event may carry MORE
+        // than one hook at runtime (the same event configured in another
+        // layer, plus Lua plugins registering on it), and every operator
+        // face could only render them identically. Config parsing reads
+        // known keys, so before this field existed a `name` line was
+        // silently IGNORED — the worst shape, since it looks configured.
+        let table: Table = toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nname = \"audit\"\n")
+            .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].name.as_deref(), Some("audit"));
+
+        // Omitted: unnamed, which keeps the previous rendering.
+        let table: Table = toml::from_str("[hooks.stop]\ncommand = \"echo x\"\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(hooks[0].name, None);
+
+        // Blank is REJECTED, not silently treated as absent: an operator who
+        // wrote `name = "  "` meant to name the hook.
+        let table: Table =
+            toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nname = \"  \"\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let error = super::hooks_from_config(Some(&config)).expect_err("blank name rejected");
+        assert!(error.contains("hooks.stop.name"), "{error}");
+        assert!(error.contains("blank"), "{error}");
+
+        // A wrong type is a classified error naming the key.
+        let table: Table =
+            toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nname = 7\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let error = super::hooks_from_config(Some(&config)).expect_err("non-string rejected");
+        assert!(error.contains("hooks.stop.name"), "{error}");
     }
 
     #[test]

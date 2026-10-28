@@ -1,0 +1,324 @@
+//! The keyboard router: the `UiAction` vocabulary and its single decision
+//! point (`key_router`), plus the host-slash entry shape.
+//!
+//! This module DECIDES what a key means; it never acts. Every arm returns a
+//! `UiAction` that the loop's key path executes, which is what keeps the
+//! key -> action mapping reviewable in one place (contract 131's single
+//! entry).
+//!
+//! THE BODIES ARE MOVED VERBATIM (opt-cli §四 target). Only the four-space
+//! de-indent is mechanical: the arm order IS the keymap, so nothing was
+//! reordered.
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+use super::is_ctrl_c;
+
+/// The interactive loop's UI actions (contract 131): the single output of
+/// [`key_router`] — the loop only executes the returned action, so key
+/// routing stays a pure, directly testable function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    /// Scroll the timeline by `delta` rows (positive = down).
+    Scroll(i16),
+    /// Exit the interactive session (double Ctrl-C or a quit command).
+    Exit,
+    /// Interrupt the in-flight turn.
+    Interrupt,
+    /// Toggle the `?` help overlay.
+    HelpToggle,
+    /// Toggle the session task panel (contract 174 revision, 2026-09-24).
+    ToggleTaskPanel,
+    /// Submit the composed prompt line.
+    Submit(String),
+    /// Append a character to the prompt.
+    Char(char),
+    /// Append pasted text (bracketed paste: an IME commit or a clipboard
+    /// paste arrives as one whole string and must not be dropped).
+    Insert(String),
+    /// Remove the last prompt character.
+    Backspace,
+    /// Move the edit caret one char left (contract 152).
+    CaretLeft,
+    /// Move the edit caret one char right (contract 152).
+    CaretRight,
+    /// Move the edit caret to its hard line's start (contract 195 on the
+    /// 152 key: single-line buffers keep the buffer-start semantics).
+    CaretHome,
+    /// Move the edit caret to its hard line's end (contract 195 on the
+    /// 152 key: single-line buffers keep the buffer-end semantics).
+    CaretEnd,
+    /// Delete the char after the edit caret (contract 152).
+    DeleteForward,
+    /// Insert a newline at the caret (contract 195): `Ctrl+Enter` /
+    /// `Alt+Enter` insert verbatim; the plain-Enter backslash fallback
+    /// (`eat_backslash`) removes the `\` before the caret first — CC's
+    /// universal newline fallback for terminals that cannot distinguish a
+    /// modified Enter.
+    Newline {
+        /// Eat the `\` immediately before the caret (plain-Enter fallback).
+        eat_backslash: bool,
+    },
+    /// Move the edit caret up one hard line (contract 195; false falls
+    /// through to history in the router's decision).
+    CaretUp,
+    /// Move the edit caret down one hard line (contract 195).
+    CaretDown,
+    /// Recall the previous prompt-history entry (contract 196).
+    HistoryPrevious,
+    /// Recall the next prompt-history entry / return to the draft
+    /// (contract 196).
+    HistoryNext,
+    /// Delete from the caret back to its hard line's start (`Ctrl+U`,
+    /// contract 195 — readline unixLineDiscard).
+    KillToLineStart,
+    /// Toggle the newest tool card's expanded state (Ctrl-O, contract 151).
+    ToggleLatestTool,
+    /// Open the live subagent view over the newest task card's latest row
+    /// (Ctrl-R, contract 213); executing it while the view is open closes
+    /// it, and no owning card makes it inert.
+    OpenSubagentView,
+    /// Cycle the runtime permission mode (shift+tab, contract 182).
+    CycleMode,
+    /// No action (e.g. the first Ctrl-C armed the exit confirmation).
+    None,
+}
+
+/// The Ctrl-C double-press exit state (contract 131): the first press while
+/// idle arms the confirmation, a second press exits, and the loop's timeout
+/// disarms it after a few seconds without a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterState {
+    /// Whether the exit confirmation is armed.
+    pub exit_pending: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the router is one ordered match per contract 131: splitting arms would hide the key-surface precedence the keyboard contract pins"
+)]
+#[must_use]
+pub(crate) fn key_router(
+    event: &Event,
+    state: &mut RouterState,
+    running: bool,
+    prompt: &str,
+    caret: usize,
+) -> UiAction {
+    match event {
+        // A kitty-protocol Release half (REPORT_EVENT_TYPES, contract 130)
+        // produces no action AND never touches the exit confirmation: the
+        // Press that armed it is still standing, and disarming here would
+        // let the key's own release swallow the double-Ctrl-C exit (contract
+        // 131 — the idle double-press semantics are frozen). `Repeat` keeps
+        // flowing so held-key auto-repeat still edits.
+        Event::Key(key) if key.kind == KeyEventKind::Release => UiAction::None,
+        Event::Key(_) if is_ctrl_c(event) => {
+            if running {
+                UiAction::Interrupt
+            } else if state.exit_pending {
+                UiAction::Exit
+            } else {
+                state.exit_pending = true;
+                UiAction::None
+            }
+        }
+        // Esc interrupts a running turn (contract 197, CC `chat:cancel`):
+        // the modal views (approval / question / completion / the `!` exec
+        // cancel) classify their keys BEFORE the router, so an open view
+        // keeps its own Esc semantics. Idle Esc falls through to the
+        // fallback as an inert character event.
+        Event::Key(key)
+            if running && key.kind == KeyEventKind::Press && key.code == KeyCode::Esc =>
+        {
+            state.exit_pending = false;
+            UiAction::Interrupt
+        }
+        // Bracketed paste (enabled by the terminal guard): Chinese IME
+        // commits and clipboard pastes arrive as one `Paste` event instead
+        // of per-character keys — insert the whole text rather than letting
+        // the fallback discard it.
+        Event::Paste(text) => {
+            state.exit_pending = false;
+            UiAction::Insert(text.clone())
+        }
+        // Shift+Tab cycles the runtime permission mode (contract 182): the
+        // CC-parity key. Idle-only — a running turn keeps its gate stable
+        // (the codex `!is_task_running` guard); BackTab is the crossterm
+        // code for the shift+tab escape sequence.
+        Event::Key(key)
+            if key.code == KeyCode::BackTab && key.kind == KeyEventKind::Press && !running =>
+        {
+            state.exit_pending = false;
+            UiAction::CycleMode
+        }
+        // The mouse wheel scrolls the timeline (contract 195): scroll
+        // deltas only, every other mouse event ignored — the wheel never
+        // touches the input bar or history.
+        Event::Mouse(mouse) => match mouse.kind {
+            crossterm::event::MouseEventKind::ScrollUp => UiAction::Scroll(-1),
+            crossterm::event::MouseEventKind::ScrollDown => UiAction::Scroll(1),
+            _ => UiAction::None,
+        },
+        // ↑/↓ move the caret between hard lines; at the first/last line
+        // they fall through to prompt-history navigation (contract 195).
+        Event::Key(key) if key.code == KeyCode::Up => {
+            if prompt[..caret].contains('\n') {
+                UiAction::CaretUp
+            } else {
+                UiAction::HistoryPrevious
+            }
+        }
+        Event::Key(key) if key.code == KeyCode::Down => {
+            if prompt[caret..].contains('\n') {
+                UiAction::CaretDown
+            } else {
+                UiAction::HistoryNext
+            }
+        }
+        Event::Key(key) if key.code == KeyCode::PageUp => UiAction::Scroll(-5),
+        Event::Key(key) if key.code == KeyCode::PageDown => UiAction::Scroll(5),
+        // Readline line-editing keys (contract 195): Ctrl+A / Ctrl+E jump
+        // to the caret's hard line start / end (Home/End aliases), Ctrl+U
+        // kills back to the line start (unixLineDiscard).
+        Event::Key(key)
+            if key.code == KeyCode::Char('a') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::CaretHome
+        }
+        Event::Key(key)
+            if key.code == KeyCode::Char('e') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::CaretEnd
+        }
+        Event::Key(key)
+            if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::KillToLineStart
+        }
+        // Ctrl+J is the legacy newline alias (contract 195): terminals
+        // whose Ctrl+Enter degrades to a bare LF (`\x0a`) arrive here, and
+        // CC's historical binding makes it a newline rather than a literal
+        // `j`.
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('j')
+                && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::Newline {
+                eat_backslash: false,
+            }
+        }
+        // Ctrl-O cycles the newest tool card's expanded state (contract
+        // 151): the 135 keyboard-protocol key, wired to `toggle_tool`.
+        Event::Key(key)
+            if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::ToggleLatestTool
+        }
+        // Ctrl-T toggles the session task panel (contract 174 revision,
+        // 2026-09-24; the CC todo-toggle-panel parity — standard key event,
+        // no enhancement-protocol involvement).
+        Event::Key(key)
+            if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::ToggleTaskPanel
+        }
+        // Ctrl-R opens the live subagent view over the newest task card
+        // (contract 213). No idle-only gate: the view exists precisely to
+        // watch a delegation mid-flight. While the view is open the key
+        // classifies as Close in the modal dispatch before this router.
+        Event::Key(key)
+            if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::OpenSubagentView
+        }
+        // `?` opens the help only while the prompt is empty; inside a
+        // prompt it is an ordinary character (so `/quit` types intact).
+        Event::Key(key) if key.code == KeyCode::Char('?') && prompt.is_empty() => {
+            state.exit_pending = false;
+            UiAction::HelpToggle
+        }
+        Event::Key(key) if key.code == KeyCode::Enter => {
+            state.exit_pending = false;
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                // A modified Enter inserts a newline (contract 195); only a
+                // kitty-protocol terminal (contract 130) can deliver the
+                // distinction — elsewhere the backslash fallback covers it.
+                UiAction::Newline {
+                    eat_backslash: false,
+                }
+            } else if caret == prompt.len() && prompt.ends_with('\\') {
+                // The universal newline fallback (contract 195, "输入尾部"):
+                // a `\` at the INPUT TAIL with the caret sitting at that tail
+                // turns the submission into a newline, eating the backslash
+                // (CC's mechanism). A caret parked mid-buffer after a literal
+                // `\` (a Windows path, a sed escape) never converts the
+                // submission — only the append position does.
+                UiAction::Newline {
+                    eat_backslash: true,
+                }
+            } else {
+                UiAction::Submit(prompt.to_owned())
+            }
+        }
+        Event::Key(key) if key.code == KeyCode::Backspace => {
+            state.exit_pending = false;
+            UiAction::Backspace
+        }
+        // Edit-position keys (contract 152): Left/Right move the caret one
+        // char, Home/End jump, Delete removes the char after the caret.
+        Event::Key(key) if key.code == KeyCode::Left => {
+            state.exit_pending = false;
+            UiAction::CaretLeft
+        }
+        Event::Key(key) if key.code == KeyCode::Right => {
+            state.exit_pending = false;
+            UiAction::CaretRight
+        }
+        Event::Key(key) if key.code == KeyCode::Home => {
+            state.exit_pending = false;
+            UiAction::CaretHome
+        }
+        Event::Key(key) if key.code == KeyCode::End => {
+            state.exit_pending = false;
+            UiAction::CaretEnd
+        }
+        Event::Key(key) if key.code == KeyCode::Delete => {
+            state.exit_pending = false;
+            UiAction::DeleteForward
+        }
+        Event::Key(key) => {
+            state.exit_pending = false;
+            if let KeyCode::Char(c) = key.code {
+                UiAction::Char(c)
+            } else {
+                UiAction::None
+            }
+        }
+        _ => UiAction::None,
+    }
+}
+
+/// One host-handled slash entry surfaced to the completion menu (contract
+/// 142 revision): the name, whether the menu lists it, and its
+/// description. Hidden names (`quit`, `reset`, `new`) stay routable
+/// through `classify_submit` / `route_submit` but are not advertised —
+/// hidden means "not in the menu", never "not executable" (alias
+/// discipline: one visible entry per behavior; each reference harness
+/// exposes exactly one of /exit or /quit — shadow shows /exit and keeps
+/// /quit working).
+pub(crate) struct HostSlashEntry {
+    pub(crate) name: &'static str,
+    pub(crate) visible: bool,
+    pub(crate) description: &'static str,
+}

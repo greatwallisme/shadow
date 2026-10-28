@@ -432,6 +432,19 @@ serve/WS/WebUI/审计的长寿命行为真相库（M2 手工迁移，由 001-034
   当 客户端发送 user_input
   那么 该文本不进 steer 注入而是作为独立回合提交执行（2026-10-03 F-2 修订）
 
+场景: 总线环溢出不吞掉终止帧（critical）
+  标签: critical
+  测试:
+    过滤: test_forwarder_records_the_last_delivered_seq
+    层级: 单元
+  假设 一回合的转发器已送达若干帧，随后队列填满、下一帧超出预算被丢弃
+  当 读取转发器记录的「已送达最大 seq」
+  那么 只有真正到达 sink 的帧才推进该锚点，被丢弃的帧不推进
+  （环溢出后的权威补齐靠它定位已送达前缀：把锚点错记成丢弃帧的 seq
+  就会跳过本该补发的尾部事件，而终止帧 `turn_completed` 正是尾部之一——
+  它一旦丢失，连接会按契约在没有边界的情况下关闭，表现为客户端
+  看到 socket 被重置）
+
 场景: 摘要帧携带挂起提问载荷
   测试:
     过滤: test_serve_session_state_reports_pending_question

@@ -2594,7 +2594,7 @@ pub(crate) fn lua_hook_specs(
                         event,
                         shadow_hooks::HookCommand::Lua(Arc::new(callable)),
                     )
-                    .labeled(format!("lua:{}", binding.script.display())),
+                    .labeled(binding.operator_label()),
                 );
             }
             Err(error) => {
@@ -2993,7 +2993,17 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
         )
-        .labeled(format!("hooks.{}", entry.event));
+        // An operator-set `name` becomes the label, because the label IS the
+        // operator-facing identity on every surface. The `hooks.<event>`
+        // path stays the fallback for unnamed hooks: it is what audit
+        // assertions and replayed sessions already carry, and it remains
+        // meaningful (the event is in the row either way).
+        .labeled(
+            entry
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("hooks.{}", entry.event)),
+        );
     // Contract 013 review fix: the config `mode` key reaches the registry —
     // `async` parks the run in the background task registry (fire-and-
     // forget), `sync` (default) keeps the awaited dispatch, and
@@ -4918,6 +4928,12 @@ pub async fn run(
         Ok(event) => event,
         Err(e) => return fail(json, &e.to_string(), 2),
     };
+    // C2: a REAL operator submission re-arms the unattended completion chain —
+    // the same reset the interactive host's `rewake_chain.store(0)` performs.
+    // Without it the counter would only ever climb within one process.
+    if let Some(runner) = agent.tool_context().subagent() {
+        runner.reset_completion_chain();
+    }
     // Contract 160 (2026-09-23 revision): the prose gate arms on real user
     // input — a prompt of >=3 words enables the next due derivation.
     if let Some(recaller) = &recaller {
@@ -4993,6 +5009,19 @@ pub async fn run(
             shadow_core::subagent::deliver_delegation_completions(&mut agent, &mut events);
         for line in delivery.failure_lines() {
             err_out(format!("shadow: warning: {line}"));
+        }
+        // C2 chain gate: past the unattended-hop cap the drain refused WITHOUT
+        // taking the queue, so stop driving turns here — the results wait for
+        // the operator's next submission instead of feeding an unattended
+        // loop. The refusal is named, never silent.
+        if delivery.chain_refused > 0 {
+            err_out(format!(
+                "shadow: warning: {} background delegation completion(s) held back — {} \
+                 consecutive turns were driven by completions alone; submit again to deliver them",
+                delivery.chain_refused,
+                shadow_core::subagent::MAX_UNATTENDED_COMPLETION_CHAIN,
+            ));
+            break;
         }
         if delivery.delivered == 0 {
             if agent
@@ -7223,6 +7252,47 @@ mod tests {
             spec.mode,
             shadow_hooks::HookMode::AsyncRewake,
             "the third state assembles to the runtime rewake mode"
+        );
+    }
+
+    #[test]
+    fn test_config_hook_name_becomes_the_operator_label() {
+        // End to end: `[hooks.<event>] name = "..."` must reach the spec's
+        // LABEL, because the label is what every operator face renders
+        // (through `hook_attribution`). A parsed-but-unused name would leave
+        // the ambiguity in place while looking configured.
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.post_tool_use]\ncommand = \"echo x\"\nname = \"lint\"\n")
+                    .expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let entries = shadow_config::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(entries.len(), 1);
+        let spec = super::hook_from_entry(&entries[0]);
+        assert_eq!(spec.label, "lint", "the operator's name IS the label");
+        assert_eq!(
+            shadow_protocol::hook_attribution(&spec.label),
+            "lint",
+            "the projection renders it as written"
+        );
+
+        // Unnamed: the config path stays the label, unchanged from before the
+        // key existed (audit assertions and replayed sessions rely on it).
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.post_tool_use]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let entries = shadow_config::hooks_from_config(Some(&config)).expect("resolves");
+        let spec = super::hook_from_entry(&entries[0]);
+        assert_eq!(spec.label, "hooks.post_tool_use");
+        assert_eq!(
+            shadow_protocol::hook_attribution(&spec.label),
+            "config",
+            "an unnamed hook still renders as the config layer"
         );
     }
 
@@ -13277,11 +13347,53 @@ shadow.register_tool(
         // structural: outside test modules `shutdown_all` appears exactly
         // once — inside `reap_lsp` — every session entry calls `reap_lsp`,
         // and `serve` stays the documented process-lifetime exemption.
+        // The interactive face is a LAYER: it is read at RUNTIME (entry file
+        // plus every submodule) rather than through `include_str!`, because a
+        // compile-time include of one file goes vacuous the moment a teardown
+        // call site moves into a submodule.
+        let interactive_layer = {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                let mut subdirs = Vec::new();
+                for entry in entries {
+                    let path = entry.expect("dir entry reads").path();
+                    if path.is_dir() {
+                        subdirs.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        out.push(path);
+                    }
+                }
+                subdirs.sort();
+                for sub in subdirs {
+                    walk(&sub, out);
+                }
+            }
+            let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let mut files = vec![src.join("interactive.rs")];
+            let mut children = Vec::new();
+            walk(&src.join("interactive"), &mut children);
+            children.sort();
+            files.extend(children);
+            assert!(
+                files.len() > 1,
+                "the interactive layer is more than its entry file"
+            );
+            let mut text = String::new();
+            for path in files {
+                let source = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+                text.push_str(&source);
+                text.push('\n');
+            }
+            text
+        };
         for (file, source, may_reap) in [
-            ("run.rs", include_str!("run.rs"), true),
-            ("interactive.rs", include_str!("interactive.rs"), true),
-            ("rpc.rs", include_str!("rpc.rs"), true),
-            ("serve.rs", include_str!("serve.rs"), false),
+            ("run.rs", include_str!("run.rs").to_owned(), true),
+            ("interactive.rs", interactive_layer, true),
+            ("rpc.rs", include_str!("rpc.rs").to_owned(), true),
+            ("serve.rs", include_str!("serve.rs").to_owned(), false),
         ] {
             // The production face ends where the test module begins.
             let production = source.split("#[cfg(test)]").next().expect("split yields");
@@ -13551,7 +13663,11 @@ shadow.register_tool(
         let entries = shadow_config::hooks_from_config(Some(&config)).expect("hooks parse");
         assert_eq!(
             format!("{entries:?}"),
-            "[HookEntry { event: \"pre_tool_use\", matcher: None, command: \
+            // `name: None` joined the Debug shape with the config `name` key
+            // (2026-10-27): the baseline pins the ASSEMBLY's resolved entries,
+            // so a new field is a legitimate change to this string as long as
+            // it stays an explicit one.
+            "[HookEntry { event: \"pre_tool_use\", matcher: None, name: None, command: \
              Shell(\"echo hooked\"), timeout_ms: 5000, failure_policy: Continue, \
              on_timeout: Pass, mode: Sync, env: {} }]",
             "the Full hooks registration drifted"

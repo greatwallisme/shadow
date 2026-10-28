@@ -62,6 +62,8 @@ pub async fn install_signal_loop(
 
 #[cfg(test)]
 mod tests {
+    use crate::env::tests::interactive_production;
+
     /// TU-1 (2026-10-04 third-party review): the retired per-signal helpers
     /// (`on_sighup` / `on_sigwinch` / `on_stdin_eof` / `EofAction`) must not
     /// come back — production routes every cue through `install_signal_loop`
@@ -105,13 +107,10 @@ mod tests {
     /// watch, and the loop must consult it.
     #[test]
     fn test_hangup_paths_converge_on_shutdown_watch() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("workspace root");
-        let cli = std::fs::read_to_string(root.join("crates/shadow-cli/src/interactive.rs"))
-            .expect("interactive source readable");
-        let non_test = cli.split("#[cfg(test)]").next().unwrap_or(&cli);
+        // The whole interactive LAYER is read: every flip source may live in a
+        // different submodule, and reading only the entry file would go
+        // vacuous rather than red once a source moves.
+        let non_test = interactive_production();
         // The signal loop is spawned with a shutdown-watch flip.
         assert!(
             non_test.contains("install_signal_loop("),

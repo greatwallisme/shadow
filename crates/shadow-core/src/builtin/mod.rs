@@ -8,6 +8,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+// `stat`'s permission word reads the unix mode bits; the import rides the
+// same cfg as its only user (the convention `filehistory/fs.rs` follows).
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+
 use shadow_execpolicy::Decision;
 use shadow_protocol::EventKind;
 
@@ -65,6 +70,16 @@ pub fn builtin_registry() -> ToolRegistry {
     // prefix and only grows a tail — the same discipline the ask/report
     // additions followed.
     registry.register(Arc::new(TaskStopTool));
+    // Appended after TaskStop (2026-10-28, append-only order): the read-only
+    // third face of the file family. `ls` names a directory's entries and
+    // `read` returns a file's body; neither answers the metadata questions —
+    // type, size, mtime, mode, symlink target — so the model used to spend a
+    // `bash` round trip (and a permission verdict) on a read-only question.
+    // Registered AFTER every existing tool so the serialized table stays
+    // byte-stable for every prefix and only grows a tail, the same
+    // discipline the ask/report/stop additions followed. The Full-profile
+    // golden (contract 205) is regenerated with the registry.
+    registry.register(Arc::new(StatTool));
     registry
 }
 
@@ -1183,6 +1198,140 @@ impl Tool for LsTool {
             })?;
             Ok(ToolOutput::ok(out))
         })
+    }
+}
+
+/// `stat` — reports one path's metadata without reading its contents.
+///
+/// The gap this closes: `ls` names a directory's entries and `read` returns a
+/// file's body, but neither answers "how big is this, when did it change, is
+/// it a directory or a symlink, is it executable" — questions that today cost
+/// a `bash` round trip and a permission verdict for a read-only fact. `stat`
+/// is the read-only third face of the same family.
+///
+/// The answer is emitted in the order the model needs it: the entry type
+/// (`file` / `dir` / `symlink` / `other`), then the target of a symlink when
+/// there is one, then the numeric facts (size, modification time, mode).
+///
+/// A path that does not exist is an ERROR, not an empty success: the model
+/// asked about a specific path and needs to learn the path is absent, which a
+/// failed tool result says and an empty successful one would not.
+#[derive(Debug)]
+struct StatTool;
+
+impl Tool for StatTool {
+    fn definition(&self) -> &ToolDefinition {
+        static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| {
+            def(
+                "stat",
+                "Report one path's metadata without reading its contents: entry type, size in bytes, modification time (UTC), permission mode, and the target of a symlink. Errors when the path does not exist.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"],
+                }),
+                true,
+                true,
+            )
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let path = checked_path_in_bounds(ctx, arg(&args, "path", "stat")?, "stat")?;
+            let label = path.display().to_string();
+            let out = tokio::task::spawn_blocking(move || render_stat(&path))
+                .await
+                .map_err(|e| ToolError::Execution {
+                    tool: "stat".to_owned(),
+                    message: e.to_string(),
+                })?
+                .map_err(|e| ToolError::Execution {
+                    tool: "stat".to_owned(),
+                    message: format!("{label}: {e}"),
+                })?;
+            // The link target and the path itself are path-derived bytes
+            // from outside the harness: untrusted external content (033).
+            Ok(ToolOutput::ok(sanitize_external(&out)))
+        })
+    }
+}
+
+/// Renders one path's metadata as [`StatTool`]'s text face. Split out of the
+/// async wrapper so the stat calls run on the blocking pool.
+fn render_stat(path: &Path) -> std::io::Result<String> {
+    // Not `fs::metadata`: that FOLLOWS the link, so a symlink would report
+    // whatever it points at and a dangling one would vanish into ENOENT. The
+    // model needs to know where it is standing before it knows what the
+    // target holds.
+    let meta = std::fs::symlink_metadata(path)?;
+    let file_type = meta.file_type();
+    let mut out = String::new();
+    writeln!(out, "type: {}", stat_kind(file_type)).expect("string writes never fail");
+    if file_type.is_symlink() {
+        // An unreadable link (permissions, a racing removal) is a note on an
+        // otherwise successful answer: the entry itself WAS observed, and
+        // hiding that would be a worse answer than an incomplete one.
+        match std::fs::read_link(path) {
+            Ok(target) => {
+                writeln!(out, "target: {}", target.display()).expect("string writes never fail");
+            }
+            Err(error) => {
+                writeln!(out, "target: <unreadable: {error}>").expect("string writes never fail");
+            }
+        }
+    }
+    // A directory's byte size is a filesystem-format artifact; reporting it
+    // would mislead more than inform.
+    if !file_type.is_dir() {
+        writeln!(out, "size: {} bytes", meta.len()).expect("string writes never fail");
+    }
+    match meta.modified() {
+        Ok(modified) => {
+            let when: chrono::DateTime<chrono::Utc> = modified.into();
+            writeln!(out, "modified: {}", when.format("%Y-%m-%dT%H:%M:%SZ"))
+                .expect("string writes never fail");
+        }
+        // Platforms and filesystems that refuse an mtime report the fact
+        // instead of a fabricated timestamp.
+        Err(_) => writeln!(out, "modified: <unsupported>").expect("string writes never fail"),
+    }
+    writeln!(out, "mode: {}", stat_mode(&meta)).expect("string writes never fail");
+    Ok(out)
+}
+
+/// The entry-type label for [`render_stat`], in the vocabulary a model
+/// reasons with rather than `std`'s boolean predicates.
+fn stat_kind(file_type: std::fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+/// The permission bits as the conventional octal mode, e.g. `0644`.
+///
+/// Unix exposes the bits; every other platform reports `n/a` rather than a
+/// synthesized mode, so the model never reads a fabricated permission byte.
+fn stat_mode(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        format!("{:04o}", meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        "n/a".to_owned()
     }
 }
 
@@ -4623,6 +4772,54 @@ mod tests {
     // the harvest chain. Direct `local_shell` calls (the same face the tool
     // dispatches through) with the identity bundle hand-built.
 
+    /// Reads a shadow-cli mode's source. `interactive` is a LAYER (the entry
+    /// file plus every file under `interactive/`), so it is concatenated —
+    /// reading only the entry would go VACUOUS rather than red once a call
+    /// site moves into a submodule.
+    fn cli_mode_source(cli_src: &std::path::Path, mode_file: &str) -> String {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                let path = entry.expect("dir entry reads").path();
+                if path.is_dir() {
+                    subdirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+            subdirs.sort();
+            for sub in subdirs {
+                walk(&sub, out);
+            }
+        }
+
+        if mode_file != "interactive.rs" {
+            let path = cli_src.join(mode_file);
+            return std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+        }
+        let mut files = vec![cli_src.join("interactive.rs")];
+        let mut children = Vec::new();
+        walk(&cli_src.join("interactive"), &mut children);
+        children.sort();
+        files.extend(children);
+        assert!(
+            files.len() > 1,
+            "the interactive layer is more than its entry file"
+        );
+        let mut out = String::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+            out.push_str(&text);
+            out.push('\n');
+        }
+        out
+    }
+
     fn bash_identity(
         session_id: Option<&str>,
         effort: Option<&str>,
@@ -6506,7 +6703,7 @@ mod tests {
             ("serve", "serve.rs"),
             ("rpc", "rpc.rs"),
         ] {
-            let source = read("shadow-cli", file);
+            let source = cli_mode_source(&crates_dir.join("shadow-cli").join("src"), file);
             assert!(
                 source.contains("gated_context("),
                 "the {face} face routes through the assembly factory"
@@ -6538,7 +6735,8 @@ mod tests {
                 "TaskList",
                 "AskUserQuestion",
                 "report_findings",
-                "TaskStop"
+                "TaskStop",
+                "stat"
             ]
         );
     }
@@ -9997,8 +10195,7 @@ mod tests {
             "exactly one ssh registration point (builtin_registry)"
         );
         for mode_file in ["run.rs", "rpc.rs", "interactive.rs"] {
-            let mode = std::fs::read_to_string(root.join("crates/shadow-cli/src").join(mode_file))
-                .expect("mode source");
+            let mode = cli_mode_source(&root.join("crates/shadow-cli/src"), mode_file);
             assert!(
                 mode.contains("gated_context"),
                 "{mode_file} must assemble through the shared gated_context factory"
@@ -11223,6 +11420,7 @@ mod tests {
                 "ls".to_owned(),
                 "read".to_owned(),
                 "ssh".to_owned(),
+                "stat".to_owned(),
             ],
             "the default registry's external-output declaration set moved — \
              update the pinned set deliberately (def()'s second bool)"
@@ -11450,6 +11648,7 @@ mod tests {
             "AskUserQuestion",
             "report_findings",
             "TaskStop",
+            "stat",
         ];
         let mut first = builtin_registry();
         super::register_web_tools(&mut first, true);

@@ -103,6 +103,58 @@ SKILL.md 发现与门控的长寿命行为真相库（M2 手工迁移，由 001-
   当 parse_paths 解析该 pattern
   那么 产出 InvalidValue 点名该 pattern（非静默永不命中，与未闭 `[` 类同判）
 
+场景: license 字段解析
+  测试:
+    过滤: test_license_field_parses
+    层级: 单元
+  假设 SKILL.md frontmatter 声明 `license: Apache-2.0`（Agent Skills 规范的许可字段）
+  当 parse_skill 解析
+  那么 `license` 逐字保留；缺省与空值都收敛为 `None`（不是空字符串），
+  且散文式引用（如 `Proprietary. LICENSE.txt`）不被当作列表拆开
+
+场景: compatibility 字段解析
+  测试:
+    过滤: test_compatibility_field_parses
+    层级: 单元
+  假设 SKILL.md frontmatter 声明 `compatibility: Requires git, docker, jq`（环境要求字段）
+  当 parse_skill 解析
+  那么 `compatibility` 逐字保留；缺省与空值都收敛为 `None`；无任何运行路径据此门控
+
+场景: metadata 块解析为扁平映射（critical）
+  标签: critical
+  测试:
+    过滤: test_metadata_block_parses_flat_entries
+    层级: 单元
+  假设 SKILL.md frontmatter 的 `metadata:` 下有两级缩进的 `key: value` 条目
+  当 parse_skill 解析
+  那么 得到有序的 `string -> string` 映射，键名保留作者拼写、值逐字保留
+  （有序是必需的：对映射做指纹必须与哈希迭代序无关）
+
+场景: metadata 块在顶层键处关闭
+  测试:
+    过滤: test_metadata_block_closes_at_a_top_level_key
+    层级: 单元
+  假设 `metadata:` 块之后紧跟一个未缩进的 `version: 2.1`
+  当 parse_skill 解析
+  那么 未缩进行**结束**该块：`version` 按普通字段解析，绝不作为 metadata 键被吸收
+
+场景: metadata 块丢弃嵌套与无值条目
+  测试:
+    过滤: test_metadata_block_drops_nested_and_valueless_entries
+    层级: 单元
+  假设 `metadata:` 块内有一行比首条目更深缩进（嵌套值）以及一个 `empty:` 无值条目
+  当 parse_skill 解析
+  那么 两者都不进映射（扁平映射装不下嵌套，无值条目无可承载），
+  而同深度的 `tags: rust` 正常落库
+
+场景: metadata 缺省为空洞
+  测试:
+    过滤: test_metadata_absent_is_an_empty_map
+    层级: 单元
+  假设 frontmatter 无 `metadata` 键、或只有裸 `metadata:` 头、或写成内联 `metadata: {author: Ada}`
+  当 parse_skill 解析
+  那么 三种形态都得到空映射——块语法是唯一接受的形态，内联/嵌套对象不被猜读
+
 <!-- 来源: shadow-017-skills -->
 ### Rule: listing — 清单快照层（原 injection 规则 2026-09-21 修订）
 

@@ -1040,7 +1040,46 @@ mod tests {
             std::fs::read_to_string(manifest.join("src").join(name)).expect("source readable")
         };
         let run_src = read("run.rs");
-        let interactive_src = read("interactive.rs");
+        // The seed call lives somewhere in the interactive LAYER: reading only
+        // the entry file would go vacuous once the assembly moved into a
+        // submodule.
+        let interactive_src = {
+            fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                let mut subdirs = Vec::new();
+                for entry in entries {
+                    let path = entry.expect("dir entry reads").path();
+                    if path.is_dir() {
+                        subdirs.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        out.push(path);
+                    }
+                }
+                subdirs.sort();
+                for sub in subdirs {
+                    walk(&sub, out);
+                }
+            }
+            let mut files = vec![manifest.join("src/interactive.rs")];
+            let mut children = Vec::new();
+            walk(&manifest.join("src/interactive"), &mut children);
+            children.sort();
+            files.extend(children);
+            assert!(
+                files.len() > 1,
+                "the interactive layer is more than its entry file"
+            );
+            let mut text = String::new();
+            for path in files {
+                let source = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+                text.push_str(&source);
+                text.push('\n');
+            }
+            text
+        };
         let serve_src = read("serve.rs");
         assert!(
             run_src.contains("seed_additional_dirs(\n        &agent,")

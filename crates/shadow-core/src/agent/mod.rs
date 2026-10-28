@@ -1199,6 +1199,15 @@ impl AgentLoop {
         self.compaction.active_handle()
     }
 
+    /// The skills this session has activated, plus the ones still available
+    /// (contract 234 record, read-only). The `/status` panel's skill section
+    /// is the caller: activation is observation-only, so this reports rather
+    /// than decides anything.
+    #[must_use]
+    pub fn skill_activation_summary(&self) -> crate::toolkit::SkillActivationSummary {
+        crate::toolkit::SkillActivationSummary::read(self.deps.context().skill_activations().get())
+    }
+
     /// The per-session cache usage recorder, fed from every provider usage
     /// chunk this loop observes (contract 020). Callers read the steady-state
     /// hit rate and break attribution from here.

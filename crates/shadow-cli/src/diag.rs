@@ -358,8 +358,96 @@ fn maybe_pprof_capture() {
 #[cfg(not(all(feature = "profiling", target_os = "linux", target_env = "gnu")))]
 fn maybe_pprof_capture() {}
 
-/// The `/status` panel's resource section (REQ-SHADOW-047-TUI): composed
-/// from the tick-injected UiStats snapshot — no provider round, no event.
+/// The `/status` panel's hook-execution section (C3).
+///
+/// Before this, the only hook facts on disk were FAILURES
+/// (`EventKind::HookFailed`): a successful hook's label, exit code and
+/// wall-clock duration lived solely in the bounded in-memory trail
+/// (`AgentLoop::hook_diagnostics`, capped at 128 lines), which no production
+/// face read. So "which hooks ran, and how long did they take" was
+/// unanswerable after the fact.
+///
+/// Deliberately a PANEL section, not a new persisted event kind: an event per
+/// hook execution would put one JSONL row on the wire for every hook run of
+/// every turn, which is a wire-schema change (version bump + downgrade rule)
+/// bought for data that is diagnostic, not conversational. The trail already
+/// holds the rendered lines — showing them costs no schema, and an operator
+/// who needs the same facts post-mortem still has the failure face plus
+/// `--debug` traces.
+///
+/// The section is TAIL-BOUNDED ([`HOOK_PANEL_ROWS`]): the panel's overflow
+/// window is tail-anchored (it pins `esc close`, so the HEAD clips), and the
+/// trail caps at 128 lines on a chatty session. Appending every line would
+/// therefore push the cache hit rate and the resource line — the two things
+/// `/status` exists for — off the top of the card. Newest runs survive and the
+/// drop is counted out loud, the same bounded-display discipline the footer
+/// uses.
+#[must_use]
+pub fn hook_status_section(trail: &[String]) -> String {
+    if trail.is_empty() {
+        return "\nhooks: none ran this session\n".to_owned();
+    }
+    let shown = trail.len().min(HOOK_PANEL_ROWS);
+    let hidden = trail.len() - shown;
+    let mut out = if hidden > 0 {
+        format!("\nhooks: {shown} most recent ({hidden} older not shown)")
+    } else {
+        format!("\nhooks: {shown} most recent")
+    };
+    for line in &trail[hidden..] {
+        out.push_str("\n  ");
+        out.push_str(line);
+    }
+    out.push('\n');
+    out
+}
+
+/// How many hook-execution rows the `/status` panel shows. The trail retains
+/// 128; the panel is a glance surface, and each row it adds shrinks the
+/// overflow headroom for the cache and resource sections above it.
+pub const HOOK_PANEL_ROWS: usize = 5;
+
+/// How many skill rows the `/status` panel shows per side (activated /
+/// available). The same budget reasoning as [`HOOK_PANEL_ROWS`]: the panel's
+/// overflow window clips the HEAD, so an unbounded list would push the cache
+/// section off the card.
+pub const SKILL_PANEL_ROWS: usize = 6;
+
+/// The `/status` panel's skill section (contract 234).
+///
+/// Activation is observation-only — nothing is gated on it — but the operator
+/// still needs to answer "which skills is this session running under". Both
+/// sides are shown: `activated` alone would make an empty list read as "this
+/// session has no skills", when it usually means "none has been read yet".
+#[must_use]
+pub fn skill_status_section(summary: &shadow_core::toolkit::SkillActivationSummary) -> String {
+    if summary.available.is_empty() && summary.activated.is_empty() {
+        return "\nskills: none discovered\n".to_owned();
+    }
+    let mut out = format!(
+        "\nskills: {} active · {} available",
+        summary.activated.len(),
+        summary.available.len()
+    );
+    if summary.activated.is_empty() {
+        // Say it explicitly: an empty active list next to a populated
+        // available list is the normal steady state, not a broken panel.
+        out.push_str("\n  (none activated yet — read a SKILL.md or use its /command)");
+    }
+    let shown = summary.activated.len().min(SKILL_PANEL_ROWS);
+    for name in &summary.activated[..shown] {
+        out.push_str("\n  * ");
+        out.push_str(name);
+    }
+    if summary.activated.len() > shown {
+        let overflow = summary.activated.len() - shown;
+        let line = format!("\n  … {overflow} more active");
+        out.push_str(&line);
+    }
+    out.push('\n');
+    out
+}
+
 #[must_use]
 pub fn resource_status_section(stats: &shadow_tui::render::UiStats) -> String {
     let (Some(rss), Some(cpu)) = (stats.rss_bytes, stats.cpu_milli_pct) else {
@@ -657,6 +745,135 @@ mod tests {
         assert!(
             manifest.contains("pprof = { version = \"0.15\", optional = true"),
             "pprof is optional"
+        );
+    }
+
+    #[test]
+    fn test_hook_status_section_reports_the_trail() {
+        // C3: the panel section is the ONLY face that shows a SUCCESSFUL
+        // hook's duration and exit code — the persisted event vocabulary
+        // carries failures only. Both states matter: an empty trail must say
+        // so explicitly (an empty section would read as a rendering bug), and
+        // a populated one must carry every line verbatim.
+        assert!(
+            super::hook_status_section(&[]).contains("none ran this session"),
+            "an empty trail is named, not rendered as blank"
+        );
+        let trail = vec![
+            "pre_tool_use · command · exit 0 12ms".to_owned(),
+            "stop · command · exit 0 3ms".to_owned(),
+        ];
+        let text = super::hook_status_section(&trail);
+        assert!(
+            text.contains("2 most recent"),
+            "the section counts the runs: {text}"
+        );
+        for line in &trail {
+            assert!(
+                text.contains(line.as_str()),
+                "each rendered line rides the panel verbatim: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_skill_status_section_shows_active_and_available() {
+        // The operator asked for the active-skill face: before this, the
+        // activation record was write-only in production (its reader was
+        // gated behind `#[cfg(test)]`), so "which skills is this session
+        // running under" had no answer on any surface.
+        use shadow_core::toolkit::SkillActivationSummary;
+        // No skills face at all (headless embedder, subagent child).
+        assert!(
+            super::skill_status_section(&SkillActivationSummary::default())
+                .contains("none discovered"),
+            "a context without a skills face says so"
+        );
+        // Discovered but nothing read yet: the steady state. Saying "0
+        // active" alone would read as a broken panel.
+        let idle = SkillActivationSummary {
+            activated: Vec::new(),
+            available: vec!["code-review".to_owned()],
+        };
+        let text = super::skill_status_section(&idle);
+        assert!(text.contains("0 active"), "the count is stated: {text}");
+        assert!(
+            text.contains("1 available"),
+            "the other side counts too: {text}"
+        );
+        assert!(
+            text.contains("none activated yet"),
+            "an empty active list is explained, not left blank: {text}"
+        );
+        // Activated skills are named.
+        let busy = SkillActivationSummary {
+            activated: vec!["planning".to_owned(), "code-review".to_owned()],
+            available: vec!["skill-creator".to_owned()],
+        };
+        let text = super::skill_status_section(&busy);
+        assert!(text.contains("2 active"), "{text}");
+        assert!(
+            text.contains("* planning"),
+            "each active skill is named: {text}"
+        );
+        assert!(text.contains("* code-review"), "{text}");
+    }
+
+    #[test]
+    fn test_skill_status_section_is_bounded() {
+        // Same budget rule as the hook section: the panel's overflow window
+        // clips the HEAD, so an unbounded skill list would push the cache
+        // rows off the card.
+        use shadow_core::toolkit::SkillActivationSummary;
+        let summary = SkillActivationSummary {
+            activated: (0..20).map(|i| format!("skill-{i}")).collect(),
+            available: Vec::new(),
+        };
+        let text = super::skill_status_section(&summary);
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("  * ")).count(),
+            super::SKILL_PANEL_ROWS,
+            "exactly the panel budget of named rows: {text}"
+        );
+        assert!(
+            text.contains("more active"),
+            "the overflow is counted: {text}"
+        );
+    }
+
+    #[test]
+    fn test_hook_status_section_bounds_the_panel_so_cache_stays_visible() {
+        // C3: the panel's overflow window is TAIL-anchored (it pins the
+        // `esc close` hint, so the HEAD clips), and a chatty session's trail
+        // runs to 128 lines. An unbounded hook section pushed the cache hit
+        // rate and the resource line off the card entirely — MEASURED on a
+        // 80x24 frame before this bound existed: only repeated hook rows and
+        // the close hint survived. Newest runs must win, and the drop must be
+        // counted.
+        let trail: Vec<String> = (0..20)
+            .map(|i| format!("post_tool_use · command · exit 0 {}ms", i + 1))
+            .collect();
+        let text = super::hook_status_section(&trail);
+        assert!(
+            text.contains(&format!("{} most recent", super::HOOK_PANEL_ROWS)),
+            "the section caps at the panel budget: {text}"
+        );
+        assert!(
+            text.contains("older not shown"),
+            "the omitted tail is counted, not silent: {text}"
+        );
+        assert!(
+            text.contains("20ms"),
+            "the NEWEST run survives the window: {text}"
+        );
+        assert!(
+            !text.contains(" 1ms"),
+            "the oldest run is the one dropped: {text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("  ")).count(),
+            super::HOOK_PANEL_ROWS,
+            "the section occupies exactly its budget of rows"
         );
     }
 }

@@ -939,3 +939,179 @@ fn test_skill_activation_tree_errors_and_cap_visible() {
         "walk IO errors surface through the errors channel"
     );
 }
+
+#[test]
+fn test_license_field_parses() {
+    // `license` is part of the Agent Skills spec and used to fall into the
+    // silent unknown-key arm. It parses verbatim (a name or a reference to a
+    // bundled license file) and stays declarative: absent means `None`, and
+    // an empty value collapses to `None` rather than an empty string.
+    let path = Path::new("/tmp/SKILL.md");
+    let skill = parse_skill(
+        path,
+        "---\nname: licensed\ndescription: d\nlicense: Apache-2.0\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(skill.license.as_deref(), Some("Apache-2.0"));
+
+    let absent = parse_skill(path, "---\nname: n\ndescription: d\n---\nbody\n").expect("parses");
+    assert_eq!(absent.license, None, "absent field is None");
+
+    let empty =
+        parse_skill(path, "---\nname: e\ndescription: d\nlicense:\n---\nbody\n").expect("parses");
+    assert_eq!(empty.license, None, "an empty value collapses to None");
+
+    // A prose license reference (the spec's `Proprietary. LICENSE.txt has
+    // complete terms` shape) survives intact — the value is not a list.
+    let prose = parse_skill(
+        path,
+        "---\nname: p\ndescription: d\nlicense: Proprietary. LICENSE.txt has complete terms\n---\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        prose.license.as_deref(),
+        Some("Proprietary. LICENSE.txt has complete terms")
+    );
+}
+
+#[test]
+fn test_compatibility_field_parses() {
+    // `compatibility` is the Agent Skills spec's environment-requirement
+    // field (intended product, system packages, network access). Same
+    // three-state contract as `license`: declared means verbatim, absent and
+    // empty both collapse to `None`; no consumer gates on it.
+    let path = Path::new("/tmp/SKILL.md");
+    let skill = parse_skill(
+        path,
+        "---\nname: c\ndescription: d\ncompatibility: Requires git, docker, jq, and access to the internet\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        skill.compatibility.as_deref(),
+        Some("Requires git, docker, jq, and access to the internet")
+    );
+
+    let absent = parse_skill(path, "---\nname: n\ndescription: d\n---\nbody\n").expect("parses");
+    assert_eq!(absent.compatibility, None, "absent field is None");
+
+    let empty = parse_skill(
+        path,
+        "---\nname: e\ndescription: d\ncompatibility:\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        empty.compatibility, None,
+        "an empty value collapses to None"
+    );
+}
+
+#[test]
+fn test_metadata_block_parses_flat_entries() {
+    // The spec's `metadata` is a flat `string -> string` map written as an
+    // INDENTED block. Entries keep their authored spelling and value verbatim
+    // (quotes included, like `description`); the map is ordered so a
+    // fingerprint over it is stable.
+    let path = Path::new("/tmp/SKILL.md");
+    let skill = parse_skill(
+        path,
+        "---\nname: m\ndescription: d\nmetadata:\n  author: Ada\n  homepage: https://example.test\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        skill.metadata.get("author").map(String::as_str),
+        Some("Ada")
+    );
+    assert_eq!(
+        skill.metadata.get("homepage").map(String::as_str),
+        Some("https://example.test")
+    );
+    // Ordered map: a fingerprint over it must not depend on hash iteration.
+    let keys: Vec<&str> = skill.metadata.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["author", "homepage"], "the map is ordered");
+}
+
+#[test]
+fn test_metadata_block_closes_at_a_top_level_key() {
+    // A non-indented line ENDS the block: the lines after it are ordinary
+    // top-level fields, never metadata entries. This is the arm that makes
+    // `version` after a `metadata:` block parse as `version` and not as a
+    // metadata key.
+    let path = Path::new("/tmp/SKILL.md");
+    let skill = parse_skill(
+        path,
+        "---\nname: m\ndescription: d\nmetadata:\n  author: Ada\nversion: 2.1\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        skill.metadata.get("author").map(String::as_str),
+        Some("Ada")
+    );
+    assert!(
+        !skill.metadata.contains_key("version"),
+        "a top-level key after the block is not absorbed: {:?}",
+        skill.metadata
+    );
+    assert_eq!(skill.version.as_deref(), Some("2.1"));
+}
+
+#[test]
+fn test_metadata_block_drops_nested_and_valueless_entries() {
+    // Two shapes the flat map cannot hold, both silently narrowed rather than
+    // flattened into bogus keys: an entry indented DEEPER than the block's
+    // first entry is a nested value, and an entry with no value carries
+    // nothing.
+    let path = Path::new("/tmp/SKILL.md");
+    let skill = parse_skill(
+        path,
+        "---\nname: m\ndescription: d\nmetadata:\n  author: Ada\n    nested: value\n  empty:\n  tags: rust\n---\nbody\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        skill.metadata.get("author").map(String::as_str),
+        Some("Ada")
+    );
+    assert_eq!(
+        skill.metadata.get("tags").map(String::as_str),
+        Some("rust"),
+        "an entry at the block's own depth still lands"
+    );
+    assert!(
+        !skill.metadata.contains_key("nested"),
+        "a deeper-indented line is a nested value, not a flat entry: {:?}",
+        skill.metadata
+    );
+    assert!(
+        !skill.metadata.contains_key("empty"),
+        "a value-less entry is dropped: {:?}",
+        skill.metadata
+    );
+}
+
+#[test]
+fn test_metadata_absent_is_an_empty_map() {
+    // Three-state contract like `license`/`compatibility`, except the empty
+    // state is an empty MAP rather than `None`: absent, a bare header, and an
+    // inline JSON-style value all leave the map empty (the block grammar is
+    // the only accepted form; inventing a wider one would misread authored
+    // content).
+    let path = Path::new("/tmp/SKILL.md");
+    let absent = parse_skill(path, "---\nname: m\ndescription: d\n---\nbody\n").expect("parses");
+    assert!(
+        absent.metadata.is_empty(),
+        "absent metadata is an empty map"
+    );
+
+    let bare = parse_skill(path, "---\nname: m\ndescription: d\nmetadata:\n---\n").expect("parses");
+    assert!(bare.metadata.is_empty(), "a bare header carries no entries");
+
+    let inline = parse_skill(
+        path,
+        "---\nname: m\ndescription: d\nmetadata: {author: Ada}\n---\n",
+    )
+    .expect("parses");
+    assert!(
+        inline.metadata.is_empty(),
+        "an inline JSON-style value is NOT parsed as a block: {:?}",
+        inline.metadata
+    );
+}

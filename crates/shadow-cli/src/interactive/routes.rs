@@ -939,6 +939,10 @@ fn on_status(ctx: RouteCtx<'_>) -> RouteOutcome {
     // provider round.
     let mut text = agent.cache_diagnostics().status_text();
     text.push_str(&crate::diag::resource_status_section(&model.stats));
+    text.push_str(&crate::diag::skill_status_section(
+        &agent.skill_activation_summary(),
+    ));
+    text.push_str(&crate::diag::hook_status_section(&agent.hook_diagnostics()));
     model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(&text));
     RouteOutcome::Handled
 }

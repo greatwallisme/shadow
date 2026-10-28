@@ -743,6 +743,13 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                 Err(shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL.to_owned())
             } else {
                 let injected = agent.inject(message).map(|()| json!({ "ok": true }));
+                // C2: a validated inject is the rpc face's operator
+                // submission — it re-arms the unattended completion chain.
+                if injected.is_ok()
+                    && let Some(runner) = agent.tool_context().subagent()
+                {
+                    runner.reset_completion_chain();
+                }
                 // Contract 160 revision: the recall prefetch rides every
                 // VALIDATED inject on the rpc transport — the park happens
                 // only after `agent.inject` accepted the payload, so a
@@ -808,6 +815,20 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                             );
                             for line in delivery.failure_lines() {
                                 crate::err_out(format!("shadow: warning: {line}"));
+                            }
+                            // C2 chain gate: past the unattended-hop cap the
+                            // queue stays put and the chain stops here. rpc is
+                            // request-driven, so the held results ride the
+                            // next request's boundary.
+                            if delivery.chain_refused > 0 {
+                                crate::err_out(format!(
+                                    "shadow: warning: {} background delegation completion(s) held \
+                                     back — {} consecutive turns were driven by completions \
+                                     alone; the next request delivers them",
+                                    delivery.chain_refused,
+                                    shadow_core::subagent::MAX_UNATTENDED_COMPLETION_CHAIN,
+                                ));
+                                break;
                             }
                             if delivery.delivered == 0 {
                                 if agent

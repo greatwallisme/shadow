@@ -112,6 +112,17 @@ impl SessionAssembly {
 }
 ```
 
+> **落地形态（2026-10-28 实际实现，与上面草案不同）**：抽出来的类型叫
+> `TuiAssembly`（`crates/shadow-cli/src/assembly/mod.rs`），入口是
+> `build_agent(...)` 而不是 `SessionAssembly::build`。三个理由：
+> 一是四个入口共用的部分只有**扩展装配顺序**，而那个顺序本身就不同
+> （interactive 是 LSP → 后台 MCP，另外三家是 MCP → LSP），所以共享的是
+> `extensions.rs` 里的 `wire_interactive` / `wire_headless` 两个函数，不是一个大
+> `build`；二是 `run`/`rpc`/`serve` 的装配体各有各的返回形状，硬并成一个 struct
+> 会引入只对某一入口有意义的字段；三是 `build_agent` 的**逐行照搬**才是缓存前缀
+> 纪律要求的（注册顺序即 `tools` 数组顺序），一个重新组织过的 `build` 反而更难
+> 证明字节不变。该差异由 `test_extension_registration_order_is_pinned` 按字节位置钉住。
+
 三个好处：
 
 1. `interactive.rs` 的 `build_agent` 与 `run.rs` 的装配段变成同一个调用；
@@ -228,14 +239,67 @@ enum KeyOwner {
 
 ## 四、收益
 
-| 项 | 现在 | 优化后 |
+| 项 | 施工前 | 目标 | **实测（2026-10-28 完成）** |
+| --- | --- | --- | --- |
+| `interactive.rs` 生产行 | 10,852 | 3,000 以内 | **2,703**（非空 2,620 / 其中注释 957 / 代码 1,663） |
+| 单函数最大行数 | 2,313（`event_loop`） | 400 以内 | **`event_loop` 393**（其他：`key_router` 204、`route_submit` 169、`drive_loop` 748） |
+| 斜杠命令加一个的成本 | 在 1,118 行函数里插一段 | 加一个 `on_*` 方法 + 一个枚举变体 | 完成：`interactive/routes.rs` 的 `dispatch_route` 转发表 + 各自 `on_*` |
+| 四入口装配点 | 各自手写 | `SessionAssembly::build` 一处 | 完成：`assembly/mod.rs` 的 `build_agent` + `assembly/extensions.rs` 的 `wire_interactive`/`wire_headless` |
+| 快捷键归属判断 | 嵌套 `is_some()` | `KeyOwner` 一个 enum | 完成：`interactive/input/mod.rs` 的 `KeyOwner` |
+| 能力 | 全集 | **全集不变** | **全集不变**：workspace 4833 通过 / 0 失败，clippy 零警告 |
+
+### 4.1 层的最终形状
+
+施工前 `interactive.rs` 一个文件 10,852 行生产段；现在它是入口加八个按职责切的子模块
+（每个都是**文件边界，不是 API 边界**——父模块用 `pub(crate) use` 把名字留在原路径，
+所以没有任何调用者需要改）：
+
+| 文件 | 职责 | 生产行 |
 | --- | --- | --- |
-| `interactive.rs` 生产行 | 10,852 | 目标 3,000 以内 |
-| 单函数最大行数 | 2,313（`event_loop`） | 目标 400 以内 |
-| 斜杠命令加一个的成本 | 在 1,118 行函数里插一段 | 加一个 `on_*` 方法 + 一个枚举变体 |
-| 四入口装配点 | 各自手写 | `SessionAssembly::build` 一处 |
-| 快捷键归属判断 | 嵌套 `is_some()` | `KeyOwner` 一个 enum |
-| 能力 | 全集 | **全集不变** |
+| `interactive.rs` | 入口、装配调用、`TuiLoop`、`run_tui`、`event_loop`、会话内助手 | 2,703 |
+| `interactive/routes.rs` | `SubmitRoute` 转发表 + 二十个 `on_*` 处理函数 | — |
+| `interactive/session.rs` | `--continue` / `/resume` 语法 / `/rewind` 检查点 | 655 |
+| `interactive/commands.rs` | `/compact` `/partial-compact` `/dream` `/remember` | 553 |
+| `interactive/submit.rs` | 行分类、命令表、`!` 直连 shell、MCP |
+| `interactive/turn_feed.rs` | 回合的 snapshot / drive / settle + 退出漏斗 | 1,758 |
+| `interactive/gates.rs` | 审批与提问门的键路由与模态纪律 | — |
+| `interactive/host_loop.rs` | flusher/lane、tty watchdog、绘制策略、事件读取 | — |
+| `interactive/router.rs` | `UiAction` + `key_router` | — |
+| `interactive/mcp_face.rs` | MCP prompt 展开与两张命令表重建 | — |
+| `interactive/input/` | 已有的键盘层（editor/menu/overlays/panels/wake） | — |
+
+**搬移是逐字搬移的**（opt-cli §四的原纪律）：唯一机械改动是四空格反缩进与子模块内的
+`use`。核对方式是拿 HEAD 的每个函数体与新模块逐个比对 token 归一化后的文本——
+20 个 session 函数、11 个 command 函数、35 个 submit 函数、15 个 gate 函数、
+4 个 router/mcp 函数、16 个 turn 函数全部 IDENTICAL；差异只有两类，且都是必要项：
+`pub(crate)` 字段/函数可见性提升，以及 `impl MemoryArms` 随结构体一起搬到
+`host_loop.rs`。
+
+**两处守卫必须重新锚定，不能删**（这是本次施工里最需要解释的动作）：
+
+1. `test_every_turn_exit_runs_the_exit_funnel` 原断言「`return TurnDrive::Exit` 的
+   数量等于 `turn_exit_harvest(` 的数量」。退出点从九参数直调收成
+   `exit_turn!(cursor)` 宏后，两个计数都变了。守卫翻转成更强的性质：
+   **裸 `return TurnDrive::Exit` 必须为零**，且 `.exit_turn(` 只有一处（宏）。
+   变异验证：把一处 `exit_turn!` 改回裸 return，红在「no arm may return the
+   terminal value directly」。
+2. `test_turn_loop_struct_prefers_completion_over_shutdown` 的 hangup 臂切片原以
+   `return TurnDrive::Exit` 为终点，现在终点是 `return exit_turn!(0)`；切片还要
+   **包含终点语句本身**，否则「该臂经过漏斗」的断言对一段不含调用的文本永远为真。
+   变异验证同上，红在「the hangup arm routes the shared exit funnel」。
+
+**层扫描是其前置条件**：`invariant_guards.rs` 里原本逐个文件读 `interactive.rs` 的
+十一条守卫，改为 `interactive_layer_files()` 递归发现（新子模块自动进入射程），并加了
+`guard_interactive_layer_scan_covers_its_submodules` 证明发现是活的——把
+`files.extend(children)` 改成空迭代即红在「the interactive layer is more than its
+entry file」。同一个自动发现函数在 `shadow-tui`、`shadow-core`、`shadow-cli` 的
+`tests/cli.rs` 与 `run.rs` 里各有一份（跨 crate 无法共享测试态），全部带同一个
+`> 1` 断言兜底。
+
+**`drive_loop` 定案在 748 行（操作者裁决，2026-10-28）**：它是回合 select 本身
+（十二个臂，每臂的退出都要经过漏斗）。进一步拆需要在臂之间传递二十多个可变借用，
+收益低于风险，因此**这一条就此结案，不再作为未完成项**。文档的 400 行目标指的是
+`event_loop` 一项，已达成（2,313 → 393）。
 
 ## 五、施工顺序
 

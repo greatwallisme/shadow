@@ -319,6 +319,35 @@ pub struct LuaHookBinding {
     pub sandbox: std::sync::Arc<LuaSandbox>,
     /// Registry handle to the Lua callable (one shared arc per key).
     pub function: std::sync::Arc<mlua::RegistryKey>,
+    /// The optional third `shadow.register_hook` argument naming this hook
+    /// inside its module. A module registering several hooks on one event
+    /// would otherwise produce identical operator-facing labels.
+    pub name: Option<String>,
+}
+
+impl LuaHookBinding {
+    /// The operator-facing identity: `<module>#<hook>` when the script named
+    /// the hook, `<module>` alone otherwise.
+    ///
+    /// The MODULE is the plugin the operator installed (`…/lua/planning/
+    /// init.lua` → `planning`), never the absolute path — a timeline row that
+    /// reads `/home/me/.shadow/lua/planning/init.lua` names the machine's
+    /// layout instead of the plugin. A path with no usable directory segment
+    /// falls back to the whole rendered path so the row is never blank.
+    #[must_use]
+    pub fn operator_label(&self) -> String {
+        let module = self
+            .script
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|segment| !segment.is_empty())
+            .map_or_else(|| self.script.display().to_string(), str::to_owned);
+        match self.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => format!("{module}#{name}"),
+            _ => module,
+        }
+    }
 }
 
 impl std::fmt::Debug for LuaHookBinding {
@@ -560,6 +589,7 @@ fn load_user_script(
             script: script.to_path_buf(),
             sandbox: Arc::clone(&sandbox),
             function: std::sync::Arc::new(hook.function),
+            name: hook.name,
         });
     }
     let tools = registrations.tools;

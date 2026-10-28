@@ -326,6 +326,140 @@ AgentLoop → cli → tui。本文的差异只有两处，理由如下：
 其余顺序与 opt-index 一致：压缩簇在 agent 面其余步骤之前（B1 先于 B14），
 lock 类在 flags/hooks 之前（B5-B8 先于 B9）。
 
+## 七、第二轮第三方审核：逐条评估与新一轮排程
+
+2026-10-27 收到两份第二轮第三方审核文档。本节把它们的意见**逐条对当前代码取证**，
+判为「成立 / 部分成立 / 不成立」，再把成立的项排成 C 系列批次。
+不成立的项连同证伪依据一起记录，避免下一轮重新提出。
+
+### 7.1 评估口径
+
+每条意见都要回答三个问题，缺一不可：
+
+1. **它描述的机制在当前代码里是什么形态？**（读源码，不读文档）
+2. **它的前提是「从来没有」还是「曾经有、已修」？**（`git log -S` 定位）
+3. **修了能改变什么可观察行为？**（说不出可观察差异的，属于风格偏好，不进批次）
+
+`opt-compact.md`（300 行，7 项「已达标」/ 7 项「需要收口」/ 0 项「未完成」）
+`opt-hook-runtime.md`（1,245 行，治理层升级提案，两篇文章合订）分别评估。
+
+### 7.2 `opt-compact.md`：7 条「需要收口」的逐条取证
+
+该文档描述的是 **B1 / B14 之前**的代码形态。它点名的两个核心符号在当前代码里
+已经不存在：
+
+| 文档点名 | 当前事实 | 判定 |
+| --- | --- | --- |
+| `apply_compaction_outcome`（§2.2、§7.1） | **符号不存在**。B1 拆成 `finalize_compaction_store`（唯一写回）+ `apply_compaction_counters`（计数器） | 已被重构消化 |
+| 裸 `self.messages = ` / `self.file_state = `（§3.2、§7.1） | **零出现**。B14 把 store 收进 `PrefixState`，写面只有 `replace_store` | 已被重构消化 |
+| `finish_store_replacement` 被多处直接调用（§3.3） | 4 个调用点全是**文档化的 reset 臂**：`finalizer`、`collapse_drain`、`restore_messages`、`clear_session`。`test_compaction_state_writes_single_sited` 钉住压缩面「恰好两次 store 替换、其中一次属于 finalizer」 | 不成立（分布是设计） |
+| `compact_session` / `compact_partial_session` / `run_recovery_compaction` 仍直接改状态（§2.2、§7.1） | 三个函数**都**经 `finalize_compaction_store`；`test_every_trigger_ends_in_the_same_finalizer` 钉住前两者的函数体含该调用，且 auto 驱动的两个臂都走它 | 不成立 |
+| breaker 计数分散（§5.2） | `note_auto_compact_failure()` 有 4 个调用点（965 / 975 / 1360 / 1493），但分属**四条互斥失败路径**（auto 的两个错误臂、reactive 预算耗尽臂、recovery 的 `Err` 臂）。同一次失败走不到两处，不存在「记两次」 | 部分成立：分布正确，但**没有守卫禁止第五个调用点** |
+| event 与 state 耦合（§4.2） | `EventPlane::emit` 只做四件事：心跳、tap、折叠/广播、写完 mirror。它不读 `self.compaction` / `self.prefix` 的任何派生值。`test_event_plane_emit_observes_before_the_fold` 钉住 observe 先于折叠 | 不成立 |
+| invariant 未统一成强约束（§6.2） | **成立，且是本轮最有价值的一条。** `MAIN_COMPACT_RESET_SURFACES`（9 项）只被断言了 `len() == 9` —— 一条都不逐项验证。`test_main_compact_resets_only_enumerated_state` 手工断言了其中 3 项（`rebuild_head_len` / `usage_anchor` / `request_cache`），另 6 项（`message-store` / `file-state` / `cache-diagnostics-baseline` / `lazy-injected-set` / `collapse-store` / `read-state-ledger`）**没有任何一条路径的表驱动断言** | **成立** |
+| `ensure_role_alternation` 直接写 `replace_store`（审计未点名，本轮查出） | `turn.rs:819-834` 直接调 `replace_store` + `drop_pricing` + `set_rebuild_head_len`，不经 finalizer——因为头部边界要按插入数平移。是修复面不是压缩回合，属设计 | 不成立（但需要注释说明「为何能绕」） |
+
+**小结**：7 条里 5 条已被 B1/B14 消化（文档写于重构之前），1 条是设计分布被误读，
+**1 条成立**（invariant 无表驱动断言），另发现 1 条文档没点到的注释缺口。
+
+### 7.3 `opt-hook-runtime.md`：治理层五件的逐条取证
+
+该文档提出五层抽象。逐条对代码：
+
+| 提案 | 当前事实 | 判定 |
+| --- | --- | --- |
+| `SessionRuntimeState` / `AgentRuntimeState`（§4.1、§5.1） | **零存在**。`HookContext` 6 字段里只有 `session_id` / `effort` / `subagent: bool`；**没有 `turn_id`**，也没有 parent/child 关系面 | 成立：hook 侧确实无法知道「我在哪一轮、我属于哪个 agent 树」 |
+| `HookRole` / `HookTrustLevel` / `HookCapabilitySet` / `allowed_decisions_for`（§4.2、§7.1） | **零存在**。`allowed_decisions(event)` 是纯事件维度。所有 hook 共享同一权限面 | 部分成立：详见 7.4 的否决理由 |
+| `BudgetManager`（§4.3、§8） | **零存在**。现有全是 bounded structure：`REWAKE_RECORD_CAP` / `IN_FLIGHT_CAP` / `MAX_CONCURRENT_BACKGROUND_HOOKS` / `REWAKE_NOTICE_CAP` / `REWAKE_OUTPUT_TAIL_CAP_BYTES`。没有 per-turn / per-session 的 hook 计数预算 | 成立：这些 cap 限的是「单个容器多大」，不是「一轮能跑多少 hook」 |
+| ReentryGuard / WakeKey / loop guard（§4.4、§9） | **部分存在但位置错了。** `REWAKE_CHAIN_CAP = 3` 确实存在，但它在 `crates/shadow-cli/src/interactive.rs:4323`——**只在交互入口**。`run` / `rpc` / `serve` / SDK 对 `rewake_chain` 零命中，且 `take_rewake_notices` 也不被它们消费 | **成立（已由 C2 修复）**：真实缺陷在**委托完成驱动的后续回合**（`run` / `rpc` 各有一个无上限的 `loop`），现在由共享交付点 `deliver_delegation_completions` 统一闸住 |
+| `HookTraceRecord` / `TraceSink`（§4.5、§10） | **部分存在**。`HookExecution` 记录 event/kind/matcher/status/label/duration，但**只在内存里**（`HookRunSummary.executions`），落盘的只有失败面 `EventKind::HookFailed{hook,event,reason}`。成功执行的 duration 和 exit code 不落盘 | 部分成立：失败可审计，成功不可审计 |
+
+### 7.4 明确否决的三条（连同理由，避免重提）
+
+| 提案 | 否决理由 |
+| --- | --- |
+| `HookRole` / `HookTrustLevel` 权限分层（`allowed_decisions_for(event, role, trust, mode)`） | **当前没有「谁写的 hook」这个维度可用。** shadow 的 hook 全部来自配置层（global / project / `.shadow.local/`），而 security-key 剥离（`layers.rs:37` `is_security_key` → `shadow_execpolicy::SecurityKeyPolicy`）已经在**配置加载期**把不可信层的敏感键剥掉了。再加一层运行期 trust 判定，等于对同一件事做第二次判定，且判定对象（`HookRole::System/MainAgent/Subagent/External`）在配置里**无法表达**——加字段就是给配置面加新键，那是新特性不是优化 |
+| 把 `runner.rs` 拆成 5 个文件（§5） | `runner.rs` 1,695 行，最大函数 `run_process` 166 行、`run` 88 行。**没有单体函数问题**，只有文件行数。B19 复核 `opt-tui` 时已确立同一判据：拆了只增加 `use` 行 |
+| `HookCapabilitySet` 让主/子 agent 有不同 block 权限 | 子代理的 hook 面已经由 `ContextOrigin`/`subagent: bool` 与 `HookFace` 分类控制；再叠一层 capability set 会与 `allowed_decisions` 形成两个真源——正是 `AGENTS.md` 单源纪律禁止的形态 |
+
+### 7.5 成立项 → C 系列批次
+
+只收「改完有可观察差异」的项。三批，按依赖排序：
+
+| 批次 | 内容 | 依赖 | 可观察差异 |
+| --- | --- | --- | --- |
+| **C1** | 压缩不变量表驱动化：让 `MAIN_COMPACT_RESET_SURFACES` 的 9 项**逐项**被断言——用 `[fn(&AgentLoop) -> bool; 9]` 与常量同长同序，任一路径漏清一项即红 | 无 | 无（纯守卫加强）；但把「注释里的 invariant」变成「编译器能核对的 invariant」 |
+| **C2** | 无人值守完成链上限：判定从「只在 `interactive.rs`」移进共享交付点 `deliver_delegation_completions`，四个入口同享同一数字 | C1 | `run` / `rpc` / `serve` 的「委派完成 → 后续回合」自我维持循环被截断（此前零防护） |
+| **C3** | hook 执行留痕可见：让 `HookExecution` 的 label/duration/exit_code 有一个**消费面**（原写「落盘成 `hook_executed` 事件」；实测改判为上 `/status` 面板，理由见下） | C2 | `/status` 面板出现成功 hook 的归属、耗时与退出码；此前只有失败面 `hook_failed` 落盘 |
+
+**C1 已完成（2026-10-27）**：`RESET_SURFACE_PROBES` 九行表与常量逐位对齐，
+新增两条守卫 `test_reset_surface_probes_match_the_enumeration`（表对齐）与
+`test_every_enumerated_reset_surface_has_a_probe_and_clears`（九面实跑）。
+后者要求每个面**先证脏再证净**——少了前半段，`clean` 断言就可能对一个回合根本
+没碰过的面通过。为读 `cache-diagnostics-baseline` 的「排除已武装」状态，给
+`CacheDiagnostics` 加了 `#[cfg(test)] post_compact_armed()`：该面是九项里**唯一
+以「武装」而非「清空」为终态**的一个（窗口本身必须活到稳态命中率还能算）。
+变异验证 5 条：移除 `forget_replaced_conversation` / `clear_lazy_injected` /
+`drop_request_cache` / read-state 清理、以及把探针表改序，各自红在预期面名上。
+
+**C2 已完成（2026-10-27），且施工中推翻了本节的原始前提。** 原写「把
+`REWAKE_CHAIN_CAP` 搬进 `runner.rs` 的出队面」——实测发现 `run` / `rpc` / `serve`
+**根本不消费** `take_rewake_notices`（headless 无 idle 循环可唤醒，rewake 事实只在
+退出时作为事件落盘），所以 hook 通告在 headless 侧不构成自唤醒链。真正没有上限的是
+**委托完成驱动的后续回合**：`run` / `rpc` 都是 `loop { deliver…; if delivered > 0 {
+run_turn().await } }`，而交互侧对同一现象早有 `REWAKE_CHAIN_CAP = 3`。落点因此改为
+`deliver_delegation_completions`（三个 headless 入口共享的唯一交付点）：
+`SubagentRunner` 增 `admit_completion_chain` / `reset_completion_chain` 两个默认方法，
+`TaskRunner` 持 `Arc<AtomicU32>`，`MAX_UNATTENDED_COMPLETION_CHAIN = 3`。
+**拒绝必须无损**（队列不取，等价于交互侧的 lossless deferral），且真实操作者提交处
+必须复位——缺了复位，计数器只会一路涨到进程结束。变异验证 2 条：闸恒允许 →
+红在「the exhausted chain refuses the hop」；拒绝时顺手取队 → 红在「the refusal is
+LOSSLESS」。
+
+**为什么 C3 最后**：原判是「它动事件词汇表，要过 wire 版本门」。**这个前提在施工时被推翻了。**
+
+**C3 已完成（2026-10-27/28），落点从「落盘」改判为「上板」，理由如下。**
+原方案要给每条成功 hook 写一条 `hook_executed` 事件。实测该改动要付三项成本：
+`EventKind` 新变体过 `shadow-protocol` 的 wire 版本门（`event.rs:3632`
+`test_hook_rewake_event_version_gate` 形态）、`event.rs:1487` 的「哪些变体不持久化」
+分支同步、以及**每个会话文件为诊断数据永久增行**——一次长会话上千条 hook，而
+消费方（操作员看「这条 hook 跑多久」）只需要最近若干条。
+
+落点因此改为 `/status` 面板段：`shadow-cli/src/diag.rs` 的
+`hook_status_section`（有界，`HOOK_PANEL_ROWS = 5`；行尾写明溢出条数）渲染
+`AgentLoop::hook_diagnostics()` 的 trail（核心侧上限 128 行）。配套三件事：
+
+1. **归属投影单源** `shadow_protocol::hook_attribution`：配置钩子显示 `config`、
+   Lua 显示模块名（可带 `#hook`）、历史绝对路径归约为模块目录名——**任何形态都
+   不把绝对路径印给操作者**。TUI 的 `HookFailed` / `HookRewake` /
+   `HookContextInjected` 三个渲染点同走它。
+2. **`render_hook_line` 去 Debug 形态**：`exit={code:?}` 曾印出 `exit=Some(0)`，
+   且 `None` 会被读成退出码 0。
+3. **Lua `register_hook` 增可选第三参 `name`**：同一模块在同一事件挂多条 hook 时，
+   这是唯一能区分它们的手段。
+
+两条守卫钉住接线而非只钉渲染器（渲染函数存在但没人调用等于没做）：
+`test_status_panel_carries_the_hook_execution_section`（断言 `/status` 臂体内出现
+`hook_status_section(` 与 `hook_diagnostics()`）、
+`test_status_panel_carries_the_skill_activation_section`（同形，skill 段）。
+
+**边界（诚实记录）**：成功的 hook 执行仍只在内存（上限 128 行，进程退出即失），
+持久化词汇只承载失败。这个取舍写进了 `hook_status_section` 的文档注释——为诊断
+数据抬 wire 版本并让每个会话文件永久增行，不划算。若将来真有离线消费者，再按真实
+字段需求开事件，而不是先按提案的清单一次建全（见 §7.6）。
+
+**为什么 C1 先于 C2**：C1 是纯守卫，零行为改动，风险最低；C2 改变四个入口的行为，
+必须先有 C1 那种「表驱动、变异可证」的守卫习惯垫底，否则又会出现「改了机制、守卫
+空过」的老问题（B18 的 `Turn(_) | Handled` 空洞就是先例）。
+
+### 7.6 不进的项（记录，不做）
+
+- `SessionRuntimeState` 全量状态机（`opt-hook-runtime.md` §5.1 的 7 个对象）：
+  与 C1-C3 无依赖，且当前没有任何消费方能读它——先建状态机再找消费者是反向顺序。
+  等 C3 落地、trace 真有人读之后再评估。
+- `HookTraceRecord` 的 16 字段全量版：先落 C3 的最小面（label / duration / exit_code），
+  字段按真实消费者加，不按提案的清单一次建全。
+
 ## 附录 A：测量脚本
 
 ```python

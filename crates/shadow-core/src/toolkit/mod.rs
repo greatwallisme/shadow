@@ -18,6 +18,7 @@ pub use park::{ParkResolve, ParkSlot};
 pub use queued_prompts::{QueuedOrigin, QueuedPrompt, QueuedPrompts};
 pub use skill_activation::{
     RecordedActivation, SharedSkillActivations, SkillActivationEntry, SkillActivationState,
+    SkillActivationSummary,
 };
 
 use std::path::{Path, PathBuf};
@@ -536,6 +537,31 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     fn pending_background(&self) -> usize {
         0
     }
+
+    /// Admits one unattended `completion → follow-up turn` hop (C2, the
+    /// second-round audit's loop-guard item).
+    ///
+    /// The interactive host has bounded this chain since REQ-SHADOW-041
+    /// (`REWAKE_CHAIN_CAP`): past three consecutive turns that no operator
+    /// submission asked for, the completion is recorded as an event and the
+    /// body is withheld. The HEADLESS hosts (run / rpc / serve) drive the
+    /// SAME chain through [`crate::subagent::deliver_delegation_completions`]
+    /// and had no bound at all — a model that re-dispatches a detached child
+    /// on every follow-up turn self-sustains an unattended loop the operator
+    /// never sees.
+    ///
+    /// `admit` returns `false` past the cap. Implementations start from a
+    /// fresh allowance; a REAL operator submission must call
+    /// [`Self::reset_completion_chain`] (the interactive host's
+    /// `rewake_chain.store(0)` equivalent). Default `true` — runners with no
+    /// queue never drive a chain.
+    fn admit_completion_chain(&self) -> bool {
+        true
+    }
+
+    /// Re-arms the completion chain (an attended turn just happened). Paired
+    /// with [`Self::admit_completion_chain`]; default no-op.
+    fn reset_completion_chain(&self) {}
 
     /// Stops ONE delegation by id (2026-10-20), leaving the parent turn
     /// running. Returns whether a live delegation carried that id — `false`

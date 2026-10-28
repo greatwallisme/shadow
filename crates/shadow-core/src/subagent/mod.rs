@@ -163,6 +163,20 @@ pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_
 /// turn had already produced — never a hang.
 pub const CANCEL_HARVEST_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How many consecutive turns a detached-child COMPLETION may drive without
+/// an operator submission (C2, the second-round audit's loop-guard item).
+///
+/// The interactive host has bounded this chain since REQ-SHADOW-041
+/// (`REWAKE_CHAIN_CAP` in `shadow-cli`): three chained turns, then the body is
+/// withheld and the completion degrades to its event. The headless hosts
+/// (run / rpc / serve) drive the SAME loop through
+/// [`deliver_delegation_completions`] and had no bound, so a model that
+/// re-dispatches a detached child on each follow-up turn self-sustains an
+/// unattended chain. Same number as the interactive face on purpose: the two
+/// hosts bound one phenomenon, and a divergence would be a silent behavior
+/// split between the TUI and the headless modes.
+pub const MAX_UNATTENDED_COMPLETION_CHAIN: u32 = 3;
+
 /// The admission budget is derived from the parent tool context's per-call
 /// timeout by shaving this grace off (review fix 188-F2, contract 208
 /// revision): the grace bounds ONLY the concurrent-gate wait — a queue wait
@@ -2371,6 +2385,12 @@ pub struct TaskRunner {
     /// runner spawned via [`TaskRunner::at_depth`] so a grandchild's origin
     /// record carries depth 2.
     depth: u32,
+    /// The unattended `completion → follow-up turn` chain counter (C2): how
+    /// many consecutive turns the completion queue drove without an operator
+    /// submission. Shared by `Arc` so every depth wrapper of one session
+    /// counts against the same chain — a grandchild's completion re-entering
+    /// the parent is the same loop as a child's.
+    completion_chain: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl TaskRunner {
@@ -2410,6 +2430,7 @@ impl TaskRunner {
             pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             completion_notify: None,
             depth,
+            completion_chain: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 
@@ -2606,6 +2627,23 @@ impl SubagentRunner for TaskRunner {
         self.pending.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Bounded unattended chain (C2): see the trait doc.
+    fn admit_completion_chain(&self) -> bool {
+        let next = self
+            .completion_chain
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        // The counter is only ever read by this gate; rolling it back on a
+        // refusal would let a storm of refusals hold the chain open forever.
+        next <= MAX_UNATTENDED_COMPLETION_CHAIN
+    }
+
+    /// Re-arms the chain (an attended submission just happened).
+    fn reset_completion_chain(&self) {
+        self.completion_chain
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Stops one delegation by id (2026-10-20) — the main agent's `TaskStop`
     /// tool. Depth wrappers delegate to the shared runtime, so a child can
     /// stop its own grandchild; the ids live in ONE table keyed per spawn.
@@ -2763,10 +2801,28 @@ fn spawn_record_id(records: &[Event], agent_name: &str) -> Option<String> {
 /// so a caller that must keep prompting (a headless one-shot with a pending
 /// child) can tell "nothing finished" from "something did" — and a refused
 /// injection is named in `failed` instead of vanishing silently.
+///
+/// C2 chain gate: the drain refuses past
+/// [`MAX_UNATTENDED_COMPLETION_CHAIN`] consecutive unattended hops. Refused
+/// completions stay IN THE QUEUE (the lossless deferral the interactive face
+/// established at its own cap) and are reported through
+/// [`DelegationDelivery::chain_refused`], so a host stops driving turns
+/// without losing a result. A caller that just served a REAL operator
+/// submission must call [`crate::toolkit::SubagentRunner::reset_completion_chain`]
+/// first, which is what makes the counter mean "unattended".
 pub fn deliver_delegation_completions(
     agent: &mut crate::agent::AgentLoop,
     events: &mut Vec<Event>,
 ) -> DelegationDelivery {
+    let runner = agent.tool_context().subagent();
+    if let Some(runner) = runner
+        && !runner.admit_completion_chain()
+    {
+        return DelegationDelivery {
+            chain_refused: runner.queued_completions(),
+            ..DelegationDelivery::default()
+        };
+    }
     let completions = agent
         .tool_context()
         .subagent()
@@ -2820,6 +2876,12 @@ pub struct DelegationDelivery {
     /// name; the child's lifecycle records ride the session events
     /// regardless.
     pub failed: Vec<crate::toolkit::DelegationCompletion>,
+    /// Completions held back by the C2 chain gate (C2). Non-zero means the
+    /// unattended chain hit [`MAX_UNATTENDED_COMPLETION_CHAIN`]: the drain
+    /// refused WITHOUT taking the queue, so the results wait for the
+    /// operator's next submission. Hosts must stop driving follow-up turns on
+    /// this signal and name the deferral to the operator.
+    pub chain_refused: usize,
 }
 
 impl DelegationDelivery {

@@ -4479,6 +4479,77 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 回合运行
   那么 HookFailed 事件的 turn_id 与同回合其余事件一致
 
+场景: /status 面板展示成功钩子的执行留痕
+  测试:
+    过滤: test_status_panel_carries_the_hook_execution_section
+    层级: 守卫
+  假设 会话里已有钩子执行（无论成功失败）
+  当 打开 `/status` 面板
+  那么 面板含钩子执行段，逐行渲染 core 的执行留痕（归属/事件/状态/耗时），
+    且该段读取 `hook_diagnostics()` 而非另采一份
+
+场景: 空留痕与有留痕两态都可读
+  测试:
+    过滤: test_hook_status_section_reports_the_trail
+    层级: 单元
+  假设 传入手工构造的留痕列表
+  当 渲染钩子执行段
+  那么 空列表明确写出「本会话无执行」，非空列表带条数且每行原文照录（成功钩子的
+    耗时与退出码只在此面可见——持久化事件词汇只承载失败）
+
+场景: 钩子执行段有界，不得挤掉缓存与资源段
+  测试:
+    过滤: test_hook_status_section_bounds_the_panel_so_cache_stays_visible
+    层级: 守卫
+  假设 留痕条目数超过面板预算（如 20 条对 5 行）
+  当 渲染钩子执行段
+  那么 只渲染最近的 N 条、被省略的条数写明，且最旧的条目被丢弃（面板溢出窗口是
+    尾部锚定的，无界追加会把缓存命中率与资源段挤出卡顶）
+
+场景: /status 面板展示当前激活的 skill
+  测试:
+    过滤: test_status_panel_carries_the_skill_activation_section
+    层级: 守卫
+  假设 会话已激活若干 skill
+  当 打开 `/status` 面板
+  那么 面板含 skill 段，读取 core 的激活记录（`skill_activation_summary()`）而非另采一份
+
+场景: skill 段同时给出已激活与可用两侧
+  测试:
+    过滤: test_skill_status_section_shows_active_and_available
+    层级: 单元
+  假设 三种快照：无 skills 面 / 已发现但未激活 / 已激活若干
+  当 渲染 skill 段
+  那么 无面时写明未发现；未激活时写明「尚未激活」而非留空（空行会被读成面板坏了）；
+    已激活时逐个具名
+
+场景: skill 段有界，不得挤掉缓存段
+  测试:
+    过滤: test_skill_status_section_is_bounded
+    层级: 守卫
+  假设 已激活 skill 数超过面板预算
+  当 渲染 skill 段
+  那么 只具名最近 N 条并写明溢出条数（面板溢出窗口尾部锚定，无界追加会挤掉卡顶的
+    缓存行）
+
+场景: 配置钩子的 name 成为操作者标签
+  测试:
+    过滤: test_config_hook_name_becomes_the_operator_label
+    层级: 集成
+  假设 `[hooks.post_tool_use] name = "lint"`（另一组不写 name）
+  当 组装 hook spec 并经归属投影
+  Then 有名字时 spec.label 即该名字、投影原样渲染；无名字时 label 仍是
+    `hooks.<event>`、投影渲染为 `config`（既有审计断言与重放会话依赖该形态）
+
+场景: 钩子归属显示插件名而非机器路径
+  测试:
+    过滤: test_hook_attribution_names_the_plugin_not_the_machine
+    层级: 单元
+  假设 钩子标签分别为配置路径（`hooks.<event>`）、Lua 模块名、历史绝对路径三种形态
+  当 经单源投影生成操作者可见归属
+  那么 配置钩子显示 `config`、Lua 显示模块名（含可选 `#hook`）、历史路径显示其模块
+    目录名——任何形态都不把绝对路径印到操作者面前
+
 场景: 配置错误先于 provider 错误出现
   测试:
     过滤: test_config_error_precedes_provider_error
@@ -6065,3 +6136,17 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 interactive 键盘层源码
   当 扫描各路由分支
   那么 Handled 与 Turn 不得同处一个分支，drive_turn 只嵌在 Turn 分支内
+
+<!-- 来源: opt-cli Phase 11 -->
+### Rule: interactive-layer-scan — 交互层的结构守卫扫描整个层
+
+场景: 层枚举覆盖入口与全部子模块（critical）
+  标签: critical
+  测试:
+    过滤: guard_interactive_layer_scan_covers_its_submodules
+    层级: 守卫
+  假设 interactive 面的源码分布在 `interactive.rs` 与 `interactive/**/*.rs`
+  当 结构守卫枚举该层的文件
+  那么 枚举结果包含入口文件与全部子模块（>1，且能读到只在子模块里定义的符号）；
+  搬走一个函数不会让任何守卫退化成"在缩小后的源码上通过"——
+  枚举是**发现**而非手写清单，新增子模块自动进入射程

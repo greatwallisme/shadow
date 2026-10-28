@@ -10,8 +10,8 @@ use shadow_provider::{
 };
 
 use super::{
-    ChildBoundary, DEFAULT_MAX_DEPTH, DEFAULT_SUBAGENT_CONCURRENCY, RestrictedGate,
-    SubagentRuntime, SubagentSpec, TaskRunner,
+    ChildBoundary, DEFAULT_MAX_DEPTH, DEFAULT_SUBAGENT_CONCURRENCY,
+    MAX_UNATTENDED_COMPLETION_CHAIN, RestrictedGate, SubagentRuntime, SubagentSpec, TaskRunner,
 };
 use crate::toolkit::orchestrator::{ResultLimits, ToolOrchestrator};
 use crate::toolkit::{
@@ -1898,6 +1898,69 @@ async fn test_deliver_delegation_completions_injects_tail() {
     );
 }
 
+#[tokio::test]
+async fn test_unattended_completion_chain_is_bounded_and_rearmed() {
+    // C2 (second-round audit, opt-hook-runtime.md §9): the headless hosts
+    // (run / rpc / serve) drive one follow-up turn per delivered completion
+    // and had NO bound, so a model re-dispatching a detached child each
+    // follow-up turn self-sustained an unattended loop. The interactive host
+    // has bounded this since REQ-SHADOW-041; the gate now lives in the shared
+    // delivery point, so all four hosts share one number.
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(TaskRunner::new(runtime).with_completion_notify(Arc::clone(&notify)));
+    let registry = Arc::new(crate::builtin::builtin_registry());
+    let mut context = crate::toolkit::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    context.set_subagent(Some(
+        Arc::clone(&runner) as Arc<dyn crate::toolkit::SubagentRunner>
+    ));
+    let context = Arc::new(context);
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let mut agent = crate::agent::AgentLoop::new(provider, registry, context);
+    let mut events = Vec::new();
+
+    // Exhaust the allowance one hop at a time. Each hop is a turn the host
+    // would have driven off a completion alone.
+    for hop in 1..=MAX_UNATTENDED_COMPLETION_CHAIN {
+        assert!(
+            crate::toolkit::SubagentRunner::admit_completion_chain(runner.as_ref()),
+            "hop {hop} is inside the allowance"
+        );
+    }
+    // The child finishes while the chain is already exhausted: the drain must
+    // REFUSE and, critically, leave the queue intact.
+    let _handle = runner
+        .spawn_background(Some("call-c2"), "hello world")
+        .expect("detached spawn accepted");
+    tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+        .await
+        .expect("the child finishes");
+    let refused = super::deliver_delegation_completions(&mut agent, &mut events);
+    assert_eq!(
+        refused.chain_refused, 1,
+        "the exhausted chain refuses the hop"
+    );
+    assert_eq!(refused.delivered, 0, "nothing was injected");
+    assert!(events.is_empty(), "no record was minted for a refused hop");
+    assert_eq!(
+        crate::toolkit::SubagentRunner::queued_completions(runner.as_ref()),
+        1,
+        "the refusal is LOSSLESS: the completion stays queued"
+    );
+
+    // A real operator submission re-arms the chain; the held result then
+    // arrives.
+    crate::toolkit::SubagentRunner::reset_completion_chain(runner.as_ref());
+    let admitted = super::deliver_delegation_completions(&mut agent, &mut events);
+    assert_eq!(admitted.delivered, 1, "the re-armed chain delivers");
+    assert_eq!(admitted.chain_refused, 0);
+    assert_eq!(
+        crate::toolkit::SubagentRunner::queued_completions(runner.as_ref()),
+        0,
+        "the queue drained"
+    );
+}
+
 #[test]
 fn test_delegation_delivery_failure_lines_name_the_loss() {
     // 2026-10-20 (review finding 16): a refused inject used to vanish via a
@@ -1911,6 +1974,7 @@ fn test_delegation_delivery_failure_lines_name_the_loss() {
             parent_call_id: Some("call-9".to_owned()),
             outcome: Ok("product".to_owned()),
         }],
+        chain_refused: 0,
     };
     let lines = delivery.failure_lines();
     assert_eq!(lines.len(), 1, "one line per refused completion");

@@ -186,6 +186,61 @@ impl TermContext {
 mod tests {
     use super::{ColorMode, Mode, TermContext};
 
+    /// The interactive face's production source: the entry file plus every
+    /// file under `interactive/`.
+    ///
+    /// The CLI's interactive mode is a LAYER, and this crate's wiring guards
+    /// pin call sites inside it. Reading only `interactive.rs` goes VACUOUS
+    /// the moment a cluster moves into a submodule — a guard that passes on a
+    /// shrunk haystack is worse than no guard. The list is DISCOVERED so a new
+    /// submodule joins automatically.
+    pub(super) fn interactive_production() -> String {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                let path = entry.expect("dir entry reads").path();
+                if path.is_dir() {
+                    subdirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+            subdirs.sort();
+            for sub in subdirs {
+                walk(&sub, out);
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("crates/shadow-cli/src");
+        let entry = root.join("interactive.rs");
+        assert!(entry.is_file(), "the interactive entry file exists");
+        let mut files = vec![entry];
+        let mut children = Vec::new();
+        walk(&root.join("interactive"), &mut children);
+        children.sort();
+        files.extend(children);
+        assert!(
+            files.len() > 1,
+            "the interactive layer is more than its entry file"
+        );
+
+        let mut out = String::new();
+        for path in files {
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+            out.push_str(source.split("#[cfg(test)]").next().unwrap_or(&source));
+            out.push('\n');
+        }
+        out
+    }
+
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "test helper mirrors the environment probes of TermContext::new"
@@ -354,13 +409,7 @@ mod tests {
         // head-of-loop draw; `install_signal_loop`'s resize callback stays
         // wired for the signal face. Pinned structurally: the loop's poll
         // is the resize wake source (shadow-146).
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("workspace root");
-        let cli = std::fs::read_to_string(root.join("crates/shadow-cli/src/interactive.rs"))
-            .expect("interactive source readable");
-        let non_test = cli.split("#[cfg(test)]").next().unwrap_or(&cli);
+        let non_test = super::tests::interactive_production();
         assert!(
             non_test.contains("crossterm::event::poll"),
             "the idle loop drains crossterm's SIGWINCH-sourced events (the resize wake)"

@@ -202,7 +202,7 @@ shadow.register_hook("user_prompt_submit", function(args)
     return nil
   end
   return result
-end)
+end, "inject-plan")
 
 -- ---------------------------------------------------------------------------
 -- ② 写后提醒 + 并行写守卫：post_tool_use
@@ -277,7 +277,7 @@ shadow.register_hook("post_tool_use", function(args)
     return nil
   end
   return result
-end)
+end, "sync-reminder")
 
 -- ---------------------------------------------------------------------------
 -- ③ 完成门：stop（仅 gated 模式阻断）
@@ -361,7 +361,7 @@ shadow.register_hook("stop", function(args)
     return nil
   end
   return result
-end)
+end, "completion-gate")
 
 -- ---------------------------------------------------------------------------
 -- ④ 操作员入口：/plan

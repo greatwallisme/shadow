@@ -6,6 +6,53 @@
 //! Hand-rolled per-surface copies drift into divergent conventions — this is
 //! the one place each wording/projection is decided.
 
+/// Renders a hook's operator-facing attribution from its stored label.
+///
+/// The stored label is a MACHINE coordinate, not a name: a config-assembled
+/// hook carries its config path (`hooks.post_tool_use`), and a Lua plugin
+/// carries an absolute script path. Rendered verbatim on a timeline row, the
+/// first repeats the event name the row already states and the second names
+/// the operator's directory layout instead of the plugin. Worse, both are
+/// identical across hooks on the same event, so a session with three
+/// `post_tool_use` hooks could not say which one ran.
+///
+/// - `hooks.<event>` → `config` (the layer, not the per-event path — the event
+///   is already on the row, and the config path is what identifies the kind);
+/// - a Lua module label (`<module>` or `<module>#<hook>`) is already the
+///   operator-facing name the loader derived from the plugin directory;
+/// - an operator-set config `name` (`[hooks.<event>] name = "lint"`) is
+///   kept verbatim — it is the one coordinate the OPERATOR chose, so the
+///   projection must not rewrite it the way it rewrites the config path;
+/// - anything else is an in-code label and is kept verbatim.
+#[must_use]
+pub fn hook_attribution(label: &str) -> String {
+    if let Some(event) = label.strip_prefix("hooks.") {
+        // A legacy absolute-path label from an older build: keep its module
+        // directory so a resumed session's replayed rows still name the
+        // plugin rather than the machine.
+        return if event.contains('/') || event.contains('\\') {
+            std::path::Path::new(event)
+                .parent()
+                .and_then(std::path::Path::file_name)
+                .and_then(std::ffi::OsStr::to_str)
+                .map_or_else(|| label.to_owned(), str::to_owned)
+        } else {
+            "config".to_owned()
+        };
+    }
+    let legacy_lua_prefix = "lua:";
+    if let Some(path) = label.strip_prefix(legacy_lua_prefix) {
+        // `lua:<absolute script path>` from an older build (before the loader
+        // switched to module names): name the plugin directory, not the path.
+        return std::path::Path::new(path)
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .map_or_else(|| label.to_owned(), str::to_owned);
+    }
+    label.to_owned()
+}
+
 /// Formats a count with its noun: singular for exactly one
 /// (`1 error`), plural otherwise (`0 errors`, `2 errors`).
 #[must_use]
@@ -91,7 +138,7 @@ pub fn display_result_body(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTERNAL_DATA_BOUNDARY, count_phrase, display_result_body};
+    use super::{EXTERNAL_DATA_BOUNDARY, count_phrase, display_result_body, hook_attribution};
 
     #[test]
     fn test_count_phrase_singular_plural_forms() {
@@ -165,6 +212,41 @@ mod tests {
         // closing marker is the LAST marker, so the blank padding goes too.
         let wrapped = format!("{EXTERNAL_DATA_BOUNDARY}\nbody\n{EXTERNAL_DATA_BOUNDARY}\n\n");
         assert_eq!(display_result_body(&wrapped), "body");
+    }
+
+    #[test]
+    fn test_hook_attribution_names_the_plugin_not_the_machine() {
+        // Every surface that shows a hook (TUI timeline, /status panel) reads
+        // this one projection. Before it, a config hook rendered its own
+        // config path (`hooks.post_tool_use`) and a Lua plugin rendered an
+        // ABSOLUTE path — so a row named the operator's directory layout
+        // instead of the plugin, and two hooks on one event were
+        // indistinguishable.
+        assert_eq!(hook_attribution("hooks.pre_tool_use"), "config");
+        assert_eq!(hook_attribution("hooks.stop"), "config");
+        // The loader's current Lua shape: module (optionally `#hook`).
+        assert_eq!(hook_attribution("code-quality"), "code-quality");
+        assert_eq!(hook_attribution("planning#catchup"), "planning#catchup");
+        // Legacy absolute-path labels (pre-module-name builds): a resumed
+        // session replays them, and they must still name the plugin.
+        assert_eq!(
+            hook_attribution("lua:/home/me/.shadow/lua/code-quality/init.lua"),
+            "code-quality"
+        );
+        assert_eq!(
+            hook_attribution("hooks./home/me/.shadow/lua/planning/init.lua"),
+            "planning"
+        );
+        // An in-code label is already operator-facing: kept verbatim.
+        assert_eq!(
+            hook_attribution("subagent-feedback-cap"),
+            "subagent-feedback-cap"
+        );
+        // An operator-set config name is the coordinate the OPERATOR chose:
+        // it renders as written, never collapsed to `config` and never
+        // mistaken for a path.
+        assert_eq!(hook_attribution("lint"), "lint");
+        assert_eq!(hook_attribution("web-audit"), "web-audit");
     }
 
     #[test]

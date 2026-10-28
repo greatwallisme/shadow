@@ -7,105 +7,244 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::Event;
 use ratatui::{Terminal, backend::CrosstermBackend};
-use shadow_core::agent::{AgentLoop, Clock, SystemClock};
-use shadow_core::builtin::run_shell_direct;
-use shadow_tui::complete::fuzzy_score;
+use shadow_core::agent::AgentLoop;
 use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
     probe_keyboard_enhancement,
 };
-use shadow_tui::render::{Activity, Model, Palette, QuestionKey, Renderer};
+use shadow_tui::render::{Model, Palette, Renderer};
 
 use crate::assembly::{StartupFace, TuiAssembly};
 use crate::{err_out, out};
 
+mod commands;
+mod gates;
+mod host_loop;
 mod input;
+mod mcp_face;
+mod router;
 mod routes;
+mod session;
+mod submit;
+mod turn_feed;
+
+// The session-lifecycle cluster is re-exported at the parent path: `run.rs`
+// reaches these faces as `crate::interactive::X`, and the route/panel key
+// handlers reach them as `super::X`. Keeping the names visible here means the
+// move into a submodule changed no caller — the cluster is a file boundary,
+// not an API boundary.
+pub(crate) use session::{
+    ResumeMatch, StartupResume, continue_target, execute_rewind, open_resume_picker,
+    open_rewind_picker, picker_refusal_notice, refresh_resume_rows, refresh_rewind_rows,
+    resolve_resume_arg, resolve_startup_resume, resume_no_match_message, resume_tail_interrupted,
+    rewind_choice_options, rewind_mode,
+};
+
+// The command cluster is re-exported at the parent path: the route and wake
+// handlers reach these as `super::X`, and the entry's dream/compact faces as
+// bare names. Same rule as the session cluster — a file boundary, not an API
+// boundary.
+pub(crate) use commands::{
+    DreamBackground, DreamReport, dream_report_from, open_compact_pivot_picker,
+    run_compact_command, run_partial_compact_command, run_remember_command,
+};
+
+// The turn-driving cluster is re-exported at the parent path (same rule as
+// the session and command clusters: a file boundary, not an API boundary).
+pub(crate) use turn_feed::{
+    TurnDrive, delegation_completion_body, delegation_wake_admits, drive_turn, log_rewake_events,
+    persist_exit_batch, rewake_bodies_from,
+};
+
+// The submit/command-table cluster is re-exported at the parent path (same
+// rule as the other clusters: a file boundary, not an API boundary).
+pub(crate) use submit::{
+    BangResult, ExperimentalAction, SubmitRoute, bang_busy_rejection, bang_rejection_event,
+    bash_exec_event, cli_effort_to_display, completion_slash_entries, current_branch_in,
+    cycle_runtime_mode, discover_skills, dispatcher_for_profile, display_mode, event_exit_code,
+    event_output, event_timed_out, experimental_output, host_args_notice, is_bang_cancel_key,
+    mcp_panel_from, mcp_pending_count, render_filtered_dispatch, route_submit, run_bang_command,
+    skill_line_override, skill_slash_activation_event, start_bang_guard, transient_error_event,
+};
+
+// The approval/question gate cluster is re-exported at the parent path.
+pub(crate) use gates::{
+    ApprovalKey, ApprovalSignal, DialogApprovalGate, QuestionSignal, apply_approval_key,
+    approval_confirmed, approval_step, approval_view_key, idle_approval_wake, question_gate_with,
+    route_question_key, sync_approval_dialog, sync_question_dialog,
+};
+
+// The host-loop cluster is re-exported at the parent path.
+pub(crate) use host_loop::{
+    DrawDecision, FlushLane, IdleWake, LiveTurnFlusher, MemoryArms, ProbeFd, ProbeFdKind, WakeKind,
+    is_ctrl_c, is_live_only, probe_fd_kind, refresh_stats, render_policy, request_reader_shutdown,
+    spawn_event_reader, spawn_torn_tty_watchdog, surface_diag_alert, toolset_changed_notices,
+};
+
+/// The per-frame sync from the editor/router state into the render model.
+///
+/// Split out of `event_loop`'s head (opt-cli §四): the loop's body is the
+/// SELECT, and this is the one thing that must run before every paint. The
+/// order is load-bearing — the edited prompt reaches the model BEFORE the
+/// draw, or a draw that runs ahead of the clone renders the previous
+/// keystroke (the "last input hidden until Enter" regression), and the
+/// completion menu / exit flag ride the same sync so the model carries
+/// display state only (contracts 142 / 196 / 197).
+fn sync_frame(
+    model: &mut Model,
+    prompt: &crate::editing::LineEdit,
+    history_nav: &mut crate::history::HistoryNav,
+    router: RouterState,
+    menu: Option<&(
+        shadow_tui::complete::CompletionState,
+        Vec<crate::completion::ItemKind>,
+    )>,
+) {
+    model.prompt.clear();
+    model.prompt.push_str(prompt.text());
+    model.prompt_caret = prompt.cursor();
+    // Contract 196 fix round: a buffer the operator emptied by hand
+    // (Backspace / Ctrl+U / …) returns the recall to the draft position and
+    // drops the saved draft — the spec's 清空复位 rule. No-op at the draft
+    // position.
+    history_nav.sync_input(prompt.text());
+    // The completion menu rides the same sync: the model carries display
+    // state only (contract 142).
+    model.completion = menu.as_ref().map(|(state, _)| state.clone());
+    // Contract 197 fix: the armed double-Ctrl-C confirmation lives in the
+    // router; without this sync the footer hint NEVER renders (the operator
+    // saw a first Ctrl-C do nothing visible).
+    model.exit_pending = router.exit_pending;
+}
+
+/// The interactive loop's session context: every collaborator the loop owns
+/// for the whole session, grouped once. Contracts used to add one parameter
+/// each to [`event_loop`]; they now add one field here.
+pub(crate) struct TuiLoop<'a> {
+    agent: &'a mut AgentLoop,
+    model: &'a mut Model,
+    color: ColorMode,
+    approval_gate: &'a DialogApprovalGate,
+    notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
+    question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
+    memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
+    /// The live face the memory sink forwards to (the boot
+    /// `wire_memory_session` sender): a clone rides every switch-point
+    /// rewire so `/clear`, `/compact` and `/resume` keep ONE feed channel
+    /// (contract 160 revision, the H-2 fix).
+    memory_tx: Option<tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
+    tool_context: &'a shadow_core::ToolContext,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    hangup_tx: tokio::sync::watch::Sender<bool>,
+    store: Option<shadow_rollout::SessionStore>,
+    /// Contract 196: the project prompt-history log (`None` without a
+    /// session store root — history recall degrades to no-ops).
+    history: Option<shadow_rollout::HistoryLog>,
+    /// The ACTIVE session pointer, by reference (contract 192): an
+    /// in-session `/resume` / fork swap rewrites it, and the run_tui exit
+    /// funnel must close the session the loop actually ended on — never
+    /// the startup id.
+    session_id: &'a mut Option<String>,
+    /// Contract 182 runtime state, owned by `run_tui`: the mode is muted in
+    /// place by the shift+tab cycle, the effort is replaced by the `/effort`
+    /// arm.
+    runtime_mode: &'a mut shadow_tui::render::PermissionMode,
+    runtime_effort: &'a mut shadow_tui::render::EffortLevel,
+    branch: String,
+    skills: Vec<shadow_skills::Skill>,
+    /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
+    /// boot (`None` when no project file existed), the boot `--no-approve`
+    /// fold and the boot project-trust gate — the diff baseline and the
+    /// rebuild inputs the `/reload` arm consumes. Both text baselines
+    /// advance with a clean apply round (2026-10-02 review fix), so a
+    /// second `/reload` diffs against the last APPLIED state, never the
+    /// boot snapshot.
+    config_text: Option<String>,
+    local_config_text: Option<String>,
+    no_approve: bool,
+    project_trusted: bool,
+    /// REQ-SHADOW-043-CLI: the startup Lua command bindings — the
+    /// dispatcher registers them and the `/reload` swap face re-registers
+    /// the SAME bindings (the arcs clone).
+    lua_commands: Vec<shadow_lua::LuaCommandBinding>,
+    /// REQ-SHADOW-043-CLI: the resolved startup Lua hook specs — the
+    /// `/reload` hook-runner rebuild rides the SAME specs.
+    lua_hooks: Vec<shadow_hooks::HookSpec>,
+    /// Contract 228: the extension watcher's detection signal (the thread
+    /// only DETECTS; the idle arm applies — the loop decides). `None`
+    /// under Minimal (never armed) or after the detection thread died
+    /// (the arm retires after one warning — a closed channel would
+    /// otherwise resolve instantly and win every select, the 97afaf5 F2
+    /// hot-loop shape).
+    reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    /// Contract 230: the retire handle for the armed watcher — `/cd`
+    /// re-roots by retiring the old thread and re-spawning over the new
+    /// directory. `None` mirrors `reload_signal_rx` (Minimal, or retired).
+    reload_watcher_stop: Option<crate::reload::WatcherStop>,
+    /// Contract 232: the additional roots' combiner channel — the sender
+    /// every per-root forwarder task feeds, the receiver the select arm
+    /// consumes. `None` under Minimal (never armed). Created at loop
+    /// startup, so the FIRST `/add-dir` needs no channel construction.
+    additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    additional_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    /// Contract 232: the per-root retire handles, one per armed additional
+    /// watcher. Session teardown retires the whole set.
+    additional_watcher_stops: Vec<crate::reload::WatcherStop>,
+    /// Contract 228 (2026-10-02 smoke fix): the config drift text the auto
+    /// face last hinted about — the same drift never re-hints, while the
+    /// diff baseline stays independent so `/reload` can still apply it.
+    /// Cleared by a clean manual apply.
+    hinted_config_text: Option<String>,
+    /// Contract 221: the session's runtime feature flags (`None` under the
+    /// Minimal profile, contract 207) — the `/experimental` arm's state.
+    flags: Option<&'a shadow_flags::FlagState>,
+    /// Contract 224 (review F-3): the SHARED recaller handle — the per-turn
+    /// injection closure needs an owned `Arc` to arm the 160 prose gate at
+    /// the consumption point; the turn-entry faces read it through
+    /// `as_deref` (review F-9 collapsed the duplicate borrow field — one
+    /// handle, one derivation).
+    recaller_shared: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
+    /// Contract 224 (review F-4/F-5): the consumption arms ledger — one
+    /// spawned task per injected line, joined by the exit drain.
+    memory_arms: &'a MemoryArms,
+    /// Contract 186: the background MCP wiring rides the loop; its arm lands
+    /// the registration (declaration order), the prompt rebuild and the
+    /// timeline notices, then feeds the `/mcp` panel (contract 183; the
+    /// revision retired the completion entries — the menu never lists MCP
+    /// servers, `/mcp` is the only server surface).
+    mcp_background: crate::run::McpBackgroundWiring,
+    /// Contract 191: the live-only debug handle (`None` without --debug);
+    /// drives the cache_usage bridge inside `drive_turn`.
+    debug_tx: Option<shadow_core::agent::DebugTraceTx>,
+    /// Contract 192: the picker pre-open filter (`--resume` with no value
+    /// or an ambiguous title) — `event_loop` opens the picker over the
+    /// open-time summaries before its first frame.
+    startup_prefill: Option<String>,
+    /// Contract 192: still eligible for the post-first-turn auto title —
+    /// `drive_turn` consumes the flag on the first completed turn.
+    title_pending: bool,
+    /// REQ-SHADOW-047: the diagnostics face (footer readout source; `None`
+    /// when diagnostics are off).
+    diag: Option<shadow_diag::DiagShare>,
+    /// REQ-SHADOW-047: detector fires, drained by the idle and busy arms.
+    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+}
+
+// The router cluster is re-exported at the parent path.
+pub(crate) use router::{HostSlashEntry, RouterState, UiAction, key_router};
+
+// The MCP prompt face is re-exported at the parent path.
+pub(crate) use mcp_face::{
+    mcp_prompt_expansion, rebuild_completion_sources, register_mcp_prompt_commands,
+    swap_command_table,
+};
 
 use routes::{RouteCtx, dispatch_route};
-
-/// Runs the interactive mode.
-/// The dialog-backed approval gate (contract 153, revised 2026-08-30; queue
-/// revision 2026-10-23): the dialog's source of truth is the PARK QUEUE, not
-/// the event stream. `approve` appends the ask and notifies the interactive
-/// loop over an unbounded mpsc in the same critical section; the loop renders
-/// the FRONT ask and clears it the moment a decision is delivered. The
-/// PermissionRequest / Granted / Denied EVENTS stay on the wire for audit
-/// (JSONL, hooks, serve) but never drive the dialog.
-///
-/// WHY A QUEUE (2026-10-23): the original comment here claimed every
-/// ask-capable tool is `is_concurrency_safe = false`, so the orchestrator's
-/// barrier kept the slot to one occupant. That is false for `task`, which is
-/// declared concurrency-safe and deliberately runs its children in parallel
-/// segments (contract 188) — and every child inherits this very gate through
-/// `child_context_for`. Two concurrent delegations could therefore park at
-/// once, and the single slot REPLACED and DENIED the first, silently
-/// refusing a delegation the operator never saw. A detached child parking
-/// after its parent turn ended hit the same shape from the other side.
-///
-/// The queue is the fix for both: everyone who asks waits their turn and is
-/// answered in arrival order, and an ask whose asker is GONE (dropped
-/// receiver — see `ParkSlot`) is pruned instead of being mistaken for a live
-/// one or displacing it.
-#[derive(Debug)]
-struct DialogApprovalGate {
-    /// The parked asks awaiting decisions (the core `ParkSlot` FIFO
-    /// primitive, 2026-10-23 queue revision: live askers queue in arrival
-    /// order, a dropped receiver is pruned, and the FRONT is the ask on
-    /// screen). The payload is the full dialog data — rendering from the
-    /// queue front is what keeps "what you see" and "what you decide" the
-    /// same ask when more than one is waiting.
-    slot: shadow_core::toolkit::ParkSlot<
-        shadow_tui::render::ApprovalDialog,
-        shadow_core::toolkit::Approval,
-    >,
-    /// park -> loop notification ("the queue changed — resync the dialog").
-    /// Deliberately payload-free: the queue is the single source of truth, so
-    /// a stale or reordered signal can never paint a different ask than the
-    /// one a decision will resolve. Unbounded on purpose: park/resolve happen
-    /// at human cadence and `send` must not await -- `approve` polls inside
-    /// an orchestrator JoinSet task.
-    notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>,
-}
-
-/// The loop-directed signal: the ask queue changed and the dialog must
-/// resync from its front (2026-10-23 queue revision — it carries no payload,
-/// so the rendered ask and the resolvable ask cannot diverge).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovalSignal {
-    /// An ask parked: resync the dialog from the queue front.
-    Changed,
-}
-
-/// The loop-directed question signal (contract 189): a question parked on
-/// the shared question gate and the full-screen dialog must open. The same
-/// park-driven discipline as [`ApprovalSignal`] — the audit wire carries the
-/// ToolCall / ToolResult events, never the dialog state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum QuestionSignal {
-    Opened {
-        payload: shadow_protocol::QuestionPayload,
-    },
-}
-
-/// Builds the interactive question gate (contract 189): the shared park gate
-/// with the dialog-open signal on its notify channel.
-fn question_gate_with(
-    notify: tokio::sync::mpsc::UnboundedSender<QuestionSignal>,
-) -> std::sync::Arc<shadow_core::toolkit::ParkQuestionGate> {
-    std::sync::Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
-        move |payload, _call_id| {
-            let _unused = notify.send(QuestionSignal::Opened {
-                payload: payload.clone(),
-            });
-        },
-    )))
-}
 
 impl shadow_core::toolkit::ApprovalGate for DialogApprovalGate {
     fn approve<'a>(
@@ -901,555 +1040,12 @@ async fn run_tui(
     }
 }
 
-/// The outcome of a successful `/compact`: the compaction events for the
-/// render model and the session the compacted continuation must write into —
-/// the forked child when a store is present, the input id otherwise. The
-/// caller switches its active session pointer to `session_id` (contract 073):
-/// dropping the child id would orphan the fork and silently re-expand the
-/// parent on the next resume.
-#[derive(Debug)]
-pub(crate) struct CompactOutcome {
-    pub events: Vec<shadow_protocol::Event>,
-    pub session_id: Option<String>,
-    /// Set when the task-store carry to the child failed after the
-    /// compaction itself succeeded: the round is NOT failed over a task
-    /// list, but the operator must hear that the list did not move
-    /// (contract 174 revision).
-    pub task_carry_warning: Option<String>,
-}
-
-/// The typed `/dream` result (contract 180 revision): the human-readable
-/// timeline text and the ok face SPLIT at the source, so the event's `ok`
-/// comes from the outcome type, never a string-prefix guess over the
-/// rendered text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DreamReport {
-    /// The timeline text.
-    pub text: String,
-    /// True when the pass settled successfully.
-    pub ok: bool,
-}
-
-/// The detached manual dream pass (contract 160, the 2026-10-14 revision):
-/// the interactive `/dream` no longer awaits the pass inline — the idle
-/// event loop stays live, so the operator keeps typing, submits new turns
-/// and stops the pass with Esc while it runs. The loop polls the handle in
-/// its select; the stop marker ends the pass at its next round boundary
-/// with a full settle.
-struct DreamBackground {
-    /// The cooperative stop marker the Esc arm sets.
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The spawned pass; the idle select's completion arm polls it.
-    task: tokio::task::JoinHandle<
-        Result<shadow_core::memory::DreamOutcome, shadow_memory::MemoryError>,
-    >,
-    /// The started half of the lifecycle pair — persisted together with the
-    /// finished half when the pass settles, so the session file never holds
-    /// an unpaired half from a process that left mid-pass.
-    started: shadow_protocol::Event,
-    /// The session the pass started under (the 2026-10-15 review): a /clear
-    /// or /resume mid-pass swaps the live session id, and the settled pair
-    /// must land in the session the pass actually ran on.
-    session_id: Option<String>,
-}
-
-/// Maps a settled dream outcome to the typed report faces (contract 180
-/// revision): the single wording source shared by the synchronous driver
-/// and the detached pass's completion arm. A `TimedOut` skip under a
-/// deadline-less manual pass can only mean the operator's stop fired, so
-/// the canceled face rides the INNER settle outcome as the ok face (review
-/// finding 8's typed fix).
-fn dream_report_from(
-    outcome: Result<shadow_core::memory::DreamOutcome, shadow_memory::MemoryError>,
-) -> DreamReport {
-    // Whether the operator's stop actually ended the pass (an internal
-    // abandonment that ran the settle): only then does the report carry the
-    // canceled face — a pass that won the race against the marker is a
-    // normal consolidation.
-    let stop_fired = outcome
-        .as_ref()
-        .ok()
-        .is_some_and(|report| report.skip == Some(shadow_core::memory::DreamSkip::TimedOut));
-    match outcome {
-        Ok(report) if !report.ok => match report.skip {
-            Some(
-                shadow_core::memory::DreamSkip::Locked | shadow_core::memory::DreamSkip::LockRace,
-            ) => DreamReport {
-                text: "dream: busy (another consolidation holds the lock)".to_owned(),
-                ok: false,
-            },
-            // Unreachable by construction (the TimedOut path always runs the
-            // settle, hence ok=true); the arm exists for exhaustiveness and
-            // stays truthful if it ever fires.
-            Some(shadow_core::memory::DreamSkip::TimedOut) => DreamReport {
-                text: "dream: failed (abandoned without a settle)".to_owned(),
-                ok: false,
-            },
-            Some(shadow_core::memory::DreamSkip::InjectRejected) | None => DreamReport {
-                text: "dream: failed (the reflection prompt was rejected)".to_owned(),
-                ok: false,
-            },
-        },
-        Ok(report) if stop_fired => DreamReport {
-            // The pass self-terminated and settled: canceled for the
-            // operator, ok = the inner settle outcome (true when the store
-            // was legalized — the counts are real).
-            text: format!(
-                "dream: canceled (the pass settled: {} topics added, {} updated){}",
-                report.topics_added,
-                report.topics_updated,
-                report.diagnostics_suffix()
-            ),
-            ok: report.ok,
-        },
-        Ok(report) => {
-            let summary = if report.summary.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", report.summary.lines().next().unwrap_or(""))
-            };
-            DreamReport {
-                text: format!(
-                    "dream: consolidated ({} topics added, {} updated){summary}{}",
-                    report.topics_added,
-                    report.topics_updated,
-                    report.diagnostics_suffix()
-                ),
-                ok: true,
-            }
-        }
-        Err(error) => DreamReport {
-            text: format!("dream: failed ({error})"),
-            ok: false,
-        },
-    }
-}
-
-/// Runs the `/remember <text>` path for the interactive session (contract
-/// 160): one manual entry (type=project) through the SAME `MemoryStore::append`
-/// the extractor's writes land in — topic file plus capped index line in one
-/// call. The topic slug is the text's first words projected to the
-/// safe-topic charset (see [`remember_slug`]), the description its first
-/// line; the full text is the body. Empty text is a usage error reported by
-/// the caller; the write reaches the prompt NEXT session (snapshot
-/// discipline).
-pub(crate) fn run_remember_command(
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    text: &str,
-) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return "usage: /remember <text>".to_owned();
-    }
-    let Some(recaller) = recaller else {
-        return "remember: memory is disabled ([memory] enabled = false)".to_owned();
-    };
-    let description: String = trimmed
-        .lines()
-        .next()
-        .unwrap_or(trimmed)
-        .chars()
-        .take(80)
-        .collect();
-    let name = remember_slug(trimmed, recaller.store());
-    // A same-slug rerun overwrites the topic file deterministically (the
-    // remember command's append semantics mirror the extractor's update
-    // step), so no disambiguation counter is needed.
-    let entry = shadow_memory::MemoryEntry {
-        name,
-        description,
-        kind: shadow_memory::MemoryType::Project,
-        body: trimmed.to_owned(),
-    };
-    match recaller.store().append(&entry) {
-        Ok(0) => format!(
-            "remember: saved {} (visible in the next session's memory layer)",
-            entry.name
-        ),
-        // The write-side cap is surfaced, never silent (review MEM-5): the
-        // evicted topic files stay on disk, only their index lines went.
-        Ok(pruned) => format!(
-            "remember: saved {} (index cap reached: {pruned} oldest index line(s) evicted; their topic files remain on disk)",
-            entry.name
-        ),
-        Err(error) => format!("remember: failed ({error})"),
-    }
-}
-
-/// Derives the `/remember` topic slug from the text's first three words:
-/// each word keeps only the characters `safe_topic_name` accepts (ASCII
-/// alphanumerics, `-`, `_`), words with an empty projection drop out. Text
-/// with NO projectable word (pure CJK, pure punctuation) falls back to a
-/// `manual-<N>` counter derived from the store's existing files — every
-/// such entry gets its OWN topic file instead of collapsing onto one shared
-/// name that each later `/remember` would overwrite (the pre-fix behavior
-/// silently destroyed earlier CJK memories).
-fn remember_slug(text: &str, store: &shadow_memory::MemoryStore) -> String {
-    let slug: String = text
-        .split_whitespace()
-        .take(3)
-        .filter_map(|word| {
-            let projected: String = word
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
-            (!projected.is_empty()).then_some(projected)
-        })
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("-");
-    if let Some(name) = shadow_memory::safe_topic_name(&slug)
-        && !name.is_empty()
-    {
-        return name;
-    }
-    // No projectable word: number after the highest existing manual-N stem.
-    let next = store
-        .topic_files()
-        .iter()
-        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
-        .filter_map(|stem| stem.strip_prefix("manual-"))
-        .filter_map(|suffix| suffix.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    format!("manual-{next}")
-}
-
-/// Runs the `/compact` path for the interactive session (contract 066, 027
-/// revision): one explicit compaction round over the live conversation with
-/// the operator's optional focus text, the Compaction event (carrying the
-/// summary body) appended to the session, and — when a session store is
-/// present — a fork at ZERO so the compacted continuation is a child session
-/// that inherits NO parent events: the child's first event IS the compaction
-/// boundary, the parent file stays untouched and fully resumable, and the
-/// child's seq numbering restarts at 1. On success the returned
-/// [`CompactOutcome`] carries the child id; the caller must write it back
-/// into its active session pointer (contract 073). Unit-testable so the
-/// terminal-bound event loop is not the only driver.
-pub(crate) async fn run_compact_command(
-    agent: &mut AgentLoop,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    instructions: Option<&str>,
-    compactor: &shadow_core::compaction::Compactor,
-) -> Result<CompactOutcome, String> {
-    let mut summary_path = None;
-    let mut file_state = shadow_core::compaction::FileState::default();
-    let mut child_session = session_id.map(str::to_owned);
-    let mut forked_child = None;
-    if let (Some(store), Some(sid)) = (store, session_id) {
-        // A disk summary (session memory) wins over the full strategy; the CLI
-        // derives the path from the session directory like `session_summary_path`.
-        let path = crate::run::session_summary_path_for(sid);
-        summary_path = path.exists().then_some(path);
-        // The manual round restores recent files exactly like the auto driver
-        // (contract 179 revision 2026-09-02, b5a00b6 review C5): the state
-        // comes from the SAME event-derived source the loop was seeded with,
-        // not an empty default that would leave the restore nothing to read.
-        file_state = shadow_core::compaction::file_state_from_events(
-            &store.load(sid).map_err(|e| e.to_string())?.events,
-        );
-        // Fork at ZERO (contract 027 revision): the compacted continuation is
-        // a fresh file whose first event is the Compaction boundary itself —
-        // the parent's history is already folded into the summary, so
-        // re-inheriting it would resurrect the very events the round
-        // summarized (and made resume replay them verbatim).
-        // The fork header's model comes from the loop's own provider — the
-        // same single source `build_agent` used, never a hardcoded name.
-        match store.fork(sid, agent.model(), Some(0)) {
-            Ok(child) => {
-                child_session = Some(child.clone());
-                forked_child = Some(child);
-            }
-            Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
-        }
-    }
-    // Contract 229 review fix: the TUI face announces the manual round —
-    // the awaited `pre_compact` fire plus the pending `compact-<n>` id the
-    // round's events reuse, the same face the rpc/SDK manual round runs.
-    let mut pre_events = Vec::new();
-    agent.announce_manual_compaction(&mut pre_events).await;
-    let round_events = agent
-        .compact_session(
-            compactor,
-            &file_state,
-            summary_path.as_deref(),
-            instructions,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    // Contract 229 review fix: the pre-face records lead the batch — the
-    // round's events renumber behind them (compact_session allocated its
-    // seqs from an empty stream; the pre records occupy that range). This
-    // mirrors `AgentLoop::manual_compaction_round`'s sequence (the rpc/SDK
-    // face) — that face threads default compactor/file-state/summary args,
-    // this one its own, so the announce → compact → renumber order is kept
-    // in lockstep by cross-reference (review N7, batch 4b).
-    let mut events = pre_events;
-    let base = events.len() as u64 + 1;
-    let mut renumbered = round_events;
-    for (index, event) in renumbered.iter_mut().enumerate() {
-        event.seq = base.saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
-    }
-    // Contract 184 F3: the manual compaction face dispatches hooks too — the
-    // round's `Compaction` events run through the emit anchor so a
-    // `post_compact` hook fires exactly as on the automatic rounds. The
-    // anchor's additions (hook failure records) join the persisted batch.
-    let mut wired = Vec::with_capacity(events.len() + renumbered.len());
-    agent
-        .emit_events_through_anchor(&mut wired, std::mem::take(&mut events))
-        .await;
-    agent
-        .emit_events_through_anchor(&mut wired, renumbered)
-        .await;
-    let events = wired;
-    // Persist the compaction events into the child BEFORE the caller's
-    // pointer switches: on failure the pointer stays on the parent, so no
-    // half-switched state exists (contract 073).
-    if let (Some(store), Some(child)) = (store, child_session.as_deref())
-        && let Err(e) = store.append_batch(child, &events)
-    {
-        return Err(format!(
-            "failed to persist compaction events to session {child}: {e}"
-        ));
-    }
-    // Contract 174 revision: a compaction fork CONTINUES the work — the
-    // task store carries to the child id and the live identity cell
-    // re-points. Both happen AFTER every failable step succeeded: a failed
-    // round keeps the parent identity with no half-switched state
-    // (contract 073), otherwise task tools would write the abandoned
-    // child's store while persistence stayed on the parent.
-    let mut task_carry_warning = None;
-    if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref())
-        && let Err(e) =
-            carry_over_and_repoint(agent, &agent.tool_context().task_root().clone(), sid, child)
-    {
-        task_carry_warning = Some(e.to_string());
-    } else {
-        // Contract 225 fork disposition: the compacted conversation's old
-        // freshness observations are void — the model re-reads before its
-        // next write. Only on the switched identity (a failed round keeps
-        // the parent, contract 073).
-        agent.tool_context().clear_read_state();
-    }
-    Ok(CompactOutcome {
-        events,
-        session_id: child_session,
-        task_carry_warning,
-    })
-}
-
-/// The outcome of a successful partial compaction (contract 199): the child
-/// session the continuation writes into and the pieces the caller needs to
-/// present the completion — the notice positions by the pivot's rollout seq
-/// (the caller already holds it), the notice text is host-owned words.
-pub(crate) struct PartialCompactOutcome {
-    pub session_id: Option<String>,
-    pub notice: String,
-    /// Set when the task-store carry to the child failed after the pivot
-    /// itself succeeded (the same shape [`CompactOutcome::task_carry_warning`]
-    /// carries for `/compact`): the caller folds the child's on-disk truth
-    /// so display and store leave in lockstep (contract 174 revision).
-    pub task_carry_warning: Option<String>,
-}
-
-/// Opens the `/compact select` pivot picker (contract 199): the active
-/// session's stamped reconstruction becomes chronological rows
-/// (seq · role · first line). Fewer than two live messages is an error —
-/// one side of any pivot would be empty.
-pub(crate) fn open_compact_pivot_picker(
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    model: &mut shadow_tui::render::Model,
-) {
-    let (Some(store), Some(sid)) = (store, session_id) else {
-        model.error_notice("partial compact needs an active session".to_owned());
-        return;
-    };
-    let loaded = match store.load(sid) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            model.error_notice(format!("Error compacting conversation: {e}"));
-            return;
-        }
-    };
-    let (messages, seqs) = crate::run::reconstruct_messages_stamped(&loaded.events);
-    if messages.len() < 2 {
-        model.error_notice("partial compact needs at least two messages".to_owned());
-        return;
-    }
-    let rows = messages
-        .iter()
-        .zip(&seqs)
-        .map(|(message, seq)| shadow_tui::render::RewindPickerRow {
-            seq: *seq,
-            title_line: pivot_preview(message),
-            meta_line: format!("#{} · {}", seq, message.role),
-        })
-        .collect();
-    model.compact_pivot = Some(shadow_tui::render::RewindPickerPanel {
-        rows,
-        filter: String::new(),
-        selected: 0,
-    });
-}
-
-/// The pivot row's preview: the message's first line, truncated to 60
-/// columns (contract 199 row shape).
-fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
-    let first_line = message
-        .content_text()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    shadow_tui::render::truncate(&first_line, 60)
-}
-
 /// Runs the `/compact select` round (contract 199): one direction-bounded
 /// compaction around `pivot_seq`, persisted as a fork-at-zero child whose
 /// copied kept-domain events renumber from 1 and whose Compaction event
 /// carries the CHILD-space pivot (so the child's own reconstruction
 /// transform is consistent). The engine fails atomically — no child events,
 /// no pointer change.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the failable-step chain plus the 225 fork ledger-clear read as one atomic sequence"
-)]
-pub(crate) async fn run_partial_compact_command(
-    agent: &mut AgentLoop,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    direction: shadow_core::compaction::PartialDirection,
-    pivot_seq: u64,
-) -> Result<PartialCompactOutcome, String> {
-    let (Some(store), Some(sid)) = (store, session_id) else {
-        return Err("partial compact needs an active session".to_owned());
-    };
-    let loaded = store.load(sid).map_err(|e| e.to_string())?;
-    let (messages, seqs) = crate::run::reconstruct_messages_stamped(&loaded.events);
-    if !seqs.contains(&pivot_seq) {
-        return Err(format!("pivot #{pivot_seq} is not a live message"));
-    }
-    let file_state = shadow_core::compaction::file_state_from_events(&loaded.events);
-    // Fork at ZERO (contract 027 revision, /compact same shape): the child's
-    // first events ARE the kept-domain replay.
-    let fork = store.fork(sid, agent.model(), Some(0));
-    let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
-    // The round: engine + hook dispatch through the emit anchor (the
-    // manual-compaction face fires post_compact exactly like /compact).
-    let compactor = agent.production_compactor();
-    let engine_events = agent
-        .compact_partial_session(
-            &compactor,
-            &file_state,
-            messages,
-            &seqs,
-            direction,
-            pivot_seq,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut wired = Vec::with_capacity(engine_events.len());
-    agent
-        .emit_events_through_anchor(&mut wired, engine_events)
-        .await;
-    // The child replay: kept-domain parent events, renumbered 1..n. A
-    // `from` child keeps everything ≤ pivot (the engine round's Compaction
-    // event lands at the END, so a same-file second partial replays kept →
-    // boundary); an `up_to` child keeps the tail MINUS old Compaction
-    // boundaries — the new summary replaces them.
-    let copied: Vec<shadow_protocol::Event> = loaded
-        .events
-        .iter()
-        .enumerate()
-        .filter(|(_, event)| match direction {
-            shadow_core::compaction::PartialDirection::From => event.seq <= pivot_seq,
-            shadow_core::compaction::PartialDirection::UpTo => {
-                event.seq > pivot_seq
-                    && !matches!(event.kind, shadow_protocol::EventKind::Compaction { .. })
-            }
-        })
-        .map(|(index, event)| {
-            let mut copy = event.clone();
-            copy.seq = u64::try_from(index + 1).unwrap_or(u64::MAX);
-            copy
-        })
-        .collect();
-    let child_pivot = match direction {
-        shadow_core::compaction::PartialDirection::From => copied.len() as u64,
-        // The kept tail is everything AFTER the marker: the transform's
-        // `> pivot` rule with pivot 0 keeps it all.
-        shadow_core::compaction::PartialDirection::UpTo => 0,
-    };
-    let mut child_events = copied;
-    let mut compaction_event = wired
-        .into_iter()
-        .next()
-        .ok_or_else(|| "the engine produced no compaction event".to_owned())?;
-    compaction_event.seq = u64::try_from(child_events.len() + 1).unwrap_or(u64::MAX);
-    compaction_event.kind = match compaction_event.kind {
-        shadow_protocol::EventKind::Compaction {
-            reason,
-            strategy,
-            tokens_before,
-            tokens_after,
-            summary,
-            ..
-        } => shadow_protocol::EventKind::Compaction {
-            reason,
-            strategy,
-            tokens_before,
-            tokens_after,
-            summary,
-            mode: Some(direction.as_str().to_owned()),
-            pivot_seq: Some(child_pivot),
-        },
-        other => other,
-    };
-    child_events.push(compaction_event);
-    store
-        .append_batch(&child, &child_events)
-        .map_err(|e| format!("failed to persist partial compaction to session {child}: {e}"))?;
-    // Contract 174 revision: a pivot fork CONTINUES the work — the task
-    // store carries to the child id and the identity cell re-points, but
-    // only AFTER the persist succeeded: a failed round keeps the parent
-    // identity with no half-switched state (contract 073). A carry failure
-    // rides out structurally so the caller folds the child's on-disk truth
-    // (display and store in lockstep) alongside the operator notice.
-    let task_carry_warning: Option<String> = match carry_over_and_repoint(
-        agent,
-        &agent.tool_context().task_root().clone(),
-        sid,
-        &child,
-    ) {
-        // Contract 225 fork disposition: old freshness observations are
-        // void on the switched identity (contract 073 keeps the parent
-        // — and its ledger — on a failed round).
-        Ok(()) => {
-            agent.tool_context().clear_read_state();
-            None
-        }
-        Err(e) => Some(e.to_string()),
-    };
-    let carry_note = task_carry_warning
-        .as_deref()
-        .map(|e| format!(" — WARNING: the task list did not move ({e})"))
-        .unwrap_or_default();
-    let notice = format!(
-        "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation{}",
-        direction.as_str(),
-        pivot_seq,
-        carry_note
-    );
-    Ok(PartialCompactOutcome {
-        session_id: Some(child),
-        notice,
-        task_carry_warning,
-    })
-}
-
 /// The continuation-fork migration face (contract 174 revision, 2026-09-25
 /// cleanup): carries the task store to the child id and re-points the
 /// identity cell — ONE helper for every fork arm, called only after the
@@ -1558,468 +1154,10 @@ pub(crate) fn run_clear_command(
     Ok(())
 }
 
-/// The `--continue` target (contract 192): the newest resumable session —
-/// the head of the mtime-ordered summaries. `None` is the caller's
-/// classified startup error (headless and interactive both report it).
-#[must_use]
-pub(crate) fn continue_target(summaries: &[shadow_rollout::SessionSummary]) -> Option<String> {
-    // Degraded rows never answer `--continue` (contract 194): resuming an
-    // oversized or corrupt file is refused by construction, so the target
-    // is the newest resumable session.
-    summaries
-        .iter()
-        .find(|summary| summary.degraded.is_none())
-        .map(|summary| summary.session_id.clone())
-}
-
 /// The size gate in whole MB (contract 194): the unit both degraded-row
 /// annotations and the refusal notice quote — one expression, never a
 /// re-derived divisor per face.
 const SESSION_SIZE_LIMIT_MB: u64 = shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024);
-
-/// The degraded-Enter gate (contract 194): the notice refusing the
-/// selected row's resume, when it refuses — a degraded row's content is
-/// never read, so no resume action can open it. `None` means the
-/// selection is healthy and the host resumes it.
-#[must_use]
-fn picker_refusal_notice(
-    resume_all: &[shadow_rollout::SessionSummary],
-    selected: Option<&str>,
-) -> Option<String> {
-    let id = selected?;
-    let reason = resume_all
-        .iter()
-        .find(|summary| summary.session_id == id)
-        .and_then(|summary| summary.degraded)?;
-    let id8: String = id.chars().take(8).collect();
-    let detail = match reason {
-        shadow_rollout::SessionDegraded::Oversized => {
-            format!("exceeds the {SESSION_SIZE_LIMIT_MB} MB size limit")
-        }
-        shadow_rollout::SessionDegraded::Corrupt => {
-            format!("has a {} event line", reason.reason())
-        }
-        shadow_rollout::SessionDegraded::TooNew => {
-            format!(
-                "was written by a newer shadow ({}); upgrade shadow to resume it",
-                reason.reason()
-            )
-        }
-    };
-    Some(format!("cannot resume {id8}: the session file {detail}"))
-}
-
-/// The `/resume` argument grammar's outcome (contract 192): a UUID (or a
-/// title) that names exactly one session resolves directly; an ambiguous
-/// title becomes the picker's prefilled filter; nothing matches is the
-/// caller's error notice; a PRESENT session the store cannot serve is the
-/// store's own classified refusal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResumeMatch {
-    /// Resume this session id directly.
-    Exact(String),
-    /// Open the picker with this filter text; the hit list rides along so
-    /// the run face's candidate listing consumes the SAME list the
-    /// classification saw — one scan, and the report can never assert a
-    /// multiplicity its own pass did not witness (77ec1b2 review F-5).
-    Ambiguous { title: String, hits: Vec<String> },
-    /// The exact reference names a session file that EXISTS but cannot be
-    /// served (too-new version, corruption, I/O): the store's own classified
-    /// refusal rides back verbatim — folding these into "no session
-    /// matches" reported a falsehood and hid the upgrade remedy (RO-9's
-    /// too-new vocabulary; 77ec1b2 review F-3). Only the oversized /
-    /// header-only shapes resolve Exact to `store.resume` (the CLI-13
-    /// verdict — contract 194 revision note).
-    Refused { reason: String },
-    /// Nothing resumable matches the argument.
-    NotFound,
-}
-
-/// Resolves one `/resume` argument (contract 192): a well-formed UUID is
-/// matched against the store directly — an exact reference is explicit
-/// operator intent, so a file the summaries skipped (header-only, oversized)
-/// still resolves Exact and any refusal surfaces from `store.resume` itself
-/// (the picker refuses degraded rows at the list stage instead; the two
-/// faces intentionally differ — contract 194 revision note), while a
-/// present-but-unreadable file refuses with the store's own message. Anything
-/// else is an EXACT title match over the resumable list, unique hits resuming
-/// and multi-hits prefilling the picker.
-#[must_use]
-pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str) -> ResumeMatch {
-    if uuid::Uuid::parse_str(arg).is_ok() {
-        // The classification read is a DELIBERATE second pass over the
-        // session file (review 6f5c037 F-7): refusing a bad exact reference
-        // at the selection stage — with the store's own vocabulary (F-3) —
-        // requires the store to have looked at the file, and otherwise only
-        // the seed-time `store.resume` would. The verdict is all this pass
-        // keeps; the seed re-reads through `store.resume`, landing on a
-        // warm file. Threading the loaded session through the face structs
-        // to save that one parse was weighed and declined — the read is
-        // load-bearing here, not dead weight (the contract-118 single-load
-        // rule covers the assembly's repeated `store.load`, not this
-        // selection-stage check).
-        return match store.session_title(arg) {
-            // A UUID with a file but zero events still resumes: the empty
-            // session is a legal resume target (the operator may be
-            // re-entering a session created moments ago).
-            Ok(_) => ResumeMatch::Exact(arg.to_owned()),
-            // No file: the refusal is literally true.
-            Err(shadow_rollout::SessionError::NotFound { .. }) => ResumeMatch::NotFound,
-            // A file the store cannot serve: carry the store's own
-            // classified message (VersionTooNew / Corrupt / I/O) — never
-            // the false "no session matches".
-            Err(error) => ResumeMatch::Refused {
-                reason: error.to_string(),
-            },
-        };
-    }
-    let hits = resume_title_hits(store, arg);
-    match hits.len() {
-        1 => ResumeMatch::Exact(hits.into_iter().next().unwrap_or_default()),
-        0 => ResumeMatch::NotFound,
-        _ => ResumeMatch::Ambiguous {
-            title: arg.to_owned(),
-            hits,
-        },
-    }
-}
-
-/// The EXACT-title hit list over the resumable summaries (contract 192):
-/// the single title filter both [`resolve_resume_arg`]'s classification and
-/// the run face's candidate listing consume — one matcher, never two.
-pub(crate) fn resume_title_hits(store: &shadow_rollout::SessionStore, title: &str) -> Vec<String> {
-    store
-        .session_summaries()
-        .into_iter()
-        .filter(|summary| summary.title.as_ref().is_some_and(|t| t.title == title))
-        .map(|summary| summary.session_id)
-        .collect()
-}
-
-/// The single no-match refusal (contract 192): one wording for the TUI
-/// command arm, the interactive startup face and the run face — a lexer
-/// verdict never wears two sentences (77ec1b2 review F-5).
-#[must_use]
-pub(crate) fn resume_no_match_message(raw: &str) -> String {
-    format!("no session matches `{raw}`")
-}
-
-/// The interactive startup face a `--resume <value>` resolves to (contract
-/// 192): a direct resume, or a picker pre-open carrying the filter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartupResume {
-    /// Resume this session id directly.
-    Resume(String),
-    /// Pre-open the picker with this filter text (the same channel the
-    /// bare `--resume` face uses).
-    PickerPrefill(String),
-}
-
-/// Resolves the interactive startup `--resume <value>` through the SAME
-/// `/resume` lexer ([`resolve_resume_arg`]): exact ids resume, ambiguous
-/// titles prefill the picker, and no match / a store refusal is the
-/// caller's classified startup error.
-pub(crate) fn resolve_startup_resume(
-    store: &shadow_rollout::SessionStore,
-    raw: &str,
-) -> Result<StartupResume, String> {
-    match resolve_resume_arg(store, raw) {
-        ResumeMatch::Exact(id) => Ok(StartupResume::Resume(id)),
-        // The prefill rides the picker's fuzzy channel (the same channel
-        // the bare `--resume` face uses), so the panel may list fuzzy rows
-        // beyond the exact-title hits the run face's candidate listing
-        // names — the two faces answer different questions by design (the
-        // UI-less face classifies, the interactive face filters
-        // progressively; review 6f5c037 F-5, contract 192 revision note).
-        ResumeMatch::Ambiguous { title, .. } => Ok(StartupResume::PickerPrefill(title)),
-        ResumeMatch::Refused { reason } => Err(reason),
-        ResumeMatch::NotFound => Err(resume_no_match_message(raw)),
-    }
-}
-
-/// The picker row's relative-time label (contract 192): seconds under a
-/// minute read `now`, then minutes / hours / days — the mtime face both
-/// reference harnesses show.
-#[must_use]
-pub(crate) fn relative_time(now: std::time::SystemTime, then: std::time::SystemTime) -> String {
-    let Ok(secs) = now.duration_since(then).map(|d| d.as_secs()) else {
-        return "now".to_owned();
-    };
-    match secs {
-        0..=59 => "now".to_owned(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86_399 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
-    }
-}
-
-/// Builds one picker row from a session summary (contract 192): the title
-/// line is resolved title, else first-prompt fallback, else `(untitled)`;
-/// the metadata line is `time · N msg · model · id8` with the fork marker
-/// `↳parent8` appended for tree children. A degraded row (contract 194)
-/// swaps the resumability facts for the reason annotation:
-/// `time · <reason note> · id8`.
-#[must_use]
-pub(crate) fn resume_picker_row(
-    summary: &shadow_rollout::SessionSummary,
-    now: std::time::SystemTime,
-) -> shadow_tui::render::ResumePickerRow {
-    let title_line = summary
-        .title
-        .as_ref()
-        .map(|title| title.title.clone())
-        .or_else(|| summary.first_prompt.clone())
-        .unwrap_or_else(|| "(untitled)".to_owned());
-    let id8: String = summary.session_id.chars().take(8).collect();
-    let meta_line = if let Some(reason) = summary.degraded {
-        // The degraded row's annotation (contract 194): the reason rides
-        // the metadata line in place of the resumability facts the row
-        // does not carry.
-        let note = match reason {
-            shadow_rollout::SessionDegraded::Oversized => format!(
-                "{} ({} MB > {SESSION_SIZE_LIMIT_MB} MB limit)",
-                reason.reason(),
-                summary.size.div_ceil(1024 * 1024),
-            ),
-            shadow_rollout::SessionDegraded::Corrupt => {
-                format!("{} event line", reason.reason())
-            }
-            shadow_rollout::SessionDegraded::TooNew => format!(
-                "{} (written by a newer shadow; upgrade to resume)",
-                reason.reason()
-            ),
-        };
-        format!("{} · {note} · {id8}", relative_time(now, summary.modified))
-    } else {
-        let mut meta_line = format!(
-            "{} · {} msg · {} · {}",
-            relative_time(now, summary.modified),
-            summary.event_count,
-            summary.model,
-            id8,
-        );
-        if let Some(parent) = &summary.parent_id {
-            let parent8: String = parent.chars().take(8).collect();
-            meta_line.push_str(" ↳");
-            meta_line.push_str(&parent8);
-        }
-        meta_line
-    };
-    shadow_tui::render::ResumePickerRow {
-        session_id: summary.session_id.clone(),
-        title_line,
-        meta_line,
-        degraded: summary.degraded.is_some(),
-    }
-}
-
-/// The visible picker rows for one filter pass (contract 192): a
-/// case-insensitive subsequence match over the title line AND the session
-/// id (the id is a legitimate search key), newest-first as the summaries
-/// arrived. An empty filter passes everything.
-#[must_use]
-pub(crate) fn filtered_resume_rows(
-    all: &[shadow_rollout::SessionSummary],
-    filter: &str,
-    now: std::time::SystemTime,
-) -> Vec<shadow_tui::render::ResumePickerRow> {
-    let needle = filter.to_lowercase();
-    all.iter()
-        .filter(|summary| {
-            if needle.is_empty() {
-                return true;
-            }
-            let title_line = summary
-                .title
-                .as_ref()
-                .map(|title| title.title.clone())
-                .or_else(|| summary.first_prompt.clone())
-                .unwrap_or_default();
-            // The 142 completion matcher's rule, single-sourced (contract
-            // 192): `fuzzy_score` is case-insensitive and accepts exactly
-            // the ordered-subsequence matches, so the filter semantics are
-            // unchanged — no private re-derivation.
-            fuzzy_score(&title_line, &needle).is_some()
-                || fuzzy_score(&summary.session_id, &needle).is_some()
-        })
-        .map(|summary| resume_picker_row(summary, now))
-        .collect()
-}
-
-/// Opens the picker from the store's fresh list (contract 192): the
-/// summaries load ONCE per open and the returned Vec stays with the loop
-/// for the filter passes — the picker never re-scans the store per
-/// keystroke.
-pub(crate) fn open_resume_picker(
-    store: &shadow_rollout::SessionStore,
-    model: &mut Model,
-    prefill: Option<&str>,
-) -> Vec<shadow_rollout::SessionSummary> {
-    let all = store.session_summaries();
-    let filter = prefill.unwrap_or_default();
-    let rows = filtered_resume_rows(all.as_slice(), filter, std::time::SystemTime::now());
-    model.resume_picker = Some(shadow_tui::render::ResumePickerPanel {
-        rows,
-        filter: filter.to_owned(),
-        selected: 0,
-        preview: None,
-    });
-    all
-}
-
-/// Re-applies the filter after an edit (contract 192): rows rebuild from
-/// the SAME open-time list, the cursor clamps, the preview clears (it
-/// belonged to a selection the new filter may have dropped).
-pub(crate) fn refresh_resume_rows(model: &mut Model, all: &[shadow_rollout::SessionSummary]) {
-    if let Some(panel) = model.resume_picker.as_mut() {
-        panel.rows = filtered_resume_rows(all, &panel.filter, std::time::SystemTime::now());
-        panel.clamp_selection();
-        panel.preview = None;
-    }
-}
-
-/// A checkpoint row's title line (contract 193): a restore record reads
-/// as the restore-point annotation; a turn checkpoint reads as its
-/// prompt's first line (a multi-line paste collapses to the head line).
-fn rewind_title_line(checkpoint: &shadow_rollout::CheckpointFact) -> String {
-    if checkpoint.source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE {
-        return "restore point (state before a rewind)".to_owned();
-    }
-    checkpoint.following_prompt.as_deref().map_or_else(
-        || "(no prompt followed)".to_owned(),
-        |text| text.lines().next().map_or_else(String::new, str::to_owned),
-    )
-}
-
-/// Loads the session's checkpoints (contract 193), NEWEST-first — the
-/// rewind target the operator wants is usually the most recent. The facts
-/// are the store's checkpoint projection (the fork parent prefix
-/// included); newest-first is presentation only, the rewind resolution
-/// selects by seq.
-#[must_use]
-pub(crate) fn load_rewind_checkpoints(
-    facts: &[shadow_rollout::CheckpointFact],
-) -> Vec<shadow_rollout::CheckpointFact> {
-    let mut checkpoints = facts.to_vec();
-    checkpoints.reverse();
-    checkpoints
-}
-
-/// The visible rewind rows for one filter pass (contract 193): a
-/// case-insensitive subsequence match over the title line, newest-first
-/// as the checkpoints arrived (reversed). An empty filter passes
-/// everything. The title line is built once per row, for the filter and
-/// the render alike.
-#[must_use]
-pub(crate) fn filtered_rewind_rows(
-    all: &[shadow_rollout::CheckpointFact],
-    filter: &str,
-    now: std::time::SystemTime,
-) -> Vec<shadow_tui::render::RewindPickerRow> {
-    let needle = filter.to_lowercase();
-    all.iter()
-        .filter_map(|checkpoint| {
-            let title = rewind_title_line(checkpoint);
-            if !needle.is_empty() && fuzzy_score(&title, &needle).is_none() {
-                return None;
-            }
-            let files_label = if checkpoint.files.is_empty() {
-                "no files".to_owned()
-            } else {
-                format!("{} files", checkpoint.files.len())
-            };
-            Some(shadow_tui::render::RewindPickerRow {
-                seq: checkpoint.seq,
-                title_line: title,
-                meta_line: format!(
-                    "{} · {files_label} · {}",
-                    relative_time(now, checkpoint.ts.into()),
-                    checkpoint.source
-                ),
-            })
-        })
-        .collect()
-}
-
-/// Opens the `/rewind` picker (contract 193): checkpointing disabled (no
-/// engine) renders the unavailable notice and opens NOTHING; a store or
-/// session problem is an error notice; zero checkpoints opens the picker
-/// WITH its empty state (the "no checkpoints yet" line). Returns the
-/// open-time state for the loop only when the picker actually opened.
-pub(crate) fn open_rewind_picker(
-    agent: &AgentLoop,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    model: &mut Model,
-) -> Option<Vec<shadow_rollout::CheckpointFact>> {
-    let engine = agent.tool_context().file_history();
-    if engine.is_none() {
-        model.warn_notice(
-            "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
-                .to_owned(),
-        );
-        return None;
-    }
-    // FH-7 (2026-10-05 批3c修订): a present-but-disabled engine would open
-    // an empty picker — the apply face already refuses; the open face now
-    // agrees.
-    if !engine.expect("engine checked above").is_enabled() {
-        model.warn_notice(
-            "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
-                .to_owned(),
-        );
-        return None;
-    }
-    let Some(store) = store else {
-        model.error_notice("Error rewinding: no session store".to_owned());
-        return None;
-    };
-    let Some(sid) = session_id else {
-        model.error_notice("rewind: no active session".to_owned());
-        return None;
-    };
-    let facts = match store.checkpoint_facts(sid) {
-        Ok(facts) => facts,
-        Err(e) => {
-            model.error_notice(format!("Error rewinding: {e}"));
-            return None;
-        }
-    };
-    let checkpoints = load_rewind_checkpoints(&facts);
-    let rows = filtered_rewind_rows(&checkpoints, "", std::time::SystemTime::now());
-    model.rewind_picker = Some(shadow_tui::render::RewindPickerPanel {
-        rows,
-        filter: String::new(),
-        selected: 0,
-    });
-    Some(checkpoints)
-}
-
-/// Re-applies the filter after an edit (contract 193): rows rebuild from
-/// the SAME open-time list, the cursor clamps.
-pub(crate) fn refresh_rewind_rows(model: &mut Model, all: &[shadow_rollout::CheckpointFact]) {
-    if let Some(panel) = model.rewind_picker.as_mut() {
-        panel.rows = filtered_rewind_rows(all, &panel.filter, std::time::SystemTime::now());
-        panel.clamp_selection();
-    }
-}
-
-/// The three-choice option labels (contract 193): a checkpoint with files
-/// offers the full triple; an empty-file checkpoint (a pure conversation
-/// restore point) only offers the conversation arm — there is no file
-/// state to restore (the CC menu discipline).
-#[must_use]
-pub(crate) fn rewind_choice_options(has_files: bool) -> Vec<String> {
-    if has_files {
-        vec![
-            REWIND_LABEL_CODE_AND_CONVERSATION.to_owned(),
-            REWIND_LABEL_CONVERSATION.to_owned(),
-            REWIND_LABEL_CODE.to_owned(),
-        ]
-    } else {
-        vec![REWIND_LABEL_CONVERSATION.to_owned()]
-    }
-}
 
 /// The rewind option labels (contract 193): the single vocabulary both the
 /// choice list and its parse consume — a label edit can no longer silently
@@ -2027,31 +1165,6 @@ pub(crate) fn rewind_choice_options(has_files: bool) -> Vec<String> {
 const REWIND_LABEL_CODE: &str = "restore code only";
 const REWIND_LABEL_CODE_AND_CONVERSATION: &str = "restore code + conversation";
 const REWIND_LABEL_CONVERSATION: &str = "restore conversation only";
-
-/// The rewind halves one execution performs (contract 193's three
-/// choices; the option label is the single source, this is its parse).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewindMode {
-    /// Restore files only.
-    Code,
-    /// Fork the conversation only.
-    Conversation,
-    /// Restore files AND fork the conversation.
-    CodeAndConversation,
-}
-
-/// Parses a three-choice option label into its halves.
-#[must_use]
-fn rewind_mode(label: &str) -> RewindMode {
-    match label {
-        REWIND_LABEL_CODE => RewindMode::Code,
-        REWIND_LABEL_CODE_AND_CONVERSATION => RewindMode::CodeAndConversation,
-        // The conversation label and any unknown text fall here: the choice
-        // list is the only label producer, and the round-trip test pins its
-        // parse (a label edit cannot silently change a rewind's meaning).
-        _ => RewindMode::Conversation,
-    }
-}
 
 /// Executes one rewind (contract 193). The [`RewindMode::Code`] and
 /// [`RewindMode::CodeAndConversation`] arms restore the file half: the
@@ -2061,157 +1174,6 @@ fn rewind_mode(label: &str) -> RewindMode {
 /// at the checkpoint seq and resumes the child; the original prompt
 /// comes back to the editor. Returns the refill text when the
 /// conversation half ran and a prompt followed the checkpoint.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the rewind consumes the loop's distinct collaborators and the memory rewire rides the same funnel as /clear and /resume — a facade struct would hide which arm touches what"
-)]
-fn execute_rewind(
-    agent: &mut AgentLoop,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: &mut Option<String>,
-    model: &mut Model,
-    checkpoints: &[shadow_rollout::CheckpointFact],
-    target_seq: u64,
-    mode: RewindMode,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
-    project_trusted: bool,
-    layers: Option<&crate::run::SessionPromptLayers>,
-) -> Option<String> {
-    let want_code = matches!(mode, RewindMode::Code | RewindMode::CodeAndConversation);
-    let want_conversation = matches!(
-        mode,
-        RewindMode::Conversation | RewindMode::CodeAndConversation
-    );
-    let Some(store) = store else {
-        model.error_notice("Error rewinding: no session store".to_owned());
-        return None;
-    };
-    let Some(sid) = session_id.clone() else {
-        model.error_notice("rewind: no active session".to_owned());
-        return None;
-    };
-    let engine = agent.tool_context().file_history().cloned();
-    let mut restored_note = String::new();
-    if want_code {
-        let Some(engine) = engine.as_ref() else {
-            model.warn_notice(
-                "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
-                    .to_owned(),
-            );
-            return None;
-        };
-        if !engine.is_enabled() {
-            // The pre-v15 session shape (contract 193 review): this file's
-            // schema can no longer carry the checkpoint vocabulary, so the
-            // restore-safety floor could not be persisted. Refusing beats a
-            // "successful" rewind that silently dropped its own undo path.
-            model.warn_notice(
-                "code restore unavailable: this session predates file checkpointing (pre-v15), \
-                 so the rewind could not be made reversible"
-                    .to_owned(),
-            );
-            return None;
-        }
-        let (target, witnessed) = shadow_core::filehistory::FileHistory::rewind_plan_from_facts(
-            checkpoints
-                .iter()
-                .map(|checkpoint| (checkpoint.seq, checkpoint.files.as_slice())),
-            target_seq,
-        );
-        // The restore-safety floor (contract 193): snapshot the CURRENT
-        // state before touching anything, so this rewind is itself
-        // reversible — the record lands in the picker annotated as a
-        // restore point.
-        let safety = engine.snapshot_event(
-            "rewind",
-            chrono::Utc::now(),
-            shadow_protocol::FileCheckpointSource::Restore,
-        );
-        if let Err(e) = store.append_batch(&sid, std::slice::from_ref(&safety)) {
-            model.warn_notice(format!("persist failed: {e}"));
-        }
-        let report = engine.restore(&target, &witnessed);
-        restored_note = if target.is_empty() {
-            "nothing to restore (the checkpoint tracks no files)".to_owned()
-        } else {
-            report.notice_text()
-        };
-    }
-    let mut refill = None;
-    let mut conversation_note = String::new();
-    if want_conversation {
-        let original_prompt = checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.seq == target_seq)
-            .and_then(|checkpoint| checkpoint.following_prompt.clone());
-        let forked = store
-            .fork(&sid, agent.model(), Some(target_seq))
-            .map_err(|e| e.to_string())
-            .and_then(|child| {
-                resume_into_session(
-                    agent,
-                    store,
-                    session_id,
-                    model,
-                    &child,
-                    recaller,
-                    memory_tx,
-                    project_trusted,
-                    layers,
-                )
-                .map(|_notice| {
-                    carry_then_refold(agent, model, &sid, &child, "the rewound session");
-                })
-            });
-        match forked {
-            Ok(()) => {
-                conversation_note.push_str(" · conversation rewound");
-                refill = original_prompt;
-            }
-            Err(e) => {
-                model.error_notice(format!("Error rewinding conversation: {e}"));
-            }
-        }
-    }
-    if want_code || want_conversation {
-        // Contract 225 fork disposition (the 2026-09-30b review fix): the
-        // rewind rewinds the CONVERSATION, so its old reads are void in
-        // every arm — the former "restore rewrites the files, changed
-        // mtimes force the re-read" exception only covered the code arm
-        // with a non-empty checkpoint; the conversation-only arm (and the
-        // empty-checkpoint face) never touched the disk and would have
-        // let the model write from pre-rewind memory the ledger wrongly
-        // called fresh. Unconditional clear, no branch faces.
-        agent.tool_context().clear_read_state();
-        let mut notice = format!("Rewound (rewind @seq {target_seq}");
-        if !restored_note.is_empty() {
-            notice.push_str(" · files: ");
-            notice.push_str(&restored_note);
-        }
-        notice.push_str(&conversation_note);
-        notice.push(')');
-        model.info_notice(notice);
-    }
-    refill
-}
-
-/// True when the session's event tail reads as an interrupted turn
-/// (contract 192): the last complete event is neither a turn-completion
-/// nor a clean-close record — a session that quit between a prompt and
-/// its response ends on the prompt (or mid-stream), and the resumed
-/// timeline says so.
-#[must_use]
-pub(crate) fn resume_tail_interrupted(events: &[shadow_protocol::Event]) -> bool {
-    events.last().is_some_and(|event| {
-        !matches!(
-            event.kind,
-            shadow_protocol::EventKind::TurnCompleted { .. }
-                | shadow_protocol::EventKind::SessionClosed { .. }
-        )
-    })
-}
-
 /// Re-arms the additional-root extension watchers after a session switch
 /// (cli NEW-2, 2026-10-05 批3c修订): the retired roots' watchers stop and one
 /// tuned watcher arms per root of the NEW session — the same per-root shape
@@ -2429,33 +1391,6 @@ fn record_drained_submission(
         crate::history::record(history, &entry.text, session_id, chrono::Utc::now());
     }
     invalidate_history_recall(history_nav, history_entries_session);
-}
-
-/// The 224 injection consumption point's memory arms (contracts 160/196,
-/// review F-4/F-5): each injected line spawns ONE task carrying both side
-/// effects (the prompt-history record, the 160 prose gate) so the core
-/// request-assembly path never runs the blocking flock/read of
-/// `history::record` inline, and the handles land here so the exit drain
-/// can join them — a fully detached task would be dropped by runtime
-/// teardown and the arm lost. Completed handles linger until exit; awaiting
-/// one is immediate.
-#[derive(Clone, Default)]
-struct MemoryArms(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>);
-
-impl MemoryArms {
-    /// Registers one spawned consumption task.
-    fn arm(&self, handle: tokio::task::JoinHandle<()>) {
-        shadow_protocol::lock::lock(&self.0).push(handle);
-    }
-
-    /// Awaits every registered arm. The exit drain joins BEFORE the 160
-    /// extraction drain reads the gate these arms charge.
-    async fn join_all(&self) {
-        let handles = std::mem::take(&mut *shadow_protocol::lock::lock(&self.0));
-        for handle in handles {
-            let _ = handle.await;
-        }
-    }
 }
 
 /// The preview-page cap (contract 192): the tail projection never renders
@@ -2857,87 +1792,6 @@ fn hydrate_task_card_streams(
     hydrate_subagent_logs(model, &sessions_dir, session_id, &ids);
 }
 
-/// Mid-turn streaming persistence (contract 155): the interactive turn loop
-/// lands the events the turn has already produced on disk while the turn is
-/// still running, so a crash or terminal hangup mid-turn loses at most the
-/// throttle window — not the whole turn — and `tail -f` on the session file
-/// shows blocks as they stream.
-///
-/// THE SOURCE (2026-10-21 revision): the PRODUCER-side mirror, read past a
-/// landed-seq watermark once per window. The mirror never loses an event and
-/// holds every streamed block already folded whole, so the flusher keeps no
-/// copy of its own: no bus-seq contiguity rule, no parked gap, no lag
-/// re-baseline. A `Lagged` live bus only drops presentation frames; it can
-/// no longer stall or truncate persistence.
-///
-/// THE CURSOR RULE (155 review fix): event seq is TURN-LOCAL and the cursor
-/// only advances over what actually LANDED; every tail predicate filters
-/// `seq > cursor`, so nothing is ever written twice.
-///
-/// The flush runs OFF the event loop (a dedicated blocking task owns the
-/// fsync), so a slow disk never stalls rendering, keys or live-stream
-/// consumption.
-#[derive(Debug)]
-struct LiveTurnFlusher {
-    /// Highest seq that has LANDED (0 = nothing this turn).
-    cursor: u64,
-    /// When the last flush attempt happened (throttle window + failure
-    /// backoff anchor — 155 review fix: an attempt that FAILED also moves
-    /// this, so a persistent write error degrades to one retry per window
-    /// instead of a per-tick retry storm).
-    last_flush: std::time::Instant,
-    /// The throttle window between disk flush attempts.
-    interval: std::time::Duration,
-    /// True after one mid-turn flush attempt failed: mid-turn persistence
-    /// degrades for the rest of the turn (the completion tail still lands
-    /// everything past the cursor from the returned list — the single
-    /// source heals the window).
-    degraded: bool,
-}
-
-/// Surfaces one diagnostics alert in the interactive session (2026-10-21
-/// user decision): the diagnostics log records it, `--debug` adds a trace
-/// row, and the timeline keeps ONE row per alert kind refreshed in place —
-/// a long climb no longer stacks a row per fire. Nothing reaches the
-/// session JSONL: an alert is harness self-observation, not conversation.
-/// A notice, never stderr: the TUI owns the alternate screen.
-fn surface_diag_alert(
-    model: &mut Model,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
-    alert: &shadow_diag::AlertRecord,
-) {
-    crate::diag::log_alert(alert);
-    if let Some(tx) = debug_tx {
-        tx.send(
-            shadow_protocol::DEBUG_CATEGORY_RESOURCE_ALERT,
-            crate::diag::alert_summary(alert),
-        );
-    }
-    model.note_resource_alert(
-        alert.alert,
-        alert.duration_ms,
-        alert.cpu_milli_pct,
-        alert.rss_bytes,
-        alert.hot_thread.as_deref(),
-    );
-}
-
-/// Whether a live-bus event is presentation-only: it renders, but never
-/// moves the replay cursor nor enters the flusher. A debug trace rides its
-/// own seq counter (contract 191); a subagent's streamed text or reasoning
-/// (2026-10-21) carries the parent's tail seq and is persisted on the
-/// producer side into the child's run log — the parent session never holds
-/// it.
-fn is_live_only(event: &shadow_protocol::Event) -> bool {
-    use shadow_protocol::EventKind;
-    matches!(event.kind, EventKind::DebugTrace { .. })
-        || (event.origin.is_some()
-            && matches!(
-                event.kind,
-                EventKind::TextDelta { .. } | EventKind::ReasoningDelta { .. }
-            ))
-}
-
 impl LiveTurnFlusher {
     /// A flusher with the given throttle window.
     fn new(interval: std::time::Duration) -> Self {
@@ -3021,25 +1875,6 @@ impl LiveTurnFlusher {
     }
 }
 
-/// The lane between the event loop and the off-loop flush task (contract
-/// 155 review fix; single-flight since the 2026-09-21 revision): at most
-/// one flush is in flight at a time, and the caller must gate on `busy()`
-/// before sending — a batch is never detached. A detached batch's fate is
-/// unknowable (its write may land after the detach), so the re-queued copy
-/// could double-append lines whose write succeeded; waiting one throttle
-/// window instead keeps every batch's outcome observed exactly once (and
-/// the turn-end arms wait the port out before their tail —
-/// `settle_waiting` — so turn end observes it too). Outcomes are drained
-/// with `try_recv` (no awaiting) on the event loop, so it is never parked
-/// on a slow-disk fsync.
-struct FlushLane {
-    /// The batch currently in flight, kept so its outcome pairs with the
-    /// right events on settle.
-    sent: Vec<shadow_protocol::Event>,
-    /// The completion port of the in-flight flush; `None` when idle.
-    rx: Option<tokio::sync::oneshot::Receiver<bool>>,
-}
-
 impl FlushLane {
     /// An empty lane (nothing in flight).
     fn new() -> Self {
@@ -3103,30 +1938,6 @@ impl FlushLane {
     }
 }
 
-/// The interactive render loop: reads keys (including a prompt buffer), submits
-/// prompts to the agent loop, and redraws the model after every event batch.
-/// Ctrl-C interrupts an in-flight turn or quits when idle; `q` / `Esc` quit.
-/// Every turn is persisted to the session store and the cancel state is reset
-/// so the next prompt keeps working (contract 052). The user prompt is
-/// persisted before the turn and a failed turn's terminal events after it,
-/// matching the `run` mode's persistence symmetry (contract 065).
-/// The single normal-exit arm of the TUI lifecycle (shadow-146): flipping
-/// the SAME watch the signals and the hangup probe use releases the blocking
-/// Kernel ground truth for the torn-terminal check (shadow-166): a pty
-/// ripped out of devtmpfs reports `st_nlink == 0` while every live device
-/// node carries exactly one link. One predicate, two callers — the reader
-/// fast path and the independent watchdog must never drift apart.
-#[cfg(unix)]
-fn fd_link_broken(fd: libc::c_int) -> bool {
-    // SAFETY: zeroed scratch for a kernel-populated stat plus an fstat on
-    // a descriptor this process owns; `st` is a valid local and the
-    // pointer is passed explicitly.
-    unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &raw mut st) == 0 && st.st_nlink == 0
-    }
-}
-
 /// shadow-166 watchdog body: polls the TTY device truth every 300ms; a
 /// torn-down pty (`st_nlink == 0`) flips the shared shutdown watch for the
 /// graceful window, then hard-exits — a wedged reader stuck inside
@@ -3140,56 +1951,6 @@ fn fd_link_broken(fd: libc::c_int) -> bool {
     clippy::exit,
     reason = "torn-terminal last resort: the pts is unlinked so raw-mode restore has no target; termination beats an immortal burning process"
 )]
-fn spawn_torn_tty_watchdog(probe: ProbeFd, hangup: tokio::sync::watch::Sender<bool>) {
-    std::thread::spawn(move || {
-        let fd = probe.raw();
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            if fd_link_broken(fd) {
-                let _ = hangup.send(true);
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                std::process::exit(0);
-            }
-        }
-    });
-}
-
-fn request_reader_shutdown(tx: &tokio::sync::watch::Sender<bool>) {
-    let _ = tx.send(true);
-}
-
-/// Which descriptor kind the tty rule selects — the pure core of
-/// [`ProbeFd::open`], mirroring crossterm's own source resolution: a tty
-/// stdin IS the event descriptor; anything else falls back to `/dev/tty`
-/// so redirected stdin never splits hangup detection from key consumption
-/// (shadow-146).
-#[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
-enum ProbeFdKind {
-    Stdin,
-    DevTty,
-}
-
-/// The shared resolution rule (pure, unit-tested): a tty stdin selects the
-/// stdin descriptor itself; any other stdin kind falls back to `/dev/tty`.
-#[cfg(unix)]
-fn probe_fd_kind(stdin_is_tty: bool) -> ProbeFdKind {
-    if stdin_is_tty {
-        ProbeFdKind::Stdin
-    } else {
-        ProbeFdKind::DevTty
-    }
-}
-
-/// The hangup-probe descriptor (shadow-146): resolved by the same rule
-/// crossterm uses for its event source. Holding the opened `/dev/tty` file
-/// keeps the fd alive for the lifetime of the reader task.
-#[cfg(unix)]
-enum ProbeFd {
-    Stdin,
-    DevTty(std::fs::File),
-}
-
 #[cfg(unix)]
 impl ProbeFd {
     /// Opens the probe per the shared resolution rule; `None` when there is
@@ -3230,209 +1991,6 @@ impl ProbeFd {
             Self::DevTty(file) => file.try_clone().ok().map(Self::DevTty),
         }
     }
-}
-
-/// Classifies one NON-BLOCKING tty poll for hangup (shadow-146): HUP-family
-/// bits mean the terminal died; `EINTR` is transient and retried on the next
-/// cycle; any other poll error means the descriptor itself is unusable and
-/// the session must leave. Readiness bits (`POLLIN`) are deliberately NOT
-/// classified here — keyboard readiness belongs to crossterm's event source.
-#[cfg(unix)]
-fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
-    if ready < 0 {
-        return errno != Some(libc::EINTR);
-    }
-    revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-}
-
-/// What woke the idle select inside [`event_loop`]: a terminal event, or the
-/// completion debounce deadline that demands a loop-back so the head-of-body
-/// refresh turns the dirty flag into a menu (contract 152 revision).
-enum IdleWake {
-    /// An asyncrewake completion landed while idle (REQ-SHADOW-041): the
-    /// wake arm drains, persists every completion as an event, and a
-    /// blocking one takes the user submission path as a new turn. A finished
-    /// detached `task` delegation resolves here too (2026-10-19) — the same
-    /// arm drains its completion queue, so one submission path serves both.
-    Rewake,
-    /// A question dialog signal arrived with no turn to own it (contract
-    /// 189): the same stale-window discipline as [`IdleWake::Approval`].
-    Question,
-    /// The turn-end memory arms sent banner/lifecycle events (contract 180
-    /// 2026-09-23): the idle arm drains the channel onto the model — the
-    /// status bar arms/clears and the banner lands even while idle.
-    Memory,
-    /// A diagnostics alert fired while idle (REQ-SHADOW-047): persisted and
-    /// folded in the select arm; this marker only routes the wake.
-    DiagAlert,
-    /// A key / resize / paste event, or the receive timeout.
-    Event(Result<Option<Event>, tokio::time::error::Elapsed>),
-    /// The completion debounce deadline elapsed.
-    Debounce,
-    /// The background-band poll elapsed while a detached delegation runs
-    /// (2026-10-22): the idle arm re-renders so the pinned band can appear,
-    /// age and disappear without an operator keystroke.
-    BandTick,
-    /// A park-driven dialog signal arrived while idle (contract 169
-    /// revision): a late park whose turn died right after — the idle arm
-    /// consumes (drains) it so the stale signal can never linger into the
-    /// next turn. The payload is intentionally unused here: the idle loop
-    /// never renders a dialog (no turn owns the gate while idle).
-    Approval,
-    /// The background MCP handshakes settled (contract 186): the idle arm
-    /// lands the registration, rebuilds the prompt over the enlarged
-    /// toolset and notices the timeline. IDLE ONLY by construction — the
-    /// mid-turn select holds `&mut agent` in the run future, so the landing
-    /// (which reads `agent.registry()` and rebuilds the prompt) is
-    /// structurally impossible mid-turn; a slow `npx` child completing
-    /// during a turn lands right after that turn ends. The payload is the
-    /// joined handshake outcome (a `None` join means the task panicked or
-    /// was cancelled — degrade to an empty landing).
-    McpWiring(Option<Vec<shadow_mcp::HandshakeOutcome>>),
-    /// The extension watcher detected a skills / agents change (contract
-    /// 228): the idle arm runs the RESTRICTED auto-apply inline — the
-    /// non-privileged classes only (skills / agents; the security gate
-    /// keeps permission / settings / hooks / commands manual-only). IDLE
-    /// ONLY by construction, same discipline as the wiring arm: the apply
-    /// reads `&mut agent` for the prompt rebuild, so a signal landing
-    /// mid-turn queues in the channel and drains on the next idle wake.
-    AutoReload,
-}
-
-/// The interactive loop's session context: every collaborator the loop owns
-/// for the whole session, grouped once. Contracts used to add one parameter
-/// each to [`event_loop`]; they now add one field here.
-struct TuiLoop<'a> {
-    agent: &'a mut AgentLoop,
-    model: &'a mut Model,
-    color: ColorMode,
-    approval_gate: &'a DialogApprovalGate,
-    notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
-    question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
-    memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
-    /// The live face the memory sink forwards to (the boot
-    /// `wire_memory_session` sender): a clone rides every switch-point
-    /// rewire so `/clear`, `/compact` and `/resume` keep ONE feed channel
-    /// (contract 160 revision, the H-2 fix).
-    memory_tx: Option<tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
-    tool_context: &'a shadow_core::ToolContext,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    hangup_tx: tokio::sync::watch::Sender<bool>,
-    store: Option<shadow_rollout::SessionStore>,
-    /// Contract 196: the project prompt-history log (`None` without a
-    /// session store root — history recall degrades to no-ops).
-    history: Option<shadow_rollout::HistoryLog>,
-    /// The ACTIVE session pointer, by reference (contract 192): an
-    /// in-session `/resume` / fork swap rewrites it, and the run_tui exit
-    /// funnel must close the session the loop actually ended on — never
-    /// the startup id.
-    session_id: &'a mut Option<String>,
-    /// Contract 182 runtime state, owned by `run_tui`: the mode is muted in
-    /// place by the shift+tab cycle, the effort is replaced by the `/effort`
-    /// arm.
-    runtime_mode: &'a mut shadow_tui::render::PermissionMode,
-    runtime_effort: &'a mut shadow_tui::render::EffortLevel,
-    branch: String,
-    skills: Vec<shadow_skills::Skill>,
-    /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
-    /// boot (`None` when no project file existed), the boot `--no-approve`
-    /// fold and the boot project-trust gate — the diff baseline and the
-    /// rebuild inputs the `/reload` arm consumes. Both text baselines
-    /// advance with a clean apply round (2026-10-02 review fix), so a
-    /// second `/reload` diffs against the last APPLIED state, never the
-    /// boot snapshot.
-    config_text: Option<String>,
-    local_config_text: Option<String>,
-    no_approve: bool,
-    project_trusted: bool,
-    /// REQ-SHADOW-043-CLI: the startup Lua command bindings — the
-    /// dispatcher registers them and the `/reload` swap face re-registers
-    /// the SAME bindings (the arcs clone).
-    lua_commands: Vec<shadow_lua::LuaCommandBinding>,
-    /// REQ-SHADOW-043-CLI: the resolved startup Lua hook specs — the
-    /// `/reload` hook-runner rebuild rides the SAME specs.
-    lua_hooks: Vec<shadow_hooks::HookSpec>,
-    /// Contract 228: the extension watcher's detection signal (the thread
-    /// only DETECTS; the idle arm applies — the loop decides). `None`
-    /// under Minimal (never armed) or after the detection thread died
-    /// (the arm retires after one warning — a closed channel would
-    /// otherwise resolve instantly and win every select, the 97afaf5 F2
-    /// hot-loop shape).
-    reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
-    /// Contract 230: the retire handle for the armed watcher — `/cd`
-    /// re-roots by retiring the old thread and re-spawning over the new
-    /// directory. `None` mirrors `reload_signal_rx` (Minimal, or retired).
-    reload_watcher_stop: Option<crate::reload::WatcherStop>,
-    /// Contract 232: the additional roots' combiner channel — the sender
-    /// every per-root forwarder task feeds, the receiver the select arm
-    /// consumes. `None` under Minimal (never armed). Created at loop
-    /// startup, so the FIRST `/add-dir` needs no channel construction.
-    additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-    additional_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
-    /// Contract 232: the per-root retire handles, one per armed additional
-    /// watcher. Session teardown retires the whole set.
-    additional_watcher_stops: Vec<crate::reload::WatcherStop>,
-    /// Contract 228 (2026-10-02 smoke fix): the config drift text the auto
-    /// face last hinted about — the same drift never re-hints, while the
-    /// diff baseline stays independent so `/reload` can still apply it.
-    /// Cleared by a clean manual apply.
-    hinted_config_text: Option<String>,
-    /// Contract 221: the session's runtime feature flags (`None` under the
-    /// Minimal profile, contract 207) — the `/experimental` arm's state.
-    flags: Option<&'a shadow_flags::FlagState>,
-    /// Contract 224 (review F-3): the SHARED recaller handle — the per-turn
-    /// injection closure needs an owned `Arc` to arm the 160 prose gate at
-    /// the consumption point; the turn-entry faces read it through
-    /// `as_deref` (review F-9 collapsed the duplicate borrow field — one
-    /// handle, one derivation).
-    recaller_shared: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
-    /// Contract 224 (review F-4/F-5): the consumption arms ledger — one
-    /// spawned task per injected line, joined by the exit drain.
-    memory_arms: &'a MemoryArms,
-    /// Contract 186: the background MCP wiring rides the loop; its arm lands
-    /// the registration (declaration order), the prompt rebuild and the
-    /// timeline notices, then feeds the `/mcp` panel (contract 183; the
-    /// revision retired the completion entries — the menu never lists MCP
-    /// servers, `/mcp` is the only server surface).
-    mcp_background: crate::run::McpBackgroundWiring,
-    /// Contract 191: the live-only debug handle (`None` without --debug);
-    /// drives the cache_usage bridge inside `drive_turn`.
-    debug_tx: Option<shadow_core::agent::DebugTraceTx>,
-    /// Contract 192: the picker pre-open filter (`--resume` with no value
-    /// or an ambiguous title) — `event_loop` opens the picker over the
-    /// open-time summaries before its first frame.
-    startup_prefill: Option<String>,
-    /// Contract 192: still eligible for the post-first-turn auto title —
-    /// `drive_turn` consumes the flag on the first completed turn.
-    title_pending: bool,
-    /// REQ-SHADOW-047: the diagnostics face (footer readout source; `None`
-    /// when diagnostics are off).
-    diag: Option<shadow_diag::DiagShare>,
-    /// REQ-SHADOW-047: detector fires, drained by the idle and busy arms.
-    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
-}
-
-/// The toolset-correction notice texts, one per `toolset_changed` report
-/// (contract 186 revision, review finding MC-2 + review fix): the single
-/// source the wiring arm emits and the shape test pins — the corrected
-/// server is NAMED, never a silent prefix fix. The texts promise "table
-/// rebuilt", so the wiring arm emits them only after the rebuild actually
-/// ran; the deferred arm (no assembly snapshot) keeps its own truthful
-/// "rebuild skipped" notice instead.
-fn toolset_changed_notices<'a>(
-    reports: impl Iterator<Item = &'a shadow_mcp::McpServerReport>,
-) -> Vec<String> {
-    reports
-        .filter(|report| report.toolset_changed)
-        .map(|report| {
-            format!(
-                "mcp {} toolset changed ({} tools now); table rebuilt",
-                report.name,
-                report.tools.len()
-            )
-        })
-        .collect()
 }
 
 #[allow(
@@ -3541,103 +2099,7 @@ async fn event_loop(
     // It polls with a short timeout and exits as soon as the channel closes
     // (the loop returned) — a plain blocking `read` would keep the tokio
     // runtime's blocking pool from ever draining on exit (contract 131).
-    let _reader = tokio::task::spawn_blocking({
-        let shutdown = shutdown_rx.clone();
-        let hangup_tx = hangup_tx.clone();
-        move || {
-            // The shared tty-lifecycle probe resolves its descriptor by
-            // crossterm's own rule (stdin when a tty, else /dev/tty): a
-            // redirected stdin can no longer split hangup detection from key
-            // consumption (shadow-146).
-            #[cfg(unix)]
-            let Some(probe) = probe else {
-                // No controlling terminal: nothing readable can ever arrive;
-                // tear down exactly like a hangup would.
-                let _ = hangup_tx.send(true);
-                return;
-            };
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                #[cfg(unix)]
-                {
-                    // HUP-only, NON-blocking tty check (shadow-145's second
-                    // half): crossterm's source never wakes on POLLHUP, so
-                    // the probe stays — decoupled from key readiness, with
-                    // transient errors retried by `hangup_decision`.
-                    //
-                    // shadow-166 FAST PATH: a pty whose master died is torn
-                    // out of devtmpfs (`st_nlink == 0`) while its already-
-                    // open slave reads report EOF forever — crossterm's
-                    // readiness source then spins INSIDE its own poll and
-                    // this loop body would never run again. Kernel ground
-                    // truth beats readability lies; live tty nodes always
-                    // carry one link.
-                    if fd_link_broken(probe.raw()) {
-                        let _ = hangup_tx.send(true);
-                        break;
-                    }
-                    let mut fds = [libc::pollfd {
-                        fd: probe.raw(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }];
-                    // Safety: `fds` outlives the call and `1` matches its len.
-                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
-                    if hangup_decision(
-                        ready,
-                        std::io::Error::last_os_error().raw_os_error(),
-                        fds[0].revents,
-                    ) {
-                        let _ = hangup_tx.send(true);
-                        break;
-                    }
-                }
-                // Key/resize readiness comes ONLY from crossterm's event
-                // source (shadow-146): its poll drains the internal
-                // parsed-event queue first (burst input must not starve
-                // after the first keystroke) and watches crossterm's
-                // SIGWINCH pipe (idle resize redraws). A raw fd result
-                // never gates `read()`.
-                match crossterm::event::poll(std::time::Duration::from_millis(200)) {
-                    Ok(false) => continue,
-                    Err(_) => {
-                        // The event source itself failed: neither keys nor
-                        // resize can ever arrive again.
-                        let _ = hangup_tx.send(true);
-                        break;
-                    }
-                    Ok(true) => {}
-                }
-                if let Ok(event) = crossterm::event::read() {
-                    // Contract 195 noise gate: with mouse capture on
-                    // (any-event tracking), the terminal streams a Moved
-                    // record for every pointer motion. No consumer acts on
-                    // it (the router maps it to None) and one forwarded
-                    // motion would wake the render loop into a full frame —
-                    // a redraw storm at the terminal's report rate, the
-                    // waste class 176/185 removed. Dropped at the single
-                    // ingestion point; the router keeps its inert arm as the
-                    // second line of defense.
-                    if matches!(
-                        &event,
-                        crossterm::event::Event::Mouse(mouse)
-                            if mouse.kind == crossterm::event::MouseEventKind::Moved
-                    ) {
-                        continue;
-                    }
-                    if tx.blocking_send(event).is_err() {
-                        break;
-                    }
-                } else {
-                    // Terminal died between poll and read.
-                    let _ = hangup_tx.send(true);
-                    break;
-                }
-            }
-        }
-    });
+    let _reader = spawn_event_reader(probe, shutdown_rx.clone(), hangup_tx.clone(), tx.clone());
     // shadow-166 WATCHDOG: independent of the reader task on purpose — the
     // orphaned-pty shape wedges the reader INSIDE crossterm's own readiness
     // loop where no further probe code ever runs. It watches an owned
@@ -3735,25 +2197,7 @@ async fn event_loop(
             completion_dirty = false;
             menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
         }
-        // The edited prompt reaches the model before the draw: a draw that
-        // runs ahead of the clone renders the previous keystroke, and the
-        // last typed character would stay invisible until the next event
-        // (the "last input hidden until Enter" regression).
-        model.prompt.clear();
-        model.prompt.push_str(prompt.text());
-        model.prompt_caret = prompt.cursor();
-        // Contract 196 fix round: a buffer the operator emptied by hand
-        // (Backspace / Ctrl+U / …) returns the recall to the draft position
-        // and drops the saved draft — the spec's 清空复位 rule. No-op at the
-        // draft position.
-        history_nav.sync_input(prompt.text());
-        // The completion menu rides the same sync: the model carries display
-        // state only (contract 142).
-        model.completion = menu.as_ref().map(|(state, _)| state.clone());
-        // Contract 197 fix: the armed double-Ctrl-C confirmation lives in
-        // the router; without this sync the footer hint NEVER renders (the
-        // operator saw a first Ctrl-C do nothing visible).
-        model.exit_pending = router.exit_pending;
+        sync_frame(model, &prompt, &mut history_nav, router, menu.as_ref());
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
@@ -3952,7 +2396,7 @@ async fn event_loop(
 
 /// The idle loop's disposition of one routed submit line.
 #[derive(Debug)]
-enum RouteOutcome {
+pub(crate) enum RouteOutcome {
     /// The line drives a turn with this effective prompt text: a plain
     /// prompt unchanged; a skill line already expanded (contract 142
     /// revision — the expansion, never the command line, is the user
@@ -3974,175 +2418,6 @@ enum RouteOutcome {
     Exit,
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the expansion reads as one routing script (parse, gate, network round with keep-alive, clean); splitting it would scatter the contract commentary"
-)]
-/// Expands one MCP prompt command line (contract 226): the command token
-/// resolves against the wiring's prompt commands (the shared
-/// `parse_command_line` tokenizer — 2026-10-01 review fix), the line's
-/// arguments must cover the prompt's required names (a missing one is
-/// refused locally, never shipped as an empty substitution), and the
-/// `prompts/get` round rides a spawned job under a redraw ticker (2026-10-01
-/// review fix — a slow server must not freeze the idle loop's keys and
-/// repaints; the same shape the `/!` arm runs). The cleaned message texts
-/// become the turn's user input (the expansion, never the command line, is
-/// the prompt — the CC `getPromptForCommand` semantics); an expansion whose
-/// clean text is empty stays a notice, not a boundary-marker turn (2026-10-01
-/// review fix — the wrap is never empty, so the emptiness test runs on the
-/// clean text). `None` when the line names no MCP prompt command, so the
-/// caller falls through to the dispatcher; a server-side failure renders as
-/// a transient error.
-async fn mcp_prompt_expansion(
-    line: &str,
-    mcp_face: &shadow_mcp::McpCapabilityFace,
-    dispatcher: &shadow_commands::CommandDispatcher,
-    model: &mut Model,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    renderer: &Renderer,
-    prompt: &mut crate::editing::LineEdit,
-) -> Option<RouteOutcome> {
-    let (name, args) = shadow_commands::parse_command_line(line)?;
-    // Only a name the dispatcher actually holds as an MCP prompt node
-    // expands here — every other shape (unknown command, built-in, custom)
-    // keeps its own arm.
-    let command = dispatcher.get(name)?;
-    let shadow_commands::Command::McpPrompt {
-        server,
-        prompt: prompt_name,
-        arg_names,
-        required_names,
-        ..
-    } = command
-    else {
-        return None;
-    };
-    // A required argument with no positional supplier is a local refusal
-    // (2026-10-01 review fix): the server never sees an empty substitution.
-    let supplied: Vec<&str> = args.split_whitespace().collect();
-    let missing: Vec<&str> = required_names
-        .iter()
-        .filter_map(|required| {
-            let position = arg_names.iter().position(|name| name == required)?;
-            (position >= supplied.len()).then_some(required.as_str())
-        })
-        .collect();
-    if !missing.is_empty() {
-        model.info_notice(format!(
-            "mcp prompt `{name}` requires argument(s): {}",
-            missing.join(", ")
-        ));
-        return Some(RouteOutcome::Handled);
-    }
-    let Some(client) = mcp_face.hub.client(server.as_str()) else {
-        model.apply(transient_error_event(
-            "command",
-            &format!("mcp prompt `{name}`: server {server:?} is not connected"),
-        ));
-        return Some(RouteOutcome::Handled);
-    };
-    let arguments = shadow_commands::zip_prompt_arguments(arg_names.as_slice(), args);
-    // The network round runs OUTSIDE the caller's arm: a spawned job under a
-    // redraw ticker keeps the loop alive (keys, repaints, exit confirmation)
-    // for as long as the server takes (2026-10-01 review fix).
-    let mut job = tokio::spawn({
-        let client = Arc::clone(&client);
-        let prompt_name = prompt_name.clone();
-        async move {
-            let mut client = client.lock().await;
-            client.get_prompt(prompt_name.as_str(), arguments).await
-        }
-    });
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let messages = loop {
-        // The same per-tick render sync the `/!` arm runs: the input bar
-        // shows the live buffer while the round is in flight.
-        model.prompt.clear();
-        model.prompt.push_str(prompt.text());
-        model.prompt_caret = prompt.cursor();
-        if terminal.draw(|frame| renderer.draw(frame, model)).is_err() {
-            return Some(RouteOutcome::Exit);
-        }
-        tokio::select! {
-            result = &mut job => {
-                break match result {
-                    Ok(messages) => messages,
-                    Err(join_error) => {
-                        model.apply(transient_error_event(
-                            "command",
-                            &format!("mcp prompt `{name}` failed: task aborted: {join_error}"),
-                        ));
-                        return Some(RouteOutcome::Handled);
-                    }
-                };
-            }
-            _ = ticker.tick() => {}
-        }
-    };
-    match messages {
-        Ok(messages) => {
-            let joined = messages
-                .iter()
-                .map(|message| message.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            // The expansion is external server content: the contract-033
-            // pipeline sanitizes it before it enters the session (contract
-            // 226; the orchestrator choke point does not see this face).
-            // The pipeline is applied by hand here (strip + wrap) so the
-            // no-content face can test the CLEAN text — the wrapped result
-            // is never empty, and testing it made the guard dead code
-            // (2026-10-01 review fix).
-            let report = shadow_sanitize::strip_invisible(&joined);
-            if report.clean.trim().is_empty() {
-                model.info_notice(format!("mcp prompt `{name}` returned no content"));
-                return Some(RouteOutcome::Handled);
-            }
-            let expanded =
-                shadow_sanitize::wrap_for_model_context(&report.clean, &report.finding_labels());
-            Some(RouteOutcome::Turn(expanded))
-        }
-        Err(e) => {
-            model.apply(transient_error_event(
-                "command",
-                &format!("mcp prompt `{name}` failed: {e}"),
-            ));
-            Some(RouteOutcome::Handled)
-        }
-    }
-}
-
-/// Registers one landing's prompt commands into the dispatcher (contract
-/// 226): the CC `mcp__<server>__<prompt>` spelling, FIRST REGISTRATION
-/// WINS (2026-10-01 review fix) — a colliding name (a user custom command,
-/// an earlier prompt) skips the new node, and its name comes back so the
-/// caller can notice the skip.
-fn register_mcp_prompt_commands(
-    dispatcher: &mut shadow_commands::CommandDispatcher,
-    prompts: &[shadow_mcp::McpPromptCommand],
-) -> Vec<String> {
-    let mut skipped = Vec::new();
-    for prompt_cmd in prompts {
-        let name = shadow_commands::mcp_prompt_command_name(&prompt_cmd.server, &prompt_cmd.prompt);
-        if dispatcher.get(&name).is_some() {
-            skipped.push(name);
-            continue;
-        }
-        dispatcher.register(
-            name,
-            shadow_commands::Command::McpPrompt {
-                server: prompt_cmd.server.clone(),
-                prompt: prompt_cmd.prompt.clone(),
-                description: prompt_cmd.description.clone(),
-                arg_names: prompt_cmd.arg_names.clone(),
-                required_names: prompt_cmd.required_names.clone(),
-            },
-        );
-    }
-    skipped
-}
-
 /// Rebuilds the completion sources from the dispatcher's LIVE entries plus
 /// the host table and the session skills — the single ritual both the boot
 /// assembly and the wiring landing consume (2026-10-01 review fix), so the
@@ -4151,51 +2426,6 @@ fn register_mcp_prompt_commands(
 /// remove the custom entries, re-register fresh markdown plus the SAME Lua
 /// bindings through the ONE assembly registration path, and rebuild the
 /// menu sources. Returns the fresh fingerprint baseline.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the swap touches the loop's command-table state one-to-one (dispatcher, cwd, trust, lua bindings, skills, profile, model, menu sources, global dir); a bundle struct would just rename the same state"
-)]
-fn swap_command_table(
-    dispatcher: &mut shadow_commands::CommandDispatcher,
-    cwd: &std::path::Path,
-    trusted: bool,
-    lua_commands: &[shadow_lua::LuaCommandBinding],
-    skills: &[shadow_skills::Skill],
-    command_profile: shadow_protocol::StartupProfile,
-    model: &mut Model,
-    sources: &mut crate::completion::CompletionSources,
-    global_dir: Option<&std::path::Path>,
-) -> Vec<(String, u64)> {
-    dispatcher.remove_custom_commands();
-    // The same seam the startup wiring rides, with the global dir injected
-    // (the production callers resolve it from HOME; tests inject a fixture
-    // root — hermetic cores, the run.rs wiring discipline).
-    let (baseline, warnings) = crate::run::wire_custom_commands_with_global_dir(
-        dispatcher,
-        cwd,
-        trusted,
-        lua_commands,
-        global_dir,
-    );
-    for warning in &warnings {
-        model.warn_notice(format!("reload: {warning}"));
-    }
-    *sources = rebuild_completion_sources(dispatcher, command_profile, skills);
-    baseline
-}
-
-fn rebuild_completion_sources(
-    dispatcher: &shadow_commands::CommandDispatcher,
-    startup_profile: shadow_protocol::StartupProfile,
-    skills: &[shadow_skills::Skill],
-) -> crate::completion::CompletionSources {
-    let entries = dispatcher
-        .entries()
-        .map(|(name, description)| (name.to_owned(), description.to_owned()))
-        .collect::<Vec<_>>();
-    crate::completion::build_sources(&completion_slash_entries(&entries, startup_profile), skills)
-}
-
 /// Executes one routed submit line inside the idle loop.
 ///
 /// The collaborators are forwarded one-to-one into [`RouteCtx`], so this
@@ -4331,158 +2561,6 @@ const REWAKE_CHAIN_CAP: u32 = 3;
 /// granularity, so a faster poll would repaint for nothing.
 const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Builds the reminder bodies for the BLOCKING notices, enforcing the chain
-/// cap (REQ-SHADOW-041): past [`REWAKE_CHAIN_CAP`] consecutive chain turns
-/// the body is withheld and the named diagnostic goes to `warn`. Shared by
-/// the idle face and the busy select arm so both degrade identically.
-///
-/// The body a finished detached delegation contributes to the next turn
-/// (2026-10-19): it names the agent, the child id (the correlation key a
-/// reader can find in the session tree) and the outcome, and wraps the
-/// child's product in the reminder envelope so it is read as a harness fact
-/// rather than as the operator speaking. The body itself is single-sourced
-/// in core (`DelegationCompletion::reminder_body`) so every entry point
-/// delivers identical bytes.
-fn delegation_completion_body(completion: &shadow_core::toolkit::DelegationCompletion) -> String {
-    completion.reminder_body()
-}
-
-fn rewake_bodies_from(
-    notices: &[shadow_hooks::HookRewakeNotice],
-    chain: &std::sync::atomic::AtomicU32,
-    warn: &mut dyn FnMut(String),
-) -> Vec<String> {
-    use std::sync::atomic::Ordering;
-    notices
-        .iter()
-        .filter(|notice| notice.blocking)
-        .filter_map(|notice| {
-            if chain.load(Ordering::Relaxed) >= REWAKE_CHAIN_CAP {
-                warn(format!(
-                    "rewake chain cap reached ({REWAKE_CHAIN_CAP} chained turns); background \
-                     hook `{}` completion recorded without waking the agent",
-                    notice.label
-                ));
-                return None;
-            }
-            chain.fetch_add(1, Ordering::Relaxed);
-            Some(crate::run::hook_rewake_reminder_body(
-                &notice.label,
-                notice.event.as_str(),
-                &notice.outcome,
-                true,
-                notice.output_tail.as_deref(),
-            ))
-        })
-        .collect()
-}
-
-/// The delegation half of the rewake chain cap (2026-10-20 review, finding
-/// 15): whether THIS wake may drain the runner's completion queue. At the
-/// cap the queue stays put — unlike hook notices the completions persist in
-/// the runner, so not draining is the lossless deferral — and the named
-/// diagnostic fires once per wake. An empty queue short-circuits silently so
-/// pure hook wakes never see this diagnostic. Split from the runner handle
-/// so the gate is unit-testable; the arm owns the take and the per-body
-/// counter increment (the admitted batch counts in full).
-fn delegation_wake_admits(
-    queued: usize,
-    chain: &std::sync::atomic::AtomicU32,
-    warn: &mut dyn FnMut(String),
-) -> bool {
-    use std::sync::atomic::Ordering;
-    if queued == 0 {
-        return false;
-    }
-    if chain.load(Ordering::Relaxed) >= REWAKE_CHAIN_CAP {
-        warn(format!(
-            "rewake chain cap reached ({REWAKE_CHAIN_CAP} chained turns); {queued} delegation \
-             completion(s) stay queued until your next submission"
-        ));
-        return false;
-    }
-    true
-}
-
-/// Mints, persists and renders the `hook_rewake` events for `notices`
-/// (REQ-SHADOW-041): the agent's own envelope (clock + turn attribution),
-/// one `append_batch`, one model apply per event — the session JSONL, the
-/// audit projection and the TUI activity row all consume that one event.
-fn log_rewake_events(
-    agent: &AgentLoop,
-    model: &mut Model,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    notices: &[shadow_hooks::HookRewakeNotice],
-) {
-    if notices.is_empty() {
-        return;
-    }
-    let events: Vec<shadow_protocol::Event> = notices
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, notice)| {
-            agent.parent_envelope(
-                index as u64 + 1,
-                shadow_core::agent::rewake_notice_kind(notice),
-            )
-        })
-        .collect();
-    if let Some(session_id) = session_id
-        && let Some(store) = store
-        && let Err(e) = store.append_batch(session_id, &events)
-    {
-        model.warn_notice(format!("persist failed: {e}"));
-    }
-    for event in events {
-        model.apply(event);
-    }
-    model.flush_text();
-}
-
-/// Envelopes one exit-harvest batch (contract 184 F4 / 187-F14): the kinds
-/// ride the loop's own envelope face from `base` — positional carry-along
-/// seqs, `append_batch` renumbers at the write boundary.
-fn exit_event_batch(
-    agent: &AgentLoop,
-    kinds: Vec<shadow_protocol::EventKind>,
-    base: u64,
-) -> Vec<shadow_protocol::Event> {
-    kinds
-        .into_iter()
-        .enumerate()
-        .map(|(index, kind)| agent.parent_envelope(base + index as u64, kind))
-        .collect()
-}
-
-/// Persists one exit-harvest batch for the session faces that exit without
-/// a turn stream (the /quit route, the idle key exit): one envelope walk,
-/// one `append_batch`; a failed write is a warning notice, never a blocked
-/// exit. Empty kinds are a no-op. A batch with only one of the two
-/// persistence handles present warns the same way a failed write does — a
-/// silent drop would bury background facts.
-fn persist_exit_batch(
-    agent: &AgentLoop,
-    model: &mut Model,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    kinds: Vec<shadow_protocol::EventKind>,
-) {
-    if kinds.is_empty() {
-        return;
-    }
-    match (session_id, store) {
-        (Some(session_id), Some(store)) => {
-            let batch = exit_event_batch(agent, kinds, 1);
-            if let Err(e) = store.append_batch(session_id, &batch) {
-                model.warn_notice(format!("persist failed: {e}"));
-            }
-        }
-        _ => model.warn_notice("hook exit batch dropped: no session to persist it into".to_owned()),
-    }
-}
-
 /// The turn select's shared exit funnel (REQ-SHADOW-041 residual closure
 /// with contract 184 F4): every terminal exit inside the select, a draw
 /// failure, a mid-turn exit action, a dead input stream, the hangup, used
@@ -4497,808 +2575,17 @@ fn persist_exit_batch(
 /// covered the residue, so only true tail lines survive the filter; a
 /// cursor-0 drain there would re-append covered lines), every other arm
 /// passes 0.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the funnel is the hangup arm's discipline, named; every argument is a distinct select collaborator (the same shape drive_turn documents)"
-)]
-async fn turn_exit_harvest(
-    agent: &mut AgentLoop,
-    model: &mut Model,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    flusher: &mut LiveTurnFlusher,
-    flush_lane: &mut FlushLane,
-    rewake_unlogged: &std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
-    rewake_runner: Option<&std::sync::Arc<shadow_hooks::HookRunner>>,
-    residue_cursor: u64,
-) {
-    flusher.settle_waiting(flush_lane).await;
-    if let Some(store) = store {
-        let mirror = agent.events_mirror();
-        let residue = flusher.residue(&shadow_protocol::lock::read(&mirror));
-        if !residue.is_empty() {
-            flusher.cursor = persist_turn_tail(store, session_id, &residue, residue_cursor, model);
-        }
-    }
-    let mut notices = rewake_unlogged
-        .lock()
-        .map(|mut slot| std::mem::take(&mut *slot))
-        .unwrap_or_default();
-    if let Some(runner) = rewake_runner {
-        notices.extend(runner.take_rewake_notices());
-    }
-    let mut kinds = agent.exit_background_harvest();
-    kinds.extend(
-        notices
-            .into_iter()
-            .map(shadow_core::agent::rewake_notice_kind),
-    );
-    let events = exit_event_batch(agent, kinds, 1);
-    if let (Some(session_id), Some(store)) = (session_id, store)
-        && let Err(e) = store.append_batch(session_id, &events)
-    {
-        model.warn_notice(format!("persist failed: {e}"));
-    }
-    for event in events {
-        model.apply(event);
-    }
-    model.flush_text();
-}
-
-enum TurnDrive {
-    /// The turn ran (or its submission failed): the caller `continue`s its
-    /// idle loop.
-    Handled,
-    /// The session exits here; the caller returns `Ok(())`.
-    Exit,
-    /// The turn finished with a queued head line (contract 223): the caller
-    /// runs it through the SAME submit chain (route_submit) instead of
-    /// returning to idle — commands route as commands, prompts drive turns.
-    /// The carried [`QueuedPrompt`] keeps its ORIGIN, so the chain records
-    /// prompt history only for an operator line (contract 196): a harness
-    /// body (hook rewake / delegation completion) is delivered as a turn but
-    /// must never surface in Up recall (the 2026-10-22 user report).
-    Queued(shadow_core::toolkit::QueuedPrompt),
-}
-
-/// The activity glyph's streaming flag for one event (contract 131
-/// revision): text flowing marks streaming, a tool call interrupts it —
-/// the glyph must reflect "silently working" (the visible blink) instead
-/// of a stale streaming state. The flag previously reset ONLY on a
-/// permission dialog, so a follow-up turn's silent tool run kept showing
-/// the solid streaming glyph — the operator could not tell a working
-/// session from a wedged one (the bug.md item). `None` leaves the flag
-/// untouched.
-fn streaming_flag_for(kind: &shadow_protocol::EventKind) -> Option<bool> {
-    match kind {
-        shadow_protocol::EventKind::TextDelta { .. } => Some(true),
-        shadow_protocol::EventKind::ToolCall { .. } => Some(false),
-        _ => None,
-    }
-}
-
-/// What the completion face of one turn tells the driver to do next.
-enum TurnSettleOutcome {
-    /// Exit the session: the driver still owes the shared exit funnel, and
-    /// the draw-failure face needs the cursor the funnel persists from.
-    Exit {
-        /// The flusher's landed cursor at the moment the frame failed.
-        residue_cursor: u64,
-    },
-    /// Carry the queued head line (contract 223); `None` lands idle.
-    Next(Option<shadow_core::toolkit::QueuedPrompt>),
-}
-
-/// The completion face of one turn (opt-cli §2.3, batch B16): everything from
-/// "the run future settled" to "the queue's next head is chosen".
-///
-/// Moved out of `drive_turn`'s completion arm VERBATIM. The mechanical edits
-/// are: the twelve-space de-indent, the flusher/lane/notice-slot borrows the
-/// arm no longer owns through the select's scope, and the two `break`s that
-/// became [`TurnSettleOutcome`]. The exit funnel stays with the driver — every
-/// terminal exit still rides ONE body, and `drive_turn` still owns the
-/// twelve `return TurnDrive::Exit` faces the structural guard counts.
-struct SettleCtx<'a> {
-    /// The run future's outcome: the turn's event list, or its failure.
-    result: Result<Vec<shadow_protocol::Event>, shadow_core::LoopError>,
-    /// The recall prefetch started at submission (consumed here, zero-wait).
-    prefetch: Option<shadow_core::memory::RecallPrefetch>,
-    /// The memory face (observation + prefetch consumption).
-    recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
-    agent: &'a mut AgentLoop,
-    model: &'a mut Model,
-    terminal: &'a mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    renderer: &'a Renderer,
-    store: Option<&'a shadow_rollout::SessionStore>,
-    session_id: Option<&'a str>,
-    branch: &'a str,
-    approval_gate: &'a DialogApprovalGate,
-    notify_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
-    live_seq: u64,
-    flusher: &'a mut LiveTurnFlusher,
-    flush_lane: &'a mut FlushLane,
-    rewake_unlogged: &'a std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
-    rewake_bodies: &'a std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    prompt: &'a mut crate::editing::LineEdit,
-    title_pending: &'a mut bool,
-    diag: Option<&'a shadow_diag::DiagShare>,
-}
-
-#[allow(
-    clippy::too_many_lines,
-    reason = "one turn's completion face: the persistence tail, the recall consumption, the auto-title spawn, the replay, the stats refresh and the 223 queue handoff all read the same per-turn state; splitting them would strand the contract commentary from the state it explains"
-)]
-async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
-    let SettleCtx {
-        result,
-        prefetch,
-        agent,
-        model,
-        terminal,
-        renderer,
-        store,
-        session_id,
-        branch,
-        approval_gate,
-        notify_rx,
-        question_gate,
-        recaller,
-        live_seq,
-        flusher,
-        flush_lane,
-        rewake_unlogged,
-        rewake_bodies,
-        prompt,
-        title_pending,
-        diag,
-    } = ctx;
-    model.activity = Activity {
-        running: false,
-        streaming: false,
-        ..model.activity
-    };
-    // Queue revision (2026-10-23): a finished turn cannot still
-    // be asking FROM ITSELF, but a detached child may still be
-    // parked on this same gate — that ask must survive its parent
-    // turn (that is what "detached" means). Liveness decides, not
-    // turn identity: prune the dead and resync from the front, so
-    // the pane closes when the queue is empty and keeps showing a
-    // live child's ask otherwise.
-    approval_gate.reset(&mut *notify_rx);
-    sync_approval_dialog(approval_gate, model);
-    // The question twin (contract 189): questions never cross a
-    // delegation boundary (a child context carries no question
-    // gate), so anything left here is dead residue.
-    question_gate.prune();
-    sync_question_dialog(question_gate, model);
-    // Contract 223 2026-09-29b revision (review F-2): the
-    // failure face is tracked so the tail can hand the queue
-    // back to the editor instead of draining it.
-    let mut turn_failed = false;
-    let events = match result {
-        Ok(events) => {
-            // Settle the mid-turn flush task FIRST,
-            // WAITING OUT a still-running write (155
-            // review fix; settle_waiting, 2026-09-21
-            // review fix): a try-observe settle cannot
-            // see a batch whose write has not reported,
-            // and the tail predicate below would filter
-            // a stale cursor and re-append its lines.
-            flusher.settle_waiting(flush_lane).await;
-            // Completion-side persistence (contracts
-            // 149 + 155): the returned list is the
-            // single source; the tail beyond the live
-            // flusher's cursor lands here — whatever a
-            // mid-turn window already wrote is not
-            // duplicated, and any Lagged gap below the
-            // cursor is healed from this same list.
-            if let Some(store) = store {
-                flusher.cursor =
-                    persist_turn_tail(store, session_id, &events, flusher.cursor, model);
-            }
-            // Contract 160: a successful turn feeds the
-            // auto-memory observer (fire-and-forget —
-            // the derivation never blocks the loop).
-            if let Some(recaller) = recaller {
-                recaller.observe(agent, &events).await;
-            }
-            // Contract 192 auto-title: the first completed turn
-            // of a fresh session spawns the title generation.
-            // Fire-and-forget — the loop never waits on the
-            // side request, and maybe_auto_title's own
-            // existence check keeps a racing /rename the
-            // winner. A provider failure is silent by contract.
-            if *title_pending {
-                *title_pending = false;
-                if let (Some(store), Some(sid)) = (store, session_id) {
-                    let tail = shadow_core::agent::conversation_tail_text(agent.messages());
-                    let provider = agent.provider_handle();
-                    let store = store.clone();
-                    let sid = sid.to_owned();
-                    tokio::spawn(async move {
-                        crate::run::maybe_auto_title(provider, store, sid, tail).await;
-                    });
-                }
-            }
-            // Contract 160 revision: consume the recall
-            // prefetch AFTER the turn (zero-wait — an
-            // unsettled selector is dropped). A payload
-            // lands as a tail user reminder message plus
-            // the persisted audit event.
-            if let Some(recaller) = recaller
-                && let Some(prefetch) = prefetch
-                && let Some(injection) = recaller.collect_recall_prefetch(agent, prefetch).await
-            {
-                // Contract 160 (2026-09-03 revision): a failed
-                // injection pushes NO recall event anywhere —
-                // run/rpc already do; persisting and applying
-                // here would write an audit event that does not
-                // match the real context and --resume would
-                // rebuild from it (third-party review MEM-N2).
-                if let Err(e) = agent.inject_memory_recall(&injection.body) {
-                    model.warn_notice(format!("inject failed: {e}"));
-                } else {
-                    // 187-F14: parent-attributed turn id from the
-                    // loop counter, never positional (the tail of
-                    // `events` can be a child-attributed record).
-                    let recall_event = agent.parent_envelope(
-                        events.last().map_or(1, |e| e.seq + 1),
-                        shadow_protocol::EventKind::MemoryRecallInjected {
-                            topics: injection.stems,
-                            content: injection.body,
-                        },
-                    );
-                    if let Some(store) = store {
-                        persist_turn_tail(
-                            store,
-                            session_id,
-                            std::slice::from_ref(&recall_event),
-                            0,
-                            model,
-                        );
-                    }
-                    model.apply(recall_event);
-                    model.flush_text();
-                }
-            }
-            events
-        }
-        Err(e) => {
-            // A failed turn is visible: the loop's error
-            // event is rendered and stderr carries the
-            // diagnostic — never a silent no-op (contract
-            // 052). The terminal events are persisted so
-            // the prompt has a matching terminal event
-            // and a resume stays well-formed (contract
-            // 065).
-            if let Some(store) = store {
-                // The failed turn's retained view is
-                // the single source here; settle —
-                // waiting out an in-flight write —
-                // first so the tail predicate sees
-                // the flush task's true disk state.
-                flusher.settle_waiting(flush_lane).await;
-                flusher.cursor = persist_turn_tail(
-                    store,
-                    session_id,
-                    agent.last_events(),
-                    flusher.cursor,
-                    model,
-                );
-            }
-            let events = agent.last_events().to_vec();
-            model.error_notice(format!("turn failed: {e}"));
-            turn_failed = true;
-            events
-        }
-    };
-    for event in events {
-        // Live-path dedup (contract 149): events the
-        // broadcast arm already applied are skipped;
-        // the tail (final events racing the future's
-        // completion) still lands here.
-        if event.seq <= live_seq {
-            continue;
-        }
-        if let Some(streaming) = streaming_flag_for(&event.kind) {
-            model.activity.streaming = streaming;
-        }
-        model.apply(event);
-    }
-    model.flush_text();
-    refresh_stats(agent, model, branch, diag);
-    // Draw the post-turn state BEFORE breaking: the
-    // completion arm is the last guaranteed frame of
-    // the turn — the idle loop only draws on keys, so
-    // skipping this left the final replay invisible
-    // until the next keystroke. RunDone is an
-    // immediate wake (contract 176).
-    if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow
-        && terminal.draw(|frame| renderer.draw(frame, model)).is_err()
-    {
-        let residue_cursor = flusher.cursor;
-        return TurnSettleOutcome::Exit { residue_cursor };
-    }
-    // A cancelled / failed turn must not poison the next
-    // prompt: reset clears the cancellation so the loop
-    // can keep running (contract 052).
-    agent.reset();
-    if turn_failed {
-        // Contract 223 2026-09-29b revision (review F-2): a
-        // FAILED turn does not drain the queue — the remaining
-        // lines restore into the editor (the interrupt shape,
-        // the shared draft-preserving merge), so a dead provider
-        // cannot burn the FIFO one `turn failed` notice per
-        // line. After an interrupt the queue is already empty:
-        // the restore is a no-op there. Spec 223 defines drain
-        // on turn COMPLETION only; the failure face lands idle
-        // with the text intact.
-        restore_queue_into_editor(&model.queued, prompt);
-        // REQ-SHADOW-041: a FAILED turn still logs the
-        // completions the busy arm drained — the observability
-        // events survive the failure face even though the 223
-        // revision stops the body chain here (the same
-        // no-auto-submit discipline the user FIFO follows; the
-        // undelivered bodies drop with the slot, their facts
-        // ride the events).
-        if let Ok(mut slot) = rewake_unlogged.lock() {
-            let drained = std::mem::take(&mut *slot);
-            log_rewake_events(agent, model, store, session_id, &drained);
-        }
-        return TurnSettleOutcome::Next(None);
-    }
-    // Contract 223: a queued line becomes the next submission —
-    // popped here so the preview count drops with the finished
-    // turn, then handed to the idle submit chain by the tail.
-    // REQ-SHADOW-041: the mid-turn completions log their events
-    // here (the agent is free again — envelope clock + turn
-    // attribution), and their undelivered bodies join BEHIND
-    // any user lines as the next submissions.
-    if let Ok(mut slot) = rewake_unlogged.lock() {
-        let drained = std::mem::take(&mut *slot);
-        log_rewake_events(agent, model, store, session_id, &drained);
-    }
-    if let Ok(mut slot) = rewake_bodies.lock() {
-        for body in std::mem::take(&mut *slot) {
-            if !model.queued.push_harness(body) {
-                model.warn_notice("rewake body dropped: the queued-input queue is full".to_owned());
-            }
-        }
-    }
-    TurnSettleOutcome::Next(model.queued.pop_first())
-}
-
-/// What one turn gathers BEFORE its run future is pinned (opt-cli §2.3, batch
-/// B16): the wake handles, the mid-turn slots, the live-snapshot handles and
-/// the per-turn persistence cursor.
-///
-/// These are exactly the values that MUST be taken before `run_turn` borrows
-/// the agent mutably — a mid-turn reader cannot borrow it again, which is why
-/// every handle here is a clone or an `Arc`. Returning them as one struct makes
-/// that ordering a type, not a comment: `TurnLive::snapshot` runs first, and
-/// only the caller can pin the future afterwards.
-///
-/// The body is `drive_turn`'s original opening MOVED VERBATIM (the submission,
-/// the 224 injection-source installation and the prompt persistence included).
-struct TurnLive {
-    rewake_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
-    rewake_runner: Option<std::sync::Arc<shadow_hooks::HookRunner>>,
-    rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
-    turn_history_entries: Vec<shadow_rollout::HistoryEntry>,
-    prefetch: Option<shadow_core::memory::RecallPrefetch>,
-    ticker: tokio::time::Interval,
-    turn_started: std::time::Instant,
-    turn_rx: tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
-    live_seq: u64,
-    lagged_total: u64,
-    flusher: LiveTurnFlusher,
-    flush_lane: FlushLane,
-    ctx_snapshot: shadow_core::agent::CtxSnapshot,
-    hit_rate_snapshot: shadow_core::agent::HitRateSnapshot,
-    compaction_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    events_mirror: std::sync::Arc<std::sync::RwLock<Vec<shadow_protocol::Event>>>,
-    subagent_runner: Option<std::sync::Arc<dyn shadow_core::toolkit::SubagentRunner>>,
-}
-
 /// The pre-run face of one turn (see [`TurnLive`]).
 ///
 /// `Err` is the failed-submission face: the caller returns that outcome
 /// directly, because a submission that never reached the model has no turn to
 /// settle.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one turn's pre-run face: the submission, the 224 injection-source installation, the live-handle captures and the prompt persistence are ONE ordered act — every handle must be taken before the run future pins `agent`, so splitting them would scatter that ordering and make the borrow rule invisible"
-)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the pre-run face touches exactly the collaborators the submission needs; a narrower signature would force the caller to re-borrow them"
-)]
-async fn snapshot_turn(
-    line: &str,
-    origin: shadow_core::toolkit::QueuedOrigin,
-    agent: &mut AgentLoop,
-    model: &mut Model,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    approval_gate: &DialogApprovalGate,
-    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &shadow_core::toolkit::ParkQuestionGate,
-    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
-    tool_context: &shadow_core::ToolContext,
-    recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
-    memory_arms: &MemoryArms,
-    history: Option<&shadow_rollout::HistoryLog>,
-    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
-) -> Result<TurnLive, TurnDrive> {
-    // REQ-SHADOW-041: the wake source and the runner handle, read PER TURN
-    // — a /reload swaps the runner mid-session and an old handle would go
-    // silent forever. The HANDLE (not the agent) is what the busy select
-    // arm drains through: the turn future owns the exclusive `&mut`
-    // borrow, and every drained operation is `&self`.
-    let rewake_notify = agent.rewake_notify();
-    let rewake_runner = agent.hook_runner_handle();
-    // REQ-SHADOW-041: the mid-turn rewake bodies slot — completions that
-    // land WHILE the turn runs are drained by the busy select arm below and
-    // ride THIS slot into the queued-prompt source, so the model sees them
-    // at the next tool boundary. A body is a harness fact, never a user
-    // prompt: no history record, no prose gate. Leftovers at turn end (the
-    // turn never consulted the source again) return as the next submission.
-    let rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    // The completions the busy arm drained: their `hook_rewake` EVENTS are
-    // minted here at the completion arm, where the agent (envelope clock +
-    // turn attribution) is free again — never inside the select.
-    let rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    // The 196 recall face MID-TURN (2026-10-15 用户报告修复): a per-turn
-    // entries snapshot (the log holds at most 100 lines; `recent` reads the
-    // file, so the snapshot — not a per-keypress re-read — is the idle
-    // loop's own economy). The NAV is shared with the idle loop, so a walk
-    // continues across the turn boundary instead of restarting per turn.
-    // Entries recorded DURING the turn (a queued line lands at the next
-    // tool boundary, the 224 injections likewise) surface next turn; the
-    // session id cannot move inside a turn, so one snapshot per turn is
-    // exact and no refresh guard is needed.
-    let turn_history_entries: Vec<shadow_rollout::HistoryEntry> =
-        history.map_or(Vec::new(), |log| log.recent(session_id.unwrap_or("")));
-    // Contract 224: install the mid-turn injection source for THIS turn.
-    // The closure drains the Model's shared queue (the single source — no
-    // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
-    // runs and quit words stay for the 223 turn-end chain) and hands BOTH
-    // consumption side effects to one spawned task per line — the core
-    // request-assembly path never runs the blocking history I/O inline
-    // (review F-4), and the handles land in the arms ledger so the exit
-    // drain can join them (review F-5). Re-installed every turn so the
-    // baked session id can never go stale across an in-session /resume.
-    tool_context
-        .queued_prompt_source()
-        .set(Some(std::sync::Arc::new({
-            let queue = model.queued.clone();
-            let history = history.cloned();
-            let session = session_id.map(str::to_owned);
-            let recall = recaller.clone();
-            let arms = memory_arms.clone();
-            let bodies = std::sync::Arc::clone(&rewake_bodies);
-            // REQ-SHADOW-041: the consumed lines are real user input — the
-            // chain cap resets here too (the same discipline the idle
-            // submit face applies).
-            let chain = std::sync::Arc::clone(rewake_chain);
-            // Captured on the driver's runtime: the spawned arm below rides
-            // the session runtime even though core invokes the source inline.
-            let spawner = tokio::runtime::Handle::current();
-            move || {
-                // REQ-SHADOW-041: harness reminder bodies FIRST — the
-                // model reads the completion facts before any fresh
-                // steering. Side-effect-free by design (see the slot doc).
-                // Only a USER line resets the chain cap: core consults this
-                // source at EVERY tool boundary, so an unconditional reset
-                // would zero the counter mid-turn and a self-looping hook
-                // could never trip the cap.
-                let mut injected: Vec<String> = bodies
-                    .lock()
-                    .map(|mut slot| std::mem::take(&mut *slot))
-                    .unwrap_or_default();
-                let drained = queue
-                    .drain_while(|entry| matches!(route_submit(&entry.text), SubmitRoute::Prompt));
-                // Only an OPERATOR line resets the chain cap and feeds the
-                // 196/160 consumption side effects. A harness entry draining
-                // through this source is possible only if one was parked
-                // here by a host — it is delivered, never recorded.
-                let user_lines: Vec<String> = drained
-                    .iter()
-                    .filter(|entry| entry.is_user())
-                    .map(|entry| entry.text.clone())
-                    .collect();
-                if !user_lines.is_empty() {
-                    chain.store(0, std::sync::atomic::Ordering::Relaxed);
-                }
-                for line in &user_lines {
-                    // Contract 224 review F-3: an injected line is an accepted
-                    // user prompt — BOTH consumption effects fire at this one
-                    // consumption point (the 196 history record and the 160
-                    // prose gate; the 223 drain chain arms its lines at the
-                    // drive_turn entry — this is the injection family's face
-                    // of the same ritual). A rewake body (already in
-                    // `injected`) skips both — it is not a user prompt.
-                    let line = line.clone();
-                    let history = history.clone();
-                    let session = session.clone();
-                    let recall = recall.clone();
-                    let arms = arms.clone();
-                    arms.arm(spawner.spawn(async move {
-                        crate::history::record(
-                            history.as_ref(),
-                            &line,
-                            session.as_deref(),
-                            chrono::Utc::now(),
-                        );
-                        if let Some(recaller) = recall.as_deref() {
-                            recaller.note_user_prompt(&line).await;
-                        }
-                    }));
-                }
-                injected.extend(drained.into_iter().map(|entry| entry.text));
-                injected
-            }
-        })));
-    // Submit the prompt through the single entry: inject plus the
-    // matching UserPrompt event in one call (contract 076).
-    // Contract 160 revision: the recall prefetch rides the
-    // submission — the selector side-query runs CONCURRENTLY with
-    // the turn and is consumed after it (zero-wait: the turn
-    // never blocks on the selection).
-    // A HARNESS body (blocking rewake notice / delegation completion) is
-    // delivered as a turn but is not an operator prompt (REQ-SHADOW-041:
-    // 来源标注 harness). Neither memory face may fire on it: the 160 recall
-    // side-query would run a selector round against a reminder block, and
-    // the prose gate would arm a derivation off harness prose — a body of
-    // >=3 words armed `prose_seen` on every completion, so memory could
-    // derive from text the operator never wrote. The prefetch slot stays
-    // `None` and the turn simply runs without a recall injection.
-    let prefetch = match origin {
-        shadow_core::toolkit::QueuedOrigin::User => recaller
-            .as_deref()
-            .and_then(|r| r.start_recall_prefetch(agent, line)),
-        shadow_core::toolkit::QueuedOrigin::Harness => None,
-    };
-    // Contract 160 (2026-09-23 revision): the prose gate arms on real user
-    // input — a prompt of >=3 words enables the next due derivation.
-    if origin == shadow_core::toolkit::QueuedOrigin::User
-        && let Some(r) = recaller.as_deref()
-    {
-        r.note_user_prompt(line).await;
-    }
-    // Contract 229: an expansion-product submission enters through
-    // `submit_expanded_prompt` (the flag the interception arms set), so the
-    // turn head fires `user_prompt_expansion` before `user_prompt_submit`.
-    let submit_result = if model.pending_expanded_submission {
-        model.pending_expanded_submission = false;
-        agent.submit_expanded_prompt(line)
-    } else {
-        agent.submit_prompt(line)
-    };
-    let prompt_event = match submit_result {
-        Ok(event) => event,
-        Err(e) => {
-            model.error_notice(format!("{e}"));
-            // Contract 223 2026-09-29b revision (review F-1): the failed
-            // submission does not strand the lines queued behind it — the
-            // next head rides the same drain chain (history record + route),
-            // and an empty queue lands idle. `TurnDrive::Handled` therefore
-            // always implies an empty queue (the drain chain relies on it).
-            return Err(match model.queued.pop_first() {
-                Some(next) => TurnDrive::Queued(next),
-                None => TurnDrive::Handled,
-            });
-        }
-    };
-    // The prompt enters the session JSONL before the turn runs, so
-    // the audit projection carries the user's input (contract 065).
-    if let Some(store) = store {
-        persist_user_prompt(
-            store,
-            session_id,
-            &prompt_event,
-            agent.tool_context().file_history(),
-            model,
-        );
-    }
-    // Drive the turn in a nested scope: the run future borrows the
-    // agent mutably, and a cancel line interrupts it via the cloned
-    // signal (contract 050). A 100ms tick drives the activity
-    // animation and refreshes the live stats (contract 131).
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let turn_started = std::time::Instant::now();
-    // Live event consumption (contract 149): every event the turn
-    // produces is applied to the model the moment it is broadcast,
-    // so deltas render while the turn is still running. The
-    // completion arm below replays only the tail this receiver
-    // never saw (seq cursor), keeping persistence sourced from
-    // `run_turn`'s returned list — rendering and persistence stay
-    // single-sourced on the same event stream. Subscribing before
-    // the future is pinned keeps the immutable borrow clear of the
-    // mutable borrow `run` holds on the agent.
-    let turn_rx = agent.subscribe();
-    let live_seq: u64 = 0;
-    // The cumulative dropped-event count behind the coalesced lag notice
-    // (2026-10-20): a long delegation's reasoning stream overflows the
-    // 256-slot bus repeatedly, and one notice per `Lagged` filled the
-    // timeline and evicted the `task` cards.
-    let lagged_total: u64 = 0;
-    // A fresh turn must not inherit queued decisions from a
-    // cancelled/dead predecessor (contract 153).
-    approval_gate.reset(notify_rx);
-    // The question twin (contract 189): drain stale dialog-open signals and
-    // decline any leftover park.
-    while question_rx.try_recv().is_ok() {}
-    let _resolved = question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
-    // Mid-turn streaming persistence (contract 155): per-turn
-    // cursor, so no state leaks across turns. The flush lane
-    // carries each throttled batch to a blocking task, so the
-    // fsync never stalls this loop (155 review fix).
-    let flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
-    let flush_lane = FlushLane::new();
-    // Live ctx-usage handle (contract 176): cloned BEFORE the
-    // turn future pins the `&mut agent` borrow — the clone
-    // observes every publication the loop makes mid-turn, which
-    // is how the footer's ctx% refreshes while the turn runs.
-    let ctx_snapshot = agent.ctx_snapshot();
-    // Live hit-rate handle (2026-09-10 revision): same handle shape, the
-    // ticker reads the tenths-of-a-percent rate mid-turn instead of
-    // waiting for the completion arm's full refresh_stats.
-    let hit_rate_snapshot = agent.hit_rate_snapshot();
-    // Live compaction flag (contract 027 revision 2026-09-29b): same handle
-    // family again — the ticker lights the `compacting` word while an AUTO
-    // threshold round's summary request is in flight mid-turn.
-    let compaction_flag = agent.compaction_active_handle();
-    // The producer-side event mirror (contract 213 revision): taken BEFORE
-    // the turn future borrows the agent — after a broadcast lag it is the
-    // only complete view of the running turn, and the flusher re-baselines
-    // from it instead of freezing mid-turn persistence.
-    let events_mirror = agent.events_mirror();
-    // The mirror is the mid-turn persistence source and still holds the
-    // PREVIOUS turn until `run_turn` clears it on its first poll; clear it
-    // here so no flush window can ever read a stale turn's seqs 1..N
-    // against this turn's fresh cursor.
-    shadow_protocol::lock::write(&events_mirror).clear();
-    // The delegation stop face (2026-10-20): the runner handle is taken
-    // BEFORE the turn future pins `agent`'s `&mut`, so the live view's `x`
-    // key can stop a child while the turn runs. A `Deref`-through context
-    // read is impossible mid-turn for the same borrow reason the other
-    // handles above are captured here.
-    let subagent_runner = agent.tool_context().subagent().cloned();
-    Ok(TurnLive {
-        rewake_notify,
-        rewake_runner,
-        rewake_bodies,
-        rewake_unlogged,
-        turn_history_entries,
-        prefetch,
-        ticker,
-        turn_started,
-        turn_rx,
-        live_seq,
-        lagged_total,
-        flusher,
-        flush_lane,
-        ctx_snapshot,
-        hit_rate_snapshot,
-        compaction_flag,
-        events_mirror,
-        subagent_runner,
-    })
-}
-
-#[allow(
-    clippy::too_many_lines,
-    reason = "one turn: submission, live broadcast consumption, mid-turn persistence and the six wake arms of the select share one state machine; splitting the arms would strand the contract commentary from its state"
-)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
-)]
 /// Drives one turn from the submitted prompt line to its terminal event.
 ///
 /// Extracted verbatim from `event_loop`'s submit arm: `continue` faces of
 /// the idle loop became [`TurnDrive::Handled`], session exit faces became
 /// [`TurnDrive::Exit`], and the two loop-local `continue`s (the live-seq
 /// dedup and the mid-turn dialog key) are unchanged.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "the shutdown receiver and the cancel flag are cheap handles consumed by the select arms' ownership"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "documented above; the turn touches every loop collaborator by design"
-)]
-async fn drive_turn(
-    line: &str,
-    origin: shadow_core::toolkit::QueuedOrigin,
-    agent: &mut AgentLoop,
-    model: &mut Model,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    renderer: &Renderer,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    branch: &str,
-    approval_gate: &DialogApprovalGate,
-    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &shadow_core::toolkit::ParkQuestionGate,
-    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
-    tool_context: &shadow_core::ToolContext,
-    recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
-    memory_arms: &MemoryArms,
-    history: Option<&shadow_rollout::HistoryLog>,
-    rx: &mut tokio::sync::mpsc::Receiver<Event>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    cancel: &std::sync::atomic::AtomicBool,
-    router: &mut RouterState,
-    prompt: &mut crate::editing::LineEdit,
-    history_nav: &mut crate::history::HistoryNav,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
-    title_pending: &mut bool,
-    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
-    // REQ-SHADOW-047: the diagnostics face — the ticker's resource readout
-    // source and the mid-turn alert drain channel.
-    diag: Option<&shadow_diag::DiagShare>,
-    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
-) -> TurnDrive {
-    match snapshot_turn(
-        line,
-        origin,
-        agent,
-        model,
-        store,
-        session_id,
-        approval_gate,
-        notify_rx,
-        question_gate,
-        question_rx,
-        tool_context,
-        recaller.clone(),
-        memory_arms,
-        history,
-        rewake_chain,
-    )
-    .await
-    {
-        Ok(gathered) => {
-            drive_loop(
-                gathered,
-                agent,
-                model,
-                terminal,
-                renderer,
-                store,
-                session_id,
-                branch,
-                approval_gate,
-                notify_rx,
-                question_gate,
-                question_rx,
-                tool_context,
-                recaller.as_ref(),
-                rx,
-                shutdown_rx,
-                cancel,
-                router,
-                prompt,
-                history_nav,
-                debug_tx,
-                title_pending,
-                rewake_chain,
-                diag,
-                diag_alert_rx,
-            )
-            .await
-        }
-        Err(outcome) => outcome,
-    }
-}
-
 /// The drive phase of one turn (opt-cli §2.3, batch B16): the select loop
 /// that consumes the run future, the live bus, the dialogs, the ticker and the
 /// keyboard until the turn reaches a terminal face.
@@ -5310,986 +2597,6 @@ async fn drive_turn(
 /// shared exit funnel they ride are unchanged — the structural guards count
 /// them across `drive_turn`'s whole production tail, which is why this function
 /// sits directly below its caller.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one turn's select: the nine wake arms share one state machine, and the contract commentary that explains each arm belongs beside it"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
-)]
-async fn drive_loop(
-    gathered: TurnLive,
-    agent: &mut AgentLoop,
-    model: &mut Model,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    renderer: &Renderer,
-    store: Option<&shadow_rollout::SessionStore>,
-    session_id: Option<&str>,
-    branch: &str,
-    approval_gate: &DialogApprovalGate,
-    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    question_gate: &shadow_core::toolkit::ParkQuestionGate,
-    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
-    tool_context: &shadow_core::ToolContext,
-    recaller: Option<&std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
-    rx: &mut tokio::sync::mpsc::Receiver<Event>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    cancel: &std::sync::atomic::AtomicBool,
-    router: &mut RouterState,
-    prompt: &mut crate::editing::LineEdit,
-    history_nav: &mut crate::history::HistoryNav,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
-    title_pending: &mut bool,
-    rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
-    diag: Option<&shadow_diag::DiagShare>,
-    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
-) -> TurnDrive {
-    let TurnLive {
-        rewake_notify,
-        rewake_runner,
-        rewake_bodies,
-        rewake_unlogged,
-        turn_history_entries,
-        prefetch,
-        mut ticker,
-        turn_started,
-        mut turn_rx,
-        mut live_seq,
-        mut lagged_total,
-        mut flusher,
-        mut flush_lane,
-        ctx_snapshot,
-        hit_rate_snapshot,
-        compaction_flag,
-        events_mirror,
-        subagent_runner,
-    } = gathered;
-    #[allow(
-        unused_mut,
-        reason = "the shutdown watch is polled by `changed()`, which takes `&mut self` through the select"
-    )]
-    let mut shutdown_rx = shutdown_rx;
-    let mut run = Box::pin(agent.run_turn());
-    model.activity = Activity {
-        running: true,
-        // Fresh turn: no text is flowing yet (contract 131 revision — the
-        // glyph starts in the visible blink state, not a stale streaming
-        // solid inherited from the previous turn).
-        streaming: false,
-        ..model.activity
-    };
-    // Render discipline (contract 176): the loop head no longer
-    // draws unconditionally. Each wake marks the frame dirty or
-    // paints by policy; the tick quantifies streaming bursts to
-    // its 100ms cadence (the B6 fix — the probe baseline showed
-    // ~900 paints/s per-event vs the ≤10/s cap here).
-    let mut frame_dirty = false;
-    // REQ-SHADOW-047: the alert arm's open gate (the 97afaf5 F2 lesson: a
-    // closed receiver is instantly ready and would win every select).
-    let mut diag_alerts_open = true;
-    // The loop is value-bearing (contract 223): the completion arm breaks
-    // with the queue's head line, and the tail turns it into
-    // `TurnDrive::Queued` so the idle submit chain (history + route_submit)
-    // stays the single drain point.
-    let drained_next = loop {
-        tokio::select! {
-            // Biased with the run future first (155 review fix):
-            // when the turn completes in the same wake window as
-            // the shutdown watch flipping (or any other arm going
-            // ready), the completion arm wins deterministically —
-            // a random pick could drop a completed turn's
-            // Ok(events) list on the shutdown arm's floor. While
-            // the run future is pending the poll falls through to
-            // the other arms as usual, so bias adds no starvation.
-            biased;
-            result = &mut run => {
-                // The future has completed: dropping it releases
-                // the mutable borrow so the agent can be reset.
-                drop(run);
-                let settled = turn_settle(SettleCtx {
-                    result,
-                    prefetch,
-                    recaller: recaller.map(std::convert::AsRef::as_ref),
-                    agent,
-                    model,
-                    terminal,
-                    renderer,
-                    store,
-                    session_id,
-                    branch,
-                    approval_gate,
-                    notify_rx,
-                    question_gate,
-                    live_seq,
-                    flusher: &mut flusher,
-                    flush_lane: &mut flush_lane,
-                    rewake_unlogged: &rewake_unlogged,
-                    rewake_bodies: &rewake_bodies,
-                    prompt,
-                    title_pending,
-                    diag,
-                })
-                .await;
-                let next = match settled {
-                    TurnSettleOutcome::Next(next) => next,
-                    TurnSettleOutcome::Exit { residue_cursor } => {
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            residue_cursor,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                };
-                break next;
-            }
-            // Turn-loop hangup arm (shadow-145): drain and exit.
-            _ = shutdown_rx.changed() => {
-                // Terminal hangup mid-turn (contract 145): drop
-                // the run borrow, then land whatever the turn
-                // already STREAMED — the hangup must not eat the
-                // streamed blocks (contract 155). The flush
-                // source is the flusher's own residue (pending +
-                // skipped), NEVER `agent.last_events()`: that
-                // field is only assigned at a completed turn's
-                // error tail, and a dropped future never reaches
-                // it (155 review fix — a stale prior-failure list
-                // here duplicated already-landed lines).
-                drop(run);
-                // REQ-SHADOW-041 residual closure: the hangup is one face of the
-                // shared exit funnel — settle the flush lane, land the residue,
-                // log the notices (slot + a final runner take) and persist the
-                // pending failure batch (contract 184 F4), like every other
-                // terminal exit.
-                turn_exit_harvest(
-                    agent,
-                    model,
-                    store,
-                    session_id,
-                    &mut flusher,
-                    &mut flush_lane,
-                    &rewake_unlogged,
-                    rewake_runner.as_ref(),
-                    0,
-                )
-                .await;
-                return TurnDrive::Exit;
-            }
-            // Park-driven dialog (contract 169 revision, queue revision
-            // 2026-10-23): the signal carries no payload — it means "the ask
-            // queue changed". The gate's FRONT is the single source, so the
-            // rendered ask and the resolvable ask cannot diverge even with
-            // several queued. Biased BEFORE the ticker/event arms so a parked
-            // ask's dialog paints ahead of any delta backlog.
-            signal = notify_rx.recv() => {
-                if signal.is_none() {
-                    // The gate's sender is gone (session teardown): nothing
-                    // can park anymore. Keep the loop alive; the shutdown /
-                    // completion arms remain the exits.
-                }
-                sync_approval_dialog(approval_gate, model);
-                // Approval notify is an immediate wake (contract
-                // 176): the dialog opening paints the same frame
-                // (169's same-frame visibility, now explicit).
-                if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                }
-            }
-            // Park-driven question dialog (contract 189): the dialog opens
-            // from the gate's signal, never from the audit event stream —
-            // and it paints the same frame it opens in.
-            signal = question_rx.recv() => {
-                if let Some(QuestionSignal::Opened { payload }) = signal {
-                    model.question = Some(shadow_tui::render::QuestionView::new(payload));
-                    model.activity.streaming = false;
-                }
-                if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                }
-            }
-            // REQ-SHADOW-041: a background asyncrewake completion while the
-            // turn runs. Drained through the RUNNER HANDLE (the turn future
-            // owns the exclusive agent borrow): the blocking completions'
-            // reminder bodies ride the mid-turn slot — the queued-prompt
-            // source delivers them at the NEXT tool boundary of THIS turn
-            // (the CC busy attachment semantics) — and every notice lands
-            // in the unlogged slot for the completion arm to mint, persist
-            // and render with the agent's own envelope. The chain cap
-            // counts here too: past it the completion degrades to the
-            // event plus a named diagnostic, no body.
-            () = async {
-                match rewake_notify.as_ref() {
-                    Some(notify) => notify.notified().await,
-                    None => std::future::pending().await,
-                }
-            }, if rewake_notify.is_some() => {
-                let drained = rewake_runner
-                    .as_ref()
-                    .map(|runner| runner.take_rewake_notices())
-                    .unwrap_or_default();
-                let mut warn = |line: String| model.warn_notice(line);
-                for body in rewake_bodies_from(&drained, rewake_chain, &mut warn) {
-                    if let Ok(mut slot) = rewake_bodies.lock() {
-                        slot.push(body);
-                    }
-                }
-                if let Ok(mut slot) = rewake_unlogged.lock() {
-                    slot.extend(drained);
-                }
-            }
-            _ = ticker.tick() => {
-                // Contract 176: the tick quantifies presentation.
-                // It pulls the ctx snapshot first (the footer's
-                // ctx% refreshes mid-turn instead of waiting for
-                // the completion arm), then paints ONLY when
-                // something visible changed: an event-dirtied
-                // frame, a stats change, or the blink phase flip
-                // (every ACTIVITY_BLINK_TICKS = 500ms, contract 131
-                // revision). A silent tool run therefore paints 2
-                // frames per second instead of every 100ms tick,
-                // while the elapsed clock still advances at the
-                // same 0.5s granularity — never frozen (the
-                // 2026-09-01 field fix froze the `run Ns` clock for
-                // a whole tool run and the operator read it as a
-                // hang; 2fps keeps it visibly moving).
-                //
-                // The elapsed-seconds advance stays UNCONDITIONAL
-                // (same field fix): a parked dialog (no events, no
-                // keys) freezes both advance and paint — modal,
-                // accepted.
-                let stats_before = model.stats.clone();
-                let (used, window) = ctx_snapshot.get();
-                model.stats.ctx_used = used;
-                model.stats.ctx_window = window;
-                // The background-delegation band's mid-turn data source
-                // (2026-10-22): a detached child's records never reach the
-                // model, so the row set is POLLED here — the same reconcile
-                // `refresh_stats` runs for the idle loop. This arm is the
-                // one mid-turn sync point that may touch the runner: the
-                // run future holds `&mut agent`, but the runner handle was
-                // cloned before it was pinned. A change flips the frame
-                // dirty so the same tick's paint decision below catches it.
-                let running = subagent_runner
-                    .as_ref()
-                    .map(|runner| runner.running_delegations())
-                    .unwrap_or_default();
-                if model.sync_running_delegations(&running) {
-                    frame_dirty = true;
-                }
-                // The hit rate refreshes mid-turn too (2026-09-10 revision
-                // of contract 176): the snapshot handle publishes after
-                // every usage chunk, so the footer follows within one tick
-                // instead of freezing until the completion arm.
-                model.stats.cache_hit = hit_rate_snapshot.get();
-                // REQ-SHADOW-047-TUI: the resource readout refreshes
-                // mid-turn too — same snapshot-injection discipline as the
-                // hit rate above (never an event).
-                if let Some(diag) = diag
-                    && let Some(sample) = diag.snapshot()
-                {
-                    model.stats.rss_bytes = Some(sample.rss_bytes);
-                    model.stats.cpu_milli_pct = Some(sample.cpu_milli_pct);
-                }
-                // The auto-compaction round lights the dedicated spinner word
-                // (contract 027 revision 2026-09-29b): read from the same
-                // live-handle family — the run future pins `&mut agent`, so
-                // the ticker reads the atomic.
-                let compacting_before = model.activity.compacting;
-                model.activity.compacting = compaction_flag
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let compacting_flip = model.activity.compacting != compacting_before;
-                let dialog_parked = model.approval.is_some();
-                if !dialog_parked {
-                    model.activity = model
-                        .activity
-                        .advance(turn_started.elapsed().as_secs());
-                }
-                // The blink phase flip is the animation's own repaint
-                // clock: tick just advanced, so the flip lands exactly on
-                // multiples of ACTIVITY_BLINK_TICKS.
-                let blink_flip = model
-                    .activity
-                    .tick
-                    .is_multiple_of(shadow_tui::render::ACTIVITY_BLINK_TICKS);
-                if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
-                    && !dialog_parked
-                    && (frame_dirty || model.stats != stats_before || blink_flip || compacting_flip)
-                {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                }
-                // Throttled mid-turn flush (contract 155): the
-                // session file grows in whole-block lines while
-                // the turn streams. The fsync runs on the
-                // dedicated blocking task — never on this loop
-                // (155 review fix: a slow disk no longer stalls
-                // rendering, keys or live consumption).
-                flusher.settle(&mut flush_lane);
-                // Single-flight discipline (2026-09-21 revision): a batch
-                // whose outcome has not been reported yet is never
-                // displaced — its write may land after a detach, and the
-                // re-queued copy would append the landed lines twice. A
-                // busy lane simply skips this window; the events land on a
-                // later window or the completion tail (which WAITS the
-                // port out before it filters — settle_waiting — so the
-                // batch can never land twice).
-                if let (Some(store), Some(sid)) = (store, session_id)
-                    && flusher.due(std::time::Instant::now())
-                    && !flush_lane.busy()
-                {
-                    // The producer mirror is the source (2026-10-21): the
-                    // read lock is held only for the tail copy.
-                    let batch =
-                        flusher.take_batch(&shadow_protocol::lock::read(&events_mirror));
-                    if !batch.is_empty() {
-                        let task_store = store.to_owned();
-                        let sid = sid.to_owned();
-                        let tx = flush_lane.send(batch.clone());
-                        tokio::spawn(async move {
-                            let result =
-                                tokio::task::spawn_blocking(move || {
-                                    task_store.append_batch(&sid, &batch)
-                                })
-                                .await;
-                            let ok = result.is_ok_and(|r| r.is_ok());
-                            let _ = tx.send(ok);
-                        });
-                    }
-                }
-            }
-            // The live bus arm (contract 149): apply each event as
-            // it is produced. A `Lagged` receiver is NOT silent
-            // (contract 175): the dropped events would poison the
-            // `live_seq` cursor — the completion replay skips
-            // `seq <= live_seq`, so a stale cursor after a lag
-            // would permanently hide the dropped frames — the
-            // exact shape of the field report "TUI 只显示到一半，
-            // 日志里回答是完整的". The lag surfaces as a warn
-            // notice, and the cursor re-anchors on the NEXT
-            // received event (the replay then covers everything
-            // from that anchor to the end, with no overlap: the
-            // dropped events are below the anchor, the applied
-            // ones at/above it). Closed means the loop is gone:
-            // the turn future settling handles termination.
-            // REQ-SHADOW-047-CLI: a diagnostics alert mid-turn — see
-            // `surface_diag_alert`.
-            alert = diag_alert_rx.recv(), if diag_alerts_open => {
-                match alert {
-                    Some(alert) => {
-                        surface_diag_alert(model, debug_tx, &alert);
-                        frame_dirty = true;
-                    }
-                    None => diag_alerts_open = false,
-                }
-            }
-            received = turn_rx.recv() => {
-                // Contract 176 batch drain: the FIRST event arrives
-                // via `recv`, then `try_recv` drains up to
-                // DRAIN_BOUND more so one wake applies a whole
-                // backlog and yields back to the select (input can
-                // never starve behind a long burst). Per-event
-                // semantics are unchanged: the streaming flag, the
-                // 155 flusher push (still per event) and the model
-                // apply all run per event. The WAKE paints nothing:
-                // it only marks the frame dirty — the next tick
-                // quantifies the render (contract 175 lag handling
-                // is untouched below).
-                let mut drained = 0usize;
-                match received {
-                    Ok(first) => {
-                        // Live-only rows never touch the cursor or the
-                        // flusher (review fix): a DebugTrace's seq rides
-                        // the process-wide debug counter, not the turn's
-                        // positional one — booking it as `live_seq` rolls
-                        // the replay dedup cursor BACKWARD (re-applying
-                        // already-applied events), and pushing it into
-                        // the flusher collides the two seq spaces in the
-                        // residue sort/dedup. Live-only rows render and
-                        // vanish; the store boundary never sees them.
-                        let live_only = is_live_only(&first);
-                        if !live_only {
-                            live_seq = first.seq;
-                            if let Some(streaming) = streaming_flag_for(&first.kind) {
-                                model.activity.streaming = streaming;
-                            }
-                        }
-                        bridge_cache_usage(debug_tx, &first.kind);
-                        model.apply(first);
-                        drained += 1;
-                        loop {
-                            if drained >= DRAIN_BOUND {
-                                break;
-                            }
-                            match turn_rx.try_recv() {
-                                Ok(event) => {
-                                    // Same live-only gate as the first
-                                    // event: live-only rows never move
-                                    // `live_seq`.
-                                    let live_only = is_live_only(&event);
-                                    if !live_only {
-                                        live_seq = event.seq;
-                                        if let Some(streaming) =
-                                            streaming_flag_for(&event.kind)
-                                        {
-                                            model.activity.streaming = streaming;
-                                        }
-                                    }
-                                    bridge_cache_usage(debug_tx, &event.kind);
-                                    model.apply(event);
-                                    drained += 1;
-                                }
-                                Err(
-                                    tokio::sync::broadcast::error::TryRecvError::Empty
-                                        | tokio::sync::broadcast::error::TryRecvError::Closed,
-                                ) => break,
-                                Err(
-                                    tokio::sync::broadcast::error::TryRecvError::Lagged(n),
-                                ) => {
-                                    // Contract 175 semantics stay the
-                                    // single lag owner: surface the drop.
-                                    // Persistence is unaffected — the
-                                    // flusher reads the producer mirror,
-                                    // never the bus (2026-10-21).
-                                    lagged_total = lagged_total.saturating_add(n);
-                                    model.note_live_view_lag(lagged_total);
-                                    break;
-                                }
-                            }
-                        }
-                        // MarkDirty, never paint (contract 176):
-                        // the applied batch waits for the tick.
-                        if render_policy(WakeKind::TurnEvent)
-                            == DrawDecision::MarkDirty
-                        {
-                            frame_dirty = true;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Presentation-only (2026-10-21): the flusher reads
-                        // the producer mirror, so a lag cannot touch
-                        // persistence.
-                        lagged_total = lagged_total.saturating_add(n);
-                        model.note_live_view_lag(lagged_total);
-                        frame_dirty = true;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        // The bus sender lives in the agent loop,
-                        // which outlives the turn future; Closed
-                        // mid-turn cannot deliver more events.
-                    }
-                }
-            }
-            event = rx.recv() => {
-                let Some(event) = event else {
-                    // Input stream dead mid-turn (contract 145):
-                    // land whatever the turn already streamed
-                    // before leaving (contract 155). Same source
-                    // rule as the hangup arm: the flusher's own
-                    // residue, never the completed-turn view.
-                    drop(run);
-                    turn_exit_harvest(
-                        agent,
-                        model,
-                        store,
-                        session_id,
-                        &mut flusher,
-                        &mut flush_lane,
-                        &rewake_unlogged,
-                        rewake_runner.as_ref(),
-                        0,
-                    )
-                    .await;
-                    return TurnDrive::Exit;
-                };
-                // Dialog keys first (contract 153 / 169 revision):
-                // the view owns the keyboard exclusively while
-                // open — the router below is NOT reached (unlisted
-                // keys are swallowed here: scroll/help/tool-toggle
-                // must not act behind the view, and a modified
-                // ctrl+c must not become a turn interrupt); a
-                // decision closes the dialog in the same step — no
-                // Granted-event wait.
-                if model.approval.is_some() {
-                    if let Some(view_key) = approval_view_key(&event, true) {
-                        match view_key {
-                            ApprovalKey::Navigate(down) => {
-                                // Same render-source rule as the
-                                // idle arm: move the model's row.
-                                model.approval_selected =
-                                    approval_step(model.approval_selected, down);
-                            }
-                            ApprovalKey::Confirm => {
-                                apply_approval_key(
-                                    approval_gate,
-                                    tool_context,
-                                    model,
-                                    approval_confirmed(model.approval_selected),
-                                );
-                            }
-                            ApprovalKey::CancelRequest => {
-                                let _resolved = approval_gate
-                                    .resolve(shadow_core::toolkit::Approval::Deny);
-                                // Same promotion rule as the idle arm.
-                                sync_approval_dialog(approval_gate, model);
-                            }
-                            other => {
-                                apply_approval_key(
-                                    approval_gate,
-                                    tool_context,
-                                    model,
-                                    other,
-                                );
-                            }
-                        }
-                    }
-                    // Dialog keys are an immediate wake (contract
-                    // 176): navigation highlight and the decision's
-                    // dialog close paint this frame.
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                    continue;
-                }
-                // The question dialog owns the keyboard exclusively while
-                // open (contract 189): same discipline as the approval view
-                // above — unlisted keys never reach the router.
-                if route_question_key(question_gate, model, &event) {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                    continue;
-                }
-                // The subagent live view owns the keyboard exclusively while
-                // open (contract 213) — MID-TURN this is not cosmetic: the
-                // router maps a running Esc to Interrupt, so without this
-                // dispatch closing the view with Esc would CANCEL the whole
-                // turn and every running delegation with it (the 213 review
-                // repro: two spawned children died as `cancelled`, 0 tokens).
-                // While the view is open, Esc/Ctrl-C/Ctrl-R close it and
-                // every other key is swallowed; `x` stops the selected
-                // delegation (2026-10-20) — the one action inside the view
-                // that must reach the runner while the turn future owns the
-                // loop's `&mut`. The runner handle is read from the context
-                // (shared, `&self`) before the dispatch.
-                if model.subagent_view.is_some() {
-                    dispatch_subagent_view_key_with(model, &event, subagent_runner.as_ref());
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                    continue;
-                }
-                // The task panel closes with Esc MID-TURN too (contract 174
-                // revision, the single-source dispatch): the router maps a
-                // running Esc to Interrupt, so without this arm closing the
-                // panel would cancel the running turn with it.
-                if dispatch_task_panel_key(model, &event, false) {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                    continue;
-                }
-                let action = key_router(&event, router, true, prompt.text(), prompt.cursor());
-                match action {
-                    UiAction::Interrupt => {
-                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                        // A cancelled turn unwinds its parked ask
-                        // as Deny (contract 153) instead of
-                        // hanging on an unresolved dialog. No
-                        // pre-decision injection: an ask that has
-                        // not parked yet is settled by the
-                        // cancel-flag poll (≤50ms, contract 169
-                        // revision).
-                        approval_gate.cancel_all_deny();
-                        // Every ask was just denied, so this necessarily
-                        // clears the pane — but the resync is the single
-                        // writer, which keeps the invariant true by
-                        // construction rather than by assumption.
-                        sync_approval_dialog(approval_gate, model);
-                        // The cancelled turn's parked question declines
-                        // (contract 189): the turn unwinds with the refusal
-                        // backfilled, never hangs on the dialog.
-                        let _resolved = question_gate
-                            .resolve(shadow_protocol::QuestionOutcome::Declined);
-                        sync_question_dialog(question_gate, model);
-                        // Contract 223: the interrupt restores every queued
-                        // line into the editor (the CC cancel shape). The
-                        // 2026-09-29b revision (review F-5) keeps an
-                        // unsubmitted mid-turn draft too — the merge puts
-                        // the queue AHEAD of the draft (FIFO age order), so
-                        // text typed mid-turn is never lost to a cancelled
-                        // run. The render-copy sync below paints it this
-                        // frame.
-                        restore_queue_into_editor(&model.queued, prompt);
-                    }
-                    UiAction::Exit => {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                    UiAction::Scroll(delta) => model.scroll_by(delta),
-                    UiAction::ToggleLatestTool => {
-                        if let Some(call_id) = model.toggle_latest_tool() {
-                            hydrate_task_card_streams(model, store, session_id, &call_id);
-                        }
-                    }
-                    // The task panel opens MID-TURN too (contract 174
-                    // revision): the router emits the action in every loop
-                    // state, so the busy match must arm it like idle/bang —
-                    // a missing arm swallowed the key with zero feedback.
-                    UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
-                    UiAction::OpenSubagentView => {
-                        // Mid-turn is exactly when the view matters
-                        // (contract 213): watch the delegation run. Only
-                        // reachable with the view closed — the modal
-                        // dispatch above owns Ctrl-R while it is open.
-                        if !model.open_subagent_view() {
-                            model.info_notice(
-                                "no delegation to show (Ctrl-R lists running subagents)"
-                                    .to_owned(),
-                            );
-                        }
-                        hydrate_subagent_view_logs(model, store, session_id);
-                    }
-                    UiAction::HelpToggle => model.help = !model.help,
-                    // Contract 223 revision of the old NOT-an-editing-surface
-                    // shape: the editor is a live surface MID-TURN (the CC
-                    // editor is always active) — every edit action buffers
-                    // into the prompt instead of dropping. 2026-10-15 用户
-                    // 报告修复: Up/Down run the SAME semantics as idle
-                    // (contract 195/196) — vertical caret dispatch on a
-                    // multi-line buffer, prompt-history recall at the
-                    // first/last line. The former scroll mapping fought the
-                    // shipped help text (`↑/↓ 历史/光标`) and the 196 face;
-                    // timeline scrolling keeps its dedicated keys
-                    // (PageUp/PageDown, the wheel — the 195 contract).
-                    UiAction::CaretUp => {
-                        prompt.caret_up();
-                    }
-                    UiAction::CaretDown => {
-                        prompt.caret_down();
-                    }
-                    UiAction::HistoryPrevious | UiAction::HistoryNext => {
-                        // The same walk the idle arm runs (contract 196):
-                        // recall replaces the whole buffer with the caret
-                        // at the tail. No log means an empty snapshot, and
-                        // an empty walk is a no-op.
-                        if let Some(text) = history_nav.walk(
-                            &turn_history_entries,
-                            matches!(action, UiAction::HistoryPrevious),
-                            prompt.text(),
-                        ) {
-                            prompt.replace_text(&text);
-                        }
-                    }
-                    UiAction::CaretLeft => prompt.left(),
-                    UiAction::CaretRight => prompt.right(),
-                    UiAction::CaretHome => prompt.line_home(),
-                    UiAction::CaretEnd => prompt.line_end(),
-                    UiAction::KillToLineStart => prompt.kill_to_line_start(),
-                    UiAction::DeleteForward => prompt.delete_forward(),
-                    UiAction::Newline { eat_backslash } => prompt.newline(eat_backslash),
-                    UiAction::Char(c) => prompt.insert(&c.to_string()),
-                    UiAction::Insert(text) => prompt.insert(&text),
-                    UiAction::Backspace => prompt.backspace(),
-                    UiAction::Submit(line) => {
-                        // Contract 223 enqueue: an idle-only command refuses
-                        // at enqueue time (the 192 refusal notice — the line
-                        // stays for the idle submit), a blank Enter queues
-                        // nothing, and any other line joins the FIFO. Never
-                        // an interrupt, never a silent swallow.
-                        // Contract 223 2026-09-29b revision (review F-4):
-                        // the line TRIMS before queueing — the idle path
-                        // submits `text.trim()`, so the queued form must be
-                        // byte-identical or history.jsonl and the session
-                        // JSONL diverge on whitespace depending on whether
-                        // the line was queued.
-                        let line = line.trim().to_owned();
-                        if let Some(refusal) = busy_refusal_for(&line) {
-                            model.info_notice(refusal);
-                        } else if line.is_empty() {
-                            // A blank Enter queues nothing mid-turn (the
-                            // trimmed line is the emptiness test, matching
-                            // the idle arm's empty `continue`).
-                        } else if model.queued.push(line) {
-                            prompt.clear();
-                        } else {
-                            model.warn_notice("prompt queue is full");
-                        }
-                    }
-                    // CycleMode is router-guarded to idle presses (contract
-                    // 182) and None carries the router's armed-then-disarmed
-                    // Ctrl-C states — both stay no-ops here.
-                    UiAction::CycleMode | UiAction::None => {}
-                }
-                // Input is an immediate wake (contract 176): the
-                // echo (scroll, help, interrupt feedback) paints
-                // this frame, never waiting for a tick. The prompt
-                // text and caret sync here too — mid-turn typing
-                // must stay visible (the 141 review-fix buffer).
-                model.prompt.clear();
-                model.prompt.push_str(prompt.text());
-                model.prompt_caret = prompt.cursor();
-                // The 清空复位 rule mid-turn too (contract 196 fix round): a
-                // buffer the operator emptied by hand — or the busy Submit's
-                // own clear after enqueue — returns the shared walk to the
-                // draft position, exactly like the idle loop's
-                // per-iteration sync. No-op at the draft position.
-                history_nav.sync_input(prompt.text());
-                if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                    frame_dirty = false;
-                    if terminal
-                        .draw(|frame| renderer.draw(frame, model))
-                        .is_err()
-                    {
-                        drop(run);
-                        turn_exit_harvest(
-                            agent,
-                            model,
-                            store,
-                            session_id,
-                            &mut flusher,
-                            &mut flush_lane,
-                            &rewake_unlogged,
-                            rewake_runner.as_ref(),
-                            0,
-                        )
-                        .await;
-                        return TurnDrive::Exit;
-                    }
-                }
-            }
-        }
-    };
-    // Contract 223: the drained head line re-enters the idle submit chain
-    // as `TurnDrive::Queued`; an empty queue resolves to the plain Handled.
-    if let Some(next) = drained_next {
-        return TurnDrive::Queued(next);
-    }
-    TurnDrive::Handled
-}
-
-/// The interactive loop's UI actions (contract 131): the single output of
-/// [`key_router`] — the loop only executes the returned action, so key
-/// routing stays a pure, directly testable function.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UiAction {
-    /// Scroll the timeline by `delta` rows (positive = down).
-    Scroll(i16),
-    /// Exit the interactive session (double Ctrl-C or a quit command).
-    Exit,
-    /// Interrupt the in-flight turn.
-    Interrupt,
-    /// Toggle the `?` help overlay.
-    HelpToggle,
-    /// Toggle the session task panel (contract 174 revision, 2026-09-24).
-    ToggleTaskPanel,
-    /// Submit the composed prompt line.
-    Submit(String),
-    /// Append a character to the prompt.
-    Char(char),
-    /// Append pasted text (bracketed paste: an IME commit or a clipboard
-    /// paste arrives as one whole string and must not be dropped).
-    Insert(String),
-    /// Remove the last prompt character.
-    Backspace,
-    /// Move the edit caret one char left (contract 152).
-    CaretLeft,
-    /// Move the edit caret one char right (contract 152).
-    CaretRight,
-    /// Move the edit caret to its hard line's start (contract 195 on the
-    /// 152 key: single-line buffers keep the buffer-start semantics).
-    CaretHome,
-    /// Move the edit caret to its hard line's end (contract 195 on the
-    /// 152 key: single-line buffers keep the buffer-end semantics).
-    CaretEnd,
-    /// Delete the char after the edit caret (contract 152).
-    DeleteForward,
-    /// Insert a newline at the caret (contract 195): `Ctrl+Enter` /
-    /// `Alt+Enter` insert verbatim; the plain-Enter backslash fallback
-    /// (`eat_backslash`) removes the `\` before the caret first — CC's
-    /// universal newline fallback for terminals that cannot distinguish a
-    /// modified Enter.
-    Newline {
-        /// Eat the `\` immediately before the caret (plain-Enter fallback).
-        eat_backslash: bool,
-    },
-    /// Move the edit caret up one hard line (contract 195; false falls
-    /// through to history in the router's decision).
-    CaretUp,
-    /// Move the edit caret down one hard line (contract 195).
-    CaretDown,
-    /// Recall the previous prompt-history entry (contract 196).
-    HistoryPrevious,
-    /// Recall the next prompt-history entry / return to the draft
-    /// (contract 196).
-    HistoryNext,
-    /// Delete from the caret back to its hard line's start (`Ctrl+U`,
-    /// contract 195 — readline unixLineDiscard).
-    KillToLineStart,
-    /// Toggle the newest tool card's expanded state (Ctrl-O, contract 151).
-    ToggleLatestTool,
-    /// Open the live subagent view over the newest task card's latest row
-    /// (Ctrl-R, contract 213); executing it while the view is open closes
-    /// it, and no owning card makes it inert.
-    OpenSubagentView,
-    /// Cycle the runtime permission mode (shift+tab, contract 182).
-    CycleMode,
-    /// No action (e.g. the first Ctrl-C armed the exit confirmation).
-    None,
-}
-
-/// The Ctrl-C double-press exit state (contract 131): the first press while
-/// idle arms the confirmation, a second press exits, and the loop's timeout
-/// disarms it after a few seconds without a key.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RouterState {
-    /// Whether the exit confirmation is armed.
-    pub exit_pending: bool,
-}
-
 /// Routes one key event to an action (pure, contract 131). Ctrl-C (and a
 /// running turn's Esc, contract 197) interrupts; double-Ctrl-C exits when
 /// idle; ↑/↓ move the caret between hard lines and fall through to history
@@ -6304,510 +2611,6 @@ pub struct RouterState {
 /// A kitty-protocol `Release` event (REPORT_EVENT_TYPES, contract 130)
 /// produces no action — release-half events must never re-fire editing or
 /// submission; `Repeat` keeps flowing so held-key auto-repeat still edits.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the router is one ordered match per contract 131: splitting arms would hide the key-surface precedence the keyboard contract pins"
-)]
-#[must_use]
-pub fn key_router(
-    event: &Event,
-    state: &mut RouterState,
-    running: bool,
-    prompt: &str,
-    caret: usize,
-) -> UiAction {
-    match event {
-        // A kitty-protocol Release half (REPORT_EVENT_TYPES, contract 130)
-        // produces no action AND never touches the exit confirmation: the
-        // Press that armed it is still standing, and disarming here would
-        // let the key's own release swallow the double-Ctrl-C exit (contract
-        // 131 — the idle double-press semantics are frozen). `Repeat` keeps
-        // flowing so held-key auto-repeat still edits.
-        Event::Key(key) if key.kind == KeyEventKind::Release => UiAction::None,
-        Event::Key(_) if is_ctrl_c(event) => {
-            if running {
-                UiAction::Interrupt
-            } else if state.exit_pending {
-                UiAction::Exit
-            } else {
-                state.exit_pending = true;
-                UiAction::None
-            }
-        }
-        // Esc interrupts a running turn (contract 197, CC `chat:cancel`):
-        // the modal views (approval / question / completion / the `!` exec
-        // cancel) classify their keys BEFORE the router, so an open view
-        // keeps its own Esc semantics. Idle Esc falls through to the
-        // fallback as an inert character event.
-        Event::Key(key)
-            if running && key.kind == KeyEventKind::Press && key.code == KeyCode::Esc =>
-        {
-            state.exit_pending = false;
-            UiAction::Interrupt
-        }
-        // Bracketed paste (enabled by the terminal guard): Chinese IME
-        // commits and clipboard pastes arrive as one `Paste` event instead
-        // of per-character keys — insert the whole text rather than letting
-        // the fallback discard it.
-        Event::Paste(text) => {
-            state.exit_pending = false;
-            UiAction::Insert(text.clone())
-        }
-        // Shift+Tab cycles the runtime permission mode (contract 182): the
-        // CC-parity key. Idle-only — a running turn keeps its gate stable
-        // (the codex `!is_task_running` guard); BackTab is the crossterm
-        // code for the shift+tab escape sequence.
-        Event::Key(key)
-            if key.code == KeyCode::BackTab && key.kind == KeyEventKind::Press && !running =>
-        {
-            state.exit_pending = false;
-            UiAction::CycleMode
-        }
-        // The mouse wheel scrolls the timeline (contract 195): scroll
-        // deltas only, every other mouse event ignored — the wheel never
-        // touches the input bar or history.
-        Event::Mouse(mouse) => match mouse.kind {
-            crossterm::event::MouseEventKind::ScrollUp => UiAction::Scroll(-1),
-            crossterm::event::MouseEventKind::ScrollDown => UiAction::Scroll(1),
-            _ => UiAction::None,
-        },
-        // ↑/↓ move the caret between hard lines; at the first/last line
-        // they fall through to prompt-history navigation (contract 195).
-        Event::Key(key) if key.code == KeyCode::Up => {
-            if prompt[..caret].contains('\n') {
-                UiAction::CaretUp
-            } else {
-                UiAction::HistoryPrevious
-            }
-        }
-        Event::Key(key) if key.code == KeyCode::Down => {
-            if prompt[caret..].contains('\n') {
-                UiAction::CaretDown
-            } else {
-                UiAction::HistoryNext
-            }
-        }
-        Event::Key(key) if key.code == KeyCode::PageUp => UiAction::Scroll(-5),
-        Event::Key(key) if key.code == KeyCode::PageDown => UiAction::Scroll(5),
-        // Readline line-editing keys (contract 195): Ctrl+A / Ctrl+E jump
-        // to the caret's hard line start / end (Home/End aliases), Ctrl+U
-        // kills back to the line start (unixLineDiscard).
-        Event::Key(key)
-            if key.code == KeyCode::Char('a') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::CaretHome
-        }
-        Event::Key(key)
-            if key.code == KeyCode::Char('e') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::CaretEnd
-        }
-        Event::Key(key)
-            if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::KillToLineStart
-        }
-        // Ctrl+J is the legacy newline alias (contract 195): terminals
-        // whose Ctrl+Enter degrades to a bare LF (`\x0a`) arrive here, and
-        // CC's historical binding makes it a newline rather than a literal
-        // `j`.
-        Event::Key(key)
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('j')
-                && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::Newline {
-                eat_backslash: false,
-            }
-        }
-        // Ctrl-O cycles the newest tool card's expanded state (contract
-        // 151): the 135 keyboard-protocol key, wired to `toggle_tool`.
-        Event::Key(key)
-            if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::ToggleLatestTool
-        }
-        // Ctrl-T toggles the session task panel (contract 174 revision,
-        // 2026-09-24; the CC todo-toggle-panel parity — standard key event,
-        // no enhancement-protocol involvement).
-        Event::Key(key)
-            if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::ToggleTaskPanel
-        }
-        // Ctrl-R opens the live subagent view over the newest task card
-        // (contract 213). No idle-only gate: the view exists precisely to
-        // watch a delegation mid-flight. While the view is open the key
-        // classifies as Close in the modal dispatch before this router.
-        Event::Key(key)
-            if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            state.exit_pending = false;
-            UiAction::OpenSubagentView
-        }
-        // `?` opens the help only while the prompt is empty; inside a
-        // prompt it is an ordinary character (so `/quit` types intact).
-        Event::Key(key) if key.code == KeyCode::Char('?') && prompt.is_empty() => {
-            state.exit_pending = false;
-            UiAction::HelpToggle
-        }
-        Event::Key(key) if key.code == KeyCode::Enter => {
-            state.exit_pending = false;
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT)
-            {
-                // A modified Enter inserts a newline (contract 195); only a
-                // kitty-protocol terminal (contract 130) can deliver the
-                // distinction — elsewhere the backslash fallback covers it.
-                UiAction::Newline {
-                    eat_backslash: false,
-                }
-            } else if caret == prompt.len() && prompt.ends_with('\\') {
-                // The universal newline fallback (contract 195, "输入尾部"):
-                // a `\` at the INPUT TAIL with the caret sitting at that tail
-                // turns the submission into a newline, eating the backslash
-                // (CC's mechanism). A caret parked mid-buffer after a literal
-                // `\` (a Windows path, a sed escape) never converts the
-                // submission — only the append position does.
-                UiAction::Newline {
-                    eat_backslash: true,
-                }
-            } else {
-                UiAction::Submit(prompt.to_owned())
-            }
-        }
-        Event::Key(key) if key.code == KeyCode::Backspace => {
-            state.exit_pending = false;
-            UiAction::Backspace
-        }
-        // Edit-position keys (contract 152): Left/Right move the caret one
-        // char, Home/End jump, Delete removes the char after the caret.
-        Event::Key(key) if key.code == KeyCode::Left => {
-            state.exit_pending = false;
-            UiAction::CaretLeft
-        }
-        Event::Key(key) if key.code == KeyCode::Right => {
-            state.exit_pending = false;
-            UiAction::CaretRight
-        }
-        Event::Key(key) if key.code == KeyCode::Home => {
-            state.exit_pending = false;
-            UiAction::CaretHome
-        }
-        Event::Key(key) if key.code == KeyCode::End => {
-            state.exit_pending = false;
-            UiAction::CaretEnd
-        }
-        Event::Key(key) if key.code == KeyCode::Delete => {
-            state.exit_pending = false;
-            UiAction::DeleteForward
-        }
-        Event::Key(key) => {
-            state.exit_pending = false;
-            if let KeyCode::Char(c) = key.code {
-                UiAction::Char(c)
-            } else {
-                UiAction::None
-            }
-        }
-        _ => UiAction::None,
-    }
-}
-
-/// Applies one approval-view decision (contract 169 revision): delivers it
-/// to the parked ask, closes the dialog in the SAME step, applies the
-/// session-allow side effect for the `a` key against exactly the judged
-/// text, and leaves the decision on the timeline as an immediate notice
-/// (operator-visible truth — not the later PermissionGranted/Denied audit
-/// event, which rides the JSONL after the tool finishes).
-fn apply_approval_key(
-    approval_gate: &DialogApprovalGate,
-    context: &shadow_core::ToolContext,
-    model: &mut Model,
-    key: ApprovalKey,
-) {
-    match key {
-        ApprovalKey::Allow | ApprovalKey::AllowSession | ApprovalKey::Deny => {
-            let decision = match key {
-                ApprovalKey::Deny => shadow_core::toolkit::Approval::Deny,
-                _ => shadow_core::toolkit::Approval::Allow,
-            };
-            // The resolved payload IS the ask the operator judged (the gate
-            // returns the front it took), so the side effects and the notice
-            // below cannot be applied to a neighbouring ask in the queue.
-            let resolved = approval_gate.resolve(decision);
-            let session_allow = key == ApprovalKey::AllowSession;
-            if session_allow && let Some(dialog) = resolved.as_ref() {
-                context
-                    .permission()
-                    .inspect(|gate| gate.approve_for_session(&dialog.text));
-            }
-            if let Some(dialog) = resolved {
-                // Verdict marks are contract-literal (169 revision 决策留痕):
-                // `✔ approved: …` / `✔ approved (session): …` / `✘ denied: …`.
-                let verdict = match (decision, session_allow) {
-                    (shadow_core::toolkit::Approval::Allow, true) => {
-                        format!("✔ approved (session): {}", dialog.tool)
-                    }
-                    (shadow_core::toolkit::Approval::Allow, false) => {
-                        format!("✔ approved: {}", dialog.tool)
-                    }
-                    (shadow_core::toolkit::Approval::Deny, _) => {
-                        format!("✘ denied: {}", dialog.tool)
-                    }
-                };
-                // Contract 177: the notice carries the single-line command
-                // digest (first line + elision count), never the raw
-                // multi-line text — a heredoc newline-stripped into one row
-                // wrapped into the shadow6.png text wall. The full text was
-                // already shown in the dialog and stays in the session log.
-                model.info_notice(format!(
-                    "{verdict} {}",
-                    shadow_tui::render::command_digest(&dialog.text)
-                ));
-            }
-            // Queue revision (2026-10-23): promoting the next ask is part of
-            // the SAME key-handling step — the pane closes only when nothing
-            // is left, otherwise it re-opens on the next front. This is what
-            // makes a queued delegation answerable without waiting for a
-            // fresh park signal.
-            sync_approval_dialog(approval_gate, model);
-        }
-        // Handled by the caller before reaching here; unreachable arms stay
-        // unrepresentable by construction (caller matches Navigate/Confirm
-        // first).
-        ApprovalKey::Confirm | ApprovalKey::CancelRequest | ApprovalKey::Navigate(_) => {}
-    }
-}
-
-/// The idle loop's answer to `IdleWake::Approval` (2026-10-23 queue revision).
-///
-/// This is the D2 fix in one function. The defect was: a detached child parks
-/// while no turn is running, the idle arm CLEARED the dialog and returned, and
-/// the child hung silently until the operator's next keystroke denied it at
-/// the next turn's reset.
-///
-/// The invariant the fix encodes — and the one line a growth-minded edit must
-/// not undo — is that the idle wake renders the queue front. A background
-/// ask is a live ask: "no turn owns the gate while idle" stopped being true
-/// when detached delegations landed (2026-10-19).
-fn idle_approval_wake(approval_gate: &DialogApprovalGate, model: &mut Model) {
-    sync_approval_dialog(approval_gate, model);
-}
-
-/// Resyncs the approval dialog from the gate's queue FRONT (2026-10-23 queue
-/// revision). ONE helper for both loops: the turn arm and the idle arm must
-/// never disagree about what is on screen, or a decision could resolve an ask
-/// the operator was not looking at.
-///
-/// `model.approval` is the render source and the decision target at once —
-/// this function is the only writer besides the direct `None` cleanup paths,
-/// and it always derives both from the same snapshot. When it closes the
-/// dialog it also resets the row highlight, so the next ask starts on Yes
-/// rather than inheriting the previous ask's row.
-fn sync_approval_dialog(approval_gate: &DialogApprovalGate, model: &mut Model) {
-    let Some((dialog, queued)) = approval_gate.front() else {
-        model.approval = None;
-        model.approval_selected = 0;
-        model.approval_queued = 0;
-        return;
-    };
-    let was_open = model.approval.is_some();
-    model.approval = Some(dialog);
-    model.approval_queued = queued;
-    if !was_open {
-        // A fresh ask always highlights Yes (the same rule the old open path
-        // applied); an already-open pane keeps the row the operator moved to.
-        model.approval_selected = 0;
-    }
-    // A parked ask owns the frame: stop the activity animation from implying
-    // the turn is streaming while the operator decides.
-    model.activity.streaming = false;
-}
-
-/// The question twin of [`sync_approval_dialog`] (contract 189, queue revision
-/// 2026-10-23): renders the front question from the gate and closes the pane
-/// when nothing live is parked. The question pane carries its own payload, so
-/// it needs no depth marker — the dialog itself renders every sub-question.
-fn sync_question_dialog(question_gate: &shadow_core::toolkit::ParkQuestionGate, model: &mut Model) {
-    model.question = question_gate
-        .pending()
-        .map(|(_call_id, payload)| shadow_tui::render::QuestionView::new(payload));
-}
-
-/// One key's meaning inside the open approval view (contract 169 revision).
-/// The view owns the keyboard exclusively while it is open (mode exclusivity):
-/// decision keys carry their decision, `CancelRequest` retires only the ask,
-/// navigation moves the highlight, and EVERYTHING else is `None` — a key that
-/// is not part of the view is ignored outright, never leaked into the prompt
-/// editor (the v1 classification heuristic silently answered approvals with
-/// characters the operator was typing into the input line).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovalKey {
-    /// Allow this execution (`y`).
-    Allow,
-    /// Confirm the currently highlighted option with `Enter`.
-    Confirm,
-    /// Allow AND stop asking for this command for the session (`a`).
-    AllowSession,
-    /// Refuse this execution (`n`, or `Esc`, or `Enter` on the No option).
-    Deny,
-    /// Retire only this request (`Ctrl-C`): the turn keeps running.
-    CancelRequest,
-    /// Move the option highlight (`Up` / `Down`); carries the direction.
-    Navigate(bool),
-}
-
-/// Classifies one event against the open approval view (contract 169
-/// revision). Pure and directly testable. `dialog_open` gates everything:
-/// with the view closed (no parked ask — they move together) every key takes
-/// its ordinary route. Only Press-kind keys count — auto-repeat must not
-/// double-answer (contract 130 discipline).
-#[must_use]
-fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
-    if !dialog_open {
-        return None;
-    }
-    let Event::Key(key) = event else {
-        return None;
-    };
-    if key.kind != KeyEventKind::Press {
-        return None;
-    }
-    match (key.code, key.modifiers) {
-        (KeyCode::Char('y'), KeyModifiers::NONE) => Some(ApprovalKey::Allow),
-        (KeyCode::Char('a'), KeyModifiers::NONE) => Some(ApprovalKey::AllowSession),
-        (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => Some(ApprovalKey::Deny),
-        (KeyCode::Enter, KeyModifiers::NONE) => Some(ApprovalKey::Confirm),
-        (KeyCode::Up, KeyModifiers::NONE) => Some(ApprovalKey::Navigate(false)),
-        (KeyCode::Down, KeyModifiers::NONE) => Some(ApprovalKey::Navigate(true)),
-        // Same modifier discipline as `is_ctrl_c` (.contains): a terminal
-        // reporting CONTROL|SHIFT (kitty protocol forwards ctrl+shift+c) must
-        // cancel the REQUEST here, not leak to the router as a turn interrupt.
-        (KeyCode::Char('c'), mods) if mods.contains(KeyModifiers::CONTROL) => {
-            Some(ApprovalKey::CancelRequest)
-        }
-        _ => None,
-    }
-}
-
-/// Classifies one event against the open question dialog (contract 189):
-/// the key semantics (including the Other-row typing capture) live on the
-/// view's single-source `apply_key` handler.
-/// Pure and directly testable; `dialog_open` gates everything. Only
-/// Press-kind keys count (auto-repeat must not double-activate).
-#[must_use]
-fn question_view_key(event: &Event, dialog_open: bool) -> Option<QuestionKey> {
-    if !dialog_open {
-        return None;
-    }
-    let Event::Key(key) = event else {
-        return None;
-    };
-    if key.kind != KeyEventKind::Press {
-        return None;
-    }
-    match (key.code, key.modifiers) {
-        (KeyCode::Up, KeyModifiers::NONE) => Some(QuestionKey::Navigate(false)),
-        (KeyCode::Down, KeyModifiers::NONE) => Some(QuestionKey::Navigate(true)),
-        (KeyCode::Enter, KeyModifiers::NONE) => Some(QuestionKey::Enter),
-        (KeyCode::Char(' '), KeyModifiers::NONE) => Some(QuestionKey::Space),
-        (KeyCode::Esc, KeyModifiers::NONE) => Some(QuestionKey::Escape),
-        (KeyCode::Tab | KeyCode::Right, KeyModifiers::NONE) => Some(QuestionKey::NextPage),
-        (KeyCode::Tab, KeyModifiers::SHIFT)
-        | (KeyCode::BackTab, _)
-        | (KeyCode::Left, KeyModifiers::NONE) => Some(QuestionKey::PrevPage),
-        (KeyCode::Backspace, KeyModifiers::NONE) => Some(QuestionKey::Backspace),
-        (KeyCode::Char(c @ '1'..='9'), KeyModifiers::NONE) => {
-            Some(QuestionKey::Digit(c as usize - '0' as usize))
-        }
-        (KeyCode::Char(c), KeyModifiers::NONE) => Some(QuestionKey::Char(c)),
-        // Same modifier discipline as the approval view: ctrl+c retires the
-        // dialog, never a turn interrupt.
-        (KeyCode::Char('c'), mods) if mods.contains(KeyModifiers::CONTROL) => {
-            Some(QuestionKey::CancelRequest)
-        }
-        _ => None,
-    }
-}
-
-/// Applies one question-dialog key (contract 189): drives the view state and
-/// resolves the parked ask the moment the key concludes an action — the
-/// dialog closes in the SAME step (the approval-view same-step discipline),
-/// and the clarify feedback template is core's single source.
-fn apply_question_key(
-    question_gate: &shadow_core::toolkit::ParkQuestionGate,
-    model: &mut Model,
-    key: QuestionKey,
-) {
-    use shadow_tui::render::QuestionAction;
-    let Some(view) = model.question.as_mut() else {
-        return;
-    };
-    // The view owns the key semantics (the single-source handler,
-    // 2026-09-11 review fix): idle and mid-turn sites route identically.
-    let action = view.apply_key(key);
-    match action {
-        QuestionAction::None => {}
-        QuestionAction::Submit => {
-            // CC submitAnswers assembly is core's single source; the view
-            // only projects its state into raw per-question inputs.
-            let outcome = shadow_core::toolkit::build_outcome(&view.payload, &view.raw_answers());
-            let _resolved = question_gate.resolve(outcome);
-            model.question = None;
-        }
-        QuestionAction::Decline => {
-            let _resolved = question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
-            model.question = None;
-        }
-        QuestionAction::Clarify => {
-            let feedback =
-                shadow_core::toolkit::clarify_feedback(&view.payload, &view.answered_entries());
-            let _resolved =
-                question_gate.resolve(shadow_protocol::QuestionOutcome::Clarify { feedback });
-            model.question = None;
-        }
-    }
-}
-
-/// Routes one event while the question dialog owns the keyboard (contract
-/// 189 review fix): the ONE routing path shared by the idle and mid-turn
-/// sites — behavior identical in both, the caller decides repainting.
-/// Returns `true` when the event was consumed. A `Paste` event (clipboard
-/// paste or a whole-phrase IME commit — bracketed paste is on, and the
-/// main input's own test proves IME commits arrive as one Paste) is
-/// captured by the Other input when the cursor sits there and swallowed
-/// otherwise: the dialog keeps exclusive keyboard ownership, the text
-/// never leaks into the suspended editor (2026-09-23 fix — the unhandled
-/// Paste used to fall through to `key_router` and land in the hidden
-/// prompt line, which is why Other looked untypable for IME input).
-fn route_question_key(
-    question_gate: &shadow_core::toolkit::ParkQuestionGate,
-    model: &mut Model,
-    event: &Event,
-) -> bool {
-    if model.question.is_none() {
-        return false;
-    }
-    if let Event::Paste(text) = event {
-        if let Some(view) = model.question.as_mut() {
-            view.paste_text(text);
-        }
-        return true;
-    }
-    if let Some(key) = question_view_key(event, true) {
-        apply_question_key(question_gate, model, key);
-        return true;
-    }
-    false
-}
-
 /// The option count of the approval view (contract 169 revision).
 const APPROVAL_ROWS: usize = 3;
 
@@ -6821,49 +2624,10 @@ const DRAIN_BOUND: usize = 64;
 /// animation feels identical to a live turn's.
 const COMPACT_SPINNER_TICK_MS: u64 = 100;
 
-/// Moves the highlighted row, wrapping at both ends (codex Select behavior).
-/// The single selection state is `Model.approval_selected` — the render
-/// source itself — so the highlight the operator sees is exactly the row
-/// `Enter` confirms. A detached loop-local copy would move the internal
-/// selection invisibly while the pane's marker stayed on row 0 (the 169
-/// review finding: up/down looked dead and Enter answered an unseen row).
-#[must_use]
-fn approval_step(row: usize, down: bool) -> usize {
-    if down {
-        (row + 1) % APPROVAL_ROWS
-    } else {
-        (row + APPROVAL_ROWS - 1) % APPROVAL_ROWS
-    }
-}
-
-/// The decision the highlighted row carries when confirmed with `Enter`.
-#[must_use]
-fn approval_confirmed(row: usize) -> ApprovalKey {
-    match row {
-        0 => ApprovalKey::Allow,
-        1 => ApprovalKey::AllowSession,
-        _ => ApprovalKey::Deny,
-    }
-}
-
 /// Host-handled quit slash names (contracts 141/142): routed verbatim by
 /// the submit routers below. `/quit` is the muscle-memory alias — the menu
 /// advertises only `/exit` (see [`HOST_SLASH_TABLE`]).
 pub(crate) const HOST_QUIT_SLASH: &[&str] = &["exit", "quit"];
-
-/// One host-handled slash entry surfaced to the completion menu (contract
-/// 142 revision): the name, whether the menu lists it, and its
-/// description. Hidden names (`quit`, `reset`, `new`) stay routable
-/// through `classify_submit` / `route_submit` but are not advertised —
-/// hidden means "not in the menu", never "not executable" (alias
-/// discipline: one visible entry per behavior; each reference harness
-/// exposes exactly one of /exit or /quit — shadow shows /exit and keeps
-/// /quit working).
-struct HostSlashEntry {
-    name: &'static str,
-    visible: bool,
-    description: &'static str,
-}
 
 /// The host-handled slash commands the dispatcher registry does NOT carry
 /// (contract 142 revision): table-driven so name, visibility and
@@ -6908,32 +2672,6 @@ const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
     },
 ];
 
-/// The outcome of a submitted prompt line (contract 131): `/quit` and
-/// `/exit` exit, everything else is a prompt (the `/compact` command keeps
-/// its existing path in the loop).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubmitOutcome {
-    /// The submitted line was a quit command.
-    Quit,
-    /// The submitted line is an ordinary prompt.
-    Prompt,
-}
-
-/// Classifies a submitted line as a quit command or a prompt (pure).
-#[must_use]
-pub fn classify_submit(line: &str) -> SubmitOutcome {
-    // S14 (2026-10-06 收口评审): the tokenizer is the parse_command_line
-    // single source — the hand-rolled prefix strip treated `/quit now` as a
-    // prompt (the "name" was the whole tail), while every other host face
-    // parsed `quit`.
-    let name = shadow_commands::parse_command_line(line).map_or("", |(name, _)| name);
-    if HOST_QUIT_SLASH.contains(&name) {
-        SubmitOutcome::Quit
-    } else {
-        SubmitOutcome::Prompt
-    }
-}
-
 /// The builtin names a profile filters out of the command surface
 /// (contract 207): the memory domain — under Minimal the memory pipeline
 /// never loads (no store, no recaller), so `/dream` and `/remember` have
@@ -6952,428 +2690,7 @@ const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember", "experimental"
 /// untouched: filtering runs per functional domain, never per visible bit.
 const MINIMAL_FILTERED_HOST: &[&str] = &["mcp"];
 
-/// Whether `name` stays registered on the builtin command face for
-/// `profile` (contract 207) — the denylist definition of the filter. The
-/// constructor realizes it as the retained allowlist; the whole-set test
-/// (`test_minimal_command_surface_filtered`) pins the two against each
-/// other, so a builtin added to the stock table turns the drift loud
-/// instead of silently absent under Minimal.
-#[must_use]
-fn builtin_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
-    !(profile.is_minimal() && MINIMAL_FILTERED_BUILTINS.contains(&name))
-}
-
-/// Whether `name` stays registered on the host-routed command face for
-/// `profile` (contract 207) — the single predicate the completion menu,
-/// the host-args notice and the `/mcp` route arm consume.
-#[must_use]
-fn host_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
-    !(profile.is_minimal() && MINIMAL_FILTERED_HOST.contains(&name))
-}
-
-/// The dispatcher for one session profile (contract 207): Full is the
-/// stock builtin table verbatim (`CommandDispatcher::new`); Minimal walks
-/// the SAME full stock enumeration and drops the names the
-/// [`builtin_command_allowed`] filter denies, so the denylist stays the
-/// single production source of the filter and `dispatch` itself answers
-/// the unknown-command error (no post-dispatch veto, no second command
-/// table). Minimal now LITERALLY derives from the stock table (commands
-/// N-4, 批4c1), so nothing can "silently miss" — what the whole-set test
-/// pins instead is the RETAINED literal set and the denylist's effect, so
-/// a denylist regression or an accidental stock-table removal turns red.
-#[must_use]
-pub(crate) fn dispatcher_for_profile(
-    profile: shadow_protocol::StartupProfile,
-) -> shadow_commands::CommandDispatcher {
-    if !profile.is_minimal() {
-        return shadow_commands::CommandDispatcher::new();
-    }
-    // Minimal now LITERALLY derives from the stock table (commands N-4,
-    // 批4c1): walk `CommandDispatcher::new()`'s own registration and drop
-    // the names the filter denies. The previous hand-written ten-name list
-    // was a second command table the denylist could not see into — a
-    // builtin could only be caught by the whole-set test after the fact.
-    let stock = shadow_commands::CommandDispatcher::new();
-    let mut dispatcher = shadow_commands::CommandDispatcher::default();
-    for name in stock.names() {
-        if !builtin_command_allowed(profile, name) {
-            continue;
-        }
-        if let Some(command) = stock.get(name) {
-            dispatcher.register(name, command.clone());
-        }
-    }
-    dispatcher
-}
-
-/// Renders a filtered command line through the dispatcher (contract 207):
-/// the three filtered route arms (`/dream`, `/remember`, `/mcp`) hand the
-/// name back to the registry so a Minimal session sees the exact
-/// unknown-command shape any unregistered name produces — never a
-/// domain-specific notice that would betray the filter.
-async fn render_filtered_dispatch(
-    dispatcher: &shadow_commands::CommandDispatcher,
-    name: &str,
-    model: &mut Model,
-) {
-    match dispatcher.dispatch(name, "").await {
-        // The filtered route arms only ever hand BUILT-IN names back (the
-        // Minimal filter domain); a custom expansion would mean a custom
-        // command claimed a filtered host name, which the assembly's
-        // built-in protection forbids. The notice face covers both payload
-        // shapes without inventing a second route.
-        shadow_commands::CommandResult::Output(text)
-        | shadow_commands::CommandResult::Expansion(text) => model.info_notice(text),
-        shadow_commands::CommandResult::Error(e) => {
-            model.apply(transient_error_event("command", &e.to_string()));
-        }
-    }
-}
-
-/// The full slash-command universe offered to the completion menu
-/// (contract 142 revision): the dispatcher entries (name + description)
-/// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
-/// on a name collision (it registered the name first, so its meaning never
-/// changes). One assembly point so the menu, the fuzzy matcher and the
-/// event loop cannot drift apart.
-#[must_use]
-pub fn completion_slash_entries(
-    dispatcher_entries: &[(String, String)],
-    startup_profile: shadow_protocol::StartupProfile,
-) -> Vec<(String, String)> {
-    let mut entries = dispatcher_entries.to_vec();
-    for host in HOST_SLASH_TABLE
-        .iter()
-        .filter(|entry| entry.visible && host_command_allowed(startup_profile, entry.name))
-    {
-        if !entries.iter().any(|(name, _)| name == host.name) {
-            entries.push((host.name.to_owned(), host.description.to_owned()));
-        }
-    }
-    entries
-}
-
-/// The Command arm's skill decision (contract 142 revision): `Some` when
-/// the line's command token names a user-invocable skill the dispatcher
-/// does not claim — the returned text is the expanded skill submission;
-/// `None` keeps the dispatcher path. Pure, so the priority order
-/// (built-ins, already decided by `route_submit`, then dispatcher, then
-/// skills) is directly testable: an existing command's meaning never
-/// changes when a skill shares its name.
-#[must_use]
-pub fn skill_line_override<'a>(
-    line: &str,
-    dispatcher_names: impl IntoIterator<Item = &'a str>,
-    sources: &crate::completion::CompletionSources,
-) -> Option<String> {
-    let name = shadow_commands::parse_command_line(line)?.0;
-    if dispatcher_names.into_iter().any(|known| known == name) {
-        return None;
-    }
-    crate::completion::expand_skill_line(line, sources)
-}
-
-/// The Command arm's host-argument decision (contract 183 revision): `Some`
-/// carries the accurate notice for a HOST-only slash command submitted WITH
-/// arguments. Every [`HOST_SLASH_TABLE`] entry is argument-free (hidden
-/// aliases included — hidden means "not in the menu", never "takes
-/// arguments"), so the honest answer is "takes no arguments" — the
-/// dispatcher's generic "unknown command `/name`" would deny a command the
-/// host itself routes, which misdirects the operator (the review finding:
-/// `/mcp docs-rs` reported `/mcp` as unknown while bare `/mcp` opens the
-/// panel). `None` keeps the dispatcher path: a dispatcher-claimed name keeps
-/// its own argument handling, the arg-less form never reaches the Command
-/// arm (earlier host routes), and a guarded token (`/mcpdocs`) or the colon
-/// form (`/mcp:docs-rs`, one whole unknown token) is genuinely unknown.
-/// Pure, so the host-vs-dispatcher priority is directly testable.
-#[must_use]
-fn host_args_notice<'a>(
-    line: &str,
-    dispatcher_names: impl IntoIterator<Item = &'a str>,
-    startup_profile: shadow_protocol::StartupProfile,
-) -> Option<String> {
-    let (token, rest) = shadow_commands::parse_command_line(line)?;
-    if token.is_empty() {
-        return None;
-    }
-    if rest.trim().is_empty() || dispatcher_names.into_iter().any(|known| known == token) {
-        return None;
-    }
-    HOST_SLASH_TABLE
-        .iter()
-        .any(|entry| entry.name == token && host_command_allowed(startup_profile, entry.name))
-        .then(|| format!("`/{token}` takes no arguments — submit `/{token}` alone"))
-}
-
 // --- Contract 141: `!` direct shell execution ---
-
-/// Where a submitted line routes (contracts 141/142): the quit commands keep
-/// their existing priority, `/compact` keeps its host-driven compaction path,
-/// a `!` / `!!` line becomes a direct shell exec, any other slash line goes
-/// to the command dispatcher, and everything else stays an ordinary prompt.
-/// Pure, so the routing table is directly testable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SubmitRoute {
-    /// The submitted line was a quit command.
-    Quit,
-    /// The compaction command (host-driven path, contract 066): carries the
-    /// operator's optional focus text (`/compact [instructions]`, contract
-    /// 027 revision).
-    Compact(
-        /// The text after `/compact` (`None` when absent).
-        Option<String>,
-    ),
-    /// The partial-compact pivot picker (contract 199): `/compact select` —
-    /// the EXACT word only; `/compact selectable` keeps the full-round
-    /// custom-instruction semantics above.
-    CompactSelect,
-    /// The clear command (contract 178): a fresh conversation in a fresh
-    /// session file — the claude-code `/clear` (`/reset` / `/new`) parity.
-    Clear,
-    /// The dream command (host-driven memory consolidation, contract 160).
-    Dream,
-    /// The remember command with its text body (host-driven manual memory
-    /// append, contract 160); empty text is a usage error at the host arm.
-    Remember(
-        /// The text after `/remember` (may be empty — the host reports the
-        /// usage error).
-        String,
-    ),
-    /// A direct shell exec; `excluded` is the `!!` variant whose output never
-    /// enters the model context.
-    Bang {
-        /// Exclude the output from model-context replay (`!!`).
-        excluded: bool,
-        /// The command body without its prefix.
-        command: String,
-    },
-    /// A slash command for the dispatcher (`/name args`).
-    Command(
-        /// The full command line as submitted.
-        String,
-    ),
-    /// The effort command (contract 182): runtime reasoning-effort adjust,
-    /// host-driven like `/compact` — carries the parsed level (`None` when
-    /// absent: the show-current form) or the usage error text.
-    Effort(Result<Option<shadow_provider::EffortLevel>, String>),
-    /// The MCP panel command (contract 183 revision): a purely local
-    /// presentation — all wired servers (or the empty state), tools expanded
-    /// in the panel. No model turn, no session event. Parameter forms are
-    /// retired: `/mcp` alone is the route.
-    Mcp,
-    /// The status command (contract 190): the cache-diagnostics panel — a
-    /// purely local floating-card snapshot fed by the live window's
-    /// `status_text`. No model turn, no session event; the dispatcher's
-    /// `status` builtin stays the non-interactive fallback.
-    Status,
-    /// The vault panel command (REQ-SHADOW-040-TUI): a purely local
-    /// read-only entry inventory plus the in-panel masked unlock input. No
-    /// model turn, no session event; the CLI `shadow vault` face stays the
-    /// management surface.
-    Vault,
-    /// The reload command (contract 228): re-scans the hot-reload classes
-    /// and swaps the live faces. Host-driven like `/effort` — the
-    /// dispatcher's `reload` builtin stays the non-interactive usage
-    /// fallback. No argument form.
-    Reload,
-    /// The resume command (contract 192): `None` opens the picker, `Some`
-    /// resolves the argument by the UUID-title grammar — an exact hit
-    /// resumes directly, an ambiguous title opens the picker prefilled.
-    /// Idle-only: the mid-turn submit arm refuses the route with a notice.
-    Resume(
-        /// The text after `/resume` (`None` when absent).
-        Option<String>,
-    ),
-    /// The rename command (contract 192): sets the session title via a
-    /// `user`-sourced `session_title_set` record. Empty text is the
-    /// show-current form. The target is the ACTIVE session unless a picker
-    /// rename staged one.
-    Rename(
-        /// The title text (may be empty — the host shows the current title).
-        String,
-    ),
-    /// The rewind command (contract 193): opens the checkpoint picker
-    /// (idle-only; the mid-turn submit arm refuses with a notice). No
-    /// argument form exists — any trailing text is ignored, the `/status`
-    /// discipline.
-    Rewind,
-    /// The experimental command (contract 221): browse and toggle the
-    /// runtime feature flags — a purely local state read/write, no model
-    /// turn, no session event. Carries the parsed action or the usage
-    /// error text; the host arm holds the session's flag state.
-    Experimental(Result<ExperimentalAction, String>),
-    /// The cd command (contract 230): move the session working directory
-    /// through the shared slot, re-assemble the prompt and re-root the
-    /// extension watcher. `None` is the bare show-current form; the
-    /// argument resolves at the apply arm (a bad path is an arm-level
-    /// error). Idle-only like `/reload`.
-    Cd(
-        /// The text after `/cd` (`None` when absent).
-        Option<String>,
-    ),
-    /// The add-dir command (contract 232): join a directory to the
-    /// session's additional working-directory set through the shared slot,
-    /// extend the sandbox boundary, re-assemble the prompt and arm an
-    /// extension watcher for the new root. `None` is the bare show-list
-    /// form; the argument resolves at the apply arm (a bad path is an
-    /// arm-level error). Idle-only like `/cd`.
-    AddDir(
-        /// The text after `/add-dir` (`None` when absent).
-        Option<String>,
-    ),
-    /// An ordinary prompt (the only route that can reach the provider).
-    Prompt,
-}
-
-/// One parsed `/experimental` action (contract 221): the argument grammar
-/// of the runtime flag surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExperimentalAction {
-    /// `/experimental` — render the catalogue.
-    List,
-    /// `/experimental <name>` — flip the named flag.
-    Flip {
-        /// The flag name.
-        name: String,
-    },
-    /// `/experimental <name> on|off` — set the named flag explicitly.
-    Set {
-        /// The flag name.
-        name: String,
-        /// The explicit target value.
-        value: bool,
-    },
-}
-
-/// Advances the runtime permission mode by one shift+tab step (contract
-/// 182): `ask ⇄ allow` shuttle; `never` is not in the cycle — it only ever
-/// exists as the configured starting point (or the `--no-approve` fold,
-/// review C1), and one press leaves it for `ask` (the CC `bypass → default`
-/// leave semantics). The write goes through the SAME single-source mapping
-/// the startup assembly uses (review C2 — no second match table), and
-/// nothing is persisted.
-fn cycle_runtime_mode(
-    context: &shadow_core::ToolContext,
-    mode: &mut shadow_tui::render::PermissionMode,
-) {
-    let next = match mode {
-        shadow_tui::render::PermissionMode::Ask => shadow_tui::render::PermissionMode::Allow,
-        _ => shadow_tui::render::PermissionMode::Ask,
-    };
-    // The display vocabulary's labels are the mode-string vocabulary: the
-    // label feeds the single source instead of a parallel table.
-    let (policy, never) = crate::approval_policy_for_mode(next.label());
-    if let Some(gate) = context.permission() {
-        gate.set_policy(policy);
-        gate.set_no_approve(never);
-    }
-    *mode = next;
-}
-
-/// The status-bar display mode for one runtime mode string (contract 182):
-/// the injection-side projection through the single-source mapping. When the
-/// `--no-approve` flag is present in an `ask` session, the fold is to
-/// `never` — the deny the flag installs IS the never mode (the equivalence
-/// documented on `permission_model`), so the bar shows the live gate's
-/// truth (review C1). Under `allow` the allow policy dominates the gate and
-/// the display stays `allow`.
-#[must_use]
-fn display_mode(mode: &str, no_approve: bool) -> shadow_tui::render::PermissionMode {
-    if no_approve && mode != "allow" {
-        return shadow_tui::render::PermissionMode::Never;
-    }
-    match crate::approval_policy_for_mode(mode) {
-        (shadow_execpolicy::ApprovalPolicy::Never, _) => shadow_tui::render::PermissionMode::Allow,
-        (_, true) => shadow_tui::render::PermissionMode::Never,
-        _ => shadow_tui::render::PermissionMode::Ask,
-    }
-}
-
-/// Projects the provider effort vocabulary onto the status-bar display
-/// vocabulary (contract 182): the two enums are deliberately separate so
-/// `shadow-tui` never depends on the provider crate.
-#[must_use]
-fn cli_effort_to_display(effort: shadow_provider::EffortLevel) -> shadow_tui::render::EffortLevel {
-    match effort {
-        shadow_provider::EffortLevel::Low => shadow_tui::render::EffortLevel::Low,
-        shadow_provider::EffortLevel::Medium => shadow_tui::render::EffortLevel::Medium,
-        shadow_provider::EffortLevel::High => shadow_tui::render::EffortLevel::High,
-        shadow_provider::EffortLevel::Max => shadow_tui::render::EffortLevel::Max,
-    }
-}
-
-/// The `/experimental` usage error for an unparseable argument (contract
-/// 221): names the offending token and restates the grammar.
-fn experimental_usage(offending: &str) -> String {
-    format!("invalid argument `{offending}` (usage: /experimental [<name> [on|off]])")
-}
-
-/// Parses the `/experimental` argument tail (contract 221): no argument is
-/// the list form, `<name>` flips, `<name> on|off` sets, anything else is
-/// the usage error the host arm renders.
-fn parse_experimental(arg: &str) -> Result<ExperimentalAction, String> {
-    if arg.is_empty() {
-        return Ok(ExperimentalAction::List);
-    }
-    let mut parts = arg.split_whitespace();
-    let name = parts.next().unwrap_or_default();
-    match parts.next() {
-        None => Ok(ExperimentalAction::Flip {
-            name: name.to_owned(),
-        }),
-        Some("on") => match parts.next() {
-            None => Ok(ExperimentalAction::Set {
-                name: name.to_owned(),
-                value: true,
-            }),
-            Some(extra) => Err(experimental_usage(extra)),
-        },
-        Some("off") => match parts.next() {
-            None => Ok(ExperimentalAction::Set {
-                name: name.to_owned(),
-                value: false,
-            }),
-            Some(extra) => Err(experimental_usage(extra)),
-        },
-        Some(value) => Err(experimental_usage(value)),
-    }
-}
-
-/// The `/experimental` route (contract 221), `None` when the line is not
-/// this command — the same word-boundary rule as `/effort`:
-/// "/experimentalfoo" is NOT this command.
-fn experimental_route(trimmed: &str) -> Option<SubmitRoute> {
-    let rest = trimmed
-        .strip_prefix("/experimental")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))?;
-    // Parse here so the route carries the outcome — the host arm only
-    // applies state and renders.
-    Some(SubmitRoute::Experimental(parse_experimental(rest.trim())))
-}
-
-/// Runs one parsed `/experimental` action against the session's flag state
-/// (contract 221). Pure over the flag state so every output face is
-/// directly testable. The Minimal filter face is NOT here — it lives once,
-/// in the host arm's `render_filtered_dispatch`, ahead of the parse
-/// outcome. Errors are named, never silent.
-fn experimental_output(
-    state: &shadow_flags::FlagState,
-    action: &ExperimentalAction,
-) -> Result<String, String> {
-    let now = chrono::Utc::now();
-    match action {
-        ExperimentalAction::List => Ok(shadow_flags::ExperimentalCommand::render(state, now)),
-        ExperimentalAction::Flip { name } => {
-            let value = !state.is_enabled(name);
-            shadow_flags::ExperimentalCommand::apply(state, name, value, now)
-                .map_err(|error| error.to_string())
-        }
-        ExperimentalAction::Set { name, value } => {
-            shadow_flags::ExperimentalCommand::apply(state, name, *value, now)
-                .map_err(|error| error.to_string())
-        }
-    }
-}
 
 /// Routes one submitted line (contracts 141/142/160/178). The quit
 /// classification wins first so `/quit` is never reinterpreted; `/compact`
@@ -7384,644 +2701,14 @@ fn experimental_output(
     clippy::too_many_lines,
     reason = "one routing table per submitted line: the arm ORDER is the priority contract (141/142/160/178/207/221), and splitting the table hides it"
 )]
-#[must_use]
-pub fn route_submit(line: &str) -> SubmitRoute {
-    if matches!(classify_submit(line), SubmitOutcome::Quit) {
-        return SubmitRoute::Quit;
-    }
-    let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("/compact") {
-        // Word-boundary rule (the /dream discipline): "/compactfoo" is NOT
-        // the compact command — it falls through to the generic slash arm.
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            let instructions = rest.trim();
-            // The pivot-picker subcommand is the EXACT word (contract 199):
-            // any other argument keeps the full-round custom-instruction
-            // semantics — "/compact selectable" compacts with that focus.
-            if instructions == "select" {
-                return SubmitRoute::CompactSelect;
-            }
-            return SubmitRoute::Compact(
-                (!instructions.is_empty()).then(|| instructions.to_owned()),
-            );
-        }
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/clear")
-        .or_else(|| trimmed.strip_prefix("/reset"))
-        .or_else(|| trimmed.strip_prefix("/new"))
-    {
-        // `/reset` and `/new` are /clear aliases (the claude-code parity; no
-        // independent command exists under either name).
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return SubmitRoute::Clear;
-        }
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/dream")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Same word-boundary rule as `/remember`: "/dreamxyz" is NOT the
-        // dream command (it falls through to the generic slash arm, where a
-        // user-defined command or the unknown-command notice handles it) —
-        // a bare prefix match would hijack every /dream* line into running
-        // a consolidation pass.
-        let _ = rest;
-        return SubmitRoute::Dream;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/remember")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        return SubmitRoute::Remember(rest.trim().to_owned());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/effort")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 182: parse here so the route carries the outcome — the
-        // host arm only applies state and renders the notice. An absent
-        // argument is the show-current form (`None`); an unparseable one is
-        // the usage error the host arm renders.
-        let arg = rest.trim();
-        let parsed = if arg.is_empty() {
-            Ok(None)
-        } else {
-            shadow_provider::EffortLevel::from_str(arg)
-                .map(Some)
-                .map_err(|_original| {
-                    format!("invalid effort level `{arg}` (valid: low / medium / high / max)")
-                })
-        };
-        return SubmitRoute::Effort(parsed);
-    }
-    if let Some(route) = experimental_route(trimmed) {
-        return route;
-    }
-    if trimmed == "/mcp" {
-        // Contract 183 revision: the local MCP panel — `/mcp` alone is the
-        // route; the `/mcp:<name>` / `/mcp <name>` parameter forms are
-        // retired and fall through to the generic slash arm, where the
-        // host-args notice answers the space form ("takes no arguments" —
-        // never the dispatcher's misleading "unknown command `/mcp`") and
-        // "/mcpdocs" / the colon form stay genuinely unknown the way they
-        // always were.
-        return SubmitRoute::Mcp;
-    }
-    if trimmed == "/vault" {
-        // REQ-SHADOW-040-TUI: the local vault panel — `/vault` alone is
-        // the route (no argument forms).
-        return SubmitRoute::Vault;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/status")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 190: the host-intercepted status panel — it must win over
-        // the generic slash arm so the interactive `/status` never reaches
-        // the dispatcher's readiness receipt. Same word-boundary guard:
-        // "/statusxyz" is NOT this command. Arguments are ignored (the
-        // panel has no parameter form), the `/clear` discipline.
-        let _ = rest;
-        return SubmitRoute::Status;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/resume")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 192: same word-boundary rule as `/remember` —
-        // "/resumefoo" is NOT this command. No argument is the picker form.
-        let arg = rest.trim();
-        return SubmitRoute::Resume((!arg.is_empty()).then(|| arg.to_owned()));
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/rename")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        return SubmitRoute::Rename(rest.trim().to_owned());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/rewind")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 193: same word-boundary rule — "/rewindfoo" is NOT this
-        // command. Arguments are ignored (the picker has no parameter
-        // form), the `/status` discipline.
-        let _ = rest;
-        return SubmitRoute::Rewind;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/reload")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 228: same word-boundary rule — "/reloadfoo" is NOT this
-        // command. No argument form (the reload face takes none).
-        let _ = rest;
-        return SubmitRoute::Reload;
-    }
-    // The `/cd` family (2026-10-03 review F-21): one loop over the
-    // word-boundary commands — the 230 review flagged the boundary rule as
-    // the trap a second hand-rolled copy would diverge on. `None` is the
-    // bare form; the argument resolves at the apply arm.
-    for (word, is_cd) in [("/cd", true), ("/add-dir", false)] {
-        if let Some(rest) = trimmed
-            .strip_prefix(word)
-            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            let arg = rest.trim();
-            let arg = (!arg.is_empty()).then(|| arg.to_owned());
-            return if is_cd {
-                SubmitRoute::Cd(arg)
-            } else {
-                SubmitRoute::AddDir(arg)
-            };
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("!!") {
-        return SubmitRoute::Bang {
-            excluded: true,
-            command: rest.trim().to_owned(),
-        };
-    }
-    if let Some(rest) = trimmed.strip_prefix('!') {
-        return SubmitRoute::Bang {
-            excluded: false,
-            command: rest.trim().to_owned(),
-        };
-    }
-    if trimmed.starts_with('/') {
-        return SubmitRoute::Command(trimmed.to_owned());
-    }
-    SubmitRoute::Prompt
-}
-
-/// The rejection notice for a refused `!` submission (contract 141): rendered
-/// through the existing error projection so it is visible in the timeline —
-/// never persisted and never spawned.
-fn bang_rejection_event(message: &str) -> shadow_protocol::Event {
-    transient_error_event("bash_exec", message)
-}
-
-/// A transient operator-facing error event (contracts 141/142): rendered
-/// through the error projection so it is visible in the timeline — never
-/// persisted and never sent to the provider. Timestamps come from the core
-/// clock face, the same authority every persisted event uses.
-fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
-    shadow_protocol::Event {
-        seq: 0,
-        ts: SystemClock.now(),
-        turn_id: String::new(),
-        kind: shadow_protocol::EventKind::Error {
-            kind: kind.to_owned(),
-            message: message.to_owned(),
-        },
-        origin: None,
-    }
-}
-
-/// The `/mcp` panel snapshot (contract 183 revision): converts the wiring
-/// reports into the render layer's panel state — pure, so the row model is
-/// directly testable. The conversion lives HERE because `shadow-tui` does
-/// not depend on the mcp crate.
-///
-/// `connecting` (contract 186 revision) is the count of declared servers
-/// whose handshakes are still in flight; failed servers ride the panel as
-/// non-navigable rows so an unreachable server never silently disappears.
-fn mcp_panel_from(
-    reports: &[shadow_mcp::McpServerReport],
-    failed: &[String],
-    connecting: usize,
-) -> shadow_tui::render::McpPanel {
-    shadow_tui::render::McpPanel {
-        servers: reports
-            .iter()
-            .map(|report| shadow_tui::render::McpPanelServer {
-                name: report.name.clone(),
-                transport: report.transport.to_owned(),
-                trusted: report.trusted,
-                tools: report
-                    .tools
-                    .iter()
-                    .map(|tool| shadow_tui::render::McpPanelTool {
-                        name: tool.name.clone(),
-                        description: tool.description.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-        failed: failed.to_vec(),
-        connecting,
-        cursor: 0,
-        expanded: None,
-    }
-}
-
-/// The pending-handshake count for the `/mcp` panel (contract 186
-/// revision): declared servers that have neither landed a report nor been
-/// reported failed, while the background wiring is still live. Zero once
-/// the landing fired, so the connecting state can never linger.
-fn mcp_pending_count(
-    background: &crate::run::McpBackgroundWiring,
-    reports: &[shadow_mcp::McpServerReport],
-    failed: &[String],
-) -> usize {
-    if background.outcomes.is_none() {
-        return 0;
-    }
-    background
-        .servers
-        .iter()
-        .filter(|server| {
-            !reports.iter().any(|report| report.name == server.name)
-                && !failed.iter().any(|name| name == &server.name)
-        })
-        .count()
-}
-
-/// Discovers invocable skills for the slash menu (contract 142): the project
-/// tree plus the global directory, gated by project trust like every other
-/// project-content surface. Parse errors are diagnostics, not fatal.
-/// Contract 207: Minimal skips the discovery face entirely — zero
-/// `SkillLoader` calls, so the menu's skill area is empty and no parse
-/// diagnostic can exist. The trust bit rides the assembly's ONE config read
-/// (the [`TuiAssembly`] field) — a second `load_config()` here was duplicate
-/// I/O, a TOCTOU window and a masked startup failure (shadow-cli review
-/// CLI-9, the same shape the effort path retired).
-fn discover_skills(
-    startup_profile: shadow_protocol::StartupProfile,
-    project_trusted: bool,
-) -> (Vec<shadow_skills::Skill>, Vec<String>) {
-    if startup_profile.is_minimal() {
-        return (Vec::new(), Vec::new());
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // The resolver's None ("no home determinable") passes through untouched:
-    // the loader then skips the global tier entirely — never a CWD-relative
-    // stand-in, which would let a repo-supplied directory impersonate the
-    // operator's globals (review 2026-09-01 on commit 082b5d2).
-    let loader = shadow_skills::SkillLoader::new(
-        cwd,
-        crate::completion::global_skills_dir(),
-        project_trusted,
-    );
-    let (skills, mut errors) = loader.discover();
-    // The untrusted skip hint rides the same notice channel, single-sourced
-    // on the loader: without it a trust-gated skip is indistinguishable
-    // from "no skills exist" (contract 086 observability family).
-    if let Some(hint) = loader.untrusted_skip_diagnostic() {
-        errors.push(hint);
-    }
-    // The errors ride back to the caller: discovery runs INSIDE the alternate
-    // screen, so raw stderr here would corrupt the ratatui grid — the caller
-    // surfaces them as timeline notices instead.
-    (skills, errors)
-}
-
-/// The busy rejection for a second `!` while one is in flight (contract 141):
-/// one command at a time; the operator cancels with Esc first.
-#[must_use]
-pub fn bang_busy_rejection() -> shadow_protocol::Event {
-    bang_rejection_event("a `!` command is already running; press Esc to cancel it first")
-}
-
-/// Guards a direct-exec start (contract 141): an empty command body is
-/// rejected before any spawn attempt.
-///
-/// # Errors
-///
-/// Returns the rejection message for the caller to surface as a visible
-/// error event instead of spawning.
-pub fn start_bang_guard(command: &str) -> Result<(), String> {
-    if command.is_empty() {
-        return Err("`!` needs a command body".to_owned());
-    }
-    Ok(())
-}
-
-/// One finished `!` direct exec's terminal state (contract 141).
-#[derive(Debug, Clone)]
-pub struct BangResult {
-    /// Captured combined output; the shared truncation marker is stamped when
-    /// the byte cap latched (head preserved, tool collection semantics).
-    pub output: String,
-    /// The shell exit code; `None` when cancelled or timed out.
-    pub exit_code: Option<i32>,
-    /// True when the run was killed at the execution-timeout deadline —
-    /// distinguishable from a user cancellation only through this flag
-    /// (contract 141 review fix).
-    pub timed_out: bool,
-}
-
-/// Runs one direct-exec command to its terminal state (contract 141): the
-/// shared local-shell face with NO permission gate and NO sandbox — user
-/// explicit input IS the authorization — bounded by the shared default tool
-/// timeout. Cancelling drops the run future, whose armed process-group guard
-/// kills the whole group; the cancelled result keeps no partial output and no
-/// exit code.
-///
-/// This function holds no agent/provider handle, so a direct exec cannot
-/// reach the provider by construction (the submission never queries). The
-/// timeout is caller-chosen so tests can exercise the deadline path fast.
-///
-/// # Errors
-///
-/// Returns the diagnostic when the platform cannot spawn a POSIX shell.
-pub async fn run_bang_command(
-    command: String,
-    run_timeout: std::time::Duration,
-    cancel_rx: tokio::sync::oneshot::Receiver<()>,
-) -> Result<BangResult, String> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let run = run_shell_direct(&command, &cwd, run_timeout);
-    tokio::pin!(run);
-    tokio::select! {
-        out = &mut run => match out {
-            Ok(child) => Ok(BangResult {
-                output: child.output,
-                exit_code: child.exit_code,
-                timed_out: child.timed_out,
-            }),
-            Err(e) => Err(e.to_string()),
-        },
-        () = async { let _ = cancel_rx.await; } => {
-            Ok(BangResult {
-                output: String::new(),
-                exit_code: None,
-                timed_out: false,
-            })
-        }
-    }
-}
-
-/// Builds the terminal-state event of one direct exec (contract 141): one
-/// event per run carrying command, output, status and the exclude flag. `seq`
-/// is a placeholder — the session store assigns the real append order on
-/// persist.
-#[must_use]
-pub fn bash_exec_event(
-    turn_id: &str,
-    command: &str,
-    excluded: bool,
-    result: &BangResult,
-) -> shadow_protocol::Event {
-    shadow_protocol::Event {
-        seq: 0,
-        ts: SystemClock.now(),
-        turn_id: turn_id.to_owned(),
-        kind: shadow_protocol::EventKind::BashExec {
-            command: command.to_owned(),
-            output: result.output.clone(),
-            exit_code: result.exit_code,
-            excluded,
-            timed_out: result.timed_out,
-        },
-        origin: None,
-    }
-}
-
-/// The contract-234 slash activation RECORD: the operator's explicit
-/// `/skill-name` submit is one of the two face every skill shares (the
-/// ONLY face a `disable-model-invocation` skill has — its model read face
-/// is closed). Resolves the line's command token against the assembly-time
-/// snapshot; returns the record event to persist and render, `None` when
-/// the line carries no slash token, the session has no skills face, or the
-/// skill was already activated (re-submitting an active skill, an unknown
-/// or opted-out name). Observation only — no tool call is gated on it.
-/// `seq` is a placeholder — the store assigns the real append order on
-/// persist.
-#[must_use]
-fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
-    let name = shadow_commands::parse_command_line(line)?.0;
-    let record = agent.tool_context().skill_activations().get()?;
-    let mut state = shadow_protocol::lock::lock(record);
-    let active = state.record_by_slash(name)?;
-    // The record destructures by value: the event takes the fields without
-    // a second copy of each.
-    let shadow_core::toolkit::RecordedActivation {
-        name: skill,
-        allowed_tools,
-    } = active;
-    Some(shadow_protocol::Event {
-        seq: 0,
-        ts: shadow_core::agent::session_clock().now(),
-        turn_id: "skill".to_owned(),
-        kind: shadow_protocol::EventKind::SkillActivated {
-            skill,
-            source: "slash".to_owned(),
-            allowed_tools,
-        },
-        origin: None,
-    })
-}
-
-/// The captured output of one terminal-state BashExec event (the driver's
-/// live-injection step reads the terminal state back off the built event).
-#[must_use]
-fn event_output(event: &shadow_protocol::Event) -> &str {
-    match &event.kind {
-        shadow_protocol::EventKind::BashExec { output, .. } => output,
-        _ => "",
-    }
-}
-
-/// The exit code of one terminal-state BashExec event.
-#[must_use]
-fn event_exit_code(event: &shadow_protocol::Event) -> Option<i32> {
-    match &event.kind {
-        shadow_protocol::EventKind::BashExec { exit_code, .. } => *exit_code,
-        _ => None,
-    }
-}
-
-/// Whether one terminal-state BashExec event was a timeout kill.
-#[must_use]
-fn event_timed_out(event: &shadow_protocol::Event) -> bool {
-    match &event.kind {
-        shadow_protocol::EventKind::BashExec { timed_out, .. } => *timed_out,
-        _ => false,
-    }
-}
-
-/// True when the key event is the Esc cancel for a running direct exec
-/// (contract 141). Kept OUT of [`key_router`] deliberately: the frozen key
-/// surface (contract 130) gains no idle binding — Esc means cancel ONLY while
-/// a direct exec is in flight, so the loop checks this before the reducer.
-#[must_use]
-fn is_bang_cancel_key(event: &Event) -> bool {
-    matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
-}
-
-/// The git branch short name of `cwd`, or its short directory name outside
-/// a repository (for the footer stats; never fails). Contract 230 review
-/// fix: the label derives from the SESSION cwd — the process cwd never
-/// moves in this codebase (no `process.chdir` discipline), so the pre-fix
-/// one-shot process read pinned the footer label to the launch directory
-/// forever, `/cd` invisible.
-fn current_branch_in(cwd: &std::path::Path) -> String {
-    std::process::Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| {
-            cwd.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
-}
-
-/// Pulls the live context stats from the core query surface into the model
-/// (contract 131): ctx usage from the message estimate vs the budget window,
-/// the steady cache hit rate, and the token flow. The ctx pair reads the
-/// core-published snapshot (contract 176) — the same
-/// `estimate_tokens_messages` value the loop publishes after every store
-/// change, so this path and the mid-turn path share one source. The
-/// permission mode is not injected here: the contract-182 runtime segment
-/// (`PermissionMode.label()`) is its only footer surface.
-fn refresh_stats(
-    agent: &AgentLoop,
-    model: &mut Model,
-    branch: &str,
-    diag: Option<&shadow_diag::DiagShare>,
-) {
-    let (used, window) = agent.ctx_snapshot().get();
-    // REQ-SHADOW-047-TUI: the resource readout rides the SAME
-    // snapshot-injection discipline — tick-read from the diagnostics
-    // sampler's latest sample, never an event.
-    let (rss_bytes, cpu_milli_pct) = diag
-        .and_then(shadow_diag::DiagShare::snapshot)
-        .map_or((None, None), |sample| {
-            (Some(sample.rss_bytes), Some(sample.cpu_milli_pct))
-        });
-    // The compacting word resets through the same live-handle family
-    // (contract 027 revision 2026-09-29b): rounds run inside `run_turn`, so
-    // at idle and post-turn sync points the flag is already cleared — this
-    // line makes that invariant structural instead of assumed.
-    model.activity.compacting = agent
-        .compaction_active_handle()
-        .load(std::sync::atomic::Ordering::Relaxed);
-    // The hit rate rides the core-published snapshot handle (2026-09-10
-    // revision of contract 176): the mid-turn run future pins `&mut agent`,
-    // so the ticker can only read the atomics — same shape as the ctx
-    // snapshot (contract 176). Tenths of a percent in the integer domain,
-    // round-half-up at the display layer: a 967K-window session moves in
-    // sub-percent steps, so an integer percent readout swallowed the
-    // movement.
-    let cache_hit = agent.hit_rate_snapshot().get();
-    // The token flow is NOT rebuilt here (178 revision 2026-09-23 review):
-    // the footer reads the model's TurnUsage accumulator directly via
-    // `usage_flow` (contract 150, provider truth — the loop never rewrites
-    // it from diagnostics polling or text estimates). The stats snapshot
-    // therefore carries no tokens mirror, and no reset can leave a stale
-    // flow riding every refresh.
-    model.stats = shadow_tui::render::UiStats {
-        ctx_used: used,
-        ctx_window: window,
-        // Tenths of a percent (0..=1000): the display layer renders the
-        // decimal — an integer percent would swallow sub-percent movement.
-        cache_hit,
-        branch: branch.to_owned(),
-        rss_bytes,
-        cpu_milli_pct,
-    };
-    // The background-delegation band's data source (2026-10-22): a detached
-    // child's records never reach the model (the runtime's live channel is
-    // re-armed per tool segment, and a `background: true` call ends its
-    // segment at the dispatch ack), so the band is POLLED here instead of
-    // driven by events. This is the sync point BOTH the idle loop and the
-    // turn loop pass through, which is what keeps a band row correct whether
-    // the child runs during a turn or after it. Idempotent, and cheap when
-    // nothing is running: one lock, one empty vec, no disk IO.
-    let running = agent
-        .tool_context()
-        .subagent()
-        .map(|runner| runner.running_delegations())
-        .unwrap_or_default();
-    model.sync_running_delegations(&running);
-}
-
-/// The refresh decision for one mid-turn wake (contract 176, pure). Each
-/// select arm maps to a wake kind; the policy decides whether the loop may
-/// draw NOW, must only MARK the frame dirty (a later ticker paints it), or
-/// must DRAW only when something changed since the last paint. Table-driven
-/// in the tests: every kind is pinned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WakeKind {
-    /// The streaming-event arm: deltas apply to the model but the terminal
-    /// is NOT drawn per event — the next tick paints the batch.
-    TurnEvent,
-    /// The 100ms tick: paints only when the frame is dirty.
-    Ticker,
-    /// Keyboard / paste input: immediate echo (millisecond feedback).
-    Input,
-    /// The approval dialog opened or closed mid-turn (contract 169): paint
-    /// the same frame.
-    ApprovalNotify,
-    /// The turn future settled: the completion arm paints the final state.
-    RunDone,
-    /// A one-shot completion path (bang shell, errors) outside the turn.
-    /// Out of scope for this contract's loop (its draws stay as-is, spec
-    /// 排除范围), listed so the mapping table stays total (the table-driven
-    /// test constructs it — hence the dead-code expectation is lib-only).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the mapping table must enumerate every wake class the spec pins; the transient path itself is out of contract scope"
-        )
-    )]
-    Transient,
-}
-
-/// What the loop should do with the terminal for this wake (contract 176).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrawDecision {
-    /// Paint the frame this instant (and clear the dirty flag).
-    DrawNow,
-    /// Mark the frame dirty; the next ticker tick paints it.
-    MarkDirty,
-    /// Paint only when the dirty flag is set (then clear it).
-    DrawIfDirty,
-}
-
-/// The wake-to-draw mapping (contract 176, pure single source). Streaming
-/// events quantify to the tick cadence; interaction and completion paths
-/// stay immediate; the tick paints only when the frame changed.
-fn render_policy(kind: WakeKind) -> DrawDecision {
-    match kind {
-        WakeKind::TurnEvent => DrawDecision::MarkDirty,
-        WakeKind::Input | WakeKind::ApprovalNotify | WakeKind::RunDone | WakeKind::Transient => {
-            DrawDecision::DrawNow
-        }
-        WakeKind::Ticker => DrawDecision::DrawIfDirty,
-    }
-}
-
-/// True when `event` is a Ctrl-C press (contract 130): only a genuine key
-/// press interrupts — a held key's auto-repeat (`KeyEventKind::Repeat`)
-/// must not re-trigger the interrupt or exit paths.
-fn is_ctrl_c(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Key(key)
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('c')
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use super::gates::{apply_question_key, question_view_key};
+    use super::session;
+    use super::submit::{SubmitOutcome, classify_submit};
+    use shadow_tui::render::QuestionKey;
 
     /// The interactive face's whole PRODUCTION source, concatenated in a
     /// fixed order (batch B18 split the keyboard layer into
@@ -8052,23 +2739,88 @@ mod tests {
         body[..body.find("\n}\n").expect("the handler closes at column 0")].to_owned()
     }
 
-    fn interactive_production() -> String {
-        const FILES: &[&str] = &[
-            "interactive.rs",
-            "interactive/routes.rs",
-            "interactive/input/mod.rs",
-            "interactive/input/editor.rs",
-            "interactive/input/panels.rs",
-            "interactive/input/overlays.rs",
-            "interactive/input/menu.rs",
-            "interactive/input/wake/mod.rs",
-            "interactive/input/wake/apply.rs",
-        ];
+    #[test]
+    fn test_status_panel_carries_the_hook_execution_section() {
+        // C3 (second-round audit, opt-hook-runtime.md §10): the persisted
+        // event vocabulary carries hook FAILURES only, so a successful hook's
+        // duration and exit code exist solely in the bounded in-memory trail.
+        // `hook_status_section` renders that trail, but a section nobody wires
+        // into the panel is invisible — this guard pins the call site, not
+        // just the renderer.
+        let production = interactive_production();
+        let start = production
+            .find("fn on_status(")
+            .expect("the /status route exists");
+        let body = &production[start..];
+        let body = &body[..body.find("\n}\n").expect("the arm closes at column 0")];
+        assert!(
+            body.contains("hook_status_section("),
+            "the /status panel must render the hook execution section: {body}"
+        );
+        assert!(
+            body.contains("hook_diagnostics()"),
+            "the section reads core's trail, not a re-collected copy: {body}"
+        );
+    }
+
+    #[test]
+    fn test_status_panel_carries_the_skill_activation_section() {
+        // The activation record was write-only in production until this
+        // section shipped (`activated()` sat behind `#[cfg(test)]`), so
+        // "which skills is this session running under" had no answer on any
+        // surface. A renderer nobody calls is that same hole with extra
+        // steps — pin the call site.
+        let production = interactive_production();
+        let start = production
+            .find("fn on_status(")
+            .expect("the /status route exists");
+        let body = &production[start..];
+        let body = &body[..body.find("\n}\n").expect("the arm closes at column 0")];
+        assert!(
+            body.contains("skill_status_section("),
+            "the /status panel must render the skill section: {body}"
+        );
+        assert!(
+            body.contains("skill_activation_summary()"),
+            "the section reads core's record, not a re-collected copy: {body}"
+        );
+    }
+
+    pub(crate) fn interactive_production() -> String {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                let path = entry.expect("dir entry reads").path();
+                if path.is_dir() {
+                    subdirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+            subdirs.sort();
+            for sub in subdirs {
+                walk(&sub, out);
+            }
+        }
+
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("interactive.rs")];
+        let mut children = Vec::new();
+        walk(&root.join("interactive"), &mut children);
+        children.sort();
+        files.extend(children);
+        assert!(
+            files.len() > 1,
+            "the interactive layer is more than its entry file — a single-file \
+             result means every scan below reads a shrinking haystack"
+        );
         let mut out = String::new();
-        for file in FILES {
-            let source = std::fs::read_to_string(root.join(file))
-                .unwrap_or_else(|error| panic!("{file} must be readable: {error}"));
+        for path in files {
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
             let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
             out.push_str(production);
             out.push('\n');
@@ -8118,14 +2870,13 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, DreamReport, QuestionKey,
-        QuestionSignal, RouterState, SubmitOutcome, SubmitRoute, UiAction, WakeKind,
-        apply_approval_key, apply_question_key, approval_confirmed, approval_step,
-        approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
+        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, DreamReport, QuestionSignal,
+        RouterState, SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed,
+        approval_step, approval_view_key, bang_busy_rejection, bash_exec_event,
         cli_effort_to_display, cycle_runtime_mode, display_mode, dream_report_from,
         is_bang_cancel_key, is_ctrl_c, key_router, mcp_panel_from, open_compact_pivot_picker,
-        question_gate_with, question_view_key, render_policy, route_question_key, route_submit,
-        run_bang_command, run_partial_compact_command, skill_line_override, start_bang_guard,
+        question_gate_with, render_policy, route_question_key, route_submit, run_bang_command,
+        run_partial_compact_command, skill_line_override, start_bang_guard,
     };
 
     /// The question payload the interactive tests park with (one
@@ -8443,9 +3194,7 @@ mod tests {
         // P-15 closure mechanics (shadow-166 revision): ONE kernel-truth
         // predicate, both defense layers consuming it, and the watchdog's
         // independent thread with its hard-exit fallback.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("source readable");
+        let source = interactive_production();
         // Needles are composed so this test's own text cannot self-match
         // the source scan.
         let def_needle = concat!("fn", " fd_link_broken");
@@ -8489,7 +3238,8 @@ mod tests {
         // redraw per iteration) — invisible under --debug, which is why the
         // tmux smoke missed it. Source-scanned because the defect is the
         // select's static shape, not a runtime state a unit test reaches.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let arm = source
             .find("debug_row = async {")
             .expect("the debug drain arm is present");
@@ -9253,6 +4003,9 @@ mod tests {
             description: String::new(),
             when_to_use: None,
             version: None,
+            license: None,
+            compatibility: None,
+            metadata: std::collections::BTreeMap::default(),
             allowed_tools: Vec::new(),
             paths: Vec::new(),
             user_invocable: true,
@@ -9381,12 +4134,8 @@ mod tests {
         // renders only through `Renderer::draw`, routes keys only through
         // `key_router`, and contains no inline key branches (no vim j/k/q
         // leftovers) and no `#[cfg(test)]` split in the loop region.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source readable");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        let owned = interactive_production();
+        let production: &str = &owned;
         // Rendering has a single entry: every draw site (idle loop, turn
         // loop, animation tick) calls the one `Renderer::draw`.
         assert!(
@@ -9972,7 +4721,8 @@ mod tests {
         // the session. Pinned on the branch shape: the arm body must not
         // contain an `expect(` over the layers, and must contain the
         // degradation notice text.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let needle = "IdleWake::McpWiring(joined) => {";
         let arm = source
             .rsplit(needle)
@@ -10308,9 +5058,7 @@ mod tests {
         // The interactive mode negotiates the terminal through TermContext and
         // owns restoration through TerminalGuard (contract 050), rather than
         // hardcoding raw mode + alternate screen.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         // Only the non-test source is scanned, so the test's own assertion
         // strings do not trip the guards.
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
@@ -10336,14 +5084,26 @@ mod tests {
         // returns. A same-shape rewrite that scatters send(true) back into
         // each return point (or drops the flip entirely, re-creating the
         // quit zombie) must fail here.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-        let sites = non_test.matches("request_reader_shutdown").count();
+        // The cluster split moved the DEFINITION into a submodule and added a
+        // re-export line at the parent path, so counting the bare name would
+        // count three spellings for one call site. The property shadow-146
+        // pins is "exactly ONE CALL, and it comes after the loop returns", so
+        // the census counts call sites (`name(`) — the definition's own
+        // `fn name(` is counted separately, in its new home.
+        // Count in the source BEFORE this guard's own text: the assertion
+        // itself names the function, and `non_test` ends at the test module
+        // but this guard lives INSIDE it (the helper slices production only).
+        let calls = non_test.matches("request_reader_shutdown(&").count();
         assert_eq!(
-            sites, 2,
-            "one definition plus exactly ONE call site (shadow-146)"
+            calls, 1,
+            "exactly ONE call site flips the reader shutdown (shadow-146)"
+        );
+        assert_eq!(
+            non_test.matches("fn request_reader_shutdown(").count(),
+            1,
+            "the helper has one definition"
         );
         let launch = non_test
             .find("let result = event_loop(")
@@ -10361,9 +5121,7 @@ mod tests {
         // the tty probe stays decoupled and HUP-only. Reintroducing a raw
         // fd poll as the read gate — or hardcoding stdin as its target —
         // must fail here.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
             non_test.contains("crossterm::event::poll(std::time::Duration::from_millis(200))"),
@@ -10401,7 +5159,7 @@ mod tests {
             (-1, None, libc::POLLNVAL, true),
         ] {
             assert_eq!(
-                super::hangup_decision(ready, errno, revents),
+                super::host_loop::hangup_decision(ready, errno, revents),
                 hangup,
                 "ready={ready} errno={errno:?} revents={revents}"
             );
@@ -10825,7 +5583,7 @@ mod tests {
                 following_prompt: None,
             },
         ];
-        let rows = super::filtered_rewind_rows(&checkpoints, "", now);
+        let rows = session::filtered_rewind_rows(&checkpoints, "", now);
         assert_eq!(rows.len(), 4, "every checkpoint lists");
         assert!(
             rows[0].title_line.contains("restore point"),
@@ -10844,7 +5602,7 @@ mod tests {
             rows[2].meta_line
         );
         // A filtered pass keeps only matching titles.
-        let filtered = super::filtered_rewind_rows(&checkpoints, "login", now);
+        let filtered = session::filtered_rewind_rows(&checkpoints, "login", now);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].seq, 7);
     }
@@ -10997,7 +5755,7 @@ mod tests {
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
 
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let mut session_id: Option<String> = Some(id.clone());
         let mut model = Model::default();
         let refill = super::execute_rewind(
@@ -11007,7 +5765,7 @@ mod tests {
             &mut model,
             &checkpoints,
             checkpoint_seq,
-            super::RewindMode::Code,
+            session::RewindMode::Code,
             None,
             None,
             true,
@@ -11069,7 +5827,7 @@ mod tests {
         engine.set_enabled(false);
 
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let mut session_id: Option<String> = Some(id.clone());
         let mut model = Model::default();
         let refill = super::execute_rewind(
@@ -11079,7 +5837,7 @@ mod tests {
             &mut model,
             &checkpoints,
             checkpoint_seq,
-            super::RewindMode::Code,
+            session::RewindMode::Code,
             None,
             None,
             true,
@@ -11123,7 +5881,7 @@ mod tests {
         let parent_events_before = store.resume(&id).expect("resumes").events.len();
         let disk_before = std::fs::read_to_string(ws.join("src/lib.rs")).expect("read");
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let mut session_id: Option<String> = Some(id.clone());
         let mut model = Model::default();
         let refill = super::execute_rewind(
@@ -11133,7 +5891,7 @@ mod tests {
             &mut model,
             &checkpoints,
             checkpoint_seq,
-            super::RewindMode::Conversation,
+            session::RewindMode::Conversation,
             None,
             None,
             true,
@@ -11196,7 +5954,7 @@ mod tests {
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
 
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let mut session_id: Option<String> = Some(id.clone());
         let mut model = Model::default();
         let refill = super::execute_rewind(
@@ -11206,7 +5964,7 @@ mod tests {
             &mut model,
             &checkpoints,
             checkpoint_seq,
-            super::RewindMode::CodeAndConversation,
+            session::RewindMode::CodeAndConversation,
             None,
             None,
             true,
@@ -11242,7 +6000,7 @@ mod tests {
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
 
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let mut session_id: Option<String> = Some(id.clone());
         let mut model = Model::default();
         let _unused = super::execute_rewind(
@@ -11252,7 +6010,7 @@ mod tests {
             &mut model,
             &checkpoints,
             checkpoint_seq,
-            super::RewindMode::Code,
+            session::RewindMode::Code,
             None,
             None,
             true,
@@ -11273,13 +6031,13 @@ mod tests {
             .expect("the restore-safety checkpoint persisted");
         // And the picker lists it, annotated.
         let checkpoints =
-            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+            session::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
         let row = checkpoints
             .iter()
             .find(|checkpoint| checkpoint.seq == restore_line.seq)
             .expect("the restore record loads");
         assert!(
-            super::rewind_title_line(row).contains("restore point"),
+            session::rewind_title_line(row).contains("restore point"),
             "the picker annotates the restore record"
         );
     }
@@ -11638,39 +6396,39 @@ mod tests {
         // conversation-only arm.
         assert_eq!(
             super::rewind_mode(super::REWIND_LABEL_CODE),
-            super::RewindMode::Code
+            session::RewindMode::Code
         );
         assert_eq!(
             super::rewind_mode(super::REWIND_LABEL_CODE_AND_CONVERSATION),
-            super::RewindMode::CodeAndConversation
+            session::RewindMode::CodeAndConversation
         );
         assert_eq!(
             super::rewind_mode(super::REWIND_LABEL_CONVERSATION),
-            super::RewindMode::Conversation
+            session::RewindMode::Conversation
         );
         let with_files = super::rewind_choice_options(true);
-        let modes: Vec<super::RewindMode> = with_files
+        let modes: Vec<session::RewindMode> = with_files
             .iter()
             .map(|label| super::rewind_mode(label))
             .collect();
         assert_eq!(
             modes,
             vec![
-                super::RewindMode::CodeAndConversation,
-                super::RewindMode::Conversation,
-                super::RewindMode::Code,
+                session::RewindMode::CodeAndConversation,
+                session::RewindMode::Conversation,
+                session::RewindMode::Code,
             ],
             "the full triple parses back distinct halves: {with_files:?}"
         );
         let without_files = super::rewind_choice_options(false);
         assert_eq!(
             super::rewind_mode(&without_files[0]),
-            super::RewindMode::Conversation,
+            session::RewindMode::Conversation,
             "the empty-file checkpoint offers only the conversation arm"
         );
         assert_eq!(
             super::rewind_mode("an unknown label"),
-            super::RewindMode::Conversation,
+            session::RewindMode::Conversation,
             "the defensive fallback stays the conversation arm"
         );
     }
@@ -11702,7 +6460,7 @@ mod tests {
             Err("no session matches `no such title`".to_owned())
         );
         assert_eq!(
-            super::resume_title_hits(&store, "shared title").len(),
+            session::resume_title_hits(&store, "shared title").len(),
             2,
             "the run face's candidate listing sees both hits"
         );
@@ -12161,12 +6919,8 @@ mod tests {
 
     #[test]
     fn test_busy_rewake_injects_reminder_at_tool_boundary() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        let owned = interactive_production();
+        let production: &str = &owned;
         // The turn driver installs the wake: the runner handle (the turn
         // future owns the exclusive agent borrow) and the mid-turn slot.
         // Batch B16 moved that installation into `snapshot_turn` (the pre-run
@@ -12308,12 +7062,8 @@ mod tests {
         // the completion arm — a random pick could drop the Ok(events) list
         // on the shutdown arm's floor. Also pins the hangup arm's source:
         // the residue drain, not `agent.last_events()`.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-        let production = source
-            .find("mod tests {")
-            .map_or(source.as_str(), |pos| &source[..pos]);
+        let owned = interactive_production();
+        let production: &str = &owned;
         // Batch B16: the flusher is built by the pre-run face now, so the
         // window starts at the turn driver itself — the select, its `biased;`
         // and the hangup arm are all still inside that function.
@@ -12341,9 +7091,17 @@ mod tests {
             .find("Turn-loop hangup arm (shadow-145)")
             .map(|pos| &production[pos..])
             .and_then(|hangup_rest| {
+                // The slice runs THROUGH the terminal statement, so the
+                // funnel call itself is inside the window (a slice ending AT
+                // the call would make the containment check below vacuous).
                 hangup_rest
                     .find("return TurnDrive::Exit")
-                    .map(|end| &hangup_rest[..end])
+                    .or_else(|| hangup_rest.find("return exit_turn!("))
+                    .map(|end| {
+                        let tail = &hangup_rest[end..];
+                        let close = tail.find(';').map_or(0, |semi| semi + 1);
+                        &hangup_rest[..end + close]
+                    })
             })
             .expect("the hangup arm exists");
         // REQ-SHADOW-041 residual closure: the hangup arm routes the
@@ -12357,8 +7115,11 @@ mod tests {
                 .find("\n}\n")
                 .expect("the funnel closes")
                 + funnel];
+        // The arm routes the funnel through whichever spelling the loop
+        // uses: the direct call (pre-`exit_turn!`) or the macro that expands
+        // to the one `ExitCtx::exit_turn` body.
         assert!(
-            hangup.contains("turn_exit_harvest("),
+            hangup.contains("turn_exit_harvest(") || hangup.contains("exit_turn!("),
             "the hangup arm routes the shared exit funnel"
         );
         assert!(
@@ -12692,7 +7453,8 @@ mod tests {
         // same statements per event (seq cursor, streaming flag, flusher
         // push, apply). Structural anchors so a future edit cannot silently
         // drop one.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let arm_start = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
@@ -13685,9 +8447,7 @@ mod tests {
         // live ask, which is exactly the D2 defect this replaced. The arm
         // site is structurally pinned: it must contain both calls, and must
         // NOT contain the bare dialog clear.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         // Batch B16: the completion face moved out of the select arm into
         // `turn_settle` (opt-cli §2.3), so the anchor follows the body — the
         // assertions below are unchanged.
@@ -13845,7 +8605,8 @@ mod tests {
         // Structural guard (contract 152): the key-handling arms never call
         // completion::refresh synchronously — only the debounced loop head
         // may.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let prod = source.split("\nmod tests").next().unwrap_or(source);
         for (idx, line) in prod.lines().enumerate() {
             if line.contains("completion::refresh") {
@@ -14021,9 +8782,7 @@ mod tests {
         // truth) — commands, bang runs and quit words never inject. Same
         // source-scan discipline as `test_handled_route_never_reaches_
         // drive_turn`.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         // Whitespace-flattened scan: rustfmt may wrap the chained install
         // call (and any needle's line) across lines — a single-line needle
@@ -14066,9 +8825,7 @@ mod tests {
         // Both persisting modes submit their prompt through the single entry
         // `AgentLoop::submit_prompt` (contract 076): one construction site, not
         // per-mode inject+persist conventions (contract 065).
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
             non_test.contains("agent.submit_prompt("),
@@ -14374,9 +9131,7 @@ mod tests {
         // The interactive production source no longer calls SessionStore::resume
         // for rendering: the render events come from the seed's single read
         // (contract 070 structural guard).
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
             !non_test.contains(".resume("),
@@ -14953,7 +9708,8 @@ mod tests {
         // so a completed list quit past the slash arm lingered until the
         // 30-day retention. Structural: the funnel slice carries the call,
         // the single definition stays, and no per-arm duplicate exists.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         // The production section only — the test module's own literals must
         // not pollute the count.
         let production = source.split("mod tests").next().expect("pre-test source");
@@ -15153,9 +9909,7 @@ mod tests {
         // /resume face (resume_into_session) and the STARTUP --resume face
         // both reconcile the display with the on-disk store — a clean exit's
         // close-arm sweep must not resurrect as ghost rows on either path.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
         assert_eq!(
             production
@@ -15376,7 +10130,7 @@ mod tests {
     /// The caller-side write-back the event loop performs after a successful
     /// compact: the model for how `session_id` switches to the child
     /// (contract 073).
-    fn switch_session(active: &mut Option<String>, outcome: super::CompactOutcome) {
+    fn switch_session(active: &mut Option<String>, outcome: super::commands::CompactOutcome) {
         if let Some(child) = outcome.session_id {
             *active = Some(child);
         }
@@ -15746,10 +10500,8 @@ mod tests {
         // Structural: the command's append-failure branch returns Err naming
         // the child BEFORE any outcome is constructed — the caller's pointer
         // cannot switch on this path (fn_body extraction like contract 068).
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
-        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let owned = interactive_production();
+        let non_test: &str = &owned;
         let body_start = non_test
             .find("pub(crate) async fn run_compact_command")
             .expect("compact command present");
@@ -16013,13 +10765,8 @@ mod tests {
         // generator member changed with the 027 revision swap (2026-09-29):
         // the production construction is with_provider / production_compactor;
         // the truncating generator is a test double, not a mechanism member.
-        let interactive =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive readable");
-        let interactive_non_test = interactive
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(&interactive);
+        let owned = interactive_production();
+        let interactive_non_test: &str = &owned;
         assert!(
             interactive_non_test.contains("compact_session"),
             "compact_session has a production caller"
@@ -17718,7 +12465,8 @@ mod tests {
         // path): the drain loop's Lagged arm surfaces the SAME warn notice
         // 175 introduced and breaks the batch — structural anchors pin the
         // shape so a future edit cannot silently drop the notice.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let arm_start = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
@@ -17759,7 +12507,8 @@ mod tests {
         // propagates and ends the loop without a panic), and a paint that
         // DID run clears the dirty flag BEFORE painting — so a failed frame
         // is not redrawn on the next tick. Structural anchors pin both.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let production = source
             .split("mod tests {")
             .next()
@@ -18876,23 +13625,23 @@ mod tests {
             !minimal_names.contains(&"experimental"),
             "the experimental channel is filtered from the builtin face: {minimal_names:?}"
         );
-        assert!(super::builtin_command_allowed(
+        assert!(super::submit::builtin_command_allowed(
             shadow_protocol::StartupProfile::Full,
             "experimental"
         ));
-        assert!(!super::builtin_command_allowed(
+        assert!(!super::submit::builtin_command_allowed(
             shadow_protocol::StartupProfile::Minimal,
             "experimental"
         ));
-        assert!(super::builtin_command_allowed(
+        assert!(super::submit::builtin_command_allowed(
             shadow_protocol::StartupProfile::Full,
             "dream"
         ));
-        assert!(!super::builtin_command_allowed(
+        assert!(!super::submit::builtin_command_allowed(
             shadow_protocol::StartupProfile::Minimal,
             "dream"
         ));
-        assert!(!super::host_command_allowed(
+        assert!(!super::submit::host_command_allowed(
             shadow_protocol::StartupProfile::Minimal,
             "mcp"
         ));
@@ -19327,9 +14076,7 @@ mod tests {
         // watcher (the field doc's "session teardown retires the whole
         // set" is a promise, not prose) — the guard pins the retirement
         // into the production loop tail.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
         assert!(
             production
@@ -20103,9 +14850,7 @@ mod tests {
         // polling keys and repaints for the server's full timeout. Source
         // guard in the test_handled_route_never_reaches_drive_turn
         // discipline.
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
-                .expect("interactive source readable");
+        let source = interactive_production();
         let body = source
             .find("async fn mcp_prompt_expansion(")
             .map(|start| &source[start..])
@@ -20400,7 +15145,7 @@ mod tests {
             super::resolve_resume_arg(&store, "shared title"),
             super::ResumeMatch::Ambiguous {
                 title: "shared title".to_owned(),
-                hits: super::resume_title_hits(&store, "shared title"),
+                hits: session::resume_title_hits(&store, "shared title"),
             }
         );
         // The prefill filters the rows down to the titled pair.
@@ -21197,7 +15942,7 @@ mod tests {
         file.write_all(b"x").expect("writes the tail byte");
         let summaries = store.session_summaries();
         let now = std::time::SystemTime::now();
-        let row = super::resume_picker_row(&summaries[0], now);
+        let row = session::resume_picker_row(&summaries[0], now);
         // The render face: the annotation rides the metadata line and the
         // row carries the dim flag.
         assert!(row.degraded, "the row is degraded");
@@ -21683,7 +16428,8 @@ mod tests {
         // drivable through the TUI pump, so the guard pins the production
         // shape by source: within the consume block, the warn precedes the
         // else and MemoryRecallInjected only appears inside it.
-        let source = include_str!("interactive.rs");
+        let owned = interactive_production();
+        let source: &str = &owned;
         let needle = "if let Err(e) = agent.inject_memory_recall(&injection.body)";
         let start = source
             .find(needle)
@@ -21758,24 +16504,40 @@ mod rearm_watcher_tests {
 // slots (the 6aec668 review's residual, closed 2026-10-13).
 #[test]
 fn test_every_turn_exit_runs_the_exit_funnel() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
-    let production = source
-        .find("mod tests {")
-        .map_or(source.as_str(), |pos| &source[..pos]);
+    let owned = tests::interactive_production();
+    let production: &str = &owned;
     let start = production
         .find("async fn drive_turn(")
         .expect("the turn driver exists");
     let driver = &production[start..];
-    let returns = driver.matches("return TurnDrive::Exit").count();
-    let funnels = driver.matches("turn_exit_harvest(").count();
-    assert_eq!(
-        returns, funnels,
-        "every terminal exit rides the shared funnel: {returns} returns /
- {funnels} funnels"
-    );
+    // The property is "every terminal exit settles through ONE funnel", not
+    // the funnel's spelling. The exit sites used to repeat the whole
+    // nine-argument call; they now read `return exit_turn!(cursor);`, and
+    // `exit_turn!` is the only thing that may spell the funnel call. So the
+    // census counts BOTH forms and requires them to be equal — a new site in
+    // either dialect is caught, and neither spelling can drift into a bare
+    // `TurnDrive::Exit` return.
+    let returns = driver.matches("return TurnDrive::Exit").count()
+        + driver.matches("return exit_turn!(").count();
     assert!(
         returns >= 10,
         "the exit census holds (twelve terminal faces): {returns}"
+    );
+    // The invariant is that NO terminal arm bypasses the funnel: the only
+    // legal way out of the loop is `return exit_turn!(..)`, whose expansion
+    // settles through the ONE `ExitCtx::exit_turn` body. A bare
+    // `return TurnDrive::Exit` is the regression this guard exists for, so it
+    // must appear zero times — not "as many times as the funnel".
+    assert_eq!(
+        driver.matches("return TurnDrive::Exit").count(),
+        0,
+        "no arm may return the terminal value directly; go through exit_turn!"
+    );
+    // ... and the funnel has exactly one settle body, with one caller (the
+    // macro). A second `.exit_turn(` call would be a second funnel.
+    assert_eq!(
+        driver.matches(".exit_turn(").count(),
+        1,
+        "exactly one exit body: the exit_turn! macro"
     );
 }

@@ -578,22 +578,52 @@ fn execution_label(
 
 fn render_hook_line(execution: &shadow_hooks::HookExecution) -> String {
     let label = execution_label(execution, execution.event);
+    // C3 turned this trail into an operator-facing panel section, so the exit
+    // code reads as a NUMBER: `format!("{exit_code:?}")` printed the Rust
+    // Option debug form (`exit=Some(0)`), which is fine in a debug log and
+    // wrong on a panel. `None` (signal death) keeps its own word rather than
+    // `exit=none`, which would read as exit code zero.
     let status = match &execution.status {
-        shadow_hooks::HookStatus::Ran { exit_code, .. } => format!("exit={exit_code:?}"),
+        shadow_hooks::HookStatus::Ran { exit_code, .. } => match exit_code {
+            Some(code) => format!("exit {code}"),
+            None => "killed by signal".to_owned(),
+        },
         shadow_hooks::HookStatus::Blocked { .. } => "blocked".to_owned(),
-        shadow_hooks::HookStatus::TimedOut => "timed_out".to_owned(),
+        shadow_hooks::HookStatus::TimedOut => "timed out".to_owned(),
         shadow_hooks::HookStatus::Failed { message } => format!("failed: {message}"),
         shadow_hooks::HookStatus::SpawnedAsync => "async".to_owned(),
     };
+    // ATTRIBUTION FIRST. The operator's question about a hook row is "which
+    // plugin ran", not "on which event" — the event is usually obvious from
+    // where the row sits, and both a config hook and a Lua plugin used to
+    // render as their event or their absolute path (indistinguishable when
+    // one event carries several hooks). `hook_attribution` is the single
+    // source every surface shares; the event name follows it UNLESS the
+    // attribution already said it (a hook built in code with no label falls
+    // back to its event name, and printing both reads as a stutter).
+    let attribution = shadow_protocol::hook_attribution(label);
     let duration = execution
         .duration
-        .map(|d| format!(" ({}ms)", d.as_millis()))
+        .map(|d| format!(" {}", format_duration(d)))
         .unwrap_or_default();
+    if attribution == execution.event.as_str() {
+        return format!("{attribution} · {status}{duration}");
+    }
     format!(
-        "{label} event={} kind={} {status}{duration}",
-        execution.event.as_str(),
-        execution.kind
+        "{attribution} · {} · {status}{duration}",
+        execution.event.as_str()
     )
+}
+
+/// Renders a hook's wall-clock cost for the operator: sub-second runs read in
+/// milliseconds, longer ones roll up so a 30-second timeout stays narrow.
+fn format_duration(duration: std::time::Duration) -> String {
+    let millis = duration.as_millis();
+    if millis >= 1_000 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else {
+        format!("{millis}ms")
+    }
 }
 
 /// The deny reason for a blocked run (contract 163): names the hook that

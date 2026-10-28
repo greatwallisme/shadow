@@ -2260,10 +2260,51 @@ fn test_startup_sweep_wired_at_assembly() {
         ("serve.rs", true),
         ("rpc.rs", false),
     ] {
-        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
-        let source =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
-        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        let non_test = if file == "interactive.rs" {
+            // The interactive face is a LAYER: scan the entry file AND every
+            // submodule, so a moved sweep call stays in scope instead of the
+            // guard passing on a shrunken haystack.
+            let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let mut files = vec![src_root.join("interactive.rs")];
+            let mut stack = vec![src_root.join("interactive")];
+            let mut children = Vec::new();
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries {
+                    let path = entry.expect("dir entry reads").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        children.push(path);
+                    }
+                }
+            }
+            children.sort();
+            files.extend(children);
+            assert!(
+                files.len() > 1,
+                "the interactive layer is more than its entry file"
+            );
+            let mut text = String::new();
+            for path in files {
+                let source = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+                text.push_str(source.split("#[cfg(test)]").next().unwrap_or(&source));
+                text.push('\n');
+            }
+            text
+        } else {
+            let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+            let source =
+                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+            source
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(&source)
+                .to_owned()
+        };
         assert_eq!(
             non_test.contains("startup_gc_sweep("),
             must_contain,

@@ -282,6 +282,30 @@ async fn test_lua_registers_hook() {
     );
 }
 
+#[tokio::test]
+async fn test_lua_register_hook_accepts_an_optional_name() {
+    // The optional third argument names a hook inside its module. Without it
+    // a module registering several hooks on ONE event produced identical
+    // operator-facing labels, so the timeline could not say which one ran.
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(
+            r#"
+            shadow.register_hook("post_tool_use", function() return nil end)
+            shadow.register_hook("post_tool_use", function() return nil end, "lint")
+            "#,
+        )
+        .expect("hooks register");
+    let hooks = sandbox.take_registrations().hooks;
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].name, None, "an unnamed hook keeps no name");
+    assert_eq!(
+        hooks[1].name.as_deref(),
+        Some("lint"),
+        "the third argument is recorded verbatim"
+    );
+}
+
 /// Guards the default vendored build (contract 015). Kept as a helper so the
 /// constant assertion carries an explicit reason instead of a bare `assert!`.
 #[expect(
@@ -2454,6 +2478,53 @@ fn test_code_quality_struct_gate_stays_conservative_for_tabs() {
             .contains("use statement inside function body (move to file top)"),
         "the tab-separated use fires through the open gate: {:?}",
         decision["reason"]
+    );
+}
+
+// --- shipped example plugins: operator-facing hook names --------------------
+
+#[test]
+fn test_shipped_examples_name_every_hook() {
+    // A module may register several hooks on ONE event, and the operator
+    // faces can only tell them apart by the optional `register_hook` name
+    // (the label becomes `<module>#<name>`). The shipped examples are the
+    // copy-paste source operators learn from, so every hook in them must be
+    // named — an unnamed example teaches the unusable shape. `planning`
+    // registers on `user_prompt_submit`, `post_tool_use` and `stop`, and a
+    // global `code-quality` install shares the `post_tool_use` event with it,
+    // which is exactly the collision the name exists to resolve.
+    for source in [
+        include_str!("../examples/code-quality/init.lua"),
+        include_str!("../examples/planning/init.lua"),
+    ] {
+        // The NAME rides the call's closing line (`end, "scan")`), not the
+        // registration line, so count openings and named closings: they must
+        // balance. An unnamed hook closes with a bare `end)`.
+        let openings = source
+            .lines()
+            .filter(|line| line.contains("shadow.register_hook("))
+            .count();
+        let named_closings = source
+            .lines()
+            .filter(|line| line.starts_with("end, \""))
+            .count();
+        assert_eq!(
+            named_closings, openings,
+            "every shipped example hook must pass a name (register_hook(event, fn, \"name\")): \
+             {openings} hook(s), {named_closings} named"
+        );
+    }
+    // The named form is present, once per hook, in each example.
+    let planning = include_str!("../examples/planning/init.lua");
+    for name in ["inject-plan", "sync-reminder", "completion-gate"] {
+        assert!(
+            planning.contains(&format!(", \"{name}\")")),
+            "planning must name its `{name}` hook"
+        );
+    }
+    assert!(
+        include_str!("../examples/code-quality/init.lua").contains(", \"scan\")"),
+        "code-quality must name its `scan` hook"
     );
 }
 

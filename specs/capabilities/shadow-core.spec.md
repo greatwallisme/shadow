@@ -7176,6 +7176,24 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 对比重置前后状态面
   那么 发生重置的状态面集合与 `MAIN_COMPACT_RESET_SURFACES` 相等（不多不少）
 
+场景: 清单每个面都带可执行探针且压缩后落在终态
+  测试:
+    过滤: test_every_enumerated_reset_surface_has_a_probe_and_clears
+    层级: 守卫
+  假设 `MAIN_COMPACT_RESET_SURFACES` 的九项与探针表逐位同名
+  当 一轮 manual compact 在九个面都带前置状态时执行
+  那么 每个面压缩后都落在各自终态，且任一面漏清即该面名报红（前置状态断言
+    保证清空断言非空过）
+
+场景: 探针表与枚举清单逐位对齐
+  测试:
+    过滤: test_reset_surface_probes_match_the_enumeration
+    层级: 守卫
+  假设 `MAIN_COMPACT_RESET_SURFACES` 与 `RESET_SURFACE_PROBES` 同时存在
+  当 按位置逐项比对
+  那么 两者数量相等且每一项名字逐字相同（新增清单项未补探针、或改名、或换序
+    都在此报红）
+
 场景: 检测函数可检出共享态污染
   测试:
     过滤: test_guard_detects_shared_state_touch
@@ -9436,6 +9454,16 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   假设 runner 通告队列含 N 条通告
   当 经 AgentLoop 调用排水
   Then 取走全部 N 条且再次排水得空
+
+场景: 无人值守完成链有上限且可复位（critical）
+  标签: critical
+  测试:
+    过滤: test_unattended_completion_chain_is_bounded_and_rearmed
+    层级: 单元
+  假设 一个会话已连续驱动 `MAX_UNATTENDED_COMPLETION_CHAIN` 次由完成触发的回合
+  当 又有子代理完成、宿主再次调用交付
+  那么 交付拒绝该跳（chain_refused 非零、delivered 为 0、不产生事件），
+    且完成**留在队列里不丢**；一次真实操作者提交复位后，该完成随即送达
 
 <!-- 来源: REQ-SHADOW-042-CORE -->
 ### Rule: bash-identity-and-harvest — Bash 身份 env 与收割 source

@@ -568,10 +568,18 @@ fn guard_cli_prompt_persistence_symmetric() {
     // the returned event; rpc is the documented exemption. The scattered
     // inject+persist convention is gone.
     for file in ["run.rs", "interactive.rs", "rpc.rs"] {
-        let path = workspace_root().join("crates/shadow-cli/src").join(file);
-        let source =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
-        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let non_test = if file == "interactive.rs" {
+            interactive_production_joined()
+        } else {
+            let path = workspace_root().join("crates/shadow-cli/src").join(file);
+            let source =
+                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+            source
+                .split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&source)
+                .to_owned()
+        };
         if file == "rpc.rs" {
             // The exemption is structural: rpc constructs no session store.
             assert_eq!(
@@ -613,10 +621,22 @@ fn test_prompt_submission_single_production_entry() {
     // point (contract 076, structural — call-point counts, not string
     // contains).
     for file in ["run.rs", "interactive.rs"] {
-        let path = workspace_root().join("crates/shadow-cli/src").join(file);
-        let source =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
-        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        // The interactive face is a LAYER (`interactive.rs` plus its
+        // submodules): scanning only the entry file would read 0 matches for
+        // a violation that moved into a child file. Both faces are read as
+        // production text, uniformly.
+        let non_test = if file == "interactive.rs" {
+            interactive_production_joined()
+        } else {
+            let path = workspace_root().join("crates/shadow-cli/src").join(file);
+            let source =
+                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+            source
+                .split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&source)
+                .to_owned()
+        };
         assert_eq!(
             non_test.matches("agent.inject(&").count()
                 + non_test.matches("agent.inject(message)").count(),
@@ -767,15 +787,9 @@ fn test_guard_fork_session_id_consumed_after_fix() {
     // writes the returned child id back into its active session pointer
     // (contract 073).
     // Batch B18: the compact write-back moved to `interactive/input/panels.rs`
-    // (the direction overlay's key handler), so the scan reads both files.
-    let mut non_test = String::new();
-    for file in ["interactive.rs", "interactive/input/panels.rs"] {
-        let text =
-            std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src").join(file))
-                .unwrap_or_else(|e| panic!("{file} readable: {e}"));
-        non_test.push_str(text.split("\n#[cfg(test)]").next().unwrap_or(&text));
-        non_test.push('\n');
-    }
+    // (the direction overlay's key handler); the scan reads the whole layer so
+    // a further move cannot shrink the haystack.
+    let non_test = interactive_production_joined();
     // The command's fork is consumed (match arm).
     assert!(
         non_test.contains("match store.fork("),
@@ -795,17 +809,10 @@ fn test_compact_command_signature_requires_session_slot() {
     // caller of run_compact_command consumes the outcome's session_id on the
     // success path — a caller that drops it fails here (contract 073).
     // Batch B18: the partial-compact dispatch (the direction overlay's key
-    // handler) moved into `interactive/input/panels.rs`, so both files are
-    // read — the count would otherwise read 0 switches and pass on an empty
-    // haystack.
-    let mut non_test = String::new();
-    for file in ["interactive.rs", "interactive/input/panels.rs"] {
-        let text =
-            std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src").join(file))
-                .unwrap_or_else(|e| panic!("{file} readable: {e}"));
-        non_test.push_str(text.split("\n#[cfg(test)]").next().unwrap_or(&text));
-        non_test.push('\n');
-    }
+    // handler) moved into `interactive/input/panels.rs`; the scan reads the
+    // whole layer so a further move cannot read 0 switches and pass on a
+    // shrunken haystack.
+    let non_test = interactive_production_joined();
     assert!(
         non_test.contains("pub(crate) struct CompactOutcome"),
         "the compact command exposes a session-slot outcome type"
@@ -987,10 +994,99 @@ fn cli_source(file: &str) -> String {
         .unwrap_or_else(|e| panic!("{file} readable: {e}"))
 }
 
+/// Every source file of the interactive layer, in module order (the entry
+/// file first, then its children sorted by path).
+///
+/// Guards that pin "where does this live in the interactive face" must see
+/// EVERY file the layer occupies. Reading only `interactive.rs` goes VACUOUS
+/// the moment a cluster moves into a submodule rather than red — and a guard
+/// that passes on a shrunk haystack is worse than no guard. This list is
+/// therefore DISCOVERED, not enumerated: a new file under
+/// `src/interactive/` joins every scan automatically.
+fn interactive_layer_files() -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            panic!("{} reads", dir.display());
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let path = entry.expect("dir entry reads").path();
+            if path.is_dir() {
+                subdirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            walk(&sub, out);
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let entry = root.join("interactive.rs");
+    assert!(entry.is_file(), "the interactive entry file exists");
+    let mut children = Vec::new();
+    walk(&root.join("interactive"), &mut children);
+    children.sort();
+    let mut files = vec![entry];
+    files.extend(children);
+    assert!(
+        files.len() > 1,
+        "the interactive layer is more than its entry file — a single-file \
+         result means the submodule walk found nothing and every scan below \
+         would be reading a shrinking haystack"
+    );
+    files
+}
+
+/// The interactive layer's whole PRODUCTION source, concatenated in module
+/// order (entry file first). Test modules are cut per file, so one file's
+/// test block cannot leak into the next file's production.
+fn interactive_production_joined() -> String {
+    let mut out = String::new();
+    for path in interactive_layer_files() {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+        out.push_str(source.split("\n#[cfg(test)]").next().unwrap_or(&source));
+        out.push('\n');
+    }
+    out
+}
+
 /// Reads a workspace source file's full text (relative to the CLI crate).
 fn workspace_source(relative: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
         .unwrap_or_else(|e| panic!("{relative} readable: {e}"))
+}
+
+#[test]
+fn guard_interactive_layer_scan_covers_its_submodules() {
+    // The layer scans above are DISCOVERED. This test proves the discovery is
+    // live, because a walk that silently returns only the entry file would
+    // make every other guard in this file read a shrinking haystack and pass
+    // on it: the `> 1` assertion inside the helper catches the empty case,
+    // and this test catches "the walk works but nobody uses it".
+    let files = interactive_layer_files();
+    assert!(
+        files.iter().any(|p| p.ends_with("interactive/routes.rs")),
+        "the layer enumeration reaches known submodules: {files:?}"
+    );
+    let joined = interactive_production_joined();
+    // `dispatch_route` is defined in `interactive/routes.rs` and NOWHERE in
+    // the entry file: finding it proves the concatenation reaches children.
+    let entry =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interactive.rs"))
+            .expect("interactive source reads");
+    let entry_prod = entry.split("\n#[cfg(test)]").next().unwrap_or(&entry);
+    assert!(
+        !entry_prod.contains("fn dispatch_route("),
+        "the fixture is honest: dispatch_route does NOT live in the entry file"
+    );
+    assert!(
+        joined.contains("fn dispatch_route("),
+        "the joined production source reaches into the submodules"
+    );
 }
 
 #[test]
@@ -1263,11 +1359,7 @@ fn test_rpc_mode_wires_config_reload_debug_watcher() {
         source.contains("crate::run::spawn_config_reload_debug_watcher("),
         "the rpc assembly spawns the config-reload debug watcher"
     );
-    let interactive = std::fs::read_to_string(format!(
-        "{}/../shadow-cli/src/interactive.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("interactive source reads");
+    let interactive = interactive_production_joined();
     assert!(
         interactive.contains("crate::run::spawn_config_reload_debug_watcher_for_profile("),
         "the interactive assembly spawns the config-reload debug watcher \
@@ -2129,7 +2221,10 @@ fn guard_parent_attributed_envelopes_use_loop_turn_id() {
     let production: &[(&str, String)] = &[
         ("rpc.rs", cli_source("rpc.rs")),
         ("run.rs", cli_source("run.rs")),
-        ("interactive.rs", cli_source("interactive.rs")),
+        // The interactive face is the whole LAYER, not the entry file: its
+        // envelope sites (exit reap, parked recall, rewake minting) live in
+        // different submodules as of the cluster split.
+        ("interactive.rs", interactive_production_joined()),
     ];
     for (file, source) in production {
         let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(source);
@@ -2160,8 +2255,16 @@ fn guard_parent_attributed_envelopes_use_loop_turn_id() {
     // the rewake event minting (log_rewake_events, REQ-SHADOW-041).
     let expected: &[(&str, usize)] = &[("rpc.rs", 2), ("run.rs", 2), ("interactive.rs", 3)];
     for (file, expected_count) in expected {
-        let source = cli_source(file);
-        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let non_test = if *file == "interactive.rs" {
+            interactive_production_joined()
+        } else {
+            let source = cli_source(file);
+            source
+                .split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&source)
+                .to_owned()
+        };
         let actual = non_test.matches("agent.parent_envelope(").count();
         assert_eq!(
             actual, *expected_count,
@@ -2190,23 +2293,12 @@ fn test_fork_sites_classified_for_task_store() {
     // /resume picker's fork went with it. The scan therefore walks FILE BY
     // FILE — concatenating the layer first would let one file's trailing
     // function swallow the next file's header, and the `enclosing` resolution
-    // below depends on real file boundaries.
+    // below depends on real file boundaries. The file list is DISCOVERED so a
+    // fork that moves into a new submodule stays in scope.
     let mut files: Vec<String> = Vec::new();
-    for file in [
-        "interactive.rs",
-        "interactive/routes.rs",
-        "interactive/input/mod.rs",
-        "interactive/input/editor.rs",
-        "interactive/input/panels.rs",
-        "interactive/input/overlays.rs",
-        "interactive/input/menu.rs",
-    ] {
-        let text = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src")
-                .join(file),
-        )
-        .unwrap_or_else(|e| panic!("{file} readable: {e}"));
+    for path in interactive_layer_files() {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
         files.push(
             text.split("\n#[cfg(test)]")
                 .next()
@@ -2360,26 +2452,15 @@ fn test_minimal_session_never_arms_reload_watcher() {
     // resolves instantly and would otherwise win every select — the
     // 97afaf5 F2 hot-loop shape).
     // Batch B18: the select arm moved to `input/wake/mod.rs`, the spawn gate
-    // stayed in the loop's setup — the guard reads both.
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = std::fs::read_to_string(manifest.join("src/interactive.rs"))
-        .expect("interactive source reads");
-    let wake = std::fs::read_to_string(
-        manifest
-            .join("src")
-            .join("interactive")
-            .join("input")
-            .join("wake")
-            .join("mod.rs"),
-    )
-    .expect("wake select reads");
+    // stayed in the loop's setup — the guard reads the whole layer (the
+    // spawn gate may itself move between plan files later).
+    let source = interactive_production_joined();
     assert!(
         source.contains(
             "let (reload_signal_rx, reload_watcher_stop) = if startup_profile.is_minimal() {"
         ),
         "the watcher spawn is gated on the Minimal profile"
     );
-    let source = format!("{source}\n{wake}");
     assert!(
         source.contains("}, if reload_signal_rx.is_some() => {"),
         "the select arm carries the existence precondition"
