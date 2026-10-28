@@ -1244,9 +1244,10 @@ async fn test_full_loop_read_edit_verify() {
             .iter()
             .any(|k| matches!(k, EventKind::TextDelta { .. }))
     );
-    // Order: tool_call precedes its tool_result. Contract 219 refines
-    // the gap: the call's `tool_call_started` record lands between the
-    // two — call → started → result.
+    // Order: tool_call precedes its tool_result. Contracts 219/236 refine
+    // the gap: the call's `tool_call_started` record lands right after it,
+    // and its `tool_call_finished` end boundary lands before the result —
+    // call → started → finished → result.
     let read_idx = kinds
         .iter()
         .position(|k| matches!(k, EventKind::ToolCall { tool_name, .. } if tool_name == "read"))
@@ -1255,7 +1256,11 @@ async fn test_full_loop_read_edit_verify() {
         matches!(kinds[read_idx + 1], EventKind::ToolCallStarted { .. }),
         "the call's start record follows the call"
     );
-    let result_after_read = kinds[read_idx + 2];
+    assert!(
+        matches!(kinds[read_idx + 2], EventKind::ToolCallFinished { .. }),
+        "the call's end boundary precedes its result (contract 236)"
+    );
+    let result_after_read = kinds[read_idx + 3];
     assert!(matches!(result_after_read, EventKind::ToolResult { .. }));
 }
 
@@ -2105,8 +2110,17 @@ async fn test_deterministic_replay() {
     // round, observed as a load flake).
     let normalize_duration = |events: &mut [shadow_protocol::Event]| {
         for event in events.iter_mut() {
-            if let shadow_protocol::EventKind::ToolResult { duration_ms, .. } = &mut event.kind {
-                *duration_ms = Some(0);
+            match &mut event.kind {
+                shadow_protocol::EventKind::ToolResult { duration_ms, .. } => {
+                    *duration_ms = Some(0);
+                }
+                // The end boundary (contract 236) carries the SAME real-clock
+                // measurement, so it is the same scheduling noise and is
+                // normalized in the same pass.
+                shadow_protocol::EventKind::ToolCallFinished { duration_ms, .. } => {
+                    *duration_ms = 0;
+                }
+                _ => {}
             }
         }
     };
@@ -12984,8 +12998,11 @@ fn test_versioning_registers_permission_granted() {
     // lua_run_report kind at v27 / contract 227, and the
     // workspace_dirs_changed kind at v28 / contract 232, and the
     // tool_result notice field at v29 / REQ-SHADOW-036, and the
-    // hook_rewake completion kind at v30 / REQ-SHADOW-041).
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 33);
+    // hook_rewake completion kind at v30 / REQ-SHADOW-041, the
+    // provider_adapted kind at v31, the resource_alert kind at v32, the
+    // destructive skill_tool_denied retirement at v33 / contract 234, and
+    // the tool_call_finished end boundary at v34 / contract 236).
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 34);
     let event = Event {
         seq: 2,
         ts: chrono::Utc::now(),
@@ -13157,9 +13174,10 @@ fn test_versioning_registers_turn_usage_event() {
     // v18 / contract 204's 2026-09-17 revision, and the
     // tool_call_started record at v22 / contract 219, and the
     // tool_result notice field at v29 / REQ-SHADOW-036, and the
-    // hook_rewake completion kind at v30 / REQ-SHADOW-041). The kind
+    // hook_rewake completion kind at v30 / REQ-SHADOW-041, and the
+    // tool_call_finished end boundary at v34 / contract 236). The kind
     // roundtrips through serde snake_case.
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 33);
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 34);
     let event = Event {
         seq: 1,
         ts: chrono::Utc::now(),

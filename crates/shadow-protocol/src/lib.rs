@@ -296,7 +296,17 @@ pub use uri::{file_path, file_url};
 /// such a line is migrated on load by rewriting the row into a neutral
 /// `debug_trace` — the row COUNT is preserved because seq continuity is a
 /// load-time invariant. `skill_activated` survives (observation record).
-pub const CURRENT_SESSION_VERSION: u32 = 33;
+///
+/// v33 -> v34 is NEW event vocabulary (contract 236): the
+/// `tool_call_finished` EVENT kind joins the vocabulary — the per-call END
+/// boundary, symmetric to contract 219's `tool_call_started`. It exists
+/// because a batch emits its tool results only after EVERY call resolves, so
+/// a result could not answer "is this particular call still running". The
+/// HEADER shape is unchanged and older files never contain the kind — the
+/// step is an identity on the header, and writing into a pre-v34 file omits
+/// the line (a bounded observability loss: the same duration still rides the
+/// result).
+pub const CURRENT_SESSION_VERSION: u32 = 34;
 
 /// The wire version that introduced the runtime resource-alert kind
 /// (REQ-SHADOW-047): `resource_alert`. NEW vocabulary, not an additive

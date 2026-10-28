@@ -827,6 +827,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: destructive event step — skill_tool_denied rows rewrite to debug_trace (seq preserved)",
     )
     .expect("shipped session v33 migration registers");
+    // Contract 236: the `tool_call_finished` event kind joins the vocabulary
+    // — the per-call END boundary symmetric to contract 219's start record.
+    // NEW vocabulary on EVENT lines only, header identity, no data migration
+    // (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 34,
+            surface: Surface::Session,
+            description: "tool observability: tool_call_finished end boundary kind".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v34 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

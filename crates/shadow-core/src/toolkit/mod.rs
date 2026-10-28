@@ -13,7 +13,10 @@ pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
     QuestionNotify, answered_text, build_outcome, clarify_feedback,
 };
-pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
+pub use orchestrator::{
+    CompletionWitness, ResultLimits, ToolFinishRecord, ToolFinishSender, ToolOrchestrator,
+    ToolStartSender,
+};
 pub use park::{ParkResolve, ParkSlot};
 pub use queued_prompts::{QueuedOrigin, QueuedPrompt, QueuedPrompts};
 pub use skill_activation::{

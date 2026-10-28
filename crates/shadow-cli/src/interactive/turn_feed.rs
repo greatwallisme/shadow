@@ -1331,9 +1331,24 @@ pub(crate) async fn drive_loop(
                     .activity
                     .tick
                     .is_multiple_of(shadow_tui::render::ACTIVITY_BLINK_TICKS);
+                // Contract 236: the running tool cards' live elapsed advances
+                // on that SAME 500ms flip rather than on every 100ms tick, so
+                // a silent tool run still costs only the 2 frames/second
+                // contract 176 budgets for it while the clock visibly counts.
+                // The value is derived from the start record's ts, never
+                // accumulated, so a skipped or parked tick cannot drift it. A
+                // changed head text marks this frame dirty inside the same
+                // paint decision below.
+                let clocks_advanced = !dialog_parked
+                    && blink_flip
+                    && model.advance_live_tool_clocks(chrono::Utc::now());
                 if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
                     && !dialog_parked
-                    && (frame_dirty || model.stats != stats_before || blink_flip || compacting_flip)
+                    && (frame_dirty
+                        || clocks_advanced
+                        || model.stats != stats_before
+                        || blink_flip
+                        || compacting_flip)
                 {
                     frame_dirty = false;
                     if terminal

@@ -1911,12 +1911,21 @@ impl AgentLoop {
         // batch is still in flight. The sender moves into the orchestrator,
         // so the channel closes exactly when the batch ends.
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // Contract 236: the per-call END channel — the symmetric boundary.
+        // The orchestrator sends a record the moment one call's execution
+        // wrap returns, which in any multi-call batch is long before that
+        // call's tool_result (results are emitted only after the whole batch
+        // resolves). Without this, a card whose call already returned kept
+        // counting until its siblings finished.
+        let (finished_tx, mut finished_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::toolkit::ToolFinishRecord>();
         let tool_future = orchestrator.execute_asked_witnessed(
             Arc::clone(self.deps.context()),
             tool_calls.clone(),
             &asked_ids,
             Arc::clone(&tool_witness),
             Some(started_tx),
+            Some(finished_tx),
         );
         tokio::pin!(tool_future);
         let mut live = live_receiver;
@@ -1979,6 +1988,10 @@ impl AgentLoop {
                                 self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
                                     .await;
                             }
+                            while let Ok(finished) = finished_rx.try_recv() {
+                                self.emit_tool_finished(&finished, &tool_calls, turn_id, events)
+                                    .await;
+                            }
                             interrupted = false;
                             outcomes = Some(outcome);
                         }
@@ -1998,6 +2011,15 @@ impl AgentLoop {
                     self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
                         .await;
                 }
+                // Contract 236: a call's execution wrap returned — announce
+                // it right away so a running card's clock stops at its real
+                // end instead of at the batch's. Same placement discipline as
+                // the start arm: below the cancel arm, and the completion
+                // face drains the tail through `try_recv`.
+                Some(finished) = finished_rx.recv() => {
+                    self.emit_tool_finished(&finished, &tool_calls, turn_id, events)
+                        .await;
+                }
                 outcome = &mut tool_future => {
                     // Drain any records that raced the completion before
                     // surfacing the outcomes: they are already on the bus
@@ -2015,6 +2037,14 @@ impl AgentLoop {
                     // drain here, ahead of the ToolResult events below.
                     while let Ok(call_id) = started_rx.try_recv() {
                         self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                            .await;
+                    }
+                    // Contract 236: the racing end boundaries drain in the
+                    // same place and for the same reason — every finish must
+                    // land before its result, or a replay would see a stopped
+                    // clock after the resolved card.
+                    while let Ok(finished) = finished_rx.try_recv() {
+                        self.emit_tool_finished(&finished, &tool_calls, turn_id, events)
                             .await;
                     }
                     interrupted = false;
@@ -2058,6 +2088,13 @@ impl AgentLoop {
             // silent — the queued face is exactly the absence of a record.
             while let Ok(call_id) = started_rx.try_recv() {
                 self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                    .await;
+            }
+            // Contract 236: calls that finished before the interrupt keep
+            // their honest end boundary too — the salvage vector below keeps
+            // their REAL results, so the clock that stopped is the truth.
+            while let Ok(finished) = finished_rx.try_recv() {
+                self.emit_tool_finished(&finished, &tool_calls, turn_id, events)
                     .await;
             }
             // Completed calls keep their REAL results (witness-cloned at
@@ -2246,6 +2283,48 @@ impl AgentLoop {
                 kind: EventKind::ToolCallStarted {
                     call_id: call_id.to_owned(),
                     tool_name,
+                },
+                origin: None,
+            },
+        )
+        .await;
+    }
+
+    /// Emits one `tool_call_finished` record (contract 236): the end boundary
+    /// symmetric to [`Self::emit_tool_started`]. Fired the moment one call's
+    /// execution wrap returns — for a batch that is usually long before the
+    /// call's `tool_result`, because results wait for every sibling.
+    ///
+    /// `duration_ms` is the orchestrator's own measurement, i.e. the SAME
+    /// number the paired result will carry. A panic backfill carries `None`
+    /// and emits nothing: no measurement exists, and such a card's clock is
+    /// retired by the turn-end archival anyway.
+    async fn emit_tool_finished(
+        &mut self,
+        finished: &crate::toolkit::ToolFinishRecord,
+        tool_calls: &[ToolCallRequest],
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(duration_ms) = finished.duration_ms else {
+            return;
+        };
+        let tool_name = tool_calls
+            .iter()
+            .find(|call| call.call_id == finished.call_id)
+            .map(|call| call.tool_name.clone())
+            .unwrap_or_default();
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.deps.now(),
+                turn_id: turn_id.to_owned(),
+                kind: EventKind::ToolCallFinished {
+                    call_id: finished.call_id.clone(),
+                    tool_name,
+                    ok: finished.ok,
+                    duration_ms,
                 },
                 origin: None,
             },

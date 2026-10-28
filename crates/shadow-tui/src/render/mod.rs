@@ -486,6 +486,40 @@ pub struct ToolCard {
                   variant's size within the large_enum_variant threshold the plain Vec blew"
     )]
     subagent_rows: Option<Box<Vec<SubagentRow>>>,
+    /// The `tool_call_started` record's envelope `ts` — the wall-clock instant
+    /// the call actually began running (contract 219's queued/running
+    /// boundary, whose ts core stamps at the same point its own `duration_ms`
+    /// clock starts). `None` on a queued card and on every pre-219 session
+    /// line. Used only to derive a running card's live elapsed - the finished
+    /// card keeps reading the authoritative `duration_ms` off its result.
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Milliseconds the call has been running, refreshed by the interactive
+    /// loop's tick ([`Model::advance_live_tool_clocks`]). The render layer
+    /// never reads a wall clock itself: the same discipline `Activity`'s
+    /// `elapsed_secs` follows, and the reason the wrap measure and the draw
+    /// provably see one instant instead of two reads 1ms apart. `None` while
+    /// the card is queued or finished, so the head's duration tail renders
+    /// from the result's `duration_ms` exactly as before.
+    pub live_elapsed_ms: Option<u64>,
+    /// The `tool_call_finished` record this card's call produced (contract
+    /// 236) — the call's execution wrap returned, carrying the authoritative
+    /// duration. Set the moment the end boundary arrives (usually long
+    /// before the batch's results), which is what stops the head's clock at
+    /// the real end. `None` while the call is queued or still running, and
+    /// on every pre-v34 session line (the record's vocabulary floor), where
+    /// the card falls back to counting until its result lands.
+    pub finished: Option<ToolFinished>,
+}
+
+/// The end boundary one tool card folded (contract 236).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolFinished {
+    /// The execution verdict the wrap reported. NOT used to draw the head
+    /// marker: the result's own `ok` owns that face, and the two agree
+    /// (both read the same outcome).
+    pub ok: bool,
+    /// The authoritative execution duration, milliseconds.
+    pub duration_ms: u64,
 }
 
 /// One live subagent progress row (contract 187). Lives inside the `task`
@@ -593,6 +627,9 @@ impl ToolCard {
             preview_cache: std::sync::OnceLock::new(),
             attached_notices: Vec::new(),
             subagent_rows: None,
+            started_at: None,
+            live_elapsed_ms: None,
+            finished: None,
         }
     }
 
@@ -629,6 +666,30 @@ impl ToolCard {
                 .get("background")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
+    }
+
+    /// True when the call is genuinely mid-execution — the ONE predicate the
+    /// live clock, the head's duration-tail source and the target tail's
+    /// color all read (contract 236), so the three faces cannot disagree
+    /// about which state the card is in. Three facts, each load-bearing:
+    /// - `live` — the card belongs to an in-flight turn. BOTH exits from the
+    ///   running state retire it in their own fold: the result fold
+    ///   ([`Model::apply_tool_result`]) and the turn-end/replay archival
+    ///   ([`Model::clear_live_tool_cards`]). That is what keeps a finished
+    ///   call on its authoritative `duration_ms`, and keeps a crash-cut
+    ///   replay or an interrupted turn from rendering a frozen `· 12.4s` as
+    ///   if the call were still going.
+    /// - `started_at` — the anchor the elapsed is derived from. Its presence
+    ///   IS contract 219's queued/running boundary (one fold writes both), so
+    ///   a queued card is excluded by construction rather than by a second,
+    ///   redundant flag.
+    /// - `finished.is_none()` — the execution wrap has NOT returned. Once the
+    ///   end boundary arrives the call is provably done even though its
+    ///   result is still queued behind the batch's other calls; that is the
+    ///   whole point of contract 236's end record.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.live && self.started_at.is_some() && self.finished.is_none()
     }
 
     /// The one-line readable summary (contract 131), computed once and
@@ -2585,8 +2646,15 @@ pub fn activity_glyph(color_mode: ColorMode, tick: u32, streaming: bool) -> (cha
             },
         ),
         ColorMode::TrueColor => {
+            // The breathing sweep (contract 131 revision, 2026-10-28 floor
+            // raise): 180..=236 over the 8 phases. The old 110..=236 band put
+            // the first half of every blink cycle at 43..=71% gray — an
+            // operator-reported legibility defect on the one row that answers
+            // "is it still working". The band is narrower, the sweep is still
+            // 8 phases and the glyph flip still carries the cadence, so the
+            // animation reads the same while staying readable in every phase.
             let phase = (tick % 8) as u8;
-            let value = 110_u8.saturating_add(phase.saturating_mul(18));
+            let value = 180_u8.saturating_add(phase.saturating_mul(8));
             (
                 if solid { '●' } else { '◌' },
                 Color::Rgb(value, value, value),
@@ -3074,6 +3142,20 @@ fn format_duration_ms(duration_ms: u64) -> String {
     }
 }
 
+/// The head row's duration tail slot (contracts 219/236): ` · 1.5s` when a
+/// duration exists, the empty string when it does not. ONE slot serves both
+/// regimes — a finished card passes the result's authoritative `duration_ms`,
+/// a running card passes its tick-refreshed live elapsed — so the number
+/// counts in place and cannot jump format when the result lands. Every
+/// caller that renders the tail goes through this function, which is what
+/// keeps the wrap measure and the styled draw on the same bytes.
+#[must_use]
+fn live_duration_tail(duration_ms: Option<u64>) -> String {
+    duration_ms
+        .map(|ms| format!(" \u{b7} {}", format_duration_ms(ms)))
+        .unwrap_or_default()
+}
+
 /// One timeline tool card's display rows (contract 151): the same row texts
 /// feed the styled renderer and the wrap estimator, so the two cannot drift
 /// (the 140 single-source discipline applied to cards). Contract 177: the
@@ -3320,13 +3402,18 @@ fn tool_card_rows(card: &ToolCard, task_tails: &[Vec<String>], _width: usize) ->
     // mirrors the styled render byte-for-byte (contract 140/177 single
     // source); the color split happens at styled draw time only. The
     // duration tail (contract 219) rides the same single source — the wrap
-    // measure must see the exact text the styled draw renders.
-    let duration_tail = card
-        .result
-        .as_ref()
-        .and_then(|result| result.duration_ms)
-        .map(|ms| format!(" \u{b7} {}", format_duration_ms(ms)))
-        .unwrap_or_default();
+    // measure must see the exact text the styled draw renders. A RUNNING
+    // card renders its live elapsed in the same slot (contract 236): one
+    // position, one formatter, so the number simply keeps counting where the
+    // finished duration will land. A call whose END BOUNDARY arrived but
+    // whose result has not (the common shape in any multi-call batch) renders
+    // the authoritative duration in that same slot, so the clock stops at the
+    // real end instead of running on until its siblings finish.
+    let duration_tail = match &card.result {
+        Some(result) => live_duration_tail(result.duration_ms),
+        None if card.is_running() => live_duration_tail(card.live_elapsed_ms),
+        None => live_duration_tail(card.finished.map(|finished| finished.duration_ms)),
+    };
     rows.push(CardRow {
         text: format!(
             "{marker} {}({}){duration_tail}",
@@ -3878,8 +3965,20 @@ impl Model {
             // flips the card from queued to running. Fired only for calls
             // that actually began executing.
             EventKind::ToolCallStarted { call_id, .. } => {
-                self.apply_tool_call_started(&call_id);
+                self.apply_tool_call_started(&call_id, event.ts);
             }
+            // The running/finished boundary (contract 236): an end record
+            // stops the card's live clock at the REAL end. Without it a card
+            // whose call already returned kept counting until the whole
+            // batch's results landed — the operator-visible defect where the
+            // first of two serial bash calls showed 9.8s, 11.8s… for work
+            // that finished at 8s.
+            EventKind::ToolCallFinished {
+                call_id,
+                ok,
+                duration_ms,
+                ..
+            } => self.apply_tool_call_finished(&call_id, ok, duration_ms),
             EventKind::ToolResult {
                 call_id,
                 ok,
@@ -4817,6 +4916,14 @@ impl Model {
     pub fn clear_live_tool_cards(&mut self) {
         for block in &mut self.blocks {
             if let TimelineBlock::Tool { card, .. } = block {
+                // Retiring `live` is the WHOLE archival: `ToolCard::is_running`
+                // gates on it, so an interrupted call (no result, ever) stops
+                // being running, stops being advanced, and renders no duration
+                // tail — instead of freezing a number that would read as a
+                // live measurement (contract 236). The anchor itself stays put
+                // because two other faces still want it: the delegation rows'
+                // `Interrupted` freeze reads `started_at`, and a resolved
+                // card's finished face never consulted it in the first place.
                 card.live = false;
             }
         }
@@ -5111,18 +5218,110 @@ impl Model {
     }
 
     /// Marks the call's card RUNNING (contract 219): the `tool_call_started`
-    /// record is the queued/running boundary. An unknown or evicted call id
-    /// is ignored silently — a start for a card the timeline no longer holds
-    /// is bookkeeping, not a fold error worth a warning notice.
-    fn apply_tool_call_started(&mut self, call_id: &str) {
+    /// record is the queued/running boundary. `started_at` is that record's
+    /// envelope `ts` — core stamps it at the same instant its `duration_ms`
+    /// clock starts, so the live elapsed and the finished duration share one
+    /// origin and the number does not jump when the result lands. An unknown
+    /// or evicted call id is ignored silently — a start for a card the
+    /// timeline no longer holds is bookkeeping, not a fold error worth a
+    /// warning notice.
+    fn apply_tool_call_started(
+        &mut self,
+        call_id: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) {
         for block in &mut self.blocks {
             if let TimelineBlock::Tool { card, .. } = block
                 && card.call_id == call_id
             {
                 card.started = true;
+                card.started_at = Some(started_at);
+                card.live_elapsed_ms = Some(0);
                 return;
             }
         }
+    }
+
+    /// Folds the end boundary (contract 236): the call's execution wrap
+    /// returned, so the card stops counting AT ITS REAL END rather than at
+    /// the batch's end. This is what makes two serial bash calls legible —
+    /// the first one freezes at its own duration while the second runs.
+    ///
+    /// `duration_ms` is authoritative (the same measurement the paired
+    /// result carries), so the card keeps rendering an exact number; the
+    /// result that follows later replaces nothing visible, it only adds the
+    /// result body. The card is NOT marked resolved here (`live` stays until
+    /// the result lands): the result fold is what renders the ✓/✗ head and
+    /// the result rows, and claiming that early would show an empty success
+    /// card. An unknown or evicted call id is ignored silently, matching the
+    /// start fold.
+    fn apply_tool_call_finished(&mut self, call_id: &str, ok: bool, duration_ms: u64) {
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool { card, height } = block
+                && card.call_id == call_id
+            {
+                card.finished = Some(ToolFinished { ok, duration_ms });
+                // The live clock is NOT cleared here: `is_running` already
+                // returns false once `finished` is set, so both the tail and
+                // `advance_live_tool_clocks` ignore the stale value. Clearing
+                // it would be a second, unverifiable way to state the same
+                // fact.
+                height.invalidate();
+                self.invalidate_wrapped_height();
+                return;
+            }
+        }
+    }
+
+    /// Refreshes every running card's live elapsed against `now` (the
+    /// interactive loop's tick calls this, exactly like it injects
+    /// `Activity::elapsed_secs` — the render layer stays clock-free).
+    /// Returns whether any rendered head text changed, so the caller can
+    /// decide on a repaint instead of paying one per tick.
+    ///
+    /// Only a card that is live, started, and still result-less is running
+    /// (contract 219's middle state); a queued or finished card keeps no live
+    /// elapsed at all, so its head renders from the result's `duration_ms`
+    /// exactly as before. The edited block's height memo is invalidated only
+    /// when the formatted tail actually changes width or text — a tail that
+    /// re-renders to the same string cannot move a wrap boundary.
+    pub fn advance_live_tool_clocks(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let mut changed = false;
+        for block in &mut self.blocks {
+            let TimelineBlock::Tool { card, height } = block else {
+                continue;
+            };
+            if !card.is_running() {
+                continue;
+            }
+            let Some(started_at) = card.started_at else {
+                continue;
+            };
+            let elapsed =
+                u64::try_from((now - started_at).num_milliseconds().max(0)).unwrap_or_default();
+            if card.live_elapsed_ms == Some(elapsed) {
+                continue;
+            }
+            // The head text only changes when the FORMATTED tail does: the
+            // elapsed advances every tick but the formatter collapses
+            // sub-tenth-of-a-second steps under a second and whole tenths
+            // above it, so most tick pairs re-render the same string and must
+            // not invalidate a height memo.
+            let before = card
+                .live_elapsed_ms
+                .map(|ms| live_duration_tail(Some(ms)))
+                .unwrap_or_default();
+            card.live_elapsed_ms = Some(elapsed);
+            let after = live_duration_tail(Some(elapsed));
+            if before != after {
+                height.invalidate();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_wrapped_height();
+        }
+        changed
     }
 
     /// Adjusts the streamed-text scroll offset by `delta` rows.
@@ -8192,6 +8391,22 @@ impl Renderer {
                 // attribution changes.
                 CardRowClass::Head => {
                     let text = row.text;
+                    // A card whose call has ACTUALLY started reads its target
+                    // tail (and the duration riding it) at the terminal's
+                    // default foreground instead of the dim state color
+                    // (contract 236, 2026-10-28 operator-reported field
+                    // finding: the summary and the elapsed clock were the
+                    // darkest text on screen exactly while the operator was
+                    // watching them). This covers the running state AND the
+                    // finished-but-result-not-yet-emitted state that every
+                    // multi-call batch produces — the row the operator reads
+                    // to see what that call cost. The blink glyph stays the
+                    // running signal, and the two genuinely quiet states keep
+                    // their documented color: queued (never started) and an
+                    // archived/interrupted card stay dim, the finished card
+                    // keeps ✓ green / ✗ red once its result lands.
+                    let started_ever = card.live && card.started_at.is_some();
+                    let target_color = if started_ever { None } else { color };
                     let marker_end = text.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
                     if marker_end > 0 {
                         let (marker, rest) = text.split_at(marker_end);
@@ -8210,7 +8425,15 @@ impl Renderer {
                         let (marker, marker_color) =
                             match (&card.result, card.live, card.started, running_marker) {
                                 (None, true, false, _) => ("\u{25cc}".to_string(), color),
-                                (None, true, true, Some((glyph, glyph_color))) => {
+                                // The blink applies to a call that is STILL
+                                // executing only (contract 236): once the end
+                                // boundary lands the call is done, so its
+                                // marker stops animating and goes calm — the
+                                // same reasoning as the turn-end archival,
+                                // applied per call instead of per turn.
+                                (None, true, true, Some((glyph, glyph_color)))
+                                    if card.is_running() =>
+                                {
                                     (glyph.to_string(), Some(glyph_color))
                                 }
                                 _ => (marker.to_owned(), color),
@@ -8221,7 +8444,7 @@ impl Renderer {
                                 rest[..name_end].to_owned(),
                                 Some(self.tool_family_color(&card.tool_name)),
                             ),
-                            self.span(rest[name_end..].to_owned(), color),
+                            self.span(rest[name_end..].to_owned(), target_color),
                         ]));
                     } else {
                         out.push(Line::from(self.span(text, color)));
@@ -8901,6 +9124,18 @@ mod tests {
             r#"{{"seq":{seq},"ts":"{MOCK_TS}","turn_id":"turn-1","kind":{kind}}}"#
         ))
         .expect("valid event json")
+    }
+
+    /// An event with an explicitly controlled `ts` (contract 236's clock
+    /// tests need anchors other than the fixed MOCK_TS).
+    fn ev_with_ts(seq: u64, ts: chrono::DateTime<chrono::Utc>, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts,
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        }
     }
 
     fn turn_started() -> Event {
@@ -10478,6 +10713,454 @@ mod tests {
                 .any(|l| l.contains("\u{b7} ") && l.contains("Bash")),
             "no duration tail without the field: {lines:?}"
         );
+    }
+
+    #[test]
+    fn test_running_card_renders_a_live_elapsed_in_the_finished_duration_slot() {
+        // Contract 236 (2026-10-28 operator field finding): a RUNNING card
+        // used to show no elapsed at all — the head's duration tail read the
+        // result's `duration_ms` exclusively, so it was absent until the very
+        // end. The live elapsed now renders in the SAME slot, through the same
+        // formatter, so the number counts in place instead of appearing once.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_call_started());
+        let started_at = model
+            .blocks
+            .back()
+            .and_then(|block| match block {
+                TimelineBlock::Tool { card, .. } => card.started_at,
+                _ => None,
+            })
+            .expect("the start record anchors the live clock");
+        assert_eq!(
+            started_at.to_rfc3339(),
+            "2026-01-01T00:00:00+00:00",
+            "the anchor is the tool_call_started record's own ts"
+        );
+
+        // Before any tick the tail is 0ms — the card is provably running.
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 0ms")),
+            "a started card renders its live elapsed from t=0: {lines:?}"
+        );
+
+        // The clock is injected, never read: advancing it is the loop's job.
+        let advanced =
+            model.advance_live_tool_clocks(started_at + chrono::Duration::milliseconds(1500));
+        assert!(advanced, "a changed tail text reports a repaint is needed");
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 1.5s")),
+            "the live elapsed uses the finished formatter: {lines:?}"
+        );
+
+        // The result replaces the live clock with the authoritative duration
+        // in the same slot — no duplication, no format jump.
+        model.apply(tool_result_with_duration(1500));
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 1.5s")),
+            "the finished duration lands in the same slot: {lines:?}"
+        );
+        assert!(
+            !model.blocks.iter().any(|block| matches!(
+                block,
+                TimelineBlock::Tool { card, .. } if card.live_elapsed_ms.is_some_and(|ms| ms != 1500)
+            )),
+            "the result does not leave a competing live clock behind"
+        );
+    }
+
+    #[test]
+    fn test_queued_and_finished_cards_carry_no_live_elapsed() {
+        // Contract 236 boundary: the live clock belongs to the running state
+        // alone. A queued card has no start record, a finished card has the
+        // authoritative duration — neither may render a second, competing
+        // elapsed, and neither may be advanced by the tick.
+        let mut queued = Model::new();
+        queued.apply(tool_call());
+        assert!(
+            queued
+                .blocks
+                .back()
+                .is_some_and(|block| matches!(block, TimelineBlock::Tool { card, .. }
+                    if card.started_at.is_none() && card.live_elapsed_ms.is_none())),
+            "a queued card holds no clock"
+        );
+        assert!(
+            !queued.advance_live_tool_clocks(chrono::Utc::now()),
+            "the tick never advances a queued card"
+        );
+        let lines = render_lines(&mut queued, 80, 24);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} ")),
+            "a queued card renders no duration tail: {lines:?}"
+        );
+
+        let mut finished = Model::new();
+        finished.apply(tool_call());
+        finished.apply(tool_call_started());
+        finished.apply(tool_result_with_duration(2000));
+        assert!(
+            !finished.advance_live_tool_clocks(chrono::Utc::now() + chrono::Duration::hours(1)),
+            "the tick never advances a finished card"
+        );
+        let lines = render_lines(&mut finished, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 2.0s")),
+            "the finished card keeps its authoritative duration: {lines:?}"
+        );
+    }
+
+    /// Builds the two-serial-bash state at the moment #1's end boundary has
+    /// landed and #2 has started — the exact window the field defect showed.
+    fn two_serial_bash_after_first_finished() -> (Model, chrono::DateTime<chrono::Utc>) {
+        let t0 = chrono::DateTime::from_timestamp(1_767_225_600, 0).expect("t0");
+        let mut model = Model::new();
+        model.apply(ev_with_ts(
+            1,
+            t0,
+            EventKind::ToolCall {
+                call_id: "c1".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({"command": "sleep 8"}),
+            },
+        ));
+        model.apply(ev_with_ts(
+            2,
+            t0,
+            EventKind::ToolCall {
+                call_id: "c2".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({"command": "sleep 8 again"}),
+            },
+        ));
+        model.apply(ev_with_ts(
+            3,
+            t0,
+            EventKind::ToolCallStarted {
+                call_id: "c1".to_owned(),
+                tool_name: "bash".to_owned(),
+            },
+        ));
+        // #1's wrap returns at 8s: the end boundary lands NOW, long before
+        // either result does (results wait for the whole batch).
+        model.apply(ev_with_ts(
+            4,
+            t0 + chrono::Duration::milliseconds(8_000),
+            EventKind::ToolCallFinished {
+                call_id: "c1".to_owned(),
+                tool_name: "bash".to_owned(),
+                ok: true,
+                duration_ms: 8_000,
+            },
+        ));
+        model.apply(ev_with_ts(
+            5,
+            t0 + chrono::Duration::milliseconds(8_000),
+            EventKind::ToolCallStarted {
+                call_id: "c2".to_owned(),
+                tool_name: "bash".to_owned(),
+            },
+        ));
+        model.advance_live_tool_clocks(t0 + chrono::Duration::milliseconds(12_000));
+        (model, t0)
+    }
+
+    #[test]
+    fn test_serial_batch_stops_the_finished_calls_clock() {
+        // Contract 236, the operator-reported field defect: with two serial
+        // bash calls, results are emitted only after BOTH resolve, so the
+        // first card used to keep counting (9.8s, 11.8s…) for work that
+        // finished at 8s. The end boundary stops it at its own duration.
+        let (mut model, t0) = two_serial_bash_after_first_finished();
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sleep 8") && l.contains("\u{b7} 8.0s")),
+            "#1's clock STOPS at its real end while #2 runs: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("sleep 8") && l.contains("\u{b7} 12.0s")),
+            "the finished call never keeps counting: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("again") && l.contains("\u{b7} 4.0s")),
+            "#2 counts from its own start: {lines:?}"
+        );
+        // The state behind that text: the end boundary retires the running
+        // state, and no later tick can revive the clock.
+        assert!(
+            model
+                .blocks
+                .iter()
+                .any(|b| matches!(b, TimelineBlock::Tool { card, .. }
+                if card.call_id == "c1" && !card.is_running() && card.finished.is_some())),
+            "the end boundary retires the running state"
+        );
+        model.advance_live_tool_clocks(t0 + chrono::Duration::milliseconds(60_000));
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sleep 8") && l.contains("\u{b7} 8.0s")),
+            "#1 stays frozen at its authoritative duration: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_finished_but_unresolved_card_draws_static_and_readable() {
+        // The DRAW face of the same state — the head row the operator reads.
+        // #1 must not animate like running work (its call is over), and its
+        // tail keeps the readable default foreground instead of falling back
+        // to dim: it is the row that reports what that call cost, and a dim
+        // row is exactly the defect contract 236 fixes.
+        let (model, _t0) = two_serial_bash_after_first_finished();
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let finished_block = model
+            .blocks
+            .iter()
+            .find(|b| matches!(b, TimelineBlock::Tool { card, .. } if card.call_id == "c1"))
+            .expect("#1 card");
+        let mut drawn = Vec::new();
+        // The blink phase is the HOLLOW glyph on purpose: a card that still
+        // counted as running would draw it, so this distinguishes the two
+        // states instead of passing on the on-phase glyph either way.
+        renderer.push_block_lines(
+            finished_block,
+            80,
+            &mut drawn,
+            Some(('\u{25cc}', Color::Cyan)),
+            &|_| Vec::new(),
+        );
+        let head = drawn.remove(0);
+        assert_eq!(
+            &*head.spans[0].content, "\u{25cf}",
+            "a finished-but-unresolved card keeps the static marker, not the blink glyph"
+        );
+        assert_eq!(
+            head.spans.last().expect("target tail").style.fg,
+            None,
+            "the finished call's tail stays at the default foreground, not dim"
+        );
+    }
+
+    #[test]
+    fn test_archived_running_card_renders_no_frozen_tail() {
+        // Contract 236 boundary (the replay face): a crash-cut replay or an
+        // interrupted turn leaves a started card that never gets a result.
+        // `clear_live_tool_cards` retires its anchor, so `is_running` goes
+        // false and the head renders NO tail — a frozen `· 12.4s` would claim
+        // a live measurement that stopped hours ago, and re-arming the clock
+        // on the next turn is the 2026-09-14 defect this archival exists for.
+        // A card that DID get its result keeps its own duration: its finished
+        // face never consulted the anchor.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_call_started());
+        let started_at = model
+            .blocks
+            .back()
+            .and_then(|block| match block {
+                TimelineBlock::Tool { card, .. } => card.started_at,
+                _ => None,
+            })
+            .expect("running anchor");
+        assert!(model.advance_live_tool_clocks(started_at + chrono::Duration::seconds(12)));
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 12.0s")),
+            "in flight the live clock renders: {lines:?}"
+        );
+
+        model.clear_live_tool_cards();
+        assert!(
+            model
+                .blocks
+                .iter()
+                .any(|block| matches!(block, TimelineBlock::Tool { card, .. }
+                    if !card.is_running())),
+            "the archival retires the running state"
+        );
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} ")),
+            "an archived interrupted card shows no frozen tail: {lines:?}"
+        );
+        assert!(
+            !model.advance_live_tool_clocks(started_at + chrono::Duration::hours(1)),
+            "an archived card can never be advanced again"
+        );
+
+        let mut resolved = Model::new();
+        resolved.apply(tool_call());
+        resolved.apply(tool_call_started());
+        resolved.apply(tool_result_with_duration(2000));
+        resolved.clear_live_tool_cards();
+        let lines = render_lines(&mut resolved, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Bash") && l.contains("\u{b7} 2.0s")),
+            "the archival leaves a resolved card's authoritative duration intact: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_live_clock_refresh_only_invalidates_on_a_changed_tail() {
+        // Contract 236 perf discipline: the tick fires twice a second for the
+        // whole life of a call, and the formatter's renderings are what decide
+        // whether a refresh is a real change. Under a second every value moves
+        // (whole milliseconds); at and over a second the string only moves on
+        // a 100ms boundary (`1.5s` covers 1500..=1599ms). A refresh that
+        // re-renders the same string must not drop the block's height memo
+        // (contract 185), or every tick re-wraps the card for nothing.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_call_started());
+        let started_at = model
+            .blocks
+            .back()
+            .and_then(|block| match block {
+                TimelineBlock::Tool { card, .. } => card.started_at,
+                _ => None,
+            })
+            .expect("start anchor");
+        assert!(
+            model.advance_live_tool_clocks(started_at + chrono::Duration::milliseconds(1500)),
+            "0ms -> 1500ms changes the tail"
+        );
+        assert!(
+            !model.advance_live_tool_clocks(started_at + chrono::Duration::milliseconds(1540)),
+            "1500ms -> 1540ms both render `1.5s`: no invalidation"
+        );
+        assert_eq!(
+            super::format_duration_ms(1500),
+            super::format_duration_ms(1540),
+            "the premise: both sit in the same tenth-of-a-second bucket"
+        );
+        assert!(
+            model.advance_live_tool_clocks(started_at + chrono::Duration::milliseconds(1600)),
+            "1540ms -> 1600ms crosses into `1.6s`"
+        );
+    }
+
+    #[test]
+    fn test_running_card_target_tail_reads_default_foreground() {
+        // Contract 236: the running card's target tail — the summary AND the
+        // live elapsed riding it — used to take `palette.dim` (DarkGray), the
+        // darkest text on screen at exactly the moment the operator watches
+        // it. It now reads at the terminal default foreground; the finished
+        // and queued faces keep their documented state colors.
+        let palette = Palette::default();
+        let renderer = Renderer::new(palette, ColorMode::TrueColor);
+
+        let mut running = Model::new();
+        running.apply(tool_call());
+        running.apply(tool_call_started());
+        let running_line = {
+            let mut lines = Vec::new();
+            renderer.push_block_lines(
+                running.blocks.back().expect("running card"),
+                80,
+                &mut lines,
+                None,
+                &|_| Vec::new(),
+            );
+            lines.remove(0)
+        };
+        let target = running_line
+            .spans
+            .last()
+            .expect("the target tail is the last span");
+        assert!(
+            target.content.starts_with('('),
+            "the last span is the target tail: {target:?}"
+        );
+        assert_eq!(
+            target.style.fg, None,
+            "the running target tail reads at the terminal default foreground"
+        );
+
+        let mut finished = Model::new();
+        finished.apply(tool_call());
+        finished.apply(tool_result_with_duration(1500));
+        let finished_line = {
+            let mut lines = Vec::new();
+            renderer.push_block_lines(
+                finished.blocks.back().expect("finished card"),
+                80,
+                &mut lines,
+                None,
+                &|_| Vec::new(),
+            );
+            lines.remove(0)
+        };
+        assert_eq!(
+            finished_line.spans.last().expect("target tail").style.fg,
+            Some(palette.ok),
+            "the finished card keeps its green state color"
+        );
+
+        let mut queued = Model::new();
+        queued.apply(tool_call());
+        let queued_line = {
+            let mut lines = Vec::new();
+            renderer.push_block_lines(
+                queued.blocks.back().expect("queued card"),
+                80,
+                &mut lines,
+                None,
+                &|_| Vec::new(),
+            );
+            lines.remove(0)
+        };
+        assert_eq!(
+            queued_line.spans.last().expect("target tail").style.fg,
+            Some(palette.dim),
+            "the queued face stays dim on purpose — its face IS `quiet`"
+        );
+    }
+
+    #[test]
+    fn test_activity_truecolor_breathing_floor_stays_legible() {
+        // Contract 131 revision (2026-10-28): the breathing sweep's darkest
+        // phase used to be 110/255 (43% gray) — the operator-reported
+        // legibility defect on the one row that answers "is it still
+        // working". The floor is now 180 and the whole band stays under full
+        // white, so the 8-phase sweep still reads as motion.
+        let floor = super::activity_glyph(ColorMode::TrueColor, 0, false).1;
+        let Color::Rgb(value, _, _) = floor else {
+            panic!("truecolor activity color is an Rgb value: {floor:?}");
+        };
+        assert_eq!(value, 180, "the darkest breathing phase is 180/255");
+        let brightest = super::activity_glyph(ColorMode::TrueColor, 7, false).1;
+        let Color::Rgb(top, _, _) = brightest else {
+            panic!("truecolor activity color is an Rgb value: {brightest:?}");
+        };
+        assert_eq!(top, 236, "the brightest phase is unchanged");
+        assert!(top > value, "the sweep still advances across the 8 phases");
     }
 
     #[test]

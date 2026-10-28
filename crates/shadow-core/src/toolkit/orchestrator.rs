@@ -147,7 +147,8 @@ impl ToolOrchestrator {
         calls: Vec<ToolCallRequest>,
         asked: &std::collections::HashSet<String>,
     ) -> Vec<ToolCallOutcome> {
-        self.execute_batch(ctx, calls, asked, None, None).await
+        self.execute_batch(ctx, calls, asked, None, None, None)
+            .await
     }
 
     /// Executes a batch with a per-call completion witness (contract 197 fix
@@ -162,9 +163,17 @@ impl ToolOrchestrator {
         asked: &std::collections::HashSet<String>,
         witness: Arc<CompletionWitness>,
         starts: Option<ToolStartSender>,
+        finishes: Option<ToolFinishSender>,
     ) -> Vec<ToolCallOutcome> {
-        self.execute_batch(ctx, calls, asked, Some(&witness), starts.as_ref())
-            .await
+        self.execute_batch(
+            ctx,
+            calls,
+            asked,
+            Some(&witness),
+            starts.as_ref(),
+            finishes.as_ref(),
+        )
+        .await
     }
 
     async fn execute_batch(
@@ -174,6 +183,7 @@ impl ToolOrchestrator {
         asked: &std::collections::HashSet<String>,
         witness: Option<&CompletionWitness>,
         starts: Option<&ToolStartSender>,
+        finishes: Option<&ToolFinishSender>,
     ) -> Vec<ToolCallOutcome> {
         let limits = self.limits;
         let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
@@ -239,6 +249,7 @@ impl ToolOrchestrator {
                     asked,
                     witness,
                     starts,
+                    finishes,
                 )
                 .await;
                 index = segment_end;
@@ -271,6 +282,10 @@ impl ToolOrchestrator {
                     None => panicked_outcome(call_id, None),
                 };
                 witness_push(witness, &outcome);
+                // Contract 236: the serial call's end boundary — this is the
+                // record that lets a later sibling's queued card coexist with
+                // a stopped clock on the one that already returned.
+                finish_push(finishes, &outcome);
                 outcomes[order] = Some(outcome);
                 index += 1;
             }
@@ -289,9 +304,10 @@ impl ToolOrchestrator {
 /// vector never shrinks (which would misattribute call ids).
 #[expect(
     clippy::too_many_arguments,
-    reason = "contract 219 adds the per-call start sink alongside the existing witness; \
-              the parameter list mirrors execute_batch's flat call shape and the two \
-              optional channels read clearest as plain parameters, not as a bundle"
+    reason = "contracts 219/236 add the per-call start and finish sinks alongside the \
+              existing witness; the parameter list mirrors execute_batch's flat call \
+              shape and the optional channels read clearest as plain parameters, not as \
+              a bundle"
 )]
 async fn run_parallel_segment(
     outcomes: &mut [Option<ToolCallOutcome>],
@@ -302,6 +318,7 @@ async fn run_parallel_segment(
     asked: &std::collections::HashSet<String>,
     witness: Option<&CompletionWitness>,
     starts: Option<&ToolStartSender>,
+    finishes: Option<&ToolFinishSender>,
 ) {
     let ids: Vec<(usize, String)> = segment
         .iter()
@@ -337,6 +354,9 @@ async fn run_parallel_segment(
                 // Witnessed the moment it resolves (contract 197): a hung
                 // sibling must not bury a finished call's real result.
                 witness_push(witness, &outcome);
+                // Contract 236: the end boundary rides the SAME moment — this
+                // call is done, regardless of how long its siblings take.
+                finish_push(finishes, &outcome);
                 outcomes[order] = Some(outcome);
             }
             Err(joined) => {
@@ -375,6 +395,30 @@ pub type CompletionWitness = std::sync::Mutex<Vec<ToolCallOutcome>>;
 /// never run (unknown tool, hook denial) never send.
 pub type ToolStartSender = tokio::sync::mpsc::UnboundedSender<String>;
 
+/// One call's end boundary (contract 236), sent the moment its execution
+/// wrap returns. Deliberately NOT the tool result: a batch emits results
+/// only after every call resolves, so the result cannot answer "is this
+/// particular call still running". Carries the same measured duration the
+/// result will later carry (one measurement inside the wrap), so a consumer
+/// needs no result to render an exact elapsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolFinishRecord {
+    /// The call this boundary closes.
+    pub call_id: String,
+    /// The execution verdict the wrap reported.
+    pub ok: bool,
+    /// The authoritative execution duration, when the wrap produced one
+    /// (`None` for a panic backfill — no measurement exists, and a zero
+    /// would claim one).
+    pub duration_ms: Option<u64>,
+}
+
+/// Per-call finish sink (contract 236) — the end counterpart of
+/// [`ToolStartSender`]. Only an actually-run call sends: refusals issued
+/// before any execution (unknown tool, invalid slot) never emit a start, so
+/// they never emit a finish either.
+pub type ToolFinishSender = tokio::sync::mpsc::UnboundedSender<ToolFinishRecord>;
+
 /// Records one resolved outcome into the witness, when one is attached.
 /// A poisoned witness degrades to an empty one — the interrupt path then
 /// backfills everything as interrupted, the pre-fix behavior.
@@ -385,6 +429,24 @@ fn witness_push(witness: Option<&CompletionWitness>, outcome: &ToolCallOutcome) 
     if let Ok(mut slot) = witness.lock() {
         slot.push(outcome.clone());
     }
+}
+
+/// Announces one call's end boundary (contract 236). Called at exactly the
+/// points where an EXECUTED call's outcome becomes known, so the record's
+/// arrival order matches the real completion order — which is the whole
+/// point: in a serial batch the first call's boundary lands while its
+/// siblings are still queued behind it.
+fn finish_push(finishes: Option<&ToolFinishSender>, outcome: &ToolCallOutcome) {
+    let Some(sink) = finishes else {
+        return;
+    };
+    let _ = sink.send(ToolFinishRecord {
+        call_id: outcome.call_id.clone(),
+        ok: outcome.ok,
+        duration_ms: outcome
+            .duration
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    });
 }
 
 /// A `tool panicked` outcome for a call whose task panicked. The real panic
@@ -1205,6 +1267,7 @@ mod tests {
                 vec![call(0, "c0", "panic_read")],
                 &std::collections::HashSet::new(),
                 Arc::clone(&witness),
+                None,
                 None,
             )
             .await;

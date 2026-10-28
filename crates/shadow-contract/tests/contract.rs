@@ -44,7 +44,7 @@ fn test_session_version22_registration_and_roundtrip() {
     // duration-bearing `tool_result` line ride migration VERBATIM (no data
     // transform), and a synthetic v34 header is refused with
     // UnknownVersion.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -72,16 +72,16 @@ fn test_session_version22_registration_and_roundtrip() {
         22,
         "the start family is v22 vocabulary"
     );
-    let v34 = json!({
+    let future = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v34).expect_err("v34 must be refused with UnknownVersion");
+    let refused = migrate_header(&future).expect_err("v35 must be refused with UnknownVersion");
     assert!(matches!(
         &refused,
         shadow_contract::migration::MigrationError::UnknownVersion { .. }
@@ -95,7 +95,7 @@ fn test_session_version23_registration_and_roundtrip() {
     // `skill_tool_denied` line ride migration VERBATIM (no data
     // transform), and a synthetic v34 header is refused with
     // UnknownVersion.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -108,7 +108,7 @@ fn test_session_version23_registration_and_roundtrip() {
     );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33
+        34
     );
     let lines = [
         r#"{"format":"shadow-session","version":23,"session_id":"s","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#.to_owned(),
@@ -154,16 +154,16 @@ fn test_session_version23_registration_and_roundtrip() {
         23,
         "the skill family is v23 vocabulary"
     );
-    let v34 = json!({
+    let future = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v34).expect_err("v34 must be refused with UnknownVersion");
+    let refused = migrate_header(&future).expect_err("v35 must be refused with UnknownVersion");
     assert!(matches!(
         &refused,
         shadow_contract::migration::MigrationError::UnknownVersion { .. }
@@ -184,7 +184,7 @@ fn test_v21_file_loads_under_v22() {
     let migrated = migrate_session_lines(&refs).expect("a v21 file loads");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 33, "header rides to the current version");
+    assert_eq!(header["version"], 34, "header rides to the current version");
     assert_eq!(migrated[1], lines[1], "event line preserved verbatim");
     let event: shadow_protocol::Event =
         serde_json::from_str(&migrated[1]).expect("the legacy result reads");
@@ -479,10 +479,10 @@ fn test_session_version_three_registered_and_v2_loads() {
     // still loads and migrates through the identity steps, and the
     // changelog registers the shipped extensions. Versions are pinned to
     // literals: these ARE the v2->..->v22 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33
+        34
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -498,11 +498,11 @@ fn test_session_version_three_registered_and_v2_loads() {
         migrated.applied,
         vec![
             3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33
+            26, 27, 28, 29, 30, 31, 32, 33, 34
         ],
-        "the v2->..->v33 identity steps apply"
+        "the v2->..->v34 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 33);
+    assert_eq!(migrated.header["version"], 34);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
@@ -575,7 +575,7 @@ fn test_session_version6_registration_and_roundtrip() {
     // ... v19->v20->v21->v22 steps); the kinds roundtrip through serde snake_case
     // tagging; a synthetic v34 header is refused with VersionTooNew
     // (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
@@ -651,8 +651,8 @@ fn test_session_version6_registration_and_roundtrip() {
     );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33,
-        "changelog latest session version is the literal 33"
+        34,
+        "changelog latest session version is the literal 34"
     );
     for kind in versioned_kinds() {
         let event = shadow_protocol::Event {
@@ -669,23 +669,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v34 = json!({
+    let future = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v34)
-        .expect_err("v34 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&future)
+        .expect_err("v35 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 34,
-                current: 33
+                found: 35,
+                current: 34
             }
         ),
         "wrong refusal shape: {refused:?}"
@@ -713,7 +713,7 @@ fn test_session_version_v13() {
     // header field rides v19, the origin field rides v20, the 216
     // stream-retry face rides v21, the 219 start-observability face
     // rides v22).
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 13),
@@ -732,11 +732,11 @@ fn test_session_version_v13() {
     assert_eq!(
         migrated.applied,
         vec![
-            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ],
-        "exactly the v13..v33 steps apply (v33 is the destructive skill_tool_denied rewrite)"
+        "exactly the v13..v34 steps apply (v33 is the destructive skill_tool_denied rewrite)"
     );
-    assert_eq!(migrated.header["version"], 33);
+    assert_eq!(migrated.header["version"], 34);
 }
 
 #[test]
@@ -751,7 +751,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     // version through the registered identity steps — every event
     // preserved verbatim, the additive forms deserializing cleanly when
     // absent (the additive default).
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let v7_header = json!({
         "format": "shadow-session",
         "version": 7,
@@ -768,7 +768,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
     assert_eq!(
-        header["version"], 33,
+        header["version"], 34,
         "header bumped to the current version"
     );
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
@@ -804,7 +804,7 @@ fn test_v10_session_reads_unchanged() {
     assert_eq!(migrated.len(), 2, "header + event, nothing dropped");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 33, "header rides to the current version");
+    assert_eq!(header["version"], 34, "header rides to the current version");
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
     // The zero-migration read face: the line parses with origin absent.
     let event: shadow_protocol::Event = serde_json::from_str(event_line).expect("event reads");
@@ -979,7 +979,7 @@ fn test_wire_v27_migration_and_probe() {
     // header) and names the lua_run_report kind; the changelog's session
     // surface rides to 29; a synthetic v34 header is refused with
     // UnknownVersion.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -992,18 +992,18 @@ fn test_wire_v27_migration_and_probe() {
     );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33
+        34
     );
-    let v34 = json!({
+    let future = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v34).expect_err("v34 must be refused with UnknownVersion");
+    let refused = migrate_header(&future).expect_err("v35 must be refused with UnknownVersion");
     assert!(matches!(
         &refused,
         shadow_contract::migration::MigrationError::UnknownVersion { .. }
@@ -1014,7 +1014,7 @@ fn test_wire_v27_migration_and_probe() {
 fn test_v28_registered_in_migration_chain() {
     // Contract 232: the v28 additive step is registered (identity on the
     // header) in BOTH registries — the migration chain AND the changelog.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -1043,7 +1043,7 @@ fn test_v29_registered_in_migration_chain() {
     // REQ-SHADOW-036: the v29 additive step (the `tool_result` `notice`
     // field) is registered (identity on the header) in BOTH registries —
     // the migration chain AND the changelog.
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -1078,7 +1078,7 @@ fn test_v30_registered_in_migration_chain() {
     // registries — the migration chain AND the changelog — and an older
     // reader refuses a v34 file as version-too-new (a classified
     // rejection, never a mid-stream deserialize failure).
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -1091,11 +1091,11 @@ fn test_v30_registered_in_migration_chain() {
     );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33
+        34
     );
     let header = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
@@ -1103,14 +1103,14 @@ fn test_v30_registered_in_migration_chain() {
     })
     .to_string();
     let refused = migrate_header(&header).expect_err(
-        "a v34 header refuses (the same classified path an older reader takes against v33)",
+        "a v35 header refuses (the same classified path an older reader takes against v34)",
     );
     assert!(
         matches!(
             refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 34,
-                current: 33
+                found: 35,
+                current: 34
             }
         ),
         "the too-new file refuses as version-too-new: {refused:?}"
@@ -1124,7 +1124,7 @@ fn test_v32_registered_in_migration_chain() {
     // registries — the migration chain AND the changelog — and an older
     // reader refuses a v34 file as version-too-new (a classified rejection,
     // never a mid-stream deserialize failure).
-    assert_eq!(CURRENT_SESSION_VERSION, 33);
+    assert_eq!(CURRENT_SESSION_VERSION, 34);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -1137,11 +1137,11 @@ fn test_v32_registered_in_migration_chain() {
     );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        33
+        34
     );
     let header = json!({
         "format": "shadow-session",
-        "version": 34,
+        "version": 35,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
@@ -1149,14 +1149,14 @@ fn test_v32_registered_in_migration_chain() {
     })
     .to_string();
     let refused = migrate_header(&header).expect_err(
-        "a v34 header refuses (the same classified path an older reader takes against v33)",
+        "a v35 header refuses (the same classified path an older reader takes against v34)",
     );
     assert!(
         matches!(
             refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 34,
-                current: 33
+                found: 35,
+                current: 34
             }
         ),
         "the too-new file refuses as version-too-new: {refused:?}"

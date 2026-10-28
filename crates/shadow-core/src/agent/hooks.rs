@@ -412,6 +412,10 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // the pre/post tool-use faces own the veto and outcome surfaces — a
         // start face would be a third hook with no decision to make.
         | EventKind::ToolCallStarted { .. }
+        // Contract 236: the end boundary is the same frame-shaped
+        // bookkeeping — a start face would be a third hook with no decision
+        // to make, and an end face would duplicate post_tool_use.
+        | EventKind::ToolCallFinished { .. }
         | EventKind::ReasoningDelta { .. }
         | EventKind::ReasoningText { .. }
         | EventKind::AssistantText { .. }

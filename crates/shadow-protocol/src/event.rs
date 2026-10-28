@@ -332,6 +332,29 @@ pub enum EventKind {
     /// running one. The paired [`EventKind::ToolResult`]'s `duration_ms`
     /// measures from this point, queue wait excluded.
     ToolCallStarted { call_id: String, tool_name: String },
+    /// A call actually STOPPED executing (contract 236): the end boundary
+    /// symmetric to [`EventKind::ToolCallStarted`]. Emitted the moment the
+    /// orchestrator's per-call execution wrap returns — which for a batch is
+    /// usually LONG before that call's [`EventKind::ToolResult`], because
+    /// results are emitted only after the whole batch resolves.
+    ///
+    /// Two consumers need the distinction: the timeline, whose running cards
+    /// must stop counting at the real end instead of at the batch's end, and
+    /// the wedged-turn warning, which must not keep escalating a call that
+    /// already finished while a later sibling runs.
+    ///
+    /// Carries the authoritative `duration_ms` — the same value the paired
+    /// result will carry, both read the one measurement taken inside the
+    /// execution wrap — so a consumer holding this record needs no result to
+    /// render an exact elapsed. `ok` is the execution verdict. The result
+    /// BODY stays on the result: the aggregate-budget pass can still rewrite
+    /// it after this point, so this record deliberately carries no reference.
+    ToolCallFinished {
+        call_id: String,
+        tool_name: String,
+        ok: bool,
+        duration_ms: u64,
+    },
     /// A permission decision was requested (decision ∈ allow/deny/ask).
     PermissionRequest {
         permission_kind: String,
@@ -1034,6 +1057,7 @@ impl EventKind {
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::ToolCallStarted { .. } => "tool_call_started",
+            Self::ToolCallFinished { .. } => "tool_call_finished",
             Self::SkillActivated { .. } => "skill_activated",
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
@@ -1269,6 +1293,14 @@ impl EventKind {
             // version — a v21 reader deserializes the line with the field
             // defaulting to absent.
             Self::ToolCallStarted { .. } => 22,
+            // The end boundary is v34 vocabulary (contract 236): the kind
+            // appears only when an orchestrated call's execution wrap
+            // returned. Writing into a pre-v34 header file OMITS the line
+            // (the established downgrade discipline — a bounded
+            // observability loss, and the result that follows still carries
+            // the same duration_ms) instead of emitting a shape an older
+            // reader would reject.
+            Self::ToolCallFinished { .. } => 34,
             // The skill activation record is v23 vocabulary (contract 217,
             // narrowed to observation by contract 234): the kind appears
             // only when a skill activation was recorded. Writing into a
@@ -1393,9 +1425,9 @@ impl EventKind {
     #[must_use]
     pub fn tool_name(&self) -> Option<&str> {
         match self {
-            Self::ToolCall { tool_name, .. } | Self::ToolCallStarted { tool_name, .. } => {
-                Some(tool_name)
-            }
+            Self::ToolCall { tool_name, .. }
+            | Self::ToolCallStarted { tool_name, .. }
+            | Self::ToolCallFinished { tool_name, .. } => Some(tool_name),
             Self::ToolResult { tool_name, .. } => tool_name.as_deref(),
             Self::PermissionRequest { tool, .. }
             | Self::PermissionGranted { tool, .. }
@@ -3366,7 +3398,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
@@ -3639,7 +3671,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the
@@ -4739,7 +4771,7 @@ mod tests {
         assert_eq!(kind.type_name(), "resource_alert");
         assert_eq!(kind.min_session_version(), 32);
         assert_eq!(crate::SESSION_VERSION_RESOURCE_ALERT, 32);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 33);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
         assert!(!kind.is_audit_event(), "self-observation is not audited");
         assert!(kind.persists_mid_turn(None), "a parent alert persists");
         let EventKind::ResourceAlert { alert, .. } = &kind else {

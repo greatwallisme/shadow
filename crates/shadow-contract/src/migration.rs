@@ -436,6 +436,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "event lines carrying skill_tool_denied become debug_trace rows (seq preserved)",
             rewrite_retired_skill_tool_denied,
         ),
+        // v33 -> v34 is NEW event vocabulary (contract 236): the
+        // `tool_call_finished` kind joins the vocabulary — the per-call END
+        // boundary symmetric to contract 219's start record. The HEADER shape
+        // is unchanged and older files never contain the kind, so the step is
+        // an identity on the header.
+        step(
+            34,
+            "tool observability: tool_call_finished end boundary kind",
+            "header unchanged; event lines gain the additive tool_call_finished kind",
+        ),
     ]
 }
 

@@ -1628,6 +1628,81 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   那么 read 卡追加 `⎿ Loaded <path>` 行且无独立 notice；无 read 卡时
   降级为独立 `Loaded module instructions:` notice（事实不丢）
 
+<!-- 来源: shadow-236-tui-running-card-live-elapsed (2026-10-28 现场反馈) -->
+### Rule: running-card-legible — 运行中工具卡可读且实时计时
+
+场景: 运行中头行渲染实时已耗时（critical）
+  标签: critical
+  测试:
+    过滤: test_running_card_renders_a_live_elapsed_in_the_finished_duration_slot
+    层级: 单元
+  假设 回合在飞，工具卡已收到 `tool_call_started` 且 `ToolResult` 未到
+  当 循环 tick 以起跑 `ts` 为锚推进实时时钟
+  那么 头行尾以完成态同一格式化口径渲染已耗时（`· 0ms` / `· 1.5s`），
+      结果到达后由权威 `duration_ms` 在同一槽位原地接续、格式不跳变
+
+场景: 仅运行态持有实时时钟
+  测试:
+    过滤: test_queued_and_finished_cards_carry_no_live_elapsed
+    层级: 单元
+  假设 卡分别处于 queued（无起跑记录）与 finished（有结果）两态
+  当 tick 推进实时时钟并渲染
+  那么 两态均无实时耗时段、且不被 tick 推进；finished 保持权威 `duration_ms`
+
+场景: 归档卡不渲染冻结耗时段
+  测试:
+    过滤: test_archived_running_card_renders_no_frozen_tail
+    层级: 单元
+  假设 已起跑卡在回合结束/重放归档时仍无结果（中断或崩溃重放）
+  当 归档后渲染并再次推进时钟
+  那么 头行无耗时段（不渲冻结数字、不再被推进）；已出结果卡保留自己的时长
+
+场景: tick 刷新仅在格式化结果变化时失效高度缓存
+  测试:
+    过滤: test_live_clock_refresh_only_invalidates_on_a_changed_tail
+    层级: 单元
+  假设 运行中卡的实时耗时跨过同一格式化桶（1500ms → 1540ms 同为 `1.5s`）
+  当 tick 刷新
+  那么 同桶刷新不失效块高度缓存且不请求重绘，跨桶刷新才失效
+      （契约 185 缓存纪律 + 契约 176 的 2fps 预算）
+
+场景: 运行中摘要与时长取终端默认前景
+  测试:
+    过滤: test_running_card_target_tail_reads_default_foreground
+    层级: 单元
+  假设 卡分别处于 running / finished / queued 三态
+  当 styled 绘制头行
+  那么 running 的目标摘要与实时时长取终端默认前景（不再是 dim），
+      finished 保持绿/红状态色，queued 保持 dim
+
+场景: 活动行 TrueColor 呼吸亮度下限可读
+  测试:
+    过滤: test_activity_truecolor_breathing_floor_stays_legible
+    层级: 单元
+  假设 TrueColor 模式下取活动字形 8 个相位的颜色
+  当 逐相位取亮度
+  那么 最低相位为 180（旧值 110 在半个周期内偏暗），最高相位仍为 236，
+      8 相位仍单调推进（呼吸感保留）
+
+场景: 串行批量中先结束的调用时钟立即停住（critical）
+  标签: critical
+  测试:
+    过滤: test_serial_batch_stops_the_finished_calls_clock
+    层级: 单元
+  假设 同一批量两个串行 bash 调用，第一个 8s 结束并已收到 `tool_call_finished`，
+      第二个在其后起跑；整批 `ToolResult` 尚未发出
+  当 时钟推进到第二个调用已跑 4s（即第一个若仍在计时会显示 12s）
+  那么 第一个卡头显示 `· 8.0s`（其权威时长）且不再增长，
+      第二个显示 `· 4.0s`（从自己的起跑锚点算）；第一个已退出运行态
+
+场景: 已结束未出结果的卡绘制为静态且可读
+  测试:
+    过滤: test_finished_but_unresolved_card_draws_static_and_readable
+    层级: 单元
+  假设 卡已收到 `tool_call_finished` 但其 `ToolResult` 未到，帧处于 blink 空心相位
+  当 styled 绘制卡头
+  那么 标记为静态 `●`（不再随帧闪烁），目标摘要与时长保持终端默认前景（不回落 dim）
+
 <!-- 来源: shadow-151-m4-timeline-merge-tool-visibility -->
 ### Rule: expand-keybinding — Ctrl-O 展开
 
