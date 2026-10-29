@@ -2662,6 +2662,88 @@ fn test_planning_injects_plan_on_prompt_face() {
 }
 
 #[test]
+fn test_planning_steady_state_injection_asks_for_findings_to_be_written() {
+    // 2026-10-29 field defect. The steady-state tail line named findings.md
+    // only as something to READ ("Read findings.md for research context;
+    // update progress.md after each phase ..."). Nothing in the injected body
+    // ever asked for a WRITE, and the only place that did — the SETUP block —
+    // fires only while a file is missing. A session that created all three
+    // files with `plan_init` therefore never saw the rule, and two 2026-10-29
+    // plans left findings.md byte-identical to the skeleton (890 bytes).
+    //
+    // The guard is behavioural, not textual: with an unchanged plan the hook
+    // is silent on the second fire (cache discipline), so this must assert on
+    // the FIRST fire of a fresh session — the one that actually reaches the
+    // model.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    for name in ["findings.md", "progress.md"] {
+        std::fs::write(
+            project
+                .join(".planning")
+                .join("2026-10-24-probe")
+                .join(name),
+            "placeholder\n",
+        )
+        .expect("companion writes");
+    }
+    let binding = hook_for(&load, "user_prompt_submit");
+    let context = json!({
+        "event": "user_prompt_submit",
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-0000000000aa",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(!out.is_empty(), "a fresh session gets the view: {out}");
+    assert!(
+        !out.contains("SETUP NEEDED"),
+        "no file is missing, so the SETUP block must not be the carrier: {out}"
+    );
+    // Every one of the three files must be paired with a WRITE, and the
+    // timing must be the contract's own wording (single source), not a
+    // paraphrase invented at this call site.
+    for (name, when) in [
+        ("findings.md", "after ANY discovery"),
+        ("progress.md", "throughout the session"),
+        ("task_plan.md", "after each phase"),
+    ] {
+        let needle = format!("write {name} {when}");
+        assert!(
+            out.contains(&needle),
+            "the steady-state line asks to `{needle}`: {out}"
+        );
+    }
+}
+
+#[test]
+fn test_planning_timing_line_matches_the_contract_table() {
+    // The single source: `templates.CONTRACT` is the only place that says
+    // which file is written when. `templates.timing_line()` and the SETUP
+    // block's contract listing must both derive from it, so their wording
+    // cannot drift apart the way the 2026-10-29 tail line drifted.
+    //
+    // Asserted through the Lua module itself (not by grepping the source):
+    // a paraphrase at any call site would still satisfy a source scan.
+    let (load, _project, _guard) = planning_load();
+    let sandbox = std::sync::Arc::clone(&load.hooks[0].sandbox);
+    let value = sandbox
+        .eval("local t = require('lib.templates'); return t.timing_line()")
+        .expect("templates loads");
+    let line = sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(
+        line,
+        "write task_plan.md after each phase, write findings.md after ANY \
+         discovery, write progress.md throughout the session",
+        "the timing line is derived from the contract rows"
+    );
+}
+
+#[test]
 fn test_planning_view_suppression_skips_unchanged_plan() {
     // The cache discipline: the second fire with an unchanged plan injects
     // nothing. This is what keeps the tail-anchored injection from breaking

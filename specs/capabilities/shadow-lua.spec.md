@@ -1019,6 +1019,28 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 第二次触发
   Then 输出为空（不注入），保持 provider 前缀稳定（输出：注入正文字节）
 
+场景: 稳态注入携带三份文件的写入时机
+  测试:
+    过滤: test_planning_steady_state_injection_asks_for_findings_to_be_written
+    层级: 集成
+  假设 三份计划文件都已存在（无缺失文件，故 SETUP 块不出现），且是新会话首回合
+  当 `user_prompt_submit` 触发
+  Then 注入体为 task_plan.md / findings.md / progress.md 各给出一条**写**指令及
+    其时序（`after each phase` / `after ANY discovery` / `throughout the session`），
+    且该措辞由 `templates.CONTRACT` 单源派生
+  论证: 2026-10-29 现场缺陷——尾句此前只把 findings.md 放在「读」的位置，已建齐
+    三份文件的会话再也收不到「要往里写」的规程，两份计划因此把 findings.md 留成
+    与模板逐字节相同的空骨架（890 字节）
+
+场景: 写入时机文案单源化
+  测试:
+    过滤: test_planning_timing_line_matches_the_contract_table
+    层级: 集成
+  假设 `lib/templates` 被装载
+  当 调用 `templates.timing_line()`
+  Then 返回值逐字等于由 `templates.CONTRACT` 三行派生的时机句（每条都带动词、顺序
+    与表格一致）；调用点自行改写措辞会使该场景变红
+
 场景: 计划变更后重新注入
   测试:
     过滤: test_planning_changed_plan_reinjects

@@ -176,6 +176,14 @@ Record errors promptly, including the attempt number and resolution. Change the 
 ]]
 
 -- 文件契约：三个文件各自的用途与更新时机（上游 SKILL.md 的 File Purposes 表）。
+--
+-- 这张表是「什么时候该写哪个文件」的单源：稳态注入尾句、SETUP 块的契约清单与
+-- `plan_init` 的返回文案都从它派生。**别再另写一份措辞**——2026-10-29 的现场
+-- 缺陷正是这样长出来的：稳态尾句只说 "Read findings.md"，`plan_init` 的回执只说
+-- "fill in ## Goal and the phases"，于是「findings 要往里写东西」这条规程只活在
+-- SETUP 块里，而 SETUP 块只在文件缺失时出现。用 `plan_init` 一次建齐三份文件
+-- 的会话从此再也收不到它，两份 2026-10-29 的计划因此把 findings.md 留成了空骨架
+-- （与模板逐字节相同，890 字节）。
 templates.CONTRACT = {
   {
     name = "task_plan.md",
@@ -193,6 +201,25 @@ templates.CONTRACT = {
     when = "Throughout the session",
   },
 }
+
+-- 契约的一行式时机句：「写这个文件」必须显式说出来。
+--
+-- 上游 SKILL.md 的 File Purposes 表是「用途 + 何时更新」，而 lua 移植此前只把
+-- 它当人读的文档渲染成 SETUP 块清单。模型的指令面必须含**动词**：只说
+-- "Read findings.md" 的尾句是一条读指令，`write` 从未被要求。
+local function lower_first(text)
+  return (text:gsub("^(%u)", string.lower))
+end
+
+-- 每条都带动词：写成 "write A after x, B after y" 时第二个动词会被省略，
+-- 模型读起来就成了一条含糊的并列项。
+function templates.timing_line()
+  local parts = {}
+  for _, row in ipairs(templates.CONTRACT) do
+    parts[#parts + 1] = string.format("write %s %s", row.name, lower_first(row.when))
+  end
+  return table.concat(parts, ", ")
+end
 
 -- 生成规程：让模型能自己从零把三份文件建起来，不必翻 Lua 源码。
 --
@@ -212,9 +239,14 @@ templates.RULES = [[How to create the three planning files (read once, then foll
    - every phase carries `- **Status:** pending|in_progress|complete`
    Keep the English token spelling even in a translated document — the same
    file is read by other hosts that grep for it byte-exactly.
-3. Write `findings.md` and `progress.md` from their skeletons. They are free
-   prose with fixed sections; nothing parses them, so keep or add sections as
-   the work needs.
+3. Fill `findings.md` and `progress.md` as the work proceeds — the skeletons
+   are empty on purpose, an untouched skeleton means the discovery was never
+   recorded. `findings.md` is the durable knowledge base: the moment you learn
+   something that a later turn would otherwise have to re-derive (a measured
+   number, a root cause, a rejected alternative, a file path that mattered),
+   append it under the matching section in the same turn. `progress.md` is the
+   chronological log. Neither is parsed, so keep or add sections as the work
+   needs — but the content has to get in there.
 4. Point the project at the plan: write the slug into
    `.planning/.active_plan`. Without it the plugin falls back to the newest
    plan directory by mtime, which is ambiguous when several plans exist.

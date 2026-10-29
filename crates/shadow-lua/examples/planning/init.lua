@@ -147,10 +147,23 @@ local function compose_injection(dir, scope, how, view, text, head_lines)
       truncated = progress_truncated,
     })
   end
+  -- 稳态尾句：三份文件的**更新时机**，措辞由 templates.CONTRACT 单源派生。
+  --
+  -- 2026-10-29 现场缺陷：这一行此前是 "Read findings.md for research context;
+  -- update progress.md after each phase and mark phase status in task_plan.md
+  -- when it changes."——findings.md 只出现在**读**的位置。整份注入体里没有任何
+  -- 一句要求写 findings，而唯一写它的是 SETUP 块（只在文件缺失时出现）。
+  -- 于是用 `plan_init` 一次建齐三份文件的会话，从建库那一刻起就再也收不到
+  -- 「findings 要往里写」这条规程：两次 2026-10-29 的计划都把 findings.md
+  -- 留成了与模板逐字节相同的空骨架。
+  --
+  -- 读指令仍保留（findings 是后续回合的上下文来源），但写指令必须在场，
+  -- 且两个动词绑定到同一份契约表，不再靠人记。
   sections[#sections + 1] = string.format(
-    "[%s] Read findings.md for research context; update progress.md after each "
-      .. "phase and mark phase status in task_plan.md when it changes.",
-    LABEL
+    "[%s] Keep the plan files current — read findings.md for research context, "
+      .. "and %s.",
+    LABEL,
+    templates.timing_line()
   )
 
   local body = table.concat(sections, "\n\n")
@@ -713,12 +726,19 @@ shadow.register_tool(
       if refused then
         return refused
       end
+      -- 回执必须点出全部三份文件的下一步，不只是 task_plan.md。
+      --
+      -- 2026-10-29 现场缺陷：这条回执此前只说 "fill in ## Goal and the phases"
+      -- （只有 task_plan.md），findings.md / progress.md 建完就再没被提起过。
+      -- 模型随后照着回执做，两份计划都把 findings.md 留成了空骨架。
       return string.format(
-        "%s in %s.%s Next: fill in ## Goal and the phases, then keep "
-          .. "**Status:** current as you work.",
+        "%s in %s.%s Next: fill in ## Goal and the phases, then %s. These "
+          .. "skeletons are empty on purpose — an untouched file records "
+          .. "nothing.",
         table.concat(parts, "; "),
         dir,
-        pointer_note
+        pointer_note,
+        templates.timing_line()
       )
     end)
     if not ok then
