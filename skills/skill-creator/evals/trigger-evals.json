@@ -1,0 +1,16 @@
+[
+  {"query": "我想给 shadow 写一个新技能，帮我起草 SKILL.md", "should_trigger": true},
+  {"query": "help me write a skill that extracts invoice totals from pdfs", "should_trigger": true},
+  {"query": "my code-review skill never gets picked up by the model, how do I fix that", "should_trigger": true},
+  {"query": "is this skill description any good? .shadow/skills/deploy/SKILL.md", "should_trigger": true},
+  {"query": "build an eval set for my commit skill and tell me its trigger accuracy", "should_trigger": true},
+  {"query": "benchmark whether the rust-guidelines skill actually improves clippy results vs not using it", "should_trigger": true},
+  {"query": "优化一下这个 skill 的 description，它总是该触发的时候不触发", "should_trigger": true},
+  {"query": "write a fibonacci function in rust", "should_trigger": false},
+  {"query": "review commit 8f32982 for bugs", "should_trigger": false},
+  {"query": "my claude code skill market is not loading, the plugin folder seems empty", "should_trigger": false},
+  {"query": "add a new slash command to shadow that greets the user", "should_trigger": false},
+  {"query": "why does my rust-analyzer LSP keep crashing on this workspace", "should_trigger": false},
+  {"query": "make the TUI status bar show the model name", "should_trigger": false},
+  {"query": "update the Rust code in shadow-skills to support a new frontmatter field", "should_trigger": false}
+]

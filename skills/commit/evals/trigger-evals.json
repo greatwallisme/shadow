@@ -1,0 +1,23 @@
+[
+  {"query": "commit this", "should_trigger": true},
+  {"query": "ok I think we're done here, commit the changes", "should_trigger": true},
+  {"query": "把刚才对 provider 重试逻辑的修改提交一下", "should_trigger": true},
+  {"query": "can you commit my work with a conventional-commits style message", "should_trigger": true},
+  {"query": "cmmit these edits plz", "should_trigger": true},
+  {"query": "stage everything and make a commit on the current branch", "should_trigger": true},
+  {"query": "I fixed the flaky test in shadow-core, go ahead and commit it", "should_trigger": true},
+  {"query": "提交代码", "should_trigger": true},
+  {"query": "the refactor is finished — please commit it, and write a body explaining why we dropped the cache key", "should_trigger": true},
+  {"query": "wrap up these changes into a commit before I switch branches", "should_trigger": true},
+
+  {"query": "review commit 8f32982 for bugs", "should_trigger": false},
+  {"query": "which commit introduced the memory leak? it's not in this week's diff", "should_trigger": false},
+  {"query": "undo my last commit but keep the changes in the working tree", "should_trigger": false},
+  {"query": "reword the message on a commit that's already pushed, it's three commits back", "should_trigger": false},
+  {"query": "explain the difference between a merge commit and a squash merge", "should_trigger": false},
+  {"query": "why did CI fail on commit e07bcf9", "should_trigger": false},
+  {"query": "set up a pre-commit hook that runs cargo fmt", "should_trigger": false},
+  {"query": "commit to a decision on the storage layer once and for all in the design doc", "should_trigger": false},
+  {"query": "rebase my branch onto master and resolve the conflict in Cargo.lock", "should_trigger": false},
+  {"query": "the commit skill doesn't fire when I say 提交, how do I fix its description", "should_trigger": false}
+]

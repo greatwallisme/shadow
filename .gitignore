@@ -28,3 +28,9 @@ tui_crop/
 bug.md
 .agent-spec/graph/
 .agent-spec/code-bindings.json
+
+# Python bytecode caches — the skills/ tree vendors helper scripts, and a
+# `python3 <script>` import leaves __pycache__ behind (measured 2026-10-29:
+# two of them, from smoke_plugin.py and skill-creator/utils.py).
+__pycache__/
+*.pyc
