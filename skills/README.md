@@ -1,23 +1,33 @@
 # skills/
 
-本目录是 shadow skill 的**入库副本**，共 10 个。
+本目录是 shadow skill 的**唯一真源**，共 10 个。
 
 它们原先只活在 `.shadow/skills/`（本仓 `.gitignore` 里，属于会话的运行态配置），
-所以一直无法随仓库分发与版本化。这份副本与 `.shadow/skills/` **逐字节相同**
+所以一直无法随仓库分发与版本化。这份副本与 `.shadow/skills/` 逐字节相同
 （唯一差异是运行时产生的 `__pycache__`，未被复制）。
 
 ```
-.shadow/skills/<name>/   实际被 shadow 加载的那份（gitignore，本地生效）
-skills/<name>/           本目录：同一份内容的可提交副本
+skills/<name>/           本目录：唯一真源，所有修改都在这里进行
+.shadow/skills/<name>/   运行态副本（gitignore），由操作者手工同步
 ```
 
-改 skill 时**两边都要改**，否则复制的仓库拿到的是一份与作者实际在用的不一致的
-skill。这是当前形态的已知代价——见文末「已知问题」。
+## 改 skill 的工作流（先读这条）
+
+**所有 skill 的新建与修改都只在本目录 `skills/` 里做。**
+
+`.shadow/skills/` 是 shadow 实际加载的那份，但它是**操作者手工同步**的运行态副本，
+不由开发流程维护。因此：
+
+- 新增或修改 skill → 只改 `skills/`，**不要去动 `.shadow/skills/`**。
+- 改完由操作者手动同步到 `.shadow/skills/` 才生效；在那之前本地运行的仍是旧版本。
+- 两处若出现差异，**以 `skills/` 为准**——它是立项、评审、提交所依据的那一份。
 
 > 只想知道怎么用？看下一节「怎么启用这些 skill」。Windows 用户请直接从
 > 那里跳到「Windows 怎么办」——**不要用软链接**，那一条在 Windows 上是静默失效。
 
 ## 怎么启用这些 skill
+
+上面那节讲的是**开发**（在哪改）；这节讲的是**使用**（改完的东西怎么被 shadow 加载）。
 
 **本目录不会被 shadow 加载。** 要用其中某个 skill，必须把它放到下面两个位置之一：
 
@@ -190,10 +200,10 @@ python3 skills/shadow-plugin/scripts/smoke_plugin.py <plugin-dir> --scenario hoo
 
 ## 已知问题
 
-1. **同一份内容存了两处。** `.shadow/skills/` 是生效的那份，`skills/` 是入库的
-   那份，没有同步机制。改了一边忘了另一边，两边就会静默分叉。彻底的修法是让
-   shadow 直接把仓库内某处纳入发现面（改 `SkillLoader` 的搜索路径，属契约变更）；
-   当前形态先如实记录，不假装它不存在。
+1. **`skills/` 与 `.shadow/skills/` 之间没有自动同步。** 这是**既定分工，不是缺陷**：
+   `skills/` 是唯一真源，开发只在这里进行；`.shadow/skills/` 由操作者手工同步后
+   才会被 shadow 加载。代价是「改完 `skills/` 但忘了同步」时，本地跑的仍是旧版本，
+   且没有任何提示。审阅时以 `skills/` 为准即可判断哪一份是对的。
    **软链接不在选项内**——理由见「Windows 怎么办」，它在 Windows 上是静默失效。
 2. ~~`__pycache__` 随复制带进来~~ —— **已关闭（2026-10-29）**。仓库根的
    `.gitignore` 增加了 `__pycache__/` 与 `*.pyc`，两处编译缓存不再进版本库。
@@ -201,6 +211,6 @@ python3 skills/shadow-plugin/scripts/smoke_plugin.py <plugin-dir> --scenario hoo
 3. 部分 skill 的版本类事实会随上游漂移（例如 `rust-mlua` 的正文写着
    mlua 0.11.6 / Rust 1.85+）。这类数字没有守卫，读到时应对着仓库 `Cargo.toml`
    或上游 release 复核——`skills/` 里没有"自动更新"这回事。
-4. **两个位置可能同名。** 项目层先于用户层收集，先到者胜、后者整份被丢弃
+4. **两个加载位置可能同名。** 项目层先于用户层收集，先到者胜、后者整份被丢弃
    （包括它的 `disable_model_invocation` 等门控）。所以同一 skill 别在两个位置
    各放一份不同版本，冲突时不会有任何提示。
