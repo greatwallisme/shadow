@@ -1,6 +1,6 @@
 # skills/
 
-本目录是 shadow skill 的**唯一真源**，共 10 个。
+本目录是 shadow skill 的**唯一真源**，共 11 个。
 
 它们原先只活在 `.shadow/skills/`（本仓 `.gitignore` 里，属于会话的运行态配置），
 所以一直无法随仓库分发与版本化。这份副本与 `.shadow/skills/` 逐字节相同
@@ -114,16 +114,16 @@ mklink /J "%USERPROFILE%\.shadow\skills\shadow-plugin" "%~dp0skills\shadow-plugi
 `license`、`compatibility`、`metadata`、`allowed_tools`、`paths`、
 `user_invocable`（默认 true）、`disable_model_invocation`（默认 false）。
 
-本目录 10 个 skill 的实际用字段只有 6 个：`name` `description`
+本目录 11 个 skill 的实际用字段只有 6 个：`name` `description`
 `when_to_use` `version` `user_invocable` `disable_model_invocation`。
-其中只有 `cc-plugin-port` / `code-review` / `shadow-plugin` / `skill-creator`
-四份写了 `when_to_use` 与 `version`。
+其中只有 `cc-plugin-port` / `code-review` / `init` / `shadow-plugin` /
+`skill-creator` 五份写了 `when_to_use` 与 `version`。
 
-## 这 10 个 skill 是什么
+## 这 11 个 skill 是什么
 
 按「作用于 shadow 自身」与「作用于 Rust 代码」分成两类。
 
-### 一、作用于 shadow 自身（4 个）
+### 一、作用于 shadow 自身（5 个）
 
 | skill | 干什么 | 规模 |
 |---|---|---|
@@ -131,6 +131,13 @@ mklink /J "%USERPROFILE%\.shadow\skills\shadow-plugin" "%~dp0skills\shadow-plugi
 | `cc-plugin-port` | 把 Claude Code 插件移植到 shadow——逐组件映射，并先讲清哪些 CC 特性在 shadow 没有对应面 | 458 行 + 2 篇 references + 清点脚本 |
 | `skill-creator` | 新建/修改 shadow skill，并用 eval 集实测它的 description 是否能被正确触发 | 408 行 + 3 个 agent + 9 个脚本 + eval viewer |
 | `code-review` | 多 agent 代码评审：定范围→找候选→验证→出带类型的 findings 报告，可选 `--fix` | 313 行（单文件） |
+| `init` | 建/审/优化 `AGENTS.md`：六维质量评分 → 报告 → 定向 diff 落盘。默认根目录，可指定子模块路径、`--modules` 发现、`--all`、`--check` 只评分；子模块按项目自身清单发现，不绑语言或目录名约定 | 339 行 + 3 篇 references + 触发 eval 集 |
+
+`init` 的正文有一半在讲 shadow 与 Claude Code 的**指令文件语义差异**，因为照搬
+CC 的 `/init` 会错五处：同目录 `AGENTS.md` **静默顶掉** `CLAUDE.md`（不是合并）、
+子模块文件只走 lazy 通道（逐字注入、frontmatter 与 `@import` 全部失效、模型写过
+的目录当会话不再注入）、无信任则零读取、没有 `CLAUDE.local.md` 这个个人层（个人层
+是 `~/.shadow/AGENTS.md`）、`/reload` **不**重读主链（须新会话）。
 
 ### 二、作用于 Rust 代码（6 个）
 
@@ -163,6 +170,7 @@ skills/
 ├── code-review/SKILL.md                      单文件
 ├── commit/{SKILL.md, evals/}                 + 触发 eval 集
 ├── cc-plugin-port/{SKILL.md, references/, scripts/}
+├── init/{SKILL.md, references/, evals/}
 ├── rust-mlua/{SKILL.md, references/}
 ├── rust-design-patterns/{SKILL.md, references/}
 ├── rust-guidelines/{SKILL.md, 00..11 准则, references/}
@@ -174,7 +182,7 @@ skills/
 
 `evals/trigger-evals.json` 是触发测试集：一组 `{query, should_trigger}`，
 用来量 description 的准召——`skill-creator` 讲的就是怎么用它。目前
-`commit` / `shadow-plugin` / `skill-creator` 三份带这个文件。
+`commit` / `init` / `shadow-plugin` / `skill-creator` 四份带这个文件。
 
 ## 怎么验证一个 skill
 
