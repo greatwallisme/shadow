@@ -146,19 +146,39 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
             cycle_runtime_mode(tool_context, runtime_mode);
             model.permission_mode = *runtime_mode;
         }
-        UiAction::CaretLeft => prompt.left(),
-        UiAction::CaretRight => prompt.right(),
-        UiAction::CaretHome => prompt.line_home(),
-        UiAction::CaretEnd => prompt.line_end(),
+        // A caret move changes WHICH `@` mention the completion menu is
+        // about (contract 142 revision 2026-10-29b). Marking the buffer dirty
+        // is what makes the debounced refresh re-rank for the token under the
+        // new caret: without it the menu computed for the OLD token stays on
+        // screen and keeps claiming Up/Down/Tab/Enter (`claims_keys`) for the
+        // whole pause in which the operator reads it.
+        UiAction::CaretLeft => {
+            prompt.left();
+            *completion_dirty = true;
+        }
+        UiAction::CaretRight => {
+            prompt.right();
+            *completion_dirty = true;
+        }
+        UiAction::CaretHome => {
+            prompt.line_home();
+            *completion_dirty = true;
+        }
+        UiAction::CaretEnd => {
+            prompt.line_end();
+            *completion_dirty = true;
+        }
         UiAction::Newline { eat_backslash } => {
             prompt.newline(eat_backslash);
             *completion_dirty = true;
         }
         UiAction::CaretUp => {
             prompt.caret_up();
+            *completion_dirty = true;
         }
         UiAction::CaretDown => {
             prompt.caret_down();
+            *completion_dirty = true;
         }
         UiAction::KillToLineStart => {
             prompt.kill_to_line_start();

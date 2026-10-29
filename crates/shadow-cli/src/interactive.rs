@@ -99,10 +99,7 @@ fn sync_frame(
     prompt: &crate::editing::LineEdit,
     history_nav: &mut crate::history::HistoryNav,
     router: RouterState,
-    menu: Option<&(
-        shadow_tui::complete::CompletionState,
-        Vec<crate::completion::ItemKind>,
-    )>,
+    menu: Option<&crate::completion::MenuState>,
 ) {
     model.prompt.clear();
     model.prompt.push_str(prompt.text());
@@ -114,7 +111,7 @@ fn sync_frame(
     history_nav.sync_input(prompt.text());
     // The completion menu rides the same sync: the model carries display
     // state only (contract 142).
-    model.completion = menu.as_ref().map(|(state, _)| state.clone());
+    model.completion = menu.as_ref().map(|open| open.state.clone());
     // Contract 197 fix: the armed double-Ctrl-C confirmation lives in the
     // router; without this sync the footer hint NEVER renders (the operator
     // saw a first Ctrl-C do nothing visible).
@@ -2179,10 +2176,7 @@ async fn event_loop(
         model.warn_notice(warning.clone());
     }
     let mut sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
-    let mut menu: Option<(
-        shadow_tui::complete::CompletionState,
-        Vec<crate::completion::ItemKind>,
-    )> = None;
+    let mut menu: Option<crate::completion::MenuState> = None;
     let mut exec_counter: u64 = 0;
     // REQ-SHADOW-047: the alert arm's open gate (closed-channel hot-spin guard).
     let mut diag_alerts_open = true;
@@ -2195,7 +2189,12 @@ async fn event_loop(
         refresh_stats(agent, model, &branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
-            menu = crate::completion::refresh(prompt.text(), prompt.cursor(), &sources, &cwd);
+            let refreshed =
+                crate::completion::refresh_detailed(prompt.text(), prompt.cursor(), &sources, &cwd);
+            if let Some(error) = refreshed.scan_error {
+                model.warn_notice(format!("completion: {error}"));
+            }
+            menu = refreshed.menu;
         }
         sync_frame(model, &prompt, &mut history_nav, router, menu.as_ref());
         terminal.draw(|frame| renderer.draw(frame, model))?;
@@ -6807,6 +6806,160 @@ mod tests {
         assert!(warnings.is_empty(), "no cap diagnostic after reset");
     }
 
+    /// A runner double whose completion queue the mid-turn drain test drives.
+    #[derive(Debug)]
+    struct QueuedRunner {
+        queue: std::sync::Mutex<Vec<shadow_core::toolkit::DelegationCompletion>>,
+    }
+
+    impl QueuedRunner {
+        fn with(n: usize) -> Self {
+            let queue = (0..n)
+                .map(|i| shadow_core::toolkit::DelegationCompletion {
+                    subagent_id: format!("child-{i}"),
+                    agent_name: "general-purpose".to_owned(),
+                    parent_call_id: None,
+                    outcome: Ok(format!("product {i}")),
+                })
+                .collect();
+            Self {
+                queue: std::sync::Mutex::new(queue),
+            }
+        }
+    }
+
+    impl shadow_core::toolkit::SubagentRunner for QueuedRunner {
+        fn run(
+            &self,
+            _parent_call_id: Option<&str>,
+            _prompt: &str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, shadow_core::toolkit::ToolError>>
+                    + Send,
+            >,
+        > {
+            Box::pin(async { Ok(String::new()) })
+        }
+
+        fn take_completions(&self) -> Vec<shadow_core::toolkit::DelegationCompletion> {
+            std::mem::take(&mut *shadow_protocol::lock::lock(&self.queue))
+        }
+
+        fn queued_completions(&self) -> usize {
+            shadow_protocol::lock::lock(&self.queue).len()
+        }
+    }
+
+    #[test]
+    fn test_mid_turn_drain_moves_bodies_into_the_slot() {
+        // 2026-10-29: a child finishing WHILE a turn runs must reach the
+        // model at this turn's next tool boundary. Measured before the fix:
+        // three children finished inside one turn and none of their bodies
+        // were ever delivered.
+        use shadow_core::toolkit::SubagentRunner as _;
+        use std::sync::atomic::AtomicU32;
+        let runner = QueuedRunner::with(2);
+        let chain = AtomicU32::new(0);
+        let slot = std::sync::Mutex::new(Vec::new());
+        let mut warnings = Vec::new();
+        let moved = super::turn_feed::drain_mid_turn_completions(
+            &runner,
+            &chain,
+            &slot,
+            &mut |line: String| warnings.push(line),
+        );
+        assert_eq!(moved, 2, "both finished delegations move into the slot");
+        assert_eq!(chain.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(
+            warnings.is_empty(),
+            "an admitted batch carries no diagnostic"
+        );
+        let bodies = slot.into_inner().expect("slot");
+        assert_eq!(bodies.len(), 2, "the bodies ride the mid-turn slot");
+        assert!(
+            bodies
+                .iter()
+                .all(|body| body.contains("background delegation")
+                    && body.contains("general-purpose")),
+            "each body is the single-sourced reminder: {bodies:?}"
+        );
+        assert_eq!(runner.queued_completions(), 0, "the queue drained");
+
+        // The cap still protects the unattended chain, and a REFUSED drain
+        // is lossless: the completion stays in the queue for the operator's
+        // next submission.
+        let runner = QueuedRunner::with(1);
+        let capped = AtomicU32::new(super::REWAKE_CHAIN_CAP);
+        let slot = std::sync::Mutex::new(Vec::new());
+        let mut warnings = Vec::new();
+        let moved = super::turn_feed::drain_mid_turn_completions(
+            &runner,
+            &capped,
+            &slot,
+            &mut |line: String| warnings.push(line),
+        );
+        assert_eq!(moved, 0, "an exhausted chain refuses the drain");
+        assert_eq!(
+            runner.queued_completions(),
+            1,
+            "the refusal is lossless: the completion stays queued"
+        );
+        assert_eq!(warnings.len(), 1, "the refusal names itself once");
+        assert!(warnings[0].contains("rewake chain cap"), "{warnings:?}");
+    }
+
+    #[test]
+    fn test_caret_moves_refresh_the_completion_menu() {
+        // Contract 142 revision 2026-10-29b: the menu is located by CARET, so
+        // the keys that MOVE the caret are exactly the ones that make the open
+        // menu stale. Every text-mutating arm already sets `completion_dirty`;
+        // the caret arms did not, so a menu ranked for one token survived a
+        // move into another — it stayed rendered under the input bar and kept
+        // claiming Up/Down/Tab/Enter for the whole pause in which the operator
+        // reads it (measured: Left then Tab on "@RE" put README.md in front of
+        // the untouched partial).
+        let production = interactive_production();
+        let prod = production.as_str();
+        let start = prod
+            .find("UiAction::CaretLeft")
+            .expect("the caret arms live in the editor key handler");
+        // The caret-moving arms span from CaretLeft through CaretDown (the
+        // newline arm sits between the horizontal and vertical pairs), so the
+        // slice runs to the arm that follows them all.
+        let end = prod[start..]
+            .find("UiAction::KillToLineStart")
+            .expect("the caret arms precede the kill arm")
+            + start;
+        let arms = &prod[start..end];
+        for caret_arm in [
+            "UiAction::CaretLeft",
+            "UiAction::CaretRight",
+            "UiAction::CaretHome",
+            "UiAction::CaretEnd",
+            "UiAction::CaretUp",
+            "UiAction::CaretDown",
+        ] {
+            let at = arms
+                .find(caret_arm)
+                .unwrap_or_else(|| panic!("{caret_arm} arm exists"));
+            // The arm's body runs to the NEXT arm's `UiAction::` — or, for
+            // the last one, to the end of the slice. Slicing from `at + 1`
+            // matters: searching `arms[at..]` finds the CURRENT match at
+            // offset 0 and would make the body the whole remaining slice,
+            // so every arm would "see" a later arm's dirty flag (measured:
+            // the mutation survived).
+            let after = at + caret_arm.len();
+            let body_end = arms[after..]
+                .find("UiAction::")
+                .map_or(arms.len(), |offset| after + offset);
+            assert!(
+                arms[after..body_end].contains("*completion_dirty = true"),
+                "{caret_arm} must dirty the completion menu: a caret move re-locates the mention"
+            );
+        }
+    }
+
     // Finding 15 (2026-10-20): the delegation half of the chain cap — a
     // queued batch is admitted only while the counter has room, a capped
     // wake leaves the queue untouched with ONE named diagnostic, an empty
@@ -6878,6 +7031,48 @@ mod tests {
             submit.contains("take_completions()") && submit.contains("model.queued.push_harness"),
             "a real submission drains the deferred completions behind its turn — as HARNESS \
              bodies, never as prompt history (the 2026-10-22 user report)"
+        );
+    }
+
+    #[test]
+    fn test_busy_select_arms_the_delegation_completion_wake() {
+        // 2026-10-29 defect: the detached-delegation completion notify was
+        // armed ONLY in the idle select, so a child finishing while a turn
+        // ran had no consumer — its result waited for a turn boundary that
+        // measured nearly an hour. Three children finished inside one turn
+        // and the delivered bodies existed only in the child run logs.
+        //
+        // The arm must (a) listen on the DELEGATION notify (not the hook
+        // one), (b) gate through the chain cap, and (c) ride the SAME
+        // mid-turn slot the hook rewake arm uses, which is what makes the
+        // body visible at this turn's next tool boundary.
+        let production = interactive_production();
+        let prod = production.as_str();
+        // The busy select lives in `drive_loop` (the per-turn driver hands
+        // its live handles to it), not in `drive_turn` itself.
+        let start = prod
+            .find("pub(crate) async fn drive_loop(")
+            .expect("the turn loop exists");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("the driver closes at column 0")];
+        let arm = body
+            .find("delegation_notify.as_ref()")
+            .expect("the busy select arms the delegation completion wake");
+        // The drain itself lives in the extracted helper, so the arm's job
+        // is to route the runner, the chain counter and the mid-turn slot
+        // into it. Assert the WIRING, not the body: the helper's own
+        // behaviour is proved by test_mid_turn_drain_moves_bodies_into_the_slot.
+        assert!(
+            body[arm..].contains("drain_mid_turn_completions("),
+            "the arm delegates to the mid-turn drain helper"
+        );
+        assert!(
+            body[arm..].contains("rewake_bodies"),
+            "the body rides the mid-turn slot the queued source reads at the next tool boundary"
+        );
+        assert!(
+            body[arm..].contains("rewake_chain"),
+            "the arm counts against the same chain the idle and submit faces use"
         );
     }
 
@@ -11512,14 +11707,17 @@ mod tests {
         // `status` builtin remains the non-interactive fallback.
         assert_eq!(route_submit("/status"), SubmitRoute::Status);
         let mut prompt = crate::editing::LineEdit::from_text("/sta");
-        let state = shadow_tui::complete::CompletionState::new(vec![
-            shadow_tui::complete::CompletionItem {
-                label: "/status".to_owned(),
-                description: String::new(),
-            },
-        ]);
-        let kinds = vec![crate::completion::ItemKind::Command];
-        let outcome = crate::completion::apply_selection(&mut prompt, &state, &kinds);
+        let menu = crate::completion::MenuState {
+            state: shadow_tui::complete::CompletionState::new(vec![
+                shadow_tui::complete::CompletionItem {
+                    label: "/status".to_owned(),
+                    description: String::new(),
+                },
+            ]),
+            kinds: vec![crate::completion::ItemKind::Command],
+            anchor: None,
+        };
+        let outcome = crate::completion::apply_selection(&mut prompt, &menu);
         assert_eq!(
             outcome,
             Some(crate::completion::ApplyOutcome::Submit(

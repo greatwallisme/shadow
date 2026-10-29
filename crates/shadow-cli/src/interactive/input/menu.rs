@@ -12,19 +12,18 @@
 use crossterm::event::Event;
 
 use super::super::RouterState;
+use crate::completion;
 
 /// Consumes one completion-navigation key, or hands it back to the editor.
 ///
 /// Returns `true` when the menu consumed the key. The `false` faces are the
 /// two Enter shapes that became a submission.
 pub(super) fn dispatch(
-    menu: &mut Option<(
-        shadow_tui::complete::CompletionState,
-        Vec<crate::completion::ItemKind>,
-    )>,
+    menu: &mut Option<crate::completion::MenuState>,
     prompt: &mut crate::editing::LineEdit,
     sources: &crate::completion::CompletionSources,
     cwd: &std::path::Path,
+    model: &mut crate::interactive::Model,
     event: &Event,
 ) -> bool {
     let Some(nav) = crate::completion::nav_key(event) else {
@@ -32,28 +31,31 @@ pub(super) fn dispatch(
     };
     match nav {
         crate::completion::KeyNav::Up => {
-            if let Some((state, _)) = menu.as_mut() {
-                state.move_up();
+            if let Some(open) = menu.as_mut() {
+                open.state.move_up();
             }
             true
         }
         crate::completion::KeyNav::Down => {
-            if let Some((state, _)) = menu.as_mut() {
-                state.move_down();
+            if let Some(open) = menu.as_mut() {
+                open.state.move_down();
             }
             true
         }
         crate::completion::KeyNav::ApplyTab => {
-            if let Some((state, kinds)) = &*menu {
-                let _ = crate::completion::apply_selection(prompt, state, kinds);
+            if let Some(open) = &*menu {
+                let _ = crate::completion::apply_selection(prompt, open);
             }
-            *menu = crate::completion::refresh(prompt.text(), prompt.cursor(), sources, cwd);
+            let refreshed =
+                crate::completion::refresh_detailed(prompt.text(), prompt.cursor(), sources, cwd);
+            report_scan_error(model, refreshed.scan_error);
+            *menu = refreshed.menu;
             true
         }
         crate::completion::KeyNav::ApplyEnter => {
-            let outcome = menu.as_ref().and_then(|(state, kinds)| {
-                crate::completion::apply_selection(prompt, state, kinds)
-            });
+            let outcome = menu
+                .as_ref()
+                .and_then(|open| crate::completion::apply_selection(prompt, open));
             let submits = matches!(outcome, Some(crate::completion::ApplyOutcome::Submit(_)));
             if submits {
                 // Fall through: this same Enter now submits the line through
@@ -61,7 +63,14 @@ pub(super) fn dispatch(
                 *menu = None;
                 false
             } else {
-                *menu = crate::completion::refresh(prompt.text(), prompt.cursor(), sources, cwd);
+                let refreshed = crate::completion::refresh_detailed(
+                    prompt.text(),
+                    prompt.cursor(),
+                    sources,
+                    cwd,
+                );
+                report_scan_error(model, refreshed.scan_error);
+                *menu = refreshed.menu;
                 true
             }
         }
@@ -72,15 +81,21 @@ pub(super) fn dispatch(
     }
 }
 
+/// Surfaces a failed drill (contract 142 revision 2026-10-29b): an unreadable
+/// directory otherwise renders as an ordinary no-match, so the operator sees
+/// the menu blink out with no cause and no way to tell it from a typo.
+fn report_scan_error(model: &mut crate::interactive::Model, error: Option<completion::ScanError>) {
+    if let Some(error) = error {
+        model.warn_notice(format!("completion: {error}"));
+    }
+}
+
 /// Whether the menu currently claims navigation keys at all: open, non-empty,
 /// and not during an armed exit confirmation (contract 131 — once Ctrl-C has
 /// armed the quit, Up/Down must not move a menu selection).
 pub(in super::super) fn claims_keys(
-    menu: Option<&(
-        shadow_tui::complete::CompletionState,
-        Vec<crate::completion::ItemKind>,
-    )>,
+    menu: Option<&crate::completion::MenuState>,
     router: RouterState,
 ) -> bool {
-    !router.exit_pending && menu.is_some_and(|(state, _)| !state.is_empty())
+    !router.exit_pending && menu.is_some_and(|open| !open.state.is_empty())
 }

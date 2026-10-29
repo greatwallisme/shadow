@@ -97,17 +97,28 @@ pub struct MentionToken {
 ///   mention is closed rather than resurrected.
 /// * The token must START with `@`, so `email@x` / `src/@na` stay literal
 ///   text (the pre-revision boundary rule, unchanged).
-/// * A mention that already carries an applied path keeps the menu alive:
-///   `@crates/x/@comp` ranks `comp` under the `crates/x/` prefix instead of
-///   reading as one dead query. A directory apply deliberately inserts no
-///   separator (`@src/` — that IS the drill-down), so this is the shape the
-///   operator reaches by applying a directory and typing the next segment.
+/// * A mention that already carries an applied DIRECTORY keeps the menu
+///   alive: `@crates/x/@comp` ranks `comp` under the `crates/x/` prefix
+///   instead of reading as one dead query. A directory apply deliberately
+///   inserts no separator (`@src/` — that IS the drill-down), so this is the
+///   shape the operator reaches by applying a directory and typing the next
+///   segment. The nested `@` counts ONLY when preceded by `/`, which keeps a
+///   file whose own name carries an `@` (`my@notes.txt`, `icon@2x.png`)
+///   completable.
 ///
 /// Scanning walks CHAR boundaries — a byte offset +1 inside a multi-byte
 /// space (full-width U+3000, NBSP) would panic the slice.
 #[must_use]
 pub fn at_mention_at(text: &str, caret: usize) -> Option<MentionToken> {
-    let caret = caret.min(text.len());
+    // Clamp onto a char boundary, not just to the length: this is a `pub` API,
+    // so a caller deriving the caret from a display/byte offset can hand in an
+    // index inside a multi-byte char, and `text[..caret]` below would panic on
+    // exactly the input class the doc promises about. Rounding DOWN keeps the
+    // caret inside the char it landed in, which is the token the operator sees.
+    let mut caret = caret.min(text.len());
+    while caret > 0 && !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
     let start = match text[..caret]
         .char_indices()
         .rev()
@@ -122,11 +133,15 @@ pub fn at_mention_at(text: &str, caret: usize) -> Option<MentionToken> {
         .map_or(text.len(), |(offset, _)| caret + offset);
     let token = &text[start..end];
     token.strip_prefix('@')?;
-    // Everything before the LAST `@` is the drill prefix; the last `@` opens
-    // the live partial. A single `@` (the ordinary shape) makes it empty.
+    // A later `@` opens a new segment ONLY when the text before it ends with
+    // a path separator — that is exactly the shape a directory apply leaves
+    // behind (`@crates/x/` + `@comp`). Without the separator test a file whose
+    // OWN name carries an `@` (`my@notes.txt`, `icon@2x.png`) would read as a
+    // drill prefix and become uncompletable: `@my@n` would query `my` + `n`
+    // instead of `my@n`.
     let mut partial_at = 0;
     for (offset, ch) in token.char_indices() {
-        if ch == '@' {
+        if offset > 0 && ch == '@' && token[..offset].ends_with('/') {
             partial_at = offset;
         }
     }
@@ -277,6 +292,41 @@ mod tests {
         let mention = at_mention_at(text, text.len()).expect("the token still starts with @");
         assert_eq!(mention.query, "crates/shadow-cli/src/comp");
         assert_eq!((mention.start, mention.end), (0, text.len()));
+    }
+
+    #[test]
+    fn test_non_boundary_caret_never_panics() {
+        // `at_mention_at` is a `pub` API, so a caller that derives the caret
+        // from a display/byte offset can pass an index INSIDE a multi-byte
+        // char. The doc promises no char-boundary panic; the pre-revision
+        // clamping only capped the length, so `text[..caret]` panicked.
+        // Byte 2 is inside the CJK char `\u{4f60}` (bytes 1..4): the caret
+        // rounds DOWN to 1, which still sits inside the mention.
+        let text = "@\u{4f60}\u{597d}r";
+        let mention = at_mention_at(text, 2).expect("the token still carries @");
+        assert_eq!(mention.query, "\u{4f60}\u{597d}r");
+        assert_eq!((mention.start, mention.end), (0, text.len()));
+        // And every byte offset in the string must be safe.
+        for caret in 0..=text.len() + 3 {
+            let _ = at_mention_at(text, caret);
+        }
+    }
+
+    #[test]
+    fn test_at_inside_a_file_name_is_not_a_drill_prefix() {
+        // A nested `@` opens a new segment only when the text before it ends
+        // with `/`. Without that test a file whose own name carries an `@`
+        // read as "prefix + partial" and became uncompletable: `@my@n` asked
+        // for `my` + `n` and matched nothing, where the pre-revision query
+        // `my@n` scored `my@notes.txt` 80.
+        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.query);
+        assert_eq!(q("@my@n").as_deref(), Some("my@n"));
+        assert_eq!(q("@icon@2x").as_deref(), Some("icon@2x"));
+        assert_eq!(
+            q("@img/@icon@2").as_deref(),
+            Some("img/icon@2"),
+            "a real drill segment still prefixes, and the @ inside the file name still stays"
+        );
     }
 
     #[test]

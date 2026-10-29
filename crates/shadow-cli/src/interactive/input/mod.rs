@@ -183,10 +183,7 @@ pub(super) struct KeyCtx<'a> {
     pub(super) runtime_mode: &'a mut PermissionMode,
     pub(super) prompt: &'a mut crate::editing::LineEdit,
     pub(super) router: &'a mut RouterState,
-    pub(super) menu: &'a mut Option<(
-        shadow_tui::complete::CompletionState,
-        Vec<crate::completion::ItemKind>,
-    )>,
+    pub(super) menu: &'a mut Option<crate::completion::MenuState>,
     pub(super) completion_dirty: &'a mut bool,
     /// The completion debounce anchor (contract 152): the wake layer stamps
     /// it on every key and the loop head compares against it.
@@ -294,7 +291,7 @@ pub(super) async fn dispatch(
             Ok(InputFlow::Consumed)
         }
         KeyOwner::Completion => {
-            if menu::dispatch(ctx.menu, ctx.prompt, ctx.sources, ctx.cwd, event) {
+            if menu::dispatch(ctx.menu, ctx.prompt, ctx.sources, ctx.cwd, ctx.model, event) {
                 return Ok(InputFlow::Consumed);
             }
             editor::dispatch(ctx, event).await

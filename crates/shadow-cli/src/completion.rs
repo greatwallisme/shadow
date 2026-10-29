@@ -113,16 +113,45 @@ fn scan_skipped(name: &str) -> bool {
     name.starts_with('.') || name == "target" || name == "node_modules"
 }
 
+/// Whether one typed drill prefix stays inside the project (contract 142
+/// revision 2026-10-29b): every segment must be an ordinary name, so `..`,
+/// an absolute path, or a Windows drive/UNC root cannot turn the completion
+/// menu into a listing of a tree the operator did not open.
+#[must_use]
+fn base_is_project_relative(base: &str) -> bool {
+    let trimmed = base.trim_end_matches('/');
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !trimmed.contains(':')
+        && trimmed
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != ".." && segment != ".")
+}
+
 /// Total-entries cap of one file scan (contract 142 decision): the scan
 /// stops as soon as the cap is reached, keeping every keystroke refresh
 /// bounded without debounce.
 pub const SCAN_ENTRY_CAP: usize = 100;
 
+/// How many raw directory entries one scan reads before giving up
+/// (contract 142 revision 2026-10-29b).
+///
+/// This bound exists so a directory with 100k entries is not re-read on every
+/// keystroke. It is deliberately far above [`SCAN_ENTRY_CAP`]: the visible cap
+/// is applied AFTER the skip filter, so skipped entries (dotfiles, `target/`)
+/// must not be able to starve the listing, and sorting before the visible cap
+/// is what makes the survivor set deterministic instead of "whichever 100 the
+/// filesystem handed back first".
+pub const SCAN_RAW_LIMIT: usize = 10_000;
+
 /// Lists the immediate children of `root` (contract 142 revision
 /// 2026-10-29): relative paths with `/` separators, directories carrying a
 /// trailing slash, hidden and build directories skipped, capped at
-/// [`SCAN_ENTRY_CAP`] entries. Deterministic: entries are visited in sorted
-/// order.
+/// [`SCAN_ENTRY_CAP`] entries. Deterministic: names are collected up to
+/// [`SCAN_RAW_LIMIT`], skipped entries dropped, the rest sorted, and only then
+/// the visible cap applied — so the same directory always yields the same
+/// listing.
 ///
 /// ONE LEVEL ONLY — no recursion. The pre-revision scan was a depth-first
 /// walk, so on a repository whose first subdirectory alone holds more than
@@ -133,47 +162,54 @@ pub const SCAN_ENTRY_CAP: usize = 100;
 /// deep path reachable — the `@base/` drill-down below does that, because
 /// the base directory becomes the scan root — so listing one level keeps
 /// every directory discoverable at the level where it lives.
-#[must_use]
-fn scan_project_files(root: &Path) -> Vec<String> {
-    let Ok(dir_entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    // Bound the RAW collection too (contract 142, 2026-08-22 revision): a
-    // single directory with 100k entries must not be materialized and
-    // sorted per keystroke — the first SCAN_ENTRY_CAP OS-ordered entries
-    // are enough, the cap bounds work as well as output.
-    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+///
+/// `Err` carries the I/O failure so a drill into an unreadable directory can
+/// be REPORTED instead of silently rendering as "no candidates".
+fn scan_project_files(root: &Path) -> Result<Vec<String>, ScanError> {
+    let dir_entries = std::fs::read_dir(root).map_err(|source| ScanError {
+        root: root.to_path_buf(),
+        source,
+    })?;
+    let mut names: Vec<(std::ffi::OsString, bool)> = Vec::new();
     for entry in dir_entries {
-        if entries.len() >= SCAN_ENTRY_CAP {
+        if names.len() >= SCAN_RAW_LIMIT {
             break;
         }
-        if let Ok(entry) = entry {
-            entries.push(entry);
-        }
-    }
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    let mut out = Vec::new();
-    for entry in entries {
-        if out.len() >= SCAN_ENTRY_CAP {
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if scan_skipped(&name) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        if scan_skipped(&name.to_string_lossy()) {
             continue;
         }
-        let full = entry.path();
-        let rel = match full.strip_prefix(root) {
-            Ok(rel) => rel.to_string_lossy().into_owned(),
-            Err(_) => full.to_string_lossy().into_owned(),
-        }
-        .replace('\\', "/");
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            out.push(format!("{rel}/"));
-        } else {
-            out.push(rel);
-        }
+        names.push((name, entry.file_type().is_ok_and(|t| t.is_dir())));
     }
-    out
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.truncate(SCAN_ENTRY_CAP);
+    let mut out = Vec::with_capacity(names.len());
+    for (name, is_dir) in names {
+        let rel = name.to_string_lossy().into_owned();
+        out.push(if is_dir { format!("{rel}/") } else { rel });
+    }
+    Ok(out)
+}
+
+/// A directory a scan could not read (contract 142 revision 2026-10-29b):
+/// carried out of [`scan_project_files`] so the menu refresh can tell the
+/// operator the drill failed instead of showing an empty menu that looks
+/// identical to a typo.
+#[derive(Debug)]
+pub struct ScanError {
+    /// The directory that could not be listed.
+    pub root: PathBuf,
+    /// The underlying failure.
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot list {}: {}", self.root.display(), self.source)
+    }
 }
 
 /// The text one applied file candidate inserts (contract 142): a directory
@@ -275,17 +311,51 @@ pub fn nav_key(event: &Event) -> Option<KeyNav> {
     }
 }
 
-/// Recomputes the open menu from the prompt (contract 142): a slash token
-/// offers commands plus skills through subsequence matching, an `@` token
-/// offers ranked project files, anything else closes the menu. `None` means
-/// no menu.
+/// One open completion menu: the ranked candidates, what each candidate
+/// applies as, and the buffer range the ranking was computed for.
+///
+/// The anchor is what lets an apply REFUSE a stale menu (contract 142
+/// revision 2026-10-29b): the menu stays open and keeps claiming Tab while
+/// the caret moves, so without it a Tab would write the chosen label into
+/// whichever token the caret had wandered into.
+#[derive(Debug, Clone)]
+pub struct MenuState {
+    /// Ranked candidates and the selection index.
+    pub state: CompletionState,
+    /// What each candidate applies as (parallel to `state.items`).
+    pub kinds: Vec<ItemKind>,
+    /// The mention range this ranking belongs to; `None` for slash menus,
+    /// which apply by rewriting the whole buffer.
+    pub anchor: Option<std::ops::Range<usize>>,
+}
+
+/// The result of one menu refresh: the menu itself plus, when a drill could
+/// not be scanned, the failure to REPORT (contract 142 revision 2026-10-29b).
+///
+/// The two travel together because an unreadable drill root and a query that
+/// simply matched nothing both produce no menu — without the error the
+/// operator cannot tell a permission failure from a typo, and drilling is now
+/// the only way to reach anything below the project root.
+#[derive(Debug)]
+pub struct Refreshed {
+    /// The menu to show, or `None` when nothing matches.
+    pub menu: Option<MenuState>,
+    /// The directory the drill could not read, when there was one.
+    pub scan_error: Option<ScanError>,
+}
+
+/// The menu refresh, with a scan failure carried out instead of swallowed.
 #[must_use]
-pub fn refresh(
+pub fn refresh_detailed(
     prompt: &str,
     caret: usize,
     sources: &CompletionSources,
     cwd: &Path,
-) -> Option<(CompletionState, Vec<ItemKind>)> {
+) -> Refreshed {
+    let no_menu = Refreshed {
+        menu: None,
+        scan_error: None,
+    };
     if let Some(query) = slash_query(prompt) {
         let mut matched: Vec<(i64, CompletionItem, ItemKind)> = sources
             .slash
@@ -298,16 +368,24 @@ pub fn refresh(
             .collect();
         matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.label.cmp(&b.1.label)));
         if matched.is_empty() {
-            return None;
+            return no_menu;
         }
         let items = matched
             .iter()
             .map(|(_, item, _)| item.clone())
             .collect::<Vec<_>>();
         let kinds = matched.into_iter().map(|(_, _, kind)| kind).collect();
-        return Some((CompletionState::new(items), kinds));
+        return Refreshed {
+            menu: Some(MenuState {
+                state: CompletionState::new(items),
+                kinds,
+                anchor: None,
+            }),
+            scan_error: None,
+        };
     }
     if let Some(mention) = at_mention_at(prompt, caret) {
+        let anchor = mention.start..mention.end;
         let query = mention.query;
         // `@src/foo` drills into the base directory (contract 142): the
         // segments before the last `/` become the scan root, so a deep path
@@ -317,17 +395,33 @@ pub fn refresh(
             Some((base, tail)) => (format!("{base}/"), tail.to_owned()),
             None => (String::new(), query.clone()),
         };
+        // The base is TYPED TEXT, so `../` would walk the menu out of the
+        // project (contract 142 revision 2026-10-29b). A completion menu is
+        // project-scoped: a drill that escapes cwd yields no menu at all
+        // rather than a listing of somebody else's tree.
+        if !base.is_empty() && !base_is_project_relative(&base) {
+            return no_menu;
+        }
         let scan_root = if base.is_empty() {
             cwd.to_path_buf()
         } else {
             cwd.join(&base)
         };
-        let ranked: Vec<String> = rank_files(&scan_project_files(&scan_root), &tail)
+        let scanned = match scan_project_files(&scan_root) {
+            Ok(scanned) => scanned,
+            Err(error) => {
+                return Refreshed {
+                    menu: None,
+                    scan_error: Some(error),
+                };
+            }
+        };
+        let ranked: Vec<String> = rank_files(&scanned, &tail)
             .into_iter()
             .map(|path| format!("{base}{path}"))
             .collect();
         if ranked.is_empty() {
-            return None;
+            return no_menu;
         }
         let items = ranked
             .iter()
@@ -337,16 +431,31 @@ pub fn refresh(
             })
             .collect::<Vec<_>>();
         let kinds = vec![ItemKind::File; items.len()];
-        return Some((CompletionState::new(items), kinds));
+        return Refreshed {
+            menu: Some(MenuState {
+                state: CompletionState::new(items),
+                kinds,
+                anchor: Some(anchor),
+            }),
+            scan_error: None,
+        };
     }
-    None
+    no_menu
 }
 
-/// Applies the selected candidate to the prompt (contract 142): files
-/// replace the trailing `@token` with the insert text, skills and commands
-/// replace the buffer with their label and report
+/// Applies the selected candidate to the prompt (contract 142 revision
+/// 2026-10-29b): a FILE replaces exactly the mention the caret sits in, a
+/// skill/command rewrites the buffer with its label and reports
 /// [`ApplyOutcome::Submit`] (Enter falls through to submission; submission
-/// — not apply — expands a skill's body). `None` when nothing is selected.
+/// — not apply — expands a skill's body). `None` when nothing is selected or
+/// when the buffer no longer holds the mention this selection was ranked for.
+///
+/// The menu carries the mention range it was built for (its `anchor`), and
+/// the apply is REFUSED when the caret's current mention does not match it: a
+/// caret moved off the token (Left/Right/Home/End, Ctrl+A/E/U) leaves a menu
+/// that is still open and still claims Tab, and applying it blind wrote the
+/// chosen label into whichever token the caret had wandered into — measured
+/// as `"@a @b"` becoming `"bbb.md  @b"` after a Home.
 ///
 /// Takes the [`LineEdit`] itself, not a `&mut String`: every arm rewrites
 /// the buffer through one editor operation, so the caret is re-anchored
@@ -356,28 +465,29 @@ pub fn refresh(
 /// signature).
 pub fn apply_selection(
     prompt: &mut crate::editing::LineEdit,
-    state: &CompletionState,
-    kinds: &[ItemKind],
+    menu: &MenuState,
 ) -> Option<ApplyOutcome> {
-    let label = state.selected_label()?.to_owned();
-    match kinds.get(state.selected)? {
+    let label = menu.state.selected_label()?.to_owned();
+    match menu.kinds.get(menu.state.selected)? {
         ItemKind::File => {
-            // Replace exactly the live mention's range (contract 142 revision
-            // 2026-10-29): the pre-revision form truncated from the last `@`
-            // to the END of the buffer, so a mention applied mid-sentence
-            // silently ate every character to its right. The mention is
-            // recomputed from the caret here rather than carried through the
-            // menu state, so the apply always matches the buffer it edits.
+            // Replace exactly the mention's byte range: the pre-revision form
+            // truncated from the last `@` to the END of the buffer, so a
+            // mention applied mid-sentence silently ate every character to
+            // its right.
             let insert = file_insert_text(&label);
-            match at_mention_at(prompt.text(), prompt.cursor()) {
-                Some(MentionToken { start, end, .. }) => {
-                    prompt.replace_range(start, end, &insert);
-                }
-                // No live mention (the caret moved off the token between the
-                // menu refresh and this apply): append rather than destroy
-                // text the operator may have typed since.
-                None => prompt.insert(&insert),
+            let MentionToken { start, end, .. } = at_mention_at(prompt.text(), prompt.cursor())?;
+            // The menu must belong to THIS mention. A caret that wandered off
+            // the anchored token means the ranking no longer describes what
+            // is under the caret, so the apply is refused rather than
+            // spliced into the wrong place.
+            if menu
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| *anchor != (start..end))
+            {
+                return None;
             }
+            prompt.replace_range(start, end, &insert);
             Some(ApplyOutcome::Text)
         }
         ItemKind::Skill { name, .. } => {
@@ -467,6 +577,28 @@ mod tests {
         fs::write(full, b"x").expect("writes file");
     }
 
+    fn menu_of(label: &str, kind: ItemKind) -> MenuState {
+        MenuState {
+            state: CompletionState::new(vec![CompletionItem {
+                label: label.to_owned(),
+                description: String::new(),
+            }]),
+            kinds: vec![kind],
+            anchor: None,
+        }
+    }
+
+    /// The menu of one refresh, or `None` — the shape every pre-existing test
+    /// asserts on (the scan-failure face is exercised separately).
+    fn refresh(
+        prompt: &str,
+        caret: usize,
+        sources: &CompletionSources,
+        cwd: &Path,
+    ) -> Option<MenuState> {
+        refresh_detailed(prompt, caret, sources, cwd).menu
+    }
+
     fn sources_with(names: &[&str]) -> CompletionSources {
         let entries: Vec<(String, String)> = names
             .iter()
@@ -484,10 +616,9 @@ mod tests {
         write(&dir, "README.md");
         write(&dir, "src/lib.rs");
         let sources = sources_with(&["status"]);
-        let (state, kinds) =
-            refresh("@Re", "@Re".len(), &sources, &dir).expect("the @ token opens the menu");
-        assert_eq!(state.selected_label(), Some("README.md"));
-        assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
+        let menu = refresh("@Re", "@Re".len(), &sources, &dir).expect("the @ token opens the menu");
+        assert_eq!(menu.state.selected_label(), Some("README.md"));
+        assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -500,8 +631,8 @@ mod tests {
         write(&dir, "main.rs.bak");
         write(&dir, "my_main_helper.rs");
         let sources = sources_with(&[]);
-        let (state, _) = refresh("@main", "@main".len(), &sources, &dir).expect("menu opens");
-        let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
+        let menu = refresh("@main", "@main".len(), &sources, &dir).expect("menu opens");
+        let labels: Vec<&str> = menu.state.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(
             labels,
             vec!["main.rs", "main.rs.bak", "my_main_helper.rs"],
@@ -515,11 +646,7 @@ mod tests {
         // Tab applies the selection without submitting (contract 142): the
         // partial mention is replaced by the completed path plus a space.
         let mut prompt = LineEdit::from_text("@Re");
-        let state = CompletionState::new(vec![CompletionItem {
-            label: "README.md".to_owned(),
-            description: String::new(),
-        }]);
-        let outcome = apply_selection(&mut prompt, &state, &[ItemKind::File]);
+        let outcome = apply_selection(&mut prompt, &menu_of("README.md", ItemKind::File));
         assert_eq!(outcome, Some(ApplyOutcome::Text));
         assert_eq!(prompt.text(), "README.md ");
         assert_eq!(prompt.cursor(), "README.md ".len(), "caret at the tail");
@@ -530,11 +657,7 @@ mod tests {
         // A directory application keeps the `@` and adds the trailing slash
         // so the operator drills down (contract 142).
         let mut prompt = LineEdit::from_text("see @src");
-        let state = CompletionState::new(vec![CompletionItem {
-            label: "src/".to_owned(),
-            description: String::new(),
-        }]);
-        let outcome = apply_selection(&mut prompt, &state, &[ItemKind::File]);
+        let outcome = apply_selection(&mut prompt, &menu_of("src/", ItemKind::File));
         assert_eq!(outcome, Some(ApplyOutcome::Text));
         assert_eq!(prompt.text(), "see @src/");
         assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
@@ -545,11 +668,7 @@ mod tests {
         // A path with spaces is applied quoted (contract 142): the mention
         // survives as one token.
         let mut prompt = LineEdit::from_text("@my");
-        let state = CompletionState::new(vec![CompletionItem {
-            label: "my notes.txt".to_owned(),
-            description: String::new(),
-        }]);
-        let _ = apply_selection(&mut prompt, &state, &[ItemKind::File]);
+        let _ = apply_selection(&mut prompt, &menu_of("my notes.txt", ItemKind::File));
         assert_eq!(prompt.text(), "\"my notes.txt\" ");
     }
 
@@ -565,13 +684,13 @@ mod tests {
         write(&dir, "crates/shadow-cli/src/completion.rs");
         let sources = sources_with(&[]);
         let line = "@crates/shadow-cli/src/@comp";
-        let (state, kinds) =
+        let menu =
             refresh(line, line.len(), &sources, &dir).expect("the second @ opens its own menu");
         assert_eq!(
-            state.selected_label(),
+            menu.state.selected_label(),
             Some("crates/shadow-cli/src/completion.rs")
         );
-        assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
+        assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -588,10 +707,10 @@ mod tests {
         // Caret right after "RE" (byte 7).
         let caret = "see @RE".len();
         prompt.replace_range(caret, caret, "");
-        let (state, kinds) =
+        let menu =
             refresh(prompt.text(), prompt.cursor(), &sources, &dir).expect("mid-sentence menu");
-        assert_eq!(state.selected_label(), Some("README.md"));
-        let _ = apply_selection(&mut prompt, &state, &kinds);
+        assert_eq!(menu.state.selected_label(), Some("README.md"));
+        let _ = apply_selection(&mut prompt, &menu);
         assert_eq!(prompt.text(), "see README.md  and keep this tail");
         assert_eq!(
             prompt.cursor(),
@@ -637,7 +756,7 @@ mod tests {
         }
         write(&dir, "doc/note.md");
         write(&dir, "specs/capability.spec.md");
-        let scanned = scan_project_files(&dir);
+        let scanned = scan_project_files(&dir).expect("root is readable");
         assert_eq!(
             scanned,
             vec!["aaa/".to_owned(), "doc/".to_owned(), "specs/".to_owned()],
@@ -655,12 +774,120 @@ mod tests {
         write(&dir, "src/agent/loop.rs");
         let sources = sources_with(&[]);
         let root = refresh("@src", "@src".len(), &sources, &dir).expect("level 1");
-        assert_eq!(root.0.selected_label(), Some("src/"));
+        assert_eq!(root.state.selected_label(), Some("src/"));
         let level2 = refresh("@src/", "@src/".len(), &sources, &dir).expect("level 2");
-        assert_eq!(level2.0.selected_label(), Some("src/agent/"));
+        assert_eq!(level2.state.selected_label(), Some("src/agent/"));
         let level3 = refresh("@src/agent/", "@src/agent/".len(), &sources, &dir).expect("level 3");
-        assert_eq!(level3.0.selected_label(), Some("src/agent/loop.rs"));
+        assert_eq!(level3.state.selected_label(), Some("src/agent/loop.rs"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_refuses_a_menu_whose_mention_the_caret_left() {
+        // A caret moved off the anchored token (Left/Right/Home/End, Ctrl+A/E/U)
+        // leaves the menu open and still claiming Tab (contract 142 revision
+        // 2026-10-29b). Applying it blind wrote the label ranked for `@b`
+        // over `@a` — measured as `"@a @b"` becoming `"bbb.md  @b"`.
+        let mut prompt = LineEdit::from_text("@a @b");
+        let anchored = MenuState {
+            state: CompletionState::new(vec![CompletionItem {
+                label: "bbb.md".to_owned(),
+                description: String::new(),
+            }]),
+            kinds: vec![ItemKind::File],
+            anchor: Some(3..5),
+        };
+        prompt.line_home();
+        assert_eq!(
+            apply_selection(&mut prompt, &anchored),
+            None,
+            "a stale menu must refuse rather than overwrite another token"
+        );
+        assert_eq!(prompt.text(), "@a @b", "the buffer is untouched");
+    }
+
+    #[test]
+    fn test_apply_refuses_when_the_caret_sits_in_no_mention() {
+        // The other half of the same defect: with the caret parked in a token
+        // that carries no `@`, the old fallback INSERTED the path at the caret
+        // — measured as `"@RE extra"` becoming `"@RE extraREADME.md "`.
+        let mut prompt = LineEdit::from_text("@RE extra");
+        prompt.line_end();
+        let anchored = menu_of("README.md", ItemKind::File);
+        assert_eq!(
+            apply_selection(&mut prompt, &anchored),
+            None,
+            "an apply with no live mention is refused, never spliced in"
+        );
+        assert_eq!(prompt.text(), "@RE extra");
+    }
+
+    #[test]
+    fn test_root_listing_is_deterministic_above_the_cap() {
+        // The raw collection is sorted BEFORE the visible cap and BEFORE the
+        // skip filter (contract 142 revision 2026-10-29b): otherwise which
+        // entries survive depends on readdir order, so the same directory
+        // listed a different subset on a different filesystem.
+        let (dir, _guard) = temp_root("deterministic");
+        for i in 0..(SCAN_ENTRY_CAP + 30) {
+            write(&dir, &format!("f{i:04}.txt"));
+        }
+        // Skipped entries must not eat visible slots either.
+        for i in 0..50 {
+            write(&dir, &format!(".hidden{i:03}"));
+        }
+        let scanned = scan_project_files(&dir).expect("root is readable");
+        assert_eq!(scanned.len(), SCAN_ENTRY_CAP, "{scanned:?}");
+        assert_eq!(
+            scanned.first().map(String::as_str),
+            Some("f0000.txt"),
+            "the ALPHABETICALLY first entries survive, not the OS-order first"
+        );
+        assert!(
+            scanned.iter().all(|path| !path.starts_with('.')),
+            "no skipped entry leaks into the listing: {scanned:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unreadable_drill_root_is_reported_not_silent() {
+        // A drill into a directory that cannot be read used to return an empty
+        // listing, so the menu closed identically to a typo (contract 142
+        // revision 2026-10-29b). The failure now rides out of the refresh.
+        let (dir, _guard) = temp_root("unreadable");
+        write(&dir, "docs/note.md");
+        let sources = sources_with(&[]);
+        // `docs/` exists; `docss/` does not — the shape a typo produces.
+        let refreshed = refresh_detailed("@docss/", "@docss/".len(), &sources, &dir);
+        assert!(refreshed.menu.is_none(), "no candidates for a missing dir");
+        let error = refreshed.scan_error.expect("the failure is carried out");
+        assert!(
+            error.root.ends_with("docss"),
+            "the failing directory is named: {error}"
+        );
+        assert!(error.to_string().contains("docss"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drill_prefix_cannot_escape_the_project_root() {
+        // The base is typed text, so `../` must not walk the menu out of the
+        // project (contract 142 revision 2026-10-29b).
+        let base = std::env::temp_dir().join(format!("shadow-escape-{}", std::process::id()));
+        let project = base.join("proj");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&project).expect("proj");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("SECRET.txt"), b"x").expect("writes probe");
+        let sources = sources_with(&[]);
+        let line = "@../outside/";
+        assert!(
+            refresh(line, line.len(), &sources, &project).is_none(),
+            "a ../ drill yields no menu"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -699,7 +926,7 @@ mod tests {
         write(&dir, "target/debug/shadow");
         write(&dir, "node_modules/pkg/index.js");
         write(&dir, "src/i.md");
-        let scanned = scan_project_files(&dir);
+        let scanned = scan_project_files(&dir).expect("root is readable");
         assert!(
             scanned.iter().all(|path| {
                 !path.starts_with(".git")
@@ -733,10 +960,10 @@ mod tests {
         }
         write(&dir, "src/agent/loop.rs");
         let sources = sources_with(&[]);
-        let (state, kinds) =
+        let menu =
             refresh("@src/agent/lo", "@src/agent/lo".len(), &sources, &dir).expect("menu opens");
-        assert_eq!(state.selected_label(), Some("src/agent/loop.rs"));
-        assert!(kinds.iter().all(|kind| *kind == ItemKind::File));
+        assert_eq!(menu.state.selected_label(), Some("src/agent/loop.rs"));
+        assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -756,14 +983,14 @@ mod tests {
             ],
             &skills,
         );
-        let (state, kinds) = refresh("/", "/".len(), &sources, Path::new(".")).expect("menu opens");
-        let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
+        let menu = refresh("/", "/".len(), &sources, Path::new(".")).expect("menu opens");
+        let labels: Vec<&str> = menu.state.items.iter().map(|i| i.label.as_str()).collect();
         assert!(
             labels.contains(&"/status") && labels.contains(&"/deploy"),
             "{labels:?}"
         );
         assert!(!labels.contains(&"/internal"), "opted-out skill hidden");
-        assert!(kinds.len() == labels.len());
+        assert_eq!(menu.kinds.len(), labels.len());
     }
 
     #[test]
@@ -777,10 +1004,9 @@ mod tests {
             ],
             &[],
         );
-        let (state, kinds) =
-            refresh("/cmp", "/cmp".len(), &sources, Path::new(".")).expect("menu opens");
-        assert_eq!(state.selected_label(), Some("/compact"));
-        assert_eq!(kinds.first(), Some(&ItemKind::Command));
+        let menu = refresh("/cmp", "/cmp".len(), &sources, Path::new(".")).expect("menu opens");
+        assert_eq!(menu.state.selected_label(), Some("/compact"));
+        assert_eq!(menu.kinds.first(), Some(&ItemKind::Command));
     }
 
     #[test]
@@ -808,15 +1034,18 @@ mod tests {
         // block into the line). Enter submits through the Submit outcome;
         // Tab ignores it and leaves the label editable.
         let mut prompt = LineEdit::from_text("/dep");
-        let state = CompletionState::new(vec![CompletionItem {
-            label: "/deploy".to_owned(),
-            description: String::new(),
-        }]);
-        let kinds = vec![ItemKind::Skill {
-            name: Arc::from("deploy"),
-            body: Arc::from("Ship the release."),
-        }];
-        let outcome = apply_selection(&mut prompt, &state, &kinds);
+        let menu = MenuState {
+            state: CompletionState::new(vec![CompletionItem {
+                label: "/deploy".to_owned(),
+                description: String::new(),
+            }]),
+            kinds: vec![ItemKind::Skill {
+                name: Arc::from("deploy"),
+                body: Arc::from("Ship the release."),
+            }],
+            anchor: None,
+        };
+        let outcome = apply_selection(&mut prompt, &menu);
         assert_eq!(outcome, Some(ApplyOutcome::Submit("/deploy ".to_owned())));
         assert_eq!(prompt.text(), "/deploy ");
         assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
@@ -877,7 +1106,12 @@ mod tests {
         let prompt = String::from("/cmp");
         assert_eq!(nav_key(&press(KeyCode::Esc)), Some(KeyNav::Close));
         let mut untouched = LineEdit::from_text(prompt.as_str());
-        let _ = apply_selection(&mut untouched, &CompletionState::default(), &[]);
+        let empty = MenuState {
+            state: CompletionState::default(),
+            kinds: Vec::new(),
+            anchor: None,
+        };
+        let _ = apply_selection(&mut untouched, &empty);
         assert_eq!(untouched.text(), prompt, "no selection changes nothing");
     }
 
@@ -929,23 +1163,23 @@ mod tests {
         for query in ["d", "m", "mcp"] {
             let line = format!("/{query}");
             // A closed menu (no match at all) proves the absence too.
-            if let Some((state, _)) = refresh(&line, line.len(), &sources, Path::new(".")) {
+            if let Some(menu) = refresh(&line, line.len(), &sources, Path::new(".")) {
                 assert!(
-                    !state
+                    !menu
+                        .state
                         .items
                         .iter()
                         .any(|item| item.label.starts_with("/mcp:")),
                     "query {query} fabricated an MCP entry: {:?}",
-                    state.items
+                    menu.state.items
                 );
             }
         }
-        let (state, _) =
-            refresh("/mcp", "/mcp".len(), &sources, Path::new(".")).expect("menu opens");
+        let menu = refresh("/mcp", "/mcp".len(), &sources, Path::new(".")).expect("menu opens");
         assert!(
-            state.items.iter().any(|item| item.label == "/mcp"),
+            menu.state.items.iter().any(|item| item.label == "/mcp"),
             "the /mcp command stays discoverable: {:?}",
-            state.items
+            menu.state.items
         );
     }
 }

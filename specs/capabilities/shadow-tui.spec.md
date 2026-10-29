@@ -1174,7 +1174,8 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
     层级: 单元
   假设 cwd 下存在 README.md 与 src/lib.rs
   当 输入 "@Re"
-  那么 候选列表含 README.md 且排序在 src/lib.rs 之前
+  那么 候选列表含 README.md 且由其排序首位（2026-10-29 修订：扫描只列当前
+    层，根层不再列出 src/lib.rs 这类深层文件，故不再断言二者相对次序）
 
 场景: 打分次序精确名优先于前缀优先于子串
   测试:
@@ -1291,6 +1292,82 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
     层级: 单元
   当 对含全角空格后接 @token 的输入取触发查询
   那么 返回 @ 后的查询串且无字符边界 panic
+
+场景: 应用只作用于菜单排序的那个提及（2026-10-29b 修订）
+  （菜单在光标移动后仍然打开、仍然抢占 Tab：Left/Right/Home/End、Ctrl+A/E/U
+    都不改菜单，于是旧实现按当前光标位置求提及，把为 @b 排出的候选写进了 @a
+    ——实测 "@a @b" 变成 "bbb.md  @b"；光标停在不含 @ 的 token 里时更糟，旧
+    回退分支把路径直接插进句子里，实测 "@RE extra" 变成 "@RE extraREADME.md "。
+    修订后菜单携带它排序时的提及区间，区间不匹配即拒绝应用）
+  测试:
+    过滤: test_apply_refuses_a_menu_whose_mention_the_caret_left
+    层级: 单元
+  测试:
+    过滤: test_apply_refuses_when_the_caret_sits_in_no_mention
+    层级: 单元
+  假设 cwd 下存在 bbb.md 与 README.md
+  当 输入 "@a @b" 取候选后把光标移到行首再按 Tab
+  那么 缓冲保持 "@a @b" 不变（拒绝应用，不覆盖另一个提及）
+
+场景: 扫描上限前先排序且跳过项不占名额（2026-10-29b 修订）
+  （旧实现按目录顺序取前 100 条再排序，于是哪些条目存活取决于 readdir 顺序：
+    实测 130 个文件时恰好列出 100 个、f000..f029 全部丢失；点文件与 target/
+    也是先占满 100 个原始名额再被丢弃。修订后先收集、再剔除跳过项、再排序、
+    最后才应用可见上限）
+  测试:
+    过滤: test_root_listing_is_deterministic_above_the_cap
+    层级: 集成
+  假设 cwd 下 f0000..f0129.txt 共 130 个文件，另有 50 个点文件
+  当 取根目录候选
+  那么 恰为字典序最前的 100 个文件，且不含任何点文件
+
+场景: 下钻失败被报告而非静默关菜单（2026-10-29b 修订）
+  （下钻是到达根层以下内容的唯一途径，而 read_dir 失败曾与"没有匹配"完全
+    同形：菜单消失、无任何提示）
+  测试:
+    过滤: test_unreadable_drill_root_is_reported_not_silent
+    层级: 集成
+  假设 cwd 下只有 docs/ 而没有 docss/
+  当 输入 "@docss/" 取候选
+  那么 无候选，且刷新结果携带指向 docss 的扫描失败
+
+场景: 下钻前缀不得越出项目根（2026-10-29b 修订）
+  测试:
+    过滤: test_drill_prefix_cannot_escape_the_project_root
+    层级: 集成
+  假设 cwd 为 proj/，其同级存在 outside/SECRET.txt
+  当 输入 "@../outside/" 取候选
+  那么 无候选（补全菜单不列举项目之外的目录）
+
+场景: 光标移动使已开菜单重新定位（2026-10-29b 修订）
+  （菜单按光标定位提及，因此移动光标的按键正是让菜单失效的那一类。所有改文本
+    的 arm 早已置 completion_dirty，光标 arm 却没有——于是为一个 token 排好的
+    菜单能越过光标移动活下来，继续占着 Up/Down/Tab/Enter，并在这段"操作员正在
+    读它"的停顿里一直渲染）
+  测试:
+    过滤: test_caret_moves_refresh_the_completion_menu
+    层级: 单元
+  当 在菜单打开时按 Left/Right/Home/End/Ctrl+P 上/下
+  那么 该按键置 completion_dirty，去抖刷新按新光标重新排序（菜单不越界存活）
+
+场景: 非字符边界光标不 panic（2026-10-29b 修订）
+  （at_mention_at 是 pub API，调用方可能从显示列/字节偏移推出光标；旧实现只把
+    caret 钳到串长，没有钳到字符边界，于是 text[..caret] 在多字节字符内部 panic）
+  测试:
+    过滤: test_non_boundary_caret_never_panics
+    层级: 单元
+  假设 缓冲为 "@你好r"
+  当 以落在「你」内部的字节偏移 2 调用 at_mention_at
+  那么 光标向下对齐到字符边界，返回该提及而不 panic；串内任一字节偏移都安全
+
+场景: 文件名内的 @ 不当下钻前缀（2026-10-29b 修订）
+  （只有 @ 前面以 / 结尾时才另开一段；否则 my@notes.txt、icon@2x.png 这类
+    名字本身含 @ 的文件会变得无法补全）
+  测试:
+    过滤: test_at_inside_a_file_name_is_not_a_drill_prefix
+    层级: 单元
+  当 输入 "@my@n" 与 "@img/@icon@2" 取触发查询
+  那么 前者查询为 "my@n"，后者为 "img/icon@2"
 
 <!-- 来源: shadow-142-m4-tui-input-completion -->
 ### Rule: slash-menu — / 命令与 skill 菜单
