@@ -190,6 +190,54 @@ cp -r crates/shadow-lua/examples/planning <项目>/.shadow/lua/  # 项目级（�
 `test_catchup_*` 8 条钉住，另经 tmux + 真实模型冒烟（注入、mtime 排序、
 会话级抑制、`/plan`、`plan_update`、gated stop 门、catchup 三模式）。
 
+### 示例插件：dangerous-caution
+
+[`examples/dangerous-caution/`](examples/dangerous-caution/) 是危险命令门的
+lua 实现（2026-10-26 建、2026-10-29 入库）：装载期注册 `pre_tool_use` 钩子，
+对 `bash` 命令按类别匹危险形状（git 丢弃工作区 / 删除 / 系统级破坏 / 工具选项
+误用，共 15 条规则），命中即 block，reason 说明「命中什么 / 后果 / 更安全的做法」
+并给出确认口令。
+
+这个插件本身是教训的产品化：一次 `git checkout <path>` 把 300 多行未暂存改动
+静默回退（那条命令还原的是**暂存区**而不是 HEAD）。门的目的不是禁止，而是让
+模型在执行前停一下判断「这条真的该跑吗、它到底做什么」。
+
+**判定按命令段作用，不按整行**。每条规则先声明自己只认领命令词是哪个程序的那
+一段（`core.on_command`），并穿透 `xargs` / `sudo` / `timeout` 这类包装器。这不是
+洁癖：早期实现扫描整行所有 token，于是 `rg -n pat f | sort -rn | head` 里 `sort`
+的 `-rn` 被当成 rg 的 `-r` 而误杀，`echo rm -rf x` 也会被 rm 规则拦下。误报比
+漏报更糟——它会让模型绕过这道门。这一轮修复（2026-10-29）同时钉住了两个方向：
+误报清单与被拦清单都必须成立。
+
+**确认口令是完整短语**：reason 里提示模型在命令后附加
+`# DANGEROUS-CAUTION-ACK` 重试即放行，单写一个词不生效。这是"先自检再执行"
+的杠杆，而不是一道无法越过的墙。
+
+**写坏的正则会静默变死规则**，所以装载期有一次 `compile_gate` 编译全部 pattern，
+失败的经 `shadow.terminal.write` 大声报出来（沙箱的 `shadow.regex` 是 Rust regex，
+不支持 look-around）。
+
+安装：
+
+```bash
+cp -r crates/shadow-lua/examples/dangerous-caution ~/.shadow/lua/     # 全局
+cp -r crates/shadow-lua/examples/dangerous-caution <项目>/.shadow/lua/  # 项目级（需 SHADOW_TRUST_PROJECT=1）
+```
+
+行为由 `crates/shadow-lua/src/tests.rs` 的 `test_dangerous_caution_*` 5 条钉住
+（经生产 loader 与 hook 适配器，含 21 条真阳性、11 条误报清单、口令、长度帽、
+面外放行）。插件自带的 `tests/run_selftest.py` 是另一条独立验证路径：它用一个
+只跑断言的替代入口驱动同一份 `tests/cases.lua`，需要已构建的 shadow 二进制，
+因此**不在** `cargo test` 内，属操作者手工冒烟：
+
+```bash
+python3 crates/shadow-lua/examples/dangerous-caution/tests/run_selftest.py \
+  --binary target/debug/shadow
+```
+
+注意它会把 `init.lua` 换成只含断言的入口，所以**不覆盖真实装配文件**；
+装配面由上面那 5 条 Rust 测试把守。
+
 ## 3. 标准库（`shadow.*` 全 14 模块）
 
 前 12 个所有级别可用；`process` 与 `http` 是特权模块，**仅 Global 级（`~/.shadow/lua/`）**。

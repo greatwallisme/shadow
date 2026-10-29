@@ -2622,3 +2622,119 @@ fn test_mcp_remove_strips_project_declaration() {
         "the server is no longer declared"
     );
 }
+
+// --- guard-spec-section-headers -------------------------------------------
+// A spec step continuation line may wrap onto following lines. When such a
+// continuation starts with a word that `agent-spec` also accepts as a
+// top-level SECTION header, the parser reads it as the start of a new section
+// and silently truncates the enclosing one — every scenario after that point
+// disappears from the parsed spec. Measured 2026-10-29 on `shadow-lua`: one
+// continuation beginning with `决策` cut the parsed scenario count from 172 to
+// 144 with no error, so six new `dangerous-caution` scenarios were never
+// parsed, linted or verified while `agent-spec lifecycle` still reported a
+// clean pass over the 144 it did see. A silently dropped scenario is worse
+// than a failing one: nothing goes red.
+
+/// Words `agent-spec` accepts as a section header (`match_section_header` in
+/// its `spec_parser/keywords.rs`), matched case-insensitively as a prefix.
+const SECTION_KEYWORDS: [&str; 14] = [
+    "意图",
+    "约束",
+    "决策",
+    "边界",
+    "验收标准",
+    "完成条件",
+    "排除范围",
+    "问题",
+    "待澄清",
+    "intent",
+    "constraint",
+    "decision",
+    "boundar",
+    "acceptance criter",
+];
+
+/// The keyword a continuation line would be mistaken for a section header
+/// with: real markdown headings (`## …`) are the actual section heads and are
+/// exempt, as are blank lines and lines that merely CONTAIN a keyword.
+fn looks_like_a_section_header(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    SECTION_KEYWORDS
+        .iter()
+        .find(|keyword| lower.starts_with(*keyword))
+        .copied()
+}
+
+#[test]
+fn guard_spec_continuation_lines_never_start_a_section() {
+    let root = workspace_root();
+    let specs_dir = root.join("specs/capabilities");
+    let mut scanned = 0usize;
+    for entry in std::fs::read_dir(&specs_dir).expect("capability specs dir reads") {
+        let entry = entry.expect("spec entry");
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("spec reads");
+        if !(text.contains("场景:") || text.contains("Scenario:")) {
+            continue;
+        }
+        scanned += 1;
+        for (index, line) in text.lines().enumerate() {
+            if let Some(keyword) = looks_like_a_section_header(line) {
+                panic!(
+                    "{}:{} starts a line with the section keyword {keyword:?}, which \
+                     agent-spec reads as a NEW top-level section and silently truncates \
+                     every scenario after it — reword the line so the keyword no longer \
+                     leads it (e.g. prefix `的`): {}",
+                    path.display(),
+                    index + 1,
+                    line.trim()
+                );
+            }
+        }
+    }
+    assert!(
+        scanned >= 25,
+        "the guard must actually walk the capability library (saw {scanned})"
+    );
+}
+
+/// The guard bites. Without this, a check that passes because it is WRONG
+/// (matches nothing, or matches everything) looks identical to a clean spec
+/// library. The offending forms are the real one plus untranslated variants;
+/// the safe forms are a real heading, the fixed continuation, and lines that
+/// merely contain a keyword.
+#[test]
+fn guard_spec_continuation_detection_bites() {
+    for offending in [
+        "    决策（2026-10-25 修正：此前文案写 ...）",
+        "决策 x",
+        "  INTENT: something",
+        "    边界写在这里",
+        "    完成条件其实是续行",
+    ] {
+        assert!(
+            looks_like_a_section_header(offending).is_some(),
+            "must be caught: {offending:?}"
+        );
+    }
+    for safe in [
+        "## 完成条件",
+        "    的决策（2026-10-25 修正）",
+        "    Then 输出为空",
+        "    界面按会话隔离",
+        "    解析器的问题在这里",
+        "",
+    ] {
+        assert!(
+            looks_like_a_section_header(safe).is_none(),
+            "must pass: {safe:?}"
+        );
+    }
+}
