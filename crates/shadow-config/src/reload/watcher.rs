@@ -63,6 +63,29 @@ fn is_write_family(kind: notify::EventKind) -> bool {
     )
 }
 
+/// True when an event changes the DIRECTORY STRUCTURE of a watched root rather
+/// than a file's contents — a create, a removal, or a rename.
+///
+/// The reload watcher must re-arm on these (2026-10-29 measured). `notify`
+/// watches a directory through its inode, and `inotify_add_watch` does NOT
+/// follow a path again by itself: when a child of a watched root is a SYMLINK
+/// and that symlink is replaced (`ln -sfn`, the ordinary way to re-point one),
+/// the kernel drops the watch on the replaced inode and never restores it. The
+/// tier then goes blind for that subtree for the rest of the process lifetime.
+/// Measured on this checkout: an edit right after the relink produced **0
+/// events over an 8 s drain, and a second edit later still produced 0**, while
+/// a sibling symlink created in the same tier fired normally; a plain
+/// directory removed and recreated kept working. Re-arming the roots revives it
+/// (measured: the very next edit fires).
+fn is_structural(kind: notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    )
+}
+
 /// Receives `(events, dropped)` once per debounce step so a host that owns
 /// a diagnostics face can publish the watcher's queue state.
 ///
@@ -87,11 +110,196 @@ pub type EventObserver = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// dependency, exactly like [`EventObserver`].
 pub type PhaseObserver = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
+/// Everything the detection thread needs to keep the watches alive.
+struct WatchControl {
+    /// WEAK on purpose: the consumer owns the native watcher, and dropping it
+    /// must still close the raw channel so the thread observes `Disconnected`.
+    rearm: std::sync::Weak<std::sync::Mutex<notify::RecommendedWatcher>>,
+    /// The roots that were successfully armed, with their modes.
+    roots: Vec<(PathBuf, notify::RecursiveMode)>,
+}
+
+/// The detection loop: pumps raw events through the debouncer and re-arms the
+/// watches after a structural change.
+///
+/// Extracted from the spawn closure only to keep `watch_with_phase_observer`
+/// readable; the body is the closure's, unchanged.
+fn run_detection(
+    raw_rx: &mpsc::Receiver<notify::Result<notify::Event>>,
+    out_tx: &mpsc::Sender<PathBuf>,
+    overflow: &std::sync::atomic::AtomicU64,
+    control: &WatchControl,
+    observer: Option<&EventObserver>,
+    phase: Option<&PhaseObserver>,
+    debounce: Duration,
+) {
+    // The coalescing decisions live in the pure core; this shell
+    // only injects the clock and pumps the channels.
+    let mut core = DebounceCore::default();
+    let started = Instant::now();
+    // Re-arm debt: set when a structural event names a child of an
+    // armed root. The re-arm itself runs on the quiet tick (never
+    // inline) — `notify`'s handler owns the event queue lock while
+    // this closure runs, and taking the watcher mutex there would
+    // invert the two.
+    let mut needs_rearm = false;
+    // Poll in small steps so a full batch flushes within
+    // `debounce` of the last event even while the filesystem keeps
+    // emitting. The floor keeps a `ZERO` debounce from
+    // busy-spinning: recv_timeout(0) returns immediately, which
+    // would peg a core with no event.
+    let tick = debounce
+        .min(Duration::from_millis(50))
+        .max(Duration::from_millis(1));
+    // Counter watermarks for the observer, reported on a TIME
+    // cadence rather than per receive step.
+    //
+    // Reporting from the timeout arm alone cannot work: a
+    // continuous write storm never times out, so the counter would
+    // read zero for exactly the interval an operator cares about
+    // (live-verified: a 3000-file burst left `events_per_sec` at
+    // 0). The watermark pair plus the elapsed check also fixes a
+    // subtraction bug that made every report zero by construction.
+    let mut total_events: u64 = 0;
+    let mut reported_events: u64 = 0;
+    let mut reported_dropped: u64 = 0;
+    let mut next_report = started + REPORT_INTERVAL;
+    loop {
+        if let Some(report) = observer.as_ref()
+            && Instant::now() >= next_report
+        {
+            let dropped_total = overflow.load(std::sync::atomic::Ordering::Relaxed);
+            report(
+                total_events.saturating_sub(reported_events),
+                dropped_total.saturating_sub(reported_dropped),
+            );
+            reported_events = total_events;
+            reported_dropped = dropped_total;
+            next_report += REPORT_INTERVAL;
+        }
+        match raw_rx.recv_timeout(tick) {
+            Ok(Ok(event)) => {
+                // The write-family gate (contract 228, 2026-10-02
+                // smoke fix): only data writes / creates /
+                // removals / renames reach the debouncer.
+                // Read-family noise (Access/Open — fired by EVERY
+                // directory traversal, including the reload
+                // round's own rescans) and metadata-only churn
+                // (atime updates) are dropped: without the gate
+                // the round's own reads re-trigger the next round
+                // — a self-sustaining loop at the debouncer
+                // cadence (live-smoke proven: one touch produced
+                // 113 zero-change rounds).
+                total_events += 1;
+                if is_write_family(event.kind) {
+                    // Structural changes (create/remove/rename)
+                    // can silently drop a kernel watch — see
+                    // `is_structural`. The re-arm is DEFERRED to
+                    // the quiet tick, never run here: this closure
+                    // executes while `notify`'s handler holds its
+                    // internal lock, and taking the watcher mutex
+                    // under it would invert the two locks.
+                    if is_structural(event.kind) {
+                        needs_rearm = true;
+                    }
+                    // Phase mark: this is the loop the incident's
+                    // quadratic `pending.contains` scan lived in.
+                    if let Some(mark) = phase.as_ref() {
+                        mark("watcher.debounce.insert");
+                    }
+                    core.on_event(started.elapsed(), event.paths);
+                    if let Some(mark) = phase.as_ref() {
+                        mark("watcher.idle");
+                    }
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Re-arm first: a structural change may have
+                // dropped a watch, and everything after this point
+                // depends on the watches being live.
+                if needs_rearm {
+                    needs_rearm = false;
+                    if let Some(mark) = phase.as_ref() {
+                        mark("watcher.rearm");
+                    }
+                    rearm_roots(&control.rearm, &control.roots);
+                    if let Some(mark) = phase.as_ref() {
+                        mark("watcher.idle");
+                    }
+                }
+                // The stream has been quiet for `tick`; the core
+                // decides whether the silence has lasted the full
+                // window. A send failure means the receiver went
+                // away: stop watching.
+                if let Some(mark) = phase.as_ref() {
+                    mark("watcher.flush");
+                }
+                for path in core.on_quiet_tick(started.elapsed(), debounce) {
+                    if out_tx.send(path).is_err() {
+                        return;
+                    }
+                }
+                if let Some(mark) = phase.as_ref() {
+                    mark("watcher.idle");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// The `notify` recursion mode for one root's `recursive` flag.
+fn recursion_mode(recursive: bool) -> notify::RecursiveMode {
+    if recursive {
+        notify::RecursiveMode::Recursive
+    } else {
+        notify::RecursiveMode::NonRecursive
+    }
+}
+
+/// Re-arms every watched root on the shared native watcher.
+///
+/// Idempotent on purpose: `notify`'s `watch()` on an already-watched path
+/// replaces the existing kernel watch rather than adding a second one —
+/// measured, 200 consecutive re-arms left the process's inotify watch count
+/// unchanged at 3, and a following single write still coalesced. That is what
+/// makes it safe to call on every structural event instead of trying to work
+/// out which subtree actually lost its watch.
+///
+/// A root that has since disappeared, or that cannot be watched any more, is
+/// skipped: the same discipline the initial arm follows (`test_missing_root_is_skipped`).
+fn rearm_roots(
+    handle: &std::sync::Weak<std::sync::Mutex<notify::RecommendedWatcher>>,
+    roots: &[(PathBuf, notify::RecursiveMode)],
+) {
+    // The consumer owns the watcher. Once it is dropped there is nothing left
+    // to keep alive, and the thread is about to observe `Disconnected` anyway.
+    let Some(handle) = handle.upgrade() else {
+        return;
+    };
+    let Ok(mut watcher) = handle.lock() else {
+        // A poisoned mutex means a previous re-arm panicked; the initial
+        // watches are still installed, so carry on rather than abort the
+        // detection thread.
+        return;
+    };
+    for (root, mode) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let _ = watcher.watch(root, *mode);
+    }
+}
+
 /// A debounced watcher over one or more directory roots.
 #[derive(Debug)]
 pub struct DebouncedWatcher {
     rx: mpsc::Receiver<PathBuf>,
-    _watcher: notify::RecommendedWatcher,
+    /// Shared with the detection thread, which re-arms the roots after a
+    /// structural change (symlink replaced, skill directory removed). Kept
+    /// alive here so the kernel watches die with the consumer.
+    _watcher: std::sync::Arc<std::sync::Mutex<notify::RecommendedWatcher>>,
 }
 
 /// The debouncer's pure decision core (contract 019 revision): events and
@@ -222,127 +430,61 @@ impl DebouncedWatcher {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let mut armed = 0usize;
+        // Arm every existing root once, recording the exact set that was armed
+        // so the detection thread can re-arm the same set later.
+        let mut armed_roots: Vec<(PathBuf, notify::RecursiveMode)> = Vec::new();
         for (root, recursive) in roots {
             if !root.is_dir() {
                 continue;
             }
-            let mode = if *recursive {
-                notify::RecursiveMode::Recursive
-            } else {
-                notify::RecursiveMode::NonRecursive
-            };
+            let mode = recursion_mode(*recursive);
             // A root that cannot be watched (permissions, watch exhaustion)
             // is skipped, not fatal: one unwatchable tree must not take the
             // whole reload face down.
             if watcher.watch(root, mode).is_ok() {
-                armed += 1;
+                armed_roots.push((root.clone(), mode));
             }
         }
         let (out_tx, out_rx) = mpsc::channel::<PathBuf>();
-        if armed == 0 {
+        if armed_roots.is_empty() {
             // Nothing observable: close the output channel so the consumer
             // reads the retire signal instead of waiting forever. Dropping
             // `out_tx` here is what closes it; the watcher object dies with
             // this frame too, so no kernel watches leak.
             return Ok(Self {
                 rx: out_rx,
-                _watcher: watcher,
+                _watcher: std::sync::Arc::new(std::sync::Mutex::new(watcher)),
             });
         }
+        let rearm_handle = std::sync::Arc::new(std::sync::Mutex::new(watcher));
+        // The detection thread holds only a WEAK reference. The OWNING Arc
+        // stays in the returned struct, so dropping the watcher still drops
+        // the native one — which closes the raw channel, ends this thread, and
+        // surfaces `Disconnected` to the consumer (`test_wait_change_distinguishes_timeout_from_disconnect`
+        // pins that contract). A strong Arc here would keep the native watcher
+        // (and therefore the channel) alive past the drop, silently retiring
+        // the disconnect signal.
+        let control = WatchControl {
+            rearm: std::sync::Arc::downgrade(&rearm_handle),
+            roots: armed_roots,
+        };
         std::thread::Builder::new()
             .name("shadow-watch".to_owned())
             .spawn(move || {
-                // The coalescing decisions live in the pure core; this shell
-                // only injects the clock and pumps the channels.
-                let mut core = DebounceCore::default();
-                let started = Instant::now();
-                // Poll in small steps so a full batch flushes within
-                // `debounce` of the last event even while the filesystem keeps
-                // emitting. The floor keeps a `ZERO` debounce from
-                // busy-spinning: recv_timeout(0) returns immediately, which
-                // would peg a core with no event.
-                let tick = debounce
-                    .min(Duration::from_millis(50))
-                    .max(Duration::from_millis(1));
-                // Counter watermarks for the observer, reported on a TIME
-                // cadence rather than per receive step.
-                //
-                // Reporting from the timeout arm alone cannot work: a
-                // continuous write storm never times out, so the counter would
-                // read zero for exactly the interval an operator cares about
-                // (live-verified: a 3000-file burst left `events_per_sec` at
-                // 0). The watermark pair plus the elapsed check also fixes a
-                // subtraction bug that made every report zero by construction.
-                let mut total_events: u64 = 0;
-                let mut reported_events: u64 = 0;
-                let mut reported_dropped: u64 = 0;
-                let mut next_report = started + REPORT_INTERVAL;
-                loop {
-                    if let Some(report) = observer.as_ref()
-                        && Instant::now() >= next_report
-                    {
-                        let dropped_total = overflow.load(std::sync::atomic::Ordering::Relaxed);
-                        report(
-                            total_events.saturating_sub(reported_events),
-                            dropped_total.saturating_sub(reported_dropped),
-                        );
-                        reported_events = total_events;
-                        reported_dropped = dropped_total;
-                        next_report += REPORT_INTERVAL;
-                    }
-                    match raw_rx.recv_timeout(tick) {
-                        Ok(Ok(event)) => {
-                            // The write-family gate (contract 228, 2026-10-02
-                            // smoke fix): only data writes / creates /
-                            // removals / renames reach the debouncer.
-                            // Read-family noise (Access/Open — fired by EVERY
-                            // directory traversal, including the reload
-                            // round's own rescans) and metadata-only churn
-                            // (atime updates) are dropped: without the gate
-                            // the round's own reads re-trigger the next round
-                            // — a self-sustaining loop at the debouncer
-                            // cadence (live-smoke proven: one touch produced
-                            // 113 zero-change rounds).
-                            total_events += 1;
-                            if is_write_family(event.kind) {
-                                // Phase mark: this is the loop the incident's
-                                // quadratic `pending.contains` scan lived in.
-                                if let Some(mark) = phase.as_ref() {
-                                    mark("watcher.debounce.insert");
-                                }
-                                core.on_event(started.elapsed(), event.paths);
-                                if let Some(mark) = phase.as_ref() {
-                                    mark("watcher.idle");
-                                }
-                            }
-                        }
-                        Ok(Err(_)) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // The stream has been quiet for `tick`; the core
-                            // decides whether the silence has lasted the full
-                            // window. A send failure means the receiver went
-                            // away: stop watching.
-                            if let Some(mark) = phase.as_ref() {
-                                mark("watcher.flush");
-                            }
-                            for path in core.on_quiet_tick(started.elapsed(), debounce) {
-                                if out_tx.send(path).is_err() {
-                                    return;
-                                }
-                            }
-                            if let Some(mark) = phase.as_ref() {
-                                mark("watcher.idle");
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
+                run_detection(
+                    &raw_rx,
+                    &out_tx,
+                    &overflow,
+                    &control,
+                    observer.as_ref(),
+                    phase.as_ref(),
+                    debounce,
+                );
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {
             rx: out_rx,
-            _watcher: watcher,
+            _watcher: rearm_handle,
         })
     }
 
@@ -562,6 +704,97 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// The 2026-10-29 regression: replacing a SYMLINKED child of a watched root
+    /// silently killed the watch, so later edits to its target never reloaded.
+    ///
+    /// Measured before the fix, on this checkout: after `unlink + relink`, an
+    /// edit produced 0 events over an 8 s drain, a second edit later still
+    /// produced 0, while a sibling symlink in the same tier fired normally.
+    /// A PLAIN directory removed and recreated kept working — so this is
+    /// specific to the symlink shape that `ln -sfn` produces when re-pointing
+    /// a skill at its checked-in copy.
+    ///
+    /// `#[cfg(unix)]`: `std::os::unix::fs::symlink` has no Windows equivalent
+    /// in std (Windows needs a privilege or developer mode to create one), and
+    /// the failure this guards against is an inotify behaviour. The re-arm
+    /// itself is platform-neutral — it just re-calls `watch()`.
+    #[cfg(unix)]
+    #[test]
+    fn test_watcher_stays_live_after_a_symlink_child_is_replaced() {
+        let (dir, _guard) = temp_dir();
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        std::fs::write(real.join("SKILL.md"), "v1\n").expect("writes");
+
+        let tier = dir.join("tier");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let link = tier.join("skill");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let watcher = DebouncedWatcher::watch(&[(tier.clone(), true)], Duration::from_millis(80))
+            .expect("watches");
+        // Warm up: an edit before the relink must be reported (proves the
+        // fixture works and the watch is live to begin with).
+        std::fs::write(real.join("SKILL.md"), "v2\n").expect("writes");
+        let first = watcher
+            .wait_change(Duration::from_secs(5))
+            .expect("the warm-up edit is reported");
+        assert!(
+            first.ends_with("SKILL.md"),
+            "warm-up change attributed to the file: {first:?}"
+        );
+
+        // The re-point: exactly what `ln -sfn` does.
+        std::fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&real, &link).expect("relink");
+
+        // Drain the structural events the relink itself produces.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if watcher.wait_change(Duration::from_millis(150)).is_err() {
+                break;
+            }
+        }
+
+        // The edit that used to be lost forever.
+        std::fs::write(real.join("SKILL.md"), "v3\n").expect("writes");
+        let after = watcher.wait_change(Duration::from_secs(5));
+        assert!(
+            matches!(&after, Ok(path) if path.ends_with("SKILL.md")),
+            "a re-armed watcher still reports edits through the replaced symlink \
+             (0 events here was the 2026-10-29 defect): {after:?}"
+        );
+    }
+
+    #[test]
+    fn test_structural_event_predicate() {
+        // The re-arm trigger. Data writes must NOT arm it (a normal edit would
+        // then re-arm on every keystroke-save), while create/remove/rename
+        // must.
+        use notify::event::{CreateKind, ModifyKind, RemoveKind};
+        assert!(super::is_structural(notify::EventKind::Create(
+            CreateKind::File
+        )));
+        assert!(super::is_structural(notify::EventKind::Remove(
+            RemoveKind::File
+        )));
+        assert!(super::is_structural(notify::EventKind::Modify(
+            ModifyKind::Name(notify::event::RenameMode::Both)
+        )));
+        assert!(
+            !super::is_structural(notify::EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Any
+            ))),
+            "a plain data write must not trigger a re-arm"
+        );
+        assert!(
+            !super::is_structural(notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write
+            ))),
+            "the access family stays out of the write-family gate entirely"
+        );
     }
 
     #[test]

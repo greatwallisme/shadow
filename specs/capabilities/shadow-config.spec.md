@@ -706,6 +706,29 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   那么 观测者仍发布事件计数——上报由时间驱动而非空闲驱动，因为写风暴永远
     不会空闲，而那正是计数存在的状态
 
+场景: 软链接子项被替换后监视仍然存活
+  测试:
+    过滤: test_watcher_stays_live_after_a_symlink_child_is_replaced
+    层级: 单元
+  假设 监视根下某个子项是软链接，且该软链接被 unlink + relink 重新指向
+  当 随后写入该软链接的目标文件
+  那么 变更仍被上报——notify 经子项 inode 挂内核监视，inode 被替换后内核丢弃
+    该监视且从不自愈，须由结构性事件触发重挂牌
+  论证: 2026-10-29 实测（本 checkout）——relink 后编辑 8 秒排空 0 事件，稍后
+    第二次编辑仍 0；同层新建的兄弟软链接正常触发；普通目录删除重建后仍正常。
+    此即 ln -sfn 重新同步一个 skill 后的静默失明。`#[cfg(unix)]`：std 无
+    Windows 等价物（Windows 建软链接需特权或开发者模式），而该失效本身是
+    inotify 行为；重挂牌动作平台中立
+
+场景: 结构性事件才触发重挂牌
+  测试:
+    过滤: test_structural_event_predicate
+    层级: 单元
+  假设 分类一次文件系统事件
+  当 判定它是否属于结构性变更
+  那么 Create / Remove / Modify(Name) 为真，Modify(Data) 与整个 Access 族为假
+    ——普通数据写入若也重挂牌，等于每次保存都重装全部内核监视
+
 <!-- 来源: shadow-228-hot-reload-wiring -->
 ### Rule: reload-hook — config_change 生产者
 

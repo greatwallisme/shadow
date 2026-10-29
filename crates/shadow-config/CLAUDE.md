@@ -4,7 +4,7 @@
 
 - `layers.rs` — 合并优先级（低 → 高）：`default → managed → global → project → local → env`；环境层由 `SHADOW_*` 变量喂入。**项目层永远不能覆盖安全敏感键**（键面定义在 `shadow-execpolicy` `security.rs`）；只有受信 gitignored `.shadow.local/` 与 managed/global/env 层可设置
 - vault 引用面：`CredentialSource::Vault` 变体 + 注入式 `VaultSource` trait（同 EnvSource 形，生产实现与测试桩均在消费侧）+ `VaultResolutionError` 三分类（Malformed/NoSource/Failed，全带引用名）+ `api_key()` 改 `Result` 零静默降级 + 安全键项目层放行 `vault://` 引用（明文继续拦，值感知谓词）+ redaction 三面（Debug/Display/redacted_json）对引用原样保留、解析值零出现；引用解析单源在 shadow-vault `VaultReference`
-- `reload/` — 热重载（019/228）：`watcher.rs` notify 防抖观察器（**写族事件白名单**：仅 Create/Remove/Modify(Data|Name|Any) 入防抖核——Access/Open/Metadata 类被丢弃，228 冒烟实证 reload 轮自身读扫的 Access(Open) 事件会自喂成 113 轮零变更自持循环）+ `report.rs` 变更范围分类 + skills/agents/config diff 原语（`reload_skills`/`reload_agents`/`config_changes`/`fingerprint_skill`）；`config_change` 生产者=228 reload apply face（core 外派发，`externally_produced_events` 单源），其余三无生产者事件仍拒配；exit 2 veto 已退役（2026-09-23）
+- `reload/` — 热重载（019/228）：`watcher.rs` notify 防抖观察器（**写族事件白名单**：仅 Create/Remove/Modify(Data|Name|Any) 入防抖核——Access/Open/Metadata 类被丢弃，228 冒烟实证 reload 轮自身读扫的 Access(Open) 事件会自喂成 113 轮零变更自持循环；**结构性事件重挂牌**：Create/Remove/Modify(Name) 置 `needs_rearm`，在静默 tick 对全部已武装根重新 `watch()`——notify 经子项 inode 挂内核监视，软链接被 unlink+relink 后内核丢弃该监视且从不自愈，2026-10-29 实测 relink 后编辑 8 秒排空 0 事件而普通目录删除重建正常；重挂牌延迟到 tick 是因为 notify 回调执行时已持有其内部锁，在那里取 watcher mutex 会锁序反转；重复挂牌幂等，实测 200 次 re-arm 后 inotify 监视数不变；检测线程只持 `Weak`，消费方持有唯一强引用以保证 drop 仍关闭通道并发出 `Disconnected`）+ `report.rs` 变更范围分类 + skills/agents/config diff 原语（`reload_skills`/`reload_agents`/`config_changes`/`fingerprint_skill`）；`config_change` 生产者=228 reload apply face（core 外派发，`externally_produced_events` 单源），其余三无生产者事件仍拒配；exit 2 veto 已退役（2026-09-23）
 
 ## 边界
 
