@@ -1597,6 +1597,281 @@ mod live_stream_gateway {
         Gateway { port, hits, bodies }
     }
 
+    /// The `system` prompt auto-title requests carry (contract 192). Every
+    /// auto-title request is a `/chat/completions` too, and its user message
+    /// embeds a session tail — which can echo anything the conversation
+    /// contained, including a delegation product. Classification must drop
+    /// them or a "the parent saw the body" assertion goes vacuous.
+    pub const AUTO_TITLE_MARKER: &str = "You name coding-agent sessions";
+
+    /// The memory extraction subagent's prompt prefix (contract 160). Its
+    /// request replays the parent conversation as context — so it carries
+    /// the delegation body AND the product without being the parent loop.
+    /// It is a side channel exactly like the title query, and the earlier
+    /// attempt at this test was fooled by such a replay.
+    pub const MEMORY_EXTRACTION_MARKER: &str = "You are now acting as the memory extraction";
+
+    #[derive(Clone)]
+    pub struct DelegationState {
+        /// The unique product the delegated child replies with. Body
+        /// assertions key on this: it appears ONLY in the child's own
+        /// requests and in the parent request that carries the drained
+        /// `reminder_body` — never in a static system prompt (the
+        /// "background delegation" / "general-purpose" trap: both live in
+        /// the task tool's description, so they are true in EVERY request).
+        pub product: String,
+        pub hits: Arc<std::sync::atomic::AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Classifies one served request body by CONTENT (arrival order cannot
+    /// distinguish the parent from its child — both share this gateway).
+    ///
+    /// The roles are exclusive:
+    ///   - `Title`: the auto-title side query (no tools, title system prompt).
+    ///   - `Extraction`: the memory extraction side agent — a replay of the
+    ///     parent conversation, so it would otherwise pass as `Parent`.
+    ///   - `Child`: the delegated child's own turn — its user message is the
+    ///     task prompt, so it carries `CHILD_PROMPT` and never the parent's
+    ///     opening line.
+    ///   - `Parent`: anything else (both the opening request and every
+    ///     post-tool continuation belong to the parent loop).
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    pub enum Role {
+        Title,
+        Extraction,
+        Child,
+        Parent,
+    }
+
+    pub fn classify(body: &str) -> Role {
+        if body.contains(AUTO_TITLE_MARKER) {
+            return Role::Title;
+        }
+        if body.contains(MEMORY_EXTRACTION_MARKER) {
+            return Role::Extraction;
+        }
+        if body.contains(DELEGATION_CHILD_PROMPT) && !body.contains(DELEGATION_OPENING_PROMPT) {
+            return Role::Child;
+        }
+        Role::Parent
+    }
+
+    /// The parent turn's opening line. Only the parent ever sends it.
+    pub const DELEGATION_OPENING_PROMPT: &str = "delegate the probe then keep going";
+    /// The task prompt the parent hands the child; only the child's own
+    /// request carries it as conversation text.
+    pub const DELEGATION_CHILD_PROMPT: &str = "report the probe finding";
+
+    /// One parent request body's messages, as `(role, has_tool_calls)`.
+    pub fn message_roles(body: &str) -> Vec<(String, bool)> {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return Vec::new();
+        };
+        value
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .map(|message| {
+                        (
+                            message
+                                .get("role")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            message.get("tool_calls").is_some_and(|calls| {
+                                calls.as_array().is_some_and(|list| !list.is_empty())
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether this request carries the delegation reminder in the position
+    /// that PROVES a mid-turn delivery.
+    ///
+    /// The envelope itself is not enough: both delivery faces wrap the same
+    /// `reminder_body`, so "some request contains it" is true either way —
+    /// that is exactly the assertion that stayed green while the fix was
+    /// disabled. The faces differ STRUCTURALLY:
+    ///
+    ///   - MID-TURN (`queued_prompts_before_request`): appended at the
+    ///     request head, immediately after the tool RESULTS the loop just
+    ///     backfilled. The message right before the body is a `tool` message.
+    ///   - NEXT TURN (idle wake / turn-end queue): the body opens a fresh
+    ///     turn, so the message before it is the previous turn's assistant
+    ///     reply (role `assistant`), or the body is the first message.
+    ///
+    /// So: the body must sit at the request tail AND the message right
+    /// before it must be a `tool` result that is not itself a `task` result
+    /// (the `task` result is the dispatch handle, not a completion).
+    pub fn carries_mid_turn_body(body: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        let Some(last) = messages.last() else {
+            return false;
+        };
+        let last_text = last
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !last_text.contains("Contents of background delegation") {
+            return false;
+        }
+        let Some(previous) = messages
+            .len()
+            .checked_sub(2)
+            .and_then(|index| messages.get(index))
+        else {
+            return false;
+        };
+        previous.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+    }
+
+    /// How many `ls` boundaries the parent will spend before giving up and
+    /// ending the turn. The child finishes in one fast round, so a handful of
+    /// boundaries always suffices; the cap exists so the DISABLED-fix run
+    /// still terminates (the body then arrives on the next-turn face, which
+    /// the test asserts against) instead of looping forever.
+    const DELEGATION_BOUNDARY_CAP: usize = 20;
+
+    /// The completion-notify fixture (2026-10-29): one parent turn that
+    /// dispatches a DETACHED `task`, then keeps crossing tool boundaries
+    /// until the child's completion is handed to it.
+    ///
+    /// Per-request script (requests are classified by CONTENT, never order):
+    ///   - Parent #0: `task` with `background: true` — detached dispatch.
+    ///   - Parent #1..: an `ls` tool call. `ls` is heuristic-SAFE (no approval
+    ///     dialog) and succeeds immediately, so each repeat is a fresh,
+    ///     immediate tool result → a fresh `queued_prompts_before_request`
+    ///     boundary. Repeating is what keeps the turn ALIVE across the
+    ///     child's completion: a single boundary can be drained before the
+    ///     child finished, and an idle parent would end the turn instead.
+    ///   - Parent #N, where the INCOMING body already carries the reminder
+    ///     envelope: plain text, which ends the turn. That is the terminator
+    ///     for BOTH faces — the mid-turn delivery (the body is already in
+    ///     this turn's history) and, with the fix disabled, the next-turn
+    ///     delivery (the body opens a new turn; that request also carries it).
+    ///   - Child: one text delta with `product`, no tool calls, immediate
+    ///     finish.
+    ///   - Title: plain text (the title is irrelevant; classification drops
+    ///     the request).
+    async fn delegation_chat(
+        State(state): State<DelegationState>,
+        body: axum::body::Bytes,
+    ) -> Sse<std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>>
+    {
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let role = classify(&text);
+        let incoming_has_body = text.contains("Contents of background delegation");
+        // The parent's own request count decides the script step; child and
+        // title requests never consume a step.
+        let parent_step = {
+            let mut bodies = state.bodies.lock().expect("bodies");
+            let step = bodies
+                .iter()
+                .filter(|served| classify(served) == Role::Parent)
+                .count();
+            bodies.push(text);
+            step
+        };
+        let stream: std::pin::Pin<
+            Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        > = match role {
+            Role::Child => Box::pin(futures::stream::iter(vec![
+                Ok(Event::default().data(
+                    serde_json::json!({
+                        "choices": [{
+                            "delta": {
+                                "content": format!("report: {}", state.product),
+                            },
+                        }],
+                    })
+                    .to_string(),
+                )),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ])),
+            Role::Title | Role::Extraction => Box::pin(futures::stream::iter(vec![
+                Ok(Event::default().data(TEXT_DONE)),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ])),
+            Role::Parent => {
+                let scripted = if parent_step == 0 {
+                    Some((
+                        "task",
+                        serde_json::json!({
+                            "description": "probe delegation",
+                            "prompt": DELEGATION_CHILD_PROMPT,
+                            "background": true,
+                        })
+                        .to_string(),
+                    ))
+                } else if !incoming_has_body && parent_step <= DELEGATION_BOUNDARY_CAP {
+                    Some(("ls", serde_json::json!({ "path": "." }).to_string()))
+                } else {
+                    None
+                };
+                match scripted {
+                    Some((name, arguments)) => Box::pin(futures::stream::iter(vec![
+                        Ok(Event::default().data(
+                            serde_json::json!({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": format!("call_{parent_step}"),
+                                            "function": { "name": name, "arguments": arguments },
+                                        }],
+                                    },
+                                }],
+                            })
+                            .to_string(),
+                        )),
+                        Ok(Event::default().data(USAGE_FRAME)),
+                        Ok(Event::default().data(
+                            serde_json::json!({
+                                "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
+                            })
+                            .to_string(),
+                        )),
+                    ])),
+                    None => Box::pin(futures::stream::iter(vec![
+                        Ok(Event::default().data(TEXT_DONE)),
+                        Ok(Event::default().data(USAGE_FRAME)),
+                        Ok(Event::default().data(FINISH_FRAME)),
+                    ])),
+                }
+            }
+        };
+        Sse::new(stream)
+    }
+
+    pub async fn start_delegation(product: &str) -> Gateway {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(delegation_chat))
+            .with_state(DelegationState {
+                product: product.to_owned(),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let port = serve_gateway(app).await;
+        Gateway { port, hits, bodies }
+    }
+
     #[derive(Clone)]
     struct PlainState {
         flag: Arc<AtomicBool>,
@@ -2719,6 +2994,137 @@ async fn test_turn_failure_restores_queue_without_injection() {
     assert!(
         bodies.iter().all(|body| !body.contains("steer now")),
         "the failed turn injected nothing"
+    );
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mid_turn_delegation_completion_injected_at_tool_boundary() {
+    // 2026-10-29 defect: `drive_loop`'s busy select armed only the HOOK
+    // rewake notify. A detached `task` child that finished WHILE the turn
+    // ran had no consumer at all, so its result waited for a turn boundary
+    // that could be an hour away (measured: children finished at 23:51 /
+    // 23:59 / 00:12 inside one turn that started at 23:23). The fix arms
+    // the delegation completion notify too and drains into the SAME
+    // mid-turn body slot, so `queued_prompts_before_request` hands the body
+    // to the model at THIS turn's next tool boundary.
+    //
+    // The assertion is the DISTINCTION between the two delivery faces, not
+    // merely "the body reached the model": both faces wrap the same
+    // `DelegationCompletion::reminder_body`, so a bare "some request carries
+    // it" check stays green with the fix disabled — that is exactly how the
+    // earlier attempt at this test was withdrawn. See
+    // `live_stream_gateway::carries_mid_turn_body`: mid-turn the body rides
+    // directly behind a `tool` result at the request tail; a next-turn
+    // delivery puts it behind the previous turn's `assistant` reply.
+    let product = format!("DELEGATION-PRODUCT-{}", std::process::id());
+    let gateway = live_stream_gateway::start_delegation(&product).await;
+    // The per-spawn hermetic root keeps `HOME` and the ambient cwd inside a
+    // temp project, so no operator `~/.shadow` or project `shadow.toml`
+    // changes the boot. The turn-end memory extraction still runs (memory is
+    // a project-scoped default), and its request REPLAYS the parent
+    // conversation — so it carries both the body and the product. It is
+    // excluded by content (`Role::Extraction`), never by position.
+    let (mut guard, reader, _) = booted_child(gateway.port, spawn_shadow_with_gateway);
+    let child = guard.0.as_mut().expect("child");
+    type_line(child, "delegate the probe then keep going\r");
+
+    // Wait for a PARENT request carrying the product — not merely any
+    // request: the child's own request contains the product the moment it
+    // replies, which is strictly EARLIER than any parent drain. Waiting on
+    // the bare string raced the delivery and read the bodies too early.
+    let needle = format!("report: {product}");
+    {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let seen = gateway.bodies.lock().expect("bodies").iter().any(|body| {
+                live_stream_gateway::classify(body) == live_stream_gateway::Role::Parent
+                    && body.contains(&needle)
+            });
+            if seen {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no parent request ever carried the delegation product ({} requests)",
+                gateway.bodies.lock().expect("bodies").len(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let bodies = gateway
+        .bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let parents: Vec<&String> = bodies
+        .iter()
+        .filter(|body| live_stream_gateway::classify(body) == live_stream_gateway::Role::Parent)
+        .collect();
+    let titles: Vec<&String> = bodies
+        .iter()
+        .filter(|body| live_stream_gateway::classify(body) == live_stream_gateway::Role::Title)
+        .collect();
+    let children: Vec<&String> = bodies
+        .iter()
+        .filter(|body| live_stream_gateway::classify(body) == live_stream_gateway::Role::Child)
+        .collect();
+
+    // Shape guards: without these the assertion below could go vacuous
+    // (a title request echoing the digest, or no child at all).
+    assert!(
+        !children.is_empty(),
+        "the detached child never ran ({} requests)",
+        bodies.len()
+    );
+    assert!(
+        children
+            .iter()
+            .all(|body| !body.contains("Contents of background delegation")),
+        "the child never receives a completion reminder itself"
+    );
+    assert!(
+        titles
+            .iter()
+            .all(|body| !live_stream_gateway::carries_mid_turn_body(body)),
+        "an auto-title request must never satisfy the mid-turn shape"
+    );
+    assert!(
+        !parents[0].contains(&product),
+        "the opening request cannot carry the not-yet-produced product"
+    );
+
+    // The real discriminator: a PARENT request whose tail is the reminder
+    // body sitting right after a tool result — the mid-turn delivery.
+    let mid_turn: Vec<&&String> = parents
+        .iter()
+        .filter(|body| live_stream_gateway::carries_mid_turn_body(body))
+        .collect();
+    assert!(
+        !mid_turn.is_empty(),
+        "no parent request carried the completion at a tool boundary; the body \
+         arrived only on the next-turn face. Parent requests: {}, shapes: {:?}",
+        parents.len(),
+        parents
+            .iter()
+            .map(|body| live_stream_gateway::message_roles(body))
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        mid_turn
+            .iter()
+            .all(|body| body.contains(&format!("report: {product}"))),
+        "the mid-turn body carries the child's product"
+    );
+
+    // And it landed inside the SAME turn: the parent never reached a state
+    // where a fresh turn had to be opened for it. The proof is that the
+    // carrier request is not the opening one.
+    assert!(
+        parents.len() > 1,
+        "the turn produced a tool boundary at all"
     );
     let _ = reader.snapshot();
 }

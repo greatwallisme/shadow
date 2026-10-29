@@ -1127,6 +1127,41 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 026 既有 spawn 场景执行
   那么 子代理按名生成与结果封顶原样通过
 
+场景: 运行中的 turn 内完成的委托在本 turn 的下一个工具边界投递（2026-10-29 修订）
+  （实测缺陷：委托完成的唤醒源只在**空闲** select 上挂了 arm，忙时 select 没有
+    —— 于是 turn 运行期间结束的子代理没有任何消费者，结果要等一个 turn 边界，
+    而实测那个 turn 持续了近一小时：三个子代理在 23:51 / 23:59 / 00:12 结束，
+    全部落在 23:23 起的同一个 turn 内，父会话里 0 条 hook="delegation" 注入）
+  测试:
+    过滤: test_busy_select_arms_the_delegation_completion_wake
+    层级: 单元
+  测试:
+    过滤: test_mid_turn_drain_moves_bodies_into_the_slot
+    层级: 单元
+  测试:
+    过滤: test_mid_turn_delegation_completion_injected_at_tool_boundary
+    层级: 端到端
+  （验证边界：前两条是单元/结构级；第三条是**真机 pty 端到端**——真实
+    `shadow` 二进制经 `assembly::build_agent` → `wire_runtime_capabilities_tuned`
+    → `cli_runtime_tuned` 的生产装配启动，父 turn 反复跨越 `ls` 工具边界直到
+    委托完成信封到达。判据不是「某个请求含信封」（两个投递面都含，那样在修复
+    被禁用时仍绿），而是 `carries_mid_turn_body`：信封位于请求尾、且其前一条
+    是 `tool` 结果——只有 mid-turn 注入产生该形状。已做变异验证：守卫改
+    `if false` 后该测试变红且失败信息显示 next-turn 形状，还原后变绿。
+    早先「端到端无法稳定构造」的记录已被此测试取代，不再是缺口）
+  假设 一个 turn 正在运行，其间一个后台委托结束
+  当 忙时 select 收到委托完成唤醒
+  那么 该委托的提醒正文进入 mid-turn 槽，由 queued-prompt source 在本 turn 的
+    下一个工具边界交给模型
+  并且 链上限（REWAKE_CHAIN_CAP）在此同样生效：超限时完成项留在队列中
+    （无损延后），等操作员下一次提交再排空
+  假设 一个 turn 正在运行，其间一个后台委托结束
+  当 忙时 select 收到委托完成唤醒
+  那么 该委托的提醒正文进入 mid-turn 槽，由 queued-prompt source 在本 turn 的
+    下一个工具边界交给模型
+  并且 链上限（REWAKE_CHAIN_CAP）在此同样生效：超限时完成项留在队列中
+    （无损延后），等操作员下一次提交再排空
+
 <!-- 来源: shadow-101-m3-subagent-production-wiring -->
 ### Rule: bare-prompt-pass-through — TaskRunner 非对象 JSON 原样透传
 

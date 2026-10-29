@@ -106,6 +106,39 @@ pub(crate) fn delegation_wake_admits(
     true
 }
 
+/// Drains finished detached delegations into the MID-TURN body slot
+/// (2026-10-29): the busy select's arm calls this on the completion notify,
+/// and the queued-prompt source hands the bodies to the model at this turn's
+/// NEXT tool boundary.
+///
+/// Split out of the select so the gate/drain/count triple is unit-testable:
+/// the arm itself is a `select!` arm, and a guard that can only scan text
+/// cannot prove the drain actually moves a body. The chain cap applies
+/// exactly as on the idle arm — past it the completion stays IN THE QUEUE
+/// (persistent, unlike hook notices), so not draining is lossless.
+///
+/// Returns the number of bodies moved into `slot`.
+pub(crate) fn drain_mid_turn_completions(
+    runner: &dyn shadow_core::toolkit::SubagentRunner,
+    chain: &std::sync::atomic::AtomicU32,
+    slot: &std::sync::Mutex<Vec<String>>,
+    warn: &mut dyn FnMut(String),
+) -> usize {
+    use std::sync::atomic::Ordering;
+    if !delegation_wake_admits(runner.queued_completions(), chain, warn) {
+        return 0;
+    }
+    let completions = runner.take_completions();
+    let taken = u32::try_from(completions.len()).unwrap_or(u32::MAX);
+    chain.fetch_add(taken, Ordering::Relaxed);
+    let bodies: Vec<String> = completions.iter().map(delegation_completion_body).collect();
+    let moved = bodies.len();
+    if let Ok(mut open) = slot.lock() {
+        open.extend(bodies);
+    }
+    moved
+}
+
 /// Mints, persists and renders the `hook_rewake` events for `notices`
 /// (REQ-SHADOW-041): the agent's own envelope (clock + turn attribution),
 /// one `append_batch`, one model apply per event — the session JSONL, the
@@ -609,6 +642,11 @@ pub(super) async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
 /// the 224 injection-source installation and the prompt persistence included).
 pub(crate) struct TurnLive {
     rewake_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// The detached-delegation completion wake (2026-10-29): armed in the
+    /// BUSY select too, so a child finishing mid-turn reaches the model at
+    /// this turn's next tool boundary instead of waiting for a boundary it
+    /// may never see.
+    delegation_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     rewake_runner: Option<std::sync::Arc<shadow_hooks::HookRunner>>,
     rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
@@ -660,6 +698,12 @@ pub(super) async fn snapshot_turn(
     // borrow, and every drained operation is `&self`.
     let rewake_notify = agent.rewake_notify();
     let rewake_runner = agent.hook_runner_handle();
+    // Re-read per turn for the same /reload reason as the handle above: a
+    // swapped runner must not leave this arm listening on a dead notify.
+    let delegation_notify = agent
+        .tool_context()
+        .subagent()
+        .and_then(|runner| runner.completion_notify_internal());
     // REQ-SHADOW-041: the mid-turn rewake bodies slot — completions that
     // land WHILE the turn runs are drained by the busy select arm below and
     // ride THIS slot into the queued-prompt source, so the model sees them
@@ -893,6 +937,7 @@ pub(super) async fn snapshot_turn(
     let subagent_runner = agent.tool_context().subagent().cloned();
     Ok(TurnLive {
         rewake_notify,
+        delegation_notify,
         rewake_runner,
         rewake_bodies,
         rewake_unlogged,
@@ -1043,6 +1088,7 @@ pub(crate) async fn drive_loop(
 ) -> TurnDrive {
     let TurnLive {
         rewake_notify,
+        delegation_notify,
         rewake_runner,
         rewake_bodies,
         rewake_unlogged,
@@ -1255,6 +1301,39 @@ pub(crate) async fn drive_loop(
                 }
                 if let Ok(mut slot) = rewake_unlogged.lock() {
                     slot.extend(drained);
+                }
+            }
+            // A DETACHED `task` delegation finished while this turn runs
+            // (2026-10-29). The idle loop has always armed this notify, but
+            // the BUSY select did not — so a child finishing mid-turn had
+            // no consumer at all and its result waited for a turn boundary
+            // that might be an hour away (measured: three children finished
+            // at 23:51 / 23:59 / 00:12 inside ONE turn that started at
+            // 23:23, and the delivered bodies only existed in the child run
+            // logs). The body rides the SAME mid-turn slot the hook rewake
+            // arm uses, so the queued-prompt source hands it to the model at
+            // the next tool boundary of THIS turn instead of the next one.
+            //
+            // The chain cap applies here exactly as it does on the idle arm
+            // and the submit arm: an unattended completion → follow-up-turn
+            // chain must be bounded. Past the cap the completion stays IN
+            // THE QUEUE (it is persistent, unlike the ephemeral hook
+            // notices), so not draining is the lossless deferral, and the
+            // operator's next submission drains it.
+            () = async {
+                match delegation_notify.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if delegation_notify.is_some() => {
+                if let Some(runner) = subagent_runner.as_ref() {
+                    let mut warn = |line: String| model.warn_notice(line);
+                    drain_mid_turn_completions(
+                        runner.as_ref(),
+                        rewake_chain,
+                        &rewake_bodies,
+                        &mut warn,
+                    );
                 }
             }
             _ = ticker.tick() => {
