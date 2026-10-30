@@ -28,9 +28,10 @@
   旗标下线后用户须自行移除配置键，不得静默改行为
 - Build-time：`demo-buildtime` Cargo feature 经 `#[cfg]` 死码消除——字面量只在 feature
   开启时编入产物（集成测试对编译后二进制断言）
-- 过期旗标从可切换面移除，运行时值被忽略；测试时钟经私有 `from_overrides_report_at`
-  注入与墙钟解耦（2030 过期行为由 `test_expired_seed_reports_default_at_clock`
-  确定性钉死，不再有到点必红的墙钟单测）
+- 过期旗标从可切换面移除、读取面一律按 off 回报（运行时值被忽略——`default=true`
+  过期后不得静默继续生效）；`[flags]` 种子写初值但不记翻转台账（seed 非 flip）；
+  测试时钟经私有 `from_overrides_report_at` 注入与墙钟解耦（2030 过期行为由
+  `test_expired_seed_reports_default_at_clock` 确定性钉死，不再有到点必红的墙钟单测）
 
 ## 验证
 

@@ -27,8 +27,11 @@ pub struct FlagDefinition {
     pub description: String,
     /// The value used when the flag was never toggled.
     pub default: bool,
-    /// Expiry; an expired flag is no longer toggleable and its runtime value
-    /// is ignored (treated as unset).
+    /// Expiry; an expired flag is no longer toggleable and reads as off:
+    /// the runtime value is ignored, so a `default = true` flag cannot
+    /// keep silently taking effect once it rolls off (the visibility,
+    /// controllability and effective-value faces agree: expiry means
+    /// the flag is gone).
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -223,6 +226,28 @@ impl FlagState {
         }
     }
 
+    /// Writes `name` to `value` as INITIAL STATE without recording a flip.
+    /// Seeding from the `[flags]` config table is not an operator action, so
+    /// it must not occupy the diagnostics flip ledger (a 256-entry window a
+    /// config line would evict a real flip from). Refused seeds (unknown or
+    /// expired names) stay the caller's diagnostic, reported from the
+    /// caller — this arm only applies accepted ones.
+    fn seed(&self, name: &str, value: bool, now: DateTime<Utc>) -> Result<(), FlagError> {
+        let def = self
+            .registry
+            .get(name)
+            .ok_or_else(|| FlagError::UnknownFlag {
+                name: name.to_owned(),
+            })?;
+        if def.is_expired(now) {
+            return Err(FlagError::ExpiredFlag {
+                name: name.to_owned(),
+            });
+        }
+        shadow_protocol::lock::write(&self.values).insert(name.to_owned(), value);
+        Ok(())
+    }
+
     /// The built-in catalogue with `overrides` applied as the initial runtime
     /// value of the same-named flags (contract 164: the `[flags]` config
     /// table feeds this at startup). The config gate
@@ -230,9 +255,9 @@ impl FlagState {
     /// they reach this constructor — the typo discipline, so a rolled-off
     /// flag's stale `[flags]` key fails the STARTUP there and the operator
     /// removes the key. A seed this catalogue still refuses (an EXPIRED
-    /// flag — `set` errors while `is_enabled` quietly reports the default)
-    /// is degraded to a named diagnostic here, never a silent no-op
-    /// (contract 164 review fix F12).
+    /// flag — `set` errors while `is_enabled` quietly reports off, see the
+    /// read-face doc) is degraded to a named diagnostic here, never a
+    /// silent no-op (contract 164 review fix F12).
     pub fn from_overrides_report(
         overrides: impl IntoIterator<Item = (String, bool)>,
     ) -> (Self, Vec<String>) {
@@ -248,8 +273,13 @@ impl FlagState {
     ) -> (Self, Vec<String>) {
         let state = Self::new(Arc::new(FlagRegistry::builtin()));
         let mut warnings = Vec::new();
+        // A seed writes initial state through `seed`, NOT `set`: the flip
+        // ledger records OPERATOR flips for diagnostics attribution, and a
+        // startup config value is initial state, not a flip — recording it
+        // would misread the config line as "someone flipped this at boot"
+        // and spend a ledger slot on it.
         for (name, value) in overrides {
-            if let Err(error) = state.set(&name, value, now) {
+            if let Err(error) = state.seed(&name, value, now) {
                 warnings.push(format!("flags.{name}: override ignored: {error}"));
             }
         }
@@ -264,15 +294,17 @@ impl FlagState {
     }
 
     /// The effective value of `name`: the runtime value, or the default when
-    /// never toggled. An expired flag is ignored (its runtime value is not
-    /// read) and reports its default. An UNKNOWN name also silently reports
-    /// the default (`false`) — there is no error arm on this read face by
-    /// design (review NF-3, batch 4b): unknown-name DIAGNOSIS lives in the
-    /// command faces, which refuse unknown names outright (`apply`'s
-    /// unknown-flag error, config's `[flags]` hard-fail). A production
-    /// reader misspelling a flag name is pinned from the other direction by
-    /// the cli-side reader guards (`test_production_flag_reader_in_catalogue`
-    /// and the wired-ledger scan).
+    /// never toggled. An expired flag reads as OFF — its runtime value is
+    /// not read, so a `default = true` flag cannot keep taking effect invisibly
+    /// once it rolls off: the catalogue hides it (`active` drops it), `set`
+    /// refuses it, and the read face agrees by reporting `false`. An UNKNOWN
+    /// name also silently reports `false` — there is no error arm on this
+    /// read face by design (review NF-3, batch 4b): unknown-name DIAGNOSIS
+    /// lives in the command faces, which refuse unknown names outright
+    /// (`apply`'s unknown-flag error, config's `[flags]` hard-fail). A
+    /// production reader misspelling a flag name is pinned from the other
+    /// direction by the cli-side reader guards
+    /// (`test_production_flag_reader_in_catalogue` and the wired-ledger scan).
     #[must_use]
     pub fn is_enabled(&self, name: &str) -> bool {
         self.is_enabled_at(name, Utc::now())
@@ -286,7 +318,12 @@ impl FlagState {
             return false;
         };
         if def.is_expired(now) {
-            return def.default;
+            // Expired means off, NOT "fall back to default": a default=true
+            // flag that fell back would be permanently on yet invisible in
+            // the catalogue and untoggleable — the three faces (visibility,
+            // controllability, effective value) must agree that expiry is
+            // removal.
+            return false;
         }
         shadow_protocol::lock::read(&self.values)
             .get(name)
@@ -344,8 +381,14 @@ impl FlagState {
         Ok(value)
     }
 
-    /// The recorded flips, oldest first, capped at the most recent 256
-    /// entries (the retention window, not the full history).
+    /// The recorded flips in PUSH (arrival) order, oldest first, capped at
+    /// the most recent 256 entries (the retention window, not the full
+    /// history). `FlagChange.at` is the CALLER's clock — command handlers
+    /// may pass a command timestamp rather than wall time — so it is NOT
+    /// guaranteed monotone across entries (a clock step-back or two flips
+    /// sharing one timestamp are both representable); consumers that sort
+    /// or window by `at` must treat push order, not `at`, as the
+    /// authoritative sequence.
     #[must_use]
     pub fn changes(&self) -> Vec<FlagChange> {
         shadow_protocol::lock::read(&self.changes)
@@ -521,8 +564,38 @@ mod tests {
                 name: "beta-expiring".to_owned()
             })
         );
-        // The runtime value is ignored once expired: reports the default.
+        // The runtime value is ignored once expired: the flag reads as off
+        // (a default=true flag must not stay silently on after roll-off).
         assert!(!state.is_enabled("beta-expiring"));
+    }
+
+    #[test]
+    fn test_expired_default_true_flag_reads_off() {
+        // Expiry is removal on all three faces: `active` drops the flag from
+        // the catalogue, `set` refuses it, and the read face reports off —
+        // NOT the default. A default=true flag that fell back to its default
+        // would be permanently on yet invisible and untoggleable.
+        let registry = Arc::new(FlagRegistry::new(vec![
+            FlagDefinition::new("beta-on-by-default", "was on by default", true)
+                .expiring(fixed_now() - Duration::days(1)),
+        ]));
+        let state = FlagState::new(registry);
+        let now = fixed_now();
+        assert!(
+            state.registry.active(now).is_empty(),
+            "expired flag leaves the catalogue"
+        );
+        assert_eq!(
+            state.set("beta-on-by-default", false, now),
+            Err(FlagError::ExpiredFlag {
+                name: "beta-on-by-default".to_owned()
+            }),
+            "expired flag cannot be toggled"
+        );
+        assert!(
+            !state.is_enabled("beta-on-by-default"),
+            "an expired default=true flag reads off, not its default"
+        );
     }
 
     #[test]
@@ -764,12 +837,26 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(state.is_enabled_at("experimental_lua", now));
         assert!(!state.is_enabled_at("beta-parallel-orchestrator", now));
+        // A seed is initial state, not an operator flip: it must NOT occupy
+        // the diagnostics flip ledger (a config line would otherwise read
+        // as "someone flipped this at boot" and evict a real flip from the
+        // 256-entry window).
+        assert!(
+            state.changes().is_empty(),
+            "config seeding records no flip: {:?}",
+            state.changes()
+        );
         // A catalogue miss is a no-op diagnostic, never an error (the config
         // gate rejects unknown names before they reach the state).
         let (state, warnings) =
             FlagState::from_overrides_report_at([("rolled-off".to_owned(), true)], now);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(!state.is_enabled_at("rolled-off", now));
+        assert!(
+            state.changes().is_empty(),
+            "a refused seed records no flip either: {:?}",
+            state.changes()
+        );
     }
 
     #[test]
@@ -786,6 +873,9 @@ mod tests {
             FlagState::from_overrides_report_at([("experimental_lua".to_owned(), true)], after);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("expired"), "{warnings:?}");
-        assert!(!state.is_enabled_at("experimental_lua", after));
+        assert!(
+            !state.is_enabled_at("experimental_lua", after),
+            "an expired flag reads off, not its seeded/default value"
+        );
     }
 }
