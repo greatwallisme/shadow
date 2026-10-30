@@ -454,6 +454,59 @@ async fn test_async_hook_non_blocking() {
 }
 
 #[tokio::test]
+async fn test_async_hook_on_vetoable_event_fails_loudly() {
+    // An async hook on a `can_block` event (pre_tool_use, stop, …) can never
+    // produce a Block: the fire-and-forget record is `SpawnedAsync`, which
+    // `apply_decision` cannot veto with. Configuration alone ("mode = async"
+    // reads as a performance choice) must not silently strip the veto — the
+    // run reports a Failed execution naming the fix, and the failure rides
+    // the `hook_failed` observation face like every other failed hook.
+    for event in [HookEvent::PreToolUse, HookEvent::Stop] {
+        let mut registry = HookRegistry::new();
+        registry.add(Hook::new(
+            HookSpec::new(event, HookCommand::Command(shell_argv("true")))
+                .mode(HookMode::Async)
+                .allowed_env_vars(vec!["PATH".to_owned()]),
+        ));
+        let runner = HookRunner::new(Arc::new(registry));
+        let summary = runner.run(event, &ctx(), Some("bash")).await.expect("runs");
+        match &summary.executions[0].status {
+            HookStatus::Failed { message } => {
+                assert!(
+                    message.contains("cannot veto") && message.contains(event.as_str()),
+                    "the failure names the event and the fix: {message}"
+                );
+            }
+            other => panic!("an async veto-capable hook must fail loudly, got {other:?}"),
+        }
+        // The veto loss must not surface as a silent decision change.
+        assert_eq!(summary.decision, HookDecision::Continue);
+    }
+}
+
+#[tokio::test]
+async fn test_async_hook_on_nonvetoable_event_stays_spawned_async() {
+    // A non-vetoable event (session_start records announcements only) keeps
+    // the plain SpawnedAsync face: the loud-failure arm is gated on
+    // `can_block`, not on the mode alone.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("true")),
+        )
+        .mode(HookMode::Async)
+        .allowed_env_vars(vec!["PATH".to_owned()]),
+    ));
+    let runner = HookRunner::new(Arc::new(registry));
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.executions[0].status, HookStatus::SpawnedAsync);
+}
+
+#[tokio::test]
 async fn test_in_flight_registry_stays_bounded() {
     // Contract 013 批2修订 (third-party review NF-2): the in-flight
     // registry never grows without bound — a completed "ok" dispatch

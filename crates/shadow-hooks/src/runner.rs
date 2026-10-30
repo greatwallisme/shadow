@@ -605,7 +605,23 @@ impl HookRunner {
             let execution = match hook.spec.mode {
                 HookMode::Async => {
                     self.dispatch_async(hook, event, context, None, hook_index);
-                    HookExecution::new(hook, event, HookStatus::SpawnedAsync)
+                    // A veto-capable event under an async mode can never
+                    // produce a Block: the fire-and-forget dispatch's record
+                    // is `SpawnedAsync`, which `apply_decision` cannot turn
+                    // into a veto. Configuration alone ("mode = async" reads
+                    // as a performance choice) would otherwise strip the veto
+                    // silently — surface the loss loudly instead.
+                    let status = if crate::event::allowed_decisions(event).can_block {
+                        HookStatus::Failed {
+                            message: format!(
+                                "async mode cannot veto on {}; use mode = \"sync\" for a blocking hook",
+                                event.as_str()
+                            ),
+                        }
+                    } else {
+                        HookStatus::SpawnedAsync
+                    };
+                    HookExecution::new(hook, event, status)
                 }
                 HookMode::AsyncRewake => {
                     // asyncrewake: dispatch is fire-and-forget like plain
@@ -622,7 +638,17 @@ impl HookRunner {
                         Some(Arc::clone(&summary.rewakes.records)),
                         hook_index,
                     );
-                    HookExecution::new(hook, event, HookStatus::SpawnedAsync)
+                    let status = if crate::event::allowed_decisions(event).can_block {
+                        HookStatus::Failed {
+                            message: format!(
+                                "asyncrewake mode cannot veto on {}; use mode = \"sync\" for a blocking hook",
+                                event.as_str()
+                            ),
+                        }
+                    } else {
+                        HookStatus::SpawnedAsync
+                    };
+                    HookExecution::new(hook, event, status)
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context, hook_index).await {
                     Ok(execution) => {
