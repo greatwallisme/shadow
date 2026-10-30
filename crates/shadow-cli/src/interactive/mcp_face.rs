@@ -164,6 +164,16 @@ pub(crate) fn register_mcp_prompt_commands(
     let mut skipped = Vec::new();
     for prompt_cmd in prompts {
         let name = shadow_commands::mcp_prompt_command_name(&prompt_cmd.server, &prompt_cmd.prompt);
+        // The prompt name comes from the MCP server; a whitespace/control
+        // name could never be typed (`parse_command_line` splits on
+        // whitespace), so it is skipped under the same single-source name
+        // rule the markdown and Lua registration paths apply — never
+        // registered as an uninvocable command.
+        if let Some(problem) = shadow_commands::invalid_command_name_reason(&name) {
+            tracing::warn!("mcp prompt command `{name}` skipped: {problem}");
+            skipped.push(name);
+            continue;
+        }
         if dispatcher.get(&name).is_some() {
             skipped.push(name);
             continue;

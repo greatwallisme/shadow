@@ -15041,6 +15041,55 @@ mod tests {
     }
 
     #[test]
+    fn test_prompt_command_invalid_name_skips_with_notice() {
+        // The MCP server supplies the prompt name; a whitespace/control
+        // name could never be typed (`parse_command_line` splits on
+        // whitespace), so registration skips it under the same single-source
+        // rule as markdown/Lua command names — never an uninvocable command.
+        let mut dispatcher = shadow_commands::CommandDispatcher::default();
+        let landing = vec![
+            shadow_mcp::McpPromptCommand {
+                server: "docs".to_owned(),
+                prompt: "has space".to_owned(),
+                description: "uninvocable".to_owned(),
+                arg_names: Vec::new(),
+                required_names: Vec::new(),
+            },
+            shadow_mcp::McpPromptCommand {
+                server: "docs".to_owned(),
+                prompt: "valid".to_owned(),
+                description: "invocable".to_owned(),
+                arg_names: Vec::new(),
+                required_names: Vec::new(),
+            },
+        ];
+        let skipped = super::register_mcp_prompt_commands(&mut dispatcher, &landing);
+        assert_eq!(
+            skipped,
+            vec![shadow_commands::mcp_prompt_command_name(
+                "docs",
+                "has space"
+            )],
+            "the whitespace name is reported as skipped"
+        );
+        assert!(
+            dispatcher
+                .get(&shadow_commands::mcp_prompt_command_name(
+                    "docs",
+                    "has space"
+                ))
+                .is_none(),
+            "the whitespace name is never registered"
+        );
+        assert!(
+            dispatcher
+                .get(&shadow_commands::mcp_prompt_command_name("docs", "valid"))
+                .is_some(),
+            "the valid name still registers"
+        );
+    }
+
+    #[test]
     fn test_prompt_expansion_runs_off_loop_thread_structural() {
         // The 2026-10-01 review fix: the prompts/get round rides a spawned
         // job under a select ticker (the `/!` arm shape) — the submit arm

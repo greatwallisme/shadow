@@ -68,7 +68,10 @@ fn find_close(rest: &str) -> Option<(usize, usize)> {
         // suffix-offset identity that reads like algebra (audit FM-1 lived in
         // this function). An EOF close consumes everything left in `rest`;
         // any form holding a `\n` fails the `all` arm, so the LF/CRLF arms
-        // below are never swallowed by it.
+        // below are never swallowed by it. The `\n` exclusion is load-
+        // bearing and INTENTIONAL: adding it to the `all` set would let the
+        // EOF arm swallow a multi-line document's entire remainder into the
+        // frontmatter — a test below pins this boundary.
         // NF-3 (batch 4c2): the `is_empty()` disjunct was redundant — `all`
         // over an empty iterator is already true.
         let sep_len = if after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
@@ -107,6 +110,12 @@ pub fn split(content: &str) -> Option<(&str, &str)> {
 /// is chosen by whether an UNQUOTED comma exists. Bare (unwrapped) values
 /// parse the same way, so `paths: docs` and `paths: [docs]` are equivalent;
 /// empty entries are dropped.
+///
+/// Quoting rules: a quote opens a span only at a segment start (mid-token it
+/// is a literal, so `don't.md` stays one entry); inside a span the matching
+/// quote closes it, and a DOUBLED quote is an escaped literal quote
+/// (`['it''s']` is one entry `it's`), shell-style. A closing quote is glued
+/// to any bare prefix or suffix (`a"b"` is one entry `ab`).
 #[must_use]
 pub fn parse_list(value: &str) -> Vec<String> {
     fn flush(entries: &mut Vec<String>, current: &mut String) {
@@ -131,25 +140,37 @@ pub fn parse_list(value: &str) -> Vec<String> {
     }
     .trim();
     // The pre-scan mirrors the main loop's opener rule: a quote opens a
-    // span only while the current segment is fresh (both `,` and space
+    // span only while the current segment is fresh (both `,` and whitespace
     // reset it), so an apostrophe mid-token (`it's, "b"`) never enters a
-    // quote state and its comma still counts as a delimiter.
+    // quote state and its comma still counts as a delimiter. A doubled
+    // quote inside a span is an escaped literal, not a close.
     let has_unquoted_comma = {
+        let chars: Vec<char> = inner.chars().collect();
         let mut in_quote = None;
         let mut fresh = true;
         let mut found = false;
-        for ch in inner.chars() {
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
             match in_quote {
-                Some(q) if ch == q => in_quote = None,
-                Some(_) => {}
+                Some(q) => {
+                    if ch == q {
+                        if i + 1 < chars.len() && chars[i + 1] == q {
+                            i += 1; // doubled quote: escaped literal, skip it
+                        } else {
+                            in_quote = None;
+                        }
+                    }
+                }
                 None if (ch == '"' || ch == '\'') && fresh => in_quote = Some(ch),
                 None if ch == ',' => {
                     found = true;
                     break;
                 }
-                None if ch == ' ' => fresh = true,
+                None if ch.is_whitespace() => fresh = true,
                 None => fresh = false,
             }
+            i += 1;
         }
         found
     };
@@ -159,19 +180,34 @@ pub fn parse_list(value: &str) -> Vec<String> {
     let mut current = String::new();
     // Open quote of the span being consumed: its content accumulates
     // verbatim (no delimiter acts inside it) and closes on the matching
-    // quote. An unclosed span runs to the end of the value.
+    // quote unless that quote is immediately doubled (an escaped literal
+    // that pushes ONE quote char and stays inside the span). A closing
+    // quote does NOT flush yet — trailing bare text glues onto the quoted
+    // part (`"a" b` still splits, but `a"b"` is one entry `ab`), and the
+    // next delimiter (or the end) flushes the whole segment.
     let mut open_quote: Option<char> = None;
-    for ch in inner.chars() {
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
         match open_quote {
             Some(q) => {
                 if ch == q {
-                    flush(&mut entries, &mut current);
-                    open_quote = None;
+                    if i + 1 < chars.len() && chars[i + 1] == q {
+                        current.push(q); // doubled quote: one literal quote
+                        i += 1; // consume the escape pair
+                    } else {
+                        open_quote = None;
+                    }
                 } else {
                     current.push(ch);
                 }
             }
-            None if ch == delim => flush(&mut entries, &mut current),
+            // A whitespace-mode delimiter is ANY whitespace (the pre-scan
+            // already treats it so); comma-mode is the single comma.
+            None if (delim == ' ' && ch.is_whitespace()) || ch == delim => {
+                flush(&mut entries, &mut current);
+            }
             // A quote flushes any bare prefix so the span becomes its own
             // entry (`"a" b` is two entries).
             // A quote opens a span only at a segment START — mid-token it
@@ -184,6 +220,7 @@ pub fn parse_list(value: &str) -> Vec<String> {
             }
             None => current.push(ch),
         }
+        i += 1;
     }
     flush(&mut entries, &mut current);
     entries
@@ -303,6 +340,27 @@ mod tests {
     }
 
     #[test]
+    fn test_split_crlf_close_followed_by_content_keeps_body() {
+        // The find_close EOF arm (`after_ws` all `\r`/space/tab) must NOT
+        // swallow a body that follows a CRLF close. `\n` is deliberately
+        // excluded from that set; this pins the boundary so a future
+        // "tolerant" change that adds it turns the test red instead of
+        // silently folding a whole document into the frontmatter.
+        let (front, body) = split("---\nname\n---\r\nbody").expect("splits");
+        assert_eq!(front, "name");
+        assert_eq!(body, "body");
+    }
+
+    #[test]
+    fn test_split_cr_only_rejected() {
+        // A lone `\r` is NOT a line ending (module contract). A CR-only
+        // document has no frontmatter block; this negative is pinned so a
+        // future "tolerant" change that accepts lone CR starts mis-splitting
+        // CR-only bodies instead of staying None.
+        assert!(split("---\rname\r---\rbody").is_none());
+    }
+
+    #[test]
     fn test_split_close_cr_at_eof_consumed() {
         // A lone CR before the EOF belongs to the close and never reaches
         // the body, as the find_close doc promises (FM-2).
@@ -371,6 +429,28 @@ mod tests {
         // reads it identically (SK-7/AG-3 convergence).
         assert_eq!(parse_list("[src lib]"), vec!["src", "lib"]);
         assert_eq!(parse_list("[read  write]"), vec!["read", "write"]);
+    }
+
+    #[test]
+    fn test_parse_list_whitespace_delimiter_is_any_whitespace() {
+        // No comma: ANY whitespace separates, not just a literal space. An
+        // editor that swaps the space for a tab (`[src<TAB>lib]`) must still
+        // yield two patterns — otherwise the skills `paths` face receives one
+        // never-matching glob containing an embedded tab.
+        assert_eq!(parse_list("[src\tlib]"), vec!["src", "lib"]);
+        assert_eq!(parse_list("[a\nb]"), vec!["a", "b"]);
+        assert_eq!(parse_list("[src lib]"), vec!["src", "lib"]);
+    }
+
+    #[test]
+    fn test_parse_list_doubled_quote_is_escaped_literal() {
+        // A doubled quote inside a span is an escaped literal (shell-style):
+        // `['it''s']` is ONE entry `it's`, not `it` + `s`. The same shape
+        // with double quotes, and a mixed comma list holding an escaped
+        // apostrophe.
+        assert_eq!(parse_list("['it''s']"), vec!["it's"]);
+        assert_eq!(parse_list("[\"a\"\"b\"]"), vec!["a\"b"]);
+        assert_eq!(parse_list("['it''s, x']"), vec!["it's, x"]);
     }
 
     #[test]
