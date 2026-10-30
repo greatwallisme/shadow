@@ -1365,15 +1365,13 @@ async fn run_process(
     #[cfg(unix)]
     command.process_group(0);
     // Seed the operational minimum before anything else: a bare program name
-    // (e.g. `python3` living only in PATH) must resolve, and on Windows the
-    // loader needs SYSTEMROOT/SYSTEMDRIVE or spawn itself fails. These are
-    // not secrets; seeding them does not widen the whitelist's anti-leak
-    // purpose (contract 079).
-    for name in operational_env_seeds() {
-        if let Some(value) = io.env.get(name) {
-            command.env(name, value);
-        }
-    }
+    // (e.g. `python3` living only in PATH) must resolve, the platform home
+    // variable lets git/npm/cargo/ssh find their configuration, and on
+    // Windows the loader needs SYSTEMROOT/SYSTEMDRIVE or spawn itself fails.
+    // These are not secrets; seeding them does not widen the whitelist's
+    // anti-leak purpose (contract 079, single-sourced to
+    // `shadow_protocol::child_env`).
+    shadow_protocol::child_env::seed_operational_env_tokio(&mut command);
     // Inject the shadow-provided context variables. These carry the SAME
     // cleartext payload as the stdin JSON — tool input, user prompt and
     // audited command originals. The whitelist constrains the INHERITED
@@ -1565,18 +1563,6 @@ fn push_capped(out: &mut Vec<u8>, data: &[u8], truncated: &mut bool) {
     } else {
         out.extend_from_slice(data);
     }
-}
-
-/// The operational environment variables seeded into every hook process
-/// after `env_clear` (contract 079): PATH so bare program names resolve, and
-/// the Windows loader variables so spawn itself works. Non-secret by
-/// construction; anything beyond these still requires the whitelist.
-const OPERATIONAL_ENV_SEEDS: [&str; 3] = ["PATH", "SYSTEMROOT", "SYSTEMDRIVE"];
-
-/// Returns [`OPERATIONAL_ENV_SEEDS`] as a slice (kept as a function so call
-/// sites read intent and the table stays the single editable point).
-const fn operational_env_seeds() -> &'static [&'static str; 3] {
-    &OPERATIONAL_ENV_SEEDS
 }
 
 /// Exports the session identity face (REQ-SHADOW-042-HOOKS): the constant

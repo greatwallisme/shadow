@@ -11,6 +11,7 @@
 //! (`seq` / `ts` / `turn_id`) plus the variant fields. The `type` discriminator
 //! is produced by [`EventKind`] internal tagging (`rename_all = "snake_case"`).
 
+pub mod child_env;
 pub mod env_expand;
 pub mod event;
 pub mod gitprobe;
@@ -393,6 +394,13 @@ pub const SESSION_VERSION_TURN_USAGE_DIAGNOSTICS: u32 = 13;
 /// session export (`shadow-rollout`), SSH log redaction — matches against
 /// THIS array, so no two components can drift on what counts as a secret.
 /// Keys compare ASCII-case-insensitively at the use sites.
+///
+/// Prefer [`is_sensitive_key`] over a raw `contains`: the bare array holds
+/// EXACT leaf names, while real-world credential names (`API_TOKEN`,
+/// `GITHUB_TOKEN`, `DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`) carry a product
+/// or vendor prefix the exact list can never enumerate. The predicate adds
+/// that suffix/terminal-segment coverage on top without touching the
+/// pinned wire vocabulary.
 pub const SENSITIVE_KEYS: [&str; 18] = [
     "api_key",
     "api-key",
@@ -412,6 +420,51 @@ pub const SENSITIVE_KEYS: [&str; 18] = [
     "authorization",
     "cookie",
     "bearer",
+];
+
+/// True when a (already lowercased) leaf key names a credential. Beyond the
+/// exact [`SENSITIVE_KEYS`] vocabulary this recognizes the shapes real
+/// credential names actually take: a terminal segment of `token`, `key`,
+/// `secret`, or `password`/`passwd`/`passphrase` after a `_` or `-`
+/// separator, or a final path segment equal to one of those words. So
+/// `API_TOKEN`, `GITHUB_TOKEN`, `DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`,
+/// and `X-Api-Key` all classify, while `keyboard`, `monkey`, `tokenize`,
+/// and `keynote` stay clean (the bare word `key`/`token`/`secret` alone
+/// still matches via the exact list, preserving the historical vocabulary).
+///
+/// This is the SINGLE source the redaction sinks consume — `redact.rs`,
+/// `shadow-config`'s env-array display guard, `shadow-execpolicy`'s
+/// sensitive-leaf classification — so the suffix coverage cannot drift
+/// between faces.
+#[must_use]
+pub fn is_sensitive_key(lower_leaf: &str) -> bool {
+    if SENSITIVE_KEYS.contains(&lower_leaf) {
+        return true;
+    }
+    // A separator-bounded suffix: the name ends with `_token`, `-key`,
+    // `_secret`, `_password`, etc.
+    SENSITIVE_KEY_TERMINAL.iter().any(|word| {
+        lower_leaf.len() > word.len()
+            && lower_leaf.ends_with(word)
+            && matches!(
+                lower_leaf.as_bytes()[lower_leaf.len() - word.len() - 1],
+                b'_' | b'-'
+            )
+    })
+}
+
+/// The terminal class words [`is_sensitive_key`] recognizes after a `_`/`-`
+/// separator: a credential name is almost always a product or vendor prefix
+/// plus one of these. Kept beside the exact [`SENSITIVE_KEYS`] vocabulary as
+/// a separate constant so the suffix rule cannot widen the pinned wire list.
+const SENSITIVE_KEY_TERMINAL: [&str; 7] = [
+    "token",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "api_key",
 ];
 
 /// The provider credential-class leaf names (the 2026-09-22 review fix,

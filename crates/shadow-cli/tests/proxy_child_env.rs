@@ -59,8 +59,12 @@ fn test_hook_env_whitelist_carries_no_proxy_names() {
         );
     }
     assert!(
-        source.contains("OPERATIONAL_ENV_SEEDS"),
-        "the operational seed list stays the single editable point"
+        source.contains("seed_operational_env_tokio"),
+        "the operational seed rides the shared child_env single source"
+    );
+    assert!(
+        !source.contains("OPERATIONAL_ENV_SEEDS"),
+        "the seed list no longer lives as a local copy in the runner — it is single-sourced to shadow-protocol's child_env"
     );
 }
 

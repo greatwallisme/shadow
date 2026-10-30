@@ -1675,7 +1675,7 @@ fn legacy_two_pass_sanitize(value: &Value) -> Value {
     // refactor).
     let redacted = shadow_protocol::redact_tree(value, &|path, _value| {
         let leaf = path.rsplit('.').next().unwrap_or(path);
-        shadow_audit::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+        shadow_protocol::is_sensitive_key(&leaf.to_ascii_lowercase())
     });
     match redacted {
         Value::String(text) => Value::String(shadow_audit::sanitize_text(&text)),

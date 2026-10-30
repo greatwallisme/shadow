@@ -249,8 +249,9 @@ impl Drop for PendingSlotGuard {
 impl Connection {
     /// Spawns `command` as the LSP server process: stdin/stdout/stderr are
     /// piped (stderr is drained and DISCARDED — never read into context, so a
-    /// chatty server cannot block on a full pipe buffer), the child env
-    /// inherits the parent with `env` overrides (shadow-mcp spawn discipline),
+    /// chatty server cannot block on a full pipe buffer), the child env is
+    /// CLEARED and re-seeded with the operational minimum plus the per-server
+    /// `env` entries (shadow-mcp spawn discipline, contract 079),
     /// `kill_on_drop` guarantees no orphan, and Windows gets
     /// `CREATE_NO_WINDOW` (contract 202 传输决策).
     ///
@@ -269,15 +270,22 @@ impl Connection {
             });
         };
         let mut process = tokio::process::Command::new(program);
-        process
-            .args(program_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        process.args(program_args).env_clear().kill_on_drop(true);
+        // A language server is third-party code (often `npx -y <pkg>`) with
+        // a trust level below the shadow process; it must not inherit the
+        // operator's full environment. Clear first, then re-seed the
+        // operational minimum — PATH, the platform home variable (a
+        // language server reads `~/.cargo`, `~/.config`, ...), and the
+        // Windows loader pair (contract 079, single-sourced to
+        // `shadow_protocol::child_env`) — then apply the per-server `env`
+        // entries on top of that floor.
+        shadow_protocol::child_env::seed_operational_env_tokio(&mut process);
         for (name, value) in env {
             process.env(name, value);
         }
+        process.stdin(Stdio::piped());
+        process.stdout(Stdio::piped());
+        process.stderr(Stdio::piped());
         // CREATE_NO_WINDOW: a console subprocess must not flash a console
         // window on Windows (contract 202 windowsHide 对齐).
         #[cfg(windows)]

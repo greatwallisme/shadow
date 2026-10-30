@@ -8194,15 +8194,16 @@ mod tests {
     /// project config; only the `env` credential leaves are stripped). The
     /// guarded temp dir (contract 040) keeps the fixture self-cleaning.
     fn mcp_config_with_dead_server() -> shadow_config::Config {
-        let (dir, _guard) = temp_dir();
-        std::fs::write(
-            dir.join("shadow.toml"),
+        // The declaration arrives via the GLOBAL layer: the `[mcp.servers]`
+        // subtree is an execution-surface family, so the project layer is
+        // stripped unconditionally (the same discipline as the LSP family
+        // the lsp tests already document).
+        let global = toml::from_str::<toml::Table>(
             "[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-dead-cmd\"\n",
         )
-        .expect("writes toml");
+        .expect("global toml parses");
         shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
-            .with_project_dir(&dir)
-            .with_project_trust(true)
+            .with_global(global)
             .load()
             .expect("loads")
     }
@@ -14677,18 +14678,19 @@ shadow.register_tool(
         // server process (the marker proves the spawn).
         let (dir, _guard) = temp_dir();
         let marker = dir.join("mcp-spawn-marker");
-        // `mcp.servers` rides the project layer (contract 161: only the
-        // `env` credential leaves are stripped); `command` is argv[0] and
-        // `args` completes the argv.
-        write_tree_file(
-            &dir,
-            "shadow.toml",
-            &format!(
-                "[mcp.servers.spawner]\ncommand = \"sh\"\nargs = [\"-c\", \"touch {}\"]\n",
-                marker.display()
-            ),
-        );
-        let config = trusted_config(&dir);
+        // The declaration rides the GLOBAL layer: the `[mcp.servers]`
+        // subtree is an execution-surface family, so the project layer is
+        // stripped unconditionally (the same discipline the lsp tests
+        // document). `command` is argv[0] and `args` completes the argv.
+        let global = toml::from_str::<toml::Table>(&format!(
+            "[mcp.servers.spawner]\ncommand = \"sh\"\nargs = [\"-c\", \"touch {}\"]\n",
+            marker.display()
+        ))
+        .expect("global toml parses");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("loads config");
         let registry = Arc::new(builtin_registry());
         let wiring = super::mcp_background_wiring_for_profile(
             &registry,
@@ -15677,17 +15679,13 @@ shadow.register_tool(
             ".shadow/memory/MEMORY.md",
             "- [topic](topic.md) — intact probe\n",
         );
-        // memory + mcp ride the project layer (contract 161: only the
-        // `env` credential leaves strip); hooks + lsp are stripped from the
-        // project tier and ride the GLOBAL layer (the injected-table shape
-        // the contract-163/203 tests use).
-        write_tree_file(
-            &dir,
-            "shadow.toml",
-            "[memory]\nenabled = true\n\n[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-207-dead\"\n",
-        );
+        // memory rides the project layer; hooks + lsp + mcp are
+        // execution-surface families stripped from the project tier, so
+        // all three ride the GLOBAL layer (the injected-table shape the
+        // contract-163/203 tests use).
+        write_tree_file(&dir, "shadow.toml", "[memory]\nenabled = true\n");
         let global = toml::from_str::<toml::Table>(&format!(
-            "[hooks.pre_tool_use]\ncommand = \"echo hooked >> {}\"\n\n[lsp.servers.fake]\ncommand = \"definitely-not-a-binary-207\"\n[lsp.servers.fake.extension_to_language]\nrs = \"rust\"\n",
+            "[hooks.pre_tool_use]\ncommand = \"echo hooked >> {}\"\n\n[lsp.servers.fake]\ncommand = \"definitely-not-a-binary-207\"\n[lsp.servers.fake.extension_to_language]\nrs = \"rust\"\n\n[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-207-dead\"\n",
             hook_marker.display()
         ))
         .expect("parses global table");

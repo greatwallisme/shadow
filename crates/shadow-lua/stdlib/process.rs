@@ -217,11 +217,23 @@ pub(crate) fn script_timeout(secs: f64, sandbox_timeout: Duration) -> Duration {
 }
 
 /// Builds the platform shell command for `command`.
+///
+/// The child starts from a CLEARED environment: `shadow.process` is a
+/// lower-trust face than the host process, and the full operator
+/// environment (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, ...) must not
+/// leak through a plain `env` invocation — the `shadow.env.get` face is
+/// the whitelist for that, and an uncleared child would bypass it
+/// entirely. Only the operational minimum is re-seeded: PATH for program
+/// resolution and the platform home variable for the toolchain's
+/// configuration files (contract 079, single-sourced to
+/// `shadow_protocol::child_env`).
 fn shell_command(command: &str) -> std::process::Command {
     #[cfg(target_os = "windows")]
     {
         let mut cmd = std::process::Command::new("cmd");
         cmd.arg("/C").arg(command);
+        cmd.env_clear();
+        shadow_protocol::child_env::seed_operational_env(&mut cmd);
         cmd
     }
     #[cfg(not(target_os = "windows"))]
@@ -232,6 +244,8 @@ fn shell_command(command: &str) -> std::process::Command {
         // whole tree — including backgrounded grandchildren that would
         // otherwise keep the stdout pipe open and wedge the pipe readers.
         cmd.process_group(0);
+        cmd.env_clear();
+        shadow_protocol::child_env::seed_operational_env(&mut cmd);
         cmd
     }
 }

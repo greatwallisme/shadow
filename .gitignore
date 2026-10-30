@@ -34,3 +34,5 @@ bug.md
 # two of them, from smoke_plugin.py and skill-creator/utils.py).
 __pycache__/
 *.pyc
+
+review/

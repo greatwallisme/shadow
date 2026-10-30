@@ -569,6 +569,39 @@ async fn test_allowed_env_vars_whitelist() {
     assert!(!stdout.contains("sk-leak"));
 }
 
+#[test]
+fn test_hook_home_seeded_after_clear_79() {
+    test_hook_home_seeded_after_clear();
+}
+
+#[test]
+fn test_hook_home_seeded_after_clear() {
+    // The operational seed carries the platform home variable so
+    // git/npm/cargo/ssh find their configuration after `env_clear`
+    // (contract 079). The hook below only echoes $HOME; the whitelist
+    // carries nothing, so a non-empty $HOME can only have arrived via the
+    // seed. Skipped when the host itself has no HOME (CI hermetic envs).
+    let Some(home) = std::env::var("HOME").ok().filter(|value| !value.is_empty()) else {
+        // Host has no HOME (CI hermetic envs); the seed test is not applicable.
+        return;
+    };
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::SessionStart,
+        HookCommand::Command(shell_argv("printf '%s\\n' \"$HOME\"")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = tokio::runtime::Runtime::new()
+        .expect("runtime builds")
+        .block_on(runner.run(HookEvent::SessionStart, &ctx(), None))
+        .expect("runs");
+    let stdout = status_stdout(&summary.executions[0].status);
+    assert!(
+        stdout.trim_end() == home,
+        "the child HOME equals the host HOME via the seed: {stdout:?} vs {home:?}"
+    );
+}
+
 /// The stdout carried by a `Ran` status, empty otherwise.
 fn status_stdout(status: &HookStatus) -> &str {
     match status {
@@ -1898,10 +1931,23 @@ fn write_dummy_hook(dir: &std::path::Path) {
     }
 }
 
-#[tokio::test]
-async fn test_hook_bare_name_resolves_via_seeded_path() {
+#[test]
+fn test_hook_bare_name_resolves_via_seeded_path_79() {
+    test_hook_bare_name_resolves_via_seeded_path();
+}
+
+#[test]
+fn test_hook_bare_name_resolves_via_seeded_path() {
     // After env_clear, PATH is seeded so a bare program name resolves even
-    // when the whitelist does not include PATH (contract 079).
+    // when the whitelist does not include PATH (contract 079). The seed
+    // reads the CURRENT process environment (the operational minimum is
+    // whatever the host carries), so the test prepends the script directory
+    // to the live PATH under a lock — the same discipline as the platform
+    // module's HOME-swap tests.
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _path_guard = PATH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("shadow-hook-path-{}", std::process::id()));
     let _dir_guard = TempPathGuard(dir.clone());
     std::fs::create_dir_all(&dir).expect("dir creates");
@@ -1911,26 +1957,26 @@ async fn test_hook_bare_name_resolves_via_seeded_path() {
     } else {
         "dummy-hook".to_owned()
     };
-    // The env source provides PATH pointing at the script's directory; the
-    // whitelist deliberately does NOT include PATH.
-    let env = BTreeMap::from([(
-        "PATH".to_owned(),
-        format!(
-            "{}:{}",
-            dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    )]);
-    let mut registry = HookRegistry::new();
-    registry.add(Hook::new(HookSpec::new(
-        HookEvent::SessionStart,
-        HookCommand::Command(vec![program.clone()]),
-    )));
-    let runner = runner_with_env(registry, env);
-    let summary = runner
-        .run(HookEvent::SessionStart, &ctx(), None)
-        .await
-        .expect("runs");
+    let path_sep = if cfg!(windows) { ";" } else { ":" };
+    let original = std::env::var("PATH").unwrap_or_default();
+    let patched = format!("{}{path_sep}{}", dir.display(), original);
+    // SAFETY: single-threaded relative to PATH for the duration of this
+    // test (PATH_LOCK serializes the sibling PATH-mutating tests).
+    unsafe { std::env::set_var("PATH", &patched) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut registry = HookRegistry::new();
+        registry.add(Hook::new(HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(vec![program.clone()]),
+        )));
+        let runner = runner_with_env(registry, BTreeMap::new());
+        tokio::runtime::Runtime::new()
+            .expect("runtime builds")
+            .block_on(runner.run(HookEvent::SessionStart, &ctx(), None))
+    }));
+    // SAFETY: see above.
+    unsafe { std::env::set_var("PATH", &original) };
+    let summary = result.expect("probe unwinds cleanly").expect("runs");
     let ran_stdout = match &summary.executions[0].status {
         HookStatus::Ran { stdout, .. } => stdout.as_str(),
         _ => "",

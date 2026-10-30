@@ -148,7 +148,7 @@ where
 pub fn redact_sensitive_leaves(value: &Value) -> Value {
     redact_tree(value, &|path, _value| {
         let leaf = path.rsplit('.').next().unwrap_or(path);
-        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+        crate::is_sensitive_key(&leaf.to_ascii_lowercase())
     })
 }
 
@@ -163,7 +163,7 @@ pub fn redact_sensitive_leaves(value: &Value) -> Value {
 #[must_use]
 pub fn strip_sensitive_leaves(value: &Value) -> Value {
     walk_tree(value, &mut Vec::new(), &|leaf| {
-        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+        crate::is_sensitive_key(&leaf.to_ascii_lowercase())
     })
 }
 
@@ -439,7 +439,7 @@ mod tests {
     /// The SENSITIVE_KEYS leaf predicate used by the audit surface.
     fn sensitive_leaf(path: &str, _value: &Value) -> bool {
         let leaf = path.rsplit('.').next().unwrap_or(path);
-        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+        crate::is_sensitive_key(&leaf.to_ascii_lowercase())
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
         // the same nodes. The identity form stays equal to `redact_tree`.
         let leaf_vocabulary = |path: &str, _value: &serde_json::Value| {
             let leaf = path.rsplit('.').next().unwrap_or(path);
-            crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+            crate::is_sensitive_key(&leaf.to_ascii_lowercase())
         };
         let value = json!({
             "note": "plain",
@@ -664,5 +664,54 @@ mod tests {
         assert_eq!(stripped["headers"]["accept"], "*/*");
         assert!(stripped["list"][0].get("token").is_none());
         assert_eq!(stripped["list"][0]["keep"], 1);
+    }
+
+    #[test]
+    fn test_is_sensitive_key_covers_prefixed_credential_names() {
+        // The exact SENSITIVE_KEYS vocabulary alone misses the shapes real
+        // credential names take (a product/vendor prefix + terminal class
+        // word). The predicate must catch them while leaving lookalikes
+        // (`keyboard`, `tokenize`, a bare unrelated word) clean.
+        for name in [
+            "api_token",
+            "github_token",
+            "db_password",
+            "aws_secret_access_key",
+            "my_service_api_key",
+            "x-api-key",
+        ] {
+            assert!(crate::is_sensitive_key(name), "{name} classifies");
+        }
+        for name in [
+            "keyboard",
+            "monkey",
+            "tokenize",
+            "keynote",
+            "secretary",
+            "passw0rd",
+        ] {
+            assert!(
+                !crate::is_sensitive_key(name),
+                "{name} is not a credential name"
+            );
+        }
+        // The historical exact vocabulary still classifies unchanged.
+        for name in ["token", "api_key", "secret", "authorization"] {
+            assert!(crate::is_sensitive_key(name), "{name} stays sensitive");
+        }
+    }
+
+    #[test]
+    fn test_is_sensitive_key_redacts_prefixed_leaves_in_trees() {
+        // End-to-end through the redact walk: a prefixed credential leaf is
+        // replaced, a lookalike leaf survives.
+        let value = json!({
+            "mcp": { "servers": { "s": { "env": { "API_TOKEN": "sk-live", "GITHUB_TOKEN": "ghp_x", "region": "us" } } } }
+        });
+        let redacted = super::redact_sensitive_leaves(&value);
+        let env = &redacted["mcp"]["servers"]["s"]["env"];
+        assert_eq!(env["API_TOKEN"], json!(crate::REDACTED));
+        assert_eq!(env["GITHUB_TOKEN"], json!(crate::REDACTED));
+        assert_eq!(env["region"], json!("us"));
     }
 }

@@ -554,14 +554,23 @@ fn test_run_json_all_pre_turn_failures_emit_report() {
     );
     std::fs::remove_file(dir.join("shadow.rules")).expect("removes bad rules");
 
-    // Sandbox init failure: an invalid sandbox mode.
+    // Sandbox init failure: an invalid sandbox mode. `sandbox.enabled` /
+    // `sandbox.mode` are security-sensitive isolation switches stripped
+    // from the project layer, so the invalid mode rides the operator's
+    // global layer (HOME redirected into the temp root isolates the real
+    // machine config).
+    let home = dir.join(".home-sandbox");
+    let shadow_dir = home.join(".shadow");
+    std::fs::create_dir_all(&shadow_dir).expect("home shadow dir");
     std::fs::write(
-        dir.join("shadow.toml"),
+        shadow_dir.join("shadow.toml"),
         "[sandbox]\nenabled = true\nmode = \"bogus\"\n",
     )
-    .expect("writes sandbox config");
+    .expect("writes global sandbox config");
     let output = Command::new(binary())
         .current_dir(&dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .args(["run", "hi", "--json", "--fixture"])
         .arg(&fixture)
         .output()
@@ -574,7 +583,7 @@ fn test_run_json_all_pre_turn_failures_emit_report() {
         report["ok"], false,
         "sandbox failure emits ok:false: {report}"
     );
-    std::fs::remove_file(dir.join("shadow.toml")).expect("removes sandbox config");
+    std::fs::remove_dir_all(&home).expect("removes sandbox home");
 
     // Empty input: an empty prompt is rejected pre-turn.
     let output = Command::new(binary())

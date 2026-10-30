@@ -515,16 +515,26 @@ impl StdioTransport {
         let mut command = tokio::process::Command::new(program);
         command
             .args(program_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .env_clear()
             // The server process must never outlive the client: dropping the
             // transport kills the child even when it ignores stdin EOF
             // (contract 078, same discipline as the hooks runner).
             .kill_on_drop(true);
+        // An MCP stdio server is third-party code with a trust level below
+        // the shadow process itself; it must not inherit the operator's
+        // full environment (every exported credential rides along by
+        // platform default). Clear first, then re-seed the operational
+        // minimum (PATH, the platform home variable, the Windows loader
+        // pair — contract 079, single-sourced to
+        // `shadow_protocol::child_env`), then apply the operator's
+        // per-server `env` entries on top of that floor.
+        shadow_protocol::child_env::seed_operational_env_tokio(&mut command);
         for (name, value) in env {
             command.env(name, value);
         }
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::null());
         let mut child = command.spawn().map_err(|e| McpError::Transport {
             server: server.to_owned(),
             message: format!("spawn failed: {e}"),

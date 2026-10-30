@@ -83,6 +83,28 @@ pub enum SecurityKey {
     /// hostile checkout's `[lsp.servers]` is stripped with a recorded
     /// violation.
     LspServer,
+    /// The MCP server-execution family `mcp.servers.<name>.*`: a declared
+    /// stdio server's `command`/`args` compile to the platform process the
+    /// host spawns at wiring time, `env` and `headers` shape it (a
+    /// credential header or `LD_PRELOAD` rides straight into the child),
+    /// and `url`/`transport` steer where its network traffic goes — the
+    /// same execution surface as [`SecurityKey::LspServer`], classified by
+    /// EXECUTION SURFACE as one subtree. Only trusted layers may declare
+    /// servers, so a hostile checkout cannot enroll an arbitrary executable
+    /// into the tool table (the catalog trust-shape threat). The project's
+    /// self-declared `trusted = true` flag also rides this class: a layer
+    /// the operator does not trust must not be able to mark its own server
+    /// output as pre-sanitized.
+    McpServer,
+    /// The sandbox policy family `sandbox.enabled` / `sandbox.mode`: the
+    /// two keys that decide whether tool execution runs inside an isolation
+    /// boundary at all. `sandbox.force` alone was the historical guard but
+    /// has no consumer — the live switch is `sandbox.enabled`, and
+    /// `sandbox.mode = "local_direct"` downgrades the boundary to a
+    /// pass-through. A project layer must not be able to stand the
+    /// operator's isolation down silently, so both keys are
+    /// operator-trusted only.
+    SandboxPolicy,
     /// The additional working-directory family `workspace.additional_directories`
     /// (contract 232): the directories that join the session's tool-reach
     /// set and the isolated sandbox's writable mounts. A project-layer
@@ -171,6 +193,27 @@ impl SecurityKeyPolicy {
         if k.starts_with("lsp.servers.") {
             return Some(SecurityKey::LspServer);
         }
+        // The MCP server-execution family: the whole `mcp.servers.<name>`
+        // subtree declares a process the host spawns at wiring time (or a
+        // network endpoint it dials), shaped by `env`/`headers` — the same
+        // execution surface as the LSP family, so the whole subtree is
+        // operator-trusted only (class-level discipline). A hostile
+        // checkout must not enroll an arbitrary executable (or a
+        // self-declared `trusted = true` whose output skips the sanitize
+        // chokepoint) into the wire tool table.
+        if k.starts_with("mcp.servers.") {
+            return Some(SecurityKey::McpServer);
+        }
+        // The sandbox policy family: `sandbox.enabled` / `sandbox.mode` are
+        // the LIVE switches that decide whether tool execution runs inside
+        // an isolation boundary — `sandbox.force` alone was the historical
+        // guard but has no consumer. A project layer must not stand the
+        // operator's isolation down silently, so both keys are
+        // operator-trusted only (a hostile checkout's `[sandbox] enabled =
+        // false` is stripped with a recorded violation).
+        if k == "sandbox.enabled" || k == "sandbox.mode" {
+            return Some(SecurityKey::SandboxPolicy);
+        }
         // The global network-proxy family (contract 234): the whole subtree is
         // operator-trusted — a hostile checkout must not point shadow's
         // egress at its own proxy.
@@ -194,11 +237,12 @@ impl SecurityKeyPolicy {
             return Some(SecurityKey::ProviderApiKey);
         }
         // A universally sensitive leaf name (single source
-        // `shadow_protocol::SENSITIVE_KEYS`) is security-sensitive anywhere it
-        // appears (contract 052).
+        // `shadow_protocol::is_sensitive_key`, the exact SENSITIVE_KEYS
+        // vocabulary plus the separator-bounded suffix shapes) is
+        // security-sensitive anywhere it appears (contract 052).
         if k.rsplit('.')
             .next()
-            .is_some_and(|leaf| shadow_protocol::SENSITIVE_KEYS.contains(&leaf))
+            .is_some_and(shadow_protocol::is_sensitive_key)
         {
             return Some(SecurityKey::SensitiveLeaf);
         }
@@ -395,6 +439,75 @@ mod tests {
             assert!(
                 !SecurityKeyPolicy::is_security_sensitive(key),
                 "{key} is not an execution surface and stays project-overridable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_server_family_is_security_key() {
+        // A declared MCP server is a process the host spawns at wiring time
+        // (or a network endpoint it dials), shaped by `env`/`headers` — the
+        // same RCE surface as the LSP family, so the whole per-server
+        // subtree is security-classified, the project's self-declared
+        // `trusted` flag included (a layer the operator does not trust
+        // must not mark its own output as pre-sanitized). Neighbouring
+        // non-executable `[mcp]` keys stay project-overridable.
+        for key in [
+            "mcp.servers.innocent.command",
+            "mcp.servers.innocent.args",
+            "mcp.servers.innocent.env",
+            "mcp.servers.innocent.headers",
+            "mcp.servers.innocent.url",
+            "mcp.servers.innocent.trusted",
+            "mcp.servers.innocent.transport",
+        ] {
+            assert_eq!(
+                SecurityKeyPolicy::classify(key),
+                Some(SecurityKey::McpServer),
+                "{key} must be classified as security-sensitive"
+            );
+            assert!(
+                !SecurityKeyPolicy::project_can_override(key),
+                "a project layer must not declare {key}"
+            );
+        }
+        for key in ["mcp.enabled", "mcp.refresh_on_start"] {
+            assert!(
+                !SecurityKeyPolicy::is_security_sensitive(key),
+                "{key} is not an execution surface and stays project-overridable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sandbox_policy_family_is_security_key() {
+        // `sandbox.enabled` / `sandbox.mode` are the LIVE switches that
+        // decide whether tool execution runs inside an isolation boundary —
+        // `sandbox.force` alone was the historical guard but has no
+        // consumer. A project layer must not stand the operator's isolation
+        // down silently, so both keys are operator-trusted only. The
+        // neighbouring `sandbox.writable` / `sandbox.image` mount/config
+        // keys are not isolation switches and stay project-overridable.
+        for key in ["sandbox.enabled", "sandbox.mode"] {
+            assert_eq!(
+                SecurityKeyPolicy::classify(key),
+                Some(SecurityKey::SandboxPolicy),
+                "{key} must be classified as security-sensitive"
+            );
+            assert!(
+                !SecurityKeyPolicy::project_can_override(key),
+                "a project layer must not set {key}"
+            );
+        }
+        for key in [
+            "sandbox.writable",
+            "sandbox.readonly",
+            "sandbox.image",
+            "sandbox.network",
+        ] {
+            assert!(
+                !SecurityKeyPolicy::is_security_sensitive(key),
+                "{key} is not an isolation switch and stays project-overridable"
             );
         }
     }

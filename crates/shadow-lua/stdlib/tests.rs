@@ -827,6 +827,48 @@ fn test_shadow_process_timeout() {
 
 #[test]
 #[cfg(unix)]
+fn test_shadow_process_child_env_is_cleared_of_credentials() {
+    const MARKER: &str = "SHADOW_LUA_CHILD_ENV_PROBE";
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // `shadow.process` spawns a LOWER-trust face than the host process: the
+    // child must start from a cleared environment plus the operational
+    // minimum (PATH + HOME), never the operator's full export list. A
+    // credential-looking name planted in the parent environment must not
+    // survive into the child (contract 079).
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: single-threaded relative to the marker variable for the
+    // duration of this test (the lock serializes the sibling probe tests).
+    unsafe { std::env::set_var(MARKER, "super-secret-probe-value") };
+    let result = std::panic::catch_unwind(|| {
+        let (sandbox, _guard) = sandbox(SandboxTier::Global);
+        let value = sandbox
+            .eval(r#"shadow.process.run("env")"#)
+            .expect("env probe runs");
+        // Extract the owned string INSIDE the closure: the mlua string
+        // borrows the Lua instance, which the sandbox guard drops at scope
+        // end.
+        match value {
+            mlua::Value::String(text) => text.to_string_lossy().clone(),
+            other => panic!("string result: {other:?}"),
+        }
+    });
+    // SAFETY: see above.
+    unsafe { std::env::remove_var(MARKER) };
+    let output = result.expect("probe unwinds cleanly");
+    assert!(
+        !output.contains(MARKER),
+        "the planted credential name must not reach the child: {output}"
+    );
+    assert!(
+        !output.contains("super-secret-probe-value"),
+        "the planted credential value must not reach the child: {output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn test_shadow_process_run_failure_surfaces() {
     let (sandbox, _guard) = sandbox(SandboxTier::Global);
     // A non-zero exit is an error, consistent with run_with_timeout.

@@ -4232,20 +4232,23 @@ fn mcp_mock_exe() -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
     // The gateway holds the finish frame so the turn stays in flight while
-    // the assertions run; the mock MCP server rides the PROJECT config
-    // layer (`mcp.servers` is not a security key).
+    // the assertions run; the mock MCP server rides the trusted LOCAL
+    // config layer (`.shadow.local/shadow.toml`) — `[mcp.servers]` is an
+    // execution-surface security family stripped from the project layer,
+    // and a trusted project's local layer is the operator's own domain.
     let gateway = live_stream_gateway::start().await;
     let (fixture, _fixture_guard) = hermetic_root("226-jsonl");
+    std::fs::create_dir_all(fixture.join(".shadow.local")).expect("local config dir creates");
     std::fs::write(
-        fixture.join("shadow.toml"),
+        fixture.join(".shadow.local").join("shadow.toml"),
         format!("[mcp.servers.mock]\ncommand = \"{}\"\n", mcp_mock_exe()),
     )
-    .expect("project config writes");
+    .expect("local config writes");
     let (child, reader) = spawn_shadow_pty(&SpawnPty {
         port: gateway.port,
         cols: 80,
         cwd: Some(&fixture),
-        extra_envs: &[],
+        extra_envs: &[("SHADOW_TRUST_PROJECT", "1")],
         log_tag: "226-jsonl",
     });
     let mut guard = ChildGuard(Some(child));

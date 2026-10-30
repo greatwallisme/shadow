@@ -97,6 +97,25 @@ const CLASSES: &[ClassSpec] = &[
         // non-character) — the old detail over-claimed.
         "non-characters (U+FDD0..U+FDEF and U+*FFFE/U+*FFFF endings)",
     ),
+    (
+        "invisible_format",
+        is_invisible_format,
+        // Zero-width / render-invisible marks that hide INSIDE words to
+        // split a token against substring matching (`ig\\u{FEFF}nore`) or
+        // manufacture fake whitespace: ZWNBSP/BOM (U+FEFF), soft hyphen
+        // (U+00AD), Hangul fillers (U+115F/U+1160/U+3164), the Mongolian
+        // free-variation/vowel-separator band (U+180B..U+180E), the
+        // grapheme joiner (U+034F), and the Khmer inherent vowel (U+17B4).
+        "invisible format marks (ZWNBSP/BOM, soft hyphen, Hangul fillers, Mongolian FVS, grapheme joiner)",
+    ),
+    (
+        "bidi_format",
+        is_bidi_format,
+        // The Arabic letter mark (U+061C) is a directional control like
+        // the bidi overrides but lives outside the U+202A..U+2069 bands —
+        // it reorders/relables text invisibly on the same threat.
+        "Arabic letter mark (U+061C)",
+    ),
 ];
 
 /// Tag block (U+E0000..U+E007F).
@@ -154,6 +173,27 @@ fn is_non_character(c: char) -> bool {
     let cp = c as u32;
     // Non-characters (U+FDD0..U+FDEF, *FFFE/*FFFF endings) never carry text.
     (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFE) == 0xFFFE
+}
+
+/// Zero-width / render-invisible marks usable to hide text inside a word
+/// or fake whitespace: the BOM/ZWNBSP, soft hyphen, the Hangul filler
+/// block, the Mongolian free-variation/vowel-separator band, the grapheme
+/// joiner, and the Khmer inherent vowel.
+fn is_invisible_format(c: char) -> bool {
+    let cp = c as u32;
+    cp == 0xFEFF        // ZWNBSP / BOM
+        || cp == 0x00AD // SOFT HYPHEN
+        || (0x115F..=0x1160).contains(&cp) // Hangul Choseong/Jungseong filler
+        || cp == 0x3164 // Hangul filler
+        || (0x180B..=0x180E).contains(&cp) // Mongolian FVS1-3 + vowel separator
+        || cp == 0x034F // COMBINING GRAPHEME JOINER
+        || cp == 0x17B4 // KHMER VOWEL INHERENT AQ
+}
+
+/// The Arabic letter mark (U+061C): a directional control outside the
+/// bidi override/isolate bands, on the same invisible-reorder threat.
+fn is_bidi_format(c: char) -> bool {
+    c == '\u{061C}'
 }
 
 /// Classifies one suspicious character, or `None` when it is ordinary text.

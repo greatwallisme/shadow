@@ -1368,13 +1368,17 @@ default = "medium"
 # rules_files = ["my.rules"]
 # 其余安全键还有：permissions.autoMode、tools.bash.command_prefix、audit.*、sandbox.force
 
-[sandbox]
+# ---- 沙箱（安全键，只能放全局配置 ~/.shadow/shadow.toml 或受信的 .shadow.local）----
+# 这一整段是安全键：项目目录下的 shadow.toml 写 [sandbox] 会被剥离并记一条
+# violation（未受信项目不能关掉操作员开的隔离）。要启用沙箱，把下面的配置
+# 放进你的全局 shadow.toml。
+# [sandbox]
 # 是否把命令执行关进沙箱。注意：只把 enabled 改成 true 还不够隔离——
 # 不写 mode 时等价于 local_direct（命令照样直接跑）。要真隔离需同时指定：
 #   mode = "bubblewrap"   用系统的 bwrap 工具做进程与文件系统隔离
 #   mode = "container"    跑进容器镜像（必须配 image）
 # v1 仅支持 Linux。
-enabled = false
+# enabled = false
 # writable / readonly 列出沙箱内允许访问的目录，必须写绝对路径
 # （bwrap 模式遇到相对路径会启动报错）。沙箱里只有列出的这些路径能碰，
 # 访问之外的路径会被拦截。例子：

@@ -22,7 +22,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
-shadow-protocol = { path = "../shadow-protocol" }
+shadow-protocol = { path = "../shadow-protocol", features = ["tokio-process"] }
 shadow-sanitize = { path = "../shadow-sanitize" }
 shadow-core = { path = "../shadow-core" }
 

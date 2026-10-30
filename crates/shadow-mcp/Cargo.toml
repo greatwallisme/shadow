@@ -27,7 +27,7 @@ futures = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 shadow-core = { path = "../shadow-core" }
-shadow-protocol = { path = "../shadow-protocol" }
+shadow-protocol = { path = "../shadow-protocol", features = ["tokio-process"] }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sanitize = { path = "../shadow-sanitize" }
 tracing = { workspace = true }

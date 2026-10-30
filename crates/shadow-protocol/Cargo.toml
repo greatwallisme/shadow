@@ -23,6 +23,13 @@ uuid = { workspace = true }
 # no new crypto stack beyond what reqwest already pulls into the workspace.
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
+# The async child-process face (`seed_operational_env_tokio`) — off by
+# default so the lowest crate stays std-only; async spawners opt in.
+tokio = { workspace = true, optional = true, features = ["process"] }
+
+[features]
+default = []
+tokio-process = ["dep:tokio"]
 
 [lints]
 workspace = true

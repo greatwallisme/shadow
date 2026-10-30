@@ -101,10 +101,12 @@ fn truncate_chars(mut text: String, max_chars: usize) -> String {
     text
 }
 
-/// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
+/// The sensitive-leaf predicate used by the audit surface — the single
+/// source `shadow_protocol::is_sensitive_key` (exact SENSITIVE_KEYS
+/// vocabulary plus the separator-bounded suffix shapes).
 fn sensitive_leaf(path: &str, _value: &Value) -> bool {
     let leaf = path.rsplit('.').next().unwrap_or(path);
-    SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+    shadow_protocol::is_sensitive_key(&leaf.to_ascii_lowercase())
 }
 
 /// True when the event belongs in the audit projection (HLD §2.4).
