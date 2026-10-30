@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use serde_json::Value;
 use shadow_protocol::{
@@ -1872,7 +1872,21 @@ impl SessionStore {
                 SessionDegraded::TooNew,
             ));
         }
-        let header = serde_json::from_value::<SessionHeader>(raw).ok()?;
+        // A header that read as JSON but fails the TYPED parse (`model:
+        // null`, a wrong-typed field) degrades as `Corrupt` like every other
+        // damaged-content face — the `.ok()?` form dropped the whole row
+        // from the list, so an unreadable session read as "does not exist"
+        // instead of "needs attention". A file we could not even OPEN still
+        // skips (the caller's `Err(_) => return None` above); a file we
+        // opened and parsed as JSON degrades.
+        let Ok(header) = serde_json::from_value::<SessionHeader>(raw) else {
+            return Some(Self::degraded_summary_raw(
+                session_id,
+                &serde_json::Value::Null,
+                stamp,
+                SessionDegraded::Corrupt,
+            ));
+        };
         // An oversized file degrades on its stamp alone: the facts faces are
         // never consulted and the stream is never read.
         if stamp.len > SESSION_SIZE_LIMIT {
@@ -2334,7 +2348,11 @@ pub fn export_projection(events: &[Event], format: ExportFormat) -> String {
 /// Creates the sessions directory recursively.
 ///
 /// On unix the directory is created with mode 0700 so prompts and tool payloads
-/// are not world-readable (contract 046).
+/// are not world-readable (contract 046). When the directory ALREADY exists
+/// (a `git clone`, a backup restore, a hand-made dir) the create-mode is a
+/// no-op, so the permissions are tightened in place — a pre-existing
+/// world-readable sessions dir must not leave every session file readable
+/// through the umask default.
 #[cfg(unix)]
 fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
     let mut builder = std::fs::DirBuilder::new();
@@ -2345,7 +2363,13 @@ fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
         .map_err(|source| SessionError::Io {
             path: dir.to_path_buf(),
             source,
-        })
+        })?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|source| {
+        SessionError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }
+    })
 }
 
 /// The sessions directory under one project root — the SINGLE path source
@@ -2909,8 +2933,27 @@ fn count_events(path: &Path) -> Result<u64, SessionError> {
 
 /// Appends a line and fsyncs the file, so a crash mid-append cannot leave a
 /// half-written line on the disk (contract 046).
+///
+/// On unix the file is created with mode 0600, never the umask default
+/// (0644 under 022): session JSONL carries the full prompt text and tool
+/// payloads, so the file itself must be private even when the parent
+/// directory's 0700 was pre-created loose (the vault face sets the same
+/// mode for the same reason).
 fn write_append_synced(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    let options = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = OpenOptions::new();
+        o.create(true).append(true).mode(0o600);
+        o
+    };
+    #[cfg(not(unix))]
+    let mut options = OpenOptions::new();
+    #[cfg(not(unix))]
+    {
+        options.create(true).append(true);
+    }
+    let mut file = options.open(path)?;
     writeln!(file, "{line}")?;
     file.sync_all()
 }
@@ -6238,6 +6281,80 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700, "sessions dir is private (0700)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_file_permissions_0600() {
+        // The session file itself is private (0600), never the umask
+        // default (0644 under 022): the JSONL carries full prompt text and
+        // tool payloads, so the file must not rely on the parent dir's
+        // 0700 alone (a pre-existing loose dir is the failure shape the
+        // directory-tightening fixes).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &event(1, "a")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mode = std::fs::metadata(&path)
+            .expect("file exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "session file is private (0600)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_preexisting_loose_sessions_dir_tightened_to_0700() {
+        // A sessions dir that already exists with loose permissions (a git
+        // clone, a backup restore, a hand-made dir) is tightened in place —
+        // the create-mode only applies at creation time, so without this
+        // every session file would be readable through the umask default.
+        let (root, _guard) = temp_root();
+        // `SessionStore::root` IS the `.shadow` dir: `sessions_dir()` joins
+        // "sessions" directly onto it.
+        let dir = root.join("sessions");
+        std::fs::create_dir_all(&dir).expect("creates loose");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("loosens");
+        let store = SessionStore::new(&root);
+        store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let mode = std::fs::metadata(&dir)
+            .expect("dir exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "pre-existing dir tightened to 0700");
+    }
+
+    #[test]
+    fn test_model_null_header_row_degrades_not_disappears() {
+        // A `model: null` header reads as JSON but fails the typed parse.
+        // The list face must DEGRADE the row (Corrupt) like every other
+        // damaged-content face — the `.ok()?` form dropped it, so an
+        // unreadable session read as "does not exist" instead of "needs
+        // attention".
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let path = store.session_path(&id).expect("path");
+        let header = r#"{"format":"shadow-session","version":30,"session_id":"S","created_at":"2026-01-01T00:00:00Z","model":null}"#
+            .replace('S', &id);
+        std::fs::write(&path, format!("{header}\n")).expect("writes null-model header");
+        let summaries = store.session_summaries();
+        let row = summaries
+            .iter()
+            .find(|s| s.session_id == id)
+            .unwrap_or_else(|| panic!("the null-model session still lists, got {summaries:?}"));
+        assert!(
+            matches!(row.degraded, Some(super::SessionDegraded::Corrupt)),
+            "the row degrades as Corrupt, not disappears: {:?}",
+            row.degraded
+        );
     }
 
     #[test]
