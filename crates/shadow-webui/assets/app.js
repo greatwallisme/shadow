@@ -92,6 +92,14 @@
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-label", "Assistant question");
     questions.forEach(function (q, qIndex) {
+      // The inner options list is model-produced raw JSON validated only when
+      // the tool runs, so a non-array here must degrade to a notice like the
+      // outer guard — otherwise forEach throws, the whole onmessage callback
+      // dies, and the page stops rendering every later frame.
+      if (!Array.isArray(q.options)) {
+        appendEvent("notice", "malformed question payload (options is not an array)");
+        return;
+      }
       var block = document.createElement("div");
       block.className = "qquestion";
       var title = document.createElement("div");
@@ -128,6 +136,19 @@
     });
     var actions = document.createElement("div");
     actions.className = "qactions";
+    // The advertised front plus how many more are parked behind it: a parent
+    // turn can park an ask while a subagent parks its own on the shared gate,
+    // so answering the front does not always drain the queue.
+    var pendingTotal = 0;
+    questions.forEach(function (q) {
+      if (Array.isArray(q.options)) {
+        pendingTotal += 1;
+      }
+    });
+    var backlog = document.createElement("div");
+    backlog.className = "qbacklog";
+    backlog.textContent = "question 1/" + pendingTotal;
+    actions.appendChild(backlog);
     var submit = document.createElement("button");
     submit.type = "button";
     submit.textContent = "Submit";
@@ -625,8 +646,20 @@
             event.pending_approval.text
           );
         }
+        if (typeof event.pending_approval_count === "number" && event.pending_approval_count > 1) {
+          appendEvent(
+            "notice",
+            event.pending_approval_count + " approvals waiting — answering the front does not drain the queue"
+          );
+        }
         if (event.pending_question && event.pending_question.questions) {
           openQuestionDialog(event.pending_question.call_id, event.pending_question.questions);
+        }
+        if (typeof event.pending_question_count === "number" && event.pending_question_count > 1) {
+          appendEvent(
+            "notice",
+            event.pending_question_count + " questions waiting — answering the front does not drain the queue"
+          );
         }
         return;
       }

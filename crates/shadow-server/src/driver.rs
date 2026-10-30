@@ -615,7 +615,9 @@ impl ServeDriver for ServeHarness {
                                             .forward(
                                                 &tx,
                                                 stream_gap_event(format!(
-                                                    "the stream fell {skipped} more events                                                      behind; the session file keeps the                                                      full stream"
+                                                    "the stream fell {skipped} more events \
+                                                     behind; the session file keeps the \
+                                                     full stream"
                                                 )),
                                             )
                                             .await;
@@ -629,9 +631,12 @@ impl ServeDriver for ServeHarness {
                                 // Replay the authoritative tail past whatever
                                 // the ring still had: forward every returned
                                 // event the live bus could not deliver. The
-                                // transport dedups nothing, so the replay is
-                                // anchored to the LAST delivered seq and only
-                                // forwards what comes after it.
+                                // transport renumbers every frame into its own
+                                // session-level seq, so it dedups nothing —
+                                // the replay must be anchored to the LAST
+                                // delivered turn seq and forward only what
+                                // comes after it, or the client would receive
+                                // the turn's events twice.
                                 if let Some(last) = forwarder.last_forwarded_seq()
                                     && let Some(cut) =
                                         events.iter().position(|event| event.seq > last)
@@ -841,8 +846,11 @@ impl TurnForwarder {
         Self::default()
     }
 
-    /// The highest seq this forwarder has DELIVERED, `None` when nothing has
-    /// gone out yet.
+    /// The highest event seq this forwarder has DELIVERED, `None` when nothing has
+    /// gone out yet. Only frames that carry a real (non-zero) seq advance it:
+    /// the synthetic `seq: 0` stream-gap notices must never move it, or the
+    /// ring-overrun replay anchor would fall back to 0 and re-send the whole
+    /// turn from the start.
     fn last_forwarded_seq(&self) -> Option<u64> {
         self.last_seq
     }
@@ -918,8 +926,14 @@ impl TurnForwarder {
                     // A pending announce with nothing actually dropped is a
                     // stall that never materialized into a loss: no hole,
                     // no announce — the frame (or boundary) alone goes out.
+                    // The anchor only advances on a real (non-zero) seq: the
+                    // synthetic stream-gap notices carry `seq: 0` and must
+                    // not move it, or the ring-overrun replay would re-send
+                    // the whole turn from the start.
                     self.pending_gap = false;
-                    self.last_seq = Some(event.seq);
+                    if event.seq != 0 {
+                        self.last_seq = Some(event.seq);
+                    }
                     permit.send(event);
                     self.rearm_if_drained(tx);
                     return;
@@ -974,7 +988,9 @@ impl TurnForwarder {
         let seq = event.seq;
         match tx.try_send(event) {
             Ok(()) => {
-                self.last_seq = Some(seq);
+                if seq != 0 {
+                    self.last_seq = Some(seq);
+                }
                 self.rearm_if_drained(tx);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_skipped)) => self.dropped += 1,
@@ -1029,7 +1045,7 @@ pub trait ServeDriver: Send + std::fmt::Debug {
 
 #[cfg(test)]
 mod forwarder_tests {
-    use super::{LAG_EXIT_CAPACITY, TURN_STREAM_CAPACITY, TurnForwarder};
+    use super::{LAG_EXIT_CAPACITY, TURN_STREAM_CAPACITY, TurnForwarder, stream_gap_event};
     use shadow_protocol::{Event, EventKind};
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -1250,6 +1266,73 @@ mod forwarder_tests {
             "the boundary displaces nothing on the announce hand-off"
         );
         assert!(!forwarder.pending_gap);
+    }
+
+    #[tokio::test]
+    async fn test_forwarder_gap_frame_does_not_advance_the_replay_anchor() {
+        // The ring-overrun replay cuts at `position(seq > last_forwarded_seq)`.
+        // The stream-gap notices are synthesized with `seq: 0`; if delivering
+        // one moved the anchor to 0, the cut would land at the first event and
+        // the replay would re-send the whole turn. A gap frame must leave the
+        // anchor at the last real delivery on BOTH the bounded path and the
+        // lagging try-send path.
+        let (tx, mut rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+        let mut forwarder = TurnForwarder::new();
+        let mut real = probe_event(0);
+        real.seq = 6;
+        forwarder
+            .forward_with(
+                &tx,
+                real,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(forwarder.last_forwarded_seq(), Some(6));
+        let _ = rx.recv().await.expect("frame landed");
+
+        // Bounded path: a gap frame delivered normally.
+        forwarder
+            .forward_with(
+                &tx,
+                stream_gap_event("gap".to_owned()),
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            Some(6),
+            "a synthetic seq-0 gap frame must not move the anchor"
+        );
+
+        // Lagging path: force the try-send arm with a full queue, then a gap
+        // frame that lands in `forward_lagging`.
+        while tx.capacity() > 0 {
+            tx.try_send(probe_event(1)).expect("fill");
+        }
+        let mut lagged = probe_event(2);
+        lagged.seq = 9;
+        forwarder
+            .forward_with(
+                &tx,
+                lagged,
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            )
+            .await;
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            Some(6),
+            "a dropped lagging frame leaves the anchor at the last real delivery"
+        );
+        forwarder.lagging = true;
+        forwarder.forward_lagging(&tx, stream_gap_event("lagging gap".to_owned()));
+        assert_eq!(
+            forwarder.last_forwarded_seq(),
+            Some(6),
+            "a lagging synthetic seq-0 gap frame must not move the anchor either"
+        );
     }
 
     #[tokio::test]

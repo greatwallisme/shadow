@@ -150,7 +150,8 @@ main {
 .qtitle { font-weight: 600; margin-bottom: 0.35rem; }
 .qoption { display: flex; gap: 0.5rem; align-items: center; margin: 0.2rem 0; }
 .qother-text { flex: 1; }
-.qactions { display: flex; gap: 0.5rem; justify-content: flex-end; }
+.qactions { display: flex; gap: 0.5rem; justify-content: flex-end; align-items: baseline; }
+.qbacklog { margin-right: auto; font-size: 0.85em; opacity: 0.7; }
 
 /* Approval card: the inline card for a parked permission
    ask — No / Yes buttons while pending, the decision line stays after.

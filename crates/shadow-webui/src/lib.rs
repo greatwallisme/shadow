@@ -544,6 +544,56 @@ mod control_face_tests {
     }
 
     #[test]
+    fn test_app_js_question_options_guard_and_backlog_badge() {
+        let app_js = include_str!("../assets/app.js");
+        // The inner options list is model-produced raw JSON validated only
+        // when the tool runs; a non-array must degrade to a notice inside the
+        // per-question loop, not throw and kill the whole onmessage callback.
+        assert!(
+            app_js.contains("!Array.isArray(q.options)"),
+            "each question guards its options list before forEach"
+        );
+        let loop_body = app_js
+            .split("questions.forEach(function (q, qIndex) {")
+            .nth(1)
+            .expect("per-question loop body");
+        let guarded = loop_body
+            .split("q.options.forEach")
+            .next()
+            .expect("loop head before the inner forEach");
+        assert!(
+            guarded.contains("!Array.isArray(q.options)"),
+            "the options guard sits before the inner forEach in loop order"
+        );
+        // The queue can hold more than one parked ask (a parent turn and a
+        // subagent share the gate); the dialog names the advertised front so
+        // the operator knows answering will not drain the queue.
+        assert!(
+            app_js.contains("\"question 1/\" + pendingTotal"),
+            "the dialog shows which question of how many is being answered"
+        );
+    }
+
+    #[test]
+    fn test_app_js_session_state_surfaces_queue_backlog() {
+        let app_js = include_str!("../assets/app.js");
+        // The reconnect summary advertises how many asks are parked, front
+        // included; the front alone cannot express a backlog, so the client
+        // surfaces the counts as notices alongside the re-rendered card.
+        assert!(
+            app_js.contains("event.pending_approval_count")
+                && app_js.contains("event.pending_question_count"),
+            "session_state consumes both queue-backlog counts"
+        );
+        for needle in ["approvals waiting", "questions waiting"] {
+            assert!(
+                app_js.contains(needle),
+                "the backlog notice is surfaced for `{needle}`"
+            );
+        }
+    }
+
+    #[test]
     fn test_app_js_question_dialog_guards_and_ready_state() {
         let app_js = include_str!("../assets/app.js");
         // WU-5: a non-array questions payload cannot throw mid-render.
