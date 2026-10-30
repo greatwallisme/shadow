@@ -26,7 +26,11 @@ pub struct TunnelHandle {
     /// The daemon ID (32 hex chars).
     pub id: String,
     /// Channel to send browser connections to the tunnel owner.
-    pub browser_tx: mpsc::Sender<TcpStream>,
+    pub browser_tx: mpsc::Sender<(
+        TcpStream,
+        String,
+        std::sync::Arc<crate::relay::BrowserCounts>,
+    )>,
     /// Remote address of the shadow daemon client (for debugging only).
     pub client_addr: std::net::SocketAddr,
 }

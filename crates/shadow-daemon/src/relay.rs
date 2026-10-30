@@ -152,6 +152,7 @@ pub async fn run_relay(
     let table_for_tunnel = table.clone();
     let table_for_web = table.clone();
     let counts_for_web = Arc::clone(&browser_counts);
+    let browser_counts_for_tunnel = Arc::clone(&browser_counts);
 
     let tunnel_accept = tokio::spawn(async move {
         loop {
@@ -161,8 +162,9 @@ pub async fn run_relay(
                     let Ok((stream, addr)) = accepted else { continue };
                     let allow = Arc::clone(&allow_for_tunnel);
                     let table = table_for_tunnel.clone();
+                    let counts = Arc::clone(&browser_counts_for_tunnel);
                     tokio::spawn(async move {
-                        let _ = handle_registration(stream, addr, table, allow).await;
+                        let _ = handle_registration(stream, addr, table, allow, counts).await;
                     });
                 }
             }
@@ -194,8 +196,16 @@ pub async fn run_relay(
 
 /// Browser-connection counts per tunnel ID, for the per-tunnel cap.
 #[derive(Default)]
-struct BrowserCounts {
+pub struct BrowserCounts {
     inner: dashmap::DashMap<String, Arc<AtomicUsize>>,
+}
+
+impl std::fmt::Debug for BrowserCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserCounts")
+            .field("len", &self.inner.len())
+            .finish()
+    }
 }
 
 impl BrowserCounts {
@@ -204,6 +214,13 @@ impl BrowserCounts {
             .entry(id.to_owned())
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone()
+    }
+
+    /// Decrement the count for `id`, saturating at zero.
+    fn decrement(&self, id: &str) {
+        if let Some(counter) = self.inner.get(id) {
+            let _ = counter.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -214,6 +231,7 @@ async fn handle_registration(
     addr: std::net::SocketAddr,
     table: RoutingTable,
     allow: SharedAllowList,
+    counts: Arc<BrowserCounts>,
 ) -> Result<(), Error> {
     stream
         .set_nodelay(true)
@@ -249,7 +267,8 @@ async fn handle_registration(
         return Err(Error::AllowList("public key not in allow-list".to_owned()));
     }
 
-    let (browser_tx, browser_rx) = mpsc::channel::<TcpStream>(MAX_BROWSERS_PER_TUNNEL);
+    let (browser_tx, browser_rx) =
+        mpsc::channel::<(TcpStream, String, Arc<BrowserCounts>)>(MAX_BROWSERS_PER_TUNNEL);
     let handle = TunnelHandle {
         id: request.id.clone(),
         browser_tx,
@@ -265,7 +284,7 @@ async fn handle_registration(
     }
 
     let id = request.id.clone();
-    let result = tunnel_loop(transport, stream, browser_rx).await;
+    let result = tunnel_loop(transport, stream, browser_rx, counts).await;
     table.unregister(&id);
     result
 }
@@ -306,7 +325,8 @@ async fn reject_and_close(
 async fn tunnel_loop(
     mut transport: crate::protocol::NoiseTransport,
     stream: TcpStream,
-    mut browser_rx: mpsc::Receiver<TcpStream>,
+    mut browser_rx: mpsc::Receiver<(TcpStream, String, Arc<BrowserCounts>)>,
+    _counts: Arc<BrowserCounts>,
 ) -> Result<(), Error> {
     let (mut read_half, write_half) = stream.into_split();
     let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -351,7 +371,7 @@ async fn tunnel_event_loop(
     frame_tx: &mpsc::Sender<Vec<u8>>,
     outbound_tx: &mpsc::Sender<RelayChunk>,
     outbound_rx: &mut mpsc::Receiver<RelayChunk>,
-    browser_rx: &mut mpsc::Receiver<TcpStream>,
+    browser_rx: &mut mpsc::Receiver<(TcpStream, String, Arc<BrowserCounts>)>,
 ) -> Result<(), Error> {
     let mut next_stream_id: u32 = 1;
     let mut stream_writers: std::collections::HashMap<u32, mpsc::Sender<RelayChunk>> =
@@ -360,7 +380,7 @@ async fn tunnel_event_loop(
     loop {
         tokio::select! {
             maybe_browser = browser_rx.recv() => {
-                let Some(browser) = maybe_browser else { continue };
+                let Some((browser, id, counts)) = maybe_browser else { continue };
                 let stream_id = next_stream_id;
                 next_stream_id = next_stream_id.wrapping_add(1).max(1);
                 let (stream_tx, stream_rx) = mpsc::channel::<RelayChunk>(64);
@@ -369,6 +389,8 @@ async fn tunnel_event_loop(
                 tokio::spawn(Box::pin(pump_browser_to_tunnel(
                     browser,
                     stream_id,
+                    id,
+                    counts,
                     outbound,
                     stream_rx,
                 )));
@@ -441,6 +463,8 @@ async fn recv_frame(
 async fn pump_browser_to_tunnel(
     browser: TcpStream,
     stream_id: u32,
+    id: String,
+    counts: Arc<BrowserCounts>,
     outbound: mpsc::Sender<RelayChunk>,
     mut tunnel_rx: mpsc::Receiver<RelayChunk>,
 ) {
@@ -465,6 +489,8 @@ async fn pump_browser_to_tunnel(
             }
         }
     }
+    // The browser connection is done — release its slot.
+    counts.decrement(&id);
 }
 
 /// Handle one browser connection: extract the daemon ID from the request
@@ -488,8 +514,11 @@ async fn handle_browser(mut stream: TcpStream, table: RoutingTable, counts: Arc<
         return;
     }
 
-    if let Err(e) = handle.browser_tx.try_send(stream) {
-        let mut s = e.into_inner();
+    if let Err(e) = handle
+        .browser_tx
+        .try_send((stream, id.clone(), Arc::clone(&counts)))
+    {
+        let (mut s, _, _) = e.into_inner();
         let _ = counter.fetch_sub(1, Ordering::SeqCst);
         let _ = write_simple_response(&mut s, 503, "Service Unavailable").await;
     }
