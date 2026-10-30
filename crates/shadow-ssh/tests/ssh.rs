@@ -607,8 +607,8 @@ async fn test_ssh_known_hosts_mismatch_rejects() {
     .await
     .expect_err("mismatched host key must refuse the connection");
     assert!(
-        matches!(err, SshError::Auth(ref m) if m.contains("host key changed")),
-        "expected Auth(host key changed), got: {err:?}"
+        matches!(err, SshError::HostKeyChanged(ref m) if m.contains("host key changed")),
+        "expected HostKeyChanged(host key changed), got: {err:?}"
     );
 
     // Control: the correct key in the same file connects without any
@@ -633,15 +633,14 @@ async fn test_ssh_known_hosts_mismatch_rejects() {
     );
 }
 
-/// Contract 120: without a known_hosts file the connection still succeeds
-/// but a host-key warning is visible — never silent. The warning arrives as
-/// a MESSAGE; the caller turns it into a stream event with stream-owned
-/// coordinates via `ssh_warning_event` (verified here end to end).
+/// Contract 120: known_hosts is fail-closed TOFU. An explicit
+/// `KnownHostsPolicy::Disabled` accepts any key but warns visibly; the
+/// warning renders into a stream event with caller-owned coordinates via
+/// `ssh_warning_event`.
 #[tokio::test]
-async fn test_ssh_host_key_warning_without_known_hosts() {
+async fn test_ssh_disabled_policy_warns_and_accepts() {
     let port = spawn_mock(Behavior::Normal).await;
 
-    // No known_hosts resolution at all.
     let warnings = new_warning_sink();
     let session = connect_mock(
         port,
@@ -649,12 +648,12 @@ async fn test_ssh_host_key_warning_without_known_hosts() {
         Some(Arc::clone(&warnings)),
     )
     .await
-    .expect("connects without known_hosts");
+    .expect("the explicit Disabled policy accepts with a warning");
     drop(session);
     let messages = take_warnings(&warnings);
     assert!(
         messages.iter().any(|m| m.contains("unverified host key")),
-        "missing known_hosts must produce a visible warning: {messages:?}"
+        "the explicit opt-in must produce a visible warning: {messages:?}"
     );
     // The message renders into a proper stream event with caller-owned
     // seq/turn_id (kind="ssh_host_key", contract 120).
@@ -665,25 +664,68 @@ async fn test_ssh_host_key_warning_without_known_hosts() {
         event.kind
     );
     assert_eq!(event.seq, 7);
+}
 
-    // An existing known_hosts that simply does not contain this host also
-    // warns (unknown host accepted, explicitly).
+/// Contract 120 (fail-closed TOFU): an unrecorded host is accepted ONCE,
+/// its key learned into known_hosts, and a warning is surfaced; a SECOND
+/// connection then validates strictly against the learned entry. A changed
+/// key after learning refuses with `SshError::HostKeyChanged`.
+#[tokio::test]
+async fn test_ssh_unknown_host_learns_then_validates_strictly() {
+    let port = spawn_mock(Behavior::Normal).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let known_hosts = dir.path().join("known_hosts");
     std::fs::write(&known_hosts, "other.host ssh-ed25519 x\n").expect("write known_hosts");
+
+    // First connect: unknown host -> accepted once, learned, warned.
     let warnings = new_warning_sink();
     let session = connect_mock(
         port,
-        shadow_ssh::KnownHostsPolicy::Path(known_hosts),
+        shadow_ssh::KnownHostsPolicy::Path(known_hosts.clone()),
         Some(Arc::clone(&warnings)),
     )
     .await
-    .expect("connects with unknown host");
+    .expect("unrecorded host accepted once (TOFU) and learned");
     drop(session);
     let messages = take_warnings(&warnings);
     assert!(
         messages.iter().any(|m| m.contains("not in known_hosts")),
-        "unknown host must produce a visible warning: {messages:?}"
+        "the unrecorded host warns on first use: {messages:?}"
+    );
+    let learned = std::fs::read_to_string(&known_hosts).expect("known_hosts readable");
+    assert!(
+        learned.contains(HOST_KEY_PUBLIC),
+        "the presented key was learned into known_hosts: {learned}"
+    );
+
+    // Second connect: the learned entry now validates strictly, no warning.
+    let warnings = new_warning_sink();
+    let session = connect_mock(
+        port,
+        shadow_ssh::KnownHostsPolicy::Path(known_hosts.clone()),
+        Some(Arc::clone(&warnings)),
+    )
+    .await
+    .expect("the learned host connects");
+    drop(session);
+    assert!(
+        take_warnings(&warnings).is_empty(),
+        "a learned host validates strictly with no warning"
+    );
+
+    // Rewrite the entry to a DIFFERENT key: now it must refuse as a
+    // possible MITM, with the key-change surfaced as its own error variant.
+    std::fs::write(
+        &known_hosts,
+        format!("[127.0.0.1]:{port} {OTHER_KEY_PUBLIC}\n"),
+    )
+    .expect("rewrite known_hosts to a changed key");
+    let err = connect_mock(port, shadow_ssh::KnownHostsPolicy::Path(known_hosts), None)
+        .await
+        .expect_err("a changed key after learning must refuse");
+    assert!(
+        matches!(err, SshError::HostKeyChanged(ref m) if m.contains("host key changed")),
+        "expected HostKeyChanged(host key changed), got: {err:?}"
     );
 }
 
@@ -957,8 +999,8 @@ async fn test_ssh_known_hosts_windows_home_fallback() {
         "USERPROFILE-resolved known_hosts with a mismatched key must refuse the connection",
     );
     assert!(
-        matches!(err, SshError::Auth(ref m) if m.contains("host key changed")),
-        "expected Auth(host key changed), got: {err:?}"
+        matches!(err, SshError::HostKeyChanged(ref m) if m.contains("host key changed")),
+        "expected HostKeyChanged(host key changed), got: {err:?}"
     );
 }
 

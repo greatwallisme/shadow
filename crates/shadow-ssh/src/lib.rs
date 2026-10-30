@@ -28,11 +28,18 @@ pub enum SshError {
     /// TCP-level connection failure or unreachable host.
     #[error("ssh connect error: {0}")]
     Connect(String),
-    /// Public-key / agent authentication failed, or the server host key
-    /// failed known_hosts validation (contract 120: a mismatched key is a
-    /// MITM indicator and must refuse the connection).
+    /// Public-key / agent authentication failed, or the known_hosts file
+    /// could not be read or parsed (contract 120: the check itself must
+    /// fail closed, never degrade to unvalidated acceptance).
     #[error("ssh auth error: {0}")]
     Auth(String),
+    /// The server presented a key different from the one recorded in
+    /// known_hosts — a possible MITM indicator. Carried as its own variant
+    /// (rather than folding into [`SshError::Auth`]) so callers can tell a
+    /// key-change apart from a credential or file problem at the type
+    /// level.
+    #[error("ssh host key changed: {0}")]
+    HostKeyChanged(String),
     /// Channel exec / IO failure.
     #[error("ssh exec error: {0}")]
     Exec(String),
@@ -78,15 +85,22 @@ pub struct RemoteOutcome {
 /// server host key is validated (contract 120).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KnownHostsPolicy {
-    /// Resolve `~/.ssh/known_hosts` (`HOME`, `USERPROFILE` fallback). When
-    /// the file is missing or does not contain the host, the key is
-    /// accepted with a warning — the production default.
+    /// Resolve `~/.ssh/known_hosts` (`HOME`, `USERPROFILE` fallback). The
+    /// production default: a host whose key is already recorded must match
+    /// it, and a host not yet recorded is accepted ONCE and its key learned
+    /// into the file (real TOFU), so the next connection validates
+    /// strictly. When no known_hosts path is resolvable (no HOME and no
+    /// USERPROFILE) the connection is refused — the check must never
+    /// degrade to accepting every key.
     Default,
-    /// Validate against exactly this file (missing file / unknown host
-    /// degrades to the warning path, a changed key refuses the connection).
+    /// Validate against exactly this file with the same fail-closed TOFU:
+    /// a recorded host must match, an unrecorded host is accepted once and
+    /// learned into this file, and a changed key refuses the connection.
     /// The test injection surface: no ambient home resolution.
     Path(PathBuf),
     /// Disable validation entirely; every key is accepted with a warning.
+    /// This is the ONLY policy that accepts unvalidated keys — an explicit
+    /// operator opt-in, never a resolution failure.
     Disabled,
 }
 
@@ -103,19 +117,27 @@ impl KnownHostsPolicy {
 
 /// The client handler with known_hosts server-key validation (contract 120).
 ///
-/// When a known_hosts file is present it is checked strictly: a host entry
-/// whose recorded key differs from the presented key refuses the connection
-/// (`SshError::Auth`), and an unknown host is accepted only with a visible
-/// warning. When no known_hosts file exists at all, every key is accepted
-/// with a warning — v1 has no interactive TOFU prompt, so the fallback is
-/// explicit visibility, never silent acceptance.
+/// Fail-closed TOFU. A host already recorded in known_hosts must present
+/// the recorded key, else the connection is refused
+/// ([`SshError::HostKeyChanged`]). A host not yet recorded is accepted ONCE
+/// and its key learned into the file (real TOFU — the next connection then
+/// validates strictly), so the "unknown host" state never persists. When
+/// the configured policy resolves no known_hosts path at all (the `Default`
+/// policy with neither HOME nor USERPROFILE set), the connection is refused
+/// — the check must never degrade to accepting every key. Only an explicit
+/// `KnownHostsPolicy::Disabled` accepts unvalidated keys, and it warns.
 struct ClientHandler {
     /// The connect target, used to locate the host's lines in known_hosts.
     host: String,
     port: u16,
-    /// The resolved known_hosts file to validate against; `None` disables
-    /// the check (every key accepted with warning).
+    /// The resolved known_hosts file to validate against. `None` here means
+    /// the `Default` policy resolved no path (no HOME / USERPROFILE) — a
+    /// hard failure, NOT the accept-all path; accept-all lives only behind
+    /// the explicit `Disabled` policy (`strict: false`).
     known_hosts: Option<PathBuf>,
+    /// False only for an explicit `KnownHostsPolicy::Disabled` (the
+    /// operator-opted-in accept-all). True for `Default`/`Path`.
+    strict: bool,
     /// Warnings collected during the handshake, drained by the caller after
     /// connect (success or failure) so they can enter the session event
     /// stream.
@@ -130,7 +152,17 @@ impl client::Handler for ClientHandler {
         server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
         let Some(path) = &self.known_hosts else {
-            self.warn("no known_hosts file; accepting unverified host key");
+            if self.strict {
+                // The Default policy resolved no known_hosts path (no HOME
+                // and no USERPROFILE): refuse rather than accept every key
+                // — a resolution failure must fail closed, never open.
+                return Err(SshError::Auth(
+                    "no known_hosts file resolvable (no HOME/USERPROFILE); \
+                     refusing unverified host key"
+                        .to_owned(),
+                ));
+            }
+            self.warn("known_hosts validation disabled; accepting unverified host key");
             return Ok(true);
         };
         match russh::keys::known_hosts::check_known_hosts_path(
@@ -141,10 +173,25 @@ impl client::Handler for ClientHandler {
         ) {
             Ok(true) => Ok(true),
             Ok(false) => {
-                self.warn("host not in known_hosts; accepting unverified host key");
-                Ok(true)
+                // Unknown host: accept once, learn the key (real TOFU), and
+                // warn. The next connection validates strictly against the
+                // learned entry, so this state cannot persist.
+                match russh::keys::known_hosts::learn_known_hosts_path(
+                    &self.host,
+                    self.port,
+                    server_public_key,
+                    path,
+                ) {
+                    Ok(()) => {
+                        self.warn("host not in known_hosts; accepted and recorded this host key");
+                        Ok(true)
+                    }
+                    Err(e) => Err(SshError::Auth(format!(
+                        "host not in known_hosts and failed to record it: {e}"
+                    ))),
+                }
             }
-            Err(russh::keys::Error::KeyChanged { line }) => Err(SshError::Auth(format!(
+            Err(russh::keys::Error::KeyChanged { line }) => Err(SshError::HostKeyChanged(format!(
                 "host key changed (known_hosts line {line}); refusing connection"
             ))),
             Err(e) => Err(SshError::Auth(format!(
@@ -264,12 +311,13 @@ fn default_known_hosts_path() -> Option<PathBuf> {
 /// Optional per-connect settings shared by both connect entry points.
 ///
 /// `warnings` receives the host-key warning MESSAGES collected during the
-/// handshake (missing known_hosts, unknown host). The crate deliberately
-/// does not fabricate [`Event`]s here: a session event needs a real `seq`
-/// and `turn_id` owned by the session stream, so the caller (the core
-/// wiring, contract 121) turns each message into an event through
-/// [`ssh_warning_event`] with stream-owned coordinates (contract 120:
-/// warnings are data, not pre-forged events).
+/// handshake (an unrecorded host accepted and learned, or an explicit
+/// `Disabled` policy in use). The crate deliberately does not fabricate
+/// [`Event`]s here: a session event needs a real `seq` and `turn_id` owned
+/// by the session stream, so the caller (the core wiring, contract 121)
+/// turns each message into an event through [`ssh_warning_event`] with
+/// stream-owned coordinates (contract 120: warnings are data, not
+/// pre-forged events).
 #[derive(Debug, Default)]
 pub struct SshConnectOptions {
     /// known_hosts resolution policy; [`KnownHostsPolicy::Default`] when
@@ -297,14 +345,15 @@ async fn connect_handle(
     host: &RemoteHost,
     options: &SshConnectOptions,
 ) -> Result<Handle<ClientHandler>, SshError> {
+    let known_hosts_policy = options
+        .known_hosts
+        .clone()
+        .unwrap_or(KnownHostsPolicy::Default);
     let handler = ClientHandler {
         host: host.host.clone(),
         port: host.port,
-        known_hosts: options
-            .known_hosts
-            .clone()
-            .unwrap_or(KnownHostsPolicy::Default)
-            .resolved_path(),
+        known_hosts: known_hosts_policy.resolved_path(),
+        strict: !matches!(known_hosts_policy, KnownHostsPolicy::Disabled),
         warnings: options
             .warnings
             .clone()
@@ -349,9 +398,9 @@ impl SshSession {
     /// # Errors
     ///
     /// Returns [`SshError::Connect`] on unreachable hosts,
-    /// [`SshError::Auth`] when the key is rejected or the server key fails
-    /// known_hosts validation, [`SshError::Timeout`] past the connect
-    /// deadline.
+    /// [`SshError::Auth`] when the key is rejected or known_hosts cannot be
+    /// read, [`SshError::HostKeyChanged`] when the server key differs from
+    /// the recorded one, [`SshError::Timeout`] past the connect deadline.
     pub async fn connect_with_key(
         host: RemoteHost,
         key_path: &Path,
@@ -372,8 +421,9 @@ impl SshSession {
     /// # Errors
     ///
     /// Returns [`SshError::Connect`] on unreachable hosts,
-    /// [`SshError::Auth`] when the password is rejected or the server key
-    /// fails known_hosts validation, [`SshError::Timeout`] past the
+    /// [`SshError::Auth`] when the password is rejected or known_hosts
+    /// cannot be read, [`SshError::HostKeyChanged`] when the server key
+    /// differs from the recorded one, [`SshError::Timeout`] past the
     /// connect deadline.
     pub async fn connect_with_password(
         host: RemoteHost,
@@ -849,7 +899,7 @@ fn finish_capped_output(raw: &[u8], truncated: bool) -> String {
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~'))
     {
         s.to_owned()
     } else {
