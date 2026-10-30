@@ -315,7 +315,7 @@ pub struct ServeFlags {
 #[command(name = "shadow", version, about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    pub command: Option<Command>,
 
     /// The session-mode switches: honored by the interactive / run / rpc /
     /// serve modes, refused (and absent from the help) on the
@@ -421,6 +421,35 @@ pub enum Command {
         /// The subcommand: set / get / list / remove / passwd / run.
         #[command(subcommand)]
         action: VaultAction,
+    },
+    /// Daemon mode: relay an intranet shadow to external browsers (contract 235).
+    Daemon {
+        /// The subcommand: client / relay.
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+/// `shadow daemon`'s sub-actions.
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Run the intranet daemon client (connects out to a relay).
+    Client {
+        /// Relay server address (host:port).
+        #[arg(long)]
+        relay: String,
+        /// Local shadow-server port to forward tunnel traffic to.
+        #[arg(long, default_value = "8081")]
+        local_port: u16,
+    },
+    /// Run the public relay server.
+    Relay {
+        /// Two comma-separated bind addresses: tunnel,webui.
+        #[arg(long)]
+        bind: String,
+        /// Path to the relay allow-list file.
+        #[arg(long)]
+        allow: PathBuf,
     },
 }
 
@@ -879,6 +908,59 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 return code;
             }
             vault_cmd::run(action)
+        }
+        Some(Command::Daemon { action }) => {
+            if let Some(code) = reject_unsupported_flags(&top_switches, "daemon", NO_FLAGS) {
+                return code;
+            }
+            daemon_cmd(action).await
+        }
+    }
+}
+
+/// The `shadow daemon` entry (contract 235): `client` connects out to a
+/// relay and forwards tunnel traffic to the local shadow-server port;
+/// `relay` binds two ports and routes browser traffic to registered
+/// tunnels. See `crates/shadow-daemon/src/{client,relay}.rs`.
+async fn daemon_cmd(action: DaemonAction) -> ExitCode {
+    match action {
+        DaemonAction::Client { relay, local_port } => {
+            let project_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let identity = match shadow_daemon::key::DaemonIdentity::load_or_generate(&project_dir)
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("daemon client: key error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!("daemon client: public key {}", identity.public_key_hex());
+            println!("daemon client: fingerprint {}", identity.fingerprint());
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            match shadow_daemon::client::run_client(&relay, local_port, &identity, rx).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("daemon client: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        DaemonAction::Relay { bind, allow } => {
+            let bind = match shadow_daemon::relay::parse_bind_addrs(&bind) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("daemon relay: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            match shadow_daemon::relay::run_relay(bind, &allow, rx).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("daemon relay: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }
@@ -1635,6 +1717,13 @@ default = "medium"
 # key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写且 agent=false 时用 SSH agent 认证；无默认键扫描）
 # agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
 # keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）
+
+# ---- 守护进程模式（内网 shadow 经公网中继给外网浏览器，合约 235）----
+# [daemon] 全族是安全键：只能由 managed/global/local 层设置，项目层写了
+# 会被剥除并记违规——不受信项目不能把 daemon client 的中继指向攻击者。
+# [daemon]
+# relay_addr = "1.2.3.4:7000"      # 中继服务器地址（client 角色连出目标）
+# local_port = 8081                 # 本地 shadow-server 端口（默认 8081）
 "#;
 
 /// Prints the effective redacted configuration, or with `--init` writes the

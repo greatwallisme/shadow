@@ -63,7 +63,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 13,
+        snapshot_version: 14,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -146,6 +146,14 @@ pub fn cli_surface() -> CliContract {
                 // action's command rides the trailing `-- <argv>`
                 // positional) — the nested surface, not frozen here.
                 name: "vault".to_owned(),
+                flags: Vec::new(),
+            },
+            CliCommand {
+                // Contract 235: the `daemon` sub-actions (client/relay) are
+                // a nested clap subcommand group: the top-level command
+                // carries no flags of its own — the nested surface, not
+                // frozen here.
+                name: "daemon".to_owned(),
                 flags: Vec::new(),
             },
         ],

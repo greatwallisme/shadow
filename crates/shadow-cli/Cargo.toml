@@ -87,6 +87,9 @@ shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-hooks = { path = "../shadow-hooks" }
 shadow-sandbox = { path = "../shadow-sandbox" }
 shadow-server = { path = "../shadow-server" }
+# Contract 235: daemon mode — the intranet client and public relay roles
+# share one binary; `shadow daemon client` / `shadow daemon relay`.
+shadow-daemon = { path = "../shadow-daemon" }
 # Contract 162: serve assembles the real execution driver through the SDK
 # harness surface (the second embedder after the CLI itself).
 shadow-sdk = { path = "../shadow-sdk" }
