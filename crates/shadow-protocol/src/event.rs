@@ -1969,42 +1969,59 @@ pub fn consolidate_deltas_owned(events: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// The open run's continuation state, mirroring consolidate_deltas: the
+/// run kind plus, for text, the tail fragment index AND the head's turn_id
+/// — continuation requires both (index continuation AND same-turn identity),
+/// exactly the two dimensions consolidate_deltas applies.
+#[derive(Clone, PartialEq, Eq)]
+enum Open {
+    Reasoning { turn_id: String },
+    Text { tail: u32, turn_id: String },
+}
+
 /// The index PAST the last closed-run boundary in `events` (the exclusive
 /// cut point of a flush batch), or `None` when the whole buffer is one open
 /// run with no closed boundary at all. A run CLOSES where the next event
 /// does not continue it: any non-delta event closes the open run (and is
-/// itself the boundary), and a run-type/index switch closes the run that
-/// precedes it. The continuation rules mirror
-/// [`consolidate_deltas`] exactly — reasoning continues
-/// reasoning, text continues text on the same or next fragment index — so
-/// the cut lands exactly where the batch projection would close a block,
-/// keeping multi-batch persistence equivalent to one whole-batch write.
+/// itself the boundary), a run-type/index switch closes the run that
+/// precedes it, and a turn_id change closes the open run exactly where
+/// [`consolidate_deltas`] would cut it (with live forwarding, a child's
+/// deltas can arrive adjacent to the parent's; swallowing them into one
+/// run would land the cut on a boundary the projection does not recognize,
+/// so a crash inside the window loses text from BOTH turns). The
+/// continuation rules mirror [`consolidate_deltas`] exactly — reasoning
+/// continues reasoning within a turn, text continues text within a turn on
+/// the same or next fragment index — so the cut lands exactly where the
+/// batch projection would close a block, keeping multi-batch persistence
+/// equivalent to one whole-batch write.
 #[must_use]
 pub fn closed_run_prefix(events: &[Event]) -> Option<usize> {
-    // The open run's continuation state, mirroring consolidate_deltas.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Open {
-        Reasoning,
-        Text { tail: u32 },
-    }
     let mut open: Option<Open> = None;
     let mut cut: Option<usize> = None;
     for (position, event) in events.iter().enumerate() {
         match &event.kind {
             EventKind::ReasoningDelta { .. } => {
-                if open != Some(Open::Reasoning) {
+                let continues = matches!(
+                    &open,
+                    Some(Open::Reasoning { turn_id }) if *turn_id == event.turn_id
+                );
+                if !continues {
                     // A reasoning run opens here: whatever was open before
                     // (or nothing) closed at the previous position.
                     if position > 0 {
                         cut = Some(position);
                     }
-                    open = Some(Open::Reasoning);
+                    open = Some(Open::Reasoning {
+                        turn_id: event.turn_id.clone(),
+                    });
                 }
             }
             EventKind::TextDelta { index, .. } => {
                 let continues = matches!(
-                    open,
-                    Some(Open::Text { tail }) if tail == *index || tail.checked_add(1) == Some(*index)
+                    &open,
+                    Some(Open::Text { tail, turn_id })
+                        if *turn_id == event.turn_id
+                            && (*tail == *index || tail.checked_add(1) == Some(*index))
                 );
                 if !continues && position > 0 {
                     cut = Some(position);
@@ -2012,7 +2029,10 @@ pub fn closed_run_prefix(events: &[Event]) -> Option<usize> {
                 // The tail advances on EVERY fragment (the same-branch form
                 // repeats the tail), exactly like consolidate_deltas — a
                 // frozen tail would cut a 0→1→2→3 ascending stream.
-                open = Some(Open::Text { tail: *index });
+                open = Some(Open::Text {
+                    tail: *index,
+                    turn_id: event.turn_id.clone(),
+                });
             }
             _ => {
                 // Any other event closes the open run and joins the batch.
@@ -4819,5 +4839,191 @@ mod tests {
         let downgraded = consolidate_deltas_for_version(&[alert, steer], 31);
         assert_eq!(downgraded.len(), 1, "the v32-only kind is omitted");
         assert_eq!(downgraded[0].kind.type_name(), "steer");
+    }
+
+    #[test]
+    fn test_closed_run_prefix_cuts_across_turn_boundary() {
+        // With live forwarding (contract 187 appendix A #1) a child's deltas
+        // can arrive adjacent to the parent's. consolidate_deltas cuts the
+        // run at the turn boundary; the flush gate must cut there too —
+        // before the fix the whole buffer read as one unclosed run and a
+        // crash inside the window lost text from BOTH turns.
+        let batch = vec![
+            ev(
+                1,
+                "parent",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "parent",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "b".to_owned(),
+                },
+            ),
+            ev(
+                3,
+                "child",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "c".to_owned(),
+                },
+            ),
+        ];
+        let cut = super::closed_run_prefix(&batch);
+        assert_eq!(
+            cut,
+            Some(2),
+            "the turn boundary at position 2 closes the parent's run"
+        );
+        // The consolidated projection agrees: the prefix up to the cut is
+        // exactly the first whole block.
+        let consolidated = super::consolidate_deltas(&batch);
+        assert_eq!(
+            consolidated.len(),
+            2,
+            "parent run + child run are two blocks"
+        );
+        let prefix_consolidated = super::consolidate_deltas(&batch[..cut.unwrap()]);
+        assert_eq!(
+            prefix_consolidated.len(),
+            1,
+            "the cut prefix is one whole block"
+        );
+    }
+
+    #[test]
+    fn test_closed_run_prefix_cuts_reasoning_across_turn_boundary() {
+        let batch = vec![
+            ev(
+                1,
+                "turn-a",
+                EventKind::ReasoningDelta {
+                    text: "x".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "turn-a",
+                EventKind::ReasoningDelta {
+                    text: "y".to_owned(),
+                },
+            ),
+            ev(
+                3,
+                "turn-b",
+                EventKind::ReasoningDelta {
+                    text: "z".to_owned(),
+                },
+            ),
+        ];
+        let cut = super::closed_run_prefix(&batch);
+        assert_eq!(
+            cut,
+            Some(2),
+            "the reasoning run closes at the turn boundary"
+        );
+        let consolidated = super::consolidate_deltas(&batch);
+        assert_eq!(
+            consolidated.len(),
+            2,
+            "two reasoning blocks across the boundary"
+        );
+    }
+
+    #[test]
+    fn test_closed_run_prefix_same_index_different_turn_cuts() {
+        // Same index numbering in two turns is the shape a fresh per-turn
+        // producer emits; the turn_id dimension is what separates them.
+        let batch = vec![
+            ev(
+                1,
+                "t1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "one".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t2",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "two".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(super::closed_run_prefix(&batch), Some(1));
+    }
+
+    #[test]
+    fn test_closed_run_prefix_within_turn_ascending_run_stays_open() {
+        // A strictly increasing 0→1→2 stream within one turn is ONE open
+        // run: the cut stays None, so a flush holds the whole run (the
+        // projection would merge it into one block; landing it piecemeal
+        // would split the block).
+        let batch = vec![
+            ev(
+                1,
+                "t1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t1",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "b".to_owned(),
+                },
+            ),
+            ev(
+                3,
+                "t1",
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "c".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(super::closed_run_prefix(&batch), None);
+        assert_eq!(
+            super::consolidate_deltas(&batch).len(),
+            1,
+            "one whole block"
+        );
+    }
+
+    #[test]
+    fn test_closed_run_prefix_non_delta_closes_and_joins() {
+        let batch = vec![
+            ev(
+                1,
+                "t1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t1",
+                EventKind::UserPrompt {
+                    text: "q".to_owned(),
+                    images: Vec::new(),
+                },
+            ),
+        ];
+        assert_eq!(
+            super::closed_run_prefix(&batch),
+            Some(2),
+            "the non-delta joins the batch"
+        );
     }
 }
