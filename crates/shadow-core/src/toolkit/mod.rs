@@ -2620,9 +2620,14 @@ mod tests {
         // Unix absolute path keeps the leading slash.
         let url = super::file_url(std::path::Path::new("/tmp/a b.txt"));
         assert_eq!(url, "file:///tmp/a%20b.txt");
-        // Backslashes are normalized to forward slashes.
-        let win_style = super::file_url(std::path::Path::new("/tmp/dir\\file.txt"));
-        assert_eq!(win_style, "file:///tmp/dir/file.txt");
+        // On POSIX a backslash is an ordinary filename byte and must survive
+        // verbatim — rewriting it to `/` would render a URL pointing at a
+        // different, nonexistent path (on Windows the encoder normalizes the
+        // separator itself, so the portability claim holds there).
+        #[cfg(not(windows))]
+        let posix_style = super::file_url(std::path::Path::new("/tmp/dir\\file.txt"));
+        #[cfg(not(windows))]
+        assert_eq!(posix_style, "file:///tmp/dir\\file.txt");
         // URL-significant characters are encoded.
         let special = super::file_url(std::path::Path::new("/tmp/a#b%c?d"));
         assert_eq!(special, "file:///tmp/a%23b%25c%3Fd");

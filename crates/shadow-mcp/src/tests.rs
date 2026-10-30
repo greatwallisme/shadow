@@ -189,17 +189,18 @@ async fn test_sse_reconnect_failure_bounded() {
 fn test_parse_http_response_delimiting_precedence() {
     // chunked > Content-Length > read-to-close (contract 078 parser).
     let chunked_misleading_length = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-    let parsed =
-        shadow_protocol::http::parse_http_response(chunked_misleading_length).expect("parses");
+    let parsed = shadow_protocol::http::parse_http_response(chunked_misleading_length, "GET")
+        .expect("parses");
     assert_eq!(parsed.status, 200);
     assert_eq!(parsed.body, b"hello", "chunked wins over Content-Length");
 
     let length_delimited = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello world";
-    let parsed = shadow_protocol::http::parse_http_response(length_delimited).expect("parses");
+    let parsed =
+        shadow_protocol::http::parse_http_response(length_delimited, "GET").expect("parses");
     assert_eq!(parsed.body, b"hello", "Content-Length truncates");
 
     let read_to_close = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
-    let parsed = shadow_protocol::http::parse_http_response(read_to_close).expect("parses");
+    let parsed = shadow_protocol::http::parse_http_response(read_to_close, "GET").expect("parses");
     assert_eq!(parsed.body, b"hello", "no delimiter: read to close");
 }
 

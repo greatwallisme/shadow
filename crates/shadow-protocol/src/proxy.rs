@@ -945,7 +945,10 @@ impl NoProxy {
     #[must_use]
     pub fn matches(&self, host: &str) -> bool {
         let host = host.trim_matches(['[', ']']);
-        let lower = host.to_ascii_lowercase();
+        // Strip a trailing root dot before matching: `corp.example.` is the
+        // DNS-legitimate absolute form of `corp.example` and must hit the
+        // same rule, not silently fall through to the proxy.
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
         if is_loopback(&lower) {
             return true;
         }
@@ -1711,6 +1714,24 @@ mod tests {
             ProxyPlan::build(Some("   "), None, &|_| None)
                 .expect("builds")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_no_proxy_matches_absolute_fqdn_with_trailing_dot() {
+        // `corp.example.` (the DNS-legitimate absolute FQDN form, which
+        // getaddrinfo accepts) must hit the same rule as `corp.example` —
+        // the trailing root dot is normalized away before matching, not a
+        // reason to fall through to the proxy.
+        let no_proxy = NoProxy::parse(Some("corp.example"));
+        assert!(no_proxy.matches("corp.example"), "relative form bypasses");
+        assert!(
+            no_proxy.matches("git.corp.example."),
+            "absolute sub-domain FQDN bypasses"
+        );
+        assert!(
+            !no_proxy.matches("corp.example.com."),
+            "a different domain still proxies"
         );
     }
 

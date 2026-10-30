@@ -281,6 +281,14 @@ pub use uri::{file_path, file_url};
 /// chain (header identity), so an older reader refuses a v30 file as
 /// version-too-new — a classified rejection, never a mid-stream deserialize
 /// failure.
+/// v30 -> v31 (the provider-adaptation observation face) is NEW vocabulary:
+/// the `provider_adapted` EVENT kind joins the vocabulary — the record a
+/// provider adaptation decision emits (which param, which model, plus the
+/// endpoint tolerance). The HEADER is untouched and every v1..=30 file reads
+/// unchanged (older files simply never contain the kind). The step is
+/// registered in shadow-contract's ledger and migration chain (header
+/// identity), so an older reader refuses a v31 file as version-too-new — a
+/// classified rejection, never a mid-stream deserialize failure.
 /// v31 -> v32 (REQ-SHADOW-047, the runtime observability face) is NEW
 /// vocabulary: the `resource_alert` EVENT kind joins the vocabulary — the
 /// diagnostics detector's fire record (spin suspected / memory growth /
@@ -401,7 +409,7 @@ pub const SESSION_VERSION_TURN_USAGE_DIAGNOSTICS: u32 = 13;
 /// or vendor prefix the exact list can never enumerate. The predicate adds
 /// that suffix/terminal-segment coverage on top without touching the
 /// pinned wire vocabulary.
-pub const SENSITIVE_KEYS: [&str; 18] = [
+pub const SENSITIVE_KEYS: [&str; 20] = [
     "api_key",
     "api-key",
     "x-api-key",
@@ -413,6 +421,8 @@ pub const SENSITIVE_KEYS: [&str; 18] = [
     "token",
     "access_token",
     "auth_token",
+    "refresh_token",
+    "id_token",
     "secret",
     "client_secret",
     "secret_key",

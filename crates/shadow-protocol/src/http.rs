@@ -36,11 +36,18 @@ pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// request riding a forward proxy this module derives it from the plan, so a
 /// caller-supplied value would duplicate it; inside a CONNECT tunnel the same
 /// header would reach the ORIGIN and leak the proxy credential.
-pub const MANAGED_HEADERS: [&str; 4] = [
+///
+/// `transfer-encoding` is managed because this module always derives a
+/// `Content-Length` from the actual payload; a caller-injected
+/// `Transfer-Encoding: chunked` riding the same request would emit two
+/// mutually exclusive framing headers — the RFC 9112 §6.3 request-smuggling
+/// shape this single-source face exists to prevent.
+pub const MANAGED_HEADERS: [&str; 5] = [
     "host",
     "content-length",
     "connection",
     "proxy-authorization",
+    "transfer-encoding",
 ];
 
 /// True when `name` is one of the [`MANAGED_HEADERS`] (ASCII
@@ -99,11 +106,22 @@ pub fn request(
     let (mut stream, dialed) = crate::proxy::connect(proxy.as_ref(), &target, timeout, url)?;
 
     let payload = body.unwrap_or("");
+    // A userinfo-in-authority URL (`https://user:token@gateway/v1`) must
+    // never reach the wire: the credentials would land in the absolute-form
+    // request-target on a plaintext forward proxy (visible in the proxy's
+    // access log) and are not what the `Host` header should carry. This
+    // client never authenticates from URL userinfo — the proxy credential is
+    // derived from the plan on the CONNECT/absolute-form arms — so the
+    // userinfo is stripped before any connect or Host decision, and every
+    // error below names the URL with the userinfo redacted (the same
+    // REQ-SHADOW-046 rule `ProxyEndpoint::parse` enforces).
+    let url = sanitize_url_for_wire(url);
     // The request target: origin-form for a direct connection and for an
     // HTTPS tunnel; ABSOLUTE form when a plaintext HTTP request rides a
-    // forward proxy (RFC 9112 §3.2.2).
+    // forward proxy (RFC 9112 §3.2.2). `url` is already userinfo-stripped,
+    // so the absolute form carries no credentials either.
     let target_form = if dialed.absolute_form {
-        url
+        url.as_str()
     } else {
         path.as_str()
     };
@@ -164,8 +182,8 @@ pub fn request(
     stream.write_all(head.as_bytes()).map_err(write_err)?;
     stream.write_all(payload.as_bytes()).map_err(write_err)?;
     stream.flush().map_err(write_err)?;
-    let raw = read_bounded(&mut *stream, url, timeout)?;
-    parse_http_response(&raw)
+    let raw = read_bounded(&mut *stream, &url, timeout, method)?;
+    parse_http_response(&raw, method)
 }
 
 /// The connection-agnostic duplex both the plaintext and the TLS path hand
@@ -193,6 +211,7 @@ fn read_bounded(
     stream: &mut (impl ReadWrite + ?Sized),
     url: &str,
     timeout: std::time::Duration,
+    method: &str,
 ) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut buf = [0_u8; 4096];
@@ -234,8 +253,19 @@ fn read_bounded(
             return Err(format!("{url}: response exceeded {MAX_BODY_BYTES} bytes"));
         }
     }
-    validate_response_framing(&raw, url)?;
+    validate_response_framing(&raw, url, method)?;
     Ok(raw)
+}
+
+/// True when a response to `method` carries no body by definition, so the
+/// declared framing must not be body-validated: RFC 9110 §6.4 defines HEAD,
+/// 1xx, 204 and 304 responses as never carrying a message body even though a
+/// HEAD answer MAY carry the `Content-Length` its GET twin would have had.
+fn response_has_no_body(method: &str, status: u16) -> bool {
+    method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304
 }
 
 /// Rejects a raw response whose declared framing is not satisfied by the
@@ -243,8 +273,10 @@ fn read_bounded(
 /// forms: a clean EOF close is the legitimate "no Content-Length, no
 /// chunked" read-to-close family only when nothing was DECLARED — a
 /// declared Content-Length or chunked framing cut short by a clean close is
-/// still a truncation.
-fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
+/// still a truncation. Responses that never carry a body (HEAD, 1xx, 204,
+/// 304) skip the body check: their declared Content-Length describes the
+/// GET-equivalent body that was legitimately never sent.
+fn validate_response_framing(raw: &[u8], url: &str, method: &str) -> Result<(), String> {
     let Some(head_end) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(format!(
             "{url}: connection closed mid-response (no complete head)"
@@ -252,6 +284,14 @@ fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
     };
     let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
     let body_read = raw.len() - head_end - 4;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    if response_has_no_body(method, status.unwrap_or_default()) {
+        return Ok(());
+    }
     if head
         .lines()
         .skip(1)
@@ -339,13 +379,19 @@ pub fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
 /// Delimiting precedence: `Transfer-Encoding: chunked` reassembles chunks;
 /// otherwise `Content-Length` truncates; otherwise the bytes after the head
 /// are the body. Pure function — no IO — so every consumer parses
-/// identically and the behaviour is directly testable.
+/// identically and the behaviour is directly testable. A chunked body that
+/// never reaches its zero-size terminating chunk is an error, never a
+/// silently-short body: this function's contract is the COMPLETE buffer.
+///
+/// `method` selects the no-body family (RFC 9110 §6.4): a HEAD response, or
+/// a 1xx/204/304 status, never carries a body, so its declared
+/// `Content-Length` is not a truncation.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when the head is incomplete, the status
 /// line is malformed, or a chunked body is truncated.
-pub fn parse_http_response(raw: &[u8]) -> Result<MinimalHttpResponse, String> {
+pub fn parse_http_response(raw: &[u8], method: &str) -> Result<MinimalHttpResponse, String> {
     let Some(head_end) = find_subslice(raw, b"\r\n\r\n") else {
         return Err("response had no complete HTTP head".to_owned());
     };
@@ -357,7 +403,9 @@ pub fn parse_http_response(raw: &[u8]) -> Result<MinimalHttpResponse, String> {
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| format!("malformed status line: {status_line}"))?;
-    let body = if head
+    let body = if response_has_no_body(method, status) {
+        Vec::new()
+    } else if head
         .lines()
         .skip(1)
         .any(|line| header_value_contains(line, "transfer-encoding", "chunked"))
@@ -425,7 +473,10 @@ fn header_value_contains(line: &str, name: &str, token: &str) -> bool {
 /// All cursor arithmetic is checked and oversized size-lines are rejected up
 /// front: a malicious `ffffffffffffff9c` size must land in the
 /// `malformed chunk size` / `chunked body ended mid-chunk` error family, never
-/// a wrapping slice panic (contract 082).
+/// a wrapping slice panic (contract 082). A body that runs out before the
+/// zero-size terminating chunk is an error: this function's contract is the
+/// complete buffer, so a cut body never comes back `Ok` with a silently
+/// short payload.
 fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
     // Longest legitimate size line is `0` + padding: 16 hex digits address a
     // 64-bit space, anything longer cannot be a chunk size.
@@ -434,11 +485,6 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut cursor = 0_usize;
     loop {
         let Some(line_end) = find_subslice(&bytes[cursor..], b"\r\n") else {
-            if cursor >= bytes.len() {
-                // Consumed exactly to the end without a terminating zero
-                // chunk: tolerate a truncated final boundary as-is.
-                break;
-            }
             return Err("chunked body ended mid-size-line".to_owned());
         };
         let size_line = String::from_utf8_lossy(&bytes[cursor..cursor + line_end]).into_owned();
@@ -477,6 +523,13 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// host_header)`. `host_header` is the original authority verbatim — explicit
 /// port and IPv6 brackets kept, no `:80` synthesized for portless authorities
 /// (RFC 9110 §7.2) — while `host`/`port` remain the connect parts.
+///
+/// URL userinfo (`http://user:pass@host/...`) is stripped before parsing:
+/// this client never authenticates from URL userinfo, and echoing it into the
+/// `Host` header or an absolute-form request target would leak the credential
+/// onto the wire and into proxy access logs. Every error names the URL with
+/// its userinfo redacted (the REQ-SHADOW-046 rule [`ProxyEndpoint::parse`]
+/// already enforces for proxy URLs).
 ///
 /// Single source for URL/authority parsing (contract 087): consumers
 /// (e.g. shadow-mcp's SSE GET path) must consume this instead of
@@ -519,6 +572,13 @@ fn parse_url_with_scheme_default(
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
     };
+    // Strip userinfo before any connect/Host decision: an authority of
+    // `user:pass@host` must never reach DNS or the `Host` header. The
+    // rsplit takes the LAST `@`, so a password containing `@` still yields
+    // the real host.
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
     if let Some(bracketed) = authority.strip_prefix('[') {
         if let Some((host, port)) = bracketed.split_once("]:") {
@@ -537,13 +597,50 @@ fn parse_url_with_scheme_default(
                 authority.to_owned(),
             ));
         }
-        return Err(format!("{url}: malformed host `{authority}`"));
+        return Err(format!(
+            "{}: malformed host `{authority}`",
+            redact_url_userinfo(url)
+        ));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host.to_owned(), parse_port(port, url)?),
         None => (authority.to_owned(), default_port(https)),
     };
     Ok((host, port, path, authority.to_owned()))
+}
+
+/// Returns `url` with any userinfo replaced by [`crate::REDACTED`] for use in
+/// diagnostics — the same cut [`ProxyEndpoint::parse`]'s `redact_raw_url`
+/// applies. Every `parse_url` error path routes its message through this so a
+/// malformed port or scheme never echoes an inline password.
+fn redact_url_userinfo(url: &str) -> String {
+    let (prefix, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => format!("{prefix}{}@{host}{tail}", crate::REDACTED),
+        None => url.to_owned(),
+    }
+}
+
+/// Strips userinfo from a URL, returning an OWNED userinfo-free copy — the
+/// shape [`request`] needs, because the absolute-form request-target and the
+/// `Host` header both derive from this string and neither may carry
+/// credentials.
+fn sanitize_url_for_wire(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let (scheme, rest) = url.split_at(scheme_end + 3);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => format!("{scheme}{host}{tail}"),
+        None => url.to_owned(),
+    }
 }
 
 /// The scheme-default port: 443 for https, 80 for plaintext.
@@ -573,10 +670,15 @@ fn parse_url_scheme(url: &str) -> Result<bool, String> {
 const HTTPS_DEFAULT_PORT: u16 = 443;
 
 /// Parses a port, surfacing a clear error instead of silently keeping the
-/// malformed authority as the hostname.
+/// malformed authority as the hostname. The error names the URL with its
+/// userinfo redacted — an inline password must not leak into diagnostics.
 fn parse_port(port: &str, url: &str) -> Result<u16, String> {
-    port.parse::<u16>()
-        .map_err(|error| format!("{url}: invalid port `{port}` ({error})"))
+    port.parse::<u16>().map_err(|error| {
+        format!(
+            "{}: invalid port `{port}` ({error})",
+            redact_url_userinfo(url)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -603,7 +705,7 @@ mod tests {
         // on a mid-UTF8 boundary.
         let not_found =
             b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n<html>\r\n0\r\n\r\n";
-        let parsed = parse_http_response(not_found).expect("parses");
+        let parsed = parse_http_response(not_found, "GET").expect("parses");
         assert_eq!(parsed.status, 404);
         assert_eq!(parsed.body, b"<html>");
 
@@ -616,7 +718,7 @@ mod tests {
             b.len(),
             b
         );
-        let parsed = parse_http_response(ok.as_bytes()).expect("parses");
+        let parsed = parse_http_response(ok.as_bytes(), "GET").expect("parses");
         assert_eq!(parsed.status, 200);
         assert_eq!(parsed.body, payload.as_bytes());
     }
@@ -626,15 +728,15 @@ mod tests {
         // chunked wins over a misleading Content-Length; without both, the
         // body is read to close.
         let both = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-        let parsed = parse_http_response(both).expect("parses");
+        let parsed = parse_http_response(both, "GET").expect("parses");
         assert_eq!(parsed.body, b"hello", "chunked takes precedence");
 
         let lengthed = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello world";
-        let parsed = parse_http_response(lengthed).expect("parses");
+        let parsed = parse_http_response(lengthed, "GET").expect("parses");
         assert_eq!(parsed.body, b"hello", "Content-Length truncates");
 
         let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
-        let parsed = parse_http_response(closed).expect("parses");
+        let parsed = parse_http_response(closed, "GET").expect("parses");
         assert_eq!(parsed.body, b"hello", "read to close fallback");
     }
 
@@ -924,7 +1026,7 @@ mod tests {
         // must answer with an error, never a panic (contract 082).
         let malicious =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffff9c\r\ndata";
-        let error = parse_http_response(malicious).expect_err("oversize rejected");
+        let error = parse_http_response(malicious, "GET").expect_err("oversize rejected");
         assert!(
             error.contains("malformed chunk size") || error.contains("mid-chunk"),
             "lands in the chunked error family: {error}"
@@ -950,7 +1052,7 @@ mod tests {
             let raw = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size_line}\r\n{BODY}\r\n0\r\n\r\n"
             );
-            let parsed = parse_http_response(raw.as_bytes());
+            let parsed = parse_http_response(raw.as_bytes(), "GET");
             match expected {
                 Ok(want) => {
                     let parsed = parsed.unwrap_or_else(|e| {
@@ -986,7 +1088,7 @@ mod tests {
             "TRANSFER-ENCODING: Chunked",
         ] {
             let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
-            let parsed = parse_http_response(raw.as_bytes())
+            let parsed = parse_http_response(raw.as_bytes(), "GET")
                 .unwrap_or_else(|e| panic!("head `{head}` must parse: {e}"));
             assert_eq!(parsed.body, b"hello", "head `{head}` reassembles chunked");
         }
@@ -1146,6 +1248,142 @@ mod tests {
         }
         let _ = server.join();
     }
+
+    #[test]
+    fn test_transfer_encoding_is_managed() {
+        // A caller-injected `Transfer-Encoding` would ride the same request
+        // as the derived `Content-Length` — the RFC 9112 §6.3
+        // request-smuggling shape. The single source owns framing, so the
+        // header is refused from callers like every other managed key.
+        assert!(super::is_managed_header("Transfer-Encoding"));
+        assert!(super::is_managed_header("transfer-encoding"));
+    }
+
+    #[test]
+    fn test_head_response_declared_length_is_not_truncation() {
+        // RFC 9110 §6.4: a HEAD response never carries a body but MAY carry
+        // the Content-Length its GET twin would have had. Framing
+        // validation must not read that declaration as a truncated body —
+        // every compliant HEAD answer previously failed as "connection
+        // closed after 0 of N declared body bytes".
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n");
+        });
+        let response = request(
+            "HEAD",
+            &format!("http://{addr}/x"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect("a compliant HEAD answer parses");
+        assert_eq!(response.status, 200);
+        assert!(response.body.is_empty(), "HEAD never carries a body");
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_no_body_statuses_skip_framing_validation() {
+        // 204 and 304 also never carry a body; the parser must return an
+        // empty body for them regardless of a declared Content-Length.
+        for (status_line, method) in [
+            ("HTTP/1.1 204 No Content", "GET"),
+            ("HTTP/1.1 304 Not Modified", "GET"),
+        ] {
+            let raw = format!("{status_line}\r\nContent-Length: 42\r\n\r\n");
+            let parsed = parse_http_response(raw.as_bytes(), method)
+                .unwrap_or_else(|e| panic!("`{status_line}` must parse: {e}"));
+            assert!(parsed.body.is_empty(), "{status_line} has no body");
+        }
+        // A GET 200 with a declared length still truncates when the body is
+        // short — the no-body exemption is per-status, not universal.
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi";
+        let parsed = parse_http_response(short, "GET").expect("parses");
+        assert_eq!(parsed.body, b"hi", "GET keeps its delimiting semantics");
+    }
+
+    #[test]
+    fn test_chunked_truncation_is_an_error_not_a_short_body() {
+        // The complete-buffer contract: a chunked body that never reaches
+        // its zero-size terminating chunk must error, never come back `Ok`
+        // with a silently-short payload (the old tolerance handed a cut
+        // body to any pure-buffer consumer as if it were complete).
+        let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+        let error = parse_http_response(cut, "GET")
+            .expect_err("a chunked body without its terminator errors");
+        assert!(
+            error.contains("mid-size-line"),
+            "names the missing terminator: {error}"
+        );
+    }
+
+    #[test]
+    fn test_parse_url_strips_userinfo_and_redacts_errors() {
+        // Userinfo never reaches the connect host, the Host header, or the
+        // error text: the authority is split at the last `@`, and a
+        // malformed port reports the URL with the credential redacted.
+        let (host, port, _, host_header) =
+            super::parse_url("http://alice:s3cret@example.com:8080/p")
+                .expect("userinfo URL parses");
+        assert_eq!(host, "example.com", "connect host carries no userinfo");
+        assert_eq!(port, 8080);
+        assert_eq!(
+            host_header, "example.com:8080",
+            "Host header carries no userinfo"
+        );
+
+        let error = super::parse_url("http://alice:s3cret@proxy.corp:notaport/api")
+            .expect_err("bad port fails");
+        assert!(
+            !error.contains("s3cret"),
+            "the password never echoes: {error}"
+        );
+        assert!(
+            error.contains(crate::REDACTED),
+            "the error names the redacted marker: {error}"
+        );
+    }
+
+    #[test]
+    fn test_request_never_sends_userinfo_on_the_wire() {
+        // The absolute-form request-target (plaintext forward proxy) and the
+        // Host header both derive from the userinfo-stripped URL; a recorded
+        // request proves the credential reaches neither.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = vec![0_u8; 4096];
+            let read = stream.read(&mut seen).expect("reads request");
+            let request = String::from_utf8_lossy(&seen[..read]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            request
+        });
+        let url = format!("http://alice:s3cret@{addr}/path?q=1");
+        let response = request("GET", &url, &[], None, std::time::Duration::from_secs(10))
+            .expect("round trip");
+        assert_eq!(response.status, 200);
+        let recorded = server.join().expect("server finishes");
+        assert!(
+            !recorded.contains("s3cret"),
+            "the password reaches neither the request line nor Host: {recorded}"
+        );
+        assert!(
+            recorded.starts_with("GET /path?q=1 HTTP/1.1"),
+            "origin-form target with no userinfo: {recorded}"
+        );
+        let host_line = recorded
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+            .expect("Host header present");
+        assert_eq!(host_line, format!("Host: {addr}"));
+    }
+
     #[test]
     fn test_read_deadline_surfaces_as_timed_out_not_read_failed() {
         // The socket read deadline (`set_read_timeout`) fires as WouldBlock
@@ -1219,8 +1457,13 @@ mod tests {
         impl crate::proxy::ProxyStream for Flaky {}
         let mut fake = Flaky { state: 0 };
         let stream: &mut dyn crate::proxy::ProxyStream = &mut fake;
-        let raw = super::read_bounded(stream, "http://x/", std::time::Duration::from_secs(1))
-            .expect("the interrupted read retries");
+        let raw = super::read_bounded(
+            stream,
+            "http://x/",
+            std::time::Duration::from_secs(1),
+            "GET",
+        )
+        .expect("the interrupted read retries");
         assert!(raw.ends_with(b"hi"), "the response lands: {raw:?}");
     }
 }

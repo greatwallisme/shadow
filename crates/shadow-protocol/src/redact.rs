@@ -237,7 +237,9 @@ fn sensitive_key_first_bytes() -> u128 {
 }
 
 /// Sanitizes inline `key=value` / `key: value` / `"key": "value"` /
-/// `Authorization: Bearer <token>` secrets in free text.
+/// `Authorization: Bearer <token>` secrets in free text, plus URL userinfo
+/// (`scheme://user:secret@host`) which carries a credential without any
+/// key=value shape at all.
 ///
 /// A key is matched only at a word boundary (the character before it is not
 /// alphanumeric or `_`), so `monkey=banana` / `turnkey=value` / `hockey=stick`
@@ -250,6 +252,17 @@ pub fn sanitize_text(text: &str) -> String {
     let first_bytes = sensitive_key_first_bytes();
     let mut i = 0usize;
     while i < text.len() {
+        // URL userinfo: `scheme://<user>:<secret>@` — a credential shape
+        // with no key=value form, so the key table can never catch it. The
+        // `://` marker joins the redaction (at position 0 it is what
+        // identifies the shape; a scheme-less `user:pass@host` prefix is
+        // covered by the key scan instead). The user half alone
+        // (`://user@`) is not a credential and stays verbatim.
+        if let Some(end) = userinfo_secret_end(text, i) {
+            out.push_str(crate::REDACTED);
+            i = end;
+            continue;
+        }
         // First-byte pre-filter: a byte that cannot start any sensitive key
         // skips the key-table scan. Pure short-circuit — the scan itself
         // and its matching semantics are unchanged.
@@ -300,6 +313,58 @@ pub fn sanitize_text(text: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// When the position `i` in the sanitize walk sits ON or one byte AFTER the
+/// start of a `://` scheme marker that introduces a URL userinfo credential
+/// (`scheme://<user>:<secret>@`), returns the byte index just past the `@`
+/// so the caller can emit one [`crate::REDACTED`] in place of the marker plus
+/// credential. `None` otherwise.
+///
+/// The walk advances one char at a time, so the marker's `/` byte is seen at
+/// `i` when the scheme starts AT `i - 2`, and the marker's first `:` is seen
+/// at `i` when the scheme starts AT `i` — only these two offsets can begin a
+/// marker spanning `i`, which keeps the probe O(1) per position instead of
+/// rescanning the tail. Only the credential run (which always contains the
+/// `:`, distinguishing it from a bare `://user@` login hint) is replaced; the
+/// trailing `@` survives verbatim. Non-ASCII or control bytes, or another
+/// `/`, inside the userinfo end the match so a crafted string cannot smuggle
+/// a partial redaction.
+fn userinfo_secret_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // scheme_start is where the scheme letters begin; the marker `://` then
+    // occupies scheme_start..scheme_start+3.
+    let scheme_start = if bytes.get(i) == Some(&b'/')
+        && bytes.get(i + 1) == Some(&b'/')
+        && i >= 2
+        && bytes[i - 1] == b':'
+    {
+        // `://` spans i-1..i+2; scheme letters end just before the `:`.
+        i - 2
+    } else if bytes.get(i) == Some(&b':')
+        && bytes.get(i + 1) == Some(&b'/')
+        && bytes.get(i + 2) == Some(&b'/')
+    {
+        i
+    } else {
+        return None;
+    };
+    if scheme_start == 0 || !bytes[..scheme_start].iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let userinfo_start = scheme_start + 3;
+    let at = bytes[userinfo_start..].iter().position(|b| *b == b'@')? + userinfo_start;
+    let userinfo = &bytes[userinfo_start..at];
+    if userinfo.is_empty() || !userinfo.contains(&b':') {
+        return None;
+    }
+    if !userinfo
+        .iter()
+        .all(|b| b.is_ascii_graphic() && *b != b'@' && *b != b'/')
+    {
+        return None;
+    }
+    Some(at + 1)
 }
 
 /// True when `text` starts with a sensitive key (case-insensitive), returned
@@ -440,6 +505,51 @@ mod tests {
     fn sensitive_leaf(path: &str, _value: &Value) -> bool {
         let leaf = path.rsplit('.').next().unwrap_or(path);
         crate::is_sensitive_key(&leaf.to_ascii_lowercase())
+    }
+
+    #[test]
+    fn test_sanitize_text_redacts_url_userinfo() {
+        // URL userinfo carries a credential with no key=value shape — the
+        // key table can never see it, so the scrub owns a dedicated branch.
+        // The `://` scheme marker joins the redaction: at position 0 the
+        // marker is what identifies the shape, and a leading scheme-less
+        // `alice:s3cret@host` form is covered by the key scan instead.
+        let scrubbed =
+            super::sanitize_text("https://alice:s3cret@api.corp/v1?q=1: unexpected status 401");
+        assert!(
+            !scrubbed.contains("s3cret"),
+            "the password is redacted: {scrubbed}"
+        );
+        assert!(
+            scrubbed.ends_with("api.corp/v1?q=1: unexpected status 401"),
+            "everything after the `@` survives verbatim: {scrubbed}"
+        );
+        // A bare user (`://user@`) is a login hint, not a credential: it
+        // must not be redacted.
+        let bare = super::sanitize_text("https://deploy@api.corp/v1");
+        assert_eq!(bare, "https://deploy@api.corp/v1");
+    }
+
+    #[test]
+    fn test_sanitize_text_covers_refresh_and_id_token_names() {
+        // Compound OAuth token names were exact-list misses: the leaf match
+        // is whole-word, so `refresh_token` never hit `token`.
+        let scrubbed =
+            super::sanitize_text("{\"refresh_token\": \"r3fresh\", \"id_token\": \"1d\"}");
+        assert!(
+            !scrubbed.contains("r3fresh") && !scrubbed.contains("1d"),
+            "both compound names redact: {scrubbed}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_text_userinfo_non_ascii_does_not_smuggle() {
+        // A non-ASCII byte inside the userinfo ends the match (the predicate
+        // refuses to half-redact): the userinfo is left verbatim rather than
+        // a PARTIAL redaction surviving — a cut credential is a lie, a whole
+        // one is just unmatched text the key scan may still cover.
+        let scrubbed = super::sanitize_text("https://alice:s3cr\u{e9}t@api.corp/v1");
+        assert_eq!(scrubbed, "https://alice:s3cr\u{e9}t@api.corp/v1");
     }
 
     #[test]

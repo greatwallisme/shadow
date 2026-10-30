@@ -9,11 +9,16 @@ use std::path::Path;
 
 /// Renders an absolute `file://` URL for a path on any platform.
 ///
-/// Windows drive letters become `/C:/...` and separators are normalized to
-/// `/`, so the URL is valid on linux, macOS and windows alike. Spaces and
-/// the URL-significant characters (`#`, `%`, `?`) are percent-encoded — a
-/// `#` in a workspace path would otherwise truncate the URI into a fragment
-/// and hand the server a wrong root.
+/// Windows drive letters become `/C:/...` and Windows separators are
+/// normalized to `/`, so the URL is valid on linux, macOS and windows alike.
+/// The separator normalization is WINDOWS-ONLY: on POSIX a `\` is an
+/// ordinary filename character (a file literally named `a\b.txt` is legal),
+/// so rewriting it would render a URL pointing at a different, nonexistent
+/// path. Spaces and the URL-significant characters (`#`, `%`, `?`) are
+/// percent-encoded — a `#` in a workspace path would otherwise truncate the
+/// URI into a fragment and hand the server a wrong root. Control characters
+/// and the always-unsafe `|`/`"` are encoded too, so the emitted URI is
+/// parseable by third parties (LSP servers) that reject raw CTLs.
 #[must_use]
 pub fn file_url(path: &Path) -> String {
     let abs = if path.is_absolute() {
@@ -23,7 +28,13 @@ pub fn file_url(path: &Path) -> String {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(path)
     };
+    // Windows-only separator normalization: on POSIX `\` is a legal filename
+    // byte and must survive verbatim (the round trip re-reads it as the same
+    // path).
+    #[cfg(windows)]
     let mut raw = abs.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let mut raw = abs.to_string_lossy().into_owned();
     if !raw.starts_with('/') {
         raw.insert(0, '/');
     }
@@ -34,6 +45,11 @@ pub fn file_url(path: &Path) -> String {
             '#' => encoded.push_str("%23"),
             '%' => encoded.push_str("%25"),
             '?' => encoded.push_str("%3F"),
+            '|' => encoded.push_str("%7C"),
+            '"' => encoded.push_str("%22"),
+            c if c.is_control() => {
+                let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{:02X}", c as u32));
+            }
             c => encoded.push(c),
         }
     }
@@ -89,6 +105,28 @@ pub fn file_path(url: &str) -> Cow<'_, str> {
 mod tests {
     use super::{file_path, file_url};
     use std::path::Path;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_uri_file_url_keeps_posix_backslash_filename_verbatim() {
+        // On POSIX a `\` is an ordinary filename byte: rewriting it to `/`
+        // would render a URL pointing at a different, nonexistent path, and
+        // the round trip would no longer name the original file.
+        let path = Path::new("/tmp/a\\b.txt");
+        assert_eq!(file_url(path), "file:///tmp/a\\b.txt");
+        assert_eq!(file_path(&file_url(path)), "/tmp/a\\b.txt");
+    }
+
+    #[test]
+    fn test_uri_file_url_encodes_ctl_and_always_unsafe() {
+        // Control characters and the always-unsafe `|`/`"` must be
+        // percent-encoded so third-party URI parsers (LSP servers) do not
+        // reject or truncate the emitted URL; the decode half restores them.
+        let path = Path::new("/home/u/a|b\"c\td");
+        let url = file_url(path);
+        assert_eq!(url, "file:///home/u/a%7Cb%22c%09d");
+        assert_eq!(file_path(&url), "/home/u/a|b\"c\td");
+    }
 
     #[test]
     fn test_uri_file_url_encodes_url_significant_characters() {

@@ -141,14 +141,15 @@ pub const DEBUG_CATEGORY_CACHE_USAGE: &str = "cache_usage";
 /// round), never a silent one.
 pub const DEBUG_CATEGORY_PROVIDER_WARMUP: &str = "provider_warmup";
 
-/// Every DebugTrace category, declaration order (contract 191): the
-/// declaration-order face the crate's own guard test enumerates HERE, never a
-/// local literal list. No runtime consumer matches on this array today (the
-/// debug face filters by category value); a new category joins it in lockstep
 /// The resource-alert surface (2026-10-21): one trace per diagnostics alert
 /// fire, the `--debug` face of an alert that no longer persists into the
 /// session JSONL.
 pub const DEBUG_CATEGORY_RESOURCE_ALERT: &str = "resource_alert";
+
+/// Every DebugTrace category, declaration order (contract 191): the
+/// declaration-order face the crate's own guard test enumerates HERE, never a
+/// local literal list. No runtime consumer matches on this array today (the
+/// debug face filters by category value); a new category joins it in lockstep
 /// with the `DEBUG_CATEGORY_*` constant.
 pub const DEBUG_CATEGORIES: [&str; 7] = [
     DEBUG_CATEGORY_PROVIDER_REQUEST,
