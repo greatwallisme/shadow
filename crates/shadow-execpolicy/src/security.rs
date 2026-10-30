@@ -121,6 +121,13 @@ pub enum SecurityKey {
     /// set it — in practice the trusted FILE layers plus the env layer (the
     /// `proxy` section is in the env scope).
     Proxy,
+    /// The daemon client configuration family `daemon.*` (contract 235):
+    /// the relay address and local shadow-server port the client connects
+    /// out to. A project-layer `shadow.toml` must not be able to redirect
+    /// the daemon client's tunnel to an attacker-controlled relay — the
+    /// same exfiltration threat as a stolen credential — so only trusted
+    /// layers may set these keys.
+    DaemonConfig,
     /// The lua sandbox filesystem-root extension list `lua.fs_roots`
     /// (REQ-SHADOW-037-FSROOTS): the extra directories a lua script's
     /// `shadow.fs` / `shadow.glob` may touch beyond the script directory and
@@ -219,6 +226,9 @@ impl SecurityKeyPolicy {
         // egress at its own proxy.
         if k == "proxy" || k.starts_with("proxy.") {
             return Some(SecurityKey::Proxy);
+        }
+        if k == "daemon" || k.starts_with("daemon.") {
+            return Some(SecurityKey::DaemonConfig);
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);

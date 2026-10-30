@@ -428,3 +428,10 @@ default = "medium"
 # key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写且 agent=false 时用 SSH agent 认证；无默认键扫描）
 # agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
 # keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）
+
+# ---- 守护进程模式（内网 shadow 经公网中继给外网浏览器，合约 235）----
+# [daemon] 全族是安全键：只能由 managed/global/local 层设置，项目层写了
+# 会被剥除并记违规——不受信项目不能把 daemon client 的中继指向攻击者。
+# [daemon]
+# relay_addr = "1.2.3.4:7000"      # 中继服务器地址（client 角色连出目标）
+# local_port = 8081                 # 本地 shadow-server 端口（默认 8081）
