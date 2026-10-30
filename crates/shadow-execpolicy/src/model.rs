@@ -138,11 +138,17 @@ const SAFE_PATTERNS: [&str; 5] = [
     // stash clear`, `git tag -d v1` and `git remote remove origin` carry
     // destructive subcommands and must not be auto-allowed (contract 035).
     r"^\s*git\s+(branch|remote|stash|tag)\s*$",
-    // Read-only shell verbs are safe with any trailing arguments. `env` is
+    // Read-only shell verbs are safe with any trailing arguments — zero
+    // arguments included: a BARE `ls` / `pwd` / `whoami` ends at the verb
+    // with no trailing whitespace, and `(\s|$)` covers that end-of-input
+    // form (the same `\s*$` style the git arm above uses for its bare
+    // verbs). Without the `$` branch, the most common probe commands fall
+    // to `Unknown` → `Ask` on every turn, and `--no-approve` sessions deny
+    // them outright. `env` is
     // deliberately absent: it is an arbitrary-command executor (`env rm -rf /`,
     // `env bash -c 'rm -rf /'`) and must not be auto-allowed (contract 052).
-    r"^\s*(ls|pwd|echo|cat|head|tail|grep|whoami|date|printenv|true|false)\s",
-    r"^\s*(printf|read)\s",
+    r"^\s*(ls|pwd|echo|cat|head|tail|grep|whoami|date|printenv|true|false)(\s|$)",
+    r"^\s*(printf|read)(\s|$)",
     // `find` is safe only with read-only flags (`-name` / `-type` / `-maxdepth`
     // / `-print` …); destructive actions are demoted by the safe-side guard
     // (contract 042).
@@ -230,7 +236,7 @@ impl PermissionModel {
         // must not auto-allow a write to a user-auth or dotfile target
         // (contract 074).
         if (self.rules.matches_allow(command) || self.allowlist_matches(command))
-            && !is_chained_destructive(command, &segments)
+            && !is_chained_destructive(self, &segments)
             && !redirects_to_sensitive_target(command)
         {
             return PermissionVerdict {
@@ -308,7 +314,13 @@ impl PermissionModel {
     /// surface beyond `--no-approve`.
     #[must_use]
     fn classify_segments(&self, command: &str, segments: &[&str]) -> Classification {
-        if self.dangerous.iter().any(|re| re.is_match(command))
+        // The compiled dangerous patterns anchor at `^` (a segment start in
+        // this splitter's semantics), so a destructive LATER segment
+        // (`echo hi | sh`, `ls; rm -rf /`) is matched by scanning every
+        // segment — the whole-command match alone would miss it.
+        if segments
+            .iter()
+            .any(|segment| self.dangerous.iter().any(|re| re.is_match(segment)))
             || redirects_to_sensitive_target(command)
         {
             Classification::Dangerous
@@ -411,13 +423,25 @@ fn contains_control_operator(command: &str) -> bool {
 }
 
 /// True when the whole command chains destructive work after an allowed
-/// prefix — a control operator, a `find` write action or a `git` write
-/// parameter. A matched allow rule / allowlist entry cannot auto-allow such a
-/// command (contract 052). The segment set is precomputed by the caller so no
-/// judgement path re-splits the command (contract 069).
+/// prefix — a segment that is itself destructive (`rm`, `dd`, …), a `find`
+/// write action, or a `git` write parameter. A matched allow rule /
+/// allowlist entry cannot auto-allow such a command (contract 052). The
+/// segment set is precomputed by the caller so no judgement path re-splits
+/// the command (contract 069).
+///
+/// The segment scan answers "does ANY segment look destructive" rather than
+/// the old "is this more than one segment": a purely read-only chain
+/// (`git status && ls`) has no destructive segment, so an allow rule for
+/// one of its verbs keeps working across the chain — the operator alone is
+/// not destructive, only the work it chains is.
 #[must_use]
-fn is_chained_destructive(command: &str, segments: &[&str]) -> bool {
-    segments.len() > 1 || find_destructive(command) || git_write_flag(command)
+fn is_chained_destructive(model: &PermissionModel, segments: &[&str]) -> bool {
+    segments.iter().any(|segment| {
+        model.dangerous.iter().any(|re| re.is_match(segment))
+            || find_destructive(segment)
+            || git_write_flag(segment)
+            || redirects_to_sensitive_target(segment)
+    })
 }
 
 /// True when `bytes[i]` begins a `$((` arithmetic expansion — never a command
@@ -657,7 +681,7 @@ fn redirect_targets(command: &str) -> Vec<&str> {
 /// `$HOME` prefixes normalize to the literal home segment; matching is
 /// case-insensitive (Windows same-source) and `..` segments cannot escape
 /// (normalization strips them before matching).
-const SENSITIVE_REDIRECT_FAMILIES: [&str; 31] = [
+pub(crate) const SENSITIVE_REDIRECT_FAMILIES: [&str; 44] = [
     // System absolute paths (the old six-prefix regex, absorbed here).
     "/dev/",
     "/etc/",
@@ -688,8 +712,29 @@ const SENSITIVE_REDIRECT_FAMILIES: [&str; 31] = [
     ".cargo/",
     ".netrc",
     ".aws/",
-    ".docker/config.json",
-    ".kube/config",
+    // Registry/cluster credential directories: a bare filename entry
+    // (`config`) can never match (the final segment is one component), so
+    // these are directory families — every file under them carries the
+    // credential.
+    ".docker/",
+    ".kube/",
+    ".config/gh/",
+    ".config/gcloud/",
+    ".config/npm/",
+    // Desktop/session autostart + user systemd persistence family: a write
+    // here executes on the next login/session start, the same threat the
+    // cron family below covers.
+    ".config/autostart/",
+    ".config/autostart-scripts/",
+    ".config/systemd/user/",
+    ".local/share/systemd/user/",
+    ".local/share/applications/",
+    ".config/plasma-workspace/",
+    ".config/lxsession/",
+    ".xinitrc",
+    ".xsessionrc",
+    // macOS per-user launch agents (the LaunchAgent persistence path).
+    "Library/LaunchAgents/",
     // Scheduled-persistence family (cron spool + /etc/cron.*).
     "/var/spool/cron/",
     "/etc/cron.",
@@ -761,6 +806,11 @@ fn is_sensitive_redirect_target(target: &str) -> bool {
     }
     let final_segment = segments[segments.len() - 1];
     SENSITIVE_REDIRECT_FAMILIES.iter().copied().any(|family| {
+        // The path side lowercases for Windows same-source; the family side
+        // must lowercase too or a mixed-case entry (`Library/LaunchAgents/`)
+        // never matches its lowercase segments.
+        let family = family.to_ascii_lowercase();
+        let family = family.as_str();
         if family.starts_with('/') {
             // Absolute system tree: components anchor at the path root —
             // the relative spelling (`etc/passwd`) anchors identically,
@@ -1441,6 +1491,14 @@ mod tests {
         // missed it too (the family carries a trailing slash the bare
         // directory name lacks).
         assert!(super::is_sensitive_redirect_target("docs/.ssh"));
+        // A multi-component directory family whose LAST component is a
+        // prefix of the path's final segment (`launchagents-extra`) must
+        // not substring-match through the extension branch — an earlier
+        // implementation widened the final-component prefix test and this
+        // spelling sailed through.
+        assert!(!super::is_sensitive_redirect_target(
+            "~/Library/LaunchAgents-extra/x.plist"
+        ));
         // The benign sink stays benign.
         assert!(!super::is_sensitive_redirect_target("/dev/null"));
     }
@@ -2574,6 +2632,244 @@ mod tests {
                 model.evaluate(command).decision,
                 Decision::Allow,
                 "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bare_readonly_verbs_allowed_and_no_approve_not_denied() {
+        // A BARE read-only verb (`ls`, `pwd`, …) ends at the verb with no
+        // trailing whitespace: the safe pattern needs a `(\s|$)` tail so the
+        // most common probe commands classify Safe. Without the `$` branch
+        // they fell to Unknown → Ask on every turn, and `--no-approve`
+        // sessions (Ask → Deny) refused them outright.
+        let mut model = model();
+        for command in [
+            "ls", "pwd", "whoami", "date", "true", "false", "printf", "read", "printenv",
+        ] {
+            assert_eq!(
+                classify(&model, command),
+                Classification::Safe,
+                "{command:?} bare verb classifies Safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} bare verb is allowed"
+            );
+        }
+        // `--no-approve` must not turn a bare read-only probe into a Deny.
+        model.set_no_approve(true);
+        for command in ["ls", "pwd", "whoami", "date"] {
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed under no-approve"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bare_verb_widening_does_not_overmatch() {
+        // The `(\s|$)` widening must not let verb-PREFIX words ride the
+        // whitelist: `lsfoo` is a different command, and `ls;rm x` is a
+        // chain the safe arm still refuses.
+        let model = model();
+        for command in ["lsfoo", "pwdx", "catdog"] {
+            assert_ne!(
+                classify(&model, command),
+                Classification::Safe,
+                "{command:?} is not a bare read-only verb"
+            );
+        }
+        assert_ne!(
+            classify(&model, "ls;rm x"),
+            Classification::Safe,
+            "a chain is never a single safe invocation"
+        );
+    }
+
+    #[test]
+    fn test_docker_kube_redirect_targets_demoted() {
+        // `.docker/config.json` / `.kube/config` were DEAD table entries:
+        // the filename branch compares only the FINAL segment, so a
+        // multi-component relative family could never match. Rewritten as
+        // directory families, a write into either credential store now
+        // demotes to Ask like every other covered family.
+        let model = model();
+        for target in [
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.config/gh/hosts.yml",
+            "~/.config/gcloud/credentials.db",
+        ] {
+            let command = format!("echo x > {target}");
+            assert_eq!(
+                model.evaluate(&command).decision,
+                Decision::Ask,
+                "{command:?} writes a credential store: Ask"
+            );
+        }
+    }
+
+    #[test]
+    fn test_autostart_and_launchagent_redirect_targets_demoted() {
+        // Desktop/session persistence paths autostart a payload on next
+        // login — the same threat the cron family covers. Without these
+        // families a plain `echo x > …` rode the safe verb straight to
+        // Allow.
+        let model = model();
+        for target in [
+            "~/.config/autostart/evil.desktop",
+            "~/.config/autostart-scripts/run.sh",
+            "~/.config/systemd/user/backdoor.service",
+            "~/.local/share/systemd/user/backdoor.service",
+            "~/.local/share/applications/evil.desktop",
+            "~/.config/plasma-workspace/env/payload.sh",
+            "~/.xinitrc",
+            "~/.xsessionrc",
+            "~/Library/LaunchAgents/a.plist",
+        ] {
+            let command = format!("echo x > {target}");
+            assert_eq!(
+                model.evaluate(&command).decision,
+                Decision::Ask,
+                "{command:?} writes a persistence path: Ask"
+            );
+        }
+    }
+
+    #[test]
+    fn test_readonly_chain_keeps_allow_rule() {
+        // `is_chained_destructive` used to demote ANY multi-segment command,
+        // so an allow rule for one verb never survived a `&&`/`;` chain even
+        // when every segment was read-only. The segment scan now asks
+        // "is any segment destructive" instead: a purely read-only chain
+        // keeps the allow, a chain with one destructive segment still
+        // demotes.
+        let rules = RuleFile {
+            allow: vec!["git status".to_owned()],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("git status").decision,
+            Decision::Allow,
+            "the single verb still allows"
+        );
+        assert_eq!(
+            model.evaluate("git status && ls").decision,
+            Decision::Allow,
+            "an all-readonly chain keeps the allow rule"
+        );
+        assert_eq!(
+            model.evaluate("git status && rm -rf /").decision,
+            Decision::Ask,
+            "a destructive segment still demotes the chain"
+        );
+    }
+
+    #[test]
+    fn test_chained_destructive_segment_caught_by_classifier() {
+        // A destructive segment after a control operator is matched by the
+        // explicit contract-042 chained-verb pattern; `dd` after `;` matches
+        // the same way (its standalone `of=/dev/` shape anchors at the
+        // segment start). `sh` alone is NOT in the destructive table —
+        // spawning a shell is the operator's normal use and stays Unknown →
+        // Ask under the default policy, the intended demotion for an
+        // arbitrary interpreter.
+        let model = model();
+        for command in [
+            "ls; rm -rf /",
+            "echo hi; dd of=/dev/sda",
+            "git status; chmod -R 777 /",
+        ] {
+            assert_eq!(
+                classify(&model, command),
+                Classification::Dangerous,
+                "{command:?} carries a destructive segment"
+            );
+        }
+        // `echo hi | sh` is Unknown (Ask), not Safe: a piped interpreter
+        // must never auto-allow, and the widening never promoted it.
+        assert_ne!(
+            classify(&model, "echo hi | sh"),
+            Classification::Safe,
+            "a piped interpreter is never Safe"
+        );
+    }
+
+    /// One concrete path guaranteed to hit each family — the coverage guard
+    /// feeds every row through it, so a family that can NEVER match (a
+    /// multi-component entry falling into the final-segment branch, say)
+    /// fails here instead of silently widening the Allow surface.
+    const FAMILY_COVERAGE_PATHS: [&str; 44] = [
+        "/dev/sda",
+        "/etc/passwd",
+        "/boot/vmlinuz",
+        "/root/.x",
+        "/proc/cpuinfo",
+        "/sys/kernel",
+        "~/.ssh/id_rsa",
+        "~/.ssh/authorized_keys",
+        "~/.ssh/known_hosts",
+        "~/.gnupg/pubring",
+        "~/server.pem",
+        "~/server.key",
+        "~/.bashrc",
+        "~/.bash_profile",
+        "~/.bash_logout",
+        "~/.profile",
+        "~/.zshrc",
+        "~/.zprofile",
+        "~/.config/fish/config.fish",
+        "~/.gitconfig",
+        "~/repo/.git/hooks/pre-commit",
+        "~/.npmrc",
+        "~/.pypirc",
+        "~/.cargo/config.toml",
+        "~/.netrc",
+        "~/.aws/credentials",
+        "~/.docker/config.json",
+        "~/.kube/config",
+        "~/.config/gh/hosts.yml",
+        "~/.config/gcloud/credentials.db",
+        "~/.config/npm/token",
+        "~/.config/autostart/x.desktop",
+        "~/.config/autostart-scripts/run.sh",
+        "~/.config/systemd/user/x.service",
+        "~/.local/share/systemd/user/x.service",
+        "~/.local/share/applications/x.desktop",
+        "~/.config/plasma-workspace/env/x.sh",
+        "~/.config/lxsession/x/autostart",
+        "~/.xinitrc",
+        "~/.xsessionrc",
+        "~/Library/LaunchAgents/a.plist",
+        "/var/spool/cron/root",
+        "/etc/cron.daily/x",
+        "~/.config/newtool/config.toml",
+    ];
+
+    #[test]
+    fn test_every_family_is_matchable() {
+        // Table-driven coverage guard (contract 074): every family entry
+        // must be hit by at least one concrete path — the two historical
+        // DEAD entries (`.docker/config.json`, `.kube/config`) fell into
+        // the final-segment branch and could never match, which no
+        // per-family test caught because each was asserted against a
+        // hand-picked spelling only.
+        assert_eq!(
+            super::SENSITIVE_REDIRECT_FAMILIES.len(),
+            FAMILY_COVERAGE_PATHS.len(),
+            "one coverage path per family: add a row when you add a family"
+        );
+        for (family, path) in super::SENSITIVE_REDIRECT_FAMILIES
+            .iter()
+            .zip(FAMILY_COVERAGE_PATHS.iter())
+        {
+            assert!(
+                super::is_sensitive_redirect_target(path),
+                "family `{family}` must be matchable; coverage path `{path}` missed"
             );
         }
     }
