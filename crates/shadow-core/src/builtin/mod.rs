@@ -4186,22 +4186,30 @@ fn web_search_status_class(status: reqwest::StatusCode) -> String {
 /// once, reused across calls so parallel batches share the connection pool
 /// (the provider adapters' build-once precedent); the per-call timeout
 /// rides each request builder instead of the client.
-fn web_search_client() -> &'static reqwest::Client {
+///
+/// The build is FALLIBLE: a proxy-plan projection the reqwest URL parser
+/// rejects (the two parsers are independent implementations, so a future
+/// drift between them is reachable) surfaces as a tool-class error instead
+/// of a panic — this is a config-driven face, and a bad config must never
+/// unwind the agent loop.
+fn web_search_client() -> Result<&'static reqwest::Client, ToolError> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        // The proxy projection is refused by the protocol parser first, so
-        // this `expect` cannot be reached by bad configuration. A client
-        // build failure is environmental (TLS backend unavailable); reqwest
-        // documents no recoverable cause, so the tool surface turns it into
-        // a network-class error per call via `get_or_init` fallback.
-        shadow_provider::proxy::apply(
-            reqwest::Client::builder(),
-            shadow_protocol::proxy::active_plan().as_ref(),
-        )
-        .expect("the proxy URL passed the protocol parser")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let builder = shadow_provider::proxy::apply(
+        reqwest::Client::builder(),
+        shadow_protocol::proxy::active_plan().as_ref(),
+    )
+    .map_err(|reason| web_search_error("shadow", "config", &format!("proxy plan: {reason}")))?;
+    // A client build failure is environmental (TLS backend unavailable);
+    // reqwest documents no recoverable cause, so fall back to a default
+    // client rather than failing the call.
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let _ = CLIENT.set(client);
+    CLIENT
+        .get()
+        .ok_or_else(|| web_search_error("shadow", "config", "client initialization raced and lost"))
 }
 
 /// Reads at most `cap` bytes of a response body (contract 156 error-path
@@ -4243,7 +4251,7 @@ async fn web_search_post(
             message: "web_search canceled".to_owned(),
         });
     }
-    let response = web_search_client()
+    let response = web_search_client()?
         .post(&target.base_url)
         .timeout(timeout)
         .bearer_auth(&target.api_key)
@@ -4499,22 +4507,91 @@ const WEB_FETCH_BODY_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// error, not an unbounded chase.
 const WEB_FETCH_MAX_REDIRECTS: usize = 5;
 
+/// Redirect policy for `web_fetch` (contract 156): at most
+/// `WEB_FETCH_MAX_REDIRECTS` hops, and a redirect is followed ONLY while it
+/// stays on the same origin and does not downgrade https → http. A
+/// cross-origin or downgrading redirect is a hard error, not a silent hop —
+/// `https://trusted/x` must not be able to 302 the fetch onto
+/// `http://attacker/y`.
+/// The redirect decision for one hop, factored out of the reqwest policy
+/// closure so it is unit-testable without a live server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectDecision {
+    Follow,
+    TooManyHops,
+    CrossOrigin,
+    Downgrade,
+}
+
+fn classify_redirect(
+    previous: &reqwest::Url,
+    next: &reqwest::Url,
+    hop_count: usize,
+) -> RedirectDecision {
+    if hop_count >= WEB_FETCH_MAX_REDIRECTS {
+        return RedirectDecision::TooManyHops;
+    }
+    // https → http downgrade on the SAME host is the dangerous case; check
+    // it before the origin comparison so it is classified precisely (the
+    // origin check would otherwise label it CrossOrigin because the scheme
+    // differs).
+    if previous.scheme() == "https" && next.scheme() == "http" {
+        return RedirectDecision::Downgrade;
+    }
+    let same_origin = next.scheme() == previous.scheme()
+        && next.host_str() == previous.host_str()
+        && next.port_or_known_default() == previous.port_or_known_default();
+    if !same_origin {
+        return RedirectDecision::CrossOrigin;
+    }
+    RedirectDecision::Follow
+}
+
+fn web_fetch_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let next = attempt.url().clone();
+        // No prior request on the first hop: always follow.
+        let Some(previous) = attempt.previous().last().cloned() else {
+            return attempt.follow();
+        };
+        match classify_redirect(&previous, &next, attempt.previous().len()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::TooManyHops => attempt.error("too many redirects"),
+            RedirectDecision::CrossOrigin => attempt.error("cross-origin redirect refused"),
+            RedirectDecision::Downgrade => attempt.error("https → http redirect downgrade refused"),
+        }
+    })
+}
+
 /// The process-shared HTTP client for `web_fetch` (contract 156): built
 /// once with the redirect policy and UA, reused across calls (connection
 /// pooling); the per-call timeout rides each request builder.
-fn web_fetch_client() -> &'static reqwest::Client {
+///
+/// The build is FALLIBLE: a proxy-plan projection the reqwest URL parser
+/// rejects (the two parsers are independent implementations, so a future
+/// drift between them is reachable) surfaces as a tool-class error instead
+/// of a panic — this is a config-driven face, and a bad config must never
+/// unwind the agent loop.
+fn web_fetch_client() -> Result<&'static reqwest::Client, ToolError> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        shadow_provider::proxy::apply(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::limited(WEB_FETCH_MAX_REDIRECTS))
-                .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION"))),
-            shadow_protocol::proxy::active_plan().as_ref(),
-        )
-        .expect("the proxy URL passed the protocol parser")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let builder = shadow_provider::proxy::apply(
+        reqwest::Client::builder()
+            .redirect(web_fetch_redirect_policy())
+            .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION"))),
+        shadow_protocol::proxy::active_plan().as_ref(),
+    )
+    .map_err(|reason| web_fetch_error("config", &format!("proxy plan: {reason}")))?;
+    // A client build failure is environmental (TLS backend unavailable);
+    // reqwest documents no recoverable cause, so fall back to a default
+    // client rather than failing the call.
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let _ = CLIENT.set(client);
+    CLIENT
+        .get()
+        .ok_or_else(|| web_fetch_error("config", "client initialization raced and lost"))
 }
 
 /// `web_fetch`: read the text of a known URL (contract 156). Credential-free
@@ -4675,7 +4752,7 @@ async fn web_fetch_execute(
             "turn cancel observed before dispatch",
         ));
     }
-    let response = web_fetch_client()
+    let response = web_fetch_client()?
         .get(url)
         .timeout(ctx.timeout())
         .send()
@@ -11564,6 +11641,46 @@ mod tests {
         assert!(
             message.contains("timeout"),
             "timeout class rides the message: {message}"
+        );
+    }
+
+    #[test]
+    fn test_classify_redirect_blocks_cross_origin_and_downgrade() {
+        // A redirect is followed only while it stays on the same origin and
+        // does not downgrade https → http. `https://trusted/x` must not be
+        // able to 302 the fetch onto `http://attacker/y` or another host.
+        use super::RedirectDecision;
+        let parse = |text: &str| reqwest::Url::parse(text).expect("valid url");
+        let trusted = parse("https://trusted.example/x");
+        // Same origin, same scheme: follow.
+        assert_eq!(
+            super::classify_redirect(&trusted, &parse("https://trusted.example/y"), 0),
+            RedirectDecision::Follow
+        );
+        // Cross-origin: refuse.
+        assert_eq!(
+            super::classify_redirect(&trusted, &parse("https://other.example/y"), 0),
+            RedirectDecision::CrossOrigin
+        );
+        // https → http downgrade on the SAME host: still refused.
+        assert_eq!(
+            super::classify_redirect(&trusted, &parse("http://trusted.example/y"), 0),
+            RedirectDecision::Downgrade
+        );
+        // Same origin http → http: follow.
+        let http_prev = parse("http://trusted.example/x");
+        assert_eq!(
+            super::classify_redirect(&http_prev, &parse("http://trusted.example/y"), 0),
+            RedirectDecision::Follow
+        );
+        // Too many hops: refused regardless of origin.
+        assert_eq!(
+            super::classify_redirect(
+                &trusted,
+                &parse("https://trusted.example/y"),
+                super::WEB_FETCH_MAX_REDIRECTS
+            ),
+            RedirectDecision::TooManyHops
         );
     }
 

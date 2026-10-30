@@ -186,6 +186,11 @@ pub struct Config {
     trusted: bool,
     env: Arc<dyn EnvSource>,
     violations: Vec<SecurityViolation>,
+    /// Diagnostics for shape conflicts the merge resolved by wholesale
+    /// replacement (a later layer set a key to a different KIND than the
+    /// running merge, dropping a subtree). Surfaced through
+    /// [`Config::merge_warnings`], never silently discarded.
+    merge_warnings: Vec<String>,
     /// The project-level main configuration directory (the directory
     /// containing the loaded `shadow.toml`), when a project layer was
     /// configured — the anchor for config-relative paths (contract 125,
@@ -251,6 +256,13 @@ impl Config {
     /// (contract 234): the proxy resolution consults `HTTP(S)_PROXY` through
     /// the same view the config layers saw, so a test or embedder that
     /// injects an environment cannot end up with two different worlds.
+    ///
+    /// NOTE: this reads the loader's captured ENVIRONMENT MAP (the process
+    /// environment the loader was built from, not the `SHADOW_*` config
+    /// layer). For the `SHADOW_*` config env layer use `get_str`; for the
+    /// live process environment use `std::env::var`. It is NOT the resolver
+    /// for a provider's `api_key_env` setting (that reads the process
+    /// environment at call time).
     #[must_use]
     pub fn env_value(&self, name: &str) -> Option<String> {
         self.env.get(name)
@@ -308,6 +320,17 @@ impl Config {
     #[must_use]
     pub fn get_table(&self, key: &str) -> Option<&Table> {
         self.get(key).and_then(Value::as_table)
+    }
+
+    /// Diagnostics for shape conflicts the merge had to resolve by wholesale
+    /// replacement. A later layer that sets a key to a value of a DIFFERENT
+    /// kind than the running merge (a table over a scalar, or a scalar over
+    /// a table) wins by replacing the whole subtree; that is almost always a
+    /// layer-shape mistake rather than intent, so the dropped path is named
+    /// here instead of vanishing silently.
+    #[must_use]
+    pub fn merge_warnings(&self) -> &[String] {
+        &self.merge_warnings
     }
 
     /// Project instruction lines. Empty while the project is untrusted.
@@ -630,119 +653,169 @@ impl ConfigLoader {
     /// Returns an error when any present configuration file fails to parse,
     /// cannot be read, or contains an include cycle.
     pub fn load(self) -> Result<Config, ConfigError> {
+        let trusted = self.trusted;
         let mut acc = Table::new();
         let mut violations = Vec::new();
-        // Set only when the project main file actually loaded (contract
-        // 125 R7): an absent project file must not anchor config-relative
-        // paths on the process CWD.
-        let mut main_config_dir = None;
-
-        layers::deep_merge(&mut acc, self.default);
-
-        if let Some(table) = self.managed {
-            merge_layer(&mut acc, Layer::Managed, table, None, &mut violations, true);
-        }
-        if let Some(path) = &self.managed_path
-            && let Some(table) = read_if_exists(path)?
-        {
-            merge_layer(
-                &mut acc,
-                Layer::Managed,
-                table,
-                Some(path),
-                &mut violations,
-                true,
-            );
-        }
-
-        if let Some(table) = self.global {
-            merge_layer(&mut acc, Layer::Global, table, None, &mut violations, true);
-        }
-        if let Some(path) = &self.global_path
-            && let Some(table) = read_if_exists(path)?
-        {
-            merge_layer(
-                &mut acc,
-                Layer::Global,
-                table,
-                Some(path),
-                &mut violations,
-                true,
-            );
-        }
-
-        if let Some(dir) = &self.project_dir {
-            let main = dir.join("shadow.toml");
-            if main.exists() {
-                // The main config directory exists only when the project
-                // file actually loaded: with no project file, config-relative
-                // paths must NOT fall back to the process CWD (contract 125
-                // R7 — the anchor is the config file's directory or nothing).
-                main_config_dir = Some(dir.clone());
-                let mut project_table =
-                    load_toml_with_includes(&main, dir, 0, &mut Vec::new(), self.trusted)?;
-                if !self.trusted {
-                    remove_project_instructions(&mut project_table);
-                }
-                merge_layer(
-                    &mut acc,
-                    Layer::Project,
-                    project_table,
-                    Some(&main),
-                    &mut violations,
-                    self.trusted,
-                );
-            }
-        }
-
-        if let Some(table) = self.local {
-            merge_layer(
-                &mut acc,
-                Layer::Local,
-                table,
-                None,
-                &mut violations,
-                self.trusted,
-            );
-        }
-        if let Some(path) = &self.local_path
-            && let Some(table) = read_if_exists(path)?
-        {
-            merge_layer(
-                &mut acc,
-                Layer::Local,
-                table,
-                Some(path),
-                &mut violations,
-                self.trusted,
-            );
-        }
-
-        let (env_table, env_collisions) = env_layer(self.env.as_ref());
-        merge_layer(&mut acc, Layer::Env, env_table, None, &mut violations, true);
-        // Batch 4c2 (CF-7): an env-variable mid-path collision (`SHADOW_TOOLS=1`
-        // then `SHADOW_TOOLS__X=1` — the second key's parent segment is a
-        // scalar) surfaces as a violation entry instead of silently dropping
-        // the second variable.
-        for conflict in env_collisions {
-            violations.push(SecurityViolation {
-                layer: Layer::Env,
-                key: conflict,
-                path: None,
-            });
-        }
+        // Shape conflicts the merge resolves by wholesale replacement
+        // (a later layer setting a key to a different KIND, dropping a
+        // subtree) are named here instead of vanishing silently.
+        let mut shape_warnings: Vec<String> = Vec::new();
+        let main_config_dir =
+            merge_all_layers(&self, &mut acc, &mut violations, &mut shape_warnings)?;
 
         validate_types(&acc)?;
 
         Ok(Config {
             data: acc,
-            trusted: self.trusted,
+            trusted,
             env: self.env,
             violations,
+            merge_warnings: shape_warnings,
             main_config_dir,
             vault: None,
         })
     }
+}
+
+/// Merges every configured layer into `acc`, recording security violations
+/// and shape-conflict warnings, and returns the project main-config directory
+/// (the anchor for config-relative paths) when a project file loaded.
+fn merge_all_layers(
+    loader: &ConfigLoader,
+    acc: &mut Table,
+    violations: &mut Vec<SecurityViolation>,
+    shape_warnings: &mut Vec<String>,
+) -> Result<Option<PathBuf>, ConfigError> {
+    let trusted = loader.trusted;
+    layers::deep_merge(acc, loader.default.clone());
+
+    if let Some(table) = loader.managed.clone() {
+        merge_layer(
+            acc,
+            Layer::Managed,
+            table,
+            None,
+            violations,
+            true,
+            shape_warnings,
+        );
+    }
+    if let Some(path) = &loader.managed_path
+        && let Some(table) = read_if_exists(path)?
+    {
+        merge_layer(
+            acc,
+            Layer::Managed,
+            table,
+            Some(path),
+            violations,
+            true,
+            shape_warnings,
+        );
+    }
+
+    if let Some(table) = loader.global.clone() {
+        merge_layer(
+            acc,
+            Layer::Global,
+            table,
+            None,
+            violations,
+            true,
+            shape_warnings,
+        );
+    }
+    if let Some(path) = &loader.global_path
+        && let Some(table) = read_if_exists(path)?
+    {
+        merge_layer(
+            acc,
+            Layer::Global,
+            table,
+            Some(path),
+            violations,
+            true,
+            shape_warnings,
+        );
+    }
+
+    // Set only when the project main file actually loaded (contract
+    // 125 R7): an absent project file must not anchor config-relative
+    // paths on the process CWD.
+    let mut main_config_dir = None;
+    if let Some(dir) = &loader.project_dir {
+        let main = dir.join("shadow.toml");
+        if main.exists() {
+            // The main config directory exists only when the project
+            // file actually loaded: with no project file, config-relative
+            // paths must NOT fall back to the process CWD (contract 125
+            // R7 — the anchor is the config file's directory or nothing).
+            main_config_dir = Some(dir.clone());
+            let mut project_table =
+                load_toml_with_includes(&main, dir, 0, &mut Vec::new(), trusted)?;
+            if !trusted {
+                remove_project_instructions(&mut project_table);
+            }
+            merge_layer(
+                acc,
+                Layer::Project,
+                project_table,
+                Some(&main),
+                violations,
+                trusted,
+                shape_warnings,
+            );
+        }
+    }
+
+    if let Some(table) = loader.local.clone() {
+        merge_layer(
+            acc,
+            Layer::Local,
+            table,
+            None,
+            violations,
+            trusted,
+            shape_warnings,
+        );
+    }
+    if let Some(path) = &loader.local_path
+        && let Some(table) = read_if_exists(path)?
+    {
+        merge_layer(
+            acc,
+            Layer::Local,
+            table,
+            Some(path),
+            violations,
+            trusted,
+            shape_warnings,
+        );
+    }
+
+    let (env_table, env_collisions) = env_layer(loader.env.as_ref());
+    merge_layer(
+        acc,
+        Layer::Env,
+        env_table,
+        None,
+        violations,
+        true,
+        shape_warnings,
+    );
+    // Batch 4c2 (CF-7): an env-variable mid-path collision (`SHADOW_TOOLS=1`
+    // then `SHADOW_TOOLS__X=1` — the second key's parent segment is a
+    // scalar) surfaces as a violation entry instead of silently dropping
+    // the second variable.
+    for conflict in env_collisions {
+        violations.push(SecurityViolation {
+            layer: Layer::Env,
+            key: conflict,
+            path: None,
+        });
+    }
+
+    Ok(main_config_dir)
 }
 
 /// Merges one layer into the accumulator, enforcing the security-key
@@ -756,9 +829,10 @@ fn merge_layer(
     path: Option<&Path>,
     violations: &mut Vec<SecurityViolation>,
     trusted: bool,
+    shape_warnings: &mut Vec<String>,
 ) {
     if layer == Layer::Project || (layer == Layer::Local && !trusted) {
-        let (clean, denied) = layers::strip_security_keys(table);
+        let (clean, denied, dropped_subtrees) = layers::strip_security_keys(table);
         for key in denied {
             violations.push(SecurityViolation {
                 layer,
@@ -766,9 +840,22 @@ fn merge_layer(
                 path: path.map(Path::to_path_buf),
             });
         }
-        layers::deep_merge(acc, clean);
+        // A sub-table whose every child was a security key leaves the cleaned
+        // layer empty and is dropped — a whole-shape event the operator must
+        // see, named on the merge-warnings face.
+        for dropped in dropped_subtrees {
+            if !shape_warnings
+                .iter()
+                .any(|existing| existing.contains(&dropped))
+            {
+                shape_warnings.push(format!(
+                    "merge: `{dropped}` was dropped: every key under it is a security key the {layer:?} layer may not set"
+                ));
+            }
+        }
+        layers::deep_merge_reporting(acc, clean, shape_warnings);
     } else {
-        layers::deep_merge(acc, table);
+        layers::deep_merge_reporting(acc, table, shape_warnings);
     }
 }
 
@@ -2344,30 +2431,51 @@ fn resolve_mcp_args(name: &str, table: &toml::Table) -> Result<Vec<String>, Stri
 /// error.
 fn resolve_mcp_env(name: &str, table: &toml::Table) -> Result<BTreeMap<String, String>, String> {
     let key = format!("mcp.servers.{name}.env");
-    let Some(toml::Value::Array(items)) = table.get("env") else {
-        if table.contains_key("env") {
-            return Err(format!("{key} must be an array of \"KEY=VALUE\" strings"));
-        }
+    let Some(env_value) = table.get("env") else {
         return Ok(BTreeMap::new());
     };
-    let mut env = BTreeMap::new();
-    for item in items {
-        let Some(pair) = item.as_str() else {
-            return Err(format!(
-                "{key} must contain only \"KEY=VALUE\" strings, got `{item}`"
-            ));
-        };
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err(format!(
-                "{key} entries must be \"KEY=VALUE\", got `{pair}` (no `=`)"
-            ));
-        };
-        if name.trim().is_empty() {
-            return Err(format!("{key} entries must name a variable, got `{pair}`"));
+    // Two spellings carry the same meaning: an array of "KEY=VALUE" strings
+    // (element case survives the contract-047 key lowercasing, so a
+    // variable like `NODE_OPTIONS` keeps its case) and a plain TOML table of
+    // `NAME = "value"` pairs. The table form is the natural TOML spelling;
+    // refusing it whole rejected the server with one easy-to-miss stderr
+    // line and dropped every tool it would have declared, so both are
+    // accepted and normalised to one map.
+    match env_value {
+        toml::Value::Array(items) => {
+            let mut env = BTreeMap::new();
+            for item in items {
+                let Some(pair) = item.as_str() else {
+                    return Err(format!(
+                        "{key} must contain only \"KEY=VALUE\" strings, got `{item}`"
+                    ));
+                };
+                let Some((name, value)) = pair.split_once('=') else {
+                    return Err(format!(
+                        "{key} entries must be \"KEY=VALUE\", got `{pair}` (no `=`)"
+                    ));
+                };
+                if name.trim().is_empty() {
+                    return Err(format!("{key} entries must name a variable, got `{pair}`"));
+                }
+                env.insert(name.to_owned(), value.to_owned());
+            }
+            Ok(env)
         }
-        env.insert(name.to_owned(), value.to_owned());
+        toml::Value::Table(entries) => {
+            let mut env = BTreeMap::new();
+            for (var, value) in entries {
+                let Some(value) = value.as_str() else {
+                    return Err(format!("{key}.{var} must be a string value, got `{value}`"));
+                };
+                env.insert(var.clone(), value.to_owned());
+            }
+            Ok(env)
+        }
+        other => Err(format!(
+            "{key} must be an array of \"KEY=VALUE\" strings or a table of NAME = \"value\" pairs, got `{other}`"
+        )),
     }
-    Ok(env)
 }
 
 /// Reads `trusted` (default false) and rejects unknown types.
@@ -3808,6 +3916,57 @@ pub(crate) mod tests {
             .load()
             .expect("loads merged config");
         assert_eq!(config.permission_mode(), "allow");
+    }
+
+    #[test]
+    fn test_merge_shape_conflict_warns_instead_of_dropping_silently() {
+        // A whole config subtree can vanish in two ways and both must be
+        // named on the merge-warnings face, not dropped silently:
+        //  1. the security-key strip empties a sub-table (every child was a
+        //     security key the project layer may not set), and
+        //  2. a later layer sets a key to a DIFFERENT KIND than the running
+        //     merge (a scalar over a table), dropping the subtree wholesale.
+        let (root, _guard) = temp_root();
+        // (1) The project layer declares a table under `provider.evil` whose
+        // only key is a security key — the strip empties it and the skeleton
+        // must be named.
+        // (2) The project layer also declares `effort.default` as a TABLE.
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.evil]\napi_key = \"sk-live\"\n[effort.default]\nkey = \"value\"\n",
+        );
+        // The global layer declares `effort.default` as a scalar — a kind
+        // flip (global rides above project in the merge).
+        write_toml(&root, "global.toml", "[effort]\ndefault = \"high\"\n");
+        let config = loader_with(BTreeMap::new())
+            .with_global_path(root.join("global.toml"))
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        // The scalar won the effort merge…
+        assert_eq!(
+            config.get_str("effort.default").map(str::to_owned),
+            Some("high".to_owned()),
+            "the scalar form wins the merge"
+        );
+        // …both dropped shapes are NAMED on the warnings face.
+        assert!(
+            config
+                .merge_warnings()
+                .iter()
+                .any(|warning| warning.contains("effort.default")),
+            "the kind-flipped path is named: {:?}",
+            config.merge_warnings()
+        );
+        assert!(
+            config
+                .merge_warnings()
+                .iter()
+                .any(|warning| warning.contains("provider.evil")),
+            "the security-stripped skeleton is named: {:?}",
+            config.merge_warnings()
+        );
     }
 
     #[test]
@@ -6648,6 +6807,37 @@ pub(crate) mod tests {
                 .expect("resolves")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_mcp_env_table_form_resolves() {
+        // The TOML-table spelling of `env` (`[mcp.servers.demo.env]`) is the
+        // natural way to write named variables; refusing it whole rejected
+        // the server (one stderr line) and silently dropped every tool it
+        // would have declared. Both spellings normalise to the same map.
+        let config = mcp_global_config(
+            "[mcp.servers.demo]\ncommand = \"x\"\n\
+             [mcp.servers.demo.env]\nNODE_OPTIONS = \"--x\"\nTOKEN = \"secret\"\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&config)).expect("resolves");
+        let super::McpServerDeclaration::Stdio { env, .. } = &servers[0].declaration else {
+            panic!("stdio form expected");
+        };
+        assert_eq!(
+            env.get("NODE_OPTIONS").map(String::as_str),
+            Some("--x"),
+            "the table form resolves to the same map as the array form"
+        );
+        assert_eq!(env.get("TOKEN").map(String::as_str), Some("secret"));
+        // A non-string value in the table form is a classified error naming
+        // the variable.
+        let config = mcp_global_config(
+            "[mcp.servers.bad]\ncommand = \"x\"\n\
+             [mcp.servers.bad.env]\nPORT = 3\n",
+        );
+        let error = super::mcp_servers_from_config(Some(&config))
+            .expect_err("non-string table value rejects");
+        assert!(error.contains("env"), "error names the env key: {error}");
     }
 
     #[test]
