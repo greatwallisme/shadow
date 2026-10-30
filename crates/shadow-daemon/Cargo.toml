@@ -1,0 +1,39 @@
+[package]
+name = "shadow-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Daemon mode: intranet shadow relayed to external browsers via a public relay server (contract 235)."
+keywords = ["agent", "harness", "daemon", "relay", "tunnel"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# Noise protocol for end-to-end encryption between shadow daemon client and
+# browser; relay sees only ciphertext. Pure Rust, no system crypto dependency.
+snow = "0.10"
+# Concurrent hash map for the relay routing table: lock-free reads on the
+# hot path (every browser request), shard-level writes on register/deregister.
+dashmap = "6"
+sha2.workspace = true
+rand.workspace = true
+ed25519-dalek = "3.0.0"
+
+[dev-dependencies]
+tempfile = "3"
+clap = { workspace = true }
+shadow-cli = { path = "../shadow-cli" }
+shadow-contract = { path = "../shadow-contract" }
+shadow-execpolicy = { path = "../shadow-execpolicy" }
+
+[lints]
+workspace = true

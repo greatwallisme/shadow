@@ -51,6 +51,7 @@
 | 032 | `shadow-032-linux-sandbox.spec.md` | M4 | REQ-SHADOW-010 | Linux 沙箱（bwrap/容器/seccomp） |
 | 033 | `shadow-033-prompt-injection-defense.spec.md` | M4 | REQ-SHADOW-022 | 提示注入防御（Unicode 清洗 + 边界隔离） |
 | 034 | `shadow-034-contract-stability.spec.md` | M4 | REQ-SHADOW-023 | 契约稳定性 + 上游兼容 + 版本化迁移 |
+| 235 | `shadow-daemon.spec.md` | M5 | REQ-SHADOW-048 | Daemon 模式——内网 shadow 经公网服务器中继给外网浏览器 |
 
 ## 合约依赖（关键路径）
 
@@ -231,6 +232,7 @@ cli（070：resume 单次加载）、tui（071：渲染缓存 + 失效完备）�
 | M2 扩展层 | 012-024 | 6-14 周 |
 | M3 智能层 | 025-028 | 14-20 周 |
 | M4 远程与企业 | 029-034 | 20-26 周 |
+| M5 Daemon 模式 | 235 | 26 周后 |
 
 ## 实现进度
 

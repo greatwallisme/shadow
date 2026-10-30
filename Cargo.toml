@@ -8,6 +8,7 @@ members = [
     "crates/shadow-config",
     "crates/shadow-contract",
     "crates/shadow-core",
+    "crates/shadow-daemon",
     "crates/shadow-diag",
     "crates/shadow-execpolicy",
     "crates/shadow-flags",
