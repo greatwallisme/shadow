@@ -135,7 +135,7 @@ where
     let breaker = adapter.breaker();
     // Entry gate: an already-open breaker fast-fails instead of burning a
     // network round trip.
-    if breaker_is_open(breaker) {
+    if !breaker_allows_dispatch(breaker) {
         return Err(ProviderError::CircuitOpen);
     }
     // A zero-config endpoint-tolerance discovery that the CALLER already made
@@ -151,8 +151,11 @@ where
     let mut retry_after: Option<Duration> = None;
     loop {
         // Re-check before every dispatch so an open breaker stops even an
-        // in-flight retry loop.
-        if breaker_is_open(breaker) {
+        // in-flight retry loop. This arm also admits the half-open probe:
+        // the FIRST re-check after the cooldown arms it, later iterations
+        // of the same dispatch see `probing == true` and are refused, so a
+        // retry loop cannot stack multiple probes into a broken upstream.
+        if !breaker_allows_dispatch(breaker) {
             return Err(ProviderError::CircuitOpen);
         }
         match adapter.attempt(body, &mut retry_after).await {
@@ -221,6 +224,18 @@ pub fn record_dispatch_failure<A: ReliableAdapter>(adapter: &A) {
 /// `CircuitOpen` instead of either panicking or slipping through.
 pub fn breaker_is_open(breaker: &Arc<std::sync::Mutex<CircuitBreaker>>) -> bool {
     breaker.lock().map_or(true, |breaker| breaker.is_open())
+}
+
+/// The dispatch gate: admits the request (returns false) or refuses it
+/// (returns true), AND arms the half-open probe when the cooldown has lapsed
+/// — the first caller through a lapsed breaker becomes the single in-flight
+/// probe; every concurrent caller is refused until that probe reports. A
+/// poisoned lock reads fail-closed (tripped), same as [`breaker_is_open`].
+pub fn breaker_allows_dispatch(breaker: &Arc<std::sync::Mutex<CircuitBreaker>>) -> bool {
+    match breaker.lock() {
+        Ok(mut breaker) => breaker.admit_or_refuse(),
+        Err(_) => false,
+    }
 }
 
 /// Records a breaker failure without panicking on a poisoned lock (review

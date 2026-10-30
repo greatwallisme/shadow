@@ -13,15 +13,20 @@ use std::time::{Duration, Instant};
 use crate::error::ProviderError;
 
 /// True for transient errors a bounded retry can plausibly fix: rate limiting
-/// (429 / 503) and transport failures. Permanent client errors (auth, invalid
-/// request, malformed frames) return false — retrying those only delays the
-/// inevitable failure. The three adapters share this single source; no
-/// adapter may keep a private copy (contract 091).
+/// (429 / 503), transport failures, and the transient 5xx gateway family
+/// (500 internal / 502 bad gateway / 504 gateway timeout — all classic
+/// "retry once, it was a blip" shapes). Permanent client errors (auth,
+/// invalid request, malformed frames) return false — retrying those only
+/// delays the inevitable failure. The three adapters share this single
+/// source; no adapter may keep a private copy (contract 091).
 #[must_use]
 pub fn is_retryable(error: &ProviderError) -> bool {
     matches!(
         error,
         ProviderError::RateLimited { .. } | ProviderError::Network(_)
+    ) || matches!(
+        error,
+        ProviderError::Upstream { status, .. } if matches!(*status, 500 | 502 | 504)
     )
 }
 
@@ -199,7 +204,8 @@ fn retry_error_class(error: &crate::ProviderError) -> &'static str {
     }
 }
 
-/// Consecutive-failure circuit breaker with a cooling period.
+/// Consecutive-failure circuit breaker with a cooling period and a
+/// HALF-OPEN probe state.
 ///
 /// The unit of failure is one failed dispatch CYCLE (a `stream_chat` call
 /// whose retry budget is exhausted, or whose error is not retryable), never
@@ -210,15 +216,39 @@ fn retry_error_class(error: &crate::ProviderError) -> &'static str {
 /// them at once (2026-10-22 field report: a ~10s gateway 503 killed three
 /// parallel subagents together). Counting cycles keeps the HLD §7 rule
 /// "5 consecutive failures → open" meaning 5 requests that genuinely failed.
+///
+/// The three states: `Closed` counts toward the threshold; `Open` rejects
+/// for `cool_down`; when the cooldown lapses the breaker moves to
+/// `HalfOpen`, which admits ONE probe. A probe failure re-opens immediately
+/// (the upstream is still down — there is no reason to wait for five more
+/// failures to learn that again); a probe success closes the breaker and
+/// clears the streak. Without the half-open state the lapsed-cooldown arm of
+/// `record_failure` had to reset the streak, which made the first post-cool
+/// failure land on a zeroed counter — so five fresh requests were dispatched
+/// against a still-broken upstream every 30 s.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     /// Failures after which the breaker opens.
     threshold: u32,
     /// How long the breaker stays open.
     cool_down: Duration,
-    /// Optional instant at which the breaker opened.
-    opened_at: Option<Instant>,
+    state: BreakerState,
+    /// Failure streak toward the open threshold. Survives a half-open cycle;
+    /// only `record_success` clears it.
     consecutive_failures: u32,
+}
+
+/// The three-state breaker lifecycle (see [`CircuitBreaker`]).
+#[derive(Debug)]
+enum BreakerState {
+    /// Normal operation: failures count toward the threshold.
+    Closed,
+    /// Rejecting requests; `opened_at` starts the cooldown.
+    Open { opened_at: Instant },
+    /// Cooldown lapsed: exactly one probe is admitted. `probing` records
+    /// that the probe is already in flight so a second caller is rejected
+    /// instead of slipping a second request into a broken upstream.
+    HalfOpen { probing: bool },
 }
 
 impl CircuitBreaker {
@@ -228,41 +258,78 @@ impl CircuitBreaker {
         Self {
             threshold: 5,
             cool_down: Duration::from_secs(30),
-            opened_at: None,
+            state: BreakerState::Closed,
             consecutive_failures: 0,
         }
     }
 
-    /// True when the breaker is open and still cooling down.
+    /// True when the breaker refuses dispatch: still cooling down, or a
+    /// half-open probe is already in flight.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        match self.opened_at {
-            Some(opened) => opened.elapsed() < self.cool_down,
-            None => false,
+        match &self.state {
+            BreakerState::Closed => false,
+            BreakerState::Open { opened_at } => opened_at.elapsed() < self.cool_down,
+            BreakerState::HalfOpen { probing } => *probing,
+        }
+    }
+
+    /// The dispatch gate: returns `true` when the request may proceed. A
+    /// CLOSED breaker admits; an OPEN breaker whose cooldown has lapsed
+    /// transitions to HALF-OPEN and admits exactly this caller as the probe
+    /// (arming `probing` so concurrent callers are refused until the probe
+    /// reports); an OPEN breaker still cooling, or a HALF-OPEN probe already
+    /// in flight, refuses.
+    #[must_use]
+    pub fn admit_or_refuse(&mut self) -> bool {
+        match &self.state {
+            BreakerState::Closed => true,
+            BreakerState::Open { opened_at } => {
+                if opened_at.elapsed() >= self.cool_down {
+                    self.state = BreakerState::HalfOpen { probing: true };
+                    true
+                } else {
+                    false
+                }
+            }
+            BreakerState::HalfOpen { probing } => !*probing,
         }
     }
 
     /// Records a failure; opens the breaker at the threshold.
     ///
-    /// If the breaker was open but its cooldown has lapsed, the streak is
-    /// reset first: a single failure in a fresh window must not immediately
-    /// reopen the circuit (which would degrade the threshold to 1, contract
-    /// 045).
+    /// A HALF-OPEN probe failure re-opens immediately: the upstream just
+    /// proved it is still broken, so there is nothing to gain by waiting for
+    /// `threshold` more failures — that was the pre-half-open behavior, and
+    /// it dispatched `threshold` requests at a known-broken upstream after
+    /// every cooldown. A closed-breaker failure opens at the threshold as
+    /// before.
     pub fn record_failure(&mut self) {
-        if self.opened_at.is_some() && !self.is_open() {
-            self.consecutive_failures = 0;
-            self.opened_at = None;
+        // A failure in ANY non-closed state re-opens the circuit: a
+        // HALF-OPEN probe failure proves the upstream is still broken, and a
+        // failure recorded while the cooldown had lapsed (before any probe
+        // was admitted) is the probe failing by another name. Re-opening
+        // immediately is deliberate — the pre-half-open behavior waited for
+        // `threshold` more failures and dispatched that many requests at a
+        // known-broken upstream after every cooldown.
+        if !matches!(self.state, BreakerState::Closed) {
+            self.state = BreakerState::Open {
+                opened_at: Instant::now(),
+            };
+            return;
         }
         self.consecutive_failures += 1;
         if self.consecutive_failures >= self.threshold {
-            self.opened_at = Some(Instant::now());
+            self.state = BreakerState::Open {
+                opened_at: Instant::now(),
+            };
         }
     }
 
     /// Records a success and resets the failure streak.
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
-        self.opened_at = None;
+        self.state = BreakerState::Closed;
     }
 
     /// Current consecutive failure count.
@@ -274,11 +341,11 @@ impl CircuitBreaker {
     /// Backdates the cooldown so it has already lapsed (tests only).
     #[cfg(test)]
     fn expire_cooldown(&mut self) {
-        self.opened_at = Some(
-            Instant::now()
+        if let BreakerState::Open { opened_at } = &mut self.state {
+            *opened_at = Instant::now()
                 .checked_sub(self.cool_down + Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-        );
+                .unwrap_or_else(Instant::now);
+        }
     }
 }
 
@@ -536,27 +603,67 @@ mod tests {
     }
 
     #[test]
-    fn test_breaker_resets_after_cooldown() {
-        // Once the cooldown lapses, a single failure must not immediately
-        // reopen the circuit: the streak resets for the fresh window (contract
-        // 045), instead of the threshold degrading to 1.
+    fn test_half_open_probe_failure_reopens_immediately() {
+        // The half-open state replaces the old "reset the streak on the
+        // first post-cooldown failure" behavior: that behavior let FIVE
+        // requests through at a known-broken upstream after every cooldown.
+        // Now the cooldown lapse arms ONE probe, and the probe's failure
+        // re-opens the circuit immediately — the upstream just proved it is
+        // still broken, so there is nothing to gain by waiting for five
+        // more failures to learn that again.
         let mut breaker = CircuitBreaker::new();
         for _ in 0..5 {
             breaker.record_failure();
         }
         assert!(breaker.is_open(), "threshold reached");
         breaker.expire_cooldown();
-        assert!(!breaker.is_open(), "cooldown lapsed");
+        assert!(
+            breaker.admit_or_refuse(),
+            "the lapsed cooldown admits exactly one probe"
+        );
+        assert!(
+            !breaker.admit_or_refuse(),
+            "the probe is in flight: a second caller is refused"
+        );
         breaker.record_failure();
+        assert!(breaker.is_open(), "a probe failure re-opens immediately");
+    }
+
+    #[test]
+    fn test_half_open_probe_success_closes_and_clears() {
+        // A successful probe closes the breaker and clears the streak: the
+        // next failures count toward the FULL threshold again, not a
+        // leftover streak.
+        let mut breaker = CircuitBreaker::new();
+        for _ in 0..5 {
+            breaker.record_failure();
+        }
+        breaker.expire_cooldown();
+        assert!(breaker.admit_or_refuse(), "the probe is admitted");
+        breaker.record_success();
+        assert!(!breaker.is_open(), "the breaker closes on a probe success");
+        assert_eq!(breaker.consecutive_failures(), 0, "streak cleared");
+        for _ in 0..4 {
+            breaker.record_failure();
+        }
         assert!(
             !breaker.is_open(),
-            "one failure after cooldown does not reopen the circuit"
+            "four failures after a clean close stay below the threshold"
         );
-        assert_eq!(
-            breaker.consecutive_failures(),
-            1,
-            "streak reset for the fresh window"
+    }
+
+    #[test]
+    fn test_closed_breaker_counts_to_threshold() {
+        let mut breaker = CircuitBreaker::new();
+        for _ in 0..4 {
+            breaker.record_failure();
+        }
+        assert!(
+            !breaker.is_open(),
+            "four consecutive failures stay below the threshold"
         );
+        breaker.record_failure();
+        assert!(breaker.is_open(), "the fifth failure opens the circuit");
     }
 
     #[test]

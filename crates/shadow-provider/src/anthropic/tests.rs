@@ -1325,10 +1325,26 @@ fn test_is_retryable_single_source() {
     assert!(!crate::is_retryable(&crate::ProviderError::InvalidRequest(
         "x".to_owned()
     )));
-    assert!(!crate::is_retryable(&crate::ProviderError::Upstream {
-        status: 500,
-        message: "server error".to_owned()
-    }));
+    // The transient 5xx gateway family (500 internal / 502 bad gateway /
+    // 504 gateway timeout) is retryable: an occasional blip at one of
+    // those statuses must not fail the whole turn when the retry budget is
+    // unspent. The permanent 4xx side of `Upstream` stays non-retryable.
+    for status in [500_u16, 502, 504] {
+        assert!(
+            crate::is_retryable(&crate::ProviderError::Upstream {
+                status,
+                message: "server error".to_owned()
+            }),
+            "HTTP {status} is a transient gateway failure"
+        );
+    }
+    assert!(
+        !crate::is_retryable(&crate::ProviderError::Upstream {
+            status: 400,
+            message: "bad request".to_owned()
+        }),
+        "HTTP 400 stays permanent"
+    );
 }
 
 #[test]
