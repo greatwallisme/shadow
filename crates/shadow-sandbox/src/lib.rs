@@ -85,6 +85,21 @@ pub const SANDBOX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 /// has `/lib64`.
 const DEFAULT_SYSTEM_READONLY_DIRS: [&str; 5] = ["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 
+/// Individually-mounted `/etc` files the jail needs to RUN binaries
+/// correctly, kept as an explicit list so the host's authentication
+/// database (`/etc/shadow`) and similar never ride into the jail. Each is
+/// existence-filtered at assembly like the system trees above.
+const DEFAULT_SYSTEM_READONLY_FILES: [&str; 8] = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/resolv.conf",
+    "/etc/localtime",
+    "/etc/ssl",
+];
+
 /// Sandbox errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -247,6 +262,9 @@ impl Sandbox {
                     "/proc".to_owned(),
                     "--dev".to_owned(),
                     "/dev".to_owned(),
+                    // A fresh empty tmpfs: jail-side /tmp writes live only
+                    // for the jailed process's lifetime and never reach the
+                    // host /tmp (see `check_path`'s note on /tmp).
                     "--tmpfs".to_owned(),
                     "/tmp".to_owned(),
                 ];
@@ -269,6 +287,22 @@ impl Sandbox {
                         cmd.push((*dir).to_owned());
                     }
                 }
+                // Individual `/etc` files: the dynamic loader cache, NSS
+                // name-service config, the uid/gid maps, DNS and timezone
+                // resolution, and the TLS trust store. A plain binary
+                // resolves and executes without these, but fails in
+                // hard-to-diagnose ways once it touches the network or
+                // looks up a user. Listed one by one — a whole-`/etc`
+                // bind would expose the host's auth database (`/etc/shadow`)
+                // and unrelated config into the jail.
+                for file in DEFAULT_SYSTEM_READONLY_FILES {
+                    let path = std::path::Path::new(file);
+                    if path.exists() {
+                        cmd.push("--ro-bind".to_owned());
+                        cmd.push((*file).to_owned());
+                        cmd.push((*file).to_owned());
+                    }
+                }
                 // SB-8 (batch 4c2): config mounts share the additional
                 // roots' F-5 self-heal — `--bind` with a missing source
                 // fails every launch outright, so a config root deleted
@@ -285,12 +319,17 @@ impl Sandbox {
                     cmd.push(render(path));
                     cmd.push(render(path));
                 }
-                for path in extra_writable {
+                // The per-call extras share the config mounts' missing-root
+                // self-heal (SB-8 discipline, now applied at this API rather
+                // than only at the CoreSandboxGate caller): an extra root
+                // deleted mid-session degrades to "not mounted" instead of
+                // failing every launch.
+                for path in extra_writable.iter().filter(|p| p.is_dir()) {
                     cmd.push("--bind".to_owned());
                     cmd.push(render(path));
                     cmd.push(render(path));
                 }
-                for path in extra_readonly {
+                for path in extra_readonly.iter().filter(|p| p.is_dir()) {
                     cmd.push("--ro-bind".to_owned());
                     cmd.push(render(path));
                     cmd.push(render(path));
@@ -320,12 +359,15 @@ impl Sandbox {
                     cmd.push("--volume".to_owned());
                     cmd.push(format!("{target}:{target}:ro,Z"));
                 }
-                for path in extra_writable {
+                // SB-8: the same missing-root self-heal as the bwrap arm,
+                // extended to the per-call extras (a vanished extra root
+                // degrades to "not mounted", never fails every launch).
+                for path in extra_writable.iter().filter(|p| p.is_dir()) {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
                     cmd.push(format!("{target}:{target}:Z"));
                 }
-                for path in extra_readonly {
+                for path in extra_readonly.iter().filter(|p| p.is_dir()) {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
                     cmd.push(format!("{target}:{target}:ro,Z"));
@@ -348,6 +390,14 @@ impl Sandbox {
     /// the sandbox imposes no boundary (performance-first default). The path is
     /// lexically normalized first, so a `../` escape that still "starts with"
     /// the mount root on raw components is rejected (contract 043).
+    ///
+    /// Note: this is a *boundary* admission check — "the path is inside a
+    /// declared mount" — not a promise about where a write lands. In
+    /// bubblewrap mode the jail's `/tmp` is a fresh `--tmpfs`, so a path
+    /// under `/tmp` that is declared writable passes this check but its
+    /// writes live only for the jailed process's lifetime (the sandboxed
+    /// shell sees one `/tmp`, the unsandboxed host another). Use a
+    /// project-root path for anything that must persist.
     ///
     /// # Errors
     ///

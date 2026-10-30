@@ -80,6 +80,17 @@ async fn test_sandbox_escape_rejected() {
                 Some(0),
                 "host file outside mounts must not be readable inside the jail"
             );
+            // The jail mounts the host auth database's SIBLINGS (passwd,
+            // group, ...) but never the auth database itself.
+            let shadow = exec_sandbox
+                .run(&["cat".to_owned(), "/etc/shadow".to_owned()])
+                .await
+                .expect("bwrap runs the shadow probe");
+            assert_ne!(
+                shadow.exit_code,
+                Some(0),
+                "the host auth database must not be readable inside the jail"
+            );
             // And a command inside the mounted system trees executes normally.
             let ok = exec_sandbox
                 .run(&[
@@ -172,13 +183,27 @@ async fn test_bwrap_default_system_mounts_reachable() {
     }
 }
 
-/// The host's default system trees (whatever subset exists here) for
-/// asserting the wrap face — mirrors `DEFAULT_SYSTEM_READONLY_DIRS`
+/// The host's default system trees and `/etc` runtime files (whatever
+/// subset exists here) for asserting the wrap face — mirrors
+/// `DEFAULT_SYSTEM_READONLY_DIRS` + `DEFAULT_SYSTEM_READONLY_FILES`
 /// existence-filtered.
 fn crate_system_dirs() -> Vec<String> {
     ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
         .iter()
-        .filter(|d| Path::new(d).is_dir())
+        .chain(
+            [
+                "/etc/ld.so.cache",
+                "/etc/ld.so.conf",
+                "/etc/nsswitch.conf",
+                "/etc/passwd",
+                "/etc/group",
+                "/etc/resolv.conf",
+                "/etc/localtime",
+                "/etc/ssl",
+            ]
+            .iter(),
+        )
+        .filter(|d| Path::new(d).exists())
         .map(|d| (*d).to_owned())
         .collect()
 }
@@ -1262,7 +1287,9 @@ async fn test_sandbox_check_path_admits_additional_root() {
         );
         assert!(
             gate.check_path(&PathBuf::from("/etc/passwd")).is_err(),
-            "an unrelated escape stays a violation"
+            "a path under the jail's /etc runtime files is NOT admitted: \
+             the jail mounts those files read-only, but check_path only \
+             admits configured/additional roots, and /etc is neither"
         );
     }
 }
@@ -1380,6 +1407,43 @@ async fn test_exec_skips_additional_root_deleted_mid_session() {
             "the tool domain is not taken down by the deletion"
         );
     }
+}
+
+#[tokio::test]
+async fn test_wrap_command_with_mounts_self_heals_vanished_extra_root() {
+    // The wrap API itself (not only the CoreSandboxGate production caller)
+    // must apply the missing-root self-heal to per-call extra mounts: a
+    // vanished extra root degrades to "not mounted" instead of emitting a
+    // `--bind` whose source no longer exists and failing every launch.
+    let boot = tempfile::tempdir().expect("boot mount");
+    let gone = tempfile::tempdir().expect("extra root");
+    let gone_path = gone.path().to_path_buf();
+    drop(gone); // The extra root is deleted before the wrap is assembled.
+    assert!(
+        !gone_path.is_dir(),
+        "test precondition: the extra root is really gone"
+    );
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![boot.path().to_path_buf()],
+        readonly: vec![],
+        image: None,
+    };
+    let sandbox = match Sandbox::init(config).await {
+        Ok(sandbox) => sandbox,
+        // Host without bwrap: the shape is asserted by the local_direct and
+        // config-mount tests above; init failed loudly (no silent downgrade).
+        Err(Error::Init(_)) => return,
+        Err(other) => panic!("unexpected init failure: {other:?}"),
+    };
+    let wrapped = sandbox.wrap_command_with_mounts("sh", &[gone_path], &[]);
+    assert!(
+        wrapped.windows(3).all(|w| {
+            !(w[0] == "--bind" || w[0] == "--ro-bind")
+                || (Path::new(&w[1]).is_dir() && Path::new(&w[2]).is_dir())
+        }),
+        "every emitted bind has an existing source (the vanished extra is skipped): {wrapped:?}"
+    );
 }
 
 #[tokio::test]
