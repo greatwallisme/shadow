@@ -559,6 +559,19 @@ fn migrate_header_with_steps(
         }
     }
     if let Some(obj) = header.as_object_mut() {
+        // Unconditional post-pass, every file version: default the `model`
+        // field when absent or null. An explicit null must normalize too —
+        // `SessionHeader.model` is a plain `String` and `#[serde(default)]`
+        // only covers a MISSING key, so a `null` left in place fails the
+        // later header parse with `Corrupt` even though the migration chain
+        // itself succeeded. Any writer (a future step, an external tool, a
+        // hand-edited file) can leave `null` in ANY version, not only v0.
+        match obj.get("model") {
+            None | Some(Value::Null) => {
+                obj.insert("model".to_owned(), Value::from(""));
+            }
+            Some(_) => {}
+        }
         obj.insert(
             "version".to_owned(),
             Value::from(u64::from(CURRENT_SESSION_VERSION)),
@@ -568,34 +581,18 @@ fn migrate_header_with_steps(
 }
 
 /// Applies one migration step to a header in place.
-fn apply_step(header: &mut Value, step: &MigrationStep) {
+fn apply_step(_header: &mut Value, step: &MigrationStep) {
     // Exhaustive on [`StepKind`]: a new kind must land here with its
-    // header-side semantics. An `EventRewrite` step is a header-side no-op
-    // BY DESIGN — its event transform rides the step (`event_step`) and
-    // `migrate_session` folds event lines through it; the step's version
-    // bump happens in `migrate_header_with_steps` regardless of the kind.
+    // header-side semantics. Every kind is a header-side no-op TODAY: an
+    // `EventRewrite` step's transform rides the step (`event_step`) and
+    // `migrate_session` folds event lines through it, and the one
+    // historical `HeaderIdentity` shape (defaulting the `model` field)
+    // moved to the unconditional post-pass in `migrate_header_with_steps`
+    // so it runs for EVERY file version, not only v0 -> v1. The step's
+    // version bump happens in `migrate_header_with_steps` regardless of the
+    // kind.
     match step.kind {
-        StepKind::HeaderIdentity => {
-            let Some(obj) = header.as_object_mut() else {
-                return;
-            };
-            if step.change.version == 1 {
-                // v0 -> v1: default the `model` field when absent or null (an
-                // explicit null must normalize too: `#[serde(default)]` does not
-                // apply to present-but-null values, so leaving null would fail the
-                // later header parse).
-                match obj.get("model") {
-                    None | Some(Value::Null) => {
-                        obj.insert("model".to_owned(), Value::from(""));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        // Header side of an event-level step: nothing to transform here.
-        // The event-side work is the step's own transform, folded by
-        // `migrate_session_with_steps` over every event line.
-        StepKind::EventRewrite => {}
+        StepKind::HeaderIdentity | StepKind::EventRewrite => {}
     }
 }
 
@@ -813,5 +810,52 @@ mod tests {
                 step.change.version
             );
         }
+    }
+
+    #[test]
+    fn test_model_null_normalizes_for_every_file_version() {
+        // `SessionHeader.model` is a plain `String`: a `model: null` left in
+        // place by ANY writer (a future step, an external tool, a hand edit)
+        // fails the later header parse with `Corrupt` — the normalization is
+        // an unconditional post-pass, not a v0→v1 step side effect. Prove a
+        // null `model` parses AFTER migration for a spread of file versions,
+        // including the current one (whose step list is empty).
+        for version in [0_u32, 1, 5, 17, CURRENT_SESSION_VERSION] {
+            let header = format!(
+                "{{\"format\":\"shadow-session\",\"version\":{version},\"session_id\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"model\":null}}"
+            );
+            let migrated = migrate_header(&header)
+                .unwrap_or_else(|e| panic!("version {version} migrates: {e}"));
+            let parsed: shadow_protocol::SessionHeader =
+                serde_json::from_value(migrated.header.clone())
+                    .unwrap_or_else(|e| panic!("version {version} header parses: {e}"));
+            assert_eq!(
+                parsed.model, "",
+                "version {version} defaults the null model"
+            );
+        }
+    }
+
+    #[test]
+    fn test_model_null_post_pass_is_unconditional_not_a_step() {
+        // A current-version file applies ZERO steps, so the normalization
+        // cannot ride a step's applicability — it must be the post-pass.
+        // This is the regression shape: a v34 file with `model: null` must
+        // still come back parseable.
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":{CURRENT_SESSION_VERSION},\"session_id\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"model\":null}}"
+        );
+        let migrated = migrate_header(&header).expect("the current file migrates");
+        assert!(
+            migrated.applied.is_empty(),
+            "no step applies to a current-version file"
+        );
+        assert!(
+            migrated
+                .header
+                .get("model")
+                .is_some_and(|m| m.as_str() == Some("")),
+            "the post-pass still normalized the null model"
+        );
     }
 }
