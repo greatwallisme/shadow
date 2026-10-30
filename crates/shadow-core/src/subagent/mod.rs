@@ -2422,7 +2422,11 @@ impl TaskRunner {
     /// the handle is the same object no matter which wrapper installed it.
     #[must_use]
     pub fn at_depth(runtime: Arc<SubagentRuntime>, depth: u32) -> Self {
-        let _unused = runtime.self_handle.set(Arc::downgrade(&runtime));
+        // Install the self-handle only once; a second `at_depth` on the same
+        // runtime shares the one handle (the comment above: "every depth
+        // handout shares the one runtime"), so a failed `set` on a repeat
+        // call is expected, not an error to bury.
+        let _ = runtime.self_handle.set(Arc::downgrade(&runtime));
         Self {
             runtime,
             events: Arc::new(std::sync::Mutex::new(Vec::new())),

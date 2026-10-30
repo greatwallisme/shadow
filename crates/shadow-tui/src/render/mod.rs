@@ -77,7 +77,11 @@ const MAX_INPUT_ROWS: u16 = 5;
 fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
     let mut cells = 0usize;
     for (idx, ch) in text.char_indices() {
-        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        // A control/zero-width character has UNKNOWN display width; count it
+        // as ONE cell rather than zero so a run of them cannot make `cells`
+        // stall at 0 and let the whole (unbounded) line through the budget
+        // walk. The conservative 1 is a ceiling, not a measurement.
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
         // A glyph wider than the whole budget can never fit any row: skip
         // it, exactly like the `Renderer::input_lines` walk does, so the
         // walk always makes progress even on degenerate widths.
@@ -10520,6 +10524,23 @@ mod tests {
         // the skip guard drops them from the view, and the walk returns the
         // whole text — progress is preserved, no infinite loop.
         assert_eq!(wrap_cells_prefix("abc", 0), "abc");
+    }
+
+    #[test]
+    fn test_wrap_cells_control_char_counts_as_one() {
+        // A control character has UNKNOWN display width (UnicodeWidthChar
+        // returns None); it must count as ONE cell (a conservative ceiling)
+        // so a run of them cannot stall the cell counter at 0 and let an
+        // unbounded line through the budget walk. (A zero-width space like
+        // U+200B has a KNOWN width of 0 — that is a different, deliberate
+        // case and is not what this guard is for.)
+        let control_run = "\u{7f}\u{7f}ab";
+        // Budget 3: the two control chars consume 2 cells (counted as one
+        // each), then "a" is the 3rd; "b" would exceed.
+        assert_eq!(wrap_cells_prefix(control_run, 3), "\u{7f}\u{7f}a");
+        // Budget 2 with two control chars + "a": the two control chars fill
+        // the budget exactly, so the walk stops there and "a" is left out.
+        assert_eq!(wrap_cells_prefix("\u{7f}\u{7f}a", 2), "\u{7f}\u{7f}");
     }
 
     #[test]

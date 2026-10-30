@@ -132,57 +132,28 @@ impl ChangeLog {
         change: BreakingChange,
         automatic: &str,
     ) -> Result<(), VersioningError> {
-        if automatic.trim().is_empty() {
-            return Err(VersioningError::MissingMigration {
-                surface: change.surface.as_str().to_owned(),
-                description: change.description.clone(),
-            });
-        }
-        let last = self
-            .steps
-            .iter()
-            .map(|s| &s.change)
-            .filter(|c| c.surface == change.surface)
-            .map(|c| c.version)
-            .max()
-            .unwrap_or_default();
-        if change.version <= last {
-            return Err(VersioningError::VersionRegression {
-                surface: change.surface.as_str().to_owned(),
-                attempted: change.version,
-                last,
-            });
-        }
-        self.steps.push(MigrationStep {
+        // Every shipped step is a header-identity today, so the registration
+        // face records that constant. The mirror is enforced by the GUARD,
+        // not by this signature: `test_shipped_changelog_matches_migration_registry`
+        // compares the two session ledgers' `(version, kind)` pairs, so the
+        // first `StepKind::EventRewrite` step in the migration table turns
+        // that test red until registration grows the kind too.
+        self.push_step(
             change,
-            automatic: automatic.to_owned(),
-            // Every shipped step is a header-identity today, so the
-            // registration face records that constant. The mirror is
-            // enforced by the GUARD, not by this signature:
-            // `test_shipped_changelog_matches_migration_registry` compares
-            // the two session ledgers' `(version, kind)` pairs, so the
-            // first `StepKind::EventRewrite` step in the migration table
-            // turns that test red until registration grows the kind too.
-            kind: crate::migration::StepKind::HeaderIdentity,
-            event_transform: None,
-        });
-        Ok(())
+            automatic,
+            crate::migration::StepKind::HeaderIdentity,
+        )
     }
 
-    /// Registers an EVENT-REWRITE step (contract 234, the first destructive
-    /// session step): the ledger's `kind` must match the migration table's,
-    /// and the table's step carries a real transform — the mirror guard
-    /// `test_shipped_changelog_matches_migration_registry` compares the
-    /// `(version, kind, description)` triples, so this face exists precisely
-    /// so a rewriting step can be declared honestly instead of being forced
-    /// through [`Self::register`]'s header-identity constant.
-    ///
-    /// The transform itself lives on the migration table's step (that is the
-    /// executable side); this registration records the SURFACE FACT.
-    pub fn register_event_step(
+    /// Shared registration body: the empty-migration check and the
+    /// per-surface strictly-increasing version check are identical for
+    /// every step kind, so they live here once — a new kind adds an arm at
+    /// the constructor, not a second copy of the validation.
+    fn push_step(
         &mut self,
         change: BreakingChange,
         automatic: &str,
+        kind: crate::migration::StepKind,
     ) -> Result<(), VersioningError> {
         if automatic.trim().is_empty() {
             return Err(VersioningError::MissingMigration {
@@ -208,10 +179,28 @@ impl ChangeLog {
         self.steps.push(MigrationStep {
             change,
             automatic: automatic.to_owned(),
-            kind: crate::migration::StepKind::EventRewrite,
+            kind,
             event_transform: None,
         });
         Ok(())
+    }
+
+    /// Registers an EVENT-REWRITE step (contract 234, the first destructive
+    /// session step): the ledger's `kind` must match the migration table's,
+    /// and the table's step carries a real transform — the mirror guard
+    /// `test_shipped_changelog_matches_migration_registry` compares the
+    /// `(version, kind, description)` triples, so this face exists precisely
+    /// so a rewriting step can be declared honestly instead of being forced
+    /// through [`Self::register`]'s header-identity constant.
+    ///
+    /// The transform itself lives on the migration table's step (that is the
+    /// executable side); this registration records the SURFACE FACT.
+    pub fn register_event_step(
+        &mut self,
+        change: BreakingChange,
+        automatic: &str,
+    ) -> Result<(), VersioningError> {
+        self.push_step(change, automatic, crate::migration::StepKind::EventRewrite)
     }
 
     /// All registered migration steps, in registration order.
@@ -963,6 +952,35 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive command only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v11 registration registers");
+    // The v1 frozen permission-flow baseline really shipped (the frozen-flow
+    // snapshot in shadow-execpolicy's tests): the ledger starts at v1 = the
+    // frozen baseline so a future breaking permission-flow change has a v1
+    // baseline to register against — without it the ledger reads as "this
+    // surface has not started" and a breaking change can register as v1,
+    // hiding that a baseline existed.
+    log.register(
+        BreakingChange {
+            version: 1,
+            surface: Surface::Permission,
+            description: "v1 frozen permission-flow baseline".to_owned(),
+        },
+        "permission: frozen v1 baseline — no data migration",
+    )
+    .expect("shipped permission v1 baseline registers");
+    // The v1 frozen MCP-configuration baseline really shipped (the frozen
+    // [mcp.servers.<name>] vocabulary snapshot in shadow-config's tests):
+    // same six-surface-ledger completion as Sdk/Config — a breaking MCP
+    // config change registers as v2 against this baseline, never as a
+    // pretending v1.
+    log.register(
+        BreakingChange {
+            version: 1,
+            surface: Surface::Mcp,
+            description: "v1 frozen MCP configuration baseline".to_owned(),
+        },
+        "mcp: frozen v1 baseline — no data migration",
+    )
+    .expect("shipped mcp v1 baseline registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

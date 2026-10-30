@@ -674,7 +674,12 @@ impl AgentLoop {
                 reason: crate::compaction::CompactionReason::Manual
                     .as_str()
                     .to_owned(),
-                strategy: "full".to_owned(),
+                // A direction-bounded round is a PARTIAL strategy, not full:
+                // labeling it "full" would mis-attribute it on the audit face
+                // (a partial round summarizes only one side of the pivot).
+                // The `mode` field still carries the direction ("from" /
+                // "up_to") so both faces stay distinct.
+                strategy: "partial".to_owned(),
                 tokens_before: outcome.tokens_before,
                 tokens_after: outcome.tokens_after,
                 summary: Some(outcome.summary),

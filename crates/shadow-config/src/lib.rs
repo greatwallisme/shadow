@@ -689,55 +689,24 @@ fn merge_all_layers(
     let trusted = loader.trusted;
     layers::deep_merge(acc, loader.default.clone());
 
-    if let Some(table) = loader.managed.clone() {
-        merge_layer(
-            acc,
-            Layer::Managed,
-            table,
-            None,
-            violations,
-            true,
-            shape_warnings,
-        );
-    }
-    if let Some(path) = &loader.managed_path
-        && let Some(table) = read_if_exists(path)?
-    {
-        merge_layer(
-            acc,
-            Layer::Managed,
-            table,
-            Some(path),
-            violations,
-            true,
-            shape_warnings,
-        );
-    }
-
-    if let Some(table) = loader.global.clone() {
-        merge_layer(
-            acc,
-            Layer::Global,
-            table,
-            None,
-            violations,
-            true,
-            shape_warnings,
-        );
-    }
-    if let Some(path) = &loader.global_path
-        && let Some(table) = read_if_exists(path)?
-    {
-        merge_layer(
-            acc,
-            Layer::Global,
-            table,
-            Some(path),
-            violations,
-            true,
-            shape_warnings,
-        );
-    }
+    merge_file_layer(
+        acc,
+        Layer::Managed,
+        loader.managed.clone(),
+        loader.managed_path.as_deref(),
+        violations,
+        true,
+        shape_warnings,
+    )?;
+    merge_file_layer(
+        acc,
+        Layer::Global,
+        loader.global.clone(),
+        loader.global_path.as_deref(),
+        violations,
+        true,
+        shape_warnings,
+    )?;
 
     // Set only when the project main file actually loaded (contract
     // 125 R7): an absent project file must not anchor config-relative
@@ -768,30 +737,15 @@ fn merge_all_layers(
         }
     }
 
-    if let Some(table) = loader.local.clone() {
-        merge_layer(
-            acc,
-            Layer::Local,
-            table,
-            None,
-            violations,
-            trusted,
-            shape_warnings,
-        );
-    }
-    if let Some(path) = &loader.local_path
-        && let Some(table) = read_if_exists(path)?
-    {
-        merge_layer(
-            acc,
-            Layer::Local,
-            table,
-            Some(path),
-            violations,
-            trusted,
-            shape_warnings,
-        );
-    }
+    merge_file_layer(
+        acc,
+        Layer::Local,
+        loader.local.clone(),
+        loader.local_path.as_deref(),
+        violations,
+        trusted,
+        shape_warnings,
+    )?;
 
     let (env_table, env_collisions) = env_layer(loader.env.as_ref());
     merge_layer(
@@ -816,6 +770,36 @@ fn merge_all_layers(
     }
 
     Ok(main_config_dir)
+}
+
+/// Merges one file-backed layer: an inline `table` (when present) and a
+/// `path` file (when present and readable), each through `merge_layer`.
+fn merge_file_layer(
+    acc: &mut Table,
+    layer: Layer,
+    table: Option<Table>,
+    path: Option<&Path>,
+    violations: &mut Vec<SecurityViolation>,
+    trusted: bool,
+    shape_warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    if let Some(table) = table {
+        merge_layer(acc, layer, table, None, violations, trusted, shape_warnings);
+    }
+    if let Some(path) = path
+        && let Some(table) = read_if_exists(path)?
+    {
+        merge_layer(
+            acc,
+            layer,
+            table,
+            Some(path),
+            violations,
+            trusted,
+            shape_warnings,
+        );
+    }
+    Ok(())
 }
 
 /// Merges one layer into the accumulator, enforcing the security-key

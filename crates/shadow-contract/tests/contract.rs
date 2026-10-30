@@ -238,6 +238,24 @@ fn test_shipped_changelog_registered() {
         }),
         "the shipped config registration must be present"
     );
+    // Six-surface ledger completion (the structural invariant, not just a
+    // comment): every frozen surface — Session, Cli, Sdk, Config,
+    // Permission, Mcp — must have a v1 baseline registered so a future
+    // breaking change registers as v2 against a real baseline, never as a
+    // pretending v1.
+    for surface in [
+        shadow_contract::Surface::Session,
+        shadow_contract::Surface::Cli,
+        shadow_contract::Surface::Sdk,
+        shadow_contract::Surface::Config,
+        shadow_contract::Surface::Permission,
+        shadow_contract::Surface::Mcp,
+    ] {
+        assert!(
+            log.latest_version(surface) >= 1,
+            "surface {surface:?} must have a v1 baseline registered (six-surface ledger)"
+        );
+    }
 }
 
 #[test]
