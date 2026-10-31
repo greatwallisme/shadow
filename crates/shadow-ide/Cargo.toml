@@ -1,0 +1,41 @@
+[package]
+name = "shadow-ide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "IDE integration: shadow CLI senses the editor's active file and selection via WebSocket (contract REQ-SHADOW-049)."
+keywords = ["agent", "harness", "ide", "vscode", "websocket"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+futures = { workspace = true }
+# The home-directory single source (REQ-SHADOW-049-DISCOVER): the lock
+# directory lives under `~/.shadow/ide/`, resolved through the same
+# platform-aware helper every other crate uses.
+shadow-protocol = { path = "../shadow-protocol" }
+# WebSocket client for the IDE event channel (REQ-SHADOW-049-WS): the
+# extension speaks JSON-RPC 2.0 over WebSocket; the crate is a pure client,
+# loopback-only, authenticated by a per-activation token from the lock file.
+tokio-tungstenite = "0.30.0"
+# PID-alive probe for stale-lock detection (REQ-SHADOW-049-DISCOVER):
+# signal 0 on unix, OpenProcess/SYNCHRONIZE on windows.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
