@@ -9665,7 +9665,7 @@ async fn test_user_prompt_expansion_fires_before_submit_face() {
     let mut agent = AgentLoop::new(provider, registry, context);
     agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
     agent
-        .submit_expanded_prompt("final prompt")
+        .submit_expanded_prompt("final prompt", "")
         .expect("submits");
     agent.run_turn().await.expect("turn runs");
     let recorded = std::fs::read_to_string(&marker).expect("both faces fired");
@@ -16406,6 +16406,7 @@ fn test_hook_event_unreachable_set_matches_rejection() {
                 },
                 shadow_hooks::HookEvent::UserPromptSubmit => EventKind::UserPrompt {
                     text: "t".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
                 shadow_hooks::HookEvent::PreToolUse => EventKind::ToolCall {

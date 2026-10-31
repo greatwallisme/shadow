@@ -446,6 +446,7 @@ impl AgentLoop {
             }
             let prompt_kind = EventKind::UserPrompt {
                 text: prompt,
+                display_text: String::new(),
                 images: Vec::new(),
             };
             if self.hooks_installed()
@@ -3073,6 +3074,7 @@ impl AgentLoop {
         for line in source() {
             let kind = EventKind::UserPrompt {
                 text: line.clone(),
+                display_text: String::new(),
                 images: Vec::new(),
             };
             self.emit_tail_injection(events, turn_id, line, kind);

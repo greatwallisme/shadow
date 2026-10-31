@@ -803,12 +803,27 @@ impl AgentLoop {
     /// ONLY persistence face for an uploaded image, replayed on resume.
     #[must_use]
     pub fn user_prompt_event(&self, text: &str, images: Vec<UserImagePart>) -> Event {
+        self.user_prompt_event_with_display(text, String::new(), images)
+    }
+
+    /// Builds a `UserPrompt` event with a separate operator-facing display
+    /// text (what the operator actually typed, before harness-side expansion).
+    /// When `display_text` is empty the event degenerates to the plain form
+    /// (`display_text` is skipped in serialization).
+    #[must_use]
+    pub fn user_prompt_event_with_display(
+        &self,
+        text: &str,
+        display_text: String,
+        images: Vec<UserImagePart>,
+    ) -> Event {
         Event {
             seq: 0,
             ts: self.deps.now(),
             turn_id: self.next_turn_id(),
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text,
                 images,
             },
             origin: None,
@@ -848,14 +863,26 @@ impl AgentLoop {
     /// face — at the turn head the expansion face fires first, with the
     /// final (expanded) prompt as the message payload.
     ///
+    /// `display_text` carries what the operator actually typed (e.g.
+    /// `/commit fix the footer`) so the TUI can render the operator's
+    /// line instead of the expanded body. Pass an empty string when the
+    /// submitted text IS the operator's line (no expansion).
+    ///
     /// # Errors
     ///
     /// Returns [`LoopError::InvalidInject`] under the same conditions as
     /// [`Self::submit_prompt`].
-    pub fn submit_expanded_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
-        let event = self.submit_prompt(text)?;
+    pub fn submit_expanded_prompt(
+        &mut self,
+        text: &str,
+        display_text: &str,
+    ) -> Result<Event, LoopError> {
+        self.inject(text)?;
+        // Contract 163 review fix F6: only a REAL submission arms the
+        // `user_prompt_submit` hook face (same semantics as `submit_prompt`).
+        self.hook_plane.hand_off_prompt(text);
         self.hook_plane.arm_prompt_expansion();
-        Ok(event)
+        Ok(self.user_prompt_event_with_display(text, display_text.to_owned(), Vec::new()))
     }
 
     /// Submits a prompt carrying image parts (contract 181) — the image

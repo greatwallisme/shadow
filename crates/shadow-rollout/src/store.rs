@@ -3153,11 +3153,16 @@ fn redact_event(event: &Event) -> Event {
             tool_name: tool_name.clone(),
             arguments: redact_tool_arguments(arguments),
         },
-        EventKind::UserPrompt { text, images } => EventKind::UserPrompt {
+        EventKind::UserPrompt {
+            text,
+            display_text,
+            images,
+        } => EventKind::UserPrompt {
             // A user prompt can embed `api_key = sk-...` shaped text; the same
             // workspace-wide text redaction the audit pipeline applies scrubs
             // it before export (contract 049 — both surfaces sanitize it).
             text: shadow_audit::sanitize_text(text),
+            display_text: shadow_audit::sanitize_text(display_text),
             // The redacted export face (contract 181): the projection IS the
             // export, so image payloads ride it verbatim like the session
             // JSONL face (the audit record face is the one that redacts).
@@ -3643,6 +3648,7 @@ mod tests {
             turn_id: format!("t{n}"),
             kind: EventKind::UserPrompt {
                 text: format!("concurrent {n}"),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -5181,6 +5187,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -5603,6 +5610,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "hi".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -5663,6 +5671,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "parent prompt".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -5684,6 +5693,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "api_key = sk-branch-secret".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -5867,6 +5877,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "go".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -5916,6 +5927,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "go".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -6150,6 +6162,7 @@ mod tests {
             turn_id: "ext".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "external".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -6375,6 +6388,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "the api_key=sk-abc123 was rejected".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -6505,6 +6519,7 @@ mod tests {
                 "UserPrompt",
                 EventKind::UserPrompt {
                     text: "note api_key=sk-up222".to_owned(),
+                    display_text: String::new(),
                     images: vec![],
                 },
                 "sk-up222",
@@ -7401,6 +7416,7 @@ mod tests {
                 turn_id: "t".to_owned(),
                 kind: EventKind::UserPrompt {
                     text: bearer.to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
                 origin: None,
@@ -7904,6 +7920,7 @@ mod tests {
         let batch = vec![
             parent(EventKind::UserPrompt {
                 text: "delegate".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             }),
             child(EventKind::SubagentStart {
@@ -8030,6 +8047,7 @@ mod tests {
                     turn_id: "turn-1".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "next".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -8185,6 +8203,7 @@ mod tests {
                 turn_id: "turn-1".to_owned(),
                 kind: EventKind::UserPrompt {
                     text: "what is this".to_owned(),
+                    display_text: String::new(),
                     images: vec![shadow_protocol::UserImagePart {
                         media_type: "image/png".to_owned(),
                         data_base64: "aGVsbG8=".to_owned(),
@@ -8216,6 +8235,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -9533,6 +9553,7 @@ mod tests {
                     turn_id: "t1".to_owned(),
                     kind: shadow_protocol::EventKind::UserPrompt {
                         text: "hi".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,

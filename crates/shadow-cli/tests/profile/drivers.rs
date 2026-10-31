@@ -192,6 +192,7 @@ fn scripted_events(seq: u64, turn: u32) -> Vec<Event> {
                 text: format!(
                     "profile soak turn {turn}: review the module layout and summarize findings"
                 ),
+                display_text: String::new(),
                 images: Vec::new(),
             },
         ),

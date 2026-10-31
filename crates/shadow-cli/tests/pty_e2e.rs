@@ -917,8 +917,8 @@ fn test_pty_skill_submission_expands_at_submit() {
         "the skill body is the user message: {jsonl:?}"
     );
     assert!(
-        !jsonl.contains("\"/pty-probe\""),
-        "the command line itself never persists as the prompt: {jsonl:?}"
+        !jsonl.contains("\"text\\\":\\\"/pty-probe\""),
+        "the command line itself never persists as the model text: {jsonl:?}"
     );
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);

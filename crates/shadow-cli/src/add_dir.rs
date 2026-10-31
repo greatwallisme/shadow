@@ -854,6 +854,7 @@ mod tests {
             turn_id: "t".to_owned(),
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: "legacy".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,

@@ -600,6 +600,7 @@ fn test_checkpoint_disabled_engine_stands_down() {
         turn_id: "turn-1".to_owned(),
         kind: EventKind::UserPrompt {
             text: "hi".to_owned(),
+            display_text: String::new(),
             images: Vec::new(),
         },
         origin: None,

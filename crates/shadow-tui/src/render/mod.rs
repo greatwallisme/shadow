@@ -2464,7 +2464,11 @@ pub struct Model {
     /// when the submitted line is an expansion product (skill line / MCP
     /// prompt); the submit path consumes it into
     /// `AgentLoop::submit_expanded_prompt` — one shot per submission.
+    /// `display_line` carries the operator-facing text (what the operator
+    /// actually typed) so the TUI renders that instead of the expanded
+    /// body. Empty = no separate display text.
     pub pending_expanded_submission: bool,
+    pub pending_display_line: String,
     /// Streamed assistant text (archive; contract 010 semantics preserved).
     pub text: TextBuffer,
     /// Render timeline: user blocks, assistant markdown blocks, notices.
@@ -3666,6 +3670,7 @@ impl Model {
     pub fn new() -> Self {
         Self {
             pending_expanded_submission: false,
+            pending_display_line: String::new(),
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
             blocks: VecDeque::new(),
             turn: None,
@@ -4074,10 +4079,23 @@ impl Model {
                     "skill '{skill}' activated via {source}"
                 )));
             }
-            EventKind::UserPrompt { text, images } => {
+            EventKind::UserPrompt {
+                text,
+                display_text,
+                images,
+            } => {
                 // Contract 181: an upload lands as text plus one summary
                 // notice per image (the timeline never renders pixels).
-                self.push_user_block(text, event.seq);
+                // The display_text field carries the operator-facing line
+                // (what the operator actually typed) — when present the
+                // TUI renders that instead of the model-facing text (the
+                // expanded skill body or `<ide-context>` block).
+                let display = if display_text.is_empty() {
+                    text
+                } else {
+                    display_text
+                };
+                self.push_user_block(display, event.seq);
                 for image in images {
                     self.push_notice(Notice::info(format!(
                         "[image {} {} bytes]",

@@ -397,12 +397,171 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                     }
                 }
                 RouteOutcome::Handled => {}
-                // Only a genuine Prompt route drives a turn: submission,
+                // A genuine Prompt route drives a turn: submission,
                 // live broadcast consumption and terminal persistence
-                // live in `drive_turn` (extracted verbatim from this
-                // arm). The carried text is the EFFECTIVE prompt — a
-                // skill line arrives here already expanded (contract
-                // 142 revision).
+                // live in `drive_turn`. The carried text is the EFFECTIVE
+                // prompt — a skill line arrives here already expanded
+                // (contract 142 revision). `TurnWithDisplay` carries a
+                // separate operator-facing display text for expansions
+                // where the model text and the display text diverge
+                // (skill body / `<ide-context>` injection).
+                RouteOutcome::TurnWithDisplay {
+                    model_text,
+                    display_text,
+                } => {
+                    let mut effective = model_text;
+                    let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
+                    let mut chain_display = display_text;
+                    'chain_display: loop {
+                        match drive_turn(
+                            &effective,
+                            &chain_display,
+                            chain_origin,
+                            agent,
+                            model,
+                            &mut *terminal,
+                            renderer,
+                            store.as_ref(),
+                            session_id.as_deref(),
+                            branch,
+                            approval_gate,
+                            &mut *notify_rx,
+                            question_gate,
+                            &mut *question_rx,
+                            tool_context,
+                            recaller_shared.clone(),
+                            memory_arms,
+                            history.as_ref(),
+                            &mut *rx,
+                            shutdown_rx.clone(),
+                            cancel,
+                            &mut *router,
+                            &mut *prompt,
+                            &mut *history_nav,
+                            debug_tx.as_ref(),
+                            &mut *title_pending,
+                            rewake_chain,
+                            diag.as_ref(),
+                            &mut *diag_alert_rx,
+                        )
+                        .await
+                        {
+                            TurnDrive::Exit => return Ok(InputFlow::Exit),
+                            TurnDrive::Handled => break,
+                            TurnDrive::Queued(next) => {
+                                let mut next = next;
+                                loop {
+                                    record_drained_submission(
+                                        history.as_ref(),
+                                        session_id.as_deref(),
+                                        &next,
+                                        &mut *history_nav,
+                                        &mut *history_entries_session,
+                                    );
+                                    if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                                        terminal.draw(|frame| renderer.draw(frame, model))?;
+                                    }
+                                    let line = next.text.clone();
+                                    chain_origin = next.origin;
+                                    match submit_route(
+                                        &line,
+                                        agent,
+                                        model,
+                                        &mut *terminal,
+                                        renderer,
+                                        store.as_ref(),
+                                        session_id,
+                                        runtime_effort,
+                                        &mut *prompt,
+                                        &mut *router,
+                                        &mut *exec_counter,
+                                        &mut *rx,
+                                        shutdown_rx.clone(),
+                                        tool_context,
+                                        recaller,
+                                        &mut *dream,
+                                        memory_tx.as_ref(),
+                                        dispatcher,
+                                        flags,
+                                        command_profile,
+                                        sources,
+                                        &mut *mcp_background,
+                                        mcp_reports,
+                                        mcp_failed,
+                                        mcp_face,
+                                        &mut *resume_all,
+                                        &mut *rename_target,
+                                        &mut *rewind_checkpoints,
+                                        &mut *skills,
+                                        &mut *config_text,
+                                        &mut *local_config_text,
+                                        &mut *hinted_config_text,
+                                        no_approve,
+                                        project_trusted,
+                                        lua_hooks,
+                                        &mut *commands_baseline,
+                                        runtime_mode,
+                                        &mut *reload_signal_rx,
+                                        &mut *reload_watcher_stop,
+                                        additional_signal_tx.as_ref(),
+                                        &mut *additional_watcher_stops,
+                                        !model.startup_profile.is_minimal(),
+                                        &mut *branch,
+                                        &mut *ide_client,
+                                        ide_cache,
+                                    )
+                                    .await
+                                    {
+                                        RouteOutcome::Exit => {
+                                            if let Some(bg) = dream.as_ref() {
+                                                bg.stop.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                            return Ok(InputFlow::Exit);
+                                        }
+                                        RouteOutcome::Reloaded(rescanned) => {
+                                            if let Some(fresh) = rescanned {
+                                                *lua_commands = fresh.commands;
+                                                *lua_hooks = fresh.hooks;
+                                            }
+                                            *commands_baseline = swap_command_table(
+                                                &mut *dispatcher,
+                                                &agent.tool_context().cwd().get(),
+                                                project_trusted,
+                                                lua_commands,
+                                                skills,
+                                                command_profile,
+                                                model,
+                                                &mut *sources,
+                                                crate::run::global_commands_dir().as_deref(),
+                                            );
+                                        }
+                                        RouteOutcome::Handled => match model.queued.pop_first() {
+                                            Some(entry) => next = entry,
+                                            None => break 'chain_display,
+                                        },
+                                        RouteOutcome::Turn(next_effective) => {
+                                            effective = next_effective;
+                                            chain_display = String::new();
+                                            continue 'chain_display;
+                                        }
+                                        RouteOutcome::TurnWithDisplay {
+                                            model_text,
+                                            display_text,
+                                        } => {
+                                            effective = model_text;
+                                            chain_display = display_text;
+                                            continue 'chain_display;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    invalidate_history_recall(&mut *history_nav, &mut *history_entries_session);
+                }
                 RouteOutcome::Turn(effective) => {
                     // Contract 223: the drain chain. A turn that finishes
                     // with a non-empty queue hands its head line back and
@@ -424,9 +583,11 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                     // reaches here) is a USER prompt: history was already
                     // recorded above and the memory faces run.
                     let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
+                    let mut chain_display = String::new();
                     'chain: loop {
                         match drive_turn(
                             &effective,
+                            &chain_display,
                             chain_origin,
                             agent,
                             model,
@@ -589,6 +750,15 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         }
                                         RouteOutcome::Turn(next_effective) => {
                                             effective = next_effective;
+                                            chain_display = String::new();
+                                            continue 'chain;
+                                        }
+                                        RouteOutcome::TurnWithDisplay {
+                                            model_text,
+                                            display_text,
+                                        } => {
+                                            effective = model_text;
+                                            chain_display = display_text;
                                             continue 'chain;
                                         }
                                     }

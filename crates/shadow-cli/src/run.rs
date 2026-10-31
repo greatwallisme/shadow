@@ -1002,7 +1002,7 @@ pub(crate) fn reconstruct_messages_stamped(
             continue;
         }
         match &event.kind {
-            EventKind::UserPrompt { text, images } => {
+            EventKind::UserPrompt { text, images, .. } => {
                 state.flush_pending_assistant();
                 state.drain_deferred_reminders();
                 if images.is_empty() {
@@ -6026,6 +6026,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "original".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -6095,6 +6096,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "what is this".to_owned(),
+                        display_text: String::new(),
                         images: vec![shadow_protocol::UserImagePart {
                             media_type: "image/png".to_owned(),
                             data_base64: "aGVsbG8=".to_owned(),
@@ -6331,6 +6333,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "pre-compaction history".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6352,6 +6355,7 @@ mod tests {
                 "turn-2",
                 EventKind::UserPrompt {
                     text: "post-compaction prompt".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6401,6 +6405,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6441,6 +6446,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6510,6 +6516,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6599,6 +6606,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: body.clone(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             );
@@ -7005,6 +7013,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7068,6 +7077,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7107,6 +7117,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7142,6 +7153,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -8453,6 +8465,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -8614,6 +8627,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -8668,6 +8682,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -8970,6 +8985,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "go".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9030,6 +9046,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "继续".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9070,6 +9087,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "go".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -12343,6 +12361,7 @@ shadow.register_tool(
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "go".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12430,6 +12449,7 @@ shadow.register_tool(
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12533,6 +12553,7 @@ shadow.register_tool(
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12813,6 +12834,7 @@ shadow.register_tool(
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "q".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -13007,6 +13029,7 @@ shadow.register_tool(
             "turn-1",
             EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
         )

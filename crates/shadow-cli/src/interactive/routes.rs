@@ -115,12 +115,17 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Prompt => {
             // REQ-SHADOW-049-INJECT: prepend the IDE context block when the
             // cache holds a selection or an active file. The injection is
-            // read at submit time, never at notification time.
+            // read at submit time, never at notification time. The display
+            // text is the operator's original line — the TUI renders that
+            // instead of the `<ide-context>` block.
             let ide_block = shadow_ide::render_ide_context(&ctx.ide_cache.get());
             if ide_block.is_empty() {
                 RouteOutcome::Turn(line.to_owned())
             } else {
-                RouteOutcome::Turn(format!("{ide_block}{line}"))
+                RouteOutcome::TurnWithDisplay {
+                    model_text: format!("{ide_block}{line}"),
+                    display_text: line.to_owned(),
+                }
             }
         }
         SubmitRoute::CompactSelect => on_compact_select(ctx),
@@ -540,9 +545,14 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
         // Contract 229: the skill line IS an expansion — the
         // submit path routes the effective text through
         // `submit_expanded_prompt` so the expansion face fires at
-        // the turn head before `user_prompt_submit`.
+        // the turn head before `user_prompt_submit`. The display
+        // text is the operator's original line (e.g. `/commit args`),
+        // not the expanded body.
         model.pending_expanded_submission = true;
-        return RouteOutcome::Turn(expanded);
+        return RouteOutcome::TurnWithDisplay {
+            model_text: expanded,
+            display_text: line.clone(),
+        };
     }
     // Contract 183 revision: a host-only command submitted WITH
     // arguments gets the accurate "takes no arguments" notice — the

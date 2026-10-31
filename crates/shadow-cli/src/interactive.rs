@@ -2422,6 +2422,15 @@ pub(crate) enum RouteOutcome {
     /// revision — the expansion, never the command line, is the user
     /// message).
     Turn(String),
+    /// The line drives a turn with a separate operator-facing display text:
+    /// `model_text` is what the model sees (possibly expanded), `display_text`
+    /// is what the operator actually typed (rendered by the TUI instead of
+    /// the model text). Used for skill expansions and `<ide-context>`
+    /// injections where the display and model faces diverge.
+    TurnWithDisplay {
+        model_text: String,
+        display_text: String,
+    },
     /// The line was fully handled; the caller `continue`s its loop.
     Handled,
     /// A manual `/reload` applied (REQ-SHADOW-043-CLI): the caller swaps
@@ -5259,6 +5268,7 @@ mod tests {
                     turn_id: "turn-1".to_owned(),
                     kind: shadow_protocol::EventKind::UserPrompt {
                         text: "prior prompt".to_owned(),
+                        display_text: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -8960,14 +8970,21 @@ mod tests {
         let handled_arm = submit_slice
             .find("RouteOutcome::Handled => {}")
             .expect("the Handled arm ends the submit");
+        // Both Turn arms are legitimate turn drivers (TurnWithDisplay carries
+        // a separate display text for expansions); the guard checks that
+        // drive_turn nests inside a Turn arm, whichever one is first.
         let turn_arm = submit_slice
             .find("RouteOutcome::Turn(effective) => {")
             .expect("the Turn arm is its own block");
+        let turn_display_arm = submit_slice
+            .find("RouteOutcome::TurnWithDisplay {")
+            .expect("the TurnWithDisplay arm is its own block");
+        let first_turn = turn_arm.min(turn_display_arm);
         let drive = submit_slice
             .find("match drive_turn(")
             .expect("the drive_turn call site");
         assert!(
-            handled_arm < turn_arm && turn_arm < drive,
+            handled_arm < first_turn && first_turn < drive,
             "drive_turn nests inside the Turn arm only"
         );
         // REQ-SHADOW-041: the idle rewake arm routes its bodies through the
@@ -9237,6 +9254,7 @@ mod tests {
                 1u64,
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9423,6 +9441,7 @@ mod tests {
                 1u64,
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -14121,6 +14140,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -15083,12 +15103,31 @@ mod tests {
         ));
         let outcome = submit_prompt_with_ide_cache("explain this", &cache).await;
         match outcome {
-            super::RouteOutcome::Turn(text) => {
-                assert!(text.contains("<ide-context>"), "context block: {text}");
-                assert!(text.contains("current file: /p/main.rs"), "file: {text}");
-                assert!(text.contains("selected: lines 10-15"), "range: {text}");
-                assert!(text.contains("fn main() {}"), "selected text: {text}");
-                assert!(text.ends_with("explain this"), "user line last: {text}");
+            super::RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
+                assert!(
+                    model_text.contains("<ide-context>"),
+                    "context block: {model_text}"
+                );
+                assert!(
+                    model_text.contains("current file: /p/main.rs"),
+                    "file: {model_text}"
+                );
+                assert!(
+                    model_text.contains("selected: lines 10-15"),
+                    "range: {model_text}"
+                );
+                assert!(
+                    model_text.contains("fn main() {}"),
+                    "selected text: {model_text}"
+                );
+                assert!(
+                    model_text.ends_with("explain this"),
+                    "user line last: {model_text}"
+                );
+                assert_eq!(display_text, "explain this", "display is the operator line");
             }
             other => panic!("a prompt drives a turn: {other:?}"),
         }
@@ -15100,12 +15139,25 @@ mod tests {
         cache.update(ide_selection_params("", "/p/lib.rs", 0, 0, true));
         let outcome = submit_prompt_with_ide_cache("what is this file", &cache).await;
         match outcome {
-            super::RouteOutcome::Turn(text) => {
-                assert!(text.contains("current file: /p/lib.rs"), "file: {text}");
-                assert!(!text.contains("selected:"), "no range when empty: {text}");
+            super::RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
                 assert!(
-                    text.ends_with("what is this file"),
-                    "user line last: {text}"
+                    model_text.contains("current file: /p/lib.rs"),
+                    "file: {model_text}"
+                );
+                assert!(
+                    !model_text.contains("selected:"),
+                    "no range when empty: {model_text}"
+                );
+                assert!(
+                    model_text.ends_with("what is this file"),
+                    "user line last: {model_text}"
+                );
+                assert_eq!(
+                    display_text, "what is this file",
+                    "display is the operator line"
                 );
             }
             other => panic!("a prompt drives a turn: {other:?}"),
@@ -15131,13 +15183,20 @@ mod tests {
         cache.update(ide_selection_params("new text", "/p/b.rs", 4, 9, false));
         let outcome = submit_prompt_with_ide_cache("review", &cache).await;
         match outcome {
-            super::RouteOutcome::Turn(text) => {
+            super::RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
                 assert!(
-                    text.contains("current file: /p/b.rs"),
-                    "latest file: {text}"
+                    model_text.contains("current file: /p/b.rs"),
+                    "latest file: {model_text}"
                 );
-                assert!(text.contains("new text"), "latest text: {text}");
-                assert!(!text.contains("old"), "stale value gone: {text}");
+                assert!(model_text.contains("new text"), "latest text: {model_text}");
+                assert!(
+                    !model_text.contains("old"),
+                    "stale value gone: {model_text}"
+                );
+                assert_eq!(display_text, "review", "display is the operator line");
             }
             other => panic!("a prompt drives a turn: {other:?}"),
         }
@@ -16630,6 +16689,7 @@ mod tests {
                         turn_id: format!("turn-{seq}"),
                         kind: shadow_protocol::EventKind::UserPrompt {
                             text: format!("user message {seq} first line"),
+                            display_text: String::new(),
                             images: Vec::new(),
                         },
                         origin: None,
@@ -16750,6 +16810,7 @@ mod tests {
                 turn_id: format!("turn-{seq}"),
                 kind: shadow_protocol::EventKind::UserPrompt {
                     text: format!("user message {seq} {}", "long first line ".repeat(8)),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
                 origin: None,
@@ -16817,6 +16878,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: "kept prompt".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -16927,6 +16989,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: text.to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             origin: None,

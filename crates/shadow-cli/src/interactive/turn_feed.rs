@@ -676,6 +676,7 @@ pub(crate) struct TurnLive {
 )]
 pub(super) async fn snapshot_turn(
     line: &str,
+    display_text: &str,
     origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
@@ -838,9 +839,16 @@ pub(super) async fn snapshot_turn(
     // Contract 229: an expansion-product submission enters through
     // `submit_expanded_prompt` (the flag the interception arms set), so the
     // turn head fires `user_prompt_expansion` before `user_prompt_submit`.
+    // `display_text` carries the operator-facing line (what the operator
+    // actually typed) so the TUI renders that instead of the expanded body.
     let submit_result = if model.pending_expanded_submission {
         model.pending_expanded_submission = false;
-        agent.submit_expanded_prompt(line)
+        let display = if display_text.is_empty() {
+            line
+        } else {
+            display_text
+        };
+        agent.submit_expanded_prompt(line, display)
     } else {
         agent.submit_prompt(line)
     };
@@ -981,6 +989,7 @@ pub(super) async fn snapshot_turn(
 )]
 pub(crate) async fn drive_turn(
     line: &str,
+    display_text: &str,
     origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
@@ -1013,6 +1022,7 @@ pub(crate) async fn drive_turn(
 ) -> TurnDrive {
     match snapshot_turn(
         line,
+        display_text,
         origin,
         agent,
         model,

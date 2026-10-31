@@ -407,6 +407,14 @@ pub enum EventKind {
     /// every pre-181 line is byte-identical.
     UserPrompt {
         text: String,
+        /// The operator-facing display text: what the operator actually
+        /// typed or submitted, before any harness-side expansion (skill
+        /// body, `<ide-context>` injection, MCP prompt expansion). When
+        /// present, the TUI renders this instead of the model-facing
+        /// `text`. Absent for plain prompts (where display == model text).
+        /// Old session files without it deserialize empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        display_text: String,
         /// Uploaded image payloads (contract 181). Old session files
         /// without it deserialize empty; the empty form never serializes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2085,6 +2093,10 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
 /// [`consolidate_deltas`]: the session store owns the batch, so the
 /// projection runs on the moved vec with zero per-event clones. Output is
 /// identical to the borrowed form for a fixed `header_version`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "three version-gated passes over the same event stream; the pass order (convert → omit → downgrade) is the contract"
+)]
 #[must_use]
 pub fn consolidate_deltas_for_version_owned(events: Vec<Event>, header_version: u32) -> Vec<Event> {
     let merged = consolidate_deltas_owned(events);
@@ -2154,8 +2166,11 @@ pub fn consolidate_deltas_for_version_owned(events: Vec<Event>, header_version: 
                             .display_text(),
                         ),
                     },
-                    EventKind::UserPrompt { text, .. } => EventKind::UserPrompt {
+                    EventKind::UserPrompt {
+                        text, display_text, ..
+                    } => EventKind::UserPrompt {
                         text,
+                        display_text,
                         images: Vec::new(),
                     },
                     other => other,
@@ -2972,6 +2987,7 @@ mod tests {
                 2,
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -4013,6 +4029,7 @@ mod tests {
             },
             EventKind::UserPrompt {
                 text: "q".to_owned(),
+                display_text: String::new(),
                 images: Vec::new(),
             },
             EventKind::TurnUsage {
@@ -5016,6 +5033,7 @@ mod tests {
                 "t1",
                 EventKind::UserPrompt {
                     text: "q".to_owned(),
+                    display_text: String::new(),
                     images: Vec::new(),
                 },
             ),

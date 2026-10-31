@@ -41,11 +41,12 @@ impl CachedSelection {
         self.inner.read().expect("cached selection lock").is_some()
     }
 
-    /// Render the status-bar fragment, e.g. `ide: main.rs:10-15`.
+    /// Render the status-bar fragment, e.g. `main.rs:10-15` (no prefix —
+    /// the TUI footer owns the `ide: ` label).
     /// Returns `None` when there is no cached value.
     #[must_use]
     pub fn status_bar_fragment(&self) -> Option<String> {
-        self.get().map(|p| format!("ide: {}", p.display_summary()))
+        self.get().map(|p| p.display_summary())
     }
 }
 
@@ -164,10 +165,10 @@ mod tests {
         cache.update(make_params("x", "/p/main.rs", 9, 14, false));
         assert_eq!(
             cache.status_bar_fragment().as_deref(),
-            Some("ide: main.rs:10-15")
+            Some("main.rs:10-15")
         );
         cache.update(make_params("", "/p/lib.rs", 0, 0, true));
-        assert_eq!(cache.status_bar_fragment().as_deref(), Some("ide: lib.rs"));
+        assert_eq!(cache.status_bar_fragment().as_deref(), Some("lib.rs"));
         cache.clear();
         assert!(cache.status_bar_fragment().is_none());
     }

@@ -585,6 +585,49 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
             RouteOutcome::Turn(effective) => {
                 match drive_turn(
                     &effective,
+                    "",
+                    entry.origin,
+                    agent,
+                    model,
+                    terminal,
+                    renderer,
+                    store.as_ref(),
+                    session_id.as_deref(),
+                    branch,
+                    approval_gate,
+                    notify_rx,
+                    question_gate,
+                    question_rx,
+                    tool_context,
+                    recaller_shared.clone(),
+                    memory_arms,
+                    history.as_ref(),
+                    rx,
+                    shutdown_rx.clone(),
+                    cancel,
+                    router,
+                    prompt,
+                    history_nav,
+                    debug_tx.as_ref(),
+                    title_pending,
+                    rewake_chain,
+                    diag.as_ref(),
+                    diag_alert_rx,
+                )
+                .await
+                {
+                    TurnDrive::Exit => return Ok(Wake::Exit),
+                    TurnDrive::Handled => break 'rewake,
+                    TurnDrive::Queued(next) => pending = Some(next),
+                }
+            }
+            RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
+                match drive_turn(
+                    &model_text,
+                    &display_text,
                     entry.origin,
                     agent,
                     model,
