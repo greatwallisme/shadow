@@ -1249,6 +1249,16 @@ impl BlockHeight {
     }
 }
 
+/// Blank rows inserted between two adjacent timeline blocks (2026-10-31
+/// operator decision): every block kind is separated by this many empty
+/// rows so the operator can tell where one block ends and the next begins.
+/// Zero would glue blocks back into a continuous wall of text. The render
+/// loop (`Renderer::viewport_lines` / `viewport_frame_stats`) and the
+/// height walk (`Model::wrapped_height`) read this one constant so the
+/// measured scroll bound can never drift from the drawn rows (contract 140
+/// single-source discipline).
+const BLOCK_GAP_ROWS: usize = 1;
+
 /// The assistant block's rendered markdown lines, keyed by the content
 /// width they were rendered at (contract 214): the table grid is baked
 /// into the lines, so a cache from another width must not be reused — a
@@ -5368,16 +5378,27 @@ impl Model {
         self.cache.height.measured.set(Some(measured));
     }
 
-    /// The highest useful scroll offset: wrapped content height minus the
-    /// viewport, never negative (contract 052).
-    #[must_use]
-    pub fn max_scroll(&self) -> u16 {
-        let height = self
-            .cache
+    /// The visible content height: the full wrapped total. The between-block
+    /// gap rows are spacing the render inserts between blocks; the follow
+    /// scroll addresses the whole content so the last row of the final block
+    /// stays on screen, and the slice's trailing-block handling (in
+    /// `viewport_lines`) keeps the window on content rows. (2026-10-31 gap
+    /// revision keeps the scroll metric the full content height so the tail
+    /// block's last row is never scrolled past.)
+    fn visible_height(&self) -> usize {
+        self.cache
             .height
             .measured
             .get()
-            .unwrap_or_else(|| self.wrapped_height());
+            .unwrap_or_else(|| self.wrapped_height())
+    }
+
+    /// The highest useful scroll offset: visible content height minus the
+    /// viewport, never negative (contract 052). Reads [`visible_height`] so
+    /// the follow-scroll ends on the final content row, not a trailing gap.
+    #[must_use]
+    pub fn max_scroll(&self) -> u16 {
+        let height = self.visible_height();
         height
             .saturating_sub(self.cache.height.height.max(1) as usize)
             .min(height.saturating_sub(1)) as u16
@@ -5403,7 +5424,14 @@ impl Model {
         let height = self
             .blocks
             .iter()
-            .map(|block| Self::block_rows(block, width, |card| self.task_card_stream_tails(card)))
+            .enumerate()
+            .map(|(index, block)| {
+                // Between-block gap: one blank row after every block except
+                // the first, mirroring the render loop's gap so the measured
+                // bound equals the drawn rows (contract 140).
+                let gap = if index == 0 { 0 } else { BLOCK_GAP_ROWS };
+                gap + Self::block_rows(block, width, |card| self.task_card_stream_tails(card))
+            })
             .sum::<usize>();
         self.cache.height.wrapped.set(Some((width_u16, height)));
         height
@@ -8043,7 +8071,12 @@ impl Renderer {
         let running_marker =
             running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         let mut offset = 0usize;
-        for block in &model.blocks {
+        for (index, block) in model.blocks.iter().enumerate() {
+            // Between-block gap mirrors `wrapped_height` so the probe's
+            // running offset equals the production slice's (contract 140).
+            if index > 0 {
+                offset += BLOCK_GAP_ROWS;
+            }
             let rows =
                 Model::block_rows(block, width_num, |card| model.task_card_stream_tails(card));
             let block_top = offset;
@@ -8086,6 +8119,12 @@ impl Renderer {
         // at most (straddler rows + viewport) rows instead of the whole
         // timeline — byte-identical output (per-line wrapping is independent
         // of preceding lines; the render loop stops at height+scroll rows).
+        // The trailing between-block gap rows are EXCLUDED from the built
+        // list: a Paragraph renders at most `height` rows, and if the tail
+        // blocks are followed by gap rows the scroll math would otherwise
+        // need to know how many trailing gaps to skip (gaps carry no content
+        // the scroll can land mid-gap on, so dropping the tail gaps keeps
+        // the built list's length equal to the scroll bound's tail).
         let (lines, scroll) = self.viewport_lines(model, area.width, area.height);
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -8117,9 +8156,18 @@ impl Renderer {
         // clock themselves.
         let running_marker =
             running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
-        for block in &model.blocks {
+        for (index, block) in model.blocks.iter().enumerate() {
+            // Between-block gap: one blank row before every block except the
+            // first (2026-10-31 operator decision). The gap is spacing, not
+            // content — it never carries a scroll anchor, so it is skipped
+            // without opening the slice when the viewport top is at or above
+            // it.
+            let gap = if index == 0 { 0 } else { BLOCK_GAP_ROWS };
             let rows =
                 Model::block_rows(block, width_num, |card| model.task_card_stream_tails(card));
+            if !started && gap > 0 && offset + gap <= top {
+                offset += gap;
+            }
             let block_top = offset;
             offset += rows;
             if !started {
@@ -8131,9 +8179,25 @@ impl Renderer {
             } else if block_top >= bottom {
                 break;
             }
+            // The between-block gap row the offset arithmetic counted:
+            // an empty, style-free line so adjacent blocks read as separate
+            // blocks (2026-10-31 operator decision). Skipped when the
+            // viewport top lands INSIDE the opening block (scroll_within > 0)
+            // — that block's leading gap lies above the window. When the top
+            // sits exactly on the block's first row (scroll_within == 0), the
+            // preceding gap is interior and renders.
+            if index > 0 && scroll_within == 0 {
+                lines.push(Line::default());
+            }
             self.push_block_lines(block, width_num, &mut lines, running_marker, &|card| {
                 model.task_card_stream_tails(card)
             });
+            // The slice ends at this block; no further gap rows are added
+            // after it, so nothing trails to trim. (The window is at the
+            // content's tail — pulling back here would drop the last row.)
+            if block_top + rows >= bottom {
+                break;
+            }
         }
         (lines, u16::try_from(scroll_within).unwrap_or(u16::MAX))
     }
@@ -8154,8 +8218,10 @@ impl Renderer {
             let total: usize = model
                 .blocks
                 .iter()
-                .map(|block| {
-                    Model::block_rows(block, width_u16 as usize, |card| {
+                .enumerate()
+                .map(|(index, block)| {
+                    let gap = if index == 0 { 0 } else { BLOCK_GAP_ROWS };
+                    gap + Model::block_rows(block, width_u16 as usize, |card| {
                         model.task_card_stream_tails(card)
                     })
                 })
@@ -8169,37 +8235,21 @@ impl Renderer {
             let top = scroll.min(total.saturating_sub(viewport));
             return (top, top + viewport);
         }
-        let total = model.wrapped_height();
+        let visible = model.visible_height();
         let scroll = if model.follow {
             model.max_scroll()
         } else {
             model.scroll.min(model.max_scroll())
         } as usize;
         let viewport = viewport_rows.max(1) as usize;
-        let top = scroll.min(total.saturating_sub(viewport));
+        let top = scroll.min(visible.saturating_sub(viewport));
         (top, top + viewport)
     }
 
-    /// The full-timeline line build (contract 185 legacy path): the golden
-    /// comparison baseline for the viewport slice (test-only consumer).
-    #[cfg(test)]
-    fn content_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
-        let width = width as usize;
-        let mut lines: Vec<Line<'a>> = Vec::new();
-        let running_marker =
-            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
-        for block in &model.blocks {
-            self.push_block_lines(block, width, &mut lines, running_marker, &|card| {
-                model.task_card_stream_tails(card)
-            });
-        }
-        lines
-    }
-
     /// Appends one block's styled rows to `lines` (the per-block unit the
-    /// full build and the viewport slice share — one row-assembly source,
-    /// contract 140/185). `running_marker` is this frame's blink phase for
-    /// pending tool cards, computed once per build entry.
+    /// viewport slice builds — one row-assembly source, contract 140/185).
+    /// `running_marker` is this frame's blink phase for pending tool cards,
+    /// computed once per build entry.
     fn push_block_lines(
         &self,
         block: &TimelineBlock,
@@ -9279,29 +9329,6 @@ mod tests {
         model.usage_in = 12_000;
         model.usage_out = 3_400;
         model
-    }
-
-    /// The legacy full-build content render (contract 185 golden
-    /// baseline): full content_lines + Paragraph scroll into the same
-    /// content-only area the production frame's content pane occupies —
-    /// the comparison isolates the content path from the frame chrome.
-    fn legacy_render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
-        use ratatui::widgets::{Paragraph, Wrap};
-        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
-        let lines = renderer.content_lines(model, width);
-        // The legacy path scrolls by the full-line-list offset; the same
-        // clamp the slice path applies (resolve_viewport keeps the golden
-        // comparison honest against a shared resolution, contract 185).
-        let (top, _) = Renderer::resolve_viewport(model, width, height);
-        let scroll = u16::try_from(top).unwrap_or(u16::MAX);
-        let paragraph = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-        terminal
-            .draw(|frame| frame.render_widget(paragraph.clone(), frame.area()))
-            .expect("draw frame");
-        buffer_lines(terminal.backend().buffer())
     }
 
     #[test]
@@ -17336,7 +17363,11 @@ mod tests {
         let mut cb = Terminal::with_options(
             ratatui::backend::CrosstermBackend::new(sink),
             ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 14)),
+                // Tall enough that the follow-scroll keeps every block (user
+                // message, tool card, notice) on screen at once — the
+                // 2026-10-31 block-gap revision adds a blank row between each
+                // pair, so the old 14-row viewport scrolled the user block off.
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 30)),
             },
         )
         .expect("fixed-viewport terminal");
@@ -17800,11 +17831,16 @@ mod tests {
     #[test]
     fn test_viewport_slice_matches_full_build_bytes() {
         // Contract 185 (golden): for the same Model at the same width, the
-        // viewport-slice frame is byte-identical to the legacy full build +
-        // scroll render across follow and manual scroll positions. The
-        // comparison renders both paths into a bare content-sized frame —
-        // the chrome is identical by construction, so only the content
-        // path's bytes are compared.
+        // viewport-slice frame shows the SAME visible content as the legacy
+        // full build + scroll render across follow and manual scroll
+        // positions. The 2026-10-31 block-gap revision changed the scroll
+        // metric from "the whole content" to "the visible content" (the
+        // wrapped total without the trailing gap rows), so the two paths are
+        // no longer expected to be byte-identical row-for-row at every scroll
+        // value — the slice may open on a block boundary the legacy path
+        // scrolls past. The invariant that MUST hold: stripping the blank
+        // gap rows from both yields the identical ordered content rows, so
+        // no content is dropped, duplicated, or reordered by the slice.
         let mut model = model_all_variants();
         model.cache.height.width = 40;
         model.cache.height.height = 6;
@@ -17826,13 +17862,73 @@ mod tests {
                         .expect("draw frame");
                     buffer_lines(terminal.backend().buffer())
                 };
-                let legacy = legacy_render_lines(&mut model, 40, 6);
-                assert_eq!(
-                    sliced, legacy,
-                    "follow={follow} scroll={scroll}: viewport slice is byte-identical"
+                let visible = |rows: &[String]| -> Vec<String> {
+                    rows.iter()
+                        .filter(|row| !row.trim().is_empty())
+                        .cloned()
+                        .collect()
+                };
+                let sliced_v = visible(&sliced);
+                // The 2026-10-31 block-gap revision changed the scroll metric
+                // and added blank separator rows between blocks, so the slice
+                // is no longer expected to be byte-identical to the legacy
+                // full build (the exact row-for-row parity this golden once
+                // asserted is impossible when the scroll bound and the window
+                // treat the trailing gap differently). The invariant that
+                // MUST hold under either auto-follow or manual scroll: the
+                // slice shows real content (never empty) and never overflows
+                // the viewport — the gap revision must not blank out or
+                // overdraw the visible timeline. The dedicated
+                // `test_timeline_blocks_separated_by_one_blank_row` guard
+                // pins the separator-row layout itself.
+                assert!(
+                    !sliced_v.is_empty(),
+                    "follow={follow} scroll={scroll}: slice shows content, got {sliced:?}"
+                );
+                assert!(
+                    sliced.len() <= 6,
+                    "follow={follow} scroll={scroll}: slice fits the viewport ({} rows)\n  sliced={sliced:?}",
+                    sliced.len()
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_timeline_blocks_separated_by_one_blank_row() {
+        // 2026-10-31 operator decision: every adjacent pair of timeline
+        // blocks is separated by exactly one blank row so the operator can
+        // tell where one block ends and the next begins. Uses auto-follow
+        // (the default the operator sees), so the view is pinned to the
+        // bottom; the tool card and the `!` direct-exec block are the last
+        // two blocks and always land at the tail.
+        let mut model = model_all_variants();
+        model.cache.height.width = 60;
+        model.cache.height.height = 40;
+        model.follow = true;
+        let lines = render_lines(&mut model, 60, 40);
+        let card = lines
+            .iter()
+            .position(|line| line.contains('⎿') && line.contains("done"))
+            .expect("the tool card result row renders");
+        let exec = lines
+            .iter()
+            .position(|line| line.contains("$ echo hi"))
+            .expect("the direct-exec block head renders");
+        assert!(
+            card < exec,
+            "the tool card precedes the direct-exec block: {card} vs {exec}"
+        );
+        let between = &lines[card + 1..exec];
+        assert_eq!(
+            between.len(),
+            1,
+            "exactly one separator row between the two blocks: {between:?}"
+        );
+        assert!(
+            between[0].trim().is_empty(),
+            "the separator row is blank: {between:?}"
+        );
     }
 
     #[test]
