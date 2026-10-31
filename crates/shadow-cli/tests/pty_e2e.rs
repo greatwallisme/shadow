@@ -3166,6 +3166,37 @@ async fn test_injected_prompt_renders_and_queue_empties() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_submitted_prompt_renders_as_user_block_in_timeline() {
+    // The operator's submitted prompt enters the content area as its own
+    // USER timeline block (contract 131) — above the turn's reply, not
+    // hidden in the input echo. Regression: the prompt event was persisted
+    // to the session JSONL but never folded into the render model, so a
+    // finished turn showed only thinking/tool/reply output.
+    const PROMPT: &str = "summarize the widget module";
+    let gateway = live_stream_gateway::start().await;
+    let (mut guard, reader, _boot) = booted_child(gateway.port, spawn_shadow_with_gateway);
+    let mut submit = PROMPT.to_owned();
+    submit.push('\r');
+    type_line(guard.0.as_mut().expect("child"), &submit);
+    // The turn's first request parks at the tool_call; release it and wait
+    // for the plain-text continuation's `done-text` reply to land.
+    wait_hits(&gateway, 1).await;
+    release_gateway(gateway.port).await;
+    wait_for_async(&reader, "done-text", Duration::from_secs(10)).await;
+    let _ = reader.snapshot();
+    // The user block renders the prompt verbatim with the `› ` prefix.
+    let screen = reader.snapshot();
+    assert!(
+        screen.contains(PROMPT),
+        "the submitted prompt renders in the content area: {screen:?}"
+    );
+    assert!(
+        screen.contains('\u{203a}'),
+        "the prompt carries the user-block `› ` prefix: {screen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_busy_refusal_command_rejected_from_queue() {
     // Contract 223: an idle-only command (/resume, contract 192) refuses
     // at enqueue time — the refusal notice renders, the line stays in the

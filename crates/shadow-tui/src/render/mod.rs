@@ -1055,6 +1055,13 @@ pub enum TimelineBlock {
     Assistant {
         source: String,
         rendered: RenderedMarkdown,
+        /// Whether a turn boundary closed this block: the next turn's
+        /// first delta must open a FRESH block instead of appending to the
+        /// tail of the previous turn's reply (the cross-turn append
+        /// defect). Set by `apply_turn_completed`; mirrors the `closed`
+        /// discipline the `Reasoning` variant already carries (contract
+        /// 137).
+        closed: bool,
         height: BlockHeight,
     },
     /// A streamed chain-of-thought block (contract 137): dim plain text,
@@ -3744,14 +3751,18 @@ impl Model {
         }
         // The timeline gets one assistant block per flush: append to the open
         // block when one is still streaming, otherwise open a fresh block.
-        // The rendered-line cache is dropped so the next draw re-renders the
-        // grown source (contract 071).
+        // A turn boundary (`closed`) forces the fresh-block arm even when
+        // the previous turn's assistant block is still the tail, so a new
+        // turn's reply never appends onto the previous turn's (the
+        // cross-turn append defect). The rendered-line cache is dropped so
+        // the next draw re-renders the grown source (contract 071).
         match self.blocks.back_mut() {
             Some(TimelineBlock::Assistant {
                 source,
                 rendered,
+                closed,
                 height,
-            }) => {
+            }) if !*closed => {
                 source.push_str(&streamed);
                 rendered.invalidate();
                 height.invalidate();
@@ -3760,6 +3771,7 @@ impl Model {
                 self.blocks.push_back(TimelineBlock::Assistant {
                     source: streamed,
                     rendered: RenderedMarkdown::default(),
+                    closed: false,
                     height: BlockHeight::default(),
                 });
             }
@@ -4408,6 +4420,15 @@ impl Model {
         // live work on the next turn. Row text is untouched (the blink
         // substitutes at draw time only), so no height cache invalidates.
         self.clear_live_tool_cards();
+        // Close the turn's open assistant block: the next turn's first
+        // delta must open a FRESH block, never append onto this turn's
+        // reply tail (the cross-turn append defect). Marking `closed`
+        // flips only the merge predicate in `flush_text` — the source,
+        // rendered cache and height are untouched, so no invalidation
+        // is needed for the close itself.
+        if let Some(TimelineBlock::Assistant { closed, .. }) = self.blocks.back_mut() {
+            *closed = true;
+        }
     }
 
     /// Arms or clears the `dreaming...` status display (contract 180). The
@@ -11205,6 +11226,73 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains('\u{25cc}')),
             "an archived card is no longer queued: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_turn_end_closes_assistant_block_against_next_turn_append() {
+        // Cross-turn append defect: without a turn-boundary close, the next
+        // turn's first delta appends onto the previous turn's open assistant
+        // block (the timeline tail is still `Assistant` when the new delta
+        // flushes). `apply_turn_completed` marks the tail block `closed`, so
+        // the next flush MUST open a fresh block — two blocks, two sources,
+        // and the second turn's text never lands in the first turn's block.
+        let mut model = Model::new();
+        model.apply(text_delta(0, "first-turn reply"));
+        model.flush_text();
+        model.apply_turn_completed(None);
+        model.apply(text_delta(0, "second-turn reply"));
+        model.flush_text();
+        let sources: Vec<&str> = model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                TimelineBlock::Assistant { source, .. } => Some(source.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["first-turn reply", "second-turn reply"],
+            "each turn's reply is its own assistant block: {sources:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_user_prompt_block_renders_above_assistant_output() {
+        // The operator's input is its own timeline block (contract 131): a
+        // user prompt folded between two assistant turns renders the dark
+        // `› ` block, so the content area shows the question above the
+        // answer. A reply that follows the prompt must land in a FRESH
+        // assistant block — the prompt block between them already broke the
+        // merge — never appended into the prompt's neighbours.
+        let mut model = Model::new();
+        model.apply(text_delta(0, "prior reply"));
+        model.flush_text();
+        model.apply_turn_completed(None);
+        model.apply(user_prompt("what changed?"));
+        model.apply(text_delta(0, "the answer"));
+        model.flush_text();
+        let kinds: Vec<&str> = model
+            .blocks
+            .iter()
+            .map(|block| match block {
+                TimelineBlock::Assistant { .. } => "assistant",
+                TimelineBlock::User { .. } => "user",
+                other => panic!("unexpected block in a two-turn timeline: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["assistant", "user", "assistant"],
+            "user prompt sits between the two turns' replies: {kinds:?}"
+        );
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains('›') && l.contains("what changed?")),
+            "the user prompt renders with its `› ` prefix: {lines:?}"
         );
     }
 

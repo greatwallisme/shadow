@@ -870,6 +870,19 @@ pub(super) async fn snapshot_turn(
             model,
         );
     }
+    // The prompt also enters the render timeline as its own `User` block
+    // (contract 131) — but ONLY for a real operator submission: a harness
+    // body (blocking rewake notice / delegation completion, QueuedOrigin::
+    // Harness) is not operator input and must not wear the operator input's
+    // dark `› ` block (the history-purity symmetry: it never enters
+    // history.jsonl either). Exactly one fold for the operator case — the
+    // same `prompt_event` the store persists is the one the model folds,
+    // so persistence and rendering cannot drift. Applying before the turn
+    // drives also closes the previous turn's assistant block at the visual
+    // seam (the `User` block lands between the two turns' replies).
+    if origin == shadow_core::toolkit::QueuedOrigin::User {
+        model.apply(prompt_event);
+    }
     // Drive the turn in a nested scope: the run future borrows the
     // agent mutably, and a cancel line interrupts it via the cloned
     // signal (contract 050). A 100ms tick drives the activity
