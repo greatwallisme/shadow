@@ -100,7 +100,12 @@ fn sync_frame(
     history_nav: &mut crate::history::HistoryNav,
     router: RouterState,
     menu: Option<&crate::completion::MenuState>,
+    ide_cache: &shadow_ide::CachedSelection,
 ) {
+    // REQ-SHADOW-049-STATUS: refresh the IDE status segment from the shared
+    // selection cache every frame — `None` when disconnected/no file, so the
+    // footer degrades away (byte-identical pre-IDE frames).
+    model.ide_status = ide_cache.status_bar_fragment();
     model.prompt.clear();
     model.prompt.push_str(prompt.text());
     model.prompt_caret = prompt.cursor();
@@ -2157,6 +2162,11 @@ async fn event_loop(
         session_id: std::sync::Arc::clone(host.session_id_cell()),
         effort: std::sync::Arc::clone(host.effort_cell()),
     });
+    // REQ-SHADOW-049-CACHE: the IDE integration's shared selection cache and
+    // client handle. The client starts as `None`; `/ide` spawns the
+    // WebSocket pump tasks on first connect.
+    let ide_cache = shadow_ide::CachedSelection::new();
+    let mut ide_client: Option<shadow_ide::IdeClient> = None;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // REQ-SHADOW-043-CLI: the custom commands register here — global
     // markdown, trust-gated project markdown, then the startup Lua
@@ -2196,7 +2206,14 @@ async fn event_loop(
             }
             menu = refreshed.menu;
         }
-        sync_frame(model, &prompt, &mut history_nav, router, menu.as_ref());
+        sync_frame(
+            model,
+            &prompt,
+            &mut history_nav,
+            router,
+            menu.as_ref(),
+            &ide_cache,
+        );
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
@@ -2284,6 +2301,8 @@ async fn event_loop(
                 additional_signal_tx: additional_signal_tx.clone(),
                 additional_watcher_stops: &mut additional_watcher_stops,
                 branch: &mut branch,
+                ide_client: &mut ide_client,
+                ide_cache: &ide_cache,
             };
             match input::wake::select(&mut key_ctx).await {
                 Some(idle) => input::wake::apply::land(&mut key_ctx, idle).await?,
@@ -2373,6 +2392,8 @@ async fn event_loop(
                 additional_signal_tx: additional_signal_tx.clone(),
                 additional_watcher_stops: &mut additional_watcher_stops,
                 branch: &mut branch,
+                ide_client: &mut ide_client,
+                ide_cache: &ide_cache,
             },
             owner,
             &event,
@@ -2492,6 +2513,8 @@ async fn submit_route(
     additional_watcher_stops: &mut Vec<crate::reload::WatcherStop>,
     watcher_supported: bool,
     branch: &mut String,
+    ide_client: &mut Option<shadow_ide::IdeClient>,
+    ide_cache: &shadow_ide::CachedSelection,
 ) -> RouteOutcome {
     dispatch_route(
         RouteCtx {
@@ -2537,6 +2560,8 @@ async fn submit_route(
             additional_watcher_stops,
             watcher_supported,
             branch,
+            ide_client,
+            ide_cache,
         },
         line,
     )
@@ -2869,7 +2894,7 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, DreamReport, QuestionSignal,
+        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, DreamReport, QuestionSignal, RouteCtx,
         RouterState, SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed,
         approval_step, approval_view_key, bang_busy_rejection, bash_exec_event,
         cli_effort_to_display, cycle_runtime_mode, display_mode, dream_report_from,
@@ -13805,7 +13830,7 @@ mod tests {
         let mut actual: Vec<&str> = minimal.names().collect();
         actual.sort_unstable();
         let mut expected: Vec<&str> = vec![
-            "status", "help", "compact", "effort", "rewind", "cd", "add-dir",
+            "status", "help", "compact", "effort", "rewind", "cd", "add-dir", "ide",
         ];
         expected.sort_unstable();
         assert_eq!(
@@ -14410,6 +14435,8 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut branch = String::from("proj");
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -14454,6 +14481,8 @@ mod tests {
             &mut Vec::new(),
             true,
             &mut branch,
+            &mut ide_client,
+            &ide_cache,
         )
         .await;
         assert!(
@@ -14702,6 +14731,8 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut branch = String::from("proj");
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -14746,9 +14777,370 @@ mod tests {
             &mut Vec::new(),
             false,
             &mut branch,
+            &mut ide_client,
+            &ide_cache,
         )
         .await;
         (outcome, model.pending_expanded_submission)
+    }
+
+    /// REQ-SHADOW-049-INJECT: submit a bare prompt with a primed IDE cache
+    /// and return the effective turn text (the `<ide-context>` block rides
+    /// in front when the cache holds a selection/file).
+    async fn submit_prompt_with_ide_cache(
+        line: &str,
+        cache: &shadow_ide::CachedSelection,
+    ) -> super::RouteOutcome {
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut session_id: Option<String> = None;
+        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
+        let mut prompt = crate::editing::LineEdit::new();
+        let mut router = RouterState {
+            exit_pending: false,
+        };
+        let mut exec_counter = 0u64;
+        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let dispatcher = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let sources = crate::completion::build_sources(&[], &[]);
+        let mut mcp_background = crate::run::McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+            agent_specs: Vec::new(),
+            t0_hub: None,
+        };
+        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+        let mcp_failed: Vec<String> = Vec::new();
+        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+        let mut rename_target: Option<String> = None;
+        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let mut branch = String::from("proj");
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        super::submit_route(
+            line,
+            &mut agent,
+            &mut model,
+            &mut terminal,
+            &renderer,
+            None,
+            &mut session_id,
+            &mut runtime_effort,
+            &mut prompt,
+            &mut router,
+            &mut exec_counter,
+            &mut rx,
+            shutdown_rx,
+            &tool_context,
+            None,
+            &mut None,
+            None,
+            &dispatcher,
+            None,
+            shadow_protocol::StartupProfile::Full,
+            &sources,
+            &mut mcp_background,
+            &mcp_reports,
+            &mcp_failed,
+            &shadow_mcp::McpCapabilityFace::default(),
+            &mut resume_all,
+            &mut rename_target,
+            &mut rewind_checkpoints,
+            &mut Vec::new(),
+            &mut None,
+            &mut None,
+            &mut None,
+            false,
+            false,
+            &[],
+            &mut Vec::new(),
+            &shadow_tui::render::PermissionMode::Ask,
+            &mut None,
+            &mut None,
+            None,
+            &mut Vec::new(),
+            false,
+            &mut branch,
+            &mut ide_client,
+            cache,
+        )
+        .await
+    }
+
+    fn ide_selection_params(
+        text: &str,
+        file: &str,
+        start: u32,
+        end: u32,
+        empty: bool,
+    ) -> shadow_ide::SelectionChangedParams {
+        shadow_ide::SelectionChangedParams {
+            text: text.to_owned(),
+            file_path: file.to_owned(),
+            file_url: String::new(),
+            selection: shadow_ide::protocol::SelectionRange {
+                start: shadow_ide::protocol::Position {
+                    line: start,
+                    character: 0,
+                },
+                end: shadow_ide::protocol::Position {
+                    line: end,
+                    character: 0,
+                },
+                is_empty: empty,
+            },
+        }
+    }
+
+    /// Write a live lock file (this test's PID) into `dir`.
+    fn write_live_lock(dir: &std::path::Path, port: u16, token: &str) {
+        std::fs::write(
+            dir.join(format!("{port}.lock")),
+            format!(
+                r#"{{"pid":{},"workspaceFolders":["/tmp"],"ideName":"VS Code","transport":"ws","authToken":"{token}"}}"#,
+                std::process::id()
+            ),
+        )
+        .expect("write lock");
+    }
+
+    /// REQ-SHADOW-049-IDE-CMD: drive the `/ide` core with an injected lock dir
+    /// so the arms run hermetically (the production `on_ide` uses the default
+    /// dir). Returns the notice texts the command produced.
+    fn run_ide_core(
+        arg: Option<&str>,
+        lock_dir: Option<&std::path::Path>,
+        ide_client: &mut Option<shadow_ide::IdeClient>,
+        ide_cache: &shadow_ide::CachedSelection,
+    ) -> Vec<String> {
+        let mut model = Model::new();
+        let mut agent = resume_test_agent();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut session_id: Option<String> = None;
+        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
+        let mut prompt = crate::editing::LineEdit::new();
+        let mut router = RouterState {
+            exit_pending: false,
+        };
+        let mut exec_counter = 0u64;
+        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let dispatcher = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let sources = crate::completion::build_sources(&[], &[]);
+        let mut mcp_background = crate::run::McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+            agent_specs: Vec::new(),
+            t0_hub: None,
+        };
+        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+        let mcp_failed: Vec<String> = Vec::new();
+        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+        let mut rename_target: Option<String> = None;
+        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let mut branch = String::from("proj");
+        let locks = lock_dir
+            .map(|d| shadow_ide::scan_lock_directory(d).unwrap_or_default())
+            .unwrap_or_default();
+        {
+            let ctx = RouteCtx {
+                agent: &mut agent,
+                model: &mut model,
+                terminal: &mut terminal,
+                renderer: &renderer,
+                store: None,
+                session_id: &mut session_id,
+                runtime_effort: &mut runtime_effort,
+                prompt: &mut prompt,
+                router: &mut router,
+                exec_counter: &mut exec_counter,
+                rx: &mut rx,
+                shutdown_rx,
+                tool_context: &tool_context,
+                recaller: None,
+                dream: &mut None,
+                memory_tx: None,
+                dispatcher: &dispatcher,
+                flags: None,
+                command_profile: shadow_protocol::StartupProfile::Full,
+                sources: &sources,
+                mcp_background: &mut mcp_background,
+                mcp_reports: &mcp_reports,
+                mcp_failed: &mcp_failed,
+                mcp_face: &shadow_mcp::McpCapabilityFace::default(),
+                resume_all: &mut resume_all,
+                rename_target: &mut rename_target,
+                rewind_checkpoints: &mut rewind_checkpoints,
+                skills: &mut Vec::new(),
+                config_text: &mut None,
+                local_config_text: &mut None,
+                hinted_config_text: &mut None,
+                no_approve: false,
+                project_trusted: false,
+                lua_hooks: &[],
+                commands_baseline: &mut Vec::new(),
+                runtime_mode: &shadow_tui::render::PermissionMode::Ask,
+                reload_signal_rx: &mut None,
+                reload_watcher_stop: &mut None,
+                additional_signal_tx: None,
+                additional_watcher_stops: &mut Vec::new(),
+                watcher_supported: false,
+                branch: &mut branch,
+                ide_client,
+                ide_cache,
+            };
+            super::routes::on_ide_with_locks(ctx, arg, locks)
+        };
+        notice_texts(&model)
+    }
+
+    #[tokio::test]
+    async fn test_ide_cmd_no_lock_file_shows_install_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = shadow_ide::CachedSelection::new();
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let notices = run_ide_core(None, Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("no VSCode extension detected")),
+            "install hint when no lock file: {notices:?}"
+        );
+        assert!(
+            ide_client.is_none(),
+            "no client is created when there is nothing to connect to"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ide_cmd_disconnect_when_connected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57021, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(ide_selection_params("x", "/p/a.rs", 0, 1, false));
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        let notices = run_ide_core(
+            Some("disconnect"),
+            Some(dir.path()),
+            &mut ide_client,
+            &cache,
+        );
+        assert!(
+            cache.get().is_none(),
+            "disconnect clears the cached selection"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("disconnected")),
+            "disconnect notice: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ide_cmd_connects_when_disconnected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57031, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let notices = run_ide_core(None, Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            notices.iter().any(|n| n.contains("connected to")),
+            "connect notice: {notices:?}"
+        );
+        assert!(
+            ide_client.is_some(),
+            "the connect arm stores the client handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prompt_injects_selection_context() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(ide_selection_params(
+            "fn main() {}",
+            "/p/main.rs",
+            9,
+            14,
+            false,
+        ));
+        let outcome = submit_prompt_with_ide_cache("explain this", &cache).await;
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert!(text.contains("<ide-context>"), "context block: {text}");
+                assert!(text.contains("current file: /p/main.rs"), "file: {text}");
+                assert!(text.contains("selected: lines 10-15"), "range: {text}");
+                assert!(text.contains("fn main() {}"), "selected text: {text}");
+                assert!(text.ends_with("explain this"), "user line last: {text}");
+            }
+            other => panic!("a prompt drives a turn: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_injects_file_path_only_when_no_selection() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(ide_selection_params("", "/p/lib.rs", 0, 0, true));
+        let outcome = submit_prompt_with_ide_cache("what is this file", &cache).await;
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert!(text.contains("current file: /p/lib.rs"), "file: {text}");
+                assert!(!text.contains("selected:"), "no range when empty: {text}");
+                assert!(
+                    text.ends_with("what is this file"),
+                    "user line last: {text}"
+                );
+            }
+            other => panic!("a prompt drives a turn: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_no_injection_when_no_context() {
+        let cache = shadow_ide::CachedSelection::new();
+        let outcome = submit_prompt_with_ide_cache("hello there", &cache).await;
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert_eq!(text, "hello there", "no ide block when cache empty: {text}");
+            }
+            other => panic!("a prompt drives a turn: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_uses_latest_cached_selection() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(ide_selection_params("old", "/p/a.rs", 0, 1, false));
+        cache.update(ide_selection_params("new text", "/p/b.rs", 4, 9, false));
+        let outcome = submit_prompt_with_ide_cache("review", &cache).await;
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert!(
+                    text.contains("current file: /p/b.rs"),
+                    "latest file: {text}"
+                );
+                assert!(text.contains("new text"), "latest text: {text}");
+                assert!(!text.contains("old"), "stale value gone: {text}");
+            }
+            other => panic!("a prompt drives a turn: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -15511,6 +15903,8 @@ mod tests {
         let mut reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
         let mut reload_watcher_stop: Option<crate::reload::WatcherStop> = None;
         let mut branch = String::from("proj");
+        let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -15555,6 +15949,8 @@ mod tests {
             &mut Vec::new(),
             true,
             &mut branch,
+            &mut ide_client,
+            &ide_cache,
         )
         .await;
         assert!(

@@ -2492,6 +2492,12 @@ pub struct Model {
     /// (`[diagnostics] tui_footer`, set once at startup). The readings stay
     /// on `stats` either way — `/status` reads them on demand.
     pub show_resource_footer: bool,
+    /// REQ-SHADOW-049-STATUS: the IDE integration status-bar fragment
+    /// (`<file>` or `<file>:<start>-<end>`), produced by the CLI from the
+    /// shared selection cache on every render pass. `None` = not connected
+    /// or no file open — the segment degrades away (no filler) so pre-IDE
+    /// frames render byte-identically.
+    pub ide_status: Option<String>,
     /// Whether the `?` help overlay is open.
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
@@ -3670,6 +3676,7 @@ impl Model {
             queued: shadow_core::toolkit::QueuedPrompts::default(),
             stats: UiStats::default(),
             show_resource_footer: false,
+            ide_status: None,
             help: false,
             exit_pending: false,
             approval: None,
@@ -8798,6 +8805,12 @@ impl Renderer {
         ));
         if !model.stats.branch.is_empty() {
             segments.push((model.stats.branch.clone(), None));
+        }
+        // REQ-SHADOW-049-STATUS: the IDE fragment is the trailing stats
+        // segment — only when the CLI fed a live selection-cache snapshot
+        // (the None degrade keeps pre-IDE frames byte-identical).
+        if let Some(fragment) = &model.ide_status {
+            segments.push((format!("ide: {fragment}"), Some(self.palette.accent)));
         }
         segments
     }
@@ -16017,6 +16030,43 @@ mod tests {
             "wide footer byte-identical: {:?}",
             rows[0]
         );
+    }
+
+    #[test]
+    fn test_status_bar_shows_ide_file_when_connected() {
+        // REQ-SHADOW-049-STATUS: connected with only an active file (no
+        // selection) renders the `ide: <file>` trailing segment.
+        let mut model = full_footer_model();
+        model.ide_status = Some("main.rs".to_owned());
+        let footer = footer_joined(&mut model, 120);
+        assert!(
+            footer.contains("ide: main.rs"),
+            "ide file segment: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_status_bar_shows_ide_selection_range() {
+        // REQ-SHADOW-049-STATUS: a live selection renders the line range.
+        let mut model = full_footer_model();
+        model.ide_status = Some("file.rs:10-15".to_owned());
+        let footer = footer_joined(&mut model, 120);
+        assert!(
+            footer.contains("ide: file.rs:10-15"),
+            "ide selection segment: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_status_bar_removes_ide_on_disconnect() {
+        // REQ-SHADOW-049-STATUS: a disconnect clears the cached snapshot
+        // (the CLI feeds None), so the footer carries no `ide:` segment and
+        // the rest of the bar is byte-identical.
+        let mut model = full_footer_model();
+        model.ide_status = None;
+        let rows = footer_rows(&mut model, 120);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].contains("ide:"), "{rows:?}");
     }
 
     #[test]

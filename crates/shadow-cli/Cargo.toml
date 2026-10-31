@@ -90,6 +90,9 @@ shadow-server = { path = "../shadow-server" }
 # Contract 235: daemon mode — the intranet client and public relay roles
 # share one binary; `shadow daemon client` / `shadow daemon relay`.
 shadow-daemon = { path = "../shadow-daemon" }
+# REQ-SHADOW-049: IDE integration — the `/ide` command and the WebSocket
+# selection cache the prompt-injection path reads.
+shadow-ide = { path = "../shadow-ide" }
 # Contract 162: serve assembles the real execution driver through the SDK
 # harness surface (the second embedder after the CLI itself).
 shadow-sdk = { path = "../shadow-sdk" }

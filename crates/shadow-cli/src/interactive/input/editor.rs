@@ -95,6 +95,8 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
         additional_signal_tx,
         additional_watcher_stops,
         branch,
+        ide_client,
+        ide_cache,
         ..
     } = ctx;
     // The bag keeps the model-side `cwd` for the completion refresh path; the
@@ -340,6 +342,8 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                 &mut *additional_watcher_stops,
                 !model.startup_profile.is_minimal(),
                 &mut *branch,
+                &mut *ide_client,
+                ide_cache,
             )
             .await;
             match outcome {
@@ -529,6 +533,8 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         &mut *additional_watcher_stops,
                                         !model.startup_profile.is_minimal(),
                                         &mut *branch,
+                                        &mut *ide_client,
+                                        ide_cache,
                                     )
                                     .await
                                     {

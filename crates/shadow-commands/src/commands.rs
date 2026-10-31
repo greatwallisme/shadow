@@ -204,6 +204,13 @@ pub enum Builtin {
     /// consumer exists (commands CM-2), and unit tests pin the usage
     /// summary shape.
     AddDir,
+    /// `/ide`: manage the IDE integration connection (REQ-SHADOW-049-IDE-CMD).
+    /// Host-driven like `/effort` — the interactive loop intercepts the line
+    /// at `route_submit` and runs the three-state connect/disconnect face;
+    /// this arm is the dispatcher's own fallback face — v1's only production
+    /// consumer is the interactive host routing, no non-interactive consumer
+    /// exists (commands CM-2), and unit tests pin the usage summary shape.
+    Ide,
 }
 
 impl Builtin {
@@ -224,6 +231,7 @@ impl Builtin {
             Self::Reload => "Rescan skills, agents, permissions and hooks",
             Self::Cd => "Change the session working directory",
             Self::AddDir => "Add a new working directory",
+            Self::Ide => "Connect or disconnect the IDE integration",
         }
     }
 }
@@ -272,6 +280,7 @@ impl CommandDispatcher {
         dispatcher.register("reload", Command::Builtin(Builtin::Reload));
         dispatcher.register("cd", Command::Builtin(Builtin::Cd));
         dispatcher.register("add-dir", Command::Builtin(Builtin::AddDir));
+        dispatcher.register("ide", Command::Builtin(Builtin::Ide));
         dispatcher
     }
 
@@ -566,6 +575,14 @@ impl CommandDispatcher {
                 // session set to extend — this is the fallback face
                 // (commands CM-2: no non-interactive consumer exists in v1).
                 "add-dir: interactive only — run /add-dir <path> in the session to add a working directory; /add-dir alone shows the current list"
+                    .to_owned(),
+            ),
+            Builtin::Ide => CommandResult::Output(
+                // REQ-SHADOW-049-IDE-CMD: the connection state lives on the
+                // interactive session's IDE slot; the dispatcher has no
+                // WebSocket handle — this is the fallback face (commands
+                // CM-2: no non-interactive consumer exists in v1).
+                "ide: interactive only — run /ide in the session to connect or disconnect the IDE integration"
                     .to_owned(),
             ),
         }

@@ -254,6 +254,8 @@ pub(super) struct KeyCtx<'a> {
     pub(super) additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     pub(super) additional_watcher_stops: &'a mut Vec<crate::reload::WatcherStop>,
     pub(super) branch: &'a mut String,
+    pub(super) ide_client: &'a mut Option<shadow_ide::IdeClient>,
+    pub(super) ide_cache: &'a shadow_ide::CachedSelection,
 }
 
 /// Executes one event under its owner: phase two, where the mutable faces

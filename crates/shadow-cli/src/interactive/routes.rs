@@ -91,6 +91,14 @@ pub(super) struct RouteCtx<'a> {
     pub(super) additional_watcher_stops: &'a mut Vec<crate::reload::WatcherStop>,
     pub(super) watcher_supported: bool,
     pub(super) branch: &'a mut String,
+    /// The IDE integration client handle (REQ-SHADOW-049-IDE-CMD): owns the
+    /// cancel channel for the background WebSocket pump tasks. `None` when
+    /// the IDE integration has never been activated in this session.
+    pub(super) ide_client: &'a mut Option<shadow_ide::IdeClient>,
+    /// The shared selection cache (REQ-SHADOW-049-CACHE): the WebSocket
+    /// pump tasks write into it; the status bar and the prompt-injection
+    /// path read from it.
+    pub(super) ide_cache: &'a shadow_ide::CachedSelection,
 }
 
 /// Runs one routed line: the whole of the routing decision, one line per
@@ -104,7 +112,17 @@ pub(super) struct RouteCtx<'a> {
 pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcome {
     match super::route_submit(line) {
         SubmitRoute::Quit => on_quit(ctx),
-        SubmitRoute::Prompt => RouteOutcome::Turn(line.to_owned()),
+        SubmitRoute::Prompt => {
+            // REQ-SHADOW-049-INJECT: prepend the IDE context block when the
+            // cache holds a selection or an active file. The injection is
+            // read at submit time, never at notification time.
+            let ide_block = shadow_ide::render_ide_context(&ctx.ide_cache.get());
+            if ide_block.is_empty() {
+                RouteOutcome::Turn(line.to_owned())
+            } else {
+                RouteOutcome::Turn(format!("{ide_block}{line}"))
+            }
+        }
         SubmitRoute::CompactSelect => on_compact_select(ctx),
         SubmitRoute::Compact(instructions) => on_compact(ctx, instructions).await,
         SubmitRoute::Clear => on_clear(ctx),
@@ -116,6 +134,7 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Reload => on_reload(ctx).await,
         SubmitRoute::Cd(arg) => on_cd(ctx, arg).await,
         SubmitRoute::AddDir(arg) => on_add_dir(ctx, arg).await,
+        SubmitRoute::Ide(arg) => on_ide(ctx, arg.as_deref()),
         SubmitRoute::Status => on_status(ctx),
         SubmitRoute::Resume(arg) => on_resume(ctx, arg.as_deref()),
         SubmitRoute::Rewind => on_rewind(ctx),
@@ -944,6 +963,74 @@ fn on_status(ctx: RouteCtx<'_>) -> RouteOutcome {
     ));
     text.push_str(&crate::diag::hook_status_section(&agent.hook_diagnostics()));
     model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(&text));
+    RouteOutcome::Handled
+}
+
+/// REQ-SHADOW-049-IDE-CMD: `/ide` — three-state IDE integration control.
+/// No lock file → install hint; not connected → connect; connected →
+/// show current selection or disconnect on explicit argument.
+fn on_ide(ctx: RouteCtx<'_>, arg: Option<&str>) -> RouteOutcome {
+    let locks = shadow_ide::default_lock_dir()
+        .map(|d| shadow_ide::scan_lock_directory(&d).unwrap_or_default())
+        .unwrap_or_default();
+    on_ide_with_locks(ctx, arg, locks)
+}
+
+/// The testable core of [`on_ide`]: `locks` is injected so a test can scan a
+/// tempdir and drive the arms hermetically. No lock entries → install hint;
+/// otherwise the connect / disconnect / show-state arms run.
+pub(super) fn on_ide_with_locks(
+    ctx: RouteCtx<'_>,
+    arg: Option<&str>,
+    locks: Vec<shadow_ide::DiscoveredLock>,
+) -> RouteOutcome {
+    let RouteCtx {
+        model,
+        ide_client,
+        ide_cache,
+        ..
+    } = ctx;
+
+    if locks.is_empty() {
+        model.info_notice(
+            "IDE integration: no VSCode extension detected.\n\
+             Install the shadow-ide extension from the VSCode marketplace, \
+             then run /ide again."
+                .to_owned(),
+        );
+        return RouteOutcome::Handled;
+    }
+
+    if let Some(client) = ide_client {
+        // Already connected: show status or disconnect.
+        if arg == Some("disconnect") {
+            client.disconnect();
+            ide_cache.clear();
+            model.info_notice("IDE integration: disconnected.".to_owned());
+        } else {
+            let fragment = ide_cache
+                .status_bar_fragment()
+                .unwrap_or_else(|| "connected (no file open)".to_owned());
+            model.info_notice(format!("IDE integration: {fragment}"));
+        }
+    } else {
+        // Not connected: try to connect (from the same locks the caller
+        // scanned, so a test injecting tempdir locks spawns real pumps).
+        let client = shadow_ide::IdeClient::new();
+        let spawned = shadow_ide::spawn_from_locks(&client, ide_cache, locks);
+        *ide_client = Some(client);
+        if spawned > 0 {
+            model.info_notice(format!(
+                "IDE integration: connected to {spawned} extension(s)."
+            ));
+        } else {
+            model.info_notice(
+                "IDE integration: lock file(s) found but no live connection. \
+                 Is the VSCode window open?"
+                    .to_owned(),
+            );
+        }
+    }
     RouteOutcome::Handled
 }
 

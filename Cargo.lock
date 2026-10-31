@@ -3694,6 +3694,7 @@ dependencies = [
  "shadow-execpolicy",
  "shadow-flags",
  "shadow-hooks",
+ "shadow-ide",
  "shadow-instructions",
  "shadow-lsp",
  "shadow-lua",
@@ -3886,6 +3887,23 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "shadow-ide"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "shadow-protocol",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

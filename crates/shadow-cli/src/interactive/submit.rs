@@ -321,6 +321,13 @@ pub enum SubmitRoute {
         /// The text after `/add-dir` (`None` when absent).
         Option<String>,
     ),
+    /// The ide command (REQ-SHADOW-049-IDE-CMD): manage the IDE
+    /// integration connection. `None` is the bare connect-or-show form;
+    /// `Some("disconnect")` closes the connection. Idle-only like `/cd`.
+    Ide(
+        /// The argument after `/ide` (`None` when absent).
+        Option<String>,
+    ),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -634,6 +641,16 @@ pub(crate) fn route_submit(line: &str) -> SubmitRoute {
             };
         }
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("/ide")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // REQ-SHADOW-049-IDE-CMD: same word-boundary rule — "/idefoo" is
+        // NOT this command. Bare form connects or shows status; the only
+        // recognised argument is "disconnect".
+        let arg = rest.trim();
+        return SubmitRoute::Ide((!arg.is_empty()).then(|| arg.to_owned()));
+    }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
             excluded: true,
@@ -852,7 +869,7 @@ pub async fn run_bang_command(
 
 /// Builds the terminal-state event of one direct exec (contract 141): one
 /// event per run carrying command, output, status and the exclude flag. `seq`
-/// is a placeholder — the session store assigns the real append order on
+/// is a stand-in — the session store assigns the real append order on
 /// persist.
 #[must_use]
 pub fn bash_exec_event(
@@ -884,7 +901,7 @@ pub fn bash_exec_event(
 /// the line carries no slash token, the session has no skills face, or the
 /// skill was already activated (re-submitting an active skill, an unknown
 /// or opted-out name). Observation only — no tool call is gated on it.
-/// `seq` is a placeholder — the store assigns the real append order on
+/// `seq` is a stand-in — the store assigns the real append order on
 /// persist.
 #[must_use]
 pub(crate) fn skill_slash_activation_event(
