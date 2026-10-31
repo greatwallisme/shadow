@@ -60,6 +60,10 @@ pub async fn run_client(
     identity: &DaemonIdentity,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Error> {
+    // The backoff schedule resets on every successfully established tunnel:
+    // a served tunnel proves the relay is reachable again, so the next
+    // transient blip must retry fast instead of waiting out a stale
+    // MAX_BACKOFF left over from a long-past outage.
     let mut backoff = INITIAL_BACKOFF;
     loop {
         if *shutdown.borrow() {
@@ -71,11 +75,12 @@ pub async fn run_client(
                 tracing::warn!("daemon client tunnel ended: {e}; retrying in {backoff:?}");
             }
         }
+        backoff = next_backoff(backoff);
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
             () = tokio::time::sleep(backoff) => {}
         }
-        backoff = next_backoff(backoff);
+        backoff = INITIAL_BACKOFF;
     }
 }
 
@@ -182,9 +187,24 @@ async fn tunnel_serve_loop(
                         } else {
                             let (tx, rx) = mpsc::channel::<RelayChunk>(64);
                             streams.insert(stream_id, tx);
+                            let first_payload = match serde_json::to_vec(&chunk) {
+                                Ok(p) => p,
+                                Err(_e) => {
+                                    streams.remove(&stream_id);
+                                    continue;
+                                }
+                            };
+                            // The first chunk of a new stream must reach the
+                            // local server — dropping it loses the request.
+                            let first_data = chunk.data.clone();
+                            if chunk_tx.send((stream_id, first_payload)).await.is_err() {
+                                streams.remove(&stream_id);
+                                continue;
+                            }
                             tokio::spawn(pump_local_stream(
                                 local_port,
                                 stream_id,
+                                first_data,
                                 chunk_tx.clone(),
                                 rx,
                             ));
@@ -203,29 +223,70 @@ async fn tunnel_serve_loop(
 
 /// Open a local TCP connection to shadow-server and pump bytes in both
 /// directions, tagging each chunk with the tunnel `stream_id`.
+///
+/// The `first_chunk` is the request's opening bytes already received on the
+/// tunnel; it is written to the local connection before the pump loop starts
+/// so the local server sees a complete request.
 async fn pump_local_stream(
     local_port: u16,
     stream_id: u32,
+    first_chunk: Vec<u8>,
     chunk_tx: mpsc::Sender<(u32, Vec<u8>)>,
     mut tunnel_rx: mpsc::Receiver<RelayChunk>,
 ) {
     let Ok(local) = TcpStream::connect(("127.0.0.1", local_port)).await else {
+        // The local shadow-server is down: answer the browser with a
+        // synthesized 502 Bad Gateway (spec: the browser gets an explicit
+        // error, not a hung or reset connection) and close this stream.
+        // The relay relays these bytes to the browser and treats the FIN
+        // as the stream's end.
+        let body = b"shadow daemon: local shadow-server is unavailable\n";
+        let response = format!(
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut payload = response.into_bytes();
+        payload.extend_from_slice(body);
+        let chunk = RelayChunk {
+            stream_id,
+            flags: crate::relay::FLAG_FIN,
+            data: payload,
+        };
+        if let Ok(p) = serde_json::to_vec(&chunk) {
+            let _ = chunk_tx.send((stream_id, p)).await;
+        }
         return;
     };
     let _ = local.set_nodelay(true);
     let (mut reader, mut writer) = local.into_split();
+    if !first_chunk.is_empty() && writer.write_all(&first_chunk).await.is_err() {
+        return;
+    }
     let mut buf = [0u8; CHUNK_SIZE];
     loop {
         tokio::select! {
             read = reader.read(&mut buf) => {
-                let Ok(n) = read else { break };
-                if n == 0 { break; }
-                let chunk = RelayChunk { stream_id, flags: 0, data: buf[..n].to_vec() };
-                let payload = match serde_json::to_vec(&chunk) {
-                    Ok(p) => p,
+                match read {
+                    Ok(0) => {
+                        // The local server closed its side (response done):
+                        // propagate the FIN so the relay/browser stream ends
+                        // instead of hanging.
+                        let fin = RelayChunk { stream_id, flags: crate::relay::FLAG_FIN, data: Vec::new() };
+                        if let Ok(payload) = serde_json::to_vec(&fin) {
+                            let _ = chunk_tx.send((stream_id, payload)).await;
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let chunk = RelayChunk { stream_id, flags: 0, data: buf[..n].to_vec() };
+                        let payload = match serde_json::to_vec(&chunk) {
+                            Ok(p) => p,
+                            Err(_e) => break,
+                        };
+                        if chunk_tx.send((stream_id, payload)).await.is_err() { break; }
+                    }
                     Err(_e) => break,
-                };
-                if chunk_tx.send((stream_id, payload)).await.is_err() { break; }
+                }
             }
             maybe_chunk = tunnel_rx.recv() => {
                 let Some(chunk) = maybe_chunk else { break };

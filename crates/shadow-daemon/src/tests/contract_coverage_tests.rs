@@ -21,12 +21,13 @@ fn test_daemon_subcommand_registered() {
     );
 }
 
-/// test_client_missing_relay_arg: clap requires --relay; missing it is a
-/// usage error. We verify by parsing the Cli shape: the field has no default.
+/// test_client_relay_arg_optional_overrides_config: --relay is optional; the
+/// `[daemon]` config section supplies the address when the flag is absent,
+/// and an explicit flag overrides the config value.
 #[test]
-fn test_client_missing_relay_arg() {
-    // The client subcommand's relay field is mandatory (no default_value).
-    // We assert this by checking the live clap surface includes --relay.
+fn test_client_relay_arg_overrides_config() {
+    // The client subcommand's relay field is optional (Option<String>) so
+    // the config file can provide it; an explicit flag wins.
     let cmd = <shadow_cli::Cli as clap::CommandFactory>::command();
     let daemon = cmd
         .get_subcommands()
@@ -41,8 +42,37 @@ fn test_client_missing_relay_arg() {
         .find(|a| a.get_id() == "relay")
         .expect("--relay arg must be declared on daemon client");
     assert!(
-        relay_arg.is_required_set(),
-        "--relay must be required (missing it is a usage error)"
+        !relay_arg.is_required_set(),
+        "--relay must be optional so [daemon] relay_addr can supply it"
+    );
+
+    // CLI flag parses into Some; no flag parses into None.
+    let with_flag =
+        shadow_cli::Cli::try_parse_from(["shadow", "daemon", "client", "--relay", "1.2.3.4:7000"])
+            .expect("flag form must parse");
+    let Some(shadow_cli::Command::Daemon {
+        action: shadow_cli::DaemonAction::Client { relay, .. },
+    }) = with_flag.command
+    else {
+        expect_daemon_client();
+    };
+    assert_eq!(relay.as_deref(), Some("1.2.3.4:7000"));
+
+    let no_flag = shadow_cli::Cli::try_parse_from(["shadow", "daemon", "client"])
+        .expect("flag-less form must parse (config supplies the address)");
+    let Some(shadow_cli::Command::Daemon {
+        action: shadow_cli::DaemonAction::Client { relay, local_port },
+    }) = no_flag.command
+    else {
+        expect_daemon_client();
+    };
+    assert!(
+        relay.is_none(),
+        "absent --relay must be None (read [daemon] relay_addr)"
+    );
+    assert!(
+        local_port.is_none(),
+        "absent --local-port must be None (read [daemon] local_port)"
     );
 }
 
@@ -65,8 +95,8 @@ fn test_client_args_parsed() {
     else {
         expect_daemon_client();
     };
-    assert_eq!(relay, "1.2.3.4:7000");
-    assert_eq!(local_port, 8081);
+    assert_eq!(relay.as_deref(), Some("1.2.3.4:7000"));
+    assert_eq!(local_port, Some(8081));
 }
 
 /// test_relay_args_parsed: --bind and --allow parse into the right fields.
@@ -185,18 +215,56 @@ fn test_relay_no_disk_write() {
     );
 }
 
-/// test_relay_produces_no_logs: the relay emits no connection-level logs;
-/// only startup/shutdown-level tracing (a source-scan guard).
+/// test_relay_produces_no_logs: the relay emits no connection-level logs
+/// (no IP / ID / timestamps in any format string); the only tracing is
+/// startup/shutdown + lifecycle-event level (registration reject, tunnel
+/// decrypt/malformed-frame, browser pump error, allow-list reload failure)
+/// — the operator's escape hatch for "why won't my client connect".
 #[test]
 fn test_relay_produces_no_logs() {
     let src = include_str!("../relay.rs");
-    // tracing::info!/debug! are the only log macros; connection-level
+    // tracing::warn!/info!/debug! are the only log macros; connection-level
     // details (IP, ID, timestamps) must not appear in any format string.
     for needle in ["client_addr", "remote_addr", "peer_addr"] {
         assert!(
             !src.contains(&format!("tracing::info!(\"{needle}")),
             "relay must not log connection-level details: {needle}"
         );
+        assert!(
+            !src.contains(&format!("tracing::warn!(\"{needle}")),
+            "relay must not log connection-level details: {needle}"
+        );
+    }
+    // The lifecycle-event level must exist (the operator-facing escape
+    // hatch), and it must carry NO connection identifiers.
+    for (needle, what) in [
+        (
+            "relay: registration ended with error",
+            "registration rejection",
+        ),
+        (
+            "relay: allow-list reload failed",
+            "allow-list reload failure",
+        ),
+        (
+            "relay: dropping a malformed tunnel frame",
+            "malformed tunnel frame",
+        ),
+        ("relay: browser pump ended with error", "browser pump error"),
+    ] {
+        let pos = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("relay must log the {what} lifecycle event: {needle}"));
+        // The log line must not interpolate the rejected key, the peer
+        // address, or the tunnel ID — scan the rest of the statement.
+        let line_end = src[pos..].find('\n').map_or(src.len(), |i| pos + i);
+        let stmt = &src[pos..line_end];
+        for forbidden in ["public_key", "request.id", "addr", "stream_id", "{id}"] {
+            assert!(
+                !stmt.contains(forbidden),
+                "the {what} log must not leak connection detail `{forbidden}`"
+            );
+        }
     }
 }
 
@@ -214,6 +282,27 @@ fn test_relay_sees_only_ciphertext() {
     assert!(
         src.contains("tunnel_write_frames"),
         "relay must have a dedicated frame writer for the socket write half"
+    );
+}
+
+/// test_clean_tunnel_exit_drains_writer: on a clean (Ok) tunnel-loop exit
+/// the relay must close the frame channel and await the writer so queued
+/// frames (including FINs) reach the socket, not be dropped by an abort.
+#[test]
+fn test_clean_tunnel_exit_drains_writer() {
+    let src = include_str!("../relay.rs");
+    let drain = src
+        .find("drop(frame_tx);")
+        .expect("frame channel closed on clean exit");
+    let join = src[drain..]
+        .find("writer.await")
+        .expect("writer joined after close");
+    let abort = src
+        .find("writer.abort()")
+        .expect("abort retained for error exit");
+    assert!(
+        drain < drain + join && drain + join < abort + 400,
+        "clean exit must drop the frame channel and await the writer before the abort arm"
     );
 }
 
@@ -299,6 +388,22 @@ fn test_heartbeat_timeout_deregisters() {
     assert!(
         src.contains("sleep_until(last_heartbeat + HEARTBEAT_TIMEOUT)"),
         "relay event loop must enforce the heartbeat timeout"
+    );
+    // Any tunnel frame (data or heartbeat) must reset the liveness clock,
+    // otherwise a busy tunnel forwarding steady data would still be torn
+    // down the moment its heartbeat timer lapses.
+    let hb = src
+        .find("sleep_until(last_heartbeat + HEARTBEAT_TIMEOUT)")
+        .expect("hb arm");
+    let frame = src
+        .find("frame = recv_frame(read_half)")
+        .expect("frame arm");
+    let reset = src[frame..]
+        .find("last_heartbeat = tokio::time::Instant::now()")
+        .expect("any received tunnel frame must reset the heartbeat clock (data = liveness)");
+    assert!(
+        frame < frame + reset && frame + reset < hb + 4000,
+        "heartbeat reset must live in the frame-receive path, not only in the control branch"
     );
 }
 
@@ -457,15 +562,26 @@ fn test_tunnel_forwards_to_local_server() {
 }
 
 /// test_local_server_down_reports_error: when the local shadow-server is
-/// unreachable, the client's pump_local_stream returns early (no bytes
-/// forwarded); the browser sees a closed connection (not a hang).
+/// unreachable, the client must answer the browser with a synthesized 502
+/// Bad Gateway (spec: an explicit error, not a hang or a bare reset).
 #[test]
 fn test_local_server_down_reports_error() {
     let src = include_str!("../client.rs");
+    let connect = src
+        .find("TcpStream::connect((\"127.0.0.1\", local_port))")
+        .expect("connect");
+    let else_end = src[connect..]
+        .find("};")
+        .map(|i| connect + i + 2)
+        .expect("else end");
+    let else_body = &src[connect..else_end];
     assert!(
-        src.contains("let Ok(local) = TcpStream::connect")
-            && src.contains("else {\n        return;\n    }"),
-        "client must not hang when the local server is down"
+        else_body.contains("502 Bad Gateway"),
+        "local-server-down must synthesize a 502 Bad Gateway, not drop the stream"
+    );
+    assert!(
+        else_body.contains("FLAG_FIN"),
+        "the synthesized 502 must carry FIN so the relay/browser stream closes"
     );
 }
 

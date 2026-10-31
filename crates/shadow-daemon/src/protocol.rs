@@ -108,12 +108,18 @@ pub fn verify_register_request(request: &RegisterRequest) -> bool {
     DaemonIdentity::verify(&public_key_bytes, message.as_bytes(), &signature_bytes)
 }
 
-/// Validate registration request format (ID length, public key format).
+/// Validate registration request format (ID length, public key format) and
+/// canonicalize the ID / public key to lowercase hex.
+///
+/// The relay routes browser lookups by a lowercased path ID and compares
+/// the public key against a lowercased allow-list, so the registration must
+/// be normalized here — before signature verification and routing — or a
+/// mixed-case client becomes unreachable and its key never matches the list.
 ///
 /// # Errors
 ///
 /// Returns `Error::Protocol` when the format is invalid.
-pub fn validate_register_request(request: &RegisterRequest) -> Result<(), Error> {
+pub fn validate_register_request(request: &mut RegisterRequest) -> Result<(), Error> {
     if request.r#type != "register" {
         return Err(Error::Protocol(format!(
             "expected type 'register', got '{}'",
@@ -126,6 +132,11 @@ pub fn validate_register_request(request: &RegisterRequest) -> Result<(), Error>
             request.id.len()
         )));
     }
+    // Canonicalize the ID and public key to lowercase: the relay routes
+    // browser lookups by a lowercased path ID, so a mixed-case registration
+    // must not create a routing key the browser can never hit.
+    request.id = request.id.to_ascii_lowercase();
+    request.public_key = request.public_key.to_ascii_lowercase();
     if request.public_key.len() != 64 || !request.public_key.chars().all(|c| c.is_ascii_hexdigit())
     {
         return Err(Error::Protocol(format!(

@@ -5,8 +5,10 @@
 //! when the project directory is deleted. The public key is printed to the
 //! terminal for the operator to add to the relay's allow-list.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 
 use ed25519_dalek::Signature;
 use ed25519_dalek::Signer as _;

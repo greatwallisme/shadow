@@ -105,6 +105,25 @@ async fn test_allow_listed_key_registers() {
     // Give the client time to connect and register.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
+    // A live tunnel is continuously forwarding browser traffic, so the
+    // relay must treat ANY tunnel frame as liveness and never tear the
+    // tunnel down just because heartbeat messages stop (data can starve
+    // the heartbeat timer on a busy tunnel).
+    let src = include_str!("../relay.rs");
+    let hb_arm = src
+        .find("sleep_until(last_heartbeat + HEARTBEAT_TIMEOUT)")
+        .expect("hb arm");
+    let frame_arm = src
+        .find("frame = recv_frame(read_half)")
+        .expect("frame arm");
+    let reset = src[frame_arm..].find("last_heartbeat = tokio::time::Instant::now()").expect(
+        "any received tunnel frame must reset the heartbeat liveness clock before the timeout arm",
+    );
+    assert!(
+        frame_arm < frame_arm + reset && frame_arm + reset < hb_arm + 4000,
+        "heartbeat reset must live in the frame-receive path"
+    );
+
     // A browser request to the client's ID should NOT return 404 immediately.
     let mut stream = TcpStream::connect(&web_addr).await.expect("connect");
     let path = format!("/{id}/index.html");

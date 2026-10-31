@@ -435,12 +435,14 @@ pub enum Command {
 pub enum DaemonAction {
     /// Run the intranet daemon client (connects out to a relay).
     Client {
-        /// Relay server address (host:port).
+        /// Relay server address (host:port). Overrides the `[daemon]`
+        /// `relay_addr` config value.
         #[arg(long)]
-        relay: String,
-        /// Local shadow-server port to forward tunnel traffic to.
-        #[arg(long, default_value = "8081")]
-        local_port: u16,
+        relay: Option<String>,
+        /// Local shadow-server port to forward tunnel traffic to. Overrides
+        /// the `[daemon]` `local_port` config value.
+        #[arg(long)]
+        local_port: Option<u16>,
     },
     /// Run the public relay server.
     Relay {
@@ -930,17 +932,65 @@ async fn daemon_cmd(action: DaemonAction) -> ExitCode {
             {
                 Ok(id) => id,
                 Err(e) => {
-                    eprintln!("daemon client: key error: {e}");
+                    err_out(format!("daemon client: key error: {e}"));
                     return ExitCode::FAILURE;
                 }
             };
-            println!("daemon client: public key {}", identity.public_key_hex());
-            println!("daemon client: fingerprint {}", identity.fingerprint());
+            out(format!(
+                "daemon client: public key {}",
+                identity.public_key_hex()
+            ));
+            out(format!(
+                "daemon client: fingerprint {}",
+                identity.fingerprint()
+            ));
+            // Resolve the relay address and local port: an explicit CLI flag
+            // wins; otherwise the `[daemon]` config section (a security key,
+            // so only trusted layers may set it) supplies the value.
+            let config = match crate::run::load_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    err_out(format!("daemon client: config error: {e}"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let relay_addr = match relay {
+                Some(ref addr) => addr.clone(),
+                None => {
+                    if let Some(addr) = config.get_str("daemon.relay_addr") {
+                        addr.to_owned()
+                    } else {
+                        err_out(
+                            "daemon client: no relay address (set --relay or [daemon] relay_addr)",
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let relay_source = if relay.is_some() {
+                "--relay"
+            } else {
+                "[daemon]"
+            };
+            out(format!(
+                "daemon client: relay {relay_addr} (from {relay_source})"
+            ));
+            let local_port = match local_port {
+                Some(p) => p,
+                None => match config.get("daemon.local_port") {
+                    Some(toml::Value::Integer(v)) if *v > 0 && *v <= u16::MAX as i64 => *v as u16,
+                    Some(_) => {
+                        err_out("daemon client: [daemon] local_port must be a positive integer");
+                        return ExitCode::FAILURE;
+                    }
+                    None => 8081,
+                },
+            };
             let (_tx, rx) = tokio::sync::watch::channel(false);
-            match shadow_daemon::client::run_client(&relay, local_port, &identity, rx).await {
+            match shadow_daemon::client::run_client(&relay_addr, local_port, &identity, rx).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("daemon client: {e}");
+                    err_out(format!("daemon client: {e}"));
                     ExitCode::FAILURE
                 }
             }
@@ -949,7 +999,7 @@ async fn daemon_cmd(action: DaemonAction) -> ExitCode {
             let bind = match shadow_daemon::relay::parse_bind_addrs(&bind) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("daemon relay: {e}");
+                    err_out(format!("daemon relay: {e}"));
                     return ExitCode::FAILURE;
                 }
             };
@@ -957,7 +1007,7 @@ async fn daemon_cmd(action: DaemonAction) -> ExitCode {
             match shadow_daemon::relay::run_relay(bind, &allow, rx).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("daemon relay: {e}");
+                    err_out(format!("daemon relay: {e}"));
                     ExitCode::FAILURE
                 }
             }

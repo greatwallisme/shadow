@@ -38,6 +38,34 @@ fn test_allow_file_missing_refuses_start() {
     );
 }
 
+/// test_reload_malformed_file_keeps_old_entries_fail_closed: when a hot
+/// reload encounters a malformed replacement file, the existing in-memory
+/// allow-list must be preserved (fail-closed) and the error surfaced.
+#[test]
+fn test_reload_malformed_file_keeps_old_entries_fail_closed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let allow_path = temp.path().join("relay.allow");
+
+    let good = "3f5a8c9b2d1e4f7a6c5b8d9e2f1a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a\n";
+    fs::write(&allow_path, good).expect("write good");
+
+    let mut list = AllowList::load(&allow_path).expect("load");
+    assert!(list.is_allowed("3f5a8c9b2d1e4f7a6c5b8d9e2f1a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a"));
+
+    // Replace with a malformed file (mtime must differ).
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    fs::write(&allow_path, "not-a-valid-key-line\n").expect("write malformed");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let result = list.reload_if_changed();
+    assert!(result.is_err(), "malformed reload must be an error");
+    // Fail-closed: the old, still-valid entries survive.
+    assert!(
+        list.is_allowed("3f5a8c9b2d1e4f7a6c5b8d9e2f1a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a"),
+        "old allow-list entries must be preserved on a failed reload"
+    );
+}
+
 #[test]
 fn test_allow_file_malformed_rejected() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -118,4 +146,27 @@ fn test_allow_list_case_insensitive() {
     let list = AllowList::load(&allow_path).expect("load");
     // Lookup with lowercase must match.
     assert!(list.is_allowed("3f5a8c9b2d1e4f7a6c5b8d9e2f1a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a"));
+}
+
+#[test]
+fn test_allow_list_lookup_uppercase_key_matches() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let allow_path = temp.path().join("relay.allow");
+
+    // Lowercase entry on disk.
+    fs::write(
+        &allow_path,
+        "3f5a8c9b2d1e4f7a6c5b8d9e2f1a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a\n",
+    )
+    .expect("write lowercase");
+
+    let list = AllowList::load(&allow_path).expect("load");
+    // A client presenting the same key in uppercase must still be allowed —
+    // the signature was computed over the exact bytes sent, so the relay
+    // cannot lowercase the key before verification and must canonicalize at
+    // lookup time instead.
+    assert!(
+        list.is_allowed("3F5A8C9B2D1E4F7A6C5B8D9E2F1A3B4C5D6E7F8A9B0C1D2E3F4A5B6C7D8E9F0A"),
+        "uppercase-hex public key must match its lowercased allow-list entry"
+    );
 }

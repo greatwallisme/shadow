@@ -141,8 +141,16 @@ pub async fn run_relay(
             tokio::select! {
                 _ = shutdown_reload.changed() => break,
                 _ = ticker.tick() => {
-                    if let Ok(mut list) = allow_for_reload.write() {
-                        let _ = list.reload_if_changed();
+                    if let Ok(mut list) = allow_for_reload.write()
+                        && let Err(e) = list.reload_if_changed()
+                    {
+                        // Fail-closed and surfaced: a malformed
+                        // replacement file keeps the OLD entries (see
+                        // `AllowList::reload_if_changed`), so the relay
+                        // keeps running — but the operator must see the
+                        // reload failed instead of silently running a
+                        // stale list.
+                        tracing::warn!("relay: allow-list reload failed: {e}");
                     }
                 }
             }
@@ -164,7 +172,16 @@ pub async fn run_relay(
                     let table = table_for_tunnel.clone();
                     let counts = Arc::clone(&browser_counts_for_tunnel);
                     tokio::spawn(async move {
-                        let _ = handle_registration(stream, addr, table, allow, counts).await;
+                        // Startup/shutdown-level visibility (the spec's
+                        // no-retention rule bans CONNECTION-level detail —
+                        // ID / IP / timestamps — not these lifecycle facts):
+                        // a rejected registration is the single most common
+                        // operator question ("why won't my client connect?"),
+                        // so the outcome is logged WITHOUT the rejected key
+                        // or the peer address.
+                        if let Err(e) = handle_registration(stream, addr, table, allow, counts).await {
+                            tracing::warn!("relay: registration ended with error: {e}");
+                        }
                     });
                 }
             }
@@ -209,6 +226,12 @@ impl std::fmt::Debug for BrowserCounts {
 }
 
 impl BrowserCounts {
+    /// Create an empty counter set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     fn count_for(&self, id: &str) -> Arc<AtomicUsize> {
         self.inner
             .entry(id.to_owned())
@@ -216,10 +239,25 @@ impl BrowserCounts {
             .clone()
     }
 
-    /// Decrement the count for `id`, saturating at zero.
+    /// Decrement the count for `id`, saturating at zero (a stray decrement
+    /// must never wrap the counter to `usize::MAX` and silently disarm the
+    /// per-tunnel cap), and drop the entry once it returns to zero so
+    /// short-lived IDs do not accumulate forever.
     fn decrement(&self, id: &str) {
-        if let Some(counter) = self.inner.get(id) {
-            let _ = counter.fetch_sub(1, Ordering::SeqCst);
+        let remove = if let Some(counter) = self.inner.get(id) {
+            let prev = counter.fetch_sub(1, Ordering::SeqCst);
+            if prev == 0 {
+                // Already zero: undo the stray decrement so the count can
+                // never wrap below zero into `usize::MAX`.
+                let _ = counter.fetch_add(1, Ordering::SeqCst);
+            }
+            counter.load(Ordering::SeqCst) == 0
+        } else {
+            false
+        };
+        if remove {
+            self.inner
+                .remove_if(id, |_, c| c.load(Ordering::SeqCst) == 0);
         }
     }
 }
@@ -251,10 +289,10 @@ async fn handle_registration(
 
     let request: ControlMessage = serde_json::from_slice(&payload)
         .map_err(|e| Error::Protocol(format!("bad register message: {e}")))?;
-    let ControlMessage::Register(request) = request else {
+    let ControlMessage::Register(mut request) = request else {
         return Err(Error::Protocol("first message must be register".to_owned()));
     };
-    validate_register_request(&request)?;
+    validate_register_request(&mut request)?;
     if !verify_register_request(&request) {
         reject_and_close(&mut transport, &mut stream, "invalid signature").await;
         return Err(Error::Protocol("invalid register signature".to_owned()));
@@ -334,6 +372,7 @@ async fn tunnel_loop(
 
     let writer = tokio::spawn(tunnel_write_frames(write_half, frame_rx));
 
+    let mut pumps = tokio::task::JoinSet::new();
     let result = tunnel_event_loop(
         &mut transport,
         &mut read_half,
@@ -341,10 +380,28 @@ async fn tunnel_loop(
         &outbound_tx,
         &mut outbound_rx,
         &mut browser_rx,
+        &mut pumps,
     )
     .await;
 
-    writer.abort();
+    // The tunnel is ending: no pump may outlive it. Aborting each pump
+    // drops its browser socket half and its `outbound` sender clone, so a
+    // pump blocked on a slow browser reader is released immediately.
+    pumps.abort_all();
+    while pumps.join_next().await.is_some() {}
+
+    // Close the frame channel and let the writer drain: on a clean loop
+    // exit any queued frames (including FINs) still reach the socket. On an
+    // error exit the tunnel is being torn down anyway, so an immediate
+    // abort is fine — but a clean shutdown must not silently drop queued
+    // frames.
+    match &result {
+        Ok(()) => {
+            drop(frame_tx);
+            let _ = writer.await;
+        }
+        Err(_e) => writer.abort(),
+    }
     result
 }
 
@@ -365,6 +422,10 @@ async fn tunnel_write_frames(
 }
 
 /// Single-owner tunnel event loop.
+///
+/// `pumps` is the per-tunnel `JoinSet` owning every browser pump task
+/// spawned for this tunnel; the caller aborts them all when the loop
+/// returns so no pump outlives the tunnel that owns its stream_id space.
 async fn tunnel_event_loop(
     transport: &mut crate::protocol::NoiseTransport,
     read_half: &mut tokio::net::tcp::OwnedReadHalf,
@@ -372,6 +433,7 @@ async fn tunnel_event_loop(
     outbound_tx: &mpsc::Sender<RelayChunk>,
     outbound_rx: &mut mpsc::Receiver<RelayChunk>,
     browser_rx: &mut mpsc::Receiver<(TcpStream, String, Arc<BrowserCounts>)>,
+    pumps: &mut tokio::task::JoinSet<Result<(), Error>>,
 ) -> Result<(), Error> {
     let mut next_stream_id: u32 = 1;
     let mut stream_writers: std::collections::HashMap<u32, mpsc::Sender<RelayChunk>> =
@@ -379,6 +441,13 @@ async fn tunnel_event_loop(
     let mut last_heartbeat = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            // Reap any pump that finished on its own so completed tasks do
+            // not accumulate in the set for the tunnel's lifetime.
+            Some(joined) = pumps.join_next(), if !pumps.is_empty() => {
+                if let Ok(Err(e)) = joined {
+                    tracing::warn!("relay: browser pump ended with error: {e}");
+                }
+            }
             maybe_browser = browser_rx.recv() => {
                 let Some((browser, id, counts)) = maybe_browser else { continue };
                 let stream_id = next_stream_id;
@@ -386,14 +455,14 @@ async fn tunnel_event_loop(
                 let (stream_tx, stream_rx) = mpsc::channel::<RelayChunk>(64);
                 stream_writers.insert(stream_id, stream_tx);
                 let outbound = outbound_tx.clone();
-                tokio::spawn(Box::pin(pump_browser_to_tunnel(
+                pumps.spawn(pump_browser_to_tunnel(
                     browser,
                     stream_id,
                     id,
                     counts,
                     outbound,
                     stream_rx,
-                )));
+                ));
             }
             maybe_chunk = outbound_rx.recv() => {
                 let Some(chunk) = maybe_chunk else { continue };
@@ -411,16 +480,25 @@ async fn tunnel_event_loop(
             frame = recv_frame(read_half) => {
                 let frame = frame?;
                 let Some(ciphertext) = frame else { return Ok(()); };
+                // Any frame from the client proves liveness; a tunnel that is
+                // forwarding data must not be torn down merely because its
+                // heartbeat messages stop (client sends data + heartbeat on
+                // one channel, so heavy data can starve the timer).
+                last_heartbeat = tokio::time::Instant::now();
                 let mut out = vec![0u8; crate::frame::MAX_MESSAGE_SIZE + 64];
                 let n = transport.read_message(&ciphertext, &mut out)?;
                 let payload = out[..n].to_vec();
                 if let Ok(control) = serde_json::from_slice::<ControlMessage>(&payload) {
-                    if matches!(control, ControlMessage::Heartbeat) {
-                        last_heartbeat = tokio::time::Instant::now();
-                    }
+                    let _ = control;
                     continue;
                 }
                 let Ok(chunk) = serde_json::from_slice::<RelayChunk>(&payload) else {
+                    // A frame that is neither a control message nor a
+                    // well-formed relay chunk is a protocol-level fault;
+                    // surface it (count, no connection detail) so a
+                    // tampered or buggy peer is observable, then keep
+                    // serving the tunnel.
+                    tracing::warn!("relay: dropping a malformed tunnel frame");
                     continue;
                 };
                 let stream_id = chunk.stream_id;
@@ -429,6 +507,18 @@ async fn tunnel_event_loop(
                     let closed = writer.send(chunk).await.is_err();
                     if closed || done {
                         stream_writers.remove(&stream_id);
+                    }
+                } else if !done {
+                    // No live browser for this stream: tell the client to
+                    // close its local connection so the client-side `streams`
+                    // entry is freed instead of leaking for the tunnel's life.
+                    let fin = RelayChunk { stream_id, flags: FLAG_FIN, data: Vec::new() };
+                    let payload = serde_json::to_vec(&fin)
+                        .map_err(|e| Error::Protocol(format!("serialize fin: {e}")))?;
+                    let mut enc = vec![0u8; payload.len() + 64];
+                    let n = transport.write_message(&payload, &mut enc)?;
+                    if frame_tx.send(enc[..n].to_vec()).await.is_err() {
+                        return Ok(());
                     }
                 }
             }
@@ -467,30 +557,36 @@ async fn pump_browser_to_tunnel(
     counts: Arc<BrowserCounts>,
     outbound: mpsc::Sender<RelayChunk>,
     mut tunnel_rx: mpsc::Receiver<RelayChunk>,
-) {
+) -> Result<(), Error> {
     let (mut reader, mut writer) = browser.into_split();
     let mut buf = [0u8; CHUNK_SIZE];
-    loop {
+    let mut failed = false;
+    let result = loop {
         tokio::select! {
             read = reader.read(&mut buf) => {
-                let Ok(n) = read else { break };
+                let Ok(n) = read else { break Ok(()); };
                 if n == 0 {
                     let fin = RelayChunk { stream_id, flags: FLAG_FIN, data: Vec::new() };
-                    let _ = outbound.send(fin).await;
-                    break;
+                    if outbound.send(fin).await.is_err() { failed = true; }
+                    break Ok(());
                 }
                 let chunk = RelayChunk { stream_id, flags: 0, data: buf[..n].to_vec() };
-                if outbound.send(chunk).await.is_err() { break; }
+                if outbound.send(chunk).await.is_err() { failed = true; break Ok(()); }
             }
             maybe_chunk = tunnel_rx.recv() => {
-                let Some(chunk) = maybe_chunk else { break };
-                if writer.write_all(&chunk.data).await.is_err() { break; }
-                if chunk.flags & FLAG_FIN != 0 { break; }
+                let Some(chunk) = maybe_chunk else { break Ok(()); };
+                if writer.write_all(&chunk.data).await.is_err() { break Ok(()); }
+                if chunk.flags & FLAG_FIN != 0 { break Ok(()); }
             }
         }
-    }
+    };
     // The browser connection is done — release its slot.
     counts.decrement(&id);
+    if failed {
+        Err(Error::Network("tunnel outbound channel closed".to_owned()))
+    } else {
+        result
+    }
 }
 
 /// Handle one browser connection: extract the daemon ID from the request
@@ -498,7 +594,11 @@ async fn pump_browser_to_tunnel(
 async fn handle_browser(mut stream: TcpStream, table: RoutingTable, counts: Arc<BrowserCounts>) {
     let _ = stream.set_nodelay(true);
 
+    // A malformed request line gets a 400 and a close — never a bare socket
+    // drop with no response, so a client/probe can tell "bad request" apart
+    // from "relay bug".
     let Ok((id, _rest)) = read_request_target(&mut stream).await else {
+        let _ = write_simple_response(&mut stream, 400, "Bad Request").await;
         return;
     };
     let Some(handle) = table.lookup(&id) else {

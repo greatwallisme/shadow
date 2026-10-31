@@ -87,7 +87,9 @@ satisfies: [REQ-SHADOW-048-DAEMON, REQ-SHADOW-048-E2E, REQ-SHADOW-048-NO-RETENTI
     层级: 单元
   假设 relay 正在运行且处理注册、路由、断开等全部事件
   当 收集 relay 的 stderr/stdout
-  那么 没有连接级别的日志（IP、ID、时间戳），只有启动/关闭级别的最少信息
+  那么 没有连接级别的日志（IP、ID、时间戳）；注册拒绝、隧道解密失败、
+      浏览器泵错误、许可名单热重载失败这类生命周期事件输出启动/关闭级别
+      的最少 warn（不含连接标识），运营者据此排查"我的 client 为何连不上"
 
 <!-- 来源: shadow-235-daemon-mode -->
 

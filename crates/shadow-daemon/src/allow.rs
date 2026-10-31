@@ -55,9 +55,13 @@ impl AllowList {
     }
 
     /// Check whether a hex-encoded public key is in the allow-list.
+    ///
+    /// The lookup is case-insensitive: entries are stored lowercase, and a
+    /// client that presents an uppercase-hex key with a valid signature must
+    /// still match its allow-listed lowercase form.
     #[must_use]
     pub fn is_allowed(&self, public_key_hex: &str) -> bool {
-        self.entries.contains(public_key_hex)
+        self.entries.contains(&public_key_hex.to_ascii_lowercase())
     }
 
     /// Number of entries in the allow-list.

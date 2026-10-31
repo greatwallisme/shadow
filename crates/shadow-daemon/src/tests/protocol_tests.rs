@@ -14,7 +14,7 @@ fn make_identity() -> DaemonIdentity {
 #[test]
 fn test_register_message_wellformed() {
     let identity = make_identity();
-    let request = build_register_request(&identity);
+    let mut request = build_register_request(&identity);
 
     assert_eq!(request.r#type, "register");
     assert_eq!(request.id.len(), 32);
@@ -27,7 +27,7 @@ fn test_register_message_wellformed() {
     assert!(request.signature.chars().all(|c| c.is_ascii_hexdigit()));
 
     // Format validation passes.
-    validate_register_request(&request).expect("wellformed request validates");
+    validate_register_request(&mut request).expect("wellformed request validates");
 }
 
 #[test]
@@ -76,22 +76,45 @@ fn test_register_invalid_format_rejected() {
     // Wrong type.
     let mut req = build_register_request(&identity);
     req.r#type = "other".to_owned();
-    assert!(validate_register_request(&req).is_err());
+    assert!(validate_register_request(&mut req).is_err());
 
     // Short ID.
     let mut req = build_register_request(&identity);
     req.id = "abc".to_owned();
-    assert!(validate_register_request(&req).is_err());
+    assert!(validate_register_request(&mut req).is_err());
 
     // Short public key.
     let mut req = build_register_request(&identity);
     req.public_key = "abc".to_owned();
-    assert!(validate_register_request(&req).is_err());
+    assert!(validate_register_request(&mut req).is_err());
 
     // Short signature.
     let mut req = build_register_request(&identity);
     req.signature = "abc".to_owned();
-    assert!(validate_register_request(&req).is_err());
+    assert!(validate_register_request(&mut req).is_err());
+}
+
+/// test_register_canonicalizes_case: a mixed-case ID / public key is
+/// accepted (valid hex) and canonicalized to lowercase so the relay's
+/// routing key always matches the lowercased browser lookup path.
+#[test]
+fn test_register_canonicalizes_case() {
+    let identity = make_identity();
+    let mut req = build_register_request(&identity);
+    req.id = req.id.to_uppercase();
+    req.public_key = req.public_key.to_uppercase();
+    let mut to_validate = req.clone();
+    validate_register_request(&mut to_validate).expect("uppercase hex must validate");
+    assert_eq!(
+        to_validate.id,
+        req.id.to_ascii_lowercase(),
+        "validate must lowercase the ID"
+    );
+    assert_eq!(
+        to_validate.public_key,
+        req.public_key.to_ascii_lowercase(),
+        "validate must lowercase the public key"
+    );
 }
 
 #[test]
