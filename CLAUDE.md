@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+> 注意（2026-11-01）：同目录存在 `AGENTS.md` 时 shadow **只收集 AGENTS.md**、本文件被静默忽略
+> （shadow-instructions 159/172 语义）。本文件保留给真人/Claude Code 阅读；对 shadow 会话生效的
+> 权威指令在同目录 `AGENTS.md`。两文件刻意有重叠，修改时任选一处为准并同步另一处。
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 # 背景
@@ -28,7 +32,7 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   （777 Rule / 3586 场景 100% 归组，2026-10-21 audit 实测）；KLL 需求库 117 份 REQ 记录（父分组+子单挂分层）全部 accepted。
 - 门禁四线全绿且已自动化（M5）：capabilities lint / lint-knowledge --gate / requirements graph --gate /
   plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
-- 29 crate workspace（`crates/shadow-*`），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 29 crate workspace（`crates/shadow-*`；2026-11-01 实为 31 member，含 shadow-daemon / shadow-ide），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
   验证再提交（跨 crate 一律 `--code .`）；提交前全量门禁（cargo test/clippy/lifecycle）由提交者
   自行先行跑过，pre-commit 只做秒级静态网（2026-10-09 缩面测试退役，见 spec-gate.sh 头注）。
@@ -69,7 +73,7 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 - 新特性面 = 先按 EARS 落 REQ（跨 crate 特性走「父分组+子单挂」分层，见 knowledge/requirements/req-shadow-002.md 先例）→ capability 增 Rule（场景块式）→ lint/plan/graph 三 gate 对账 → lifecycle --code . → 提交（pre-commit 自动复验）。
 - task 合约层已退役：不再走建约/promote/archive 轮转；specs/ 顶层由结构守卫锁死=1。
 
-# Workspace 架构（29 crate，依赖方向自下而上）
+# Workspace 架构（31 crate，2026-11-01 实测 Cargo.toml members；依赖方向自下而上）
 
 ```
 基础层（无内部依赖或最少依赖）
