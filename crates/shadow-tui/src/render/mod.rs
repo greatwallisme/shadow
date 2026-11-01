@@ -2462,13 +2462,13 @@ impl RenderCache {
 pub struct Model {
     /// Contract 229 loop state: the CLI expansion-interception arms set it
     /// when the submitted line is an expansion product (skill line / MCP
-    /// prompt); the submit path consumes it into
+    /// prompt / custom command); the submit path consumes it into
     /// `AgentLoop::submit_expanded_prompt` — one shot per submission.
-    /// `display_line` carries the operator-facing text (what the operator
-    /// actually typed) so the TUI renders that instead of the expanded
-    /// body. Empty = no separate display text.
+    /// The operator-facing display line rides
+    /// `RouteOutcome::TurnWithDisplay` -> `drive_turn` -> the
+    /// `UserPrompt.display_text` event field; the TUI renders that field
+    /// instead of the expanded body. Empty = no separate display text.
     pub pending_expanded_submission: bool,
-    pub pending_display_line: String,
     /// Streamed assistant text (archive; contract 010 semantics preserved).
     pub text: TextBuffer,
     /// Render timeline: user blocks, assistant markdown blocks, notices.
@@ -3670,7 +3670,6 @@ impl Model {
     pub fn new() -> Self {
         Self {
             pending_expanded_submission: false,
-            pending_display_line: String::new(),
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
             blocks: VecDeque::new(),
             turn: None,

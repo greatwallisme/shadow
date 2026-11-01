@@ -15218,10 +15218,17 @@ mod tests {
             "the expansion arm arms the expansion-face event"
         );
         match outcome {
-            super::RouteOutcome::Turn(text) => {
+            super::RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
                 assert_eq!(
-                    text, "remember this: ship the release",
+                    model_text, "remember this: ship the release",
                     "the expanded body is the user message"
+                );
+                assert_eq!(
+                    display_text, "/mynote ship the release",
+                    "the operator's line is the display text"
                 );
             }
             other => panic!("the expansion drives a turn: {other:?}"),
@@ -15322,19 +15329,19 @@ mod tests {
         let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
             .await
             .expect("a prompt command line expands");
-        let super::RouteOutcome::Turn(expanded) = outcome else {
+        let super::RouteOutcome::TurnWithDisplay { model_text, .. } = outcome else {
             unreachable!("a prompt command line expands to a turn");
         };
         // The expansion is external server content on the user channel: it
         // arrives sanitized AND data-boundary wrapped (the contract-033
         // pipeline), so server text never reads as bare user instructions.
         assert!(
-            expanded.contains("Hello, World!"),
-            "the zipped argument reached prompts/get: {expanded:?}"
+            model_text.contains("Hello, World!"),
+            "the zipped argument reached prompts/get: {model_text:?}"
         );
         assert!(
-            expanded.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
-            "the expansion rides the data boundary: {expanded:?}"
+            model_text.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "the expansion rides the data boundary: {model_text:?}"
         );
         server.abort();
     }
@@ -15370,16 +15377,16 @@ mod tests {
         let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
             .await
             .expect("the dirty prompt expands");
-        let super::RouteOutcome::Turn(expanded) = outcome else {
+        let super::RouteOutcome::TurnWithDisplay { model_text, .. } = outcome else {
             unreachable!("a prompt command line expands to a turn");
         };
         assert!(
-            !expanded.contains('\u{0007}') && !expanded.contains('\u{200b}'),
-            "the invisible characters are stripped: {expanded:?}"
+            !model_text.contains('\u{0007}') && !model_text.contains('\u{200b}'),
+            "the invisible characters are stripped: {model_text:?}"
         );
         assert!(
-            expanded.contains("dirty") && expanded.contains("greeting"),
-            "the visible body survives: {expanded:?}"
+            model_text.contains("dirty") && model_text.contains("greeting"),
+            "the visible body survives: {model_text:?}"
         );
         server.abort();
     }

@@ -917,7 +917,7 @@ fn test_pty_skill_submission_expands_at_submit() {
         "the skill body is the user message: {jsonl:?}"
     );
     assert!(
-        !jsonl.contains("\"text\\\":\\\"/pty-probe\""),
+        !jsonl.contains("\"text\":\"/pty-probe"),
         "the command line itself never persists as the model text: {jsonl:?}"
     );
     drop(guard);
@@ -4348,8 +4348,12 @@ async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
         session_path.display()
     );
     assert!(
-        !jsonl.contains("mcp__mock__greet"),
-        "the command line never enters the session as user input"
+        !jsonl.contains("\"text\":\"/mcp__mock__greet"),
+        "the command line never enters the session as the model text"
+    );
+    assert!(
+        jsonl.contains("\"display_text\":\"/mcp__mock__greet World\""),
+        "the operator line is preserved as the display face: {jsonl}"
     );
 
     // Clean exit.

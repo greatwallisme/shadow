@@ -574,8 +574,13 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
     .await
     {
         // Contract 229: an MCP prompt expansion IS an expansion —
-        // the same one-shot flag the skill arm arms.
-        if matches!(outcome, RouteOutcome::Turn(_)) {
+        // the same one-shot flag the skill arm arms. (The outcome
+        // itself now carries `TurnWithDisplay`, the display text
+        // being the operator's command line.)
+        if matches!(
+            outcome,
+            RouteOutcome::Turn(_) | RouteOutcome::TurnWithDisplay { .. }
+        ) {
             model.pending_expanded_submission = true;
         }
         return outcome;
@@ -588,10 +593,15 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
         // turn — the rendered body is the user message, the same
         // submission path the skill-line and MCP prompt expansions
         // ride (contracts 142/226/229). No activation event rides a
-        // command (that face belongs to skills, contract 217).
+        // command (that face belongs to skills, contract 217). The
+        // display text is the operator's original line, the same
+        // `TurnWithDisplay` shape the skill arm uses.
         shadow_commands::CommandResult::Expansion(text) => {
             model.pending_expanded_submission = true;
-            return RouteOutcome::Turn(text);
+            return RouteOutcome::TurnWithDisplay {
+                model_text: text,
+                display_text: line,
+            };
         }
         shadow_commands::CommandResult::Error(e) => {
             model.apply(transient_error_event("command", &e.to_string()));

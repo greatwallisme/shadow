@@ -140,7 +140,13 @@ pub(crate) async fn mcp_prompt_expansion(
             }
             let expanded =
                 shadow_sanitize::wrap_for_model_context(&report.clean, &report.finding_labels());
-            Some(RouteOutcome::Turn(expanded))
+            // Contract 229 parity with the skill arm: the expansion is the
+            // model text, the operator's command line is the display text —
+            // the TUI renders the line, never the server body.
+            Some(RouteOutcome::TurnWithDisplay {
+                model_text: expanded,
+                display_text: line.to_owned(),
+            })
         }
         Err(e) => {
             model.apply(transient_error_event(

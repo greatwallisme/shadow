@@ -6519,7 +6519,11 @@ mod tests {
                 "UserPrompt",
                 EventKind::UserPrompt {
                     text: "note api_key=sk-up222".to_owned(),
-                    display_text: String::new(),
+                    // The operator-facing display line carries its own
+                    // credential-shaped marker (the 2026-10-31
+                    // display_text revision): the export face must
+                    // sanitize BOTH text faces, not only the model one.
+                    display_text: "op note api_key=sk-up223".to_owned(),
                     images: vec![],
                 },
                 "sk-up222",
@@ -6888,6 +6892,14 @@ mod tests {
                 );
             }
         }
+        // The UserPrompt display_text face carries its own planted marker
+        // (sk-up223): the export must sanitize the operator-facing line too,
+        // not only the model-facing text — a dropped `sanitize_text` on
+        // display_text leaks here.
+        assert!(
+            !exported.contains("sk-up223"),
+            "UserPrompt display_text leaked its planted credential: {exported}"
+        );
     }
 
     /// Extracts the brace-balanced body of `signature` in `source`.
