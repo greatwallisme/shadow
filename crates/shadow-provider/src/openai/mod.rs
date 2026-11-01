@@ -540,13 +540,28 @@ fn named_rejected_param(message: &str, body: &Value) -> Option<&'static str> {
 /// (`ChatCompletionRequestToolMessageContentPart` is a oneOf with a single
 /// text variant), so an image-bearing tool result is SPLIT: the tool message
 /// keeps the text face and a user message carrying the image `image_url`
-/// parts immediately follows it. Plain-text messages serialize through the
-/// message's own `Serialize` impl exactly as before — byte-identical to
-/// pre-181 requests.
+/// parts follows it. Plain-text messages serialize through the message's own
+/// `Serialize` impl exactly as before — byte-identical to pre-181 requests.
+///
+/// The split user messages are NOT emitted inline: they are collected and
+/// flushed AFTER the contiguous tool run they belong to ends (2026-10-31
+/// incident, sessions 01a19260/01a19268 — an inline `tool, user, tool`
+/// sequence cuts the tool block, and the upstream pairing check rejects the
+/// whole request with "tool_call_ids did not have response messages",
+/// permanently poisoning every later turn of the session). The first
+/// non-tool message closes the run; the deferred images land right before
+/// it.
 #[must_use]
 pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
+    // Deferred 181 image split messages of the CURRENT contiguous tool run.
+    // Flushed when the run ends (the first non-tool message) so the tool
+    // block stays contiguous on the wire.
+    let mut pending_images: Vec<Value> = Vec::new();
     for message in messages {
+        if message.role != "tool" && !pending_images.is_empty() {
+            out.append(&mut pending_images);
+        }
         let has_parts = message.content_parts.is_some();
         let has_images = message.content_parts.as_ref().is_some_and(|parts| {
             parts
@@ -605,6 +620,9 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
         out.push(value);
         // The split (contract 181): an image-bearing tool result is followed
         // by one user message carrying the images so the endpoint sees them.
+        // The message is DEFERRED, not pushed inline — it lands after the
+        // whole contiguous tool run (see the fn doc): an inline interleave
+        // cuts the tool block and trips the upstream pairing check.
         if message.role == "tool" && has_images {
             let images = message
                 .content_parts
@@ -626,12 +644,14 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            out.push(json!({
+            pending_images.push(json!({
                 "role": "user",
                 "content": images,
             }));
         }
     }
+    // The trailing tool run's deferred images flush at the end of history.
+    out.append(&mut pending_images);
     out
 }
 
@@ -1607,6 +1627,70 @@ mod tests {
         let long_model = "very-long-model-name-".repeat(8);
         let key = cache_key(&long_model);
         assert!(key.len() <= super::CACHE_KEY_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_openai_multi_image_tool_results_keep_tool_block_contiguous() {
+        // Regression (2026-10-31 incident, sessions 01a19260/01a19268): two
+        // image-bearing read calls in ONE assistant tool_calls batch must
+        // wire as a CONTIGUOUS tool block. The 181 split user messages are
+        // collected and emitted AFTER the whole tool run — an interleaved
+        // `tool, user, tool` sequence cuts the tool block, and the upstream
+        // pairing check rejects the request with
+        // "tool_call_ids did not have response messages" (HTTP 400),
+        // permanently poisoning every later turn of the session.
+        let mk_image_result = |call_id: &str, label: &str, data: &str| {
+            ChatMessage::tool_result_parts(
+                call_id,
+                vec![
+                    crate::provider::ContentPart::Text {
+                        text: format!("[Image: {label}]"),
+                    },
+                    crate::provider::ContentPart::Image {
+                        media_type: "image/png".to_owned(),
+                        data: data.to_owned(),
+                        width: None,
+                        height: None,
+                    },
+                ],
+            )
+        };
+        let messages = vec![
+            ChatMessage::text("user", "compare these two screenshots"),
+            mk_image_result("read:0", "bug1.png", "aGVsbG8="),
+            mk_image_result("read:1", "bug2.png", "d29ybGQ="),
+        ];
+        let projected = super::project_messages(&messages);
+        // 3 source messages (user + 2 tool) + 2 deferred split image user
+        // messages.
+        assert_eq!(projected.len(), 5);
+        // The tool block must be contiguous: roles are user, tool, tool, THEN
+        // the two image user messages — never user, tool, user, tool.
+        let roles: Vec<&str> = projected
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "tool", "tool", "user", "user"],
+            "image split user messages must follow the whole tool block, not interleave"
+        );
+        // Tool messages keep their pairing ids and text-only content.
+        assert_eq!(projected[1]["tool_call_id"], serde_json::json!("read:0"));
+        assert_eq!(projected[2]["tool_call_id"], serde_json::json!("read:1"));
+        assert_eq!(
+            projected[1]["content"],
+            serde_json::json!("[Image: bug1.png]")
+        );
+        // The image bytes ride the trailing user messages, one per source.
+        assert_eq!(
+            projected[3]["content"][0]["image_url"]["url"],
+            serde_json::json!("data:image/png;base64,aGVsbG8=")
+        );
+        assert_eq!(
+            projected[4]["content"][0]["image_url"]["url"],
+            serde_json::json!("data:image/png;base64,d29ybGQ=")
+        );
     }
 
     #[test]
