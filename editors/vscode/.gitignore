@@ -1,1 +1,4 @@
+# Build artifacts — never committed.
+node_modules/
+out/
 *.vsix
