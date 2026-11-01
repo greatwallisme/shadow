@@ -99,5 +99,7 @@ Bash 工具子进程（直连 `sh -c` 面）注入会话身份三键：`SHADOW_S
 ```bash
 cargo test -p shadow-core                                    # 含内联 tests.rs（agent/compaction/subagent）
 cargo clippy -p shadow-core --all-targets                    # 零警告
-agent-spec lifecycle --code . specs/capabilities/shadow-core.spec.md   # 跨 crate 一律 --code .
+# 改本 crate 任何行为前：先在 specs/generated/shadow-core.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-core.spec.md   # 跨 crate 一律 --code .
 ```

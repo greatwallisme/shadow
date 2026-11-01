@@ -24,16 +24,18 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - sdk
 - remote control
 
-# 当前阶段：合约库 capability 时代（批 5 M0-M6 收口），第三方复审修复战役批 6 待启动
+# 当前阶段：合约驱动时代（2026-11-01 起）；capabilities/ 已退役，合约唯一真相 = specs/generated/
 
 - 实现史：M1（001-011）→ M4（029-034）四里程碑 + 111 修复合约（035-145）+ 146-233 修复批全部实现闭环（git log 与 `doc/dev-plan.md` §实现进度为台账）。
 - **合约库形态（2026-10-09 批 5 收口，e197854→79f179f）**：232 份 task 合约 + 34 份能力基线已全部 archive
-  （`.agent-spec/archive/specs/`），活跃集 = `project.spec.md` + `specs/capabilities/` 29 份 capability
-  （777 Rule / 3586 场景 100% 归组，2026-10-21 audit 实测）；KLL 需求库 117 份 REQ 记录（父分组+子单挂分层）全部 accepted。
-- 门禁四线全绿且已自动化（M5）：capabilities lint / lint-knowledge --gate / requirements graph --gate /
-  plan --gate + 三结构守卫（satisfies 悬空 / 顶层锁 / Rule 上限告警）——`.githooks/pre-commit` 提交即跑。
+  （`.agent-spec/archive/specs/`），活跃集 = `project.spec.md` + `specs/generated/` 31 份合约（一 crate 一份；
+  `specs/capabilities/` 2026-11-01 退役，它是与 generated 并存的第二份真相，触发 plan gate 的 duplicate-spec-id）；
+  KLL 需求库 117 份父 REQ + 子单挂分层，全部 accepted。
+- 门禁四线全绿且已自动化（M5，2026-11-01 重新点绿）：合约 lint / lint-knowledge --gate /
+  requirements graph --gate / plan --gate + 三结构守卫（satisfies 悬空与 child 悬空 / 顶层锁 /
+  selector-ownership：选择器必须只命中本 crate 的测试）——`.githooks/pre-commit` 提交即跑。
 - 29 crate workspace（`crates/shadow-*`；2026-11-01 实为 31 member，含 shadow-daemon / shadow-ide），每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
-- 改动某 capability 对应代码后，重跑 `agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md`
+- 改动某 crate 对应代码后，重跑 `agent-spec lifecycle --code . specs/generated/shadow-XXX.spec.md`
   验证再提交（跨 crate 一律 `--code .`）；提交前全量门禁（cargo test/clippy/lifecycle）由提交者
   自行先行跑过，pre-commit 只做秒级静态网（2026-10-09 缩面测试退役，见 spec-gate.sh 头注）。
 
@@ -56,8 +58,8 @@ musl 静态分发接线（`.cargo/config.toml`）：两 target 的 linker 与 `C
 
 agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`；M5 起已自动化：`.githooks/pre-commit` 提交即跑 `scripts/spec-gate.sh --staged`（四 gate+结构守卫的秒级静态网；变更驱动缩面测试已于 2026-10-09 退役），CI 见 `.github/workflows/spec.yml`）：
 ```bash
-agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 29 份 capability（活跃集=project.spec.md+29 capability，232 task 合约已 archive）
-agent-spec lifecycle --code . specs/capabilities/shadow-XXX.spec.md   # 改动 capability 对应代码后必跑（跨 crate 一律 --code .）
+agent-spec lint --min-score 0.7 specs/generated/*.spec.md   # 31 份合约（活跃集=project.spec.md+31 合约，232 task 合约已 archive）
+agent-spec lifecycle --code . specs/generated/shadow-XXX.spec.md   # 改动 capability 对应代码后必跑（跨 crate 一律 --code .）
 scripts/spec-gate.sh --full                                   # 本地全量门禁（四 gate+audit+结构守卫）
 ```
 
@@ -123,16 +125,51 @@ cargo test**（shadow-cli 607 场景 = 3.3 万次 cargo 进程调用，全量 18
 | `doc/hld.md` | HLD 决策定案：crate 划分（共享 crate+子模块）、会话 JSONL schema、shadow.toml、Lua stdlib 14 模块、零构建 Vanilla JS Web UI、基准 M3、provider 可靠性常数 |
 | `doc/dev-plan.md` | 里程碑 × 评审修复轮次 × 实现进度台账（实现推进的依据；批 5 起 capability 时代口径） |
 | `doc/contract-audit.md` | 全量合约审计（P0/P1/P2/P3 缺口与修复过程） |
-| `specs/capabilities/*.spec.md` | 29 份能力基线（长寿命行为真相库，Rule+块式场景+测试选择器）；232 份 task 合约已 archive 至 `.agent-spec/archive/specs/`；`doc/spec-capability-map.md` 为归属地图 |
+| `specs/generated/*.spec.md` | 31 份活合约（一 crate 一份：意图 / 边界 / 完成条件）；232 份 task 合约已 archive 至 `.agent-spec/archive/specs/`。`specs/capabilities/` 已于 2026-11-01 退役 |
 | `knowledge/requirements/req-*.md` | KLL 需求记录（EARS/29148，117 份：跨 crate 特性=父分组+子单挂），capability 用 `satisfies:` 反向追溯 |
 
-# agent-spec 工作流（核心工具链）
+# 合约驱动：七步前置（任何变动的唯一入口）
+
+**旧方法已废止**：先改代码、事后补文档。那套做法的产物就是 2026-11-01 删掉的
+`specs/capabilities/`——3896 个场景里 99% 一个测试一个场景、30 份没有边界段、1148 个选择器
+指向别的 crate 的测试、只有 69.6% 的测试被认领。合约沦为事后抄写，既不驱动实现也不拦缺陷。
+
+**新方法**：合同先于代码。任何需求 / bug 修复 / 行为变更，都必须先在
+`specs/generated/<crate>.spec.md` 里落到场景，再由场景驱动代码。判据很硬：
+**改动在合约里找不到对应场景 = 它没被定义过 = 不允许开始写代码。**
+
+| 步 | 所有者 | 命令 | 判据 |
+| ---- | ---- | ---- | ---- |
+| 1 写合同 | 人 + agent | 在 `specs/generated/<crate>.spec.md` 追加 Rule/场景 | **先于代码**；异常场景 ≥ 正常场景 |
+| 2 质量门 | 机器 | `agent-spec lint <spec> --min-score 0.7` | ≥0.7 且 exit 0（不用默认 0.6） |
+| 3 读合同 | agent | `agent-spec contract <spec>` | 读完决策/边界/完成条件**才开始写代码** |
+| 4 自检循环 | agent | `agent-spec lifecycle <spec> --code . --format json` | fail → 读证据 → 修**代码** → 重跑到 0 fail 0 skipped |
+| 5 守卫 | 机器 | `agent-spec guard --spec-dir specs/generated --code . --min-score 0.7` | 全仓一次；非递归须直指 generated；skipped 计 not passing |
+| 6 验收 | 人 | `agent-spec explain <spec> --format markdown` | 读合同摘要，不读 diff |
+| 7 盖章 | 机器 | `agent-spec stamp <spec> --dry-run` / `archive` | Git trailer 建立合同↔提交溯源 |
+
+**第 4 步纪律**：lifecycle 失败时义务是修代码，不是改合同。改合同让验证变绿是谄媚
+（sycophancy）。确需改合同必须先与用户沟通裁决。
+
+**四类变动的路径**：
+- **新增需求**：先写 `knowledge/requirements/req-shadow-<NNN>.md`（父需求列了
+  `## Child Requirements` 就必须逐个建文档，只列不建会让 graph gate 报 `dangling-child`），
+  再在合约追加 Rule/场景并让 `satisfies:` 指向真实 REQ id，然后走第 2→7 步。
+- **修 bug**：先在合约找到该行为所属 Rule/场景；**找不到说明该行为从未被定义**，先补场景。
+  把能复现的具名测试写进 `测试:`，先让它红，再改码让它绿，最后重跑第 4 步。
+- **重构（行为不变）**：合约一行不改，第 4 步仍须全绿——这是「行为没变」的机械证明。
+- **跨 crate**：每个受影响 crate 各跑自己的 lifecycle，最后跑第 5 步全量守卫；一个绿不代表全仓绿。
+
+**禁止**：先写代码后补合约；场景指向不存在的测试或测试夹具（`cargo test --list` 查得到才算）；
+场景指向别 crate 的测试（`过滤:` 按名匹配会串）；「这个 crate 小，跳合约」。
+
+# agent-spec 工作流（工具链细节）
 
 工具：`agent-spec`（CLI，`~/.cargo/bin/agent-spec`，实测 1.4.0）。路径配置在 `.agent-spec/config.yaml`（specs / knowledge）。
 
 质量门禁（**零警告零错误为硬性标准**，不因测试通过而放宽 lint）：
 ```bash
-agent-spec lint --min-score 0.7 specs/capabilities/*.spec.md   # 29 份活合约（task 合约已全部归档）
+agent-spec lint --min-score 0.7 specs/generated/*.spec.md   # 31 份活合约（task 合约已全部归档）
 agent-spec lint --min-score 0.7 .agent-spec/archive/specs/shadow-*.spec.md   # 233 份归档 task 合约，需显式给路径
 agent-spec lint-knowledge --gate                          # knowledge 语料
 agent-spec requirements graph --gate                      # KLL 依赖图
@@ -147,11 +184,14 @@ agent-spec lifecycle --code . <单个 spec>                 # 实现某合约后
 agent-spec trace <req-id>                                 # 需求 → 满足规格 → 场景 → 裁决 追踪
 ```
 
-**`lifecycle` 耗时实测（2026-10-25）**：单份 `shadow-core` 8 分 28 秒、`shadow-cli` 8.1 分、
-`shadow-provider` 3.2 分、`shadow-tui` 2.3 分，29 份串跑约 32 分钟。批量循环必须拆到
-单次 10 分钟以内，否则被工具超时整组杀掉并表现为静默中断（输出文件 0 字节、循环里的
-`echo` 也不回显）。`--layers lint,boundary` 不省时间（spawn 次数不变，只省约 2 秒）——
-耗时在「每个 scenario 重跑整个 workspace 的全部测试二进制」。
+**`lifecycle` 成本模型（2026-11-01 实测）**：**≈0.365 s × 场景数，与每场景的选择器数无关**
+（探针：1 场景 10 选择器 0.41 s，10 场景各 1 选择器 3.63 s）。每场景跑一次完整 verify，
+所以省时间的唯一杠杆是**按行为归场景、一条场景挂它全部见证测试**，不是砍选择器。
+
+当前：core 147 s（256 场景）、cli 87 s（156 场景）、tui 37 s（102 场景）、protocol 28 s、
+lsp 8 s、sdk 5 s；`guard` 全量 31 份约 9 分钟。批量循环必须拆到单次 10 分钟以内，否则被
+工具超时整组杀掉并表现为静默中断（输出文件 0 字节、循环里的 `echo` 也不回显）。
+`--layers lint,boundary` 不省时间（spawn 次数不变，只省约 2 秒）。
 
 # 技术栈与硬约束（来自 `specs/project.spec.md` + `doc/hld.md`）
 
@@ -188,8 +228,15 @@ agent-spec trace <req-id>                                 # 需求 → 满足规
 
 # 实现纪律
 
+- **合约先行**：任何需求 / bug 修复 / 行为变更，先落到 `specs/generated/<crate>.spec.md` 的场景，
+  再写代码（七步见上）。代码先于合约的提交无效。
+- **第 4 步失败只许修代码**：lifecycle 红了就去读 evidence 修实现，不许改场景让它变绿；
+  确需改合约先找用户裁决。
 - 复杂/相互依赖任务直接执行；简单/机械任务委托子代理（并行读、串行写）。
 - 改动前先读对应合约的 `边界`（允许修改/禁止做）；**禁止做即绝对规则**。
+- 能力契约的 `### Allowed Changes` 不写路径 glob（guard 把同一变更集套全目录，per-crate
+  glob 会让任一单 crate 提交把其余 30 份判 not covered）；`### Forbidden` 每条必须单行
+  （跨行续写会被解析器静默丢弃，渲染成半句话）。
 - 报告完成前必须跑真实验证命令（cargo build / test / agent-spec lint），零警告零错误才算完成。
 - 不写占位/mock 代码，不用 emoji；注释只写复杂代码并集中化。
 - 多平台约束贯穿实现：任何依赖/路径/特性都必须考虑 linux/macOS/windows 三平台同源。

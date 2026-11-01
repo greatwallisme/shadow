@@ -566,8 +566,8 @@ fn versioned_kinds() -> Vec<shadow_protocol::EventKind> {
 }
 
 #[test]
-fn test_session_version6_registration_and_roundtrip_216() {
-    test_session_version6_registration_and_roundtrip();
+fn test_session_version_registration_ledger_roundtrip_216() {
+    test_session_version_registration_ledger_roundtrip();
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn test_session_version6_registration_and_roundtrip_216() {
     clippy::too_many_lines,
     reason = "one assertion block per shipped schema version; the registration ledger test reads as a linear ledger"
 )]
-fn test_session_version6_registration_and_roundtrip() {
+fn test_session_version_registration_ledger_roundtrip() {
     // Contracts 155 + 027-rev + 181 + 184(+revision) + 190 + 192: v6 registers
     // the two whole-block kinds, v7 the compaction `summary` field, v8 the
     // tool_result image reference form, v9 the hook_failed record and v10

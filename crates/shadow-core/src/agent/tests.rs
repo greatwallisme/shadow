@@ -9714,7 +9714,7 @@ async fn test_user_prompt_expansion_not_fired_on_plain_submit() {
 }
 
 #[tokio::test]
-async fn test_lsp_diagnostics_injected_after_edit() {
+async fn test_lsp_diagnostics_drain_into_turn_tail() {
     // Contract 204, core face (2026-09-17 修订): the round armed by the
     // previous turn's pushes drains at the next request assembly as one
     // LspDiagnosticsInjected event whose body lands as the tail user
@@ -15060,6 +15060,23 @@ fn test_tool_call_started_no_hook_face() {
         super::hooks::hook_face_for(&kind),
         None,
         "the start record stays outside the hook lifecycle"
+    );
+}
+
+#[test]
+fn test_stream_retried_no_hook_face() {
+    // Contract 216: a mid-stream idle re-dispatch is in-phase recovery
+    // bookkeeping, not a lifecycle boundary — the turn's stop/stop_failure
+    // faces fire once at the terminal, which already classifies a
+    // re-dispatch-exhausted failure. A retry face would let one turn
+    // dispatch stop twice.
+    let kind = EventKind::StreamRetried {
+        attempt: 1,
+        max_retries: 3,
+    };
+    assert!(
+        super::hooks::hook_face_for(&kind).is_none(),
+        "a re-dispatch record must never dispatch a hook face"
     );
 }
 

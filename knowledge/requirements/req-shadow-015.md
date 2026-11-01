@@ -32,7 +32,7 @@ None.
 - doc/prd.md#section-6.3: 嵌套子代理
 - doc/prd.md#section-8.4: Agents（task 工具按名 spawn）
 - /root/project/reference/codex (Thread 模型, cap 1000 tokens)
-- specs/capabilities/shadow-core.spec.md#bounded-fanout: 2026-09-24 208 批次交付有界扇出（默认并发 4），
+- specs/generated/shadow-core.spec.md#bounded-fanout: 2026-09-24 208 批次交付有界扇出（默认并发 4），
   原「MUST NOT 在 v1 提供并行扇出」条款随该事实变更修订（2026-10-08 M4 需求治理）
 
 ## Open Questions

@@ -98,7 +98,7 @@ Scenario: 损坏文件分类拒绝
 - 父需求 REQ-SHADOW-040 分层拆分（2026-10-11，002/039 先例）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §2/§3（KDF 参数、文件格式、
   AAD、原子写）
-- specs/capabilities/shadow-vault.spec.md（新 capability）
+- specs/generated/shadow-vault.spec.md（新 capability）
 
 ## Open Questions
 

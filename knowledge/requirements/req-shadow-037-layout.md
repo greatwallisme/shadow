@@ -89,7 +89,7 @@ Scenario: 全局目录同规则
 - crates/shadow-lua/src/tool.rs:339-489（register_user_tools_ext / load_user_script 平铺扫描，改造点）
 - crates/shadow-cli/src/run.rs:1884-1899（extra_roots 装配，主根改由装载器按模块目录构建）
 - crates/shadow-lua/README.md:36-43、112-126（布局文档面随迁）
-- specs/capabilities/shadow-lua.spec.md: module-layout（新增 Rule）
+- specs/generated/shadow-lua.spec.md: module-layout（新增 Rule）
 - 2026-10-10 立项（用户评审：平铺布局删除需排查依赖；三问定夺：init.lua 入口 / 每模块一 VM+根=模块目录 / 硬切换+迁移警告）
 
 ## Open Questions

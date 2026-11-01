@@ -276,7 +276,7 @@ fn test_fingerprint_stable_across_checkout_locations() {
 }
 
 #[test]
-fn test_frontmatter_close_at_eof() {
+fn test_instructions_frontmatter_close_at_eof() {
     let (root, _guard) = temp_root();
     // Closing `---` at EOF without a trailing newline must still parse (same
     // rule as shadow-skills).

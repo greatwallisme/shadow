@@ -280,17 +280,17 @@ fn test_structural_global_allocator_pinned() {
 fn test_prd_memory_metric_line_60mb() {
     let prd = include_str!("../../../../doc/prd.md");
     let hld = include_str!("../../../../doc/hld.md");
-    // The workspace contract's metric scenarios moved into the shadow-cli
-    // capability during the M3 migration; the presence check rides the
-    // capability copy, while the retired-value bans target the two living
-    // docs (the capability legitimately cites the retired values as prose).
+    // 2026-11-01: the living contract is `specs/generated/` — the M2/M3
+    // capability copy is retired, and the presence check rides the generated
+    // contract instead. Both keyword spellings are accepted for the metric so
+    // this guard does not silently pass on a reworded line.
     // 2026-10-19: the ceiling moved 50MB -> 60MB; 50MB joins 80MB as a
     // retired value the living docs must not still assert.
-    let workspace_cap = include_str!("../../../../specs/capabilities/shadow-cli.spec.md");
+    let workspace_cap = include_str!("../../../../specs/generated/shadow-cli.spec.md");
     for (name, document) in [
         ("doc/prd.md", prd),
         ("doc/hld.md", hld),
-        ("specs/capabilities/shadow-cli.spec.md", workspace_cap),
+        ("specs/generated/shadow-cli.spec.md", workspace_cap),
     ] {
         assert!(document.contains("60MB"), "{name} carries the 60MB metric");
     }

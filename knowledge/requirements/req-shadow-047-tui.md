@@ -48,7 +48,7 @@ Scenario: /status 面板资源段
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-tui.spec.md
+- specs/generated/shadow-tui.spec.md
 
 ## Open Questions
 

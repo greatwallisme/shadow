@@ -29,7 +29,7 @@ Scenario: 排队区可见
 ## Source Trace
 
 - REQ-SHADOW-033 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-tui.spec.md
+- specs/generated/shadow-tui.spec.md
 
 ## Open Questions
 

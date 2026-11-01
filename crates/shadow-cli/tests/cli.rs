@@ -1002,7 +1002,7 @@ fn test_plain_stdout_clean() {
 }
 
 #[test]
-fn test_invalid_flag_rejected() {
+fn test_unknown_cli_flag_rejected() {
     let output = Command::new(binary())
         .arg("--definitely-not-a-real-flag")
         .output()

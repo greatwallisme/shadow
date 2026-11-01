@@ -29,7 +29,7 @@ Scenario: 远端零安装执行
 ## Source Trace
 
 - REQ-SHADOW-016 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-ssh.spec.md
+- specs/generated/shadow-ssh.spec.md
 
 ## Open Questions
 

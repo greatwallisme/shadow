@@ -35,7 +35,7 @@ Scenario: 未信任项目受门控
 ## Source Trace
 
 - REQ-SHADOW-010 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-config.spec.md
+- specs/generated/shadow-config.spec.md
 
 ## Open Questions
 

@@ -6039,7 +6039,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_proxy_absent_means_direct() {
+    fn test_config_proxy_absent_means_direct() {
         let config = proxy_config("[effort]\ndefault = \"medium\"\n", BTreeMap::new());
         assert!(
             super::proxy_plan_from_config(Some(&config))
@@ -6049,7 +6049,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_proxy_env_expansion_and_missing_var() {
+    fn test_config_proxy_env_expansion_and_missing_var() {
         let env = BTreeMap::from([
             ("PROXY_USER".to_owned(), "alice".to_owned()),
             ("PROXY_PASS".to_owned(), "s3cret".to_owned()),
@@ -6093,7 +6093,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_proxy_rejects_unsupported_scheme() {
+    fn test_config_proxy_rejects_unsupported_scheme() {
         let config = proxy_config("[proxy]\nurl = \"ftp://p:1\"\n", BTreeMap::new());
         let error = super::proxy_plan_from_config(Some(&config)).expect_err("refused");
         assert!(error.contains("unsupported scheme"), "{error}");

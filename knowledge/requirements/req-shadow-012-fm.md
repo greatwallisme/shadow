@@ -36,7 +36,7 @@ Scenario: 切分语义基线
 ## Source Trace
 
 - REQ-SHADOW-012 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-frontmatter.spec.md
+- specs/generated/shadow-frontmatter.spec.md
 
 ## Open Questions
 

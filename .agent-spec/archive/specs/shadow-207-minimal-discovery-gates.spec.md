@@ -99,7 +99,7 @@ Full 剖面全部装配路径逐字节不变。
 <!-- 2026-10-25 补记（本契约已归档，此处只作历史指针）：该排除的两个前提都已失效——rpc::run 现在 -->
 <!-- 收 startup_profile，Full 委托 wrapper 也全部删除，于是 rpc 面在 206/207 里被漏了两代：实测 -->
 <!-- `--minimal rpc` 仍连 MCP、注册 LSP、加载 Lua、且提示词带全部发现层。补齐见 -->
-<!-- specs/capabilities/shadow-cli.spec.md 的 shadow-207 规则新增三场景。 -->
+<!-- specs/generated/shadow-cli.spec.md 的 shadow-207 规则新增三场景。 -->
 
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/interactive.rs

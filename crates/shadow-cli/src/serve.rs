@@ -107,6 +107,12 @@ pub async fn run(
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
 ) -> ExitCode {
+    // Contract 162 revision (2026-11-01): register the SIGTERM handler HERE,
+    // before the assembly and before the bind. See `ShutdownSources` for the
+    // measured race this closes — the port answering a connect used to be
+    // the only readiness signal an operator has, and it could answer before
+    // the handler existed.
+    let sources = ShutdownSources::install();
     let auth = match auth_from_env() {
         Ok(auth) => auth,
         Err(e) => {
@@ -140,35 +146,7 @@ pub async fn run(
     // REQ-SHADOW-047-CLI: diagnostics bound to the serving session; the
     // guard lives to the end of `run`.
     let (_diag_guard, metrics) = crate::diag::assemble_serve(&diag_inputs, &serve_session_id);
-    // Contract 174 revision (2026-09-25 review fix F-8): retention is a
-    // PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs
-    // for months must still retire expired companion stores (other
-    // sessions'). The janitor ticks hourly on the SAME root the assembly
-    // resolved; the startup assembly already swept, so the first immediate
-    // tick is skipped. The sweep rides `spawn_blocking` (the same shape
-    // the startup assembly uses — a slow mount must not pin a runtime
-    // worker) and skips THIS session's own live store: a month of task
-    // idleness must not age the serving session's list out from under it.
-    let retention_root = serve_cwd.clone();
-    let janitor_session = serve_session_id.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_hours(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let root = retention_root.clone();
-            let own = janitor_session.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                shadow_core::builtin::TaskStore::retention_sweep(
-                    &root,
-                    shadow_core::builtin::TASK_RETENTION,
-                    chrono::Utc::now(),
-                    Some(own.as_str()),
-                )
-            })
-            .await;
-        }
-    });
+    spawn_retention_janitor(&serve_cwd, &serve_session_id);
     // The single-flight guard is cloned out BEFORE the runner moves into
     // the server state: the shutdown arm reads the already-admitted turn's
     // occupancy after the server future (and the runner with it) is gone.
@@ -250,7 +228,7 @@ pub async fn run(
                 }
             }
         }
-        () = shutdown_signal(Arc::clone(&shutting_down)) => {
+        () = shutdown_signal(Arc::clone(&shutting_down), sources) => {
             shutdown_drain(recaller.as_deref(), &turn_guard).await;
             // Contract 229: the host-produced session_end hook for the
             // serve session — fired through the runner the assembly
@@ -273,34 +251,109 @@ pub async fn run(
     exit_code
 }
 
+/// Contract 174 revision (2026-09-25 review fix F-8): retention is a
+/// PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs for
+/// months must still retire expired companion stores (other sessions'). The
+/// janitor ticks hourly on the SAME root the assembly resolved; the startup
+/// assembly already swept, so the first immediate tick is skipped. The sweep
+/// rides `spawn_blocking` (the same shape the startup assembly uses — a slow
+/// mount must not pin a runtime worker) and skips THIS session's own live
+/// store: a month of task idleness must not age the serving session's list out
+/// from under it.
+fn spawn_retention_janitor(serve_cwd: &std::path::Path, session_id: &str) {
+    let retention_root = serve_cwd.to_path_buf();
+    let janitor_session = session_id.to_owned();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_hours(1));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let root = retention_root.clone();
+            let own = janitor_session.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                shadow_core::builtin::TaskStore::retention_sweep(
+                    &root,
+                    shadow_core::builtin::TASK_RETENTION,
+                    chrono::Utc::now(),
+                    Some(own.as_str()),
+                )
+            })
+            .await;
+        }
+    });
+}
+
+/// The shutdown signal sources, registered at ENTRY (contract 162 revision,
+/// 2026-11-01).
+///
+/// **Why eager.** The handler used to be registered lazily, inside the
+/// `select!` branch — so the window between `bind()` returning and that
+/// branch's first poll belonged to nobody, and SIGTERM landing in it hit the
+/// DEFAULT disposition: the process died outright, with no graceful drain and
+/// no `session_end` hook. The port answering a connect is the only readiness
+/// probe an operator (or a test) has, and the kernel completes the handshake
+/// on the listen backlog the instant `bind` returns — before the select ever
+/// polled the signal branch. Measured with the documented probe (spawn,
+/// wait-for-port, SIGTERM): **1 run in 40 died with empty stderr**, i.e. the
+/// silent-death shape contract 162 exists to forbid. Registering at entry
+/// closes it: the port cannot answer before `run()` has started, and the
+/// registration is the first thing `run()` does.
+///
+/// Ctrl-C stays lazily registered by `ctrl_c()` as before: its default
+/// disposition is equally fatal, but an operator's interrupt lands seconds
+/// after start, not in the same microsecond as the bind.
+struct ShutdownSources {
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSources {
+    /// Installs the Unix SIGTERM listener. A registration failure is an
+    /// effectively-unreachable OS error and degrades LOUDLY to the
+    /// Ctrl-C-only arm — never a silent regression to the kill_on_drop shape.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            match signal(SignalKind::terminate()) {
+                Ok(terminate) => Self {
+                    terminate: Some(terminate),
+                },
+                Err(e) => {
+                    err_out(format!(
+                        "shadow: SIGTERM listener unavailable ({e}); Ctrl-C remains the shutdown path"
+                    ));
+                    Self { terminate: None }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
 /// Resolves when the operator asks the serve process to stop: Ctrl-C
 /// (SIGINT) on every platform, SIGTERM additionally on Unix (contract 162
 /// graceful-shutdown arm). The shutdown marker (contract 231) is raised as
 /// the future's FINAL poll — before it resolves — so the connection guards
 /// (whose drop runs when select! discards the server future) observe the
-/// shutdown and spare the in-flight turn for the drain. A failed SIGTERM
-/// registration (an effectively-unreachable OS error) degrades LOUDLY to
-/// the Ctrl-C-only arm — never a silent regression to the kill_on_drop
-/// shape.
-async fn shutdown_signal(shutting_down: Arc<std::sync::atomic::AtomicBool>) {
+/// shutdown and spare the in-flight turn for the drain.
+async fn shutdown_signal(
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    sources: ShutdownSources,
+) {
     #[cfg(unix)]
-    {
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
-                    }
-                    _ = term.recv() => {
-                        shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
-                    }
-                }
+    if let Some(mut term) = sources.terminate {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
             }
-            Err(e) => err_out(format!(
-                "shadow: SIGTERM listener unavailable ({e}); Ctrl-C remains the shutdown path"
-            )),
+            _ = term.recv() => {
+                shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
         }
     }
     let _ = tokio::signal::ctrl_c().await;

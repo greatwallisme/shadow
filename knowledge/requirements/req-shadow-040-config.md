@@ -77,7 +77,7 @@ Scenario: redaction 保留引用且明文零出现
 - crates/shadow-config/src/lib.rs:87（CredentialSource 既有五通道）、:281（credential_source
   键序）、:150（redaction 单源纪律）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §4
-- specs/capabilities/shadow-config.spec.md（vault-reference-resolution Rule）
+- specs/generated/shadow-config.spec.md（vault-reference-resolution Rule）
 
 ## Open Questions
 

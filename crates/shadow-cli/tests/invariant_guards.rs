@@ -2672,9 +2672,14 @@ fn looks_like_a_section_header(line: &str) -> Option<&'static str> {
 #[test]
 fn guard_spec_continuation_lines_never_start_a_section() {
     let root = workspace_root();
-    let specs_dir = root.join("specs/capabilities");
+    // 2026-11-01: the living contract library is `specs/generated/`; the
+    // M2/M3 `specs/capabilities/` copy is retired. The guard keeps pointing at
+    // whichever tree holds the live contracts, because the parse trap it
+    // catches (a continuation line leading with a section keyword silently
+    // truncates every scenario after it) applies to any agent-spec document.
+    let specs_dir = root.join("specs/generated");
     let mut scanned = 0usize;
-    for entry in std::fs::read_dir(&specs_dir).expect("capability specs dir reads") {
+    for entry in std::fs::read_dir(&specs_dir).expect("living contract library reads") {
         let entry = entry.expect("spec entry");
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "md") {
@@ -2701,7 +2706,57 @@ fn guard_spec_continuation_lines_never_start_a_section() {
     }
     assert!(
         scanned >= 25,
-        "the guard must actually walk the capability library (saw {scanned})"
+        "the guard must actually walk the living contract library (saw {scanned})"
+    );
+}
+
+/// The serve entry must install the SIGTERM handler BEFORE it binds.
+///
+/// Contract 162 revision (2026-11-01). The handler used to be registered
+/// lazily inside the `select!` branch, so the window between `bind()`
+/// returning and that branch's first poll belonged to nobody: the kernel
+/// completes the TCP handshake on the listen backlog the instant `bind`
+/// returns, so the port — the only readiness signal an operator or a test
+/// has — could answer before the handler existed, and SIGTERM landing there
+/// hit the DEFAULT disposition. The process died outright: no graceful
+/// drain, no `session_end` hook, empty stderr. Measured with the documented
+/// probe (spawn -> wait for port -> SIGTERM): 1 run in 40.
+///
+/// The invariant is source order, because the window is a sub-millisecond
+/// scheduling gap that no timing test can reproduce reliably: the eager
+/// registration must appear textually before the `bind` call inside `run`.
+#[test]
+fn guard_serve_terminate_handler_precedes_bind() {
+    let path = workspace_root().join("crates/shadow-cli/src/serve.rs");
+    let source = std::fs::read_to_string(&path).expect("serve.rs readable");
+    // Only the production half: test modules may legitimately mention bind.
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+
+    let install = production.find("ShutdownSources::install()").expect(
+        "run() must call ShutdownSources::install() — the SIGTERM handler is installed \
+         eagerly at entry, not lazily inside the select! branch",
+    );
+    let bind = production
+        .find("shadow_server::bind(")
+        .expect("run() binds the listener");
+    assert!(
+        install < bind,
+        "the SIGTERM handler must be registered BEFORE bind(): otherwise SIGTERM arriving \
+         while the port already answers (the instant bind returns) hits the default \
+         disposition and kills the process with no drain and no session_end hook \
+         (install at {install}, bind at {bind})"
+    );
+
+    // The old lazy shape must be gone: no registration inside shutdown_signal.
+    let sh = production
+        .find("async fn shutdown_signal(")
+        .expect("shutdown_signal exists");
+    let sh_body = &production[sh..];
+    let sh_end = sh_body.find("\n}\n").map_or(sh_body.len(), |i| i + 3);
+    assert!(
+        !sh_body[..sh_end].contains("signal(SignalKind::terminate())"),
+        "shutdown_signal must CONSUME the pre-installed sources; registering there \
+         reopens the bind-to-first-poll window"
     );
 }
 

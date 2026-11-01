@@ -426,8 +426,12 @@ async fn test_stdio_notification_skipped_not_fatal() {
     let command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
+        // A real stdio server consumes the request line before it answers;
+        // printing and exiting without reading leaves the client's write to
+        // race the child's exit (`Broken pipe`) — that race, not the
+        // transport, decided the old outcome.
         format!(
-            "printf '%s\\n' '{}' '{}'\n",
+            "read -r _line\nprintf '%s\\n' '{}' '{}'\n",
             r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}"#
         ),

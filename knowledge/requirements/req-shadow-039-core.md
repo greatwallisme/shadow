@@ -94,4 +94,4 @@ Scenario: search hint 穷举守卫
 - crates/shadow-core/src/tooling/report_findings.rs（工具与载荷单源）
 - crates/shadow-core/src/tooling/mod.rs:56-62（追加注册）、:5928（注册序钉）
 - crates/shadow-core/src/tooling/search_hint.rs:213（hint 穷举守卫）
-- specs/capabilities/shadow-core.spec.md: report-findings-tool
+- specs/generated/shadow-core.spec.md: report-findings-tool

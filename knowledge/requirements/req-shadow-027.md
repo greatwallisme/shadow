@@ -52,7 +52,7 @@ Scenario: 诊断流入会话
 ## Source Trace
 
 - doc/prd.md#section-6: LSP 面随 202/203/204 修复合约引入
-- specs/capabilities/shadow-lsp.spec.md: lsp-client-base / lsp-manager-tool / lsp-diagnostics 三 Rule
+- specs/generated/shadow-lsp.spec.md: lsp-client-base / lsp-manager-tool / lsp-diagnostics 三 Rule
 - git 202-204（2026-09 批次交付）
 
 ## Open Questions

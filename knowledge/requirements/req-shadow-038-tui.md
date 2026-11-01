@@ -89,7 +89,7 @@ Scenario: 携带 description 不触发 fallback
 
 - 父需求 REQ-SHADOW-038 分层拆分（2026-10-10，036/033 先例）
 - crates/shadow-tui/src/render/mod.rs:2221（task 摘要）、:2530-2534（头行装配）、:3448-3453（委派行 label）、:2510-2586（行族单源）
-- specs/capabilities/shadow-tui.spec.md: task-card-description-head / task-card-row-agent-label / task-card-expand-live-tail
+- specs/generated/shadow-tui.spec.md: task-card-description-head / task-card-row-agent-label / task-card-expand-live-tail
 
 ## Open Questions
 

@@ -50,7 +50,7 @@ Scenario: hook 触发与重挂
 ## Source Trace
 
 - doc/prd.md#section-6.2: 交互面
-- specs/capabilities/shadow-hooks.spec.md: cd-command / cwd-changed-face / review-fix-230
+- specs/generated/shadow-hooks.spec.md: cd-command / cwd-changed-face / review-fix-230
 - git 230（2026-10-02 交付）
 
 ## Open Questions

@@ -51,7 +51,7 @@ Scenario: RunReport 落宿主
 ## Source Trace
 
 - doc/hld.md#lua-stdlib: Lua 运行时
-- specs/capabilities/shadow-lua.spec.md: deadline-inescapable / blocking-discipline / host-exposure
+- specs/generated/shadow-lua.spec.md: deadline-inescapable / blocking-discipline / host-exposure
 - git 227（2026-10-01 交付，wire v27）
 
 ## Open Questions

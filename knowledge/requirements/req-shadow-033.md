@@ -31,8 +31,8 @@ tags: [functional, tui, interaction]
 ## Source Trace
 
 - doc/prd.md#section-6.2: 交互面
-- specs/capabilities/shadow-cli.spec.md#shadow-223-tui-queued-input
-- specs/capabilities/shadow-core.spec.md#shadow-224-tui-queued-steering-injection
+- specs/generated/shadow-cli.spec.md#shadow-223-tui-queued-input
+- specs/generated/shadow-core.spec.md#shadow-224-tui-queued-steering-injection
 - git 223/224（2026-09-29/30 交付）
 
 ## Open Questions

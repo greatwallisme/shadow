@@ -72,7 +72,7 @@ Scenario: 双默认同源
 - crates/shadow-lua/src/sandbox.rs:47-62（SandboxLimits 与 default）
 - crates/shadow-cli/src/run.rs:1876-1965（wire_lua_into_registry_with_global_dir 装配面）
 - crates/shadow-config/src/lib.rs:2603-2622（lua_enabled_from_config 错误风格先例）
-- specs/capabilities/shadow-lua.spec.md: resource-limits-config
+- specs/generated/shadow-lua.spec.md: resource-limits-config
 
 ## Open Questions
 

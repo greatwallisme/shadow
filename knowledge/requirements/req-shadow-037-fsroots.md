@@ -171,7 +171,7 @@ Scenario: 全根不可读具名报错
 - 父需求 REQ-SHADOW-037 分面拆分（2026-10-10，033/036 先例）
 - crates/shadow-lua/stdlib/fs.rs:149-211（resolve 单根实现与 canonical_within 走查，改造基础）
 - crates/shadow-config/src/layers.rs（is_security_key / strip_security_keys 安全键机制）
-- specs/capabilities/shadow-lua.spec.md: fs-roots
+- specs/generated/shadow-lua.spec.md: fs-roots
 - crates/shadow-lua/README.md:93、97、120-121（文档面随迁）
 
 ## Open Questions

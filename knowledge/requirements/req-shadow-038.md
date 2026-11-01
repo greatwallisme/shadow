@@ -35,8 +35,8 @@ task 工具（委派 subagent）的模型面 schema 只有 `prompt` 一个参数
 - /root/project/reference/claude-code/packages/tool-registry/src/tools/AgentTool/UI.tsx:475-485（头行渲染 = description）
 - crates/shadow-core/src/tooling/mod.rs:3392-3438（TaskTool 定义与 agent 顶层参数既有解析）
 - crates/shadow-tui/src/render/mod.rs:2221（task 摘要无截断取 prompt 全文）、:3448-3453（委派行 label 嵌同一摘要）
-- specs/capabilities/shadow-core.spec.md: task-description-param
-- specs/capabilities/shadow-tui.spec.md: task-card-description-head / task-card-row-agent-label / task-card-expand-live-tail
+- specs/generated/shadow-core.spec.md: task-description-param
+- specs/generated/shadow-tui.spec.md: task-card-description-head / task-card-row-agent-label / task-card-expand-live-tail
 - 2026-10-10 立项（用户批评 subagent 显示未折叠、prompt 文本墙占据内容输出区；首轮首行 digest 方案被否决——固定前缀 prompt 下所有卡同形；用户定夺 description 必填 + 展开态显实时活动）
 
 ## Open Questions

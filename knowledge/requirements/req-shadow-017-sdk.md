@@ -29,7 +29,7 @@ Scenario: 双轨一致性
 ## Source Trace
 
 - REQ-SHADOW-017 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-sdk.spec.md
+- specs/generated/shadow-sdk.spec.md
 
 ## Open Questions
 

@@ -47,7 +47,7 @@ Scenario: 超限拦截
 ## Source Trace
 
 - doc/prd.md#section-13.1: 资源指标测量协议
-- specs/capabilities/shadow-cli.spec.md: proc-sampling / gates-summary / soak-drivers / doc-truth
+- specs/generated/shadow-cli.spec.md: proc-sampling / gates-summary / soak-drivers / doc-truth
 - git 233（2026-10-04 交付）
 
 ## Open Questions

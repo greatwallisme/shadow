@@ -184,7 +184,7 @@ msvc 构建的行表只在 `.pdb` 里，GNU `addr2line` 读不了，回落到 `l
 ```bash
 cargo test -p shadow-diag                                    # 含 live e2e
 cargo clippy -p shadow-diag --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-diag.spec.md
+agent-spec lifecycle --code . specs/generated/shadow-diag.spec.md
 ```
 
 `tests/spin_e2e.rs` 是真燃烧线程的端到端：检测 → 按名归因 → bundle 含栈 →

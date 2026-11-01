@@ -83,7 +83,7 @@ Scenario: 采样自身开销达标
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-diag.spec.md
+- specs/generated/shadow-diag.spec.md
 - crates/shadow-cli/tests/profile/sampler.rs（233 测试解析器，提拔为生产代码的来源）
 
 ## Open Questions

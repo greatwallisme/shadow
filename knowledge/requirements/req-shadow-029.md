@@ -54,7 +54,7 @@ Scenario: 附加根持久化
 ## Source Trace
 
 - doc/prd.md#section-6: 工作区面
-- specs/capabilities/shadow-hooks.spec.md: add-dir-command / workspace-slot / dir-added-face
+- specs/generated/shadow-hooks.spec.md: add-dir-command / workspace-slot / dir-added-face
 - git 232（2026-10-03 交付，wire v28）
 
 ## Open Questions

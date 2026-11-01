@@ -44,7 +44,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo test -p shadow-tui
 cargo clippy -p shadow-tui --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-tui.spec.md   # 跨 crate 一律 --code .
+# 改本 crate 任何行为前：先在 specs/generated/shadow-tui.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-tui.spec.md   # 跨 crate 一律 --code .
 ```
 
 ## tmux 实机 TUI 调试法（不依赖用户截图）

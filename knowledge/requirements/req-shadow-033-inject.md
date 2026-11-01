@@ -29,7 +29,7 @@ Scenario: 注入不破缓存
 ## Source Trace
 
 - REQ-SHADOW-033 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-core.spec.md
+- specs/generated/shadow-core.spec.md
 
 ## Open Questions
 

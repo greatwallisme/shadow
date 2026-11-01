@@ -66,7 +66,7 @@ Scenario: 非引用 env 逐字节不变
 - crates/shadow-mcp/src/client.rs:30（McpServerConfig，env 通道契约 161）、
   crates/shadow-mcp/src/transport.rs:494（spawn_with_env）、crates/shadow-mcp/src/wiring.rs
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §4
-- specs/capabilities/shadow-mcp.spec.md（mcp-env-vault-reference Rule）
+- specs/generated/shadow-mcp.spec.md（mcp-env-vault-reference Rule）
 
 ## Open Questions
 

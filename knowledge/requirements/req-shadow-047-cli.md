@@ -23,7 +23,7 @@ REQ-SHADOW-047 的 CLI 面：日志 subscriber 接线、进程级采样/检测�
 > 告警是 harness 自观测，不入会话：`AlertRecord` 只落诊断日志、incident bundle 与宿主 TUI notice
 > （`note_resource_alert`），故会话重放看不到告警。`EventKind::ResourceAlert` 仅作为旧会话可读的
 > wire 变体保留，代码中已无任何构造点。依据与实现见 `crates/shadow-diag/CLAUDE.md` 边界节。
-> 取代场景（告警落盘 + TUI notice）由 `specs/capabilities/shadow-diag.spec.md` 承载。
+> 取代场景（告警落盘 + TUI notice）由 `specs/generated/shadow-diag.spec.md` 承载。
 
 [REQ-SHADOW-047-CLI] shadow-cli MUST 在 Unix 安装 SIGUSR2 处理器：收到信号即写 incident bundle（原因 manual）；Windows MUST 编译通过且该机制降级为空操作。
 
@@ -75,7 +75,7 @@ Scenario: profiling 默认不链入
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-cli.spec.md
+- specs/generated/shadow-cli.spec.md
 - crates/shadow-tui/CLAUDE.md：tmux+stderr 调试法（本需求使其成为正式机制而非土法）
 
 ## Open Questions

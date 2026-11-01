@@ -90,7 +90,7 @@ VSCode 窗口                              shadow CLI 进程
 ## 协议参考
 
 完整协议（锁文件字段、消息格式、`/ide` 三态、错误处理）见 `../../doc/ide-design.md`。
-合约与需求：`../../specs/capabilities/shadow-ide.spec.md`、`../../knowledge/requirements/req-shadow-049.md`。
+合约与需求：`../../specs/generated/shadow-ide.spec.md`、`../../knowledge/requirements/req-shadow-049.md`。
 
 ## 不做
 

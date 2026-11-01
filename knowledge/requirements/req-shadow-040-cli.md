@@ -119,7 +119,7 @@ Scenario: 启动检测未 ignore 项目库告警
 - crates/shadow-contract/src/cli.rs（冻结面 versioned revision 流程，mcp 嵌套先例 :116）
 - crates/shadow-server/src/auth/mod.rs:63（TokenAuth::from_config 消费点）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §5/§9
-- specs/capabilities/shadow-cli.spec.md（vault-cli-face Rule）
+- specs/generated/shadow-cli.spec.md（vault-cli-face Rule）
 
 ## Open Questions
 

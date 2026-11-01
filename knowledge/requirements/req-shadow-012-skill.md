@@ -29,7 +29,7 @@ Scenario: 技能发现与门控
 ## Source Trace
 
 - REQ-SHADOW-012 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-skills.spec.md
+- specs/generated/shadow-skills.spec.md
 
 ## Open Questions
 

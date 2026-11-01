@@ -57,5 +57,7 @@ CLI 表面（flags/子命令语义）被 `shadow-contract` 冻结快照约束，
 cargo build -p shadow-cli          # 产出主二进制 `shadow`
 cargo test -p shadow-cli
 cargo clippy -p shadow-cli --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-cli.spec.md   # 跨 crate 一律 --code .
+# 改本 crate 任何行为前：先在 specs/generated/shadow-cli.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-cli.spec.md   # 跨 crate 一律 --code .
 ```

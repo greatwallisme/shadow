@@ -36,7 +36,7 @@ Scenario: 有界扇出
 ## Source Trace
 
 - REQ-SHADOW-015 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-core.spec.md
+- specs/generated/shadow-core.spec.md
 
 ## Open Questions
 

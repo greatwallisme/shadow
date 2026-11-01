@@ -6077,7 +6077,7 @@ mod tests {
     }
 
     #[test]
-    fn test_uploaded_images_persist_and_resume_replays_parts() {
+    fn test_cli_uploaded_images_persist_and_resume_replays_parts() {
         // Contract 181 revision: an upload persists through the UserPrompt
         // event's additive `images` carrier and the resume reconstruction
         // rebuilds the parts-face user message — dropping the payloads would
@@ -7769,7 +7769,7 @@ mod tests {
     }
 
     #[test]
-    fn test_config_max_output_tokens_reaches_deepseek_wire() {
+    fn test_cli_max_output_tokens_override_reaches_session_limits() {
         // CLI-side seam of the output-cap chain (shadow-144): the override
         // resolves into `SessionLimits.max_output_tokens`, which
         // `apply_session_limits` feeds into every outgoing request; the
@@ -9304,7 +9304,7 @@ mod tests {
     }
 
     #[test]
-    fn test_web_search_enabled_with_configured_key() {
+    fn test_cli_web_search_enabled_with_configured_key() {
         // Contract 156 CLI assembly: a trusted-layer tavily credential
         // resolves through the entry-point face (resolve_web_search) and
         // the target rides the SAME gated_context factory run / rpc /
@@ -9356,7 +9356,7 @@ mod tests {
     }
 
     #[test]
-    fn test_web_search_absent_without_key() {
+    fn test_cli_web_search_absent_without_key() {
         // No [web.search.*] credential anywhere: the target stays off the
         // context and web_search stays OUT of the model-visible table —
         // the "registered but errors on use" shape is forbidden (contract
@@ -13556,7 +13556,7 @@ shadow.register_tool(
     }
 
     #[test]
-    fn test_minimal_session_header_records_profile() {
+    fn test_cli_minimal_session_header_records_profile() {
         // The run-side create path: a fresh session under the Minimal
         // profile records "minimal" on its header line (the full binary
         // face rides the cli.rs integration test).

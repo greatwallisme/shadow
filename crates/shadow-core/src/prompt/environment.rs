@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worktree_pointer_file_counts_as_repo() {
+    fn test_environment_worktree_pointer_counts_as_repo() {
         // A `.git` FILE (worktree/submodule pointer) is recognized the same
         // as a `.git` directory — exists() covers both shapes.
         let guard = crate::agent::testutil::TempDirGuard::new();

@@ -51,7 +51,7 @@ Scenario: resume 后基线还原
 ## Source Trace
 
 - doc/prd.md#section-6.1: 工具安全面
-- specs/capabilities/shadow-core.spec.md#shadow-225-read-before-write-freshness
+- specs/generated/shadow-core.spec.md#shadow-225-read-before-write-freshness
 - git 225（2026-09-30 交付，wire bump 三族钉点）
 
 ## Open Questions

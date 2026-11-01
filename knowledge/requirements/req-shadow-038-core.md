@@ -57,7 +57,7 @@ Scenario: JSON-in-prompt 信封保持兼容
 
 - 父需求 REQ-SHADOW-038 分层拆分（2026-10-10，036/033 先例）
 - crates/shadow-core/src/tooling/mod.rs:3392-3438（TaskTool 定义；agent 顶层解析 contract 164 review F1）
-- specs/capabilities/shadow-core.spec.md: task-description-param
+- specs/generated/shadow-core.spec.md: task-description-param
 
 ## Open Questions
 

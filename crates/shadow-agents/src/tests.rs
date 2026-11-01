@@ -152,7 +152,7 @@ fn test_missing_name_rejected() {
 }
 
 #[test]
-fn test_crlf_frontmatter_parses() {
+fn test_agent_crlf_frontmatter_parses() {
     // A Windows-checked-out agent.md (CRLF line endings) parses identically.
     let path = PathBuf::from("win/agent.md");
     let definition = parse_agent(
@@ -189,7 +189,7 @@ fn test_invalid_permission_mode_rejected_at_parse() {
 }
 
 #[test]
-fn test_frontmatter_close_at_eof() {
+fn test_agent_frontmatter_close_at_eof() {
     // A closing `---` at EOF without a trailing newline must still parse (same
     // rule as shadow-skills and shadow-instructions).
     let content = "---\nname: a\ndescription: d\n---\nbody";

@@ -82,4 +82,4 @@ Scenario: 行族与估计器同源
 - crates/shadow-tui/src/render/mod.rs:49-55（折叠/展开上限）、:2266-2279（summary 臂）、
   :2594-2722（载荷/marker/锚/行族单源）、:2752-2754（折叠臂）、:2777-2784（展开臂）、
   :2855-2861（估计器臂）
-- specs/capabilities/shadow-tui.spec.md: report-findings-card
+- specs/generated/shadow-tui.spec.md: report-findings-card

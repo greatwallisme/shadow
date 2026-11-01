@@ -50,7 +50,7 @@ Scenario: 样例镜像
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-config.spec.md
+- specs/generated/shadow-config.spec.md
 
 ## Open Questions
 

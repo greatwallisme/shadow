@@ -32,9 +32,9 @@ bash 工具每次调用都是全新 `sh -c` 子进程：命令内的 `cd` 随子
 
 - /root/project/reference/claude-code/packages/tool-registry/src/tools/BashTool/utils.ts:171-196（resetCwdIfOutsideProject + stdErrAppendShellResetMessage）
 - /root/project/reference/claude-code/packages/agent/prompts.ts:844（cwd reset 预防句）
-- specs/capabilities/shadow-core.spec.md: bash-cwd-reset-notice / bash-cwd-reset-notice-event / prompt-cwd-reset-note
-- specs/capabilities/shadow-tui.spec.md: bash-cwd-reset-notice-row
-- specs/capabilities/shadow-webui.spec.md: tool-result-notice-row
+- specs/generated/shadow-core.spec.md: bash-cwd-reset-notice / bash-cwd-reset-notice-event / prompt-cwd-reset-note
+- specs/generated/shadow-tui.spec.md: bash-cwd-reset-notice-row
+- specs/generated/shadow-webui.spec.md: tool-result-notice-row
 - 2026-10-10 立项（用户实测 CC 行为对齐需求；触发条件=最终目录≠起跑目录，按优定案）；2026-10-10 用户定夺扩面=事件面结构化字段（wire v29）+TUI/WebUI 双消费，按 033 先例改组父分组+子单挂
 
 ## Open Questions

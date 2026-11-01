@@ -51,7 +51,7 @@ Scenario: blob GC
 ## Source Trace
 
 - doc/prd.md#section-6.4: 文件历史面
-- specs/capabilities/shadow-rollout.spec.md#shadow-193-checkpoint-rewind
+- specs/generated/shadow-rollout.spec.md#shadow-193-checkpoint-rewind
 - git 193（2026-10-03 双轮实证交付）
 
 ## Open Questions

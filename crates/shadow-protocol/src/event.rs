@@ -3681,7 +3681,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dream_events_in_audit_projection() {
+    fn test_dream_events_are_audit_events() {
         let started = EventKind::DreamStarted {
             trigger: "manual".to_owned(),
         };

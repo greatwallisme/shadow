@@ -334,4 +334,4 @@ TUI 只显示分类（如 `lua run spin_forever: limit failure`），错误原�
 | 14 模块实现 | `crates/shadow-lua/stdlib/`（`fs.rs`/`process.rs`/`util.rs`/`text.rs`/`http.rs`；注意 stdlib 在 crate 根、不在 `src/` 内，这是 016 允许变更边界特意如此） |
 | 限额与 fs 根配置读取 | `crates/shadow-config/src/lib.rs` 的 `lua_sandbox_settings_from_config`（安全键清单在 `crates/shadow-execpolicy/src/security.rs`） |
 | CLI 装配（目录扫描/信任门/限额与根接线/装载警告） | `crates/shadow-cli/src/run.rs` 的 `wire_lua_into_registry*` |
-| 合约 | `specs/capabilities/shadow-lua.spec.md`（REQ-SHADOW-037-LIMITS / -MODULES / -FSROOTS 三 Rules） |
+| 合约 | `specs/generated/shadow-lua.spec.md`（REQ-SHADOW-037-LIMITS / -MODULES / -FSROOTS 三 Rules） |

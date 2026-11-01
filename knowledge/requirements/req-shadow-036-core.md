@@ -103,7 +103,7 @@ Scenario: hook 拒绝结果无 notice
 ## Source Trace
 
 - 父需求 REQ-SHADOW-036 分层拆分（2026-10-10，plan gate multiple-specs 治理，033 先例）
-- specs/capabilities/shadow-core.spec.md: bash-cwd-reset-notice / bash-cwd-reset-notice-event / prompt-cwd-reset-note
+- specs/generated/shadow-core.spec.md: bash-cwd-reset-notice / bash-cwd-reset-notice-event / prompt-cwd-reset-note
 
 ## Open Questions
 

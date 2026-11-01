@@ -51,7 +51,7 @@ REQ-SHADOW-037-LIMITS、REQ-SHADOW-037-MODULES 与 REQ-SHADOW-037-FSROOTS 的验
 - crates/shadow-cli/src/run.rs:1943、run.rs:1952（装配写死 default，config 接不进来）
 - crates/shadow-lua/stdlib/fs.rs:16（64MiB 读帽与 32MB 内存帽自相矛盾）、fs.rs:161-177（单根 resolve）
 - crates/shadow-lua/README.md:37-43、112-126（三批评的文档面）
-- specs/capabilities/shadow-lua.spec.md: resource-limits-config / module-require / fs-roots / load-root-whitelist（修订）
+- specs/generated/shadow-lua.spec.md: resource-limits-config / module-require / fs-roots / load-root-whitelist（修订）
 - 2026-10-10 立项（用户三批评 + 四问定夺：限额 30s/128MB 可配置；受控 require 脚本根搜索；两 tier 根=[脚本目录,项目根] 可追加；三项一批）
 - 2026-10-10 二次评审追加 LAYOUT 面（平铺布局删除需人工排查依赖；三问定夺：init.lua 入口 / 每模块一 VM+根=模块目录 / 硬切换+迁移警告）
 

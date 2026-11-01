@@ -49,7 +49,9 @@ RUST_LOG = "${MCP_LOGLEVEL:-info}"           # 可选：缺失取默认
 ```bash
 cargo test -p shadow-mcp                                   # 全量：lib 内联 + transports + wiring
 cargo clippy -p shadow-mcp --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-mcp.spec.md   # 跨 crate 一律 --code .
+# 改本 crate 任何行为前：先在 specs/generated/shadow-mcp.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-mcp.spec.md   # 跨 crate 一律 --code .
 ```
 
 `src/bin/mock_server.rs`（bin 名 `shadow-mcp-mock`）供集成测试。

@@ -1,0 +1,160 @@
+spec: capability
+name: "shadow-webui"
+tags: [capability]
+satisfies: [REQ-SHADOW-016-WEBUI, REQ-SHADOW-036-WEBUI]
+---
+## 意图
+
+Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`assets/` 下的 HTML/JS/CSS 在编译期经
+`include_str!` 嵌进 `shadow` 二进制，一个静态产物就能把 UI 供出来——没有 bundler、没有运行时文件
+依赖。
+
+这个 crate 保证三件事：
+
+1. **请求路径与资产的对应关系是单源的、可预测的。** 路径归一化（`/` 等价于 `/index.html`），
+   缺失资产回一个点名归一化后路径的错误，而不是崩服务。
+2. **缓存姿态按资产分开。** 索引页是 `no-cache`——每次都要拿**当前**的 `?v=` URL，否则一个旧页面会
+   把所有旧哈希钉死；两个内容寻址的子资源则是 `immutable` 长缓存。子资源的版本号经
+   `shadow-protocol` 的哈希单源算出，不许本 crate 自建一份摘要实现。
+3. **浏览器端行为是资产本身的一部分，因此由资产源面钉定。** `app.js` 是 `include_str!` 进来的
+   同一份源，所以它的行为断言直接扫这段源：回合边界必须闭合 assistant 块（否则跨回合粘连）、
+   外部字符串只能当文本渲染（否则文件名就是一个 XSS 面）、MIME 检查必须写成 `regex.test(...)`
+   调用形式（正则字面量直接当函数调用是运行时 TypeError，会把整条上传路径打死，而且只在用户拖文件
+   时才暴露）、上传门要与服务端上限对齐、提问对话框要对非数组输入设防、断线作答不得静默蒸发。
+
+一条边界必须写清：**远程驱动与资产加载失败这两条端到端场景不在这里**——它们的绑定测试在
+`shadow-server/tests/serve.rs`（本 crate 只有资产层）。本合约只钉本 crate 真正拥有的东西。
+
+## 边界
+
+### Allowed Changes
+
+- 本能力契约的变更面：它自己的 crate 与其既有跨层接触点（见下方细化范围）、以及本契约文件本身
+
+细化范围（说明性，不参与边界匹配）：crates/shadow-webui/**：src/lib.rs 与 assets/{index.html,app.js,style.css}
+
+能力契约不列路径 glob：guard 把同一份变更集套给目录内全部契约，per-crate 的 glob 会让任一单 crate
+提交把其余契约判 not covered；对显式 change set 的机械执法属 task 层契约（agent-spec 项目规则）。
+
+### Forbidden
+- 禁自建内容摘要实现——子资源版本号经 `shadow-protocol` 的哈希单源算出
+- 禁让索引页带长缓存——每次页面加载都必须拿到当前的 `?v=` URL（旧页面会钉死旧哈希）
+- 禁让两个内容寻址子资源的缓存姿态分叉——`IMMUTABLE_CACHE_CONTROL` 是唯一常量
+- 禁让缺失资产崩服务——必须回点名归一化后路径的错误
+- 禁把 `app.js` 的 MIME 检查写成正则字面量直接调用——必须是 `regex.test(...)` 调用形式 （前者的 TypeError 只在用户拖文件时才暴露）
+- 禁把外部字符串（文件名、消息文本）当 HTML 渲染——只能走文本节点
+- 禁让回合边界不闭合 assistant 块（下回合的 text_delta 会粘到上一回合）
+- 禁在客户端放宽上传门而不对齐服务端上限（两边不一致时用户会看到「客户端放行、服务端拒绝」）
+- 禁让提问对话框对非数组 `questions` 抛 TypeError；禁在断线时静默丢作答
+- 禁让 `FileReader` 的 `onerror` 静默丢弃（读失败必须可观测）
+- 禁在本 crate 承载 serve 面与远程驱动——那是 shadow-server 的职责
+
+## 完成条件
+
+### Rule: tool-result-notice-row — 时间线 tool_result 与 cwd 重置提示行
+
+场景: notice 渲染 等 2 项见证
+  测试:
+    过滤: test_app_js_tool_result_notice_row
+    过滤: test_app_js_tool_result_without_notice_stays_silent
+    层级: 单元
+  假设 notice 渲染：时间线收到携带 cwd_reset notice 的 tool_result 事件（app.js 源面）；无 notice 不渲染：tool_result 事件不含 notice
+  当 notice 渲染：事件臂处理该事件；无 notice 不渲染：事件臂处理该事件
+  那么 以下各条同时成立：
+    - notice 渲染：工具结果行可见且 cwd 重置提示行恰一次（notice 守卫内构造）
+    - 无 notice 不渲染：不存在无守卫的提示行构造（渲染仅发生在 notice 守卫内）
+
+### Rule: tool-card-and-dialog — 工具卡片与对话框键面（批 6 WU-1/NU-2/NU-7/WU-7）
+
+场景: 工具卡片按 call_id 原位结算 等 6 项见证
+  测试:
+    过滤: test_app_js_tool_card_opens_and_settles_by_call_id
+    过滤: test_app_js_tool_card_renders_all_three_reference_forms
+    过滤: test_app_js_tool_call_started_consumed_by_live_card
+    过滤: test_app_js_question_dialog_escape_focus_and_disconnect
+    过滤: test_index_html_labels_and_live_region
+    过滤: test_style_css_surface_variable_and_tool_card_face
+    层级: 单元
+  假设 工具卡片按 call_id 原位结算：时间线收到普通工具的 tool_call 帧（app.js 源面）；结果体三形渲染：工具卡片结算（app.js 源面）；执行开始帧被活卡消费：同 call_id 的工具卡片存活（app.js 源面）；提问对话框 Escape 等价 Decline 且断线关闭：提问对话框打开（app.js 源面）；语义标签与连接状态 live region：加载 index.html 资产；表面变量亮暗自适应与附件行独立：加载 style.css 资产
+  当 工具卡片按 call_id 原位结算：同 call_id 的 tool_result 帧到达或回合终态到达；结果体三形渲染：reference 为内联文本、落盘路径、图像三形之一；执行开始帧被活卡消费：tool_call_started 帧到达；提问对话框 Escape 等价 Decline 且断线关闭：按 Escape、Tab 循环或连接断开；语义标签与连接状态 live region：检查语义标签；表面变量亮暗自适应与附件行独立：检查表面变量与附件行
+  那么 以下各条同时成立：
+    - 工具卡片按 call_id 原位结算：卡片原位翻转为 ok/failed 并渲染结果体、无活卡可归的结果帧保持既有单行转录行、回合边界仍未结算的卡片收敛为 interrupted 且映射无原型链暴露
+    - 结果体三形渲染：分别渲染前 10 行预览加 details 折叠、file 路径行、媒体类型行
+    - 执行开始帧被活卡消费：卡片已呈 running 即无新转录行；无活卡时保持未列类型兜底行
+    - 提问对话框 Escape 等价 Decline 且断线关闭：Escape 走 Decline 按钮同一路径、焦点圈定对话框内、断线关闭对话框并留通知行
+    - 语义标签与连接状态 live region：消息输入框带可访问名且连接状态为 role=status live region
+    - 表面变量亮暗自适应与附件行独立：--bg 以 light-dark 双值定义且对话框消费变量、非空附件行独立占整行、工具卡携 pending 高亮
+
+### Rule: versioned-assets — 子资源内容寻址缓存（批 6 NU-8）
+
+场景: index 引用内容寻址版本化 等 3 项见证
+  测试:
+    过滤: test_embedded_index_references_versioned_subresources
+    过滤: test_cache_control_policy_is_single_sourced_per_asset
+    过滤: test_content_version_hashes_through_the_protocol_single_source
+    层级: 单元
+  假设 index 引用内容寻址版本化：装配内嵌资产集；资产缓存策略单源随资产走：装配内嵌资产集；指纹走协议层单源且发布向量钉值：内容指纹取协议层 FNV-1a 单源
+  当 index 引用内容寻址版本化：加载 index 文档；资产缓存策略单源随资产走：读取各资产缓存策略；指纹走协议层单源且发布向量钉值：对空串与单字符已知向量计算十六进制内容版本
+  那么 以下各条同时成立：
+    - index 引用内容寻址版本化：全部子资源引用携带各自内容指纹的 v 查询参数且资产查找键保持裸路径
+    - 资产缓存策略单源随资产走：index 为 no-cache 且两个版本化子资源为 immutable 长 缓存、策略值只在 shadow-webui 定义
+    - 指纹走协议层单源且发布向量钉值：输出与发布常量逐字节一致且固定 16 位小写
+
+### Rule: webui-assets — 资产寻址与缓存姿态
+
+场景: 根路径与索引同一份文档 等 6 项见证
+  标签: critical
+  测试:
+    过滤: test_get_root_and_index_html_are_same_document
+    过滤: test_get_serves_each_embedded_asset_by_exact_path
+    过滤: test_get_missing_asset_errors_with_normalized_path
+    层级: 单元
+  假设 根路径与索引同一份文档：内嵌资产表；每个内嵌资产按精确路径可取：内嵌资产表里的每一个路径；缺失资产点名归一化路径：一个不存在的路径；索引引用带版本的子资源：加载时的索引文档；缓存姿态按资产分开：索引与两个内容寻址子资源；内容摘要走协议单源：子资源版本号
+  当 根路径与索引同一份文档：分别请求 `/` 与 `/index.html`；每个内嵌资产按精确路径可取：逐个请求；缺失资产点名归一化路径：请求；索引引用带版本的子资源：检查两个子资源引用；缓存姿态按资产分开：读各自的 Cache-Control；内容摘要走协议单源：计算
+  那么 以下各条同时成立：
+    - 根路径与索引同一份文档：两者返回同一份文档体（路径归一化，不是两份内容碰巧相同）
+    - 每个内嵌资产按精确路径可取：每个都返回对应资产与其 MIME（表里有的路径必须都能取到）
+    - 缺失资产点名归一化路径：返回点名**归一化后**路径的错误（原始拼写与归一化形式不一致时，报原始拼写会让排查方向错）
+    - 索引引用带版本的子资源：两者都带 `?v=<摘要>` 查询（否则内容寻址缓存无法生效）
+    - 缓存姿态按资产分开：索引为 `no-cache`，两个子资源为同一份 immutable 常量（不得分叉成两种姿态）
+    - 内容摘要走协议单源：经 `shadow-protocol` 的哈希单源得出（本 crate 不自建摘要）
+
+### Rule: webui-client-behavior — 浏览器端行为（资产源面钉定）
+
+场景: 回合边界闭合 assistant 块 等 6 项见证
+  标签: critical
+  测试:
+    过滤: test_app_js_turn_boundary_closes_assistant_block
+    过滤: test_app_js_renders_external_strings_text_only
+    过滤: test_app_js_mime_check_is_regex_test_call_form
+    过滤: test_app_js_upload_gates_mirror_server_caps
+    过滤: test_app_js_wording_tracks_protocol_display_text
+    过滤: test_app_js_stop_state_sends_cancel_frame
+    层级: 单元
+  假设 回合边界闭合 assistant 块：一个回合结束、下一个回合开始；外部字符串只当文本渲染：外部来源的字符串（如文件名）；MIME 检查必须是 test 调用形式：`app.js` 的 MIME 白名单实现；上传门与服务端上限对齐：客户端的上传门与服务端的媒体类型/数量上限；文案跟随协议显示文本：协议侧的显示文本投影；停止态发取消帧：发送按钮进入停止态
+  当 回合边界闭合 assistant 块：新的 text_delta 到达；外部字符串只当文本渲染：渲染；MIME 检查必须是 test 调用形式：检查调用形态；上传门与服务端上限对齐：比对；文案跟随协议显示文本：检查 `app.js` 的文案来源；停止态发取消帧：用户点击
+  那么 以下各条同时成立：
+    - 回合边界闭合 assistant 块：上一回合的 assistant 块已被闭合，新文本开新块（不跨回合粘连）
+    - 外部字符串只当文本渲染：只走文本节点路径，不做 HTML 解释——否则文件名就是一个 XSS 面
+    - MIME 检查必须是 test 调用形式：写成 `regex.test(...)`；正则字面量被直接当函数调用是运行时 TypeError，只在用户拖文件时暴露
+    - 上传门与服务端上限对齐：客户端的门镜像服务端常量（不一致会让用户看到「客户端放行、服务端拒绝」）
+    - 文案跟随协议显示文本：跟随同一份显示文本，不自建一套措辞
+    - 停止态发取消帧：发出 cancel 帧（而不是再发一次提交）
+
+场景: 审批卡发审批帧且结算摘掉 pending 等 5 项见证
+  测试:
+    过滤: test_app_js_permission_dialog_sends_approval_frame
+    过滤: test_app_js_approval_card_settle_flips_pending_class
+    过滤: test_app_js_question_dialog_guards_and_ready_state
+    过滤: test_app_js_question_options_guard_and_backlog_badge
+    过滤: test_app_js_session_state_restores_controls
+    过滤: test_app_js_session_state_surfaces_queue_backlog
+    层级: 单元
+  假设 审批卡发审批帧且结算摘掉 pending：一个待审批的权限请求卡；提问对话框的守卫与就绪态：非数组 `questions`、缺失选项、以及有待答积压；会话状态恢复控件与积压：一次重连后的会话状态帧；索引的可访问性标签与实时区：内嵌索引文档；样式表层：内嵌样式表
+  当 审批卡发审批帧且结算摘掉 pending：用户作出决定并结算；提问对话框的守卫与就绪态：渲染对话框；会话状态恢复控件与积压：应用；索引的可访问性标签与实时区：检查可访问性标记；样式表层：检查变量与工具卡片面
+  那么 以下各条同时成立：
+    - 审批卡发审批帧且结算摘掉 pending：发出审批帧，且结算后摘除 pending class（否则一张已决的卡看起来仍在等待）
+    - 提问对话框的守卫与就绪态：不抛 TypeError，选项渲染有守卫，积压显示徽标
+    - 会话状态恢复控件与积压：控件按状态恢复（该停的停、该发的发），队列积压被呈现出来
+    - 索引的可访问性标签与实时区：交互控件带标签，时间线区域标注为实时区
+    - 样式表层：主题变量与工具卡片的样式面在场（UI 契约的一部分）

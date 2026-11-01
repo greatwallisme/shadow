@@ -83,5 +83,7 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 ```bash
 cargo test -p shadow-lua
 cargo clippy -p shadow-lua --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-lua.spec.md
+# 改本 crate 任何行为前：先在 specs/generated/shadow-lua.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-lua.spec.md
 ```

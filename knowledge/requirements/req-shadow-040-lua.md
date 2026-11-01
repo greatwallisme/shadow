@@ -66,7 +66,7 @@ Scenario: 未知名与非法名分类错误
 - 父需求 REQ-SHADOW-040 分层拆分（2026-10-11，002/039 先例）
 - crates/shadow-lua/stdlib/（037 LAYOUT 每模块一目录一 VM）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §7
-- specs/capabilities/shadow-lua.spec.md（lua-vault-module Rule）
+- specs/generated/shadow-lua.spec.md（lua-vault-module Rule）
 
 ## Open Questions
 

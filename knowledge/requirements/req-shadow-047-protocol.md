@@ -45,7 +45,7 @@ Scenario: 低版本会话省略告警行
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-protocol.spec.md
+- specs/generated/shadow-protocol.spec.md
 - shadow-protocol CLAUDE.md：单源纪律与新增事件变体工序
 
 ## Open Questions

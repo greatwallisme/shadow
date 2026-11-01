@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-049
 title: "IDE 集成——shadow CLI 感知 VSCode 编辑器当前文件与选区"
 liveness: auto
-status: draft
+status: accepted
 tags: [ide, integration]
 ---
 

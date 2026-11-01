@@ -34,7 +34,7 @@ Scenario: 无 notice 不渲染
 ## Source Trace
 
 - 父需求 REQ-SHADOW-036 分层拆分（2026-10-10，plan gate multiple-specs 治理，033 先例）
-- specs/capabilities/shadow-webui.spec.md: tool-result-notice-row
+- specs/generated/shadow-webui.spec.md: tool-result-notice-row
 
 ## Open Questions
 

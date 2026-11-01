@@ -89,7 +89,7 @@ Scenario: 装载根白名单修订态
 
 - 父需求 REQ-SHADOW-037 分面拆分（2026-10-10，033/036 先例）
 - crates/shadow-lua/src/sandbox.rs（装载根白名单与协程守卫安装面）
-- specs/capabilities/shadow-lua.spec.md: module-require / load-root-whitelist（修订）
+- specs/generated/shadow-lua.spec.md: module-require / load-root-whitelist（修订）
 - crates/shadow-lua/README.md:37-43、114-117（文档面随迁）
 
 ## Open Questions

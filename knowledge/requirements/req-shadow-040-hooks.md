@@ -65,7 +65,7 @@ Scenario: 非引用值逐字节不变
 - crates/shadow-hooks/src/event.rs:252（HttpHook 结构）、crates/shadow-core/src/agent/hooks.rs
   （派发与观测面单源）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §7
-- specs/capabilities/shadow-hooks.spec.md（vault-hook-reference Rule）
+- specs/generated/shadow-hooks.spec.md（vault-hook-reference Rule）
 
 ## Open Questions
 

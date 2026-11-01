@@ -36,7 +36,7 @@ Scenario: 沙箱约束命令执行
 ## Source Trace
 
 - REQ-SHADOW-010 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-sandbox.spec.md
+- specs/generated/shadow-sandbox.spec.md
 
 ## Open Questions
 

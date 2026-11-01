@@ -67,7 +67,7 @@ Scenario: 认证失败观测面零材料
 - crates/shadow-ssh/src/lib.rs:374（既有 agent/key 认证路径并列位）
 - crates/shadow-cli/src/run.rs（ssh_endpoint_from_config 解析面；端点解析与明文拒绝测试宿主）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §8
-- specs/capabilities/shadow-ssh.spec.md（ssh-hosts-profile Rule）
+- specs/generated/shadow-ssh.spec.md（ssh-hosts-profile Rule）
 
 ## Open Questions
 

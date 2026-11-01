@@ -29,7 +29,7 @@ Scenario: WS 驱动回合
 ## Source Trace
 
 - REQ-SHADOW-016 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-server.spec.md
+- specs/generated/shadow-server.spec.md
 
 ## Open Questions
 

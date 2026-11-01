@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-048
 title: "Daemon 模式——内网 shadow 经公网服务器中继给外网浏览器"
 liveness: auto
-status: draft
+status: accepted
 tags: [network, security]
 ---
 

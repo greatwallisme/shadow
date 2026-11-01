@@ -54,6 +54,8 @@
 ```bash
 cargo test -p shadow-diag                      # 含 live e2e：真燃烧线程被检测、按名归因并抓到它的栈
 cargo clippy -p shadow-diag --all-targets
-agent-spec lifecycle --code . specs/capabilities/shadow-diag.spec.md   # 跨 crate 一律 --code .
+# 改本 crate 任何行为前：先在 specs/generated/shadow-diag.spec.md 补场景，再改代码。
+# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
+agent-spec lifecycle --code . specs/generated/shadow-diag.spec.md   # 跨 crate 一律 --code .
 cargo build --profile symbolized -p shadow-cli  # 带行表产物，供 `shadow doctor symbols` 解析 bundle
 ```

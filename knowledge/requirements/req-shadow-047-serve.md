@@ -45,7 +45,7 @@ Scenario: 端点清单契约
 ## Source Trace
 
 - REQ-SHADOW-047 分层拆分（2026-10-21 观测性战役）
-- specs/capabilities/shadow-server.spec.md
+- specs/generated/shadow-server.spec.md
 
 ## Open Questions
 

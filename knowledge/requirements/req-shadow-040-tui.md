@@ -64,7 +64,7 @@ Scenario: lock 后回到锁定态
 
 - 父需求 REQ-SHADOW-040 分层拆分（2026-10-11，002/039 先例）
 - 设计定稿 .planning/2026-10-11-shadow-vault-module/design.md §6
-- specs/capabilities/shadow-tui.spec.md（vault-tui-face Rule）
+- specs/generated/shadow-tui.spec.md（vault-tui-face Rule）
 
 ## Open Questions
 

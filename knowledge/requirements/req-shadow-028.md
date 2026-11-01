@@ -52,7 +52,7 @@ Scenario: 打断后可继续
 ## Source Trace
 
 - doc/prd.md#section-10.2: serve 面
-- specs/capabilities/shadow-server.spec.md#shadow-231-serve-ws-control-face
+- specs/generated/shadow-server.spec.md#shadow-231-serve-ws-control-face
 - git 231（2026-10-02 交付）
 
 ## Open Questions

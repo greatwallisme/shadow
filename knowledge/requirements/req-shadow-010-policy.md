@@ -42,7 +42,7 @@ Scenario: 未信任操作不放行
 ## Source Trace
 
 - REQ-SHADOW-010 分层拆分（2026-10-09 M4 需求治理，plan gate multiple-specs 治理）
-- specs/capabilities/shadow-execpolicy.spec.md
+- specs/generated/shadow-execpolicy.spec.md
 
 ## Open Questions
 
