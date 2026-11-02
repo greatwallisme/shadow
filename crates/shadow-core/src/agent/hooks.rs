@@ -669,7 +669,17 @@ fn denial_reason(
         .executions
         .iter()
         .find(|execution| matches!(execution.status, shadow_hooks::HookStatus::Blocked { .. }));
-    let label = blocker.map_or_else(
+    // A fail-closed hook that FAILED or TIMED OUT produces no `Blocked`
+    // status — the Block came from the policy, not from an announcement. That
+    // execution is still the culprit, so it supplies the label; falling back
+    // to the event name here would blame no hook in particular.
+    let failed = summary.executions.iter().find(|execution| {
+        matches!(
+            execution.status,
+            shadow_hooks::HookStatus::Failed { .. } | shadow_hooks::HookStatus::TimedOut
+        )
+    });
+    let label = blocker.or(failed).map_or_else(
         || hook_event.as_str(),
         |execution| execution_label(execution, hook_event),
     );
@@ -681,6 +691,15 @@ fn denial_reason(
         _ => None,
     }) {
         return reason;
+    }
+    // Read as a plain veto, a failed gate would make the model conclude the
+    // command was judged dangerous and start reshaping it; say what actually
+    // happened.
+    if failed.is_some() {
+        return format!(
+            "blocked by {} hook {label} (the hook failed and is configured to fail closed)",
+            hook_event.as_str()
+        );
     }
     format!("blocked by {} hook {label}", hook_event.as_str())
 }

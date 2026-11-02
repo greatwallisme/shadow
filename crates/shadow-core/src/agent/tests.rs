@@ -15129,6 +15129,47 @@ async fn test_pre_tool_use_hook_deny_blocks_tool() {
     );
 }
 
+#[tokio::test]
+async fn test_fail_closed_hook_denial_names_the_failure() {
+    // A fail-closed hook that FAILS produces the Block verdict without any
+    // `blocked` announcement. Read as a plain veto, the model would conclude
+    // the command was judged dangerous and start reshaping it; the sentence
+    // must say the gate itself never formed an opinion.
+    let (mut agent, _guard) = hooked_agent(
+        shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PreToolUse,
+            shadow_hooks::HookCommand::Command(hook_shell_argv("exit 7")),
+        )
+        .matching("bash")
+        .failure(shadow_hooks::FailurePolicy::FailedAbort)
+        .labeled("hooks.pre_tool_use"),
+        vec![bash_call()],
+    );
+    agent.inject("run it").expect("injects");
+    let events = agent
+        .run_turn()
+        .await
+        .expect("turn completes despite the veto");
+    let denied = events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ToolResult { ok: false, reference, .. }
+                if reference.as_inline().is_some_and(|text| {
+                    text.contains("blocked by pre_tool_use hook hooks.pre_tool_use")
+                        && text.contains("the hook failed and is configured to fail closed")
+                })
+        )
+    });
+    assert!(denied, "the denial names the failed gate: {events:?}");
+    let bash_ran = events
+        .iter()
+        .any(|event| matches!(&event.kind, EventKind::ToolResult { ok: true, .. }));
+    assert!(
+        !bash_ran,
+        "a failed fail-closed gate never lets the tool run"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_tool_result_event_carries_cwd_reset_notice() {

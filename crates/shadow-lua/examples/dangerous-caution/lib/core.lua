@@ -113,6 +113,31 @@ function core.has_expansion(text)
   return false
 end
 
+--- 把文本按 UTF-8 字符边界截到至多 `limit` 字节。
+---
+--- 不能直接 `text:sub(1, limit)`：Lua 的 `#` 与 `sub` 都按字节计，命令里一旦
+--- 出现中文（一个汉字 3 字节），切点就会落在字符中间，reason 变成非法 UTF-8。
+--- 宿主把这种返回值报成「返回类型不对」，pre_tool_use 于是拿不到决策——
+--- **危险命令被静默放行**（2026-11-01 会话库里实测 8 次）。
+---
+--- 只回退到字符起点，不依赖 utf8 库：命令本身可能不是合法 UTF-8，
+--- `utf8.offset` 会在非法字节上抛错，而这里必须绝不抛错。原串本身不是合法
+--- UTF-8 时截断救不回来——那种形态由钩子声明的 fail-closed 兜住。
+function core.truncate_utf8(text, limit)
+  if #text <= limit then
+    return text
+  end
+  local cut = limit
+  while cut > 0 do
+    local byte = text:byte(cut + 1)
+    if byte == nil or byte < 0x80 or byte > 0xBF then
+      break
+    end
+    cut = cut - 1
+  end
+  return text:sub(1, cut) .. "…"
+end
+
 --- 把命令切成按空白分隔的选项/参数词（不做 shell 解析，够用即可）。
 function core.tokens(command)
   local out = {}

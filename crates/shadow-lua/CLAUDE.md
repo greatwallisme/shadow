@@ -69,8 +69,8 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 - `sandbox.rs` — `LuaSandbox`：构建 mlua VM，唯一 `shadow.*` 白名单入口；分级 `SandboxTier`（`Project` 只给安全模块，`Global` 额外获得特权模块）；`with_terminal_sink_and_roots` 多根构造
 - `modules.rs` — 受控 `require`（037）
 - `stdlib/`（**在 crate 根、`src/` 之外**，016 允许变更边界特意如此）— 15 个 `shadow.*` 模块：安全面 12 个 + Global tier 特权 3 个（`process` `http` `vault`，受沙箱超时约束；REQ-SHADOW-040 修订增 `vault`，HLD §4 的 14 模块定案由用户 2026-10-11 批准扩为 15）；按文件分组 `fs.rs` / `text.rs` / `util.rs` / `process.rs` / `http.rs`（http 走 `shadow-protocol` 单源，081）
-- `register.rs` — 脚本侧 `shadow.register_tool/register_hook/register_command` 注册面；`register_extension` 冲突守卫单源（077，防 Lua 工具撞名劫持内建）
-- `tool.rs` — Lua 脚本作为工具暴露给 agent；`tests.rs` + `stdlib/tests.rs` — 内联测试
+- `register.rs` — 脚本侧 `shadow.register_tool/register_hook/register_command` 注册面；`register_extension` 冲突守卫单源（077，防 Lua 工具撞名劫持内建）；`register_hook` 第四个 `options` 表声明失败语义（`failure`/`on_timeout`，未知键与非法值注册期报错）——守卫型钩子必须显式 fail-closed，否则「钩子坏了」与「钩子放行」不可区分
+- `tool.rs` — Lua 脚本作为工具暴露给 agent；`LuaHookCallable` 的返回值诊断三分（非 UTF-8 字符串 / 无法序列化的表 / `decision` 非字符串），不再统一报「返回类型不对」；`tests.rs` + `stdlib/tests.rs` — 内联测试
 
 ## 边界
 

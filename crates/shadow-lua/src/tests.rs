@@ -306,6 +306,85 @@ async fn test_lua_register_hook_accepts_an_optional_name() {
     );
 }
 
+#[tokio::test]
+async fn test_lua_register_hook_failure_policy_defaults_to_continue() {
+    // The pre-option behaviour must survive for every existing script: an
+    // advisory hook that breaks is skipped, not promoted into a veto.
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(r#"shadow.register_hook("user_prompt_submit", function() return nil end)"#)
+        .expect("hook registers");
+    let hooks = sandbox.take_registrations().hooks;
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(
+        hooks[0].failure,
+        shadow_hooks::FailurePolicy::FailedContinue,
+        "the default keeps failing open"
+    );
+    assert_eq!(
+        hooks[0].on_timeout,
+        shadow_hooks::TimeoutPolicy::Pass,
+        "the default timeout policy keeps passing"
+    );
+}
+
+#[tokio::test]
+async fn test_lua_register_hook_failure_policy_block_is_recorded() {
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(
+            r#"
+            shadow.register_hook("pre_tool_use", function() return nil end, "gate",
+              { failure = "block", on_timeout = "block" })
+            shadow.register_hook("post_tool_use", function() return nil end, "lint",
+              { failure = "continue", on_timeout = "pass" })
+            "#,
+        )
+        .expect("hooks register");
+    let hooks = sandbox.take_registrations().hooks;
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].failure, shadow_hooks::FailurePolicy::FailedAbort);
+    assert_eq!(hooks[0].on_timeout, shadow_hooks::TimeoutPolicy::Block);
+    assert_eq!(
+        hooks[1].failure,
+        shadow_hooks::FailurePolicy::FailedContinue
+    );
+    assert_eq!(hooks[1].on_timeout, shadow_hooks::TimeoutPolicy::Pass);
+}
+
+#[tokio::test]
+async fn test_lua_register_hook_rejects_unknown_option_and_bad_value() {
+    // A silently ignored typo leaves a guard fail-open while its source reads
+    // as if it were fail-closed. Both misspellings must abort registration.
+    let (sandbox, _guard) = project_sandbox();
+    let unknown_key = sandbox
+        .exec(
+            r#"shadow.register_hook("pre_tool_use", function() return nil end, "gate",
+              { fail = "block" })"#,
+        )
+        .expect_err("an unknown option key fails");
+    let unknown_key = unknown_key.to_string();
+    assert!(
+        unknown_key.contains("unknown key `fail`"),
+        "the key is named: {unknown_key}"
+    );
+    let bad_value = sandbox
+        .exec(
+            r#"shadow.register_hook("pre_tool_use", function() return nil end, "gate",
+              { failure = "blocked" })"#,
+        )
+        .expect_err("an unknown failure value fails");
+    let bad_value = bad_value.to_string();
+    assert!(
+        bad_value.contains("must be \"block\" or \"continue\"") && bad_value.contains("blocked"),
+        "the value and the accepted set are named: {bad_value}"
+    );
+    assert!(
+        sandbox.take_registrations().hooks.is_empty(),
+        "a rejected declaration registers nothing"
+    );
+}
+
 /// Guards the default vendored build (contract 015). Kept as a helper so the
 /// constant assertion carries an explicit reason instead of a bare `assert!`.
 #[expect(
@@ -2075,6 +2154,57 @@ fn test_lua_hook_callable_error_fails() {
     );
 }
 
+#[test]
+fn test_lua_hook_non_utf8_return_names_the_encoding_not_a_type_error() {
+    // A Lua string is a byte string: `\229\189` is two raw bytes, an invalid
+    // UTF-8 sequence. The pre-fix path serialized every return through
+    // `value_to_json` and reported ANY failure as "got another type", so a
+    // hook that returned a perfectly good decision table whose reason had been
+    // cut mid-character (dangerous-caution on a long command) was diagnosed as
+    // a type error — and the tool ran.
+    let error = callable_outcome(r#""\229\189""#).expect_err("non-UTF-8 fails loudly");
+    assert!(
+        error.contains("not valid UTF-8"),
+        "the encoding is named: {error}"
+    );
+    assert!(
+        !error.contains("must return a string"),
+        "the encoding failure is never misreported as a return-type error: {error}"
+    );
+}
+
+#[test]
+fn test_lua_hook_wrong_return_type_names_the_lua_type() {
+    let error = callable_outcome("42").expect_err("a number is not a hook result");
+    assert!(
+        error.contains("returned a number"),
+        "the actual Lua type is named, not just 'another type': {error}"
+    );
+}
+
+#[test]
+fn test_lua_hook_decision_field_must_be_a_string() {
+    // `decision = true` used to project exit 0 with the JSON on stdout, which
+    // every consumer reads as "no objection" — a typo silently disarmed the
+    // hook.
+    let error = callable_outcome(r#"{ decision = true, reason = "guarded" }"#)
+        .expect_err("a non-string decision must not disarm the hook");
+    assert!(
+        error.contains("`decision` must be a string"),
+        "the field is named: {error}"
+    );
+}
+
+#[test]
+fn test_lua_hook_table_that_cannot_serialize_names_the_serialization() {
+    let error = callable_outcome(r"{ reason = function() end }")
+        .expect_err("a function is not serializable");
+    assert!(
+        error.contains("could not be serialized"),
+        "the serialization failure is named: {error}"
+    );
+}
+
 // --- code-quality example plugin (examples/code-quality) ---------------------
 // The shipped plugin asset is tested through the PRODUCTION adapter
 // (`LuaHookCallable`): the fixture bytes ride `include_str!`, the module loads
@@ -2610,6 +2740,22 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
 // gate — the failure that produced this plugin's segment-scoping fix.
 
 fn dangerous_caution_callable() -> (crate::LuaHookCallable, PathBuf, TempRootGuard) {
+    let (load, project, guard) = dangerous_caution_load();
+    let binding = &load.hooks[0];
+    (
+        crate::LuaHookCallable::new(
+            std::sync::Arc::clone(&binding.sandbox),
+            std::sync::Arc::clone(&binding.function),
+        ),
+        project,
+        guard,
+    )
+}
+
+/// Loads the shipped plugin through the production loader and returns the
+/// whole load, so tests can inspect the BINDING (its declared policies) as
+/// well as run it.
+fn dangerous_caution_load() -> (crate::UserToolsLoad, PathBuf, TempRootGuard) {
     let (root, guard) = temp_root();
     // Lua root and project root stay siblings (the production layout).
     let lua_root = root.join("lua");
@@ -2640,15 +2786,7 @@ fn dangerous_caution_callable() -> (crate::LuaHookCallable, PathBuf, TempRootGua
     );
     assert_eq!(load.hooks.len(), 1, "the pre_tool_use hook registers");
     assert_eq!(load.hooks[0].event, "pre_tool_use");
-    let binding = &load.hooks[0];
-    (
-        crate::LuaHookCallable::new(
-            std::sync::Arc::clone(&binding.sandbox),
-            std::sync::Arc::clone(&binding.function),
-        ),
-        project,
-        guard,
-    )
+    (load, project, guard)
 }
 
 fn dangerous_caution_module_dir() -> PathBuf {
@@ -2823,6 +2961,59 @@ fn test_dangerous_caution_reason_caps_hits_and_command_echo() {
         reason.len() < 4096,
         "the reason stays bounded (got {} bytes)",
         reason.len()
+    );
+}
+
+#[test]
+fn test_dangerous_caution_long_multibyte_command_blocks_with_valid_utf8_reason() {
+    // The 2026-11-01 field failure: the reason's command echo was cut at byte
+    // 400, which landed inside a three-byte CJK character, so the decision
+    // table held an invalid UTF-8 string. The host adapter then failed the
+    // whole call with a bogus "wrong return type" error and the dangerous
+    // command RAN. 12-byte `git restore ` + 6 bytes of CJK means byte 400 is
+    // the second byte of a character — exactly the observed shape.
+    let (callable, project, _guard) = dangerous_caution_callable();
+    let command = format!("git restore 中文{}", "中".repeat(200));
+    assert!(
+        command.len() > 400,
+        "the command must cross the echo cap (got {} bytes)",
+        command.len()
+    );
+    // `expect` inside the helper fails on the pre-fix adapter, so this test is
+    // red before the fix and green after it.
+    let reason =
+        dangerous_caution_verdict(&callable, &project, &command).expect("still blocks, not fails");
+    assert!(
+        reason.contains("git-discard-worktree"),
+        "the rule is still named: {reason}"
+    );
+    assert!(
+        reason.contains('…'),
+        "the echo is capped on a character boundary: {reason}"
+    );
+    assert!(
+        reason.contains('中'),
+        "the truncated echo keeps whole characters: {reason}"
+    );
+}
+
+#[test]
+fn test_dangerous_caution_declares_fail_closed() {
+    // The plugin's own `pcall` covers script-level exceptions, but it cannot
+    // cover a VM that dies or a return the host cannot read. Without the
+    // declaration those shapes project "no objection" — the gate silently
+    // disappears on exactly the commands it exists to catch.
+    let (load, _project, _guard) = dangerous_caution_load();
+    let binding = &load.hooks[0];
+    assert_eq!(
+        binding.failure,
+        shadow_hooks::FailurePolicy::FailedAbort,
+        "a guard must fail closed"
+    );
+    assert_eq!(
+        binding.on_timeout,
+        shadow_hooks::TimeoutPolicy::Block,
+        "a hung guard must fail closed"
     );
 }
 

@@ -2585,6 +2585,30 @@ pub(crate) fn lua_hook_specs(
     for binding in &load.hooks {
         match shadow_hooks::HookEvent::from_str(&binding.event) {
             Ok(event) => {
+                // A fail-closed declaration on a face with no veto lever is
+                // ink: `apply_decision` can only turn a failure into a Block,
+                // and a face that cannot block discards it. Say so — silently
+                // accepting it hands the operator a guard they believe is
+                // closed while it still fails open.
+                if !shadow_hooks::allowed_decisions(event).can_block {
+                    let label = binding.operator_label();
+                    if binding.failure == shadow_hooks::FailurePolicy::FailedAbort {
+                        warnings.push(format!(
+                            "{}: hook `{label}` declares failure = \"block\" but {} has no \
+                             veto; a failure will not block",
+                            binding.script.display(),
+                            event.as_str()
+                        ));
+                    }
+                    if binding.on_timeout == shadow_hooks::TimeoutPolicy::Block {
+                        warnings.push(format!(
+                            "{}: hook `{label}` declares on_timeout = \"block\" but {} has no \
+                             veto; a timeout will not block",
+                            binding.script.display(),
+                            event.as_str()
+                        ));
+                    }
+                }
                 let callable = shadow_lua::LuaHookCallable::new(
                     Arc::clone(&binding.sandbox),
                     Arc::clone(&binding.function),
@@ -2594,7 +2618,9 @@ pub(crate) fn lua_hook_specs(
                         event,
                         shadow_hooks::HookCommand::Lua(Arc::new(callable)),
                     )
-                    .labeled(binding.operator_label()),
+                    .labeled(binding.operator_label())
+                    .failure(binding.failure)
+                    .on_timeout(binding.on_timeout),
                 );
             }
             Err(error) => {
@@ -16500,11 +16526,77 @@ mod custom_command_tests {
         );
     }
 
+    /// Loads one Lua module registering a single hook and returns the bridged
+    /// specs plus diagnostics — the production bridge (`lua_hook_specs`), not a
+    /// hand-built spec.
+    fn lua_hook_bridge(
+        name: &str,
+        registration: &str,
+    ) -> (Vec<shadow_hooks::HookSpec>, Vec<String>) {
+        let (root, _guard) = temp_root(name);
+        let module = root.join("guard");
+        std::fs::create_dir_all(&module).expect("dir creates");
+        std::fs::write(module.join("init.lua"), registration).expect("writes");
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert_eq!(load.hooks.len(), 1, "one binding loads");
+        lua_hook_specs(&load)
+    }
+
+    #[test]
+    fn test_lua_hook_failure_policy_bridges_into_the_spec() {
+        // A guard's declared policy must reach the runner unchanged: the
+        // bridge is the only place the script's declaration and
+        // `HookSpec::failure` meet, and a dropped field fails OPEN silently.
+        let (specs, warnings) = lua_hook_bridge(
+            "failure-policy",
+            r#"shadow.register_hook("pre_tool_use", function() return nil end, "gate",
+                 { failure = "block", on_timeout = "block" })"#,
+        );
+        assert!(
+            warnings.is_empty(),
+            "a veto face accepts the declaration: {warnings:?}"
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].failure, shadow_hooks::FailurePolicy::FailedAbort);
+        assert_eq!(specs[0].on_timeout, shadow_hooks::TimeoutPolicy::Block);
+        assert_eq!(
+            specs[0].label, "guard#gate",
+            "the operator label rides along"
+        );
+    }
+
+    #[test]
+    fn test_lua_hook_failure_policy_warns_on_a_face_without_veto() {
+        // `user_prompt_submit` has no block lever, so `failure = "block"` can
+        // never take effect. Accepting it silently would hand the operator a
+        // guard they believe is closed.
+        let (specs, warnings) = lua_hook_bridge(
+            "failure-policy-no-veto",
+            r#"shadow.register_hook("user_prompt_submit", function() return nil end, "gate",
+                 { failure = "block" })"#,
+        );
+        assert_eq!(specs.len(), 1, "the hook still registers");
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("has no veto") && joined.contains("user_prompt_submit"),
+            "the warning names the face and the reason: {joined}"
+        );
+        assert!(
+            joined.contains("guard#gate"),
+            "the warning names the hook: {joined}"
+        );
+    }
+
     #[test]
     fn test_lua_hook_unknown_event_warns_loudly() {
-        // REQ-SHADOW-043-CLI: an unknown event name never enters the
-        // registry — the warning names the script and the event, resolved
-        // through the REAL loading path (a module registering the hook).
         let (root, _guard) = temp_root("unknown-event");
         let module = root.join("hooker");
         std::fs::create_dir_all(&module).expect("dir creates");

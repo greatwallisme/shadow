@@ -4350,14 +4350,20 @@ impl Model {
                 ref error_kind,
                 ..
             } => {
+                // "plugin run", not "lua run": the report is about a
+                // plugin-provided tool run, and the operator-facing sentence
+                // must not name the runtime. The cost shape spells out BOTH
+                // labels — a bare `(1ms cpu 1ms)` reads as one malformed
+                // clause, and `ms` twice with no subject is exactly the
+                // sentence nobody can parse.
                 let shape = match (ok, error_kind) {
-                    (true, _) => format!("lua run {tool}: ok"),
-                    (false, Some(kind)) => format!("lua run {tool}: {kind} failure"),
-                    (false, None) => format!("lua run {tool}: failed"),
+                    (true, _) => format!("plugin run {tool}: ok"),
+                    (false, Some(kind)) => format!("plugin run {tool}: {kind} failure"),
+                    (false, None) => format!("plugin run {tool}: failed"),
                 };
                 let face = if wall_ms > 0 {
-                    let cpu = cpu_ms.map_or_else(String::new, |ms| format!(" cpu {ms}ms"));
-                    format!("{shape} ({wall_ms}ms{cpu})")
+                    let cpu = cpu_ms.map_or_else(String::new, |ms| format!(" · cpu {ms}ms"));
+                    format!("{shape} (wall {wall_ms}ms{cpu})")
                 } else {
                     shape
                 };
@@ -12958,8 +12964,8 @@ mod tests {
         });
         let joined = render_lines(&mut model, 80, 20).join("\n");
         assert!(
-            joined.contains("lua run scraper: ok (33ms cpu 9ms)"),
-            "the cost shape renders: {joined}"
+            joined.contains("plugin run scraper: ok (wall 33ms · cpu 9ms)"),
+            "the cost shape spells out both labels: {joined}"
         );
         assert!(
             !joined.contains("script body that must not render"),
@@ -12986,7 +12992,7 @@ mod tests {
         });
         let joined = render_lines(&mut model, 80, 20).join("\n");
         assert!(
-            joined.contains("lua run spinner: limit failure"),
+            joined.contains("plugin run spinner: limit failure"),
             "the failed run names the classified kind: {joined}"
         );
         assert!(

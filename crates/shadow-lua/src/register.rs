@@ -30,6 +30,22 @@ pub struct RegisteredHook {
     /// sentence for every one of them. `None` falls back to the module name
     /// alone.
     pub name: Option<String>,
+    /// What the host does when this hook RUNS BUT FAILS, declared through
+    /// the optional FOURTH argument
+    /// (`shadow.register_hook(event, fn, name, { failure = "block" })`).
+    ///
+    /// The default is `FailedContinue` — the operation proceeds, which is
+    /// the only sane default for an advisory hook (a broken planning hook
+    /// must not strand every turn). A veto gate is the opposite case: read
+    /// as "no objection", a failed guard is indistinguishable from a clean
+    /// one, so a guard opts into `FailedAbort` and the host refuses the
+    /// operation instead of guessing.
+    pub failure: shadow_hooks::FailurePolicy,
+    /// What the host does when this hook exceeds its timeout, from the same
+    /// fourth argument (`on_timeout = "block"`). A hung guard has the same
+    /// shape as a broken one: the decision never arrives, so "no objection"
+    /// would be a guess.
+    pub on_timeout: shadow_hooks::TimeoutPolicy,
 }
 
 /// A slash command a script registered via `shadow.register_command`.

@@ -23,7 +23,7 @@ is the usual cost.
 | Face | Declaration | Who triggers it |
 |---|---|---|
 | Tool | `shadow.register_tool(name, desc, schema, fn)` | the model decides to call it |
-| Hook | `shadow.register_hook(event, fn[, name])` | the harness, on a lifecycle event |
+| Hook | `shadow.register_hook(event, fn[, name[, options]])` | the harness, on a lifecycle event |
 | Command | `shadow.register_command(name, fn)` | the operator types `/name ...` |
 
 Only the tool is model-reachable. The hook fires by itself. The command is
@@ -143,7 +143,7 @@ including a reason that reads "allowing stop".
 After a veto on `pre_tool_use`, the denied call never reaches the tool, so the
 reason is the entire signal the model gets. Write the guidance into the reason.
 
-### The four traps
+### The traps
 
 **Injection and veto are mutually exclusive on `user_prompt_submit`.** A string
 injects. `{decision="block"}` classifies the run as failed and injects nothing.
@@ -156,9 +156,39 @@ silently.
 
 **A hook that raises is a failed hook, not a release.** Unwrapped, it becomes a
 `hook_failed` event reading `failed to spawn hook: lua hook callable failed:
-script error: ...` and the turn continues. Wrapped in a `pcall` returning `nil`,
-it becomes a silent no-op with no diagnostic at all. Wrap the body *and* log
-what you swallow — the wrapper is what makes a broken rule invisible.
+script error: ...` and the turn continues (the default policy is
+`failure = "continue"`). Wrapped in a `pcall` returning `nil`, it becomes a
+silent no-op with no diagnostic at all. Wrap the body *and* log what you
+swallow — the wrapper is what makes a broken rule invisible.
+
+**A gate must declare that it fails closed.** A failed hook under the default
+policy is indistinguishable from a clean pass — exactly wrong for a veto gate,
+whose whole job is to say no. Declare it in the fourth `register_hook` argument:
+
+```lua
+shadow.register_hook("pre_tool_use", gate, "gate",
+  { failure = "block", on_timeout = "block" })
+```
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `failure` | `"continue"` / `"block"` | `continue` | the hook RAN BUT FAILED: proceed or refuse |
+| `on_timeout` | `"pass"` / `"block"` | `pass` | the hook TIMED OUT: proceed or refuse |
+
+Unknown keys and unknown values are registration errors, not silent no-ops: a
+typo must not leave a gate that reads as closed while still failing open.
+Declaring `block` on an event with no veto lever (any face but `pre_tool_use`)
+warns at startup because the declaration can never take effect.
+
+**Read your own return shape before blaming the hook logic.** A string return
+must be valid UTF-8 — Lua's `#` and `string.sub` count BYTES, so cutting a
+reason that contains CJK text at a byte offset splits a character, and the host
+reports `lua hook returned a string that is not valid UTF-8 (...)`; the hook
+fails, and under a fail-closed policy the operation is refused. Truncate on a
+character boundary. A table that cannot be serialized, and a `decision` field
+that is not a string, are named separately too — the three used to collapse into
+one "wrong return type" message that pointed the investigation at the wrong
+layer.
 
 **The `stop` face is capped at 5 consecutive blocks per turn** by the harness.
 Measured: the 6th block emits

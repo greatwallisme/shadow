@@ -1712,12 +1712,16 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_lua_command_name_shape_validated
     过滤: test_unconsumed_lua_command_warnings_aggregate_per_script
     过滤: test_command_fingerprint_payload_separator_unambiguous
+    过滤: test_lua_hook_failure_policy_bridges_into_the_spec
+    过滤: test_lua_hook_failure_policy_warns_on_a_face_without_veto
   层级: 集成
   假设 一次 lua 注册
   当 组装
   那么 lua 命令在 markdown 之后注册（顺序影响同名仲裁）；lua 钩子桥进注册表；只有 lua 钩子时也
     武装运行器（不需要 config 钩子）；未知事件名响亮警告；命令名形状被校验；未消费的命令警告按
-    脚本聚合；命令指纹载荷分隔符无歧义（歧义会让两个不同脚本指纹相同）
+    脚本聚合；命令指纹载荷分隔符无歧义（歧义会让两个不同脚本指纹相同）；脚本声明的失败策略原样
+    进入 HookSpec（`block` 读作 FailedAbort），而在没有否决杠杆的面上声明 `block` 会响亮警告
+    （该面无法把失败变成阻断，静默接受等于给操作者一个假的关闭感）
 
 场景: 自定义命令层序
   测试:

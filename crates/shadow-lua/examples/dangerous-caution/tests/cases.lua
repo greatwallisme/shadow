@@ -122,6 +122,26 @@ assert(core.command_word("/usr/bin/rg -n x") == "/usr/bin/rg", "path form preser
 assert(core.command_word("timeout 5 rm -rf x") == "rm", "timeout consumes its duration")
 assert(core.command_word("sort -rn f") == "sort", "plain command")
 
+-- UTF-8 截断契约（2026-11-01 现场缺陷）：按字节硬切会把含中文的 reason
+-- 切成非法 UTF-8，宿主报成「返回类型不对」，pre_tool_use 拿不到决策，
+-- 危险命令被静默放行。
+local cut = core.truncate_utf8
+local cjk = string.rep("中", 200) -- 600 字节
+local truncated = cut("git restore " .. cjk, 400)
+assert(#truncated <= 403, "truncated text stays near the cap")
+assert(truncated:sub(-3) == "…", "truncation is marked")
+-- 关键判据：截断结果必须是合法 UTF-8（逐字符重编码即得原串）。
+local rebuilt = {}
+for _, code in utf8.codes(truncated) do
+  rebuilt[#rebuilt + 1] = utf8.char(code)
+end
+assert(
+  table.concat(rebuilt) == truncated,
+  "the truncated text is valid UTF-8 (never cut mid-character)"
+)
+assert(cut("short", 400) == "short", "text under the cap is untouched")
+assert(cut(string.rep("a", 500), 400) == string.rep("a", 400) .. "…", "ASCII truncates at the cap")
+
 local blocked = 0
 for _ in pairs(MUST_BLOCK) do
   blocked = blocked + 1

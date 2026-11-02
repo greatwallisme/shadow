@@ -92,7 +92,7 @@ shadow.register_tool(
 （模型收到的是文本，不是 Lua 对象）。
 
 `shadow.register_command` 注册斜杠命令（REQ-SHADOW-043：命令通道消费，批 6 起 live）。
-`shadow.register_hook(event, fn[, name])` 注册生命周期钩子：`event` 是 hooks 事件词表的
+`shadow.register_hook(event, fn[, name[, options]])` 注册生命周期钩子：`event` 是 hooks 事件词表的
 snake_case 名（如 `post_tool_use`）。第三个参数可选，给这条 hook 在模块内命名
 （`shadow.register_hook("post_tool_use", lint, "lint")`）——操作者界面上的归属显示为
 `<模块名>#<name>`；不给就只显示模块名。一个模块在同一事件上挂多条 hook 时，
@@ -102,6 +102,28 @@ snake_case 名（如 `post_tool_use`）。第三个参数可选，给这条 hook
 返回 table = 序列化为 stdout，且 `decision = "block"|"blocked"` 时按 exit 2
 （block 公告）投递——`post_tool_use` 的 block+reason 由 runner 解析为
 `HookDecision::Feedback`，反馈文本附加进模型可见的工具结果（contract 229）。
+
+**第四个参数 `options` 声明钩子自身的失败语义**（2026-11-02）：
+
+```lua
+shadow.register_hook("pre_tool_use", gate, "gate",
+  { failure = "block", on_timeout = "block" })
+```
+
+| 键 | 取值 | 缺省 | 含义 |
+| --- | --- | --- | --- |
+| `failure` | `"continue"` / `"block"` | `continue` | 钩子**运行失败**时操作继续还是被拒 |
+| `on_timeout` | `"pass"` / `"block"` | `pass` | 钩子**超时**时操作继续还是被拒 |
+
+缺省值 `continue` / `pass` 是咨询型钩子的正确语义（规划插件坏了不该卡死回合）。
+**守卫型钩子必须显式声明 `block`**：失败若被读成"没有意见"，它与通过完全不可区分，
+那道门就在最需要它的时候消失。未知键或非法值在注册期直接报错而不是静默忽略——
+`{ fail = "block" }` 这种拼写错误一旦被放过，源码读起来是 fail-closed，实际仍是
+失败即放行。声明在没有否决杠杆的事件上（注入面等）不生效，宿主启动时响亮警告。
+
+返回值诊断面（2026-11-02）：字符串返回不是合法 UTF-8、表无法序列化、`decision`
+字段不是字符串，三者各自具名报错，不再统一报成"返回类型不对"——把编码错误误诊成
+类型错误，排障方向会整个错位。
 
 **`user_prompt_submit` 是注入面（REQ-SHADOW-043-LUA 2026-10-24 修订）**：与该事件上
 的 `prompt` 形配置 hook 一样，`lua` hook 的 stdout 会经受信清洗后以 system-reminder
@@ -308,8 +330,10 @@ python3 crates/shadow-lua/examples/dangerous-caution/tests/run_selftest.py \
 | `terminal_output` | 本次调用 `shadow.terminal.write` 的文本（帽内，per-run 排水不串线） |
 
 超时击杀时模型收到的错误是 `sandbox limit exceeded: script timed out`，回合继续、VM 可复用；
-TUI 只显示分类（如 `lua run spin_forever: limit failure`），错误原文与脚本输出不渲染上时间线；
-审计导出只载代价形状（ok/wall/cpu/mem），不载错误体。
+TUI 只显示分类（如 `plugin run spin_forever: limit failure (wall 200ms · cpu 198ms)`），
+错误原文与脚本输出不渲染上时间线；审计导出只载代价形状（ok/wall/cpu/mem），不载错误体。
+成本形状里 `wall` 标签与 `cpu` 标签都在——缺了标签，`(1ms cpu 1ms)` 这种一行两个裸 `ms`
+的句子没有主语。
 
 ## 6. 排错
 

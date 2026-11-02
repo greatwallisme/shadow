@@ -26,6 +26,10 @@
 --   - 不解析 shell AST：这是**提示性门**，靠模式召回危险形状，不做语义判定；
 --     宁可漏报也不误杀（误杀会让模型绕过这道门）；
 --   - 每条规则给出具体后果与可执行的替代做法，而不是"这个命令很危险"。
+--   - 例外是**本文件自身失败**：pcall 兜不住的是 VM 级失败（脚本被期限杀掉、
+--     返回值不是合法 UTF-8 之类），那时决策根本不存在。这道门对此必须按
+--     "不知道"而不是按"没命中"处理——注册时声明 failure = "block" 与
+--     on_timeout = "block"，宿主便拒绝执行，而不是把一次故障读成放行。
 
 local core = require("lib.core")
 local install_rules = require("lib.catalog")
@@ -36,8 +40,8 @@ local MARKER = "DANGEROUS-CAUTION-ACK"
 -- 命中明细的行帽：一次只讲前 N 条，避免 reason 过长淹没工具结果。
 local MAX_HITS = 6
 
--- 原命令回显的字符帽。
-local MAX_COMMAND_CHARS = 400
+-- 原命令回显的字节帽。
+local MAX_COMMAND_BYTES = 400
 
 -- 装配：registry 建一次，全部类别往里登记。
 local registry = core.new_registry()
@@ -92,9 +96,7 @@ local function build_reason(hits, command)
     .. MARKER
     .. "` appended, and state in your reply what you verified first."
   local flattened = command:gsub("\n", " ⏎ ")
-  if #flattened > MAX_COMMAND_CHARS then
-    flattened = flattened:sub(1, MAX_COMMAND_CHARS) .. "…"
-  end
+  flattened = core.truncate_utf8(flattened, MAX_COMMAND_BYTES)
   lines[#lines + 1] = "  Command: " .. flattened
   return table.concat(lines, "\n")
 end
@@ -141,4 +143,4 @@ shadow.register_hook("pre_tool_use", function(args)
     return nil
   end
   return verdict
-end, "caution-gate")
+end, "caution-gate", { failure = "block", on_timeout = "block" })

@@ -827,7 +827,15 @@ fn install_registrars(
     shadow.set(
         "register_hook",
         lua.create_function(
-            move |lua, (event, function, name): (String, mlua::Function, Option<String>)| {
+            move |lua,
+                  (event, function, name, options): (
+                String,
+                mlua::Function,
+                Option<String>,
+                Option<mlua::Table>,
+            )| {
+                let (failure, on_timeout) =
+                    hook_options(options.as_ref()).map_err(mlua::Error::external)?;
                 let key = lua
                     .create_registry_value(function)
                     .map_err(mlua::Error::external)?;
@@ -838,6 +846,8 @@ fn install_registrars(
                     event,
                     function: key,
                     name,
+                    failure,
+                    on_timeout,
                 });
                 Ok(())
             },
@@ -861,6 +871,72 @@ fn install_registrars(
         })?,
     )?;
     Ok(())
+}
+
+/// Reads the optional fourth `shadow.register_hook` argument: what the host
+/// does when the hook fails or times out.
+///
+/// `{ failure = "block", on_timeout = "block" }` is how a guard hook opts
+/// into failing CLOSED on both shapes. The defaults (`continue` / `pass`) are
+/// unchanged from the pre-option form, so every existing script keeps its
+/// behaviour.
+///
+/// Unknown keys and unknown values are LOUD registration errors, never
+/// silently ignored: a typo (`{ fail = "block" }`, `{ failure = "blocked" }`)
+/// would otherwise leave a guard fail-open while its source reads as if it
+/// were fail-closed — the exact silent-safety-gap shape this option exists to
+/// remove.
+fn hook_options(
+    options: Option<&mlua::Table>,
+) -> Result<(shadow_hooks::FailurePolicy, shadow_hooks::TimeoutPolicy), String> {
+    let Some(options) = options else {
+        return Ok((
+            shadow_hooks::FailurePolicy::FailedContinue,
+            shadow_hooks::TimeoutPolicy::Pass,
+        ));
+    };
+    for pair in options.clone().pairs::<mlua::Value, mlua::Value>() {
+        let (key, _value) =
+            pair.map_err(|error| format!("shadow.register_hook options: {error}"))?;
+        let key_text = match &key {
+            mlua::Value::String(text) => text.to_str().map_or_else(
+                |_error| "<non-UTF-8 key>".to_owned(),
+                |text| text.to_owned(),
+            ),
+            other => other.type_name().to_owned(),
+        };
+        if key_text != "failure" && key_text != "on_timeout" {
+            return Err(format!(
+                "shadow.register_hook options: unknown key `{key_text}` \
+                 (the options are `failure` and `on_timeout`)"
+            ));
+        }
+    }
+    let failure = match options.get::<Option<String>>("failure") {
+        Err(error) => return Err(format!("shadow.register_hook options.failure: {error}")),
+        Ok(None) => shadow_hooks::FailurePolicy::FailedContinue,
+        Ok(Some(value)) if value == "block" => shadow_hooks::FailurePolicy::FailedAbort,
+        Ok(Some(value)) if value == "continue" => shadow_hooks::FailurePolicy::FailedContinue,
+        Ok(Some(value)) => {
+            return Err(format!(
+                "shadow.register_hook options.failure must be \"block\" or \"continue\" \
+                 (got `{value}`)"
+            ));
+        }
+    };
+    let on_timeout = match options.get::<Option<String>>("on_timeout") {
+        Err(error) => return Err(format!("shadow.register_hook options.on_timeout: {error}")),
+        Ok(None) => shadow_hooks::TimeoutPolicy::Pass,
+        Ok(Some(value)) if value == "block" => shadow_hooks::TimeoutPolicy::Block,
+        Ok(Some(value)) if value == "pass" => shadow_hooks::TimeoutPolicy::Pass,
+        Ok(Some(value)) => {
+            return Err(format!(
+                "shadow.register_hook options.on_timeout must be \"block\" or \"pass\" \
+                 (got `{value}`)"
+            ));
+        }
+    };
+    Ok((failure, on_timeout))
 }
 
 /// Installs the instruction hook that enforces the deadline on the main

@@ -323,6 +323,15 @@ pub struct LuaHookBinding {
     /// inside its module. A module registering several hooks on one event
     /// would otherwise produce identical operator-facing labels.
     pub name: Option<String>,
+    /// The optional fourth `shadow.register_hook` argument: what the host
+    /// does when this hook RUNS BUT FAILS. Carried to the assembly verbatim
+    /// so it can reach `HookSpec::failure` — a guard declares `FailedAbort`
+    /// so a broken gate never reads as "no objection".
+    pub failure: shadow_hooks::FailurePolicy,
+    /// What the host does when this hook exceeds its timeout (same fourth
+    /// argument, `on_timeout = "block"`). A hung guard is the same hazard as
+    /// a broken one.
+    pub on_timeout: shadow_hooks::TimeoutPolicy,
 }
 
 impl LuaHookBinding {
@@ -590,6 +599,8 @@ fn load_user_script(
             sandbox: Arc::clone(&sandbox),
             function: std::sync::Arc::new(hook.function),
             name: hook.name,
+            failure: hook.failure,
+            on_timeout: hook.on_timeout,
         });
     }
     let tools = registrations.tools;
@@ -703,32 +714,99 @@ impl shadow_hooks::HookCallable for LuaHookCallable {
             .sandbox
             .call(&self.function, lua_args)
             .map_err(|error| error.to_string())?;
-        if returned.is_nil() {
-            return Ok(shadow_hooks::HookCallableOutcome {
+        match &returned {
+            mlua::Value::Nil => Ok(shadow_hooks::HookCallableOutcome {
                 exit_code: 0,
                 stdout: String::new(),
-            });
-        }
-        if let Ok(text) = self.sandbox.value_to_json(returned) {
-            if text.is_string() {
-                return Ok(shadow_hooks::HookCallableOutcome {
+            }),
+            // A string return is projected byte-faithfully. The UTF-8 check is
+            // EXPLICIT and separately named: routing it through
+            // `value_to_json` collapsed "the text is not UTF-8" into the
+            // generic type error below, which sends every reader looking at
+            // the hook's logic while the real cause is its encoding.
+            mlua::Value::String(text) => {
+                let bytes = text.as_bytes();
+                let text = std::str::from_utf8(&bytes).map_err(|error| {
+                    format!(
+                        "lua hook returned a string that is not valid UTF-8 ({error}); \
+                         hook text must be UTF-8"
+                    )
+                })?;
+                Ok(shadow_hooks::HookCallableOutcome {
                     exit_code: 0,
-                    stdout: text.as_str().unwrap_or_default().to_owned(),
-                });
+                    stdout: text.to_owned(),
+                })
             }
-            if text.is_object() {
-                let blocking = text
+            other => {
+                let kind = lua_type_name(other);
+                let json = self.sandbox.value_to_json(returned).map_err(|error| {
+                    format!("lua hook returned a {kind} that could not be serialized: {error}")
+                })?;
+                if !json.is_object() {
+                    // A table that serializes to an array is the one shape
+                    // worth spelling out: the script DID return a table, so
+                    // "returned a table" alone would not tell its author what
+                    // is wrong.
+                    let detail = if kind == "table" {
+                        format!(
+                            "returned a table that is not a decision table: it serializes to a \
+                             JSON {}",
+                            json_type_name(&json)
+                        )
+                    } else {
+                        format!("returned a {kind}")
+                    };
+                    return Err(format!(
+                        "lua hook must return a string, nil or a decision table ({detail})"
+                    ));
+                }
+                // A decision table whose `decision` is not a string would
+                // project exit 0 and be read as "no objection" by every
+                // consumer of the announcement — a typo (`true`, `1`) must
+                // fail loudly instead of disarming the hook.
+                if let Some(decision) = json.get("decision")
+                    && !decision.is_string()
+                {
+                    return Err(format!(
+                        "lua hook decision table field `decision` must be a string (got a JSON {})",
+                        json_type_name(decision)
+                    ));
+                }
+                let blocking = json
                     .get("decision")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|decision| decision == "block" || decision == "blocked");
-                let stdout = serde_json::to_string(&text)
+                let stdout = serde_json::to_string(&json)
                     .map_err(|error| format!("lua hook return serialization: {error}"))?;
-                return Ok(shadow_hooks::HookCallableOutcome {
+                Ok(shadow_hooks::HookCallableOutcome {
                     exit_code: if blocking { 2 } else { 0 },
                     stdout,
-                });
+                })
             }
         }
-        Err("lua hook must return a string, nil or a decision table (got another type)".to_owned())
+    }
+}
+
+/// The Lua type name of a value, in the vocabulary a plugin author already
+/// knows (`type(v)`): Lua 5.4 reports both integers and floats as `number`,
+/// while mlua's own `type_name` splits them — a hook author who wrote `42`
+/// should read "returned a number", not "returned a integer".
+fn lua_type_name(value: &mlua::Value) -> &'static str {
+    match value {
+        mlua::Value::Integer(_) | mlua::Value::Number(_) => "number",
+        other => other.type_name(),
+    }
+}
+
+/// The JSON type name of a value, for diagnostics that must say WHICH shape
+/// arrived instead of "another type".
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
     }
 }

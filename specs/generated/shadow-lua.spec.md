@@ -170,6 +170,17 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - 插件源码分层：白名单模块两层都可用，特权模块（process）只在全局层存在，项目层被拒
     - 未启用时不建 VM 不扫目录：registry 不变且无诊断（零成本臂）
 
+场景: 钩子失败策略由脚本声明 等 2 项见证
+  测试:
+    过滤: test_lua_register_hook_failure_policy_defaults_to_continue
+    过滤: test_lua_register_hook_failure_policy_block_is_recorded
+    过滤: test_lua_register_hook_rejects_unknown_option_and_bad_value
+  假设 默认与显式声明：三个钩子分别不传第四参数、传 `{ failure = "block" }`、传 `{ failure = "continue", on_timeout = "block" }`；未知键与非法值：第四参数分别写成 `{ fail = "block" }` 与 `{ failure = "blocked" }`
+  当 默认与显式声明：注册；未知键与非法值：注册
+  那么 以下各条同时成立：
+    - 默认与显式声明：默认读作 FailedContinue 且超时放行；`block` 读作 FailedAbort；`on_timeout = "block"` 读作超时阻断
+    - 未知键与非法值：注册期响亮报错并点名键或值（绝不静默忽略）——静默忽略会让一个拼错的守卫声明读成「已 fail-closed」，而实际仍是失败即放行
+
 场景: 目录装载与坏模块降级 等 3 项见证
   测试:
     过滤: test_lua_tool_registered_via_flags_and_config_and_invalid_rejected
@@ -246,6 +257,20 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - 字符串返回即一条普通成功：退出码 0、stdout 即该字符串
     - 决策表投影：决策表投影成退出码 2 且 stdout 为承载 decision/reason 的 JSON；抛错则整体失败
     - 注入面资格的两半：命令种类读作 `lua` 且字符串返回投影成 exit 0 + stdout（注入闸门的两个条件同时成立）； 决策表投影成 exit 2、在无 block 杠杆的注入面上被判 Failed 而不注入
+
+场景: 返回值诊断具名 等 4 项见证
+  测试:
+    过滤: test_lua_hook_non_utf8_return_names_the_encoding_not_a_type_error
+    过滤: test_lua_hook_wrong_return_type_names_the_lua_type
+    过滤: test_lua_hook_decision_field_must_be_a_string
+    过滤: test_lua_hook_table_that_cannot_serialize_names_the_serialization
+  假设 非 UTF-8 字符串返回：可调用体返回一个含非法字节的字符串；类型错：可调用体返回数字；decision 非字符串：可调用体返回 `{ decision = true }`；表无法序列化：可调用体返回含函数的表
+  当 非 UTF-8 字符串返回：投影；类型错：投影；decision 非字符串：投影；表无法序列化：投影
+  那么 以下各条同时成立：
+    - 非 UTF-8 字符串返回：失败文本点名字符串不是合法 UTF-8 并带上解析器的原因，绝不报成「返回类型不对」 ——误诊会把排障方向引向插件逻辑，而真因在编码
+    - 类型错：失败文本点名实际的 Lua 类型（`number`），而不是只说「另一种类型」
+    - decision 非字符串：失败文本点名 `decision` 字段必须是字符串，而不是静默投影成 exit 0 的空操作 ——一张写错的决策表会读成「放行」
+    - 表无法序列化：失败文本点名序列化失败及其原因，而不是落回「类型不对」
 
 ### Rule: stdlib-fs — 文件面与根序
 
@@ -440,6 +465,16 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - 理由可执行且可绕过：reason 说明触发了什么、代价、替代做法与有意重试的方式；完整标记放行；只给一个词不放行 且 reason 仍点名规则
     - 理由截断：reason 只展示上限条明细并说明抑制了多少条，命令回显也被截断（不淹没工具结果）
     - 无法编译的规则必须被点名：装载期编译闸门把该规则具名报出
+
+场景: 长多字节命令仍被拦且理由是合法 UTF-8 等 2 项见证
+  测试:
+    过滤: test_dangerous_caution_long_multibyte_command_blocks_with_valid_utf8_reason
+    过滤: test_dangerous_caution_declares_fail_closed
+  假设 长多字节命令：一条超过命令回显上限、且上限处正好落在汉字中间的 `git restore` 命令；守卫声明：示例插件的 pre_tool_use 钩子绑定
+  当 长多字节命令：经生产适配器判定；守卫声明：读取绑定
+  那么 以下各条同时成立：
+    - 长多字节命令：仍判 blocked（exit 2 且 stdout 是可解析的决策表），reason 是合法 UTF-8，命令回显在字节上限处按字符边界截断并带省略号 ——按字节硬切会把 reason 切成非法序列，宿主只能报成「返回值类型不对」，而命令实际被放行
+    - 守卫声明：该钩子声明 fail-closed，因此上述失败形态不会退化成放行
 
 ### Rule: example-planning — 规划示例插件
 
