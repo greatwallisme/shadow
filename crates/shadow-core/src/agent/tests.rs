@@ -10697,6 +10697,41 @@ impl crate::compaction::SummaryGenerator for ToggledGenerator {
     }
 }
 
+/// A summary generator that never answers on its own: its future parks until
+/// the whole round is dropped. The cancel-race tests need a request that
+/// stays in flight long enough for the loop's cancel flag to be observed —
+/// an instant generator finishes before the cancel arm can win.
+#[derive(Debug)]
+struct HangingGenerator;
+
+impl crate::compaction::SummaryGenerator for HangingGenerator {
+    fn generate_with_instructions(
+        &self,
+        _messages: &[ChatMessage],
+        _cap_tokens: u64,
+        _instructions: Option<&str>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<String, crate::compaction::CompactionError>>
+                + Send,
+        >,
+    > {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok("the round was never cancelled".to_owned())
+        })
+    }
+}
+
+/// Flips the cancel flag after `delay`, standing in for the operator's Esc (a
+/// test cannot borrow the loop while the round holds `&mut self`).
+fn cancel_after(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, delay: std::time::Duration) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 /// Builds a loop wired with a [`ToggledGenerator`] compactor over a SMALL
 /// context window, returning both so a test can toggle failures and read
 /// the dispatch count (contract 027 revision 2026-09-02).
@@ -18366,6 +18401,120 @@ async fn test_partial_runs_post_compact_restore() {
         loop_.compaction.rebuild_head_len(),
         Some(loop_.prefix.conversation().len()),
         "head_len counts the restore segment"
+    );
+}
+
+/// Builds the loop/compactor pair the cancel-race tests share: two injected
+/// user turns, a [`HangingGenerator`] that never answers, and the seq map the
+/// picker would have handed the round. The temp-cwd guard rides the tuple so
+/// the fixture directory outlives the test that reads it.
+fn hanging_partial_round_loop() -> (
+    AgentLoop,
+    Arc<crate::compaction::Compactor>,
+    Vec<ChatMessage>,
+    Vec<u64>,
+    super::testutil::TempDirGuard,
+) {
+    let (cwd, guard) = temp_cwd();
+    let compactor = Arc::new(crate::compaction::Compactor::new(
+        crate::context::ContextBudget::new(
+            200_000,
+            crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        ),
+        Arc::new(HangingGenerator) as Arc<dyn crate::compaction::SummaryGenerator>,
+    ));
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("answer")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context).with_compactor(
+        Arc::clone(&compactor),
+        crate::compaction::FileState::default(),
+        None,
+    );
+    loop_.inject("first user turn").expect("injects");
+    loop_.inject("second user turn").expect("injects");
+    let messages = loop_.prefix.conversation().to_vec();
+    let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
+    (loop_, compactor, messages, seqs, guard)
+}
+
+#[tokio::test]
+async fn test_partial_round_aborts_on_the_loop_cancel() {
+    // 2026-11-02 operator finding: the `/compact select` direction round runs
+    // under the same spinner driver as `/compact`, so Esc flips the loop's
+    // cancel pair — but `compact_partial_session` awaited the summary with NO
+    // cancel race, so the flag was set and never observed: the round finished,
+    // forked and committed while the UI had already said "canceling partial
+    // compaction…". The race makes the flag real, and the round must unwind
+    // through the same `LoopError::Cancelled` face as the full round.
+    let (mut loop_, compactor, messages, seqs, _guard) = hanging_partial_round_loop();
+    let before = loop_.prefix.conversation().to_vec();
+    let revision_before = loop_.prefix.messages().revision();
+    cancel_after(loop_.cancel_signal(), std::time::Duration::from_millis(30));
+    let error = loop_
+        .compact_partial_session(
+            &compactor,
+            &crate::compaction::FileState::default(),
+            messages,
+            &seqs,
+            crate::compaction::PartialDirection::From,
+            1,
+        )
+        .await
+        .expect_err("the hanging round was cancelled");
+    assert!(
+        matches!(error, super::LoopError::Cancelled),
+        "the round reports the interrupt, not a summary failure: {error}"
+    );
+    // Atomicity (contract 199) covers the cancelled arm too: nothing moved.
+    assert_eq!(
+        loop_.prefix.conversation(),
+        before,
+        "the store is untouched"
+    );
+    assert_eq!(
+        loop_.prefix.messages().revision(),
+        revision_before,
+        "no rebuild was applied"
+    );
+}
+
+#[tokio::test]
+async fn test_cancelled_manual_round_clears_its_announcement() {
+    // Contract 229: the manual round announces `compact-<n>` before the
+    // summary request, and the round consumes it when it applies. A cancelled
+    // round consumes nothing — so it must CLEAR the announcement, or the next
+    // hook-less AUTO round adopts an id allocated for a round that wrote
+    // nothing (the auto driver's `race_plan_with_cancel` clears it on the same
+    // arm; this face must not drift).
+    let (mut loop_, compactor, _, _, _guard) = hanging_partial_round_loop();
+    let mut pre_events = Vec::new();
+    loop_.announce_manual_compaction(&mut pre_events).await;
+    assert!(
+        loop_.compaction.take_pending_compaction_turn().is_some(),
+        "premise: the announcement is armed"
+    );
+    loop_
+        .compaction
+        .announce_compaction_turn("compact-9".to_owned());
+    cancel_after(loop_.cancel_signal(), std::time::Duration::from_millis(30));
+    let error = loop_
+        .compact_session(
+            &compactor,
+            &crate::compaction::FileState::default(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the hanging round was cancelled");
+    assert!(matches!(error, super::LoopError::Cancelled), "{error}");
+    assert_eq!(
+        loop_.compaction.take_pending_compaction_turn(),
+        None,
+        "the cancelled round leaves no id for a later round to adopt"
     );
 }
 

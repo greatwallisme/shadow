@@ -456,6 +456,14 @@ impl AgentLoop {
         let outcome = tokio::select! {
             biased;
             () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                // Contract 229: the cancelled round consumes its own
+                // announcement too. The `pre_compact` face already fired
+                // under `compact-<n>`, and leaving the id in the pending
+                // slot would let the next hook-less AUTO round adopt it —
+                // labelling its Compaction event with an id allocated for a
+                // round that wrote nothing. The auto driver's
+                // `race_plan_with_cancel` clears it on the same arm.
+                self.compaction.clear_pending_compaction_turn();
                 return Err(LoopError::Cancelled);
             }
             outcome = compactor.compact(
@@ -619,19 +627,20 @@ impl AgentLoop {
     /// identity IS a rollout seq, and core never guesses the mapping.
     ///
     /// Application is ATOMIC (contract 199): the engine runs to completion
-    /// before any state mutates; a failed round leaves the store, the
-    /// counters and the rollout untouched. A completed round applies the
-    /// manual-grade bookkeeping (179 file restore included, head_len
-    /// counted after it) and returns the wire event — the caller persists
-    /// it into the forked child session. No session-summary path exists
-    /// here: the on-disk session summary is a WHOLE-conversation artifact,
-    /// never valid for a direction-bounded half-range round.
+    /// before any state mutates; a failed or cancelled round leaves the
+    /// store, the counters and the rollout untouched. A completed round
+    /// applies the manual-grade bookkeeping (179 file restore included,
+    /// head_len counted after it) and returns the wire event — the caller
+    /// persists it into the forked child session. No session-summary path
+    /// exists here: the on-disk session summary is a WHOLE-conversation
+    /// artifact, never valid for a direction-bounded half-range round.
     ///
     /// # Errors
     ///
     /// Returns [`LoopError::CompactionFailed`] when the seq map does not
     /// match the view, the pivot is unknown or at an endpoint, or the
-    /// summary generation fails.
+    /// summary generation fails, and [`LoopError::Cancelled`] when the
+    /// loop's cancel flag flips while the summary request is in flight.
     pub async fn compact_partial_session(
         &mut self,
         compactor: &crate::compaction::Compactor,
@@ -653,10 +662,25 @@ impl AgentLoop {
                 "pivot seq {pivot_seq} is not a live message"
             )));
         };
-        let outcome = compactor
-            .compact_partial(&messages, direction, pivot_index)
-            .await
-            .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
+        // The whole round races the cancel flag, exactly like
+        // [`Self::compact_session`]: a hung summary endpoint must not hold
+        // the round hostage, and a cancel must surface as `Cancelled`
+        // rather than as the `CompactionFailed` summary-fallback face. The
+        // 2026-11-02 operator finding that added the spinner's key arm made
+        // this arm load-bearing: the direction round's Esc reaches the
+        // loop's cancel pair through `CancelHandle`, and without this race
+        // the flag was set but never observed — the round finished, forked
+        // and committed while the UI had already reported the cancel.
+        let cancel_flag = self.cancel.flag();
+        let outcome = tokio::select! {
+            biased;
+            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                return Err(LoopError::Cancelled);
+            }
+            outcome = compactor.compact_partial(&messages, direction, pivot_index) => {
+                outcome.map_err(|e| LoopError::CompactionFailed(e.to_string()))?
+            }
+        };
         // Manual-grade application (compact_session same-weight): the rebuild
         // goes through the shared finalizer, so the partial face cannot drift
         // from the other store-replacing paths (contract 200: every staged

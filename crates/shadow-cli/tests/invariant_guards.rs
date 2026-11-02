@@ -2849,6 +2849,13 @@ fn test_compact_spinner_loop_reads_keys_and_cancels() {
         driver.contains("cancel_handle.cancel()"),
         "the key arm reaches the loop's cancel pair"
     );
+    // A held Esc arrives while the round is still unwinding: the cancel and
+    // its notice are one-shot, or the timeline collects one identical notice
+    // per repeat.
+    assert!(
+        driver.contains("if !operator_cancel {"),
+        "the cancel notice is one-shot across a held Esc"
+    );
     assert!(
         driver.contains("compact_spin_key("),
         "the key decision comes from the one shared router"
@@ -2895,4 +2902,46 @@ fn test_compact_spinner_loop_reads_keys_and_cancels() {
         decision.contains("UiAction::Interrupt => return CompactSpinKey::Cancel"),
         "the interrupt action IS the cancel: no second Esc vocabulary"
     );
+    // The panel's close key must reach the panel FIRST: the router maps a
+    // RUNNING Esc to Interrupt, so a driver without this arm would cancel the
+    // whole compaction round when the operator only meant to close the task
+    // panel it opened with Ctrl-T (the 174 revision rule the mid-turn loop
+    // already enforces).
+    assert!(
+        driver.contains("dispatch_task_panel_key(model, &event, false)"),
+        "the driver gives the open task panel its Esc before the router sees it"
+    );
+    // The paint tick is armed ONCE and reset only when it fires. A fresh
+    // `sleep` inside the select restarts on every key event, so key
+    // auto-repeat starves the paint arm and freezes the elapsed seconds.
+    assert!(
+        driver.contains("tick.as_mut().reset("),
+        "the tick deadline is re-armed on its own arm, not rebuilt per iteration"
+    );
+    assert!(
+        !driver.contains("() = tokio::time::sleep"),
+        "no per-iteration sleep in the driver: a held key would restart it forever"
+    );
+    // The benign "canceled" notice is gated on the round's OWN cancel word, so
+    // an Esc that lands after a round already failed for its own reason (a
+    // disk-full append, a fork error) still reports that failure.
+    let cancelled_word = fn_body(&routes, "pub(super) const ROUND_CANCELLED", 0);
+    assert!(
+        cancelled_word.contains("session cancelled"),
+        "the discriminator IS the loop's Cancelled wording"
+    );
+    for (file, source, signature) in [
+        ("active routes.rs", &routes, "async fn on_compact("),
+        ("input/panels.rs", &panels, "async fn compact_direction("),
+    ] {
+        let body = fn_body(source, signature, 4);
+        assert!(
+            body.contains("ROUND_CANCELLED"),
+            "{file}: the cancel notice is gated on the round's own cancel word"
+        );
+        assert!(
+            !body.contains("if spin.operator_cancel =>"),
+            "{file}: the flag alone must not swallow an unrelated round failure"
+        );
+    }
 }

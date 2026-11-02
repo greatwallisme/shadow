@@ -2639,6 +2639,18 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 压缩失败原子回退：rollout 无新增事件、消息存储不变、错误上抛呈现
     - 方向 prompt 资产单源装配：经 include_str! 单源装配、方向模板结构完整且零内联模型可见字面量
 
+场景: 压缩回合被取消时原子退出 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_partial_round_aborts_on_the_loop_cancel
+    过滤: test_cancelled_manual_round_clears_its_announcement
+  层级: 单元
+  假设 部分压缩回合观察取消旗：`from` 方向的 partial 回合已发起摘要请求且生成器不返回；手动回合取消后不留待用 id：manual 回合已 announce `compact-<n>` 之后被取消
+  当 部分压缩回合观察取消旗：摘要请求在飞时翻转循环的取消旗；手动回合取消后不留待用 id：`compact_session` 的摘要请求在飞时翻转取消旗
+  那么 以下各条同时成立：
+    - 部分压缩回合观察取消旗：返回 `LoopError::Cancelled`（不是 `CompactionFailed`——取消是中断，失败是摘要回退面），消息存储与 revision 零变化（199 的原子性覆盖取消臂）
+    - 手动回合取消后不留待用 id：pending 槽为空，后续 hook-less 的自动回合不会采用一个什么都没写的回合的 id（与自动驱动的 `race_plan_with_cancel` 同一撤轮纪律）
+
 ### Rule: context-collapse-eligibility — 上下文塌缩资格与坐标（contract 200 收编）
 
 场景: span 资格要求回合组完整且老化 等 6 项见证

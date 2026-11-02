@@ -268,7 +268,7 @@ pub(crate) async fn run_compact_command(
         // re-inheriting it would resurrect the very events the round
         // summarized (and made resume replay them verbatim).
         // The fork header's model comes from the loop's own provider — the
-        // same single source `build_agent` used, never a hardcoded name.
+        // same single source `build_agent` used, never a literal name.
         match store.fork(sid, agent.model(), Some(0)) {
             Ok(child) => {
                 child_session = Some(child.clone());
@@ -282,7 +282,7 @@ pub(crate) async fn run_compact_command(
     // round's events reuse, the same face the rpc/SDK manual round runs.
     let mut pre_events = Vec::new();
     agent.announce_manual_compaction(&mut pre_events).await;
-    let round_events = agent
+    let round_events = match agent
         .compact_session(
             compactor,
             &file_state,
@@ -290,7 +290,33 @@ pub(crate) async fn run_compact_command(
             instructions,
         )
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(events) => events,
+        Err(error) => {
+            // Contract 229 error face (`manual_compaction_round`'s arm,
+            // mirrored): the `pre_compact` face ALREADY fired, so its
+            // notices and failure records must not vanish with the round.
+            // They go through the same emit anchor the successful batch
+            // uses, and they are persisted into the PARENT — under contract
+            // 073 the parent identity stands on a failed round, so its own
+            // stream is where the audit trail belongs (the child fork is
+            // left for the retention sweep). The 2026-11-02 cancel path made
+            // this routine rather than exceptional: Esc now unwinds a
+            // manual round on demand.
+            let mut wired = Vec::new();
+            let batch = std::mem::take(&mut pre_events);
+            agent.emit_events_through_anchor(&mut wired, batch).await;
+            if let (Some(store), Some(sid)) = (store, session_id)
+                && !wired.is_empty()
+                && let Err(persist) = store.append_batch(sid, &wired)
+            {
+                return Err(format!(
+                    "{error} (the pre_compact records could not be persisted: {persist})"
+                ));
+            }
+            return Err(error.to_string());
+        }
+    };
     // Contract 229 review fix: the pre-face records lead the batch — the
     // round's events renumber behind them (compact_session allocated its
     // seqs from an empty stream; the pre records occupy that range). This

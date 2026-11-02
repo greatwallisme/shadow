@@ -2188,17 +2188,21 @@ mod live_stream_gateway {
     }
 }
 
-/// A gateway whose FIRST request answers immediately and whose later requests
-/// park before the usage frame until `/release`.
+/// A gateway that classifies each request by CONTENT and parks only the
+/// compaction SUMMARY request until `/release`.
 ///
 /// The shape a `/compact` cancellation test needs: the ordinary turn has to
-/// complete (so there is a conversation to summarize), and the COMPACTION
-/// round's summary request has to hang long enough for the operator's Esc to
-/// arrive. The plain gateway's latch is one-shot — after its release every
-/// later request streams immediately — so it cannot produce both halves.
+/// complete (so there is a conversation to summarize), the auto-title side
+/// query has to be answered instead of parked, and the compaction round's
+/// summary request has to hang long enough for the operator's Esc to arrive.
+/// Arrival order cannot express that: the first turn's completion spawns the
+/// auto-title request (contract 192), which can be request #2 — an
+/// index-keyed gateway would park the title query and leave the compaction
+/// round free to finish normally, making the "Esc cancelled it" assertion
+/// vacuous. The sibling delegation gateway's [`classify`] is the same rule.
 mod compact_park_gateway {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use axum::Router;
     use axum::extract::State;
@@ -2207,13 +2211,24 @@ mod compact_park_gateway {
     use axum::routing::post;
     use futures::stream::Stream;
 
-    use super::live_stream_gateway::Gateway;
-
     // The frame vocabulary this file's gateways share (the deepseek adapter
     // requires a usage frame or it fails the turn).
-    const TEXT_DONE: &str = r#"{"choices":[{"delta":{"content":"done-text"}}]}"#;
+    const TURN_TEXT: &str = r#"{"choices":[{"delta":{"content":"done-text"}}]}"#;
     const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
     const FINISH_FRAME: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    /// The summary reply. The text only has to be non-empty — the test asserts
+    /// on the CANCELLATION, and a cancelled round never persists the summary.
+    const SUMMARY_TEXT: &str = r#"{"choices":[{"delta":{"content":"SUMMARY-TEXT"}}]}"#;
+
+    /// The head of `compact-summary.md`, the system prompt every compaction
+    /// summary request carries (contract 027). It is the CONTENT discriminator
+    /// between the summary round and an ordinary conversation turn.
+    const COMPACTION_SUMMARY_MARKER: &str = "CRITICAL: Respond with TEXT ONLY.";
+
+    /// Whether one request body is the compaction summary round's.
+    fn is_compaction_summary(body: &str) -> bool {
+        body.contains(COMPACTION_SUMMARY_MARKER)
+    }
 
     /// Binds the app on an ephemeral localhost port and serves it in the
     /// background (the sibling module's helper is private to it).
@@ -2228,16 +2243,31 @@ mod compact_park_gateway {
         port
     }
 
+    pub struct ParkGateway {
+        pub port: u16,
+        /// How many COMPACTION SUMMARY requests the gateway has seen. The test
+        /// gates on this, never on the total: the ordinary turn and the
+        /// auto-title side query both contribute to the total.
+        pub summary_hits: Arc<AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ParkGateway {
+        pub fn summary_requests(&self) -> usize {
+            self.summary_hits.load(Ordering::SeqCst)
+        }
+
+        pub fn request_bodies(&self) -> Vec<String> {
+            self.bodies.lock().expect("bodies").clone()
+        }
+    }
+
     #[derive(Clone)]
     struct ParkState {
         release: Arc<AtomicBool>,
-        hits: Arc<std::sync::atomic::AtomicUsize>,
+        summary_hits: Arc<AtomicUsize>,
         bodies: Arc<std::sync::Mutex<Vec<String>>>,
     }
-
-    /// The summary reply. The text only has to be non-empty — the test asserts
-    /// on the CANCELLATION, and a canceled round never persists the summary.
-    const SUMMARY_TEXT: &str = r#"{"choices":[{"delta":{"content":"SUMMARY-TEXT"}}]}"#;
 
     async fn release_parked(State(state): State<ParkState>) -> StatusCode {
         state.release.store(true, Ordering::SeqCst);
@@ -2250,21 +2280,15 @@ mod compact_park_gateway {
         body: axum::body::Bytes,
     ) -> Sse<std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>>
     {
-        let n = state.hits.fetch_add(1, Ordering::SeqCst);
-        state
-            .bodies
-            .lock()
-            .expect("bodies")
-            .push(String::from_utf8_lossy(&body).into_owned());
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let summary = is_compaction_summary(&body);
+        if summary {
+            state.summary_hits.fetch_add(1, Ordering::SeqCst);
+        }
+        state.bodies.lock().expect("bodies").push(body);
         let stream: std::pin::Pin<
             Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
-        > = if n == 0 {
-            Box::pin(futures::stream::iter(vec![
-                Ok(Event::default().data(TEXT_DONE)),
-                Ok(Event::default().data(USAGE_FRAME)),
-                Ok(Event::default().data(FINISH_FRAME)),
-            ]))
-        } else {
+        > = if summary {
             let release = Arc::clone(&state.release);
             Box::pin(futures::stream::unfold(
                 (release, 0usize),
@@ -2282,13 +2306,19 @@ mod compact_park_gateway {
                     }
                 },
             ))
+        } else {
+            Box::pin(futures::stream::iter(vec![
+                Ok(Event::default().data(TURN_TEXT)),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ]))
         };
         Sse::new(stream)
     }
 
-    pub async fn start_compact_park() -> Gateway {
+    pub async fn start_compact_park() -> ParkGateway {
         let release = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let summary_hits = Arc::new(AtomicUsize::new(0));
         let bodies: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
@@ -2296,11 +2326,15 @@ mod compact_park_gateway {
             .route("/release", post(release_parked))
             .with_state(ParkState {
                 release: Arc::clone(&release),
-                hits: Arc::clone(&hits),
+                summary_hits: Arc::clone(&summary_hits),
                 bodies: Arc::clone(&bodies),
             });
         let port = serve(app).await;
-        Gateway { port, hits, bodies }
+        ParkGateway {
+            port,
+            summary_hits,
+            bodies,
+        }
     }
 }
 
@@ -3709,13 +3743,17 @@ async fn test_compact_round_esc_cancels_the_round() {
     let idle_baseline = reader.snapshot().matches("idle").count();
 
     // `/compact` starts the round; its summary request parks on the gateway.
+    // The gate reads the gateway's CONTENT classification, not a request
+    // count: the first turn's completion spawns the auto-title side query
+    // (contract 192), so "the Nth request arrived" says nothing about
+    // whether the compaction round has begun.
     type_line(child, "/compact\r");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while gateway.hits.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+    while gateway.summary_requests() == 0 {
         assert!(
             std::time::Instant::now() < deadline,
-            "the compaction round never reached the provider ({} requests)",
-            gateway.hits.load(std::sync::atomic::Ordering::SeqCst)
+            "the compaction round never reached the provider ({} requests, none a summary)",
+            gateway.request_bodies().len()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -3746,14 +3784,12 @@ async fn test_compact_round_esc_cancels_the_round() {
         .post(format!("http://127.0.0.1:{}/release", gateway.port))
         .send()
         .await;
-    // This gateway answers every request after the first with SUMMARY-TEXT,
-    // so that is what the second turn's reply carries.
-    let baseline = after.matches("SUMMARY-TEXT").count();
+    let baseline = after.matches("done-text").count();
     type_line(child, "second turn\r");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let now = reader.snapshot();
-        if now.matches("SUMMARY-TEXT").count() > baseline {
+        if now.matches("done-text").count() > baseline {
             break;
         }
         assert!(

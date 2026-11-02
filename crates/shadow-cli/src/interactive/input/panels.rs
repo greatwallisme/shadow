@@ -133,6 +133,10 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                     prompt,
                     shutdown_rx,
                     cancel_handle: &cancel_handle,
+                    // A modal key handler's return never reaches the 223
+                    // drain chain, so a line queued here would strand: the
+                    // loop keeps such a line in the editor instead.
+                    queue_drains: false,
                 },
             ))
             .await;
@@ -177,8 +181,22 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                         outcome.notice,
                     );
                     model.flush_text();
+                    if spin.operator_cancel {
+                        // Esc landed after the round's last checkpoint: the
+                        // round committed, so the last word must not be the
+                        // "canceling…" notice.
+                        model.info_notice(
+                            "the partial compaction round had already finished: its result stands"
+                                .to_owned(),
+                        );
+                    }
                 }
-                Err(_) if spin.operator_cancel => {
+                // The same discriminator as the full round: only the loop's
+                // own cancel word becomes the info notice, so a round that
+                // fails for its own reason after an Esc still reports it.
+                Err(error)
+                    if spin.operator_cancel && error == super::super::routes::ROUND_CANCELLED =>
+                {
                     model.info_notice("partial compaction canceled".to_owned());
                 }
                 Err(e) => {
