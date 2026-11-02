@@ -1263,8 +1263,27 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   当 超阈值上下文自动压缩：run_turn 起始驱动；单轮一次压缩上限：同轮自动压缩；压缩失败尽力而为不中止轮：Compactor mutex 忙（Busy）或摘要生成失败
   那么 以下各条同时成立：
     - 超阈值上下文自动压缩：先跑一次 compact()，messages 被压缩摘要替换；产生 Compaction 事件与 post-compact 标记（下一轮排除出稳态窗）
-    - 单轮一次压缩上限：仅压缩一次（不重复压同轮，避免无界循环）
+    - 单轮一次压缩上限：**回合头**至多一次（不重复压同轮，避免无界循环）；回合内另有一次判定点，
+      其轮数由 `MAX_MID_TURN_ROUNDS` 单独封顶（见「回合中途越阈也压缩」场景），两者不叠加成无界循环
     - 压缩失败尽力而为不中止轮：跳过自动压缩，正式 provider 请求继续（不中止整轮）
+
+场景: 回合中途越阈也压缩
+  标签: critical
+  测试:
+    过滤: test_mid_turn_compaction_fires_before_the_next_request
+    过滤: test_mid_turn_compaction_is_bounded_per_turn
+    过滤: test_mid_turn_compaction_does_not_retry_after_failure
+    层级: 集成
+  假设 一个回合起步时未达门槛、却在回合内的工具轮里越过的会话（单次响应可花掉模型的整个输出上限，
+    且工具轮无轮数上限，故单回合增长不可预估）；另有同一回合内反复越阈与压缩失败的会话
+  当 每构建一次 provider 请求之前判定一次；连续驱动多个工具轮；摘要生成失败后仍有后续工具轮
+  那么 以下各条同时成立：
+    - 在请求发出之前完成一轮阈值压缩并产生 Compaction 事件，不等到下一回合头；判定与回合头共用同一
+      门槛（`effective_window - 13_000`）与同一压缩实现（`run_threshold_round`），两处判定不得各自实现
+    - 同一回合至多 `MAX_MID_TURN_ROUNDS` 轮，超出后不再发起摘要请求（重建基座已封顶，重复轮只可能
+      来自尺寸算术缺陷）
+    - 一轮压缩失败后本回合不再重试：失败的回合不改写 store，下一次判定仍会越阈，若重试则一个坏回合
+      会烧光整个会话的三次失败预算并打开熔断（其后所有自动压缩停止）；失败只计入一次
 
 ### Rule: micro-compaction-trigger — 时间基微压缩在生产触发
 

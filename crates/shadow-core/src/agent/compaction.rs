@@ -341,6 +341,24 @@ pub(super) enum FileStateMerge<'a> {
     OutcomeWhenRecorded,
 }
 
+/// What one assessment point's threshold round actually did. The two
+/// assessment points (turn head, before every provider request) differ in ONE
+/// way that the store cannot reveal: a FAILURE leaves the store untouched, so
+/// the very next request is over the threshold again. The head has no further
+/// chance in the turn and simply proceeds; the mid-turn gate must NOT
+/// re-dispatch the same doomed summary request, or a single bad turn burns the
+/// session's three-failure budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundVerdict {
+    /// No round ran: below the threshold, breaker open, no compactor, or a
+    /// concurrent holder (Busy — not a failure).
+    Skipped,
+    /// The round replaced the store.
+    Ran,
+    /// The round ran and failed; the store is unchanged.
+    Failed,
+}
+
 impl AgentLoop {
     /// The installed auto-compaction driver's window (`None` without a
     /// compactor): embedders and tests verify it shares the resolved
@@ -852,6 +870,8 @@ impl AgentLoop {
         // and drains stale spans, so re-running it in the executor would
         // compact the same spans twice.
         let Some(plan) = self.decide_compaction_trigger().await else {
+            // No turn-start trigger: the mid-turn gate still covers this turn
+            // (a round can fire between provider phases).
             return;
         };
         // Time-based micro-compaction short-circuits the threshold round when
@@ -883,22 +903,51 @@ impl AgentLoop {
             self.apply_compaction_counters(&plan);
             return;
         }
-        // Auto-compaction threshold: at most ONE round per turn. A Busy mutex
-        // or a summary failure is best-effort skipped (never aborts the turn).
-        //
-        // Consecutive-failure circuit breaker (contract 027 revision
-        // 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
-        // AUTO rounds the trigger stops dispatching provider calls for the
-        // rest of the session (CC MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3 —
-        // without it a sustained provider outage turns every turn into one
-        // wasted summary request). A manual `/compact` never consults the
-        // breaker; any successful auto round resets the count.
+        // Auto-compaction threshold (the shared round face below). At the turn
+        // head the round is the FIRST chance this turn has to act; mid-turn the
+        // same face runs again before every provider request
+        // (`compact_before_round`), because a turn's own output is unbounded
+        // (a single response may spend the model's whole output ceiling — 384k
+        // on the deepseek family) and waiting for the next turn head can let a
+        // turn walk past the hard window and kill the session.
+        // A failure at the head leaves the store over the threshold, so the
+        // gate below would re-dispatch the same doomed request before the very
+        // next provider phase — one bad turn would then spend the session's
+        // whole three-failure budget and open the breaker. Record it here: the
+        // turn has already had its assessment.
+        if self.run_threshold_round(events).await == RoundVerdict::Failed {
+            self.compaction.note_mid_turn_failure();
+        }
+    }
+
+    /// The threshold round itself — breaker gate, pre_compact face, the raced
+    /// summary request, the store finalization and the counters.
+    ///
+    /// Shared by the turn-head trigger ([`Self::compact_for_turn`]) and the
+    /// mid-turn gate ([`Self::compact_before_round`]) so the two cannot drift:
+    /// a round is a round regardless of which assessment point fired it.
+    ///
+    /// Consecutive-failure circuit breaker (contract 027 revision
+    /// 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
+    /// AUTO rounds the trigger stops dispatching provider calls for the rest
+    /// of the session (CC MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3 — without it
+    /// a sustained provider outage turns every turn into one wasted summary
+    /// request). A manual `/compact` never consults the breaker; any
+    /// successful auto round resets the count.
+    async fn run_threshold_round(&mut self, events: &mut Vec<Event>) -> RoundVerdict {
         if self.compaction.auto_compact_failures()
             >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
         {
             self.notice_breaker_open(events).await;
-            return;
+            return RoundVerdict::Skipped;
         }
+        let Some(compactor) = self.compaction.compactor_cloned() else {
+            return RoundVerdict::Skipped;
+        };
+        if !compactor.should_compact(self.projected_used_tokens()) {
+            return RoundVerdict::Skipped;
+        }
+        let plan = CompactionPlan::threshold(self.compaction.session_summary_path_cloned());
         // Contract 229: the round WILL run (threshold passed, breaker
         // closed) — announce it before the summary request. Micro
         // housekeeping (drop-stale-tails) deliberately has no pre face:
@@ -926,7 +975,7 @@ impl AgentLoop {
         let round = self.race_plan_with_cancel(&plan).await;
         self.compaction.set_active(false);
         let Some(round) = round else {
-            return;
+            return RoundVerdict::Skipped;
         };
         match round {
             Ok(outcome) => {
@@ -955,6 +1004,7 @@ impl AgentLoop {
                 // (contract 027 revision 2026-09-02) so the next failure streak
                 // restarts from zero and a future re-trip re-notices.
                 self.apply_compaction_counters(&plan);
+                RoundVerdict::Ran
             }
             // A failed AUTO round must stay observable (contract 173 review
             // fix + b5a00b6 review C4): the store is left untouched and the
@@ -975,12 +1025,54 @@ impl AgentLoop {
                     "auto-compaction aborted: rebuilt base exceeds the cap"
                 );
                 self.emit_compaction_failed(events, &err).await;
+                RoundVerdict::Failed
             }
-            Err(crate::compaction::CompactionError::Busy) => {}
+            Err(crate::compaction::CompactionError::Busy) => RoundVerdict::Skipped,
             Err(err @ crate::compaction::CompactionError::SummaryFailed(_)) => {
                 self.compaction.note_auto_compact_failure();
                 self.emit_compaction_failed(events, &err).await;
+                RoundVerdict::Failed
             }
+        }
+    }
+
+    /// The MID-TURN gate: the same threshold round, but assessed before every
+    /// provider request instead of only at the turn head.
+    ///
+    /// A turn's own growth is unbounded — the model may spend its whole output
+    /// ceiling (384k tokens on the deepseek family) in one response, and the
+    /// tool loop may run hundreds of rounds — so a turn head that judged
+    /// "there is room" can be followed by a turn that walks past the hard
+    /// window and dies. Measured on session `01a19636`: turn-6 entered at
+    /// 950,113 tokens (96.6% of the effective window), crossed the old
+    /// threshold 58 seconds in, and ended at 995,510 with work still running.
+    ///
+    /// Assessment is CHEAP and mutation-free when the verdict is "no":
+    /// `projected_used_tokens` reads the anchor plus one estimate, and the
+    /// store is only copied once a round actually fires.
+    ///
+    /// A round replaces the prefix, so the next request is a full cache miss —
+    /// the price of compaction itself, paid once per round rather than per
+    /// request. The per-turn cap ([`crate::compaction::MAX_MID_TURN_ROUNDS`])
+    /// bounds the pathological case where a rebuilt base is still over the
+    /// line, so a bug in the size arithmetic cannot turn into a summary-request
+    /// loop.
+    pub(super) async fn compact_before_round(&mut self, events: &mut Vec<Event>) {
+        if self.compaction.mid_turn_failed() {
+            return;
+        }
+        if self.compaction.mid_turn_rounds() >= crate::compaction::MAX_MID_TURN_ROUNDS {
+            return;
+        }
+        let Some(compactor) = self.compaction.compactor_cloned() else {
+            return;
+        };
+        if !compactor.should_compact(self.projected_used_tokens()) {
+            return;
+        }
+        self.compaction.note_mid_turn_round();
+        if self.run_threshold_round(events).await == RoundVerdict::Failed {
+            self.compaction.note_mid_turn_failure();
         }
     }
 

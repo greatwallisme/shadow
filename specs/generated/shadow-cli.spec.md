@@ -471,6 +471,16 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   那么 完整消息历史被还原、不重复注入用户提示、wire 前缀逐字节保持（否则缓存全灭）、归因与
     命中率一并恢复；seed 来自已加载事件；检查点覆盖与版本门重建；压缩计数器落地有守卫
 
+场景: 恢复上游计量锚点（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_restores_usage_anchor
+    层级: 集成
+  假设 一个含 `turn_usage` 行的会话被恢复，其上游报告合计高于本地估算
+  当 `seed_from_store` 重建上下文
+  那么 计量锚点按最后一条 `turn_usage` 重建（hit/miss/completion + 被覆盖的消息长度），
+    ctx 快照不再回落到会低报的本地估算
+
 场景: 重建良好形态（critical）
   标签: critical
   测试:

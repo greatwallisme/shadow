@@ -353,9 +353,15 @@ pub(crate) fn refresh_stats(
     // it from diagnostics polling or text estimates). The stats snapshot
     // therefore carries no tokens mirror, and no reset can leave a stale
     // flow riding every refresh.
+    // The compaction trigger point rides the same injection: the footer
+    // marks the ctx segment once usage reaches it, so `ctx 100.0%` can never
+    // again read as "at the wall but nothing happens" (the denominator is the
+    // effective window, and the trigger sits 13,000 tokens BELOW it).
+    let ctx_threshold = agent.context_manager().budget().autocompact_threshold;
     model.stats = shadow_tui::render::UiStats {
         ctx_used: used,
         ctx_window: window,
+        ctx_threshold,
         // Tenths of a percent (0..=1000): the display layer renders the
         // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,

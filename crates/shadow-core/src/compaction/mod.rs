@@ -83,6 +83,14 @@ pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(
 /// over-threshold turn into one wasted summary request. Manual `/compact`
 /// never consults this counter; any successful auto round resets it.
 pub const MAX_AUTO_COMPACTION_FAILURES: u32 = 3;
+/// Rounds the MID-TURN gate may run inside one turn. Not a failure budget —
+/// a re-entry bound: after a round the rebuilt base is capped at
+/// [`COMPACT_BASE_MAX_TOKENS`], so a second round in the same turn is only
+/// reachable if the turn grows another reserve's worth of context after it.
+/// The cap exists so a defect in the size arithmetic cannot become a
+/// summary-request loop, and it is deliberately the same number as the
+/// failure breaker: three rounds is already an extraordinary turn.
+pub const MAX_MID_TURN_ROUNDS: u32 = 3;
 
 // The summary lead sentence now lives in the prompt texts single source
 // (contract 173); re-exported below so existing consumers keep the symbol.

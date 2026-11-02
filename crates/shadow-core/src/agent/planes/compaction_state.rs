@@ -77,6 +77,15 @@ pub(crate) struct CompactionState {
     collapse_drained_this_turn: OnceGate,
     /// Consecutive failed AUTO-compaction rounds (contract 027 revision).
     auto_compact_failures: u32,
+    /// Rounds the mid-turn gate has run in THIS turn (bounded by
+    /// [`crate::compaction::MAX_MID_TURN_ROUNDS`]).
+    mid_turn_rounds: u32,
+    /// An automatic round already FAILED in THIS turn. A failure leaves the
+    /// store untouched, so the next request is over the threshold again; a
+    /// retry would re-dispatch the same doomed summary request and burn the
+    /// session's three-failure budget inside one turn (breaker trips, all
+    /// later compaction stops — the exact outage the breaker guards against).
+    mid_turn_failed: bool,
     /// The one-notice breaker latch (contract 027 revision).
     auto_compact_breaker_notice: OnceGate,
     /// The announced `compact-<n>` id a pending manual round owns (contract
@@ -106,6 +115,8 @@ impl CompactionState {
             collapse_summary_failures: 0,
             collapse_drained_this_turn: OnceGate::default(),
             auto_compact_failures: 0,
+            mid_turn_rounds: 0,
+            mid_turn_failed: false,
             auto_compact_breaker_notice: OnceGate::default(),
             pending_compaction_turn: None,
             compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -340,6 +351,32 @@ impl CompactionState {
     /// Takes the once-per-turn drain shot.
     pub(crate) fn take_collapse_drain(&mut self) -> bool {
         self.collapse_drained_this_turn.take()
+    }
+
+    /// Rounds the mid-turn gate has run in the current turn.
+    pub(crate) fn mid_turn_rounds(&self) -> u32 {
+        self.mid_turn_rounds
+    }
+
+    /// Counts one mid-turn round against this turn's budget.
+    pub(crate) fn note_mid_turn_round(&mut self) {
+        self.mid_turn_rounds += 1;
+    }
+
+    /// True when an automatic round already failed in this turn.
+    pub(crate) fn mid_turn_failed(&self) -> bool {
+        self.mid_turn_failed
+    }
+
+    /// Bars further automatic rounds in this turn after a failure.
+    pub(crate) fn note_mid_turn_failure(&mut self) {
+        self.mid_turn_failed = true;
+    }
+
+    /// Re-arms the mid-turn budget (each turn gets its own).
+    pub(crate) fn reset_mid_turn_rounds(&mut self) {
+        self.mid_turn_rounds = 0;
+        self.mid_turn_failed = false;
     }
 
     /// The AUTO-compaction breaker's failure count (contract 027 revision).

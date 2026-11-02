@@ -768,6 +768,37 @@ impl AgentLoop {
         }
     }
 
+    /// Re-seeds the provider metering anchor from a resumed session's own
+    /// usage reports (contract 181 revision).
+    ///
+    /// Without this the resumed loop prices the whole store with the LOCAL
+    /// estimator, which under-reports: the recorded session `01a19636` read
+    /// 942,952 locally against the provider's 995,510 — 52,558 tokens (5%)
+    /// short. Every consumer of `projected_used_tokens` inherits that error
+    /// (the ctx footer and the auto-compaction trigger both), so a resumed
+    /// session would judge its headroom too generously at exactly the moment
+    /// it cannot afford to.
+    ///
+    /// `covered_len` is the number of leading messages the report priced. A
+    /// zero length covers nothing and is ignored rather than arming an anchor
+    /// that prices an empty prefix.
+    pub fn restore_usage_anchor(
+        &mut self,
+        hit: u64,
+        miss: u64,
+        completion: u64,
+        covered_len: usize,
+    ) {
+        let covered_len = covered_len.min(self.prefix.conversation().len());
+        if covered_len == 0 {
+            return;
+        }
+        let savings = self.collapse_savings();
+        self.compaction
+            .set_usage_anchor((hit, miss, completion, covered_len), savings);
+        self.publish_ctx_snapshot();
+    }
+
     /// Restores stored conversation messages during session resume.
     ///
     /// Unlike [`Self::inject`], messages are inserted verbatim (role, content

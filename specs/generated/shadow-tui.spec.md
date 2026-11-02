@@ -887,6 +887,23 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 百分比单源结构守卫：不存在对 ctx_window 的第二处除法形态——checked_div 字面量、裸除法 `/ model.stats.ctx_window`、乘百截断 `* 100` 组合均在禁用清单内 （stats_spans 经 format_ctx_percent 取值，色阶经 ceil 千分比比较）
     - 色阶千分比阈值边界：无色/无色/warn/warn/warn/error——恰 70.0% 无色、恰 90.0% 落 warn、 (90.0%,90.1%) 区间即 error 且不受显示舍入影响
 
+### Rule: compaction-due-marker — 触发点可见
+
+场景: 到达触发点后 ctx 段带 due 标记
+  标签: critical
+  测试:
+    过滤: test_footer_marks_compaction_due_at_the_trigger
+    层级: 单元
+  假设 会话窗口 983_616（effective）、压缩门槛 970_616，usage 分别取 960_000（门槛下）、970_616（恰达门槛）、
+    983_616（显示 100.0%，实为已越门槛 13_000）以及未知门槛（阈值 0）
+  当 渲染 footer 状态栏
+  那么 以下各条同时成立：
+    - 门槛之下只显示百分比，不出现任何压缩字样
+    - 恰达门槛起显示 `ctx 98.7% · compaction due`，因为压缩在下一个 provider 请求之前就会执行
+    - 显示 100.0% 时同样带 due 标记——百分比分母是 effective window，看不到触发点，
+      因此 100.0% 绝不能被读成「已到窗口却无事发生」（裸 100.0% 正是这次事故的误导来源）
+    - 阈值为 0（未知：夹具或未携带门槛的会话）时不显示标记，保持既有帧逐字节不变
+
 ### Rule: table-rows — 表格行渲染
 
 场景: 单元格同行渲染 等 3 项见证

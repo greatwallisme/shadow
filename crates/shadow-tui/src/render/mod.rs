@@ -1447,6 +1447,16 @@ pub struct UiStats {
     pub ctx_used: u64,
     /// Effective context window.
     pub ctx_window: u64,
+    /// The auto-compaction threshold in tokens (`effective_window - 13_000`,
+    /// core's single source). The footer marks the ctx segment once usage
+    /// reaches it, because the percent alone misleads: the denominator is the
+    /// effective window, so "100.0%" is only reached 13,000 tokens AFTER the
+    /// trigger — the operator watching `ctx 100.0%` could not tell a session
+    /// that was about to compact from one that never would (session
+    /// `01a19636`: crossed the threshold at 98.7%, ended at 101.2%, no round
+    /// ran because the old assessment point was the turn head only). Zero
+    /// means "unknown" and renders no marker, so fixtures stay byte-identical.
+    pub ctx_threshold: u64,
     /// Steady-state cache hit rate in tenths of a percent (0..=1000,
     /// round-half-up at the display layer), when the session has recorded
     /// provider usage.
@@ -8796,7 +8806,18 @@ impl Renderer {
                 Some(per_mille) if per_mille > 700 => Some(self.palette.ctx_warn),
                 _ => None,
             };
-            segments.push((format!("ctx {percent}"), color));
+            // Over the trigger, SAY SO: the round runs before the next
+            // provider request, so this marker is the only footer evidence
+            // between the crossing and the round. It is also the answer to
+            // "why did 100.0% do nothing" — 100.0% is not the trigger.
+            let due =
+                model.stats.ctx_threshold > 0 && model.stats.ctx_used >= model.stats.ctx_threshold;
+            let text = if due {
+                format!("ctx {percent} · compaction due")
+            } else {
+                format!("ctx {percent}")
+            };
+            segments.push((text, color));
         }
         segments.push((format!("turn {}", model.turn_count), None));
         if let Some(hit) = model.stats.cache_hit {
@@ -9357,6 +9378,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             cache_hit: Some(990),
             branch: "main".to_owned(),
             rss_bytes: None,
@@ -12374,6 +12396,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1000,
             ctx_window: 10_000,
+            ctx_threshold: 0,
             ..model.stats.clone()
         };
         let footer = footer_joined(&mut model, 30);
@@ -16281,6 +16304,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1000,
             ctx_window: 10_000,
+            ctx_threshold: 0,
             ..model.stats.clone()
         };
         let footer = footer_joined(&mut model, 30);
@@ -16406,6 +16430,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             cache_hit: Some(990),
             branch: "main".to_owned(),
             rss_bytes: None,
@@ -16476,6 +16501,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 10_000,
             ctx_window: 10_000,
+            ctx_threshold: 0,
             ..model.stats.clone()
         };
         let footer = footer_joined(&mut model, 30);
@@ -16500,6 +16526,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1000,
             ctx_window: 10_000,
+            ctx_threshold: 0,
             ..model.stats.clone()
         };
         let footer = footer_joined(&mut model, 40);
@@ -16637,6 +16664,7 @@ mod tests {
             model.stats = super::UiStats {
                 ctx_used: 9_536,
                 ctx_window: 0,
+                ctx_threshold: 0,
                 ..super::UiStats::default()
             };
             let lines = render_lines(&mut model, width, 8);
@@ -16654,9 +16682,55 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 9_536,
             ctx_window: 967_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         assert!(footer_joined(&mut model, 120).contains("ctx 1.0%"));
+    }
+
+    #[test]
+    fn test_footer_marks_compaction_due_at_the_trigger() {
+        // The percent alone cannot tell a session that is about to compact
+        // from one whose trigger it never reaches: the denominator is the
+        // effective window, so the trigger sits 13,000 tokens BELOW "100.0%".
+        // Session `01a19636` crossed at 98.7%, displayed 100.0% for the last
+        // half hour of its final turn, and never compacted — the footer said
+        // nothing. The marker is the words that were missing.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 960_000,
+            ctx_window: 983_616,
+            ctx_threshold: 970_616,
+            ..super::UiStats::default()
+        };
+        let below = footer_joined(&mut model, 120);
+        assert!(
+            below.contains("ctx 97.6%") && !below.contains("compaction due"),
+            "below the trigger: percent only — {below}"
+        );
+        model.stats.ctx_used = 970_616;
+        let at = footer_joined(&mut model, 120);
+        assert!(
+            at.contains("ctx 98.7% · compaction due"),
+            "at the trigger the marker appears — {at}"
+        );
+        // 100.0% is PAST the trigger (the false-wall reading that started the
+        // investigation): it must carry the marker too, not a bare 100.0%.
+        model.stats.ctx_used = 983_616;
+        let at_wall = footer_joined(&mut model, 120);
+        assert!(
+            at_wall.contains("ctx 100.0% · compaction due"),
+            "100.0% is past the trigger, never a bare wall — {at_wall}"
+        );
+        // Unknown threshold (fixtures, resumed sessions without one) renders
+        // no marker at any usage.
+        model.stats.ctx_threshold = 0;
+        let unknown = footer_joined(&mut model, 120);
+        assert!(
+            !unknown.contains("compaction due"),
+            "a zero threshold means unknown — {unknown}"
+        );
     }
 
     #[test]
@@ -16705,6 +16779,7 @@ mod tests {
             model.stats = super::UiStats {
                 ctx_used: used,
                 ctx_window: 100_000,
+                ctx_threshold: 0,
                 ..super::UiStats::default()
             };
             let segments = renderer.stats_segments(&model);
@@ -16746,6 +16821,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1_100_000,
             ctx_window: 967_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         let footer = footer_joined(&mut model, 33);
@@ -16771,6 +16847,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1_100_000,
             ctx_window: 967_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         let footer = footer_joined(&mut model, 30);
@@ -16813,6 +16890,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 1_100_000,
             ctx_window: 967_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         let footer = footer_joined(&mut model, 100);
@@ -16921,6 +16999,7 @@ mod tests {
                 model.stats = super::UiStats {
                     ctx_used: used,
                     ctx_window: 967_000,
+                    ctx_threshold: 0,
                     ..super::UiStats::default()
                 };
                 let footer = footer_joined(&mut model, width);
@@ -16971,6 +17050,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             cache_hit: Some(990),
             branch: "main".to_owned(),
             rss_bytes: None,
@@ -17006,6 +17086,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         let footer = footer_joined(&mut model, 30);
@@ -17035,6 +17116,7 @@ mod tests {
             model.stats = super::UiStats {
                 ctx_used: 50_000,
                 ctx_window: 100_000,
+                ctx_threshold: 0,
                 ..super::UiStats::default()
             };
             let lines = render_lines(&mut model, width, 10);
@@ -17377,6 +17459,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             cache_hit: Some(970),
             branch: "main".to_owned(),
             rss_bytes: None,
@@ -17568,6 +17651,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
+            ctx_threshold: 0,
             ..super::UiStats::default()
         };
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);

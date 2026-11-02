@@ -718,6 +718,9 @@ impl AgentLoop {
         // skips the trigger and never aborts the turn. A triggered round
         // replaces the session messages and marks the next recorded turn as
         // post-compaction (excluded from the steady-state cache window).
+        // Each turn gets its own mid-turn compaction budget (the gate below
+        // runs once per provider phase).
+        self.compaction.reset_mid_turn_rounds();
         self.compact_for_turn(&mut events).await;
 
         // Lazy instruction channel (contract 172): the turn's first provider
@@ -1235,6 +1238,15 @@ impl AgentLoop {
             if after_tool_results {
                 self.queued_prompts_before_request(turn_id, events);
             }
+            // The MID-TURN compaction gate (auto-compaction-trigger rule):
+            // assessed before EVERY provider request, because this turn's own
+            // growth is unbounded — a response may spend the model's whole
+            // output ceiling and the tool loop has no round cap (shadow-143).
+            // Waiting for the next turn head is what lets a single turn walk
+            // past the hard window and kill the session: measured on session
+            // `01a19636`, turn-6 entered at 950,113 tokens (96.6% of the
+            // effective window) and ended at 995,510 with work still running.
+            self.compact_before_round(events).await;
             let phase = loop {
                 match self
                     .run_provider_phase(turn_id, events, &mut text_index)

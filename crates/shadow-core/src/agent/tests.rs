@@ -11279,6 +11279,238 @@ async fn test_auto_compaction_once_per_turn() {
     );
 }
 
+/// A tool whose result body is large enough to push the store over the
+/// auto-compaction threshold in ONE round — the mid-turn gate's driver.
+#[derive(Debug)]
+struct FatResultTool;
+
+impl Tool for FatResultTool {
+    fn definition(&self) -> &ToolDefinition {
+        static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| ToolDefinition {
+            name: "fat_result".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            is_concurrency_safe: false,
+            interrupt_behavior: InterruptBehavior::Cancel,
+            external_output: false,
+            outer_timeout_arg: None,
+            parks_on_operator: false,
+            self_bounded: false,
+            main_agent_only: false,
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(ToolOutput::ok("F".repeat(40_000))) })
+    }
+}
+
+/// A loop over the fat-result tool with a wired compactor, a caller-supplied
+/// scripted provider and a caller-supplied window.
+fn fat_result_loop(
+    cwd: std::path::PathBuf,
+    window: u64,
+    turns: Vec<Vec<ProviderChunk>>,
+) -> AgentLoop {
+    let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", turns));
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register(Arc::new(FatResultTool));
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let clock: Arc<dyn super::Clock> = Arc::new(SystemClock);
+    AgentLoop::new(provider, registry, context)
+        .with_clock(Arc::clone(&clock))
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(
+                    window,
+                    crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+                ),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        )
+}
+
+#[tokio::test]
+async fn test_mid_turn_compaction_fires_before_the_next_request() {
+    // The gate is a PER-REQUEST judgement, not a per-turn one. A turn that
+    // enters BELOW the threshold and crosses it in its own tool round must
+    // compact before the next request — waiting for the next turn head is what
+    // let session `01a19636` / turn-6 run from 950,113 to 995,510 tokens
+    // (101.2% of the effective window) with work still in flight.
+    //
+    // A 48k window: effective 28k, threshold 15k. The head is below it; each
+    // 40,000-char result is ~10k tokens (4 latin chars per token), so the
+    // script drives TWO fat rounds to cross the line mid-turn.
+    let (cwd, _guard) = temp_cwd();
+    let call = |id: &str| ProviderChunk::ToolCall {
+        call_id: id.to_owned(),
+        tool_name: "fat_result".to_owned(),
+        arguments: serde_json::json!({}),
+    };
+    let mut loop_ = fat_result_loop(
+        cwd,
+        48_000,
+        vec![
+            vec![call("c1")],
+            vec![call("c2")],
+            vec![text_chunk("mid")],
+            vec![text_chunk("mid")],
+            vec![text_chunk("mid")],
+            vec![text_chunk("done")],
+        ],
+    );
+    let budget = loop_.context_manager().budget();
+    loop_.inject("grow it").expect("injects");
+    assert!(
+        !budget.over_threshold(loop_.projected_used_tokens()),
+        "fixture premise: the turn HEAD is below the threshold"
+    );
+    let before = loop_.projected_used_tokens();
+    let events = loop_.run_turn().await.expect("the turn is not aborted");
+    let rounds = events
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+        .count();
+    assert!(
+        rounds >= 1,
+        "a turn that crosses the threshold in its own tool round compacts \
+         mid-turn, before the next request (head was {before})"
+    );
+    // The round really ran INSIDE this turn: the store is smaller than the
+    // peak it reached from the tool results.
+    let after = loop_.projected_used_tokens();
+    assert!(
+        after < before + 30_000,
+        "the mid-turn round replaced the store instead of letting it grow: \
+         {before} -> {after}"
+    );
+}
+
+#[tokio::test]
+async fn test_mid_turn_compaction_is_bounded_per_turn() {
+    // The gate cannot loop: a rebuilt base is capped at
+    // COMPACT_BASE_MAX_TOKENS, so a second round needs another threshold's
+    // worth of growth. The counter bounds the pathological case.
+    let (cwd, _guard) = temp_cwd();
+    let call = |id: &str| ProviderChunk::ToolCall {
+        call_id: id.to_owned(),
+        tool_name: "fat_result".to_owned(),
+        arguments: serde_json::json!({}),
+    };
+    // Every tool round first: a text-only response ENDS the turn, so the fat
+    // rounds must all be requested before the closing text.
+    let mut turns: Vec<Vec<ProviderChunk>> = Vec::new();
+    for i in 0..8 {
+        turns.push(vec![call(&format!("c{i}"))]);
+    }
+    turns.push(vec![text_chunk("done")]);
+    let mut loop_ = fat_result_loop(cwd, 48_000, turns);
+    loop_.inject("keep growing").expect("injects");
+    let events = loop_.run_turn().await.expect("the turn is not aborted");
+    let rounds = events
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+        .count();
+    assert!(
+        rounds >= 1
+            && rounds <= usize::try_from(crate::compaction::MAX_MID_TURN_ROUNDS).expect("fits"),
+        "bounded by MAX_MID_TURN_ROUNDS, observed {rounds}"
+    );
+}
+
+/// Like [`fat_result_loop`], but with a generator whose outcome the test can
+/// toggle — the mid-turn FAILURE face.
+fn fat_result_loop_with_toggled_generator(
+    cwd: std::path::PathBuf,
+    window: u64,
+    turns: Vec<Vec<ProviderChunk>>,
+) -> (AgentLoop, Arc<ToggledGenerator>) {
+    let generator = Arc::new(ToggledGenerator::default());
+    let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", turns));
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register(Arc::new(FatResultTool));
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let clock: Arc<dyn super::Clock> = Arc::new(SystemClock);
+    let loop_ = AgentLoop::new(provider, registry, context)
+        .with_clock(Arc::clone(&clock))
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(
+                    window,
+                    crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+                ),
+                Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        );
+    (loop_, generator)
+}
+
+#[tokio::test]
+async fn test_mid_turn_compaction_does_not_retry_after_failure() {
+    // A FAILED round leaves the store over the threshold, so without a latch
+    // the gate would re-dispatch the same doomed summary request before the
+    // NEXT provider phase — one bad turn would spend the session's whole
+    // three-failure budget and open the breaker, which stops compaction for
+    // the rest of the session. The failure is recorded once per turn.
+    let (cwd, _guard) = temp_cwd();
+    let call = |id: &str| ProviderChunk::ToolCall {
+        call_id: id.to_owned(),
+        tool_name: "fat_result".to_owned(),
+        arguments: serde_json::json!({}),
+    };
+    // Four fat rounds: the SECOND crosses the threshold (two 40k-char results
+    // ≈ 20k tokens against a 15k threshold), the third and fourth grow the
+    // store further. Every following provider phase is another gate
+    // assessment, so without the latch the gate would re-dispatch on each.
+    let (mut loop_, generator) = fat_result_loop_with_toggled_generator(
+        cwd,
+        48_000,
+        vec![
+            vec![call("c1")],
+            vec![call("c2")],
+            vec![call("c3")],
+            vec![call("c4")],
+            vec![text_chunk("done")],
+        ],
+    );
+    generator.set_fail(true);
+    loop_.inject("grow it").expect("injects");
+    let events = loop_.run_turn().await.expect("the turn is not aborted");
+    let failed = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "compaction_failed"
+            )
+        })
+        .count();
+    assert_eq!(
+        failed, 1,
+        "one failed round per turn: the later assessments see the same \
+         untouched store and must not re-dispatch"
+    );
+    assert_eq!(
+        generator.calls(),
+        1,
+        "the summary request is dispatched exactly once for the turn"
+    );
+    assert_eq!(
+        loop_.compaction.auto_compact_failures(),
+        1,
+        "the breaker streak advances once, not once per provider phase"
+    );
+}
+
 #[test]
 fn test_micro_compaction_fires_in_turn_114() {
     test_micro_compaction_fires_in_turn();
@@ -11616,10 +11848,11 @@ fn test_every_trigger_ends_in_the_same_finalizer() {
 /// (contracts 102 / 104 / 111 / 179 / 198). The counters guard below walks
 /// these by name rather than scanning the whole file: a new round face must
 /// add its row, which is the moment the pairing has to be re-checked.
-const FINALIZED_ROUND_FACES: [&str; 4] = [
+const FINALIZED_ROUND_FACES: [&str; 5] = [
     "pub async fn compact_session",
     "pub async fn compact_partial_session",
     "pub(super) async fn compact_for_turn",
+    "async fn run_threshold_round",
     "async fn run_recovery_compaction",
 ];
 

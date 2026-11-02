@@ -554,7 +554,22 @@ pub(crate) fn seed_from_store(
         .map(|event| turn_number(&event.turn_id))
         .max()
         .unwrap_or(0);
-    agent.restore_messages(reconstruct_messages(&loaded.events));
+    let (restored, origin_seqs) = reconstruct_messages_stamped(&loaded.events);
+    agent.restore_messages(restored);
+    // The provider metering anchor (contract 181 revision): the resumed loop
+    // must price the covered prefix the way the provider did, not with the
+    // local estimator that under-reports it (measured: 942,952 local against
+    // 995,510 upstream on session `01a19636`). The covered face is the leading
+    // run of messages the LAST usage report priced — its origin `seq` at or
+    // below the report's, which errs toward counting the priced reply as
+    // covered (and is therefore conservative).
+    //
+    // A session compacted after its last report has a REPLACED store, so the
+    // seq arithmetic no longer indexes what the report saw: no anchor then.
+    if let Some((hit, miss, completion, usage_seq)) = last_uncompacted_usage(&loaded.events) {
+        let covered_len = origin_seqs.iter().filter(|seq| **seq <= usage_seq).count();
+        agent.restore_usage_anchor(hit, miss, completion, covered_len);
+    }
     // Contract 232: the additional working-directory set restores from the
     // LAST `workspace_dirs_changed` snapshot — the resume-time single
     // truth. The trust-dependent instruction-layer recomposition belongs
@@ -908,6 +923,37 @@ impl ReconState {
 
 pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
     reconstruct_messages_stamped(events).0
+}
+
+/// The last `turn_usage` report a resumed session can still be anchored to,
+/// as `(hit, miss, completion, seq)` (contract 181 revision resume face).
+///
+/// `None` when the session carries no report, or when a compaction round ran
+/// AFTER the last one: compaction replaces the store, so the report's covered
+/// prefix no longer lines up with the messages the reconstruction installs and
+/// anchoring to it would price the wrong face.
+fn last_uncompacted_usage(events: &[Event]) -> Option<(u64, u64, u64, u64)> {
+    let (seq, hit, miss, completion) = events.iter().rev().find_map(|event| match &event.kind {
+        EventKind::TurnUsage {
+            prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens,
+            completion_tokens,
+            ..
+        } => Some((
+            event.seq,
+            *prompt_cache_hit_tokens,
+            *prompt_cache_miss_tokens,
+            *completion_tokens,
+        )),
+        _ => None,
+    })?;
+    let replaced_after = events
+        .iter()
+        .any(|event| event.seq > seq && matches!(event.kind, EventKind::Compaction { .. }));
+    if replaced_after {
+        return None;
+    }
+    Some((hit, miss, completion, seq))
 }
 
 /// The `<system-reminder>` body for one asyncrewake completion
@@ -12729,6 +12775,106 @@ shadow.register_tool(
         assert!(
             diagnostics.detect_cache_break().is_none(),
             "a healthy window raises no alert"
+        );
+    }
+
+    #[test]
+    fn test_resume_restores_usage_anchor() {
+        // The resumed loop must price the covered prefix the way the provider
+        // did. Without the anchor it falls back to the local estimator, which
+        // under-reports (measured on session `01a19636`: 942,952 local against
+        // 995,510 upstream), and every consumer inherits the error — the ctx
+        // footer AND the auto-compaction trigger.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(
+                &id,
+                &[
+                    event(
+                        1,
+                        "turn-1",
+                        EventKind::UserPrompt {
+                            text: "hello".to_owned(),
+                            display_text: String::new(),
+                            images: Vec::new(),
+                        },
+                    ),
+                    event(
+                        2,
+                        "turn-1",
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "a short reply".to_owned(),
+                        },
+                    ),
+                    usage_event(3, "turn-1", 950_000, 1_000, false, 2, "deepseek-v4-flash"),
+                ],
+            )
+            .expect("persists usage");
+
+        let mut agent = bare_agent(&dir);
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        let local = shadow_core::compaction::estimate_tokens_messages(agent.messages());
+        let (used, _window) = agent.ctx_snapshot().get();
+        assert!(
+            used >= 951_005,
+            "the provider report prices the covered prefix: {used}"
+        );
+        assert!(
+            used > local + 900_000,
+            "the local estimate is what the anchor replaces: {used} vs {local}"
+        );
+
+        // A compaction round AFTER the last report replaces the store, so the
+        // report's covered prefix no longer lines up with the messages the
+        // reconstruction installs: the anchor must NOT be armed.
+        let compacted_id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let compaction: shadow_protocol::Event = serde_json::from_str(
+            r#"{"seq":4,"ts":"2026-09-01T00:00:04Z","turn_id":"compact-1","kind":{"type":"compaction","reason":"threshold","strategy":"full","tokens_before":951005,"tokens_after":9000,"summary":"Summary:\n1. the work so far"}}"#,
+        )
+        .expect("compaction parses");
+        store
+            .append_batch(
+                &compacted_id,
+                &[
+                    event(
+                        1,
+                        "turn-1",
+                        EventKind::UserPrompt {
+                            text: "hello".to_owned(),
+                            display_text: String::new(),
+                            images: Vec::new(),
+                        },
+                    ),
+                    usage_event(3, "turn-1", 950_000, 1_000, false, 2, "deepseek-v4-flash"),
+                    compaction,
+                ],
+            )
+            .expect("persists");
+        let mut agent = bare_agent(&dir);
+        super::seed_from_store(&mut agent, &compacted_id, &store).expect("seeds");
+        let local = shadow_core::compaction::estimate_tokens_messages(agent.messages());
+        let (used, _window) = agent.ctx_snapshot().get();
+        assert_eq!(
+            used, local,
+            "a post-report compaction drops the anchor: {used} vs {local}"
+        );
+        // The assertion above must not pass vacuously: the anchoring value is
+        // hundreds of thousands of tokens, so a wrongly-armed anchor could not
+        // satisfy it in any case.
+        assert!(
+            used < 900_000,
+            "the store is nowhere near the pre-compaction report: {used}"
+        );
+        assert!(
+            !agent.messages().is_empty(),
+            "the reconstruction actually produced messages on this fixture"
         );
     }
 
