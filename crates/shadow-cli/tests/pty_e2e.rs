@@ -26,6 +26,118 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Arms the kernel's parent-death signal on a spawn so the child dies when
+/// THIS process dies — including a `SIGKILL`, which no `Drop` guard can
+/// observe.
+///
+/// Why this is not redundant with [`ChildGuard`]: the group kill needs a
+/// living process to run it. When the test binary itself is killed (SIGPIPE
+/// from a closed pipe, an OOM kill, a harness timeout), `Drop` never runs and
+/// every spawned pty tree survives as a PPID-1 orphan — observed on
+/// 2026-11-02: one interrupted `cargo test --workspace` left 16 `script` +
+/// 16 `shadow` processes parked on hermetic temp dirs.
+///
+/// Arming `script` covers the grandchildren through the terminal: the kernel
+/// kills `script`, its pts master closes, and the session's foreground group
+/// gets `SIGHUP` — the same mechanism `test_pty_hangup_exits_idle_tui` pins.
+///
+/// The `getppid` check after `prctl` closes the fork→prctl race: PDEATHSIG
+/// only fires on FUTURE parent deaths, so a child whose parent already died
+/// in that window would be exactly the orphan this exists to prevent.
+trait DieWithParent {
+    /// Arms `PR_SET_PDEATHSIG(SIGKILL)` for the next [`Command::spawn`].
+    fn die_with_parent(&mut self) -> &mut Self;
+}
+
+impl DieWithParent for Command {
+    fn die_with_parent(&mut self) -> &mut Self {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: `pre_exec` runs in the forked child between fork and exec;
+        // `prctl`, `getppid` and `_exit` are async-signal-safe and the closure
+        // touches no shared state.
+        unsafe {
+            self.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            })
+        };
+        self
+    }
+}
+
+/// True when `pid` names a live process. Signal 0 performs the kernel's
+/// existence/permission check and delivers nothing; `EPERM` still proves the
+/// process exists (it is just not ours to signal).
+fn pid_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 is a no-op probe.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Removes `family` temp dirs left behind by runs whose owning process is
+/// gone, returning how many were removed.
+///
+/// A `Drop` guard cannot run when this test binary is `SIGKILL`ed (SIGPIPE
+/// from a closed pipe, an OOM kill, a harness timeout) — measured 2026-11-02:
+/// one interrupted workspace run left 16 hermetic roots and 16 pty trees
+/// behind, and every later run added its own. Reaping at CREATION is the one
+/// point that always executes: the next run inherits the debris and clears
+/// it.
+///
+/// Ownership is encoded in the name as `{family}-p<pid>` (`p` keeps the pid
+/// segment from being confused with the numeric sequence suffix). Only that
+/// exact shape under the exact family is considered, and a LIVE pid is never
+/// touched — a concurrent test binary of the same crate owns its own dirs
+/// under its own pid. A pid recycled by an unrelated process therefore only
+/// makes the reaper more conservative.
+fn reap_stale_temp_dirs(family: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    let marker = format!("{family}-p");
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&marker) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(pid) = digits.parse::<libc::pid_t>() else {
+            continue;
+        };
+        // A segment boundary keeps `-p12abc` from reading as pid 12.
+        if !matches!(rest[digits.len()..].chars().next(), None | Some('-')) {
+            continue;
+        }
+        if pid_alive(pid) {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The hermetic-root family this file creates (one dir per spawn).
+const HERMETIC_FAMILY: &str = "shadow-pty-hermetic";
+
+/// A single fixed-name fixture dir for THIS process, after reaping the same
+/// name's stale copies (one per caller, no sequence suffix — the family is
+/// the `{family}-p<pid>` shape like every other reaped dir).
+fn reaped_temp_dir(family: &str) -> std::path::PathBuf {
+    reap_stale_temp_dirs(family);
+    std::env::temp_dir().join(format!("{family}-p{}", std::process::id()))
+}
+
 /// The process-wide single PTY slot: every `script` child boots a full TUI
 /// (plus whatever the walked-up project config loads), and unbounded
 /// parallel boots starve the boot budget — under cargo's default test
@@ -106,8 +218,11 @@ fn spawn_shadow() -> (Child, OutputReader) {
 /// land under the root too, so parallel spawns never share a session dir.
 fn hermetic_root(tag: &str) -> (std::path::PathBuf, ProjectDirGuard) {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // The debris of killed runs is cleared here, at the one point every run
+    // reaches (see `reap_stale_temp_dirs`).
+    reap_stale_temp_dirs(HERMETIC_FAMILY);
     let root = std::env::temp_dir().join(format!(
-        "shadow-pty-hermetic-{tag}-{}-{}",
+        "{HERMETIC_FAMILY}-p{}-{tag}-{}",
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
@@ -141,6 +256,7 @@ fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, Output
             "/dev/null",
         ])
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr({
@@ -947,6 +1063,7 @@ fn test_pty_resize_redraws_idle_tui() {
         .env("HOME", &root)
         .current_dir(&root)
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1043,6 +1160,7 @@ fn test_pty_hangup_exits_idle_tui() {
             "/dev/null",
         ])
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1093,6 +1211,7 @@ fn test_pty_live_session_survives_watchdog_window() {
             "/dev/null",
         ])
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1199,6 +1318,7 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
             env!("CARGO_BIN_EXE_shadow")
         ))
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1212,6 +1332,7 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
         .arg("-c")
         .arg("sleep 30")
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1268,6 +1389,107 @@ fn test_pty_harness_kills_whole_group() {
         source.matches(needle).count(),
         2,
         "both guard types must snapshot descendants before the group kill"
+    );
+}
+
+#[test]
+fn test_pty_harness_reaps_stale_temp_dirs() {
+    // The debris of a SIGKILLed run cannot be removed by a Drop guard — the
+    // process that would run it is gone. The next run therefore clears it at
+    // CREATION, the one point that always executes. This pins both halves of
+    // the rule: a dead owner's dir goes, a live owner's dir stays (a sibling
+    // test binary of the same crate is running concurrently).
+    let family = "shadow-reap-probe";
+    reap_stale_temp_dirs(family);
+
+    // A guaranteed-dead pid: spawn a trivial child and reap it.
+    let mut doomed = std::process::Command::new("true")
+        .die_with_parent()
+        .spawn()
+        .expect("probe child spawns");
+    let dead_pid = libc::pid_t::try_from(doomed.id()).expect("pid fits the libc type");
+    let _ = doomed.wait();
+    assert!(!pid_alive(dead_pid), "fixture premise: the pid is reaped");
+
+    let temp = std::env::temp_dir();
+    let dead_dir = temp.join(format!("{family}-p{dead_pid}-0"));
+    let live_dir = temp.join(format!("{family}-p{}-0", std::process::id()));
+    let foreign_dir = temp.join(format!("{family}-x{dead_pid}-0"));
+    for dir in [&dead_dir, &live_dir, &foreign_dir] {
+        std::fs::create_dir_all(dir).expect("probe dir creates");
+    }
+
+    let removed = reap_stale_temp_dirs(family);
+    assert_eq!(removed, 1, "exactly the dead owner's dir is removed");
+    assert!(!dead_dir.exists(), "a dead owner's dir is gone");
+    assert!(
+        live_dir.exists(),
+        "a LIVE owner's dir must never be touched — a concurrent test binary \
+         owns it"
+    );
+    assert!(
+        foreign_dir.exists(),
+        "only the `-p<pid>` shape is a reap candidate; the family prefix alone \
+         does not authorize deletion"
+    );
+
+    // Cleanup of the two survivors (this process's own dir and the decoy).
+    let _ = std::fs::remove_dir_all(&live_dir);
+    let _ = std::fs::remove_dir_all(&foreign_dir);
+
+    // Structural: the reap must run at dir CREATION in every family this
+    // file creates, not at teardown (teardown is exactly what a SIGKILL
+    // skips).
+    let source = include_str!("pty_e2e.rs");
+    let spawn_needle = concat!("reap_stale_temp", "_dirs(");
+    assert!(
+        source.matches(spawn_needle).count() >= 3,
+        "hermetic roots, per-test project dirs and the fixed-name fixtures all reap first"
+    );
+}
+
+#[test]
+fn test_pty_harness_arms_parent_death_signal() {
+    // Structural guard (2026-11-02 orphan incident, shadow-145 sibling): the
+    // group kill needs a LIVING process to run it, so it cannot cover the one
+    // death that actually leaked — the test binary being SIGKILLed (here:
+    // `head` closing the pipe during a workspace run, so the pty harness died
+    // of SIGPIPE). Drop never ran; 16 `script` + 16 `shadow` survived as
+    // PPID-1 orphans. Every spawn must therefore ALSO arm the kernel's
+    // parent-death signal.
+    let sources = [
+        ("pty_e2e.rs", include_str!("pty_e2e.rs")),
+        ("profile/drivers.rs", include_str!("profile/drivers.rs")),
+    ];
+    let spawn_needle = concat!(".spa", "wn()");
+    let arm_needle = concat!(".die_with_parent", "()");
+    for (name, source) in sources {
+        let spawns = source.matches(spawn_needle).count();
+        assert!(spawns > 0, "{name} is expected to spawn children");
+        assert_eq!(
+            source.matches(arm_needle).count(),
+            spawns,
+            "{name}: every spawn must arm the parent-death signal — a spawn without it leaks an \
+             orphan whenever this process is SIGKILLed"
+        );
+    }
+    // The helper itself must arm the REAL signal and close the fork→prctl
+    // race; a source-shaped rewrite that arms nothing would pass the count
+    // above.
+    let armed = concat!("prctl(libc::", "PR_SET_PDEATHSIG, libc::SIGKILL");
+    assert!(
+        sources[0].1.contains(armed),
+        "the arming helper must set PR_SET_PDEATHSIG to SIGKILL"
+    );
+    let race = concat!("libc::", "getppid() != parent");
+    assert!(
+        sources[0].1.contains(race),
+        "a parent that dies between fork and prctl leaves an orphan: check getppid"
+    );
+    let bail = concat!("libc::", "_exit(1)");
+    assert!(
+        sources[0].1.contains(bail),
+        "the racily-orphaned child must exit instead of running on"
     );
 }
 
@@ -2029,6 +2251,7 @@ fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
         )
         .envs(cfg.extra_envs.iter().copied())
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr({
@@ -2690,7 +2913,7 @@ async fn test_injected_prompt_recorded_in_history() {
     // line enters history.jsonl exactly once at the consumption point, and
     // the turn-end chain never sees it again (the queue emptied) so no
     // second record lands.
-    let base = std::env::temp_dir().join(format!("shadow-224-history-{}", std::process::id()));
+    let base = reaped_temp_dir("shadow-224-history");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("project dir creates");
     std::fs::write(base.join("notes.txt"), "note\n").expect("notes fixture writes");
@@ -2725,7 +2948,7 @@ async fn test_injected_line_recallable_after_turn() {
     // the same face an idle submit has. The queued line is ONE word: a
     // recalled editor row paints as word runs (the space cell is never
     // repainted), so a multi-word needle would split across runs.
-    let base = std::env::temp_dir().join(format!("shadow-224-recall-{}", std::process::id()));
+    let base = reaped_temp_dir("shadow-224-recall");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("project dir creates");
     std::fs::write(base.join("notes.txt"), "note\n").expect("notes fixture writes");
@@ -2772,7 +2995,7 @@ async fn test_harness_rewake_body_never_enters_prompt_history() {
     // The trigger is a blocking `stop` hook: the operator's own turn ends,
     // the hook completes with a `decision=blocked` announcement, and the
     // completion wakes the idle loop into a harness turn.
-    let base = std::env::temp_dir().join(format!("shadow-rewake-history-{}", std::process::id()));
+    let base = reaped_temp_dir("shadow-rewake-history");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join(".shadow.local")).expect("project dirs create");
     // Hook commands are a security key, so they live in the trusted local
@@ -3482,7 +3705,8 @@ fn proc_cpu_ticks(pid: i32) -> Option<u64> {
 fn temp_project_dir(prefix: &str) -> (std::path::PathBuf, ProjectDirGuard) {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+    reap_stale_temp_dirs(prefix);
+    let dir = std::env::temp_dir().join(format!("{prefix}-p{}-{n}", std::process::id()));
     (dir.clone(), ProjectDirGuard { path: dir })
 }
 
@@ -3987,6 +4211,7 @@ fn spawn_shadow_with_args_in(
     let mut child = Command::new("script")
         .args(["-qec", &command, "/dev/null"])
         .process_group(0)
+        .die_with_parent()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr({

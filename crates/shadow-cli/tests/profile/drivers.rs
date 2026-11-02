@@ -21,6 +21,46 @@ use ratatui::backend::TestBackend;
 use shadow_tui::env::ColorMode;
 use shadow_tui::render::{Model, Palette, Renderer};
 
+/// Arms the kernel's parent-death signal on a spawn so the child dies when
+/// THIS process dies — including a `SIGKILL`, which no `Drop` guard or
+/// `kill_on_drop` flag can observe. Same discipline (and the same
+/// fork→prctl race check) as the pty harness: this file drives the real
+/// binary in TWO modes, and both outlive the test binary if left unarmed.
+trait DieWithParent {
+    /// Arms `PR_SET_PDEATHSIG(SIGKILL)` for the next spawn of this command.
+    fn die_with_parent(&mut self) -> &mut Self;
+}
+
+#[cfg(not(unix))]
+impl DieWithParent for std::process::Command {
+    fn die_with_parent(&mut self) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(unix)]
+impl DieWithParent for std::process::Command {
+    fn die_with_parent(&mut self) -> &mut Self {
+        use std::os::unix::process::CommandExt as _;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: `pre_exec` runs in the forked child between fork and exec;
+        // `prctl`, `getppid` and `_exit` are async-signal-safe and the closure
+        // touches no shared state.
+        unsafe {
+            self.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            })
+        };
+        self
+    }
+}
+
 // ---- in-process face ----
 
 /// Knobs of one in-process run.
@@ -393,8 +433,11 @@ pub fn spawn_child_face(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // A panicking test must never orphan the child (resource hygiene).
+        // A panicking test must never orphan the child (resource hygiene);
+        // `kill_on_drop` still needs a living process to run, so the kernel
+        // side is armed too.
         .kill_on_drop(true);
+    command.as_std_mut().die_with_parent();
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn shadow rpc: {error}"))?;
@@ -626,6 +669,7 @@ pub fn spawn_interactive_face(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    command.die_with_parent();
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn script pty: {error}"))?;

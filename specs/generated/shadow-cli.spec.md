@@ -2496,6 +2496,38 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   那么 即便孙进程 setpgrp 也会被收；组成员扫描拒绝 argv 伪装、只扫子树范围；测试夹具的探针只
     看自己派生的树、杀的是整组（否则会误杀同机其它进程）
 
+场景: 父进程死亡即退出
+  标签: critical
+  测试:
+    过滤: test_pty_harness_arms_parent_death_signal
+    层级: 集成
+  假设 一个 pty 树（script → sh → shadow）与由测试派生的子进程；测试二进制可能被 SIGKILL
+    （SIGPIPE、OOM、超时强杀），此时 Drop 守卫不会执行
+  当 测试二进制的每一次 spawn 都经 `die_with_parent()` 在 exec 之前武装，随后测试进程死亡
+  那么 以下各条同时成立：
+    - 每个 spawn 点在 `process_group(0)` 之外还必须调用 `die_with_parent()`，把
+      `PR_SET_PDEATHSIG` 置为 `SIGKILL`——进程组隔离只解决「怎么杀」，不解决「父进程被
+      SIGKILL 后没人来杀」
+    - fork 与 prctl 之间的竞态必须处理：prctl 之后 `getppid()` 已不是原父进程则立即
+      `_exit`，否则该子进程正是这道兜底要防的重挂孤儿
+    - `script` 被内核随父进程杀死后 pty master 关闭，孙进程经 SIGHUP 退出（既有
+      `test_pty_hangup_exits_idle_tui` 的机制），因此整棵树不残留
+
+场景: 陈旧临时目录回收
+  标签: critical
+  测试:
+    过滤: test_pty_harness_reaps_stale_temp_dirs
+    层级: 集成
+  假设 上一次运行被 SIGKILL 的测试二进制留下的 hermetic 夹具目录，以及一个仍存活的兄弟测试进程
+    自己拥有的目录
+  当 新的运行创建一个同族临时目录
+  那么 以下各条同时成立：
+    - 目录名以 `-p＜pid＞` 标注属主进程（`p` 使 pid 段与数字序号后缀不会互相混淆），
+      只有该形状且族名匹配的条目才纳入回收范围
+    - 属主进程已死则删除；属主仍存活则一律不动——并发的同 crate 测试二进制按自己的 pid 持有目录
+    - 回收发生在**创建时**而不是退出时：Drop 守卫在被 SIGKILL 时根本不会执行，
+      只有下一次运行这个必经点能把残骸清掉
+
 场景: TUI 面渲染
   测试:
     过滤: test_pty_completion_menu_renders_live

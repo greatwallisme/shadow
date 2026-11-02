@@ -1529,14 +1529,65 @@ pub(crate) mod testutil {
         path: PathBuf,
     }
 
+    /// The temp-dir family every test fixture in this crate uses.
+    pub(crate) const TEMP_FAMILY: &str = "shadow-agent-tests";
+
+    /// Removes `family` temp dirs left by runs whose owning process is gone.
+    ///
+    /// The `Drop` guard below cannot run when the test binary is `SIGKILL`ed
+    /// (SIGPIPE from a closed pipe, an OOM kill, a harness timeout), and the
+    /// debris then accumulates across runs — measured 2026-11-02 on the pty
+    /// family (16 stale roots from one interrupted workspace run). Reaping at
+    /// CREATION is the one point every run reaches.
+    ///
+    /// Ownership is encoded as `{family}-p<pid>`; only that shape under that
+    /// family is considered, and a live pid is never touched (a concurrently
+    /// running test binary owns its own dirs under its own pid). A recycled
+    /// pid only makes the reaper more conservative.
+    pub(crate) fn reap_stale_temp_dirs(family: &str) -> usize {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return 0;
+        };
+        let marker = format!("{family}-p");
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&marker) else {
+                continue;
+            };
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let Ok(pid) = digits.parse::<libc::pid_t>() else {
+                continue;
+            };
+            // A segment boundary keeps `-p12abc` from reading as pid 12.
+            if !matches!(rest[digits.len()..].chars().next(), None | Some('-')) {
+                continue;
+            }
+            // SAFETY: signal 0 is a no-op existence/permission probe.
+            let alive = unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if alive {
+                continue;
+            }
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     impl TempDirGuard {
         /// Creates a unique temporary directory.
         #[must_use]
         pub(crate) fn new() -> Self {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            reap_stale_temp_dirs(TEMP_FAMILY);
             let path =
-                std::env::temp_dir().join(format!("shadow-agent-tests-{}-{n}", std::process::id()));
+                std::env::temp_dir().join(format!("{TEMP_FAMILY}-p{}-{n}", std::process::id()));
             std::fs::create_dir_all(&path).expect("dir creates");
             Self { path }
         }

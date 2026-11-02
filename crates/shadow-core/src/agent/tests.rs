@@ -5655,6 +5655,53 @@ fn test_temp_dir_guard_cleans_on_drop() {
     assert!(!path.exists(), "guard cleaned up after a panic unwind");
 }
 
+#[test]
+fn test_temp_dir_guard_reaps_dead_run_dirs() {
+    // A Drop guard cannot run when the test binary is SIGKILLed, so the
+    // debris of a killed run accumulates across runs. Reaping at CREATION is
+    // the one point every run reaches; it must remove a dead owner's dir and
+    // never touch a live one (a concurrently running test binary of this
+    // crate owns its own dirs under its own pid).
+    let family = "shadow-reap-probe-core";
+    super::testutil::reap_stale_temp_dirs(family);
+
+    let mut doomed = std::process::Command::new("true")
+        .spawn()
+        .expect("probe child spawns");
+    let dead_pid = libc::pid_t::try_from(doomed.id()).expect("pid fits the libc type");
+    let _ = doomed.wait();
+    assert!(
+        // SAFETY: signal 0 is a no-op existence probe.
+        unsafe { libc::kill(dead_pid, 0) } != 0,
+        "fixture premise: the pid is reaped"
+    );
+
+    let temp = std::env::temp_dir();
+    let dead_dir = temp.join(format!("{family}-p{dead_pid}-0"));
+    let live_dir = temp.join(format!("{family}-p{}-0", std::process::id()));
+    let foreign_dir = temp.join(format!("{family}-x{dead_pid}-0"));
+    for dir in [&dead_dir, &live_dir, &foreign_dir] {
+        std::fs::create_dir_all(dir).expect("probe dir creates");
+    }
+
+    assert_eq!(
+        super::testutil::reap_stale_temp_dirs(family),
+        1,
+        "exactly the dead owner's dir is removed"
+    );
+    assert!(!dead_dir.exists(), "a dead owner's dir is gone");
+    assert!(
+        live_dir.exists(),
+        "a LIVE owner's dir must never be touched"
+    );
+    assert!(
+        foreign_dir.exists(),
+        "only the `-p<pid>` shape is a reap candidate"
+    );
+    let _ = std::fs::remove_dir_all(&live_dir);
+    let _ = std::fs::remove_dir_all(&foreign_dir);
+}
+
 #[tokio::test]
 async fn test_sent_assistant_message_immutable_in_loop() {
     // After a turn, the assistant reply is marked sent and frozen: a
