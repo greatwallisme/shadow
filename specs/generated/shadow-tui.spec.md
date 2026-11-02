@@ -777,23 +777,27 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
 
 ### Rule: running-card-legible — 运行中工具卡可读且实时计时
 
-场景: 运行中头行渲染实时已耗时 等 6 项见证
+场景: 运行中头行渲染实时已耗时 等 8 项见证
   标签: critical
   测试:
     过滤: test_running_card_renders_a_live_elapsed_in_the_finished_duration_slot
     过滤: test_queued_and_finished_cards_carry_no_live_elapsed
     过滤: test_archived_running_card_renders_no_frozen_tail
     过滤: test_live_clock_refresh_only_invalidates_on_a_changed_tail
+    过滤: test_started_fold_regrows_the_bound_for_a_long_head
+    过滤: test_archive_fold_shrinks_the_bound_back_to_the_queued_row_count
     过滤: test_running_card_target_tail_reads_default_foreground
     过滤: test_activity_truecolor_breathing_floor_stays_legible
     层级: 单元
-  假设 运行中头行渲染实时已耗时：回合在飞，工具卡已收到 `tool_call_started` 且 `ToolResult` 未到；仅运行态持有实时时钟：卡分别处于 queued（无起跑记录）与 finished（有结果）两态；归档卡不渲染冻结耗时段：已起跑卡在回合结束/重放归档时仍无结果（中断或崩溃重放）；tick 刷新仅在格式化结果变化时失效高度缓存：运行中卡的实时耗时跨过同一格式化桶（1500ms → 1540ms 同为 `1.5s`）；运行中摘要与时长取终端默认前景：卡分别处于 running / finished / queued 三态；活动行 TrueColor 呼吸亮度下限可读：TrueColor 模式下取活动字形 8 个相位的颜色
-  当 运行中头行渲染实时已耗时：循环 tick 以起跑 `ts` 为锚推进实时时钟；仅运行态持有实时时钟：tick 推进实时时钟并渲染；归档卡不渲染冻结耗时段：归档后渲染并再次推进时钟；tick 刷新仅在格式化结果变化时失效高度缓存：tick 刷新；运行中摘要与时长取终端默认前景：styled 绘制头行；活动行 TrueColor 呼吸亮度下限可读：逐相位取亮度
+  假设 运行中头行渲染实时已耗时：回合在飞，工具卡已收到 `tool_call_started` 且 `ToolResult` 未到；仅运行态持有实时时钟：卡分别处于 queued（无起跑记录）与 finished（有结果）两态；归档卡不渲染冻结耗时段：已起跑卡在回合结束/重放归档时仍无结果（中断或崩溃重放）；tick 刷新仅在格式化结果变化时失效高度缓存：运行中卡的实时耗时跨过同一格式化桶（1500ms → 1540ms 同为 `1.5s`）；起跑折叠使超长命令头多占一行：一条命令的头在 queued 态（无耗时段）刚好占一行、加上实时耗时段后换行进第二行；归档折叠把界收回到 queued 的行数：同上那条命令的卡已起跑后被归档；运行中摘要与时长取终端默认前景：卡分别处于 running / finished / queued 三态；活动行 TrueColor 呼吸亮度下限可读：TrueColor 模式下取活动字形 8 个相位的颜色
+  当 运行中头行渲染实时已耗时：循环 tick 以起跑 `ts` 为锚推进实时时钟；仅运行态持有实时时钟：tick 推进实时时钟并渲染；归档卡不渲染冻结耗时段：归档后渲染并再次推进时钟；tick 刷新仅在格式化结果变化时失效高度缓存：tick 刷新；起跑折叠使超长命令头多占一行：先按 queued 态在该宽度量一次高度，再折叠 `tool_call_started` 并绘制整帧；归档折叠把界收回到 queued 的行数：量 queued 与 running 两态后归档再量；运行中摘要与时长取终端默认前景：styled 绘制头行；活动行 TrueColor 呼吸亮度下限可读：逐相位取亮度
   那么 以下各条同时成立：
     - 运行中头行渲染实时已耗时：头行尾以完成态同一格式化口径渲染已耗时（`· 0ms` / `· 1.5s`）， 结果到达后由权威 `duration_ms` 在同一槽位原地接续、格式不跳变
     - 仅运行态持有实时时钟：两态均无实时耗时段、且不被 tick 推进；finished 保持权威 `duration_ms`
     - 归档卡不渲染冻结耗时段：头行无耗时段（不渲冻结数字、不再被推进）；已出结果卡保留自己的时长
     - tick 刷新仅在格式化结果变化时失效高度缓存：同桶刷新不失效块高度缓存且不请求重绘，跨桶刷新才失效 （契约 185 缓存纪律 + 契约 176 的 2fps 预算）
+    - 起跑折叠使超长命令头多占一行：`apply_tool_call_started` 同时失效该块的块高度缓存与全局高度备忘， 量出的界恰为 queued 界 +1，且整帧绘出换行后的第二行（带 `· 0ms` 的那行）—— 修复前界停在 queued 值， Paragraph 把这一行裁掉，运行期间既看不到换行也看不到实时耗时，只有结果落地（走 result 折叠的失效）才一次冒出来
+    - 归档折叠把界收回到 queued 的行数：`clear_live_tool_cards` 同样失效两级缓存，头行不再有耗时段， 界回到 queued 值而不是留下多算的一行（否则时间线末尾留一行空白）
     - 运行中摘要与时长取终端默认前景：running 的目标摘要与实时时长取终端默认前景（不再是 dim）， finished 保持绿/红状态色，queued 保持 dim
     - 活动行 TrueColor 呼吸亮度下限可读：最低相位为 180（旧值 110 在半个周期内偏暗），最高相位仍为 236， 8 相位仍单调推进（呼吸感保留）
 

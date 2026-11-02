@@ -14,10 +14,10 @@ use crossterm::event::Event;
 use shadow_tui::render::Activity;
 
 use super::super::{
-    COMPACT_SPINNER_TICK_MS, carry_then_refold, dispatch_subagent_view_key_with, execute_rewind,
-    picker_refusal_notice, rearm_additional_watchers, reconcile_task_display, refresh_resume_rows,
-    refresh_rewind_rows, resume_into_session, rewind_choice_options, rewind_mode,
-    run_partial_compact_command, session_preview_lines,
+    carry_then_refold, dispatch_subagent_view_key_with, execute_rewind, picker_refusal_notice,
+    rearm_additional_watchers, reconcile_task_display, refresh_resume_rows, refresh_rewind_rows,
+    resume_into_session, rewind_choice_options, rewind_mode, run_partial_compact_command,
+    session_preview_lines,
 };
 use super::{InputFlow, KeyCtx, ModalKind};
 
@@ -71,9 +71,12 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
         renderer,
         store,
         session_id,
-        mut shutdown_rx,
+        shutdown_rx,
         recaller,
         memory_tx,
+        rx,
+        prompt,
+        router,
         ..
     } = ctx;
     // The partial-compact direction overlay owns the keyboard FIRST
@@ -104,47 +107,42 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                 streaming: false,
                 ..model.activity
             };
-            let started = std::time::Instant::now();
+            // Same spinner (and the same key/cancel reach) as the full
+            // `/compact` round: one driver, so the two cannot answer Esc
+            // differently.
+            let cancel_handle = agent.cancel_handle();
             let sid = session_id.clone();
-            // The future lives in a block so its agent borrow ends
-            // before the outcome arm: the carry-failure fold there
-            // reads the store through `agent` again (contract 174
-            // revision).
-            let result = {
-                let partial_fut = run_partial_compact_command(
+            // Boxed for the same reason as the full `/compact` round: the
+            // enclosing TUI future lives on the main task's stack.
+            let spin = Box::pin(super::super::routes::drive_compaction_spinner(
+                run_partial_compact_command(
                     agent,
                     store.as_ref(),
                     sid.as_deref(),
                     direction,
                     pivot,
-                );
-                tokio::pin!(partial_fut);
-                loop {
-                    let elapsed = started.elapsed().as_secs();
-                    tokio::select! {
-                        biased;
-                        result_candidate = &mut partial_fut => {
-                            break result_candidate;
-                        }
-                        _ = shutdown_rx.changed() => {
-                            let _ = shutdown_rx.borrow();
-                            break Err("partial compaction canceled.".to_owned());
-                        }
-                        () = tokio::time::sleep(std::time::Duration::from_millis(
-                            COMPACT_SPINNER_TICK_MS,
-                        )) => {
-                            model.activity = model.activity.advance(elapsed);
-                            let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                        }
-                    }
-                }
-            };
+                ),
+                || Err("partial compaction canceled.".to_owned()),
+                "canceling partial compaction",
+                super::super::routes::SpinnerFaces {
+                    model,
+                    terminal,
+                    renderer,
+                    rx,
+                    router,
+                    prompt,
+                    shutdown_rx,
+                    cancel_handle: &cancel_handle,
+                },
+            ))
+            .await;
             model.activity = Activity {
                 running: false,
                 compacting: false,
                 ..model.activity
             };
-            match result {
+            super::super::routes::settle_compaction_spin(agent, spin.operator_cancel);
+            match spin.result {
                 Ok(outcome) => {
                     if let Some(child) = outcome.session_id {
                         *session_id = Some(child);
@@ -179,6 +177,9 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                         outcome.notice,
                     );
                     model.flush_text();
+                }
+                Err(_) if spin.operator_cancel => {
+                    model.info_notice("partial compaction canceled".to_owned());
                 }
                 Err(e) => {
                     model.error_notice(format!("Error compacting conversation: {e}"));

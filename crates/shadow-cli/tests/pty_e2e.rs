@@ -2188,6 +2188,122 @@ mod live_stream_gateway {
     }
 }
 
+/// A gateway whose FIRST request answers immediately and whose later requests
+/// park before the usage frame until `/release`.
+///
+/// The shape a `/compact` cancellation test needs: the ordinary turn has to
+/// complete (so there is a conversation to summarize), and the COMPACTION
+/// round's summary request has to hang long enough for the operator's Esc to
+/// arrive. The plain gateway's latch is one-shot — after its release every
+/// later request streams immediately — so it cannot produce both halves.
+mod compact_park_gateway {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+    use futures::stream::Stream;
+
+    use super::live_stream_gateway::Gateway;
+
+    // The frame vocabulary this file's gateways share (the deepseek adapter
+    // requires a usage frame or it fails the turn).
+    const TEXT_DONE: &str = r#"{"choices":[{"delta":{"content":"done-text"}}]}"#;
+    const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
+    const FINISH_FRAME: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+
+    /// Binds the app on an ephemeral localhost port and serves it in the
+    /// background (the sibling module's helper is private to it).
+    async fn serve(app: Router) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        port
+    }
+
+    #[derive(Clone)]
+    struct ParkState {
+        release: Arc<AtomicBool>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// The summary reply. The text only has to be non-empty — the test asserts
+    /// on the CANCELLATION, and a canceled round never persists the summary.
+    const SUMMARY_TEXT: &str = r#"{"choices":[{"delta":{"content":"SUMMARY-TEXT"}}]}"#;
+
+    async fn release_parked(State(state): State<ParkState>) -> StatusCode {
+        state.release.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    #[axum::debug_handler]
+    async fn chat(
+        State(state): State<ParkState>,
+        body: axum::body::Bytes,
+    ) -> Sse<std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>>
+    {
+        let n = state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let stream: std::pin::Pin<
+            Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        > = if n == 0 {
+            Box::pin(futures::stream::iter(vec![
+                Ok(Event::default().data(TEXT_DONE)),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ]))
+        } else {
+            let release = Arc::clone(&state.release);
+            Box::pin(futures::stream::unfold(
+                (release, 0usize),
+                |(release, phase)| async move {
+                    match phase {
+                        0 => Some((Ok(Event::default().data(SUMMARY_TEXT)), (release, 1usize))),
+                        1 => {
+                            while !release.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            Some((Ok(Event::default().data(USAGE_FRAME)), (release, 2usize)))
+                        }
+                        2 => Some((Ok(Event::default().data(FINISH_FRAME)), (release, 3usize))),
+                        _ => None,
+                    }
+                },
+            ))
+        };
+        Sse::new(stream)
+    }
+
+    pub async fn start_compact_park() -> Gateway {
+        let release = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(chat))
+            .route("/release", post(release_parked))
+            .with_state(ParkState {
+                release: Arc::clone(&release),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let port = serve(app).await;
+        Gateway { port, hits, bodies }
+    }
+}
+
 /// Spawns shadow against the mock gateway: the deepseek adapter is pointed
 /// at 127.0.0.1 via the env-layer config override (`base_url` is not a
 /// security key, so the environment layer may set it).
@@ -2441,6 +2557,20 @@ fn type_line(child: &mut std::process::Child, line: &str) {
     let stdin = child.stdin.as_mut().expect("stdin");
     stdin.write_all(line.as_bytes()).expect("write");
     stdin.flush().expect("flush");
+}
+
+/// The last slice of a PTY buffer, for assertion messages: the raw capture is
+/// tens of kilobytes of escape sequences, and dumping it on failure buries the
+/// assertion instead of explaining it.
+fn tail_of(capture: &str) -> String {
+    let keep = 1200;
+    let start = capture.len().saturating_sub(keep);
+    // Cut on a char boundary: the capture is UTF-8 and slicing mid-glyph
+    // would panic inside the failure message itself.
+    let start = (start..capture.len())
+        .find(|i| capture.is_char_boundary(*i))
+        .unwrap_or(capture.len());
+    format!("…{}", &capture[start..])
 }
 
 /// Polls until the activity row RE-RENDERS `idle` (a NEW occurrence over
@@ -3556,6 +3686,83 @@ async fn test_interrupt_without_queue_unchanged() {
     );
     let _ = screen;
     let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_compact_round_esc_cancels_the_round() {
+    // 2026-11-02 operator field finding: a manually triggered `/compact`
+    // could not be stopped. The spinner select had no key arm, so Esc sat in
+    // the input channel until the summary request answered — the footer
+    // advertised `esc to interrupt` the whole time.
+    //
+    // The real binary against a gateway that answers the ordinary turn and
+    // PARKS the compaction summary: without the fix this test can only ever
+    // see the park (no cancellation notice, never idle again).
+    let gateway = compact_park_gateway::start_compact_park().await;
+    let (mut guard, reader, _) = booted_child(gateway.port, spawn_shadow_with_gateway);
+    let child = guard.0.as_mut().expect("child");
+
+    // One completed turn, so the conversation has something to summarize.
+    type_line(child, "hello\r");
+    let done = wait_for(&reader, "done-text", Duration::from_secs(15));
+    assert!(done.contains("done-text"), "the turn ran: {done:?}");
+    let idle_baseline = reader.snapshot().matches("idle").count();
+
+    // `/compact` starts the round; its summary request parks on the gateway.
+    type_line(child, "/compact\r");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while gateway.hits.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the compaction round never reached the provider ({} requests)",
+            gateway.hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Esc ends the round. The notice the round lands is the operator-facing
+    // proof: the round really unwound instead of finishing quietly.
+    type_line(child, "\x1b");
+    let screen = wait_for_async(&reader, "compaction canceled", Duration::from_secs(15)).await;
+    assert!(
+        screen.contains("compaction canceled"),
+        "the round reports the cancellation: {}",
+        tail_of(&screen)
+    );
+    // And the session returns to idle, usable again — a cancelled round must
+    // not wedge the loop (the flag it set is cleared by the settle).
+    let after = wait_idle_arrival(&reader, idle_baseline, "the canceled compaction round");
+    assert!(
+        !after.contains("session cancelled"),
+        "the cancellation is not reported as a session failure: {}",
+        tail_of(&after)
+    );
+
+    // And the session still works: the cancel flag the round set must have
+    // been cleared, or the very next prompt would abort at its first
+    // checkpoint. The check counts OCCURRENCES — the buffer already holds the
+    // first turn's `done-text`, so a plain needle wait would pass vacuously.
+    let _ = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await;
+    // This gateway answers every request after the first with SUMMARY-TEXT,
+    // so that is what the second turn's reply carries.
+    let baseline = after.matches("SUMMARY-TEXT").count();
+    type_line(child, "second turn\r");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("SUMMARY-TEXT").count() > baseline {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session keeps working after a cancelled compaction: {}",
+            tail_of(&now)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

@@ -212,6 +212,243 @@ fn on_compact_select(ctx: RouteCtx<'_>) -> RouteOutcome {
     RouteOutcome::Handled
 }
 
+/// What one key press asks of a compaction spinner loop (the `/compact` round
+/// and the `/compact select` direction round — one decision for both, so the
+/// two cannot answer Esc differently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactSpinKey {
+    /// Keep waiting for the round.
+    Continue,
+    /// The operator asked to abandon the round (Esc / Ctrl-C).
+    Cancel,
+}
+
+/// Routes one key press received while a compaction round owns the loop.
+///
+/// The spinner select used to expose NO key arm at all: keys piled up in the
+/// channel and reached the idle loop only after the round returned, so Esc —
+/// the key the footer advertises (`esc to interrupt`, since the round sets
+/// `activity.running`) — did nothing until the provider answered. The arm
+/// reads the SAME [`key_router`] the idle and turn loops read, so an Esc means
+/// interrupt in every loop state and the editor keys keep working: typing
+/// during a round still lands in the prompt instead of being swallowed by the
+/// new arm (the bang-exec precedent, contract 141).
+///
+/// `Submit` hands the line to the queue rather than routing it inline: the
+/// round owns `agent`, and the FIFO drain behind the round routes it exactly
+/// as a submitted line (the 223 chain).
+pub(super) fn compact_spin_key(
+    event: &Event,
+    router: &mut RouterState,
+    prompt: &mut crate::editing::LineEdit,
+    model: &mut Model,
+) -> CompactSpinKey {
+    let action = key_router(event, router, true, prompt.text(), prompt.cursor());
+    let mut edited = false;
+    match action {
+        UiAction::Interrupt => return CompactSpinKey::Cancel,
+        UiAction::Scroll(delta) => model.scroll_by(delta),
+        UiAction::ToggleLatestTool => {
+            model.toggle_latest_tool();
+        }
+        UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
+        UiAction::HelpToggle => model.help = !model.help,
+        UiAction::Char(c) => {
+            prompt.insert(&c.to_string());
+            edited = true;
+        }
+        UiAction::Insert(text) => {
+            prompt.insert(&text);
+            edited = true;
+        }
+        UiAction::Backspace => {
+            prompt.backspace();
+            edited = true;
+        }
+        UiAction::DeleteForward => {
+            prompt.delete_forward();
+            edited = true;
+        }
+        UiAction::CaretLeft => {
+            prompt.left();
+        }
+        UiAction::CaretRight => {
+            prompt.right();
+        }
+        UiAction::CaretUp => {
+            prompt.caret_up();
+        }
+        UiAction::CaretDown => {
+            prompt.caret_down();
+        }
+        UiAction::CaretHome => prompt.line_home(),
+        UiAction::CaretEnd => prompt.line_end(),
+        UiAction::KillToLineStart => {
+            prompt.kill_to_line_start();
+            edited = true;
+        }
+        UiAction::Newline { eat_backslash } => {
+            prompt.newline(eat_backslash);
+            edited = true;
+        }
+        // Nothing to do: recall and the completion menu belong to the idle
+        // surface (the round never opened a menu, and re-reading the history
+        // log mid-round would buy nothing while the editor is only a staging
+        // area); `Exit` arms the double-Ctrl-C confirmation only while idle,
+        // so `running = true` never yields it; mode cycling and the subagent
+        // view need state this loop does not own.
+        UiAction::HistoryPrevious
+        | UiAction::HistoryNext
+        | UiAction::Exit
+        | UiAction::CycleMode
+        | UiAction::OpenSubagentView
+        | UiAction::None => {}
+        UiAction::Submit(line) => {
+            let line = line.trim().to_owned();
+            prompt.clear();
+            edited = true;
+            // A line submitted mid-round waits its turn: refusing it outright
+            // would DROP what the operator typed, and the idle loop drains the
+            // queue the moment the round returns. The cap is the queue's own
+            // (32 lines) — a full queue keeps the text in the editor.
+            if !line.is_empty() && !model.queued.push(line.clone()) {
+                prompt.replace_text(&line);
+                model.warn_notice(
+                    "queued-input queue is full: the line stays in the editor".to_owned(),
+                );
+            }
+        }
+    }
+    if edited {
+        // The round paints its own frames, so the render copy is synced here
+        // instead of by the idle loop's per-frame `sync_frame`: otherwise the
+        // text lands in the editor and stays invisible until the round ends.
+        model.prompt.clear();
+        model.prompt.push_str(prompt.text());
+        model.prompt_caret = prompt.cursor();
+    }
+    CompactSpinKey::Continue
+}
+
+/// What one compaction spinner loop produced: the round's own result plus the
+/// two facts only the loop knows — whether the OPERATOR asked to abandon it
+/// (a cancel is not a failure, and the flag it set must be cleared), and
+/// nothing else, since the shutdown face builds its own result.
+pub(super) struct SpinnerOutcome<T> {
+    /// The compaction round's result (its own `Err` on a cancel).
+    pub result: T,
+    /// The operator pressed Esc / Ctrl-C to abandon the round.
+    pub operator_cancel: bool,
+}
+
+/// The collaborators one spinner loop paints and listens through — a bag, so
+/// the two call sites (`/compact` and the `/compact select` direction round)
+/// cannot drift on which faces the loop drives.
+pub(super) struct SpinnerFaces<'a> {
+    pub model: &'a mut Model,
+    pub terminal: &'a mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    pub renderer: &'a Renderer,
+    pub rx: &'a mut tokio::sync::mpsc::Receiver<Event>,
+    pub router: &'a mut RouterState,
+    pub prompt: &'a mut crate::editing::LineEdit,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    pub cancel_handle: &'a shadow_core::agent::CancelHandle,
+}
+
+/// Drives one compaction round to a conclusion while the operator can still
+/// see it and act on it.
+///
+/// The loop used to select ONLY over the round, the shutdown watch and the
+/// frame tick: keys piled up in the channel until the provider answered, so
+/// Esc — the key the footer advertises (`esc to interrupt`, since the round
+/// sets `activity.running`) — did nothing for the whole round. Now the key arm
+/// is part of the same select, and `cancel_handle` (taken from the agent
+/// BEFORE this future is built, because the round borrows it) is what makes the
+/// cancel real: the round's own cancel checkpoint returns `LoopError::Cancelled`
+/// so nothing is persisted and the parent identity stands.
+///
+/// The two shared here also keep the arm ORDER in one place — the round first
+/// (a completed round never loses to a racing tick), then the shutdown watch,
+/// then keys, then the paint tick — which is behaviour, not style
+/// (the shadow-145 lesson that put the watch in this select at all).
+pub(super) async fn drive_compaction_spinner<T, F>(
+    round: F,
+    abandon: impl FnOnce() -> T,
+    cancel_notice: &str,
+    faces: SpinnerFaces<'_>,
+) -> SpinnerOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let SpinnerFaces {
+        model,
+        terminal,
+        renderer,
+        rx,
+        router,
+        prompt,
+        mut shutdown_rx,
+        cancel_handle,
+    } = faces;
+    let started = std::time::Instant::now();
+    tokio::pin!(round);
+    let mut operator_cancel = false;
+    let mut key_feed_open = true;
+    let result = loop {
+        let elapsed = started.elapsed().as_secs();
+        tokio::select! {
+            biased;
+            done = &mut round => break done,
+            _ = shutdown_rx.changed() => {
+                // The session is going down: abandon the round (the future
+                // is dropped here; a round persists nothing until it
+                // returns, so no half-persisted state exists).
+                let _ = shutdown_rx.borrow();
+                break abandon();
+            }
+            event = rx.recv(), if key_feed_open => {
+                let Some(event) = event else {
+                    // The reader task is gone: no more keys will ever
+                    // arrive. Disable the arm instead of re-polling a
+                    // closed channel, which would spin this select hot.
+                    key_feed_open = false;
+                    continue;
+                };
+                if compact_spin_key(&event, router, prompt, model) == CompactSpinKey::Cancel {
+                    operator_cancel = true;
+                    cancel_handle.cancel();
+                    model.info_notice(format!("{cancel_notice}\u{2026}"));
+                }
+                let _ = terminal.draw(|frame| renderer.draw(frame, model));
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(
+                COMPACT_SPINNER_TICK_MS,
+            )) => {
+                model.activity = model.activity.advance(elapsed);
+                let _ = terminal.draw(|frame| renderer.draw(frame, model));
+            }
+        }
+    };
+    SpinnerOutcome {
+        result,
+        operator_cancel,
+    }
+}
+
+/// Ends a spinner round by clearing the cancel flag THE OPERATOR asked for.
+///
+/// A round abandoned with Esc leaves the loop's flag set (that is what made
+/// `compact_session`'s checkpoint unwind), so it must be cleared here — the
+/// reset is generation-guarded, so a newer cancel arriving in between still
+/// stands. Skipping it would abort the very next prompt at its first
+/// checkpoint, which reads as a spontaneously broken session. A shutdown round
+/// set no flag of ours and is left alone.
+pub(super) fn settle_compaction_spin(agent: &AgentLoop, operator_cancel: bool) {
+    if operator_cancel {
+        agent.reset();
+    }
+}
+
 async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOutcome {
     let RouteCtx {
         agent,
@@ -220,9 +457,12 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
         renderer,
         store,
         session_id,
-        mut shutdown_rx,
+        shutdown_rx,
         recaller,
         memory_tx,
+        rx,
+        prompt,
+        router,
         ..
     } = ctx;
     // The production compactor resolves the loop's own (window,
@@ -238,57 +478,52 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
         streaming: false,
         ..model.activity
     };
-    // The round runs under the local spinner select: the
-    // future borrows `agent` for the arm's scope only —
-    // no boxing, no 'static requirement — while the tick
-    // keeps the header animating and the shutdown watch
-    // stays observable (the shadow-145 lesson).
-    let started = std::time::Instant::now();
+    // The cancel route for a round the operator abandons: the handle reaches
+    // the loop's own (flag, epoch) pair WITHOUT borrowing `agent` — the round
+    // future holds that borrow — which is the same reach the rpc face's
+    // concurrent cancel uses. Flipping it makes `compact_session`'s own cancel
+    // arm return `LoopError::Cancelled`, so the round unwinds through the real
+    // path (no half-applied store, nothing persisted) instead of being dropped
+    // mid-flight here.
+    let cancel_handle = agent.cancel_handle();
     // The session id is cloned so the outcome arm can
     // reassign the pointer after the future completes.
     let sid = session_id.clone();
-    // The future lives in a block so its agent borrow ends before
-    // the outcome arm: the carry-failure fold there reads the
-    // store through `agent` again (contract 174 revision).
-    let result = {
-        let compact_fut = run_compact_command(
+    // The future is built in this expression so its `agent` borrow ends with
+    // it: the outcome arm below reads the store through `agent` again (the
+    // carry-failure fold, contract 174 revision).
+    // Boxed: the round future is large (it owns the summary request), and the
+    // enclosing TUI future is held on the main task's stack — the same
+    // `Box::pin` trade `main` already makes for the turn driver.
+    let spin = Box::pin(drive_compaction_spinner(
+        run_compact_command(
             agent,
             store,
             sid.as_deref(),
             instructions.as_deref(),
             &compactor,
-        );
-        tokio::pin!(compact_fut);
-        loop {
-            let elapsed = started.elapsed().as_secs();
-            tokio::select! {
-                biased;
-                result_candidate = &mut compact_fut => {
-                    break result_candidate;
-                }
-                _ = shutdown_rx.changed() => {
-                    // The session is going down: abandon the
-                    // round (the future is dropped here; the
-                    // round persists nothing until it returns,
-                    // so no half-persisted state exists).
-                    let _ = shutdown_rx.borrow();
-                    break Err("compaction canceled.".to_owned());
-                }
-                () = tokio::time::sleep(std::time::Duration::from_millis(
-                    COMPACT_SPINNER_TICK_MS,
-                )) => {
-                    model.activity = model.activity.advance(elapsed);
-                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                }
-            }
-        }
-    };
+        ),
+        || Err("compaction canceled.".to_owned()),
+        "canceling compaction",
+        SpinnerFaces {
+            model,
+            terminal,
+            renderer,
+            rx,
+            router,
+            prompt,
+            shutdown_rx,
+            cancel_handle: &cancel_handle,
+        },
+    ))
+    .await;
     model.activity = Activity {
         running: false,
         compacting: false,
         ..model.activity
     };
-    match result {
+    settle_compaction_spin(agent, spin.operator_cancel);
+    match spin.result {
         Ok(outcome) => {
             // The compacted continuation writes into the forked
             // child: switch the active session pointer so every
@@ -332,6 +567,14 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
             // event. ctx% stays on the real post-compaction size —
             // the round already dropped the anchor and republished.
             model.reset_usage_flow();
+        }
+        // A cancel the OPERATOR asked for is not a failure: reporting it as
+        // `Error compacting conversation: session cancelled` would read as a
+        // broken round right after they pressed the key advertised for it.
+        // The round really was abandoned (nothing was persisted, the parent
+        // identity stands), so the honest face is the info notice.
+        Err(_) if spin.operator_cancel => {
+            model.info_notice("compaction canceled".to_owned());
         }
         Err(e) => {
             model.error_notice(format!("Error compacting conversation: {e}"));
@@ -1571,4 +1814,117 @@ fn bang_handle_key(raw: &Event, ctx: BangKeyCtx<'_>) -> BangKeyOutcome {
         | UiAction::HistoryNext => {}
     }
     BangKeyOutcome::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use super::{CompactSpinKey, compact_spin_key};
+    use crate::editing::LineEdit;
+    use crate::interactive::RouterState;
+    use shadow_tui::render::Model;
+
+    fn press(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn test_compact_spin_key_esc_cancels_the_round() {
+        // 2026-11-02 operator field finding: the `/compact` spinner select
+        // exposed no key arm at all, so Esc — the key the footer advertises
+        // while a round runs — did nothing until the provider answered. The
+        // decision reads the SAME router the idle and turn loops read, so a
+        // running Esc means interrupt in every loop state.
+        let mut router = RouterState::default();
+        let mut prompt = LineEdit::new();
+        let mut model = Model::new();
+        assert_eq!(
+            compact_spin_key(&press(KeyCode::Esc), &mut router, &mut prompt, &mut model),
+            CompactSpinKey::Cancel,
+            "Esc ends the round"
+        );
+        // Ctrl-C is the same interrupt face in every running loop.
+        assert_eq!(
+            compact_spin_key(
+                &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                &mut router,
+                &mut prompt,
+                &mut model
+            ),
+            CompactSpinKey::Cancel,
+            "Ctrl-C ends the round too"
+        );
+    }
+
+    #[test]
+    fn test_compact_spin_key_keeps_typing_and_queuing() {
+        // The new key arm must not swallow the editor: typing during a round
+        // lands in the prompt (the bang-exec precedent, contract 141), and a
+        // submitted line JOIN THE QUEUE instead of being routed inline — the
+        // round owns `agent`, so the FIFO drain behind the round is the only
+        // place the line can be routed.
+        let mut router = RouterState::default();
+        let mut prompt = LineEdit::new();
+        let mut model = Model::new();
+        assert_eq!(
+            compact_spin_key(
+                &press(KeyCode::Char('h')),
+                &mut router,
+                &mut prompt,
+                &mut model
+            ),
+            CompactSpinKey::Continue
+        );
+        assert_eq!(prompt.text(), "h", "characters still reach the editor");
+        assert_eq!(
+            model.prompt, "h",
+            "the render copy is synced inside the loop: the round paints \
+             its own frames instead of the idle per-frame sync"
+        );
+        assert_eq!(
+            compact_spin_key(&press(KeyCode::Enter), &mut router, &mut prompt, &mut model),
+            CompactSpinKey::Continue,
+            "Enter during the round is not a cancel"
+        );
+        assert_eq!(prompt.text(), "", "the submitted line leaves the editor");
+        let queued = model.queued.pop_first().expect("the line queued");
+        assert_eq!(queued.text, "h");
+        assert!(
+            model.queued.pop_first().is_none(),
+            "exactly one line was queued"
+        );
+    }
+
+    #[test]
+    fn test_compact_spin_key_never_cancels_on_navigation_keys() {
+        // Navigation and paging keys reach the round too (the router maps a
+        // RUNNING Up/Down to the caret and Page keys to a scroll); what they
+        // must never do is end the round. On the empty single-line buffer the
+        // caret moves are no-ops, so the assertion is on the decision and on
+        // the prompt staying untouched.
+        let mut router = RouterState::default();
+        let mut prompt = LineEdit::new();
+        let mut model = Model::new();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Tab,
+        ] {
+            assert_eq!(
+                compact_spin_key(&press(code), &mut router, &mut prompt, &mut model),
+                CompactSpinKey::Continue,
+                "{code:?} never cancels the round"
+            );
+        }
+        assert!(
+            prompt.text().is_empty(),
+            "no navigation key edits the prompt"
+        );
+        assert!(model.queued.pop_first().is_none(), "nothing is queued");
+    }
 }

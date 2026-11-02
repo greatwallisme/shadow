@@ -4989,8 +4989,11 @@ impl Model {
     /// orphaned pending card (its result never landed) stays static
     /// instead of re-arming with the next turn's clock.
     pub fn clear_live_tool_cards(&mut self) {
+        let mut touched = false;
         for block in &mut self.blocks {
-            if let TimelineBlock::Tool { card, .. } = block {
+            if let TimelineBlock::Tool { card, height } = block
+                && card.live
+            {
                 // Retiring `live` is the WHOLE archival: `ToolCard::is_running`
                 // gates on it, so an interrupted call (no result, ever) stops
                 // being running, stops being advanced, and renders no duration
@@ -4999,8 +5002,19 @@ impl Model {
                 // because two other faces still want it: the delegation rows'
                 // `Interrupted` freeze reads `started_at`, and a resolved
                 // card's finished face never consulted it in the first place.
+                //
+                // The retirement SHRINKS the head text (the live tail goes
+                // away), so the row memos are dropped with it: a bound left
+                // over from the running measurement would keep counting rows
+                // that no longer exist and hold blank rows at the timeline's
+                // tail.
                 card.live = false;
+                height.invalidate();
+                touched = true;
             }
+        }
+        if touched {
+            self.invalidate_wrapped_height();
         }
     }
 
@@ -5300,18 +5314,30 @@ impl Model {
     /// or evicted call id is ignored silently — a start for a card the
     /// timeline no longer holds is bookkeeping, not a fold error worth a
     /// warning notice.
+    ///
+    /// The fold GROWS the head text (` · 0ms` appears in the duration slot),
+    /// so both height memos are dropped here: a long command whose head filled
+    /// N rows while queued now needs N+1, and a scroll bound computed from the
+    /// queued measurement stays a row short — the Paragraph then clips the
+    /// wrap continuation, which is exactly the row carrying the live clock.
+    /// The operator-reported field shape (2026-11-02): a long `Bash(...)` head
+    /// showed neither its second row nor its elapsed time for the whole run,
+    /// and both appeared the instant the result landed (the result fold
+    /// invalidates, this one did not).
     fn apply_tool_call_started(
         &mut self,
         call_id: &str,
         started_at: chrono::DateTime<chrono::Utc>,
     ) {
         for block in &mut self.blocks {
-            if let TimelineBlock::Tool { card, .. } = block
+            if let TimelineBlock::Tool { card, height } = block
                 && card.call_id == call_id
             {
                 card.started = true;
                 card.started_at = Some(started_at);
                 card.live_elapsed_ms = Some(0);
+                height.invalidate();
+                self.invalidate_wrapped_height();
                 return;
             }
         }
@@ -9336,6 +9362,24 @@ mod tests {
         )
     }
 
+    /// A bash command sized so the card head straddles one row wrap boundary:
+    /// the drawn head is `● Bash(<command>)` (8 cells of scaffolding) while
+    /// queued and `● Bash(<command>) · 0ms` (14) once running, so a command of
+    /// `width - 10` cells fills exactly one row before the start fold and
+    /// overflows onto a second after it. Spaces separate the tokens so the
+    /// wrapper has break opportunities and the split is a genuine word wrap.
+    fn long_command_for(width: usize) -> String {
+        let target = width.saturating_sub(10);
+        let mut command = String::from("cd /w &&");
+        while command.len() + 5 <= target {
+            command.push_str(" ab");
+        }
+        while command.len() < target {
+            command.push('c');
+        }
+        command
+    }
+
     fn render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
@@ -10839,6 +10883,123 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("\u{b7} ") && l.contains("Bash")),
             "no duration tail without the field: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_started_fold_regrows_the_bound_for_a_long_head() {
+        // 2026-11-02 operator field finding: a long `Bash(<command>)` head
+        // showed NEITHER its wrap continuation NOR its elapsed time for the
+        // whole run, and both appeared the moment the result landed. The
+        // queued head (no duration tail) fit one row, the running head (` ·
+        // 0ms`) needs two, and the start fold never dropped the height memos
+        // — so the scroll bound stayed a row short and the Paragraph clipped
+        // exactly the row carrying the live clock. The fold now invalidates,
+        // and the bound must equal what the row family really needs.
+        //
+        // The command is sized to straddle the boundary exactly: the head's
+        // fixed cells are `● Bash(` + `)` (8) queued and those plus ` · 0ms`
+        // (14) running, so at `width` a command of `width - 10` cells fits
+        // while queued and overflows once the tail lands.
+        let width: u16 = 100;
+        let command = long_command_for(width as usize);
+        let head_cells = |model: &Model| {
+            let Some(TimelineBlock::Tool { card, .. }) = model.blocks.back() else {
+                panic!("the last block is the tool card");
+            };
+            super::tool_card_row_texts(card, &[], width as usize).join("\n")
+        };
+        let mut model = Model::new();
+        // The frame measured the QUEUED card at this width: that measurement
+        // is the stale bound the fix has to drop.
+        model.apply(ev_with_ts(
+            2,
+            preview_ts(),
+            EventKind::ToolCall {
+                call_id: "call_long".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({"command": command}),
+            },
+        ));
+        model.cache.resize(width, 20);
+        let queued = head_cells(&model);
+        assert_eq!(
+            super::wrap_rows_ratatui([queued.as_str()], width as usize),
+            1,
+            "premise: the queued head fits one row"
+        );
+        let queued_bound = model.wrapped_height();
+        model.apply(ev_with_ts(
+            3,
+            preview_ts(),
+            EventKind::ToolCallStarted {
+                call_id: "call_long".to_owned(),
+                tool_name: "bash".to_owned(),
+            },
+        ));
+        let running = head_cells(&model);
+        assert_eq!(
+            super::wrap_rows_ratatui([running.as_str()], width as usize),
+            2,
+            "premise: the running tail pushes the head onto a second row"
+        );
+        assert_eq!(
+            model.wrapped_height(),
+            queued_bound + 1,
+            "the start fold regrows the bound by the row the tail added"
+        );
+        // And the drawn frame really shows that second row, tail included —
+        // the operator-visible half of the same fact. The head WRAPS, so the
+        // clock sits on its own continuation row: the assertion is on the
+        // drawn rows that carry it, not on one row containing both halves.
+        let lines = render_lines(&mut model, width, 12);
+        let drawn = lines.join("\n");
+        assert!(
+            drawn.contains("Bash(cd /w &&"),
+            "the head's first row renders: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("0ms")),
+            "the wrap continuation row carries the live clock instead of being clipped: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_archive_fold_shrinks_the_bound_back_to_the_queued_row_count() {
+        // The mirror of the start fold: retiring `live` removes the tail, so a
+        // bound left over from the running measurement would count a row that
+        // no longer exists and leave a blank row at the timeline's tail.
+        // (Contract 236's archival face, height-memo half.)
+        let width: u16 = 100;
+        let command = long_command_for(width as usize);
+        let mut model = Model::new();
+        model.apply(ev_with_ts(
+            2,
+            preview_ts(),
+            EventKind::ToolCall {
+                call_id: "call_long".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({"command": command}),
+            },
+        ));
+        model.cache.resize(width, 20);
+        let queued_bound = model.wrapped_height();
+        model.apply(ev_with_ts(
+            3,
+            preview_ts(),
+            EventKind::ToolCallStarted {
+                call_id: "call_long".to_owned(),
+                tool_name: "bash".to_owned(),
+            },
+        ));
+        assert_eq!(model.wrapped_height(), queued_bound + 1);
+        model.clear_live_tool_cards();
+        assert_eq!(
+            model.wrapped_height(),
+            queued_bound,
+            "the archived head renders no tail, so its bound returns to the queued count"
         );
     }
 

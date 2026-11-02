@@ -2793,3 +2793,106 @@ fn guard_spec_continuation_detection_bites() {
         );
     }
 }
+
+/// The production source of one file under `src/`, with its test module
+/// stripped (a structural guard must read what ships, never its own fixture
+/// or a `#[cfg(test)]` body).
+fn production_source(relative: &str) -> String {
+    let source = workspace_source(relative);
+    source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&source)
+        .to_owned()
+}
+
+/// Slices the body of an item, stopping at the first closing brace that (a)
+/// sits in the item's own indentation column and (b) ends its line. Brace
+/// counting would run into the nested blocks these handlers contain (and a
+/// `}` inside a string literal would derail it); the indentation of the
+/// closing brace is what actually terminates a Rust item, and the
+/// end-of-line requirement is what skips the struct-destructuring lines
+/// (`    } = ctx;`) that share the column without ending anything.
+fn fn_body<'a>(source: &'a str, signature_needle: &str, indent: usize) -> &'a str {
+    let start = source
+        .find(signature_needle)
+        .unwrap_or_else(|| panic!("{signature_needle} exists in the production source"));
+    let closing = format!("\n{}}}\n", " ".repeat(indent));
+    let rest = &source[start..];
+    let end = rest
+        .find(&closing)
+        .unwrap_or_else(|| panic!("{signature_needle} body terminates"));
+    &rest[..end]
+}
+
+#[test]
+fn test_compact_spinner_loop_reads_keys_and_cancels() {
+    // 2026-11-02 operator field finding: Esc could not end a `/compact` round.
+    // The spinner select selected only over the round future, the shutdown
+    // watch and the frame tick — an entered key sat in the channel until the
+    // provider answered, so the `esc to interrupt` hint in the footer named a
+    // key no arm consumed. The arm AND the cancel reach now live in the ONE
+    // shared driver (both loops would otherwise answer Esc differently); let
+    // it lose either half and this fails.
+    let routes = production_source("src/interactive/routes.rs");
+    let panels = production_source("src/interactive/input/panels.rs");
+    let driver = fn_body(&routes, "pub(super) async fn drive_compaction_spinner<", 0);
+    assert!(
+        driver.contains("event = rx.recv(), if key_feed_open"),
+        "the spinner select reads keys (guarded, so a closed channel cannot spin it hot)"
+    );
+    assert!(
+        driver.contains("key_feed_open = false"),
+        "the arm retires itself when the key feed closes instead of re-polling it"
+    );
+    assert!(
+        driver.contains("cancel_handle.cancel()"),
+        "the key arm reaches the loop's cancel pair"
+    );
+    assert!(
+        driver.contains("compact_spin_key("),
+        "the key decision comes from the one shared router"
+    );
+    // Both compaction loops go through that driver — a loop that spins on its
+    // own select again is the defect returning under a different name.
+    for (file, source, signature) in [
+        ("active routes.rs", &routes, "async fn on_compact("),
+        ("input/panels.rs", &panels, "async fn compact_direction("),
+    ] {
+        let body = fn_body(source, signature, 4);
+        assert!(
+            body.contains("drive_compaction_spinner("),
+            "{file}: the round runs under the shared spinner driver"
+        );
+        assert!(
+            body.contains("agent.cancel_handle()")
+                || body.contains("cancel_handle = agent.cancel_handle()"),
+            "{file}: the cancel handle is taken BEFORE the round future borrows the agent"
+        );
+        assert!(
+            body.contains("settle_compaction_spin(agent, spin.operator_cancel)"),
+            "{file}: the round clears the cancel IT set, so the next prompt is not aborted"
+        );
+    }
+    // The clearing itself is shared (one place to get the generation-guard
+    // reasoning right), and it is really a conditional reset — a helper that
+    // dropped either half would either abort the next prompt or lose the
+    // operator's Esc.
+    let settle = fn_body(&routes, "pub(super) fn settle_compaction_spin(", 0);
+    assert!(
+        settle.contains("if operator_cancel {") && settle.contains("agent.reset()"),
+        "the settle clears the flag only when the operator asked to cancel"
+    );
+    // The shared decision routes through `key_router` — the single key map the
+    // idle and turn loops read — rather than a hand-rolled Esc test: that is
+    // what makes "Esc means interrupt in every running loop" one fact.
+    let decision = fn_body(&routes, "pub(super) fn compact_spin_key(", 0);
+    assert!(
+        decision.contains("key_router(event, router, true,"),
+        "the decision asks the shared router with `running = true`"
+    );
+    assert!(
+        decision.contains("UiAction::Interrupt => return CompactSpinKey::Cancel"),
+        "the interrupt action IS the cancel: no second Esc vocabulary"
+    );
+}
