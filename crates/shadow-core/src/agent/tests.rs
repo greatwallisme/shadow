@@ -2634,6 +2634,7 @@ async fn test_compaction_event_has_dedicated_turn_id() {
             &crate::compaction::FileState::default(),
             None,
             None,
+            None,
         )
         .await
         .expect("compacts");
@@ -2666,6 +2667,7 @@ async fn test_turn_id_after_compaction_unaffected() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -2797,6 +2799,7 @@ async fn test_compact_busy_returns_error() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -11175,7 +11178,7 @@ async fn test_manual_compact_restores_recent_files() {
         .compactor_cloned()
         .expect("compactor wired");
     let result = loop_
-        .compact_session(&compactor, &file_state, None, None)
+        .compact_session(&compactor, &file_state, None, None, None)
         .await;
     let events = result.expect("manual round succeeds");
     assert!(
@@ -11220,7 +11223,7 @@ async fn test_manual_compact_not_gated_by_auto_breaker() {
         .expect("compactor wired");
     let file_state = loop_.compaction.file_state().clone();
     let result = loop_
-        .compact_session(&compactor, &file_state, None, None)
+        .compact_session(&compactor, &file_state, None, None, None)
         .await;
     assert!(
         matches!(result, Err(super::LoopError::CompactionFailed(_))),
@@ -13088,6 +13091,7 @@ async fn test_compact_session_manual_reason_unchanged() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -16478,6 +16482,7 @@ async fn test_manual_compact_fires_post_compact_hook() {
             &crate::compaction::FileState::default(),
             None,
             None,
+            None,
         )
         .await
         .expect("compacts");
@@ -18383,6 +18388,7 @@ async fn test_partial_runs_post_compact_restore() {
             &seqs,
             crate::compaction::PartialDirection::From,
             1,
+            None,
         )
         .await
         .expect("partial round runs");
@@ -18462,6 +18468,7 @@ async fn test_partial_round_aborts_on_the_loop_cancel() {
             &seqs,
             crate::compaction::PartialDirection::From,
             1,
+            None,
         )
         .await
         .expect_err("the hanging round was cancelled");
@@ -18480,6 +18487,48 @@ async fn test_partial_round_aborts_on_the_loop_cancel() {
         revision_before,
         "no rebuild was applied"
     );
+}
+
+#[tokio::test]
+async fn test_round_cancel_does_not_touch_the_session_or_the_delegations() {
+    // 2026-11-02 follow-up. Cancelling a compaction round must be scoped to
+    // the round: the loop's SESSION flag is handed to the subagent runtime in
+    // `build_agent` (contract 188), so every detached `task` delegation polls
+    // it and would die with a round the operator only meant to abandon. The
+    // round token therefore lives apart from the session pair, and the round
+    // must honour BOTH: the session flag for a real interrupt, the token for
+    // the spinner's Esc.
+    let (mut loop_, compactor, messages, seqs, _guard) = hanging_partial_round_loop();
+    let session_flag = loop_.cancel_signal();
+    let session_before = session_flag.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(!session_before, "premise: the session flag starts clear");
+    let round = super::RoundCancel::new();
+    let waiter = round.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        waiter.cancel();
+    });
+    let error = loop_
+        .compact_partial_session(
+            &compactor,
+            &crate::compaction::FileState::default(),
+            messages,
+            &seqs,
+            crate::compaction::PartialDirection::From,
+            1,
+            Some(&round),
+        )
+        .await
+        .expect_err("the hanging round was cancelled");
+    assert!(
+        matches!(error, super::LoopError::Cancelled),
+        "the round honours its own token: {error}"
+    );
+    assert!(
+        !session_flag.load(std::sync::atomic::Ordering::SeqCst),
+        "the session flag (shared with the subagent runtime) was never armed"
+    );
+    assert!(round.is_cancelled(), "the round token was the one armed");
 }
 
 #[tokio::test]
@@ -18505,6 +18554,7 @@ async fn test_cancelled_manual_round_clears_its_announcement() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -18538,6 +18588,7 @@ async fn test_pivot_at_end_rejected() {
             &seqs,
             crate::compaction::PartialDirection::From,
             99,
+            None,
         )
         .await
         .expect_err("unknown pivot rejected");
@@ -18575,6 +18626,7 @@ async fn test_partial_failure_atomic_no_events() {
             &seqs,
             crate::compaction::PartialDirection::From,
             1,
+            None,
         )
         .await
         .expect_err("failing generator");
@@ -18855,6 +18907,7 @@ async fn test_manual_compact_resets_collapse_store() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -19461,6 +19514,7 @@ async fn test_subagent_compact_uses_own_compactor() {
             &crate::compaction::FileState::default(),
             None,
             None,
+            None,
         )
         .await
         .expect("child compaction runs on its own instance");
@@ -19618,6 +19672,7 @@ async fn test_main_compact_resets_only_enumerated_state() {
         .compact_session(
             &compacted_compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )
@@ -19884,6 +19939,7 @@ async fn test_every_enumerated_reset_surface_has_a_probe_and_clears() {
         .compact_session(
             &compactor,
             &crate::compaction::FileState::default(),
+            None,
             None,
             None,
         )

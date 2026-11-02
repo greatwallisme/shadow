@@ -362,7 +362,11 @@ pub(super) struct SpinnerFaces<'a> {
     pub router: &'a mut RouterState,
     pub prompt: &'a mut crate::editing::LineEdit,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    pub cancel_handle: &'a shadow_core::agent::CancelHandle,
+    /// The round's OWN cancel token. Never the session-level handle: that flag
+    /// is shared with the subagent runtime (contract 188), so cancelling a
+    /// compaction round through it would also abort unrelated detached
+    /// delegations that are meant to outlive their turn.
+    pub round_cancel: &'a shadow_core::agent::RoundCancel,
     /// Whether the caller drains the queued-line FIFO (contract 223) once this
     /// round returns.
     ///
@@ -383,10 +387,10 @@ pub(super) struct SpinnerFaces<'a> {
 /// frame tick: keys piled up in the channel until the provider answered, so
 /// Esc — the key the footer advertises (`esc to interrupt`, since the round
 /// sets `activity.running`) — did nothing for the whole round. Now the key arm
-/// is part of the same select, and `cancel_handle` (taken from the agent
-/// BEFORE this future is built, because the round borrows it) is what makes the
-/// cancel real: the round's own cancel checkpoint returns `LoopError::Cancelled`
-/// so nothing is persisted and the parent identity stands.
+/// is part of the same select, and `round_cancel` is what makes the cancel
+/// real: the round's own checkpoint returns `LoopError::Cancelled` so nothing is
+/// persisted and the parent identity stands. The token is the round's own, not
+/// the loop's session flag — see [`SpinnerFaces::round_cancel`].
 ///
 /// The two shared here also keep the arm ORDER in one place — the round first
 /// (a completed round never loses to a racing tick), then the shutdown watch,
@@ -414,7 +418,7 @@ where
         router,
         prompt,
         mut shutdown_rx,
-        cancel_handle,
+        round_cancel,
         queue_drains,
     } = faces;
     let started = std::time::Instant::now();
@@ -464,7 +468,7 @@ where
                     // for a round that is already unwinding.
                     if !operator_cancel {
                         operator_cancel = true;
-                        cancel_handle.cancel();
+                        round_cancel.cancel();
                         model.info_notice(format!("{cancel_notice}\u{2026}"));
                     }
                 }
@@ -483,20 +487,6 @@ where
     SpinnerOutcome {
         result,
         operator_cancel,
-    }
-}
-
-/// Ends a spinner round by clearing the cancel flag THE OPERATOR asked for.
-///
-/// A round abandoned with Esc leaves the loop's flag set (that is what made
-/// `compact_session`'s checkpoint unwind), so it must be cleared here — the
-/// reset is generation-guarded, so a newer cancel arriving in between still
-/// stands. Skipping it would abort the very next prompt at its first
-/// checkpoint, which reads as a spontaneously broken session. A shutdown round
-/// set no flag of ours and is left alone.
-pub(super) fn settle_compaction_spin(agent: &AgentLoop, operator_cancel: bool) {
-    if operator_cancel {
-        agent.reset();
     }
 }
 
@@ -529,14 +519,13 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
         streaming: false,
         ..model.activity
     };
-    // The cancel route for a round the operator abandons: the handle reaches
-    // the loop's own (flag, epoch) pair WITHOUT borrowing `agent` — the round
-    // future holds that borrow — which is the same reach the rpc face's
-    // concurrent cancel uses. Flipping it makes `compact_session`'s own cancel
-    // arm return `LoopError::Cancelled`, so the round unwinds through the real
-    // path (no half-applied store, nothing persisted) instead of being dropped
-    // mid-flight here.
-    let cancel_handle = agent.cancel_handle();
+    // The cancel route for a round the operator abandons: a token of THIS
+    // round's own, taken before the future borrows `agent`. Flipping it makes
+    // `compact_session`'s cancel arm return `LoopError::Cancelled`, so the round
+    // unwinds through the real path (no half-applied store, nothing persisted)
+    // instead of being dropped mid-flight here — and, because it is not the
+    // session flag, detached delegations from earlier turns keep running.
+    let round_cancel = shadow_core::agent::RoundCancel::new();
     // The session id is cloned so the outcome arm can
     // reassign the pointer after the future completes.
     let sid = session_id.clone();
@@ -553,6 +542,7 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
             sid.as_deref(),
             instructions.as_deref(),
             &compactor,
+            Some(&round_cancel),
         ),
         || Err("compaction canceled.".to_owned()),
         "canceling compaction",
@@ -564,7 +554,7 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
             router,
             prompt,
             shutdown_rx,
-            cancel_handle: &cancel_handle,
+            round_cancel: &round_cancel,
             queue_drains: true,
         },
     ))
@@ -574,7 +564,6 @@ async fn on_compact(ctx: RouteCtx<'_>, instructions: Option<String>) -> RouteOut
         compacting: false,
         ..model.activity
     };
-    settle_compaction_spin(agent, spin.operator_cancel);
     match spin.result {
         Ok(outcome) => {
             // The compacted continuation writes into the forked

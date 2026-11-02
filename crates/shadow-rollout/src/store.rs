@@ -513,6 +513,40 @@ impl SessionStore {
             + tree_bytes(&tree)
     }
 
+    /// Discards a session THIS caller created and never adopted.
+    ///
+    /// The manual compaction round forks its child before the summary request,
+    /// so a cancelled or failed round would otherwise leave that child behind:
+    /// header-only, invisible to the list face (nothing resumable), and
+    /// unreachable by resume — it would sit until the retention sweep. The
+    /// removal reuses the sweep's own artifact set instead of re-listing the
+    /// shapes (a second cleanup face is how the sweep's own sidecar leak came
+    /// back, review F-5).
+    ///
+    /// Errors surface to the caller, which decides whether they matter: on a
+    /// cancelled round the round's own error is what the operator needs to
+    /// read, and the retention sweep is the backstop for the residue.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::SessionIdInvalid`] for a name that cannot be a session
+    /// (the id is validated before any path is built) and [`SessionError::Io`]
+    /// when the stream file exists but cannot be removed. A session that is
+    /// already gone is a success — the postcondition is "no such session".
+    pub fn discard_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let path = self.session_path(session_id)?;
+        let mut report = SessionSweepReport::default();
+        self.reap_session_artifacts(session_id, &mut report);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(SessionError::Io {
+                path,
+                source: error,
+            }),
+        }
+    }
+
     /// Reaps one deleted session's companion artifacts: the facts sidecar
     /// and the subagent run-log tree. The `.jsonl` enumeration never matched
     /// either shape, so without this the cleanup face leaked exactly the
@@ -5121,6 +5155,59 @@ mod tests {
         assert!(!sidecar.exists(), "the facts sidecar goes with the session");
         assert!(!tree.exists(), "the subagent tree goes with the session");
         assert_eq!(wet.skipped, 0, "no failures: {wet:?}");
+    }
+
+    #[test]
+    fn test_discard_session_removes_the_stream_and_its_artifacts() {
+        // A manual compaction round forks its child BEFORE the summary request,
+        // so a cancelled round leaves a header-only fork behind — invisible to
+        // the list face and unreachable by resume. `discard_session` is the
+        // round's cleanup: the same artifact set the sweep reaps (a second
+        // cleanup face is how the sweep's own sidecar leak came back).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store.append(&parent, &prompt_line(1, "parent")).expect("1");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(0))
+            .expect("forks");
+        let child_path = store.session_path(&child).expect("child path");
+        let sidecar = store.sessions_dir().join(format!("{child}.facts.json"));
+        std::fs::write(&sidecar, "{\"event_count\":0}").expect("sidecar stub");
+        let tree = store.sessions_dir().join(&child).join("subagents");
+        std::fs::create_dir_all(&tree).expect("subagent tree");
+        assert!(child_path.exists() && sidecar.exists() && tree.exists());
+
+        store.discard_session(&child).expect("discards");
+        assert!(!child_path.exists(), "the stream goes");
+        assert!(!sidecar.exists(), "the facts sidecar goes with it");
+        assert!(!tree.exists(), "the subagent tree goes with it");
+        assert!(
+            store.session_path(&parent).expect("parent path").exists(),
+            "the parent is untouched"
+        );
+        // Idempotent: discarding an already-gone session is a success (the
+        // postcondition is "no such session", not "this call deleted it").
+        store
+            .discard_session(&child)
+            .expect("second discard is a no-op");
+    }
+
+    #[test]
+    fn test_discard_session_rejects_an_invalid_id() {
+        // The id is validated BEFORE any path is built: a pathological name
+        // must never widen into a directory operation.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let error = store
+            .discard_session("../escape")
+            .expect_err("a traversal-shaped id is refused");
+        assert!(
+            matches!(error, SessionError::SessionIdInvalid { .. }),
+            "the error names the invalid id: {error}"
+        );
     }
 
     #[test]

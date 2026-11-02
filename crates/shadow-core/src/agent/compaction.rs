@@ -14,7 +14,7 @@ use futures::StreamExt;
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::{ChatMessage, ChatRequest, ProviderChunk, ProviderError};
 
-use super::{AgentLoop, LoopError, next_seq};
+use super::{AgentLoop, LoopError, RoundCancel, next_seq};
 use crate::compaction::collapse::{
     COLLAPSE_MAX_SUMMARY_ATTEMPTS, COLLAPSE_STAGE_FAILURE_LIMIT, COLLAPSE_STAGE_THRESHOLD_RATIO,
     COLLAPSE_SUMMARY_CAP_TOKENS, CollapseSpan,
@@ -223,6 +223,16 @@ pub(super) struct CompactionPlan {
     /// compact the same spans twice. Every other trigger leaves this `None` and
     /// the executor does the work.
     pub(super) outcome: Option<crate::compaction::CompactionOutcome>,
+}
+
+/// Waits for a compaction round's OWN cancel token; parks forever when the
+/// caller passed none (a round with no driver-side cancel — the rpc face
+/// reaches the loop's session flag instead).
+async fn wait_round_cancel(flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    match flag {
+        Some(flag) => super::turn::wait_cancelled(flag).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 impl CompactionPlan {
@@ -444,6 +454,7 @@ impl AgentLoop {
         file_state: &crate::compaction::FileState,
         session_summary_path: Option<&std::path::Path>,
         instructions: Option<&str>,
+        round_cancel: Option<&RoundCancel>,
     ) -> Result<Vec<Event>, LoopError> {
         // The whole round races the cancel flag (the 2026-10-15 review
         // closure of the connect-hang class in the summary path): connect,
@@ -453,8 +464,16 @@ impl AgentLoop {
         // CompactionFailed (a failure reads as the summary-fallback face; a
         // cancel is an interrupt).
         let cancel_flag = self.cancel.flag();
+        let round_flag = round_cancel.map(RoundCancel::flag);
         let outcome = tokio::select! {
             biased;
+            () = wait_round_cancel(round_flag) => {
+                // The operator abandoned THIS round (the spinner's Esc): their
+                // own token is armed, never the session flag, so a detached
+                // delegation still in flight keeps running.
+                self.compaction.clear_pending_compaction_turn();
+                return Err(LoopError::Cancelled);
+            }
             () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
                 // Contract 229: the cancelled round consumes its own
                 // announcement too. The `pre_compact` face already fired
@@ -545,6 +564,10 @@ impl AgentLoop {
                 &compactor,
                 &crate::compaction::FileState::default(),
                 None,
+                None,
+                // The rpc face has no driver-side round token: its cancel
+                // arrives as the session-level `agent.cancel`, which the round
+                // races through the loop's own flag.
                 None,
             )
             .await;
@@ -641,6 +664,10 @@ impl AgentLoop {
     /// match the view, the pivot is unknown or at an endpoint, or the
     /// summary generation fails, and [`LoopError::Cancelled`] when the
     /// loop's cancel flag flips while the summary request is in flight.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the caller's view, its seq stamps, the direction, the pivot and the round's own cancel token are all facts only the driver knows"
+    )]
     pub async fn compact_partial_session(
         &mut self,
         compactor: &crate::compaction::Compactor,
@@ -649,6 +676,7 @@ impl AgentLoop {
         seqs: &[u64],
         direction: crate::compaction::PartialDirection,
         pivot_seq: u64,
+        round_cancel: Option<&RoundCancel>,
     ) -> Result<Vec<Event>, LoopError> {
         if seqs.len() != messages.len() {
             return Err(LoopError::CompactionFailed(format!(
@@ -667,13 +695,15 @@ impl AgentLoop {
         // the round hostage, and a cancel must surface as `Cancelled`
         // rather than as the `CompactionFailed` summary-fallback face. The
         // 2026-11-02 operator finding that added the spinner's key arm made
-        // this arm load-bearing: the direction round's Esc reaches the
-        // loop's cancel pair through `CancelHandle`, and without this race
-        // the flag was set but never observed — the round finished, forked
-        // and committed while the UI had already reported the cancel.
+        // this arm load-bearing: the direction round's Esc arms the round's
+        // own `RoundCancel` token, and without this race the flag was set but
+        // never observed — the round finished, forked and committed while the
+        // UI had already reported the cancel.
         let cancel_flag = self.cancel.flag();
+        let round_flag = round_cancel.map(RoundCancel::flag);
         let outcome = tokio::select! {
             biased;
+            () = wait_round_cancel(round_flag) => return Err(LoopError::Cancelled),
             () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
                 return Err(LoopError::Cancelled);
             }

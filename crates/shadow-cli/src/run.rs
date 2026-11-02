@@ -15719,6 +15719,7 @@ shadow.register_tool(
                 &shadow_core::compaction::FileState::default(),
                 None,
                 None,
+                None,
             )
             .await
             .expect("the explicit compaction round runs");
@@ -15778,6 +15779,7 @@ shadow.register_tool(
             .compact_session(
                 &compactor,
                 &shadow_core::compaction::FileState::default(),
+                None,
                 None,
                 None,
             )

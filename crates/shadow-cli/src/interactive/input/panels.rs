@@ -109,8 +109,9 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
             };
             // Same spinner (and the same key/cancel reach) as the full
             // `/compact` round: one driver, so the two cannot answer Esc
-            // differently.
-            let cancel_handle = agent.cancel_handle();
+            // differently. The token is the round's own, never the session
+            // flag (that one is shared with the subagent runtime).
+            let round_cancel = shadow_core::agent::RoundCancel::new();
             let sid = session_id.clone();
             // Boxed for the same reason as the full `/compact` round: the
             // enclosing TUI future lives on the main task's stack.
@@ -121,6 +122,7 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                     sid.as_deref(),
                     direction,
                     pivot,
+                    Some(&round_cancel),
                 ),
                 || Err("partial compaction canceled.".to_owned()),
                 "canceling partial compaction",
@@ -132,7 +134,7 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                     router,
                     prompt,
                     shutdown_rx,
-                    cancel_handle: &cancel_handle,
+                    round_cancel: &round_cancel,
                     // A modal key handler's return never reaches the 223
                     // drain chain, so a line queued here would strand: the
                     // loop keeps such a line in the editor instead.
@@ -145,7 +147,6 @@ async fn compact_direction(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<In
                 compacting: false,
                 ..model.activity
             };
-            super::super::routes::settle_compaction_spin(agent, spin.operator_cancel);
             match spin.result {
                 Ok(outcome) => {
                     if let Some(child) = outcome.session_id {

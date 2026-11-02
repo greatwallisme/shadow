@@ -2826,6 +2826,38 @@ fn fn_body<'a>(source: &'a str, signature_needle: &str, indent: usize) -> &'a st
 }
 
 #[test]
+fn test_compaction_rounds_observe_both_cancels() {
+    // The two compaction entry points each race TWO cancels: the round's own
+    // token (the spinner's Esc, scoped so it cannot kill detached
+    // delegations) and the loop's session flag (an rpc `agent.cancel` or a
+    // real turn interrupt). Losing the first makes the spinner's notice a lie;
+    // losing the second leaves a hung `/compact` unstoppable from the control
+    // plane.
+    let core_source = std::fs::read_to_string(
+        workspace_root().join("crates/shadow-core/src/agent/compaction.rs"),
+    )
+    .expect("core compaction source readable");
+    let core_production = core_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&core_source);
+    for signature in [
+        "pub async fn compact_session(",
+        "pub async fn compact_partial_session(",
+    ] {
+        let body = fn_body(core_production, signature, 4);
+        assert!(
+            body.contains("wait_round_cancel("),
+            "{signature}: the round observes its own token"
+        );
+        assert!(
+            body.contains("turn::wait_cancelled("),
+            "{signature}: the session-level interrupt still reaches the round"
+        );
+    }
+}
+
+#[test]
 fn test_compact_spinner_loop_reads_keys_and_cancels() {
     // 2026-11-02 operator field finding: Esc could not end a `/compact` round.
     // The spinner select selected only over the round future, the shutdown
@@ -2845,9 +2877,16 @@ fn test_compact_spinner_loop_reads_keys_and_cancels() {
         driver.contains("key_feed_open = false"),
         "the arm retires itself when the key feed closes instead of re-polling it"
     );
+    // The cancel goes through the ROUND's own token, never the session flag:
+    // that flag is shared with the subagent runtime (contract 188), so arming
+    // it would kill detached delegations the operator never asked to stop.
     assert!(
-        driver.contains("cancel_handle.cancel()"),
-        "the key arm reaches the loop's cancel pair"
+        driver.contains("round_cancel.cancel()"),
+        "the key arm arms the round's own token"
+    );
+    assert!(
+        !driver.contains("cancel_handle"),
+        "the driver never reaches the session-level cancel handle"
     );
     // A held Esc arrives while the round is still unwinding: the cancel and
     // its notice are one-shot, or the timeline collects one identical notice
@@ -2872,24 +2911,18 @@ fn test_compact_spinner_loop_reads_keys_and_cancels() {
             "{file}: the round runs under the shared spinner driver"
         );
         assert!(
-            body.contains("agent.cancel_handle()")
-                || body.contains("cancel_handle = agent.cancel_handle()"),
-            "{file}: the cancel handle is taken BEFORE the round future borrows the agent"
+            body.contains("RoundCancel::new()"),
+            "{file}: the round token is built BEFORE the round future borrows the agent"
         );
         assert!(
-            body.contains("settle_compaction_spin(agent, spin.operator_cancel)"),
-            "{file}: the round clears the cancel IT set, so the next prompt is not aborted"
+            body.contains("Some(&round_cancel)"),
+            "{file}: the token reaches the round so its checkpoint can observe it"
+        );
+        assert!(
+            !body.contains("agent.cancel_handle()") && !body.contains("settle_compaction_spin"),
+            "{file}: no session-level cancel and no blind reset of the session flag"
         );
     }
-    // The clearing itself is shared (one place to get the generation-guard
-    // reasoning right), and it is really a conditional reset — a helper that
-    // dropped either half would either abort the next prompt or lose the
-    // operator's Esc.
-    let settle = fn_body(&routes, "pub(super) fn settle_compaction_spin(", 0);
-    assert!(
-        settle.contains("if operator_cancel {") && settle.contains("agent.reset()"),
-        "the settle clears the flag only when the operator asked to cancel"
-    );
     // The shared decision routes through `key_router` — the single key map the
     // idle and turn loops read — rather than a hand-rolled Esc test: that is
     // what makes "Esc means interrupt in every running loop" one fact.

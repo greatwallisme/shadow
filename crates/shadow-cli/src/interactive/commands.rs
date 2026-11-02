@@ -245,11 +245,43 @@ pub(crate) async fn run_compact_command(
     session_id: Option<&str>,
     instructions: Option<&str>,
     compactor: &shadow_core::compaction::Compactor,
+    round_cancel: Option<&shadow_core::agent::RoundCancel>,
+) -> Result<CompactOutcome, String> {
+    // The child this round forked, recorded as soon as it exists: a cancelled
+    // or failed round must not leave it behind (see the discard at the tail).
+    let mut forked_child = None;
+    let result = compact_round(
+        agent,
+        store,
+        session_id,
+        instructions,
+        compactor,
+        round_cancel,
+        &mut forked_child,
+    )
+    .await;
+    if result.is_err()
+        && let (Some(store), Some(child)) = (store, forked_child.as_deref())
+    {
+        // Best effort: the round's own error is what the operator must read,
+        // and the retention sweep is the backstop for whatever survives here.
+        let _ = store.discard_session(child);
+    }
+    result
+}
+
+async fn compact_round(
+    agent: &mut AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    instructions: Option<&str>,
+    compactor: &shadow_core::compaction::Compactor,
+    round_cancel: Option<&shadow_core::agent::RoundCancel>,
+    forked_child: &mut Option<String>,
 ) -> Result<CompactOutcome, String> {
     let mut summary_path = None;
     let mut file_state = shadow_core::compaction::FileState::default();
     let mut child_session = session_id.map(str::to_owned);
-    let mut forked_child = None;
     if let (Some(store), Some(sid)) = (store, session_id) {
         // A disk summary (session memory) wins over the full strategy; the CLI
         // derives the path from the session directory like `session_summary_path`.
@@ -272,7 +304,7 @@ pub(crate) async fn run_compact_command(
         match store.fork(sid, agent.model(), Some(0)) {
             Ok(child) => {
                 child_session = Some(child.clone());
-                forked_child = Some(child);
+                *forked_child = Some(child);
             }
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
@@ -288,6 +320,7 @@ pub(crate) async fn run_compact_command(
             &file_state,
             summary_path.as_deref(),
             instructions,
+            round_cancel,
         )
         .await
     {
@@ -445,16 +478,49 @@ fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
     shadow_tui::render::truncate(&first_line, 60)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the failable-step chain plus the 225 fork ledger-clear read as one atomic sequence"
-)]
 pub(crate) async fn run_partial_compact_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
     direction: shadow_core::compaction::PartialDirection,
     pivot_seq: u64,
+    round_cancel: Option<&shadow_core::agent::RoundCancel>,
+) -> Result<PartialCompactOutcome, String> {
+    // The child this round forked, recorded as soon as it exists: a cancelled
+    // or failed round must not leave it behind (see the discard below).
+    let mut forked_child = None;
+    let result = partial_compact_round(
+        agent,
+        store,
+        session_id,
+        direction,
+        pivot_seq,
+        round_cancel,
+        &mut forked_child,
+    )
+    .await;
+    if result.is_err()
+        && let (Some(store), Some(child)) = (store, forked_child.as_deref())
+    {
+        // Best effort: the round's own error is what the operator must read,
+        // and the retention sweep is the backstop for whatever survives here.
+        let _ = store.discard_session(child);
+    }
+    result
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the failable-step chain plus the 225 fork ledger-clear read as one atomic sequence"
+)]
+async fn partial_compact_round(
+    agent: &mut AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    direction: shadow_core::compaction::PartialDirection,
+    pivot_seq: u64,
+    round_cancel: Option<&shadow_core::agent::RoundCancel>,
+    forked_child: &mut Option<String>,
 ) -> Result<PartialCompactOutcome, String> {
     let (Some(store), Some(sid)) = (store, session_id) else {
         return Err("partial compact needs an active session".to_owned());
@@ -469,6 +535,7 @@ pub(crate) async fn run_partial_compact_command(
     // first events ARE the kept-domain replay.
     let fork = store.fork(sid, agent.model(), Some(0));
     let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
+    *forked_child = Some(child.clone());
     // The round: engine + hook dispatch through the emit anchor (the
     // manual-compaction face fires post_compact exactly like /compact).
     let compactor = agent.production_compactor();
@@ -480,6 +547,7 @@ pub(crate) async fn run_partial_compact_command(
             &seqs,
             direction,
             pivot_seq,
+            round_cancel,
         )
         .await
         .map_err(|e| e.to_string())?;

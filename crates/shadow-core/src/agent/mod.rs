@@ -332,6 +332,49 @@ impl CancelHandle {
     }
 }
 
+/// A cancel signal scoped to ONE compaction round.
+///
+/// The loop's own flag belongs to the SESSION: a turn interrupt flips it, and
+/// the subagent runtime polls the same flag so a cancelled turn's children
+/// unwind with it (contract 188). A compaction round has no children of its
+/// own — the delegations still in flight were spawned by earlier turns and are
+/// meant to outlive them — so cancelling a round through the session flag would
+/// kill unrelated background work. This token is the round's own reach: a
+/// driver hands it to [`AgentLoop::compact_session`] /
+/// [`AgentLoop::compact_partial_session`] and flips it on the operator's Esc.
+///
+/// It carries no epoch: unlike the session flag there is no `reset` racing a
+/// cancel (the token dies with its round, and a fresh round gets a fresh one),
+/// so the generation guard has nothing to protect here.
+#[derive(Debug, Clone, Default)]
+pub struct RoundCancel {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RoundCancel {
+    /// A fresh, un-cancelled round token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation of this round.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this round was asked to cancel.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The raw flag, for the round's own `select!` (the loop never stores it).
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
 /// A one-shot gate: `Arming` while its shot is still available, `Spent`
 /// once it has been taken.
 ///

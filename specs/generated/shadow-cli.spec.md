@@ -2227,7 +2227,9 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_compact_spin_key_refuses_idle_only_commands_mid_round
     过滤: test_compact_spin_key_keeps_the_line_when_the_queue_does_not_drain
     过滤: test_compact_spinner_loop_reads_keys_and_cancels
+    过滤: test_compaction_rounds_observe_both_cancels
     过滤: test_compact_round_esc_cancels_the_round
+    过滤: test_compact_forks_session_and_child_continues
   层级: 集成
   假设 压缩进行中无法用 Esc 终止：`/compact` 与 `/compact select` 的转圈循环里起了压缩回合，
     活动行处于运行态（页脚因此显示 `esc to interrupt`）；转圈期间打字：同一回合里按字符键、
@@ -2240,11 +2242,17 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     回合：按回车；结构与撤轮：扫描驱动器与两处调用点的臂集合，并路由一次 Esc；真实二进制：在
     摘要请求被挂起时按 Esc
   那么 以下各条同时成立：
-    - 压缩进行中无法用 Esc 终止：Esc 与 Ctrl-C 都判定为取消，经 `CancelHandle` 翻转循环自身的
-      cancel 对，回合走 `compact_session` / `compact_partial_session` 的取消臂
-      （`LoopError::Cancelled`）真实退出——不落任何事件、父会话身份不变（部分回合的取消臂与
-      full 回合同权）；回合结束后清除自己设的标记，下一条提示不在首个检查点被误中断；取消由
-      操作者发起，因此报 `compaction canceled` 的 info notice 而不是 error
+    - 压缩进行中无法用 Esc 终止：Esc 与 Ctrl-C 都判定为取消，翻转的是**回合自己的**
+      `RoundCancel`（绝不碰会话级旗标——那一面同时被子代理运行时轮询，见契约 188，用它取消
+      压缩会连带打断本该跨回合存活的后台委托），回合走 `compact_session` /
+      `compact_partial_session` 的取消臂（`LoopError::Cancelled`）真实退出——不落任何事件、
+      父会话身份不变（部分回合的取消臂与 full 回合同权）；回合 token 随回合消亡，因此不存在
+      需要清除的会话标记，下一条提示不会在首个检查点被误中断；取消由操作者发起，因此报
+      `compaction canceled` 的 info notice 而不是 error
+    - 取消不留孤儿：回合在摘要请求**之前**就 fork 了子会话（契约 027），所以取消或失败的
+      `/compact` 会经 `SessionStore::discard_session` 回收那个 child 的流文件与伴生制品
+      （facts sidecar / subagent 目录，与保留期清扫同一套制品，不另立第二份清理面）；磁盘上
+      只剩父会话的 `.jsonl`，不留一个列表面看不见、resume 也够不着的空会话
     - 真实二进制：摘要请求被挂起的回合在 Esc 后落到 `compaction canceled` 并回到 idle， 随后那条提示照常跑出回合（撤轮真的清除了标记，没有被判定成会话失败）
     - 转圈期间打字：字符进入编辑器且渲染副本同帧同步（转圈自己画帧，不走空闲循环的 per-frame
       sync）；回车把整行并入既有队列（容量上限由队列自身 32 行决定，满了则留在编辑器并给 notice），

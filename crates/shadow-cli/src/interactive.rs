@@ -9572,6 +9572,7 @@ mod tests {
                 &shadow_core::compaction::FileState::default(),
                 None,
                 None,
+                None,
             )
             .await
             .expect("compacts");
@@ -9621,6 +9622,7 @@ mod tests {
                 &shadow_core::compaction::FileState::default(),
                 None,
                 None,
+                None,
             )
             .await
             .expect("compacts");
@@ -9665,7 +9667,7 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor, None)
             .await
             .expect("compacts");
         let recorded = std::fs::read_to_string(&marker).expect("the TUI face announced itself");
@@ -9691,7 +9693,7 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor, None)
             .await
             .expect("compacts");
         assert!(
@@ -9830,7 +9832,8 @@ mod tests {
             Arc::new(FailingGenerator),
         );
         let result =
-            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor).await;
+            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor, None)
+                .await;
         assert!(result.is_err(), "the failing generator fails the round");
         // The identity stayed on the parent: a post-failure task write
         // appends to the parent's store (id #2, after the seeded #1).
@@ -10275,15 +10278,49 @@ mod tests {
                 .expect("appends");
         }
         let mut agent = compactable_agent(30);
-        // The compact command forks and writes the Compaction event into the
-        // child; the outcome carries the child id for the caller's pointer
-        // switch (contract 073).
         let compactor = shadow_core::compaction::Compactor::truncating_with_window(
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
+        // A cancelled round: the pre-created fork must not be left behind.
+        // This is the operator-visible shape — Esc during a manual `/compact`
+        // used to leave a header-only child on disk that the list face hides
+        // (nothing resumable) and only the 30-day retention sweep reclaimed.
+        let round = shadow_core::agent::RoundCancel::new();
+        round.cancel();
+        let cancelled = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            Some(&id),
+            None,
+            &compactor,
+            Some(&round),
+        )
+        .await
+        .expect_err("the round refuses to start under a cancelled token");
+        assert!(
+            cancelled.contains("cancel"),
+            "the round reports the cancellation: {cancelled}"
+        );
+        // The session STREAMS on disk: the parent's own facts sidecar is
+        // expected, a second `.jsonl` is the leaked fork.
+        let mut streams: Vec<String> = std::fs::read_dir(store.sessions_dir())
+            .expect("sessions dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.to_ascii_lowercase().ends_with(".jsonl"))
+            .collect();
+        streams.sort();
+        assert_eq!(
+            streams,
+            vec![format!("{id}.jsonl")],
+            "the cancelled round left no forked child behind: {streams:?}"
+        );
+        // The compact command forks and writes the Compaction event into the
+        // child; the outcome carries the child id for the caller's pointer
+        // switch (contract 073).
         let outcome =
-            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
+            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor, None)
                 .await
                 .expect("compacts with fork");
         assert!(!outcome.events.is_empty(), "compaction events produced");
@@ -10427,10 +10464,16 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        let outcome =
-            super::run_compact_command(&mut agent, Some(&store), Some(&parent), None, &compactor)
-                .await
-                .expect("compacts");
+        let outcome = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            Some(&parent),
+            None,
+            &compactor,
+            None,
+        )
+        .await
+        .expect("compacts");
         let mut active = Some(parent.clone());
         switch_session(&mut active, outcome);
         let child = active.expect("pointer switched");
@@ -10506,10 +10549,16 @@ mod tests {
             ok_agent.context_window(),
             ok_agent.resolved_max_output_tokens(),
         );
-        let outcome =
-            super::run_compact_command(ok_agent, Some(&store), Some(&parent), None, &compactor)
-                .await
-                .expect("compacts");
+        let outcome = super::run_compact_command(
+            ok_agent,
+            Some(&store),
+            Some(&parent),
+            None,
+            &compactor,
+            None,
+        )
+        .await
+        .expect("compacts");
         let child = outcome.session_id.expect("child id");
         let child_before = store.resume(&child).expect("child resumes");
         run_turn_into(&store, &child, ok_agent, "success prompt").await;
@@ -10590,6 +10639,7 @@ mod tests {
             active.as_deref(),
             None,
             &compactor,
+            None,
         )
         .await
         .expect("first compact");
@@ -10607,6 +10657,7 @@ mod tests {
             active.as_deref(),
             None,
             &compactor,
+            None,
         )
         .await
         .expect("second compact");
@@ -10673,10 +10724,16 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        let err =
-            super::run_compact_command(&mut agent, Some(&store), Some(missing), None, &compactor)
-                .await
-                .expect_err("fork failure surfaces");
+        let err = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            Some(missing),
+            None,
+            &compactor,
+            None,
+        )
+        .await
+        .expect_err("fork failure surfaces");
         assert!(
             err.contains("no-such-session"),
             "the error carries the failed session id: {err}"
@@ -10739,11 +10796,26 @@ mod tests {
         // Structural: the command's append-failure branch returns Err naming
         // the child BEFORE any outcome is constructed — the caller's pointer
         // cannot switch on this path (fn_body extraction like contract 068).
+        //
+        // The branch lives in `compact_round`, the body the command's error
+        // arm wraps (the wrapper exists only to discard the pre-created fork
+        // on failure). Both halves are asserted: the wrapper must delegate to
+        // the body, or moving the branch again would silently unhook this
+        // check from the code it guards.
         let owned = interactive_production();
         let non_test: &str = &owned;
-        let body_start = non_test
+        let wrapper_start = non_test
             .find("pub(crate) async fn run_compact_command")
             .expect("compact command present");
+        let wrapper = &non_test[wrapper_start..];
+        let wrapper = &wrapper[..wrapper.find("\n}").expect("command body ends")];
+        assert!(
+            wrapper.contains("compact_round("),
+            "the command runs the round through `compact_round`"
+        );
+        let body_start = non_test
+            .find("async fn compact_round(")
+            .expect("round body present");
         let body = &non_test[body_start..];
         let end = body.find("\n}").expect("command body ends");
         let body = &body[..end];
@@ -10799,7 +10871,7 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor, None)
             .await
             .expect("compacts in memory");
         assert!(
@@ -10915,6 +10987,7 @@ mod tests {
             Some("no-such-parent"),
             None,
             &compactor,
+            None,
         )
         .await
         .expect_err("unknown parent errors");
@@ -10957,7 +11030,7 @@ mod tests {
             agent.context_window(),
             agent.resolved_max_output_tokens(),
         );
-        super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
+        super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor, None)
             .await
             .expect("compacts with fork");
         // The child session (the newest non-parent file) records the loop's
@@ -16791,6 +16864,7 @@ mod tests {
             Some(&id),
             shadow_core::compaction::PartialDirection::From,
             2,
+            None,
         )
         .await
         .expect("partial round runs");
