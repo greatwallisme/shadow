@@ -6057,11 +6057,12 @@ async fn test_empty_response_injects_assistant() {
     assert!(matches!(err, super::LoopError::EmptyResponse));
     let last = loop_.messages().last().expect("a message exists");
     assert_eq!(last.role, "assistant");
-    assert!(
-        last.content
-            .as_deref()
-            .is_some_and(|c| c.contains("[assistant error:")),
-        "empty response injects the placeholder: {last:?}"
+    // Exact text, not a prefix match: the placeholder's whole payload IS the
+    // error class now, so a wrong class is the entire message being wrong.
+    assert_eq!(
+        last.content.as_deref(),
+        Some("[assistant error: empty]"),
+        "empty response injects the placeholder with its own class: {last:?}"
     );
 }
 
@@ -6088,6 +6089,41 @@ async fn test_provider_failure_injects_assistant_placeholder() {
             .as_deref()
             .is_some_and(|c| c.contains("[assistant error:")),
         "failure injects the placeholder: {last:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_failure_placeholder_carries_only_error_class() {
+    // The placeholder joins the frozen prefix forever (005 → 099), so it may
+    // never embed the provider's free-form body: that body is external data
+    // (033) and unbounded, and dropping it into the model context would
+    // bypass the sanitize/boundary pipeline. The closed error class is the
+    // whole payload — the operator reads the details in the timeline's
+    // Error event.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::failing(
+        "deepseek-v4-flash",
+        "{\"error\":\"upstream body <script>alert(1)</script>\"}",
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    loop_.inject("go").expect("injects");
+    let _ = loop_.run_turn().await.expect_err("provider fails");
+    let messages = loop_.messages();
+    let placeholder = messages.last().expect("a message exists");
+    assert_eq!(placeholder.role, "assistant");
+    assert_eq!(
+        placeholder.content.as_deref(),
+        Some("[assistant error: provider]"),
+        "the placeholder carries the error class only: {placeholder:?}"
+    );
+    assert!(
+        messages.iter().all(|message| message
+            .content
+            .as_deref()
+            .is_none_or(|text| !text.contains("alert(1)"))),
+        "the provider's free-form body never enters the model context: {messages:?}"
     );
 }
 
@@ -6358,14 +6394,27 @@ async fn test_timeout_dropped_tool_segment_next_request_alternates() {
         "the follow-up request alternates roles: {last:?}"
     );
     assert_eq!(
-        last.last().and_then(|m| m.content.as_deref()),
-        Some("second question"),
-        "the fresh prompt is the final user turn"
-    );
-    assert_eq!(
         last.last().map(|m| m.role.as_str()),
         Some("user"),
         "the final message role is user"
+    );
+    // Both unsent prompts merge into that final user turn (2026-11-02
+    // defect fix): no assistant turn was ever produced between them, so
+    // fabricating one would hand the model invented conversation content.
+    // Order is preserved and nothing is lost.
+    let tail = last
+        .last()
+        .and_then(|m| m.content.as_deref())
+        .expect("the final user turn carries text");
+    assert_eq!(
+        tail, "first question\n\nsecond question",
+        "the merged user turn keeps both prompts in order"
+    );
+    assert!(
+        !last
+            .iter()
+            .any(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER)),
+        "no fabricated assistant sentinel reaches the wire: {last:?}"
     );
 }
 
@@ -6456,13 +6505,30 @@ async fn test_prune_orphan_restores_alternation() {
     );
     let mutation = loop_.try_mutate_message(filler, "rewrite".to_owned());
     assert!(mutation.is_err(), "the frozen gap-filler cannot be mutated");
-    // The wire request the timed-out turn sent already alternated.
+    // The wire request never carries the fabricated sentence (2026-11-02
+    // defect fix): the sentinel is harness prose, and the model copying it
+    // back into its own reply is exactly what poisoned sessions before.
+    // Dropping it leaves the two user turns adjacent, which every adapter
+    // makes legal itself (the Anthropic mapping merges adjacent plain
+    // user turns into one message; OpenAI-compatible endpoints accept
+    // consecutive user turns).
     let requests = provider.requests.lock().expect("requests lock");
     let last = requests.last().expect("a request was sent");
+    assert!(
+        !last
+            .iter()
+            .any(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER)),
+        "no fabricated assistant prose on the wire: {last:?}"
+    );
+    let wire_users: Vec<&str> = last
+        .iter()
+        .filter(|m| m.role == "user")
+        .filter_map(|m| m.content.as_deref())
+        .collect();
     assert_eq!(
-        same_role_adjacency(last),
-        0,
-        "the wire request alternates roles: {last:?}"
+        wire_users,
+        ["first question", "second question"],
+        "both user turns ride the request in order: {last:?}"
     );
     assert_eq!(
         last.last().and_then(|m| m.content.as_deref()),
@@ -6521,6 +6587,556 @@ async fn test_assistant_run_converges_to_one() {
         same_role_adjacency(last),
         0,
         "the wire request alternates: {last:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_tail_reminder_user_run_merges_without_fabricated_assistant() {
+    // Production defect 2026-11-02 (sessions 01a18cca / 01a194cb): the
+    // tail-append reminder channels (memory recall 160 and friends) land a
+    // user turn above the operator's fresh prompt, and the repair used to
+    // insert a FABRICATED assistant sentinel between them. The model read
+    // that sentence as conversation content. The run is now MERGED into one
+    // user turn: same context, no invented turn.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(RequestCapturingProvider::default());
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        registry,
+        context,
+    );
+    loop_.inject("first question").expect("injects");
+    loop_.run_turn().await.expect("first turn");
+    loop_
+        .inject_memory_recall("<system-reminder>recalled memory</system-reminder>")
+        .expect("recall injects");
+    loop_.inject("second question").expect("injects again");
+    loop_.run_turn().await.expect("second turn");
+    let store = loop_.message_store();
+    let messages = store.get();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER))
+            .count(),
+        0,
+        "no fabricated assistant sentinel enters the store: {messages:?}"
+    );
+    assert_eq!(
+        same_role_adjacency(messages),
+        0,
+        "the merged store still alternates: {messages:?}"
+    );
+    let requests = provider.requests.lock().expect("requests lock");
+    let last = requests.last().expect("a request was sent");
+    assert_eq!(
+        same_role_adjacency(last),
+        0,
+        "the wire request alternates: {last:?}"
+    );
+    // Both user turns survive, in order, inside ONE message: the model
+    // reads the recall body and the operator's prompt exactly as before.
+    let merged = last
+        .iter()
+        .find(|m| {
+            m.role == "user"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("recalled memory"))
+        })
+        .expect("the recall body rides a user turn");
+    let text = merged.content.as_deref().expect("text content");
+    assert!(
+        text.ends_with("second question"),
+        "the operator's prompt closes the merged turn: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_echoed_gap_filler_reply_is_suppressed() {
+    // Production defect 2026-11-02: the model sometimes echoed the sentinel
+    // verbatim as its reply; that echo was stored as a genuine assistant
+    // turn and replayed by every later round (completion_tokens=33, no
+    // work) until the session was abandoned. An exact echo must never reach
+    // the store, the timeline, or the prefix — the turn surfaces as the
+    // honest EmptyResponse instead.
+    let (cwd, _guard) = temp_cwd();
+    let mut loop_ = vision_loop(
+        &cwd,
+        vec![vec![text_chunk(AgentLoop::ALTERNATION_GAP_FILLER)]],
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("user", "keep going"));
+    loop_.prefix.messages_test_mut().mark_prefix_sent(1);
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "assistant",
+            AgentLoop::ALTERNATION_GAP_FILLER,
+        ));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "user",
+            "the real prompt",
+        ));
+    let err = loop_.run_turn().await.expect_err("an echo is not a reply");
+    assert!(
+        matches!(err, super::LoopError::EmptyResponse),
+        "the echo is classified as an empty reply, never stored: {err}"
+    );
+    let store = loop_.message_store();
+    let messages = store.get();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER))
+            .count(),
+        1,
+        "only the seeded sentinel remains; the echoed reply was dropped: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_reply_leading_with_gap_filler_keeps_its_real_body() {
+    // The suppressor only drops an EXACT echo: a real reply that happens to
+    // open with the sentinel keeps everything after it, so the guard can
+    // never swallow genuine work.
+    let (cwd, _guard) = temp_cwd();
+    let mut loop_ = vision_loop(
+        &cwd,
+        vec![vec![text_chunk(&format!(
+            "{} real answer",
+            AgentLoop::ALTERNATION_GAP_FILLER
+        ))]],
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("user", "keep going"));
+    loop_.prefix.messages_test_mut().mark_prefix_sent(1);
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "assistant",
+            AgentLoop::ALTERNATION_GAP_FILLER,
+        ));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "user",
+            "the real prompt",
+        ));
+    let events = loop_.run_turn().await.expect("the real body is a reply");
+    let text: String = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "real answer", "the sentinel lead is stripped once");
+    let messages = loop_.message_store().get().to_vec();
+    assert!(
+        messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c == "real answer"),
+        "the stored reply is the real body: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_echoed_failure_placeholder_reply_is_suppressed() {
+    // Same class as the alternation-sentinel echo (2026-11-02): the failure
+    // placeholder is harness prose sitting right above the operator's prompt,
+    // so a reply that repeats it verbatim is an echo, not work. It must not
+    // reach the store or the timeline; the turn surfaces as the honest
+    // EmptyResponse instead.
+    let (cwd, _guard) = temp_cwd();
+    let inner = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("[assistant error: provider]")]],
+    ));
+    let provider = Arc::new(FailOnceProvider {
+        inner,
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    loop_.inject("first question").expect("injects");
+    let _ = loop_.run_turn().await.expect_err("turn 1 fails");
+    loop_.inject("second question").expect("injects again");
+    let err = loop_.run_turn().await.expect_err("an echo is not a reply");
+    assert!(
+        matches!(err, super::LoopError::EmptyResponse),
+        "the echo is classified as an empty reply: {err}"
+    );
+    let messages = loop_.messages();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content.as_deref() == Some("[assistant error: provider]"))
+            .count(),
+        1,
+        "the echoed line is dropped, not stored a second time: {messages:?}"
+    );
+    assert!(
+        !loop_.last_events().iter().any(|event| matches!(
+            &event.kind,
+            shadow_protocol::EventKind::TextDelta { text, .. }
+                if text == "[assistant error: provider]"
+        )),
+        "the echo never reaches the timeline"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_free_form_failure_placeholder_echo_is_suppressed() {
+    // Placeholders frozen before the line was narrowed to the error class
+    // carry the provider's free-form body. That older text is exactly the
+    // one an echo loop replays, so the guard matches the TAG and suppresses
+    // it too — a poisoned session recovers instead of repeating.
+    let legacy = concat!(
+        "[assistant error: provider error: upstream error (HTTP 400): ",
+        "{\"error\":\"boom\"}]"
+    );
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk(legacy)]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("assistant", legacy));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("user", "keep going"));
+    loop_.prefix.messages_test_mut().mark_sent();
+    let err = loop_.run_turn().await.expect_err("an echo is not a reply");
+    assert!(
+        matches!(err, super::LoopError::EmptyResponse),
+        "the legacy echo is classified as an empty reply: {err}"
+    );
+    let messages = loop_.message_store().get().to_vec();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content.as_deref() == Some(legacy))
+            .count(),
+        1,
+        "the frozen legacy copy stays single: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_reply_leading_with_failure_placeholder_keeps_its_real_body() {
+    // The guard is not a content filter: a real reply that happens to open
+    // with the placeholder loses only that leading line, so it can never
+    // swallow genuine work.
+    let (cwd, _guard) = temp_cwd();
+    let inner = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk(
+            "[assistant error: provider] the real answer",
+        )]],
+    ));
+    let provider = Arc::new(FailOnceProvider {
+        inner,
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    loop_.inject("first question").expect("injects");
+    let _ = loop_.run_turn().await.expect_err("turn 1 fails");
+    loop_.inject("second question").expect("injects again");
+    let events = loop_.run_turn().await.expect("the real body is a reply");
+    let text: String = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text, "the real answer",
+        "the placeholder lead is stripped once"
+    );
+    let messages = loop_.message_store().get().to_vec();
+    assert_eq!(
+        messages.last().and_then(|m| m.content.as_deref()),
+        Some("the real answer"),
+        "the stored reply is the real body: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_sentinel_projection_keeps_collapse_spans_on_their_messages() {
+    // A staged collapse span is a STORE index (contract 200), so the
+    // sentinel projection has to run AFTER it: dropping a fabricated
+    // assistant message earlier in the list shifts every later index, and a
+    // marker landing one message late cuts a tool round in half — a
+    // dangling announcement the provider rejects with a sticky 400. This
+    // pins the invariant directly: every tool result in the wire must be
+    // announced by an earlier assistant message.
+    let (cwd, _guard) = temp_cwd();
+    let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("user", "opener"));
+    loop_.prefix.messages_test_mut().push(ChatMessage::text(
+        "assistant",
+        AgentLoop::ALTERNATION_GAP_FILLER,
+    ));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(ChatMessage::text("user", "prompt"));
+    for id in ["a", "b", "c", "d"] {
+        for message in tool_round_messages(id) {
+            loop_.prefix.messages_test_mut().push(message);
+        }
+    }
+    loop_.prefix.messages_test_mut().mark_sent();
+    loop_
+        .compaction
+        .collapse_mut()
+        .stage(crate::compaction::collapse::CollapseSpan {
+            seq_range: (3, 5),
+            summary: "summary".to_owned(),
+            savings: 10,
+        });
+    let schema = loop_.schema_bytes();
+    let request = loop_.build_request(&schema);
+    assert!(
+        !request.messages.iter().any(|message| message
+            .content
+            .as_deref()
+            .is_some_and(|content| content == AgentLoop::ALTERNATION_GAP_FILLER)),
+        "the fabricated sentinel still never rides the wire: {:?}",
+        request.messages
+    );
+    assert_eq!(
+        request
+            .messages
+            .iter()
+            .filter(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|content| { content.starts_with("[collapsed context]") }))
+            .count(),
+        1,
+        "the staged span still projects exactly one marker: {:?}",
+        request.messages
+    );
+    // The collapsed round is round "a" and nothing else: the surviving tool
+    // results are b, c, d, each preceded by its own announcement.
+    let announced: std::collections::HashSet<&str> = request
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flat_map(|calls| calls.iter().map(|call| call.id.as_str()))
+        .collect();
+    let answered: Vec<&str> = request
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .map(|message| message.tool_call_id.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        answered,
+        ["b", "c", "d"],
+        "the marker collapsed round a in one piece: {:?}",
+        request.messages
+    );
+    assert!(
+        answered.iter().all(|id| announced.contains(id)),
+        "every tool result keeps its announcement: {answered:?} vs {announced:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_echoed_sentinel_never_rides_the_wire() {
+    // A session poisoned BEFORE this fix carries the sentence as a genuine
+    // (frozen) assistant turn. The projection removes it from the request
+    // face, so the model stops reading it and the session recovers without
+    // being abandoned; the store itself is untouched (frozen bytes).
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(RequestCapturingProvider::default());
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        registry,
+        context,
+    );
+    loop_.inject("first question").expect("injects");
+    loop_.run_turn().await.expect("first turn");
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text(
+            "assistant",
+            AgentLoop::ALTERNATION_GAP_FILLER,
+        ));
+    loop_.prefix.messages_test_mut().mark_sent();
+    loop_.inject("second question").expect("injects again");
+    loop_.run_turn().await.expect("second turn");
+    let requests = provider.requests.lock().expect("requests lock");
+    let last = requests.last().expect("a request was sent");
+    assert!(
+        !last
+            .iter()
+            .any(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER)),
+        "the stored echo never rides the wire: {last:?}"
+    );
+    let store = loop_.message_store();
+    assert!(
+        store
+            .get()
+            .iter()
+            .any(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER)),
+        "the frozen store bytes stay untouched (the projection is view-only)"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_failure_placeholder_body_never_rides_the_wire() {
+    // Placeholders frozen before the line was narrowed to the error class
+    // carry the provider's free-form body — external data the sanitize
+    // pipeline never saw, and contract 005 freezes them into every later
+    // request. The request face must stop carrying that body, but the LINE
+    // itself stays: contract 099 exists so the model knows the previous
+    // attempt failed, so the projection collapses the body to the class
+    // catch-all instead of deleting the message. The store keeps its copy
+    // (the projection is view-only).
+    let legacy = concat!(
+        "[assistant error: provider error: upstream error (HTTP 400): ",
+        "{\"error\":\"LEGACY_PAYLOAD_MARKER\"}]"
+    );
+    let canonical = concat!("[assistant error: ", "provider", "]");
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(RequestCapturingProvider::default());
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        registry,
+        context,
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("user", "q1"));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("assistant", legacy));
+    loop_.prefix.messages_test_mut().mark_sent();
+    loop_.inject("q2").expect("injects");
+    loop_.run_turn().await.expect("turn succeeds");
+    let requests = provider.requests.lock().expect("requests lock");
+    let last = requests.last().expect("a request was sent");
+    assert!(
+        last.iter().all(|m| !m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("LEGACY_PAYLOAD_MARKER"))),
+        "the provider's free-form body never reaches the model: {last:?}"
+    );
+    assert!(
+        last.iter().any(|m| m.content.as_deref() == Some(canonical)),
+        "the failure line still rides the wire, collapsed to its class: {last:?}"
+    );
+    assert!(
+        loop_
+            .message_store()
+            .get()
+            .iter()
+            .any(|m| m.content.as_deref() == Some(legacy)),
+        "the frozen store bytes stay untouched (the projection is view-only)"
+    );
+}
+
+#[test]
+fn test_legacy_placeholder_projects_to_the_classifier_fallback() {
+    // The class a legacy placeholder collapses to must be the classifier's
+    // own catch-all: projected lines and natively-written lines then spell the
+    // same shape, so the prefix does not change twice for one failure class.
+    // Pinned as a pair because the classifier's arm keeps a literal (a
+    // structural guard reads it) while the projection uses the constant.
+    assert_eq!(
+        super::turn::classify_loop_error(&super::LoopError::EmptyLatchKey),
+        AgentLoop::FAILURE_CLASS_FALLBACK,
+        "the projection's fallback class equals the classifier catch-all"
+    );
+    assert_eq!(
+        super::turn::projected_failure_placeholder(&format!(
+            "{}boom\"]",
+            AgentLoop::FAILURE_PLACEHOLDER_PREFIX
+        ))
+        .as_deref(),
+        Some(
+            format!(
+                "{}{}]",
+                AgentLoop::FAILURE_PLACEHOLDER_PREFIX,
+                AgentLoop::FAILURE_CLASS_FALLBACK
+            )
+            .as_str()
+        ),
+        "a free-form body collapses to that same class"
+    );
+}
+
+#[tokio::test]
+async fn test_quoted_failure_tag_in_a_real_reply_still_rides_the_wire() {
+    // The projection matches the placeholder TAG plus its closing bracket,
+    // never the tag alone: a model reply that happens to quote the tag and
+    // then says something of its own is real content and must keep riding
+    // the wire. Matching loosely here would silently delete a genuine turn
+    // from every later request.
+    let quoted = "[assistant error: provider] was the last message, so I retried the call.";
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(RequestCapturingProvider::default());
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        registry,
+        context,
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("user", "q1"));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .push(shadow_provider::ChatMessage::text("assistant", quoted));
+    loop_.prefix.messages_test_mut().mark_sent();
+    loop_.inject("q2").expect("injects");
+    loop_.run_turn().await.expect("turn succeeds");
+    let requests = provider.requests.lock().expect("requests lock");
+    let last = requests.last().expect("a request was sent");
+    assert!(
+        last.iter().any(|m| m.content.as_deref() == Some(quoted)),
+        "a reply that quotes the tag keeps riding the wire: {last:?}"
     );
 }
 
@@ -17207,6 +17823,11 @@ async fn test_breaker_open_skips_recovery_arm() {
     loop_.inject("behind the breaker").expect("injects");
     let error = loop_.run_turn().await.expect_err("finalizes");
     assert!(matches!(error, LoopError::ContextOverflow));
+    assert_eq!(
+        loop_.messages().last().and_then(|m| m.content.as_deref()),
+        Some("[assistant error: context_overflow]"),
+        "the placeholder carries the overflow class, not the catch-all"
+    );
     assert_eq!(provider.calls(), 1, "no retry behind the breaker");
     assert_eq!(generator.calls(), 0, "no compaction behind the breaker");
     assert!(

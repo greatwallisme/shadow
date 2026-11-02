@@ -3621,6 +3621,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 取消与整轮超时不注入：都不注入占位（取消是操作者意图，不是故障）
     - 去重按角色：不再插入占位（去重是按角色而不是按文本相等）
     - 交替性修复：孤儿被剪除、交替性恢复；多条残留收敛成一条；超时留下的孤儿工具调用被清掉；交替性修复 在拷贝存储**之前**扫描（扫描借用，拷贝在后）
+    - 交替性修复：请求面不携带伪造的交替占位（跨界形态仍把占位留在存储里以守住交替不变量，wire 上两条 user 轮按原顺序相邻，由适配器自行合并或接受）
     - 空流派错误：空流派错误（不是成功的空回合）；坏帧让回合以错误结束并记录事件
     - 流空闲超时归类：标为 `timeout` 而不是 `provider`（空闲超时不是上游故障）
 
@@ -3630,6 +3631,50 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   假设 流重试预算为 0
   当 断流
   那么 只尝试一次、不重发
+
+### Rule: alternation-never-fabricates — 交替修复不伪造模型发言
+
+场景: 未发送相邻 user 轮合并 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_tail_reminder_user_run_merges_without_fabricated_assistant
+    过滤: test_legacy_echoed_sentinel_never_rides_the_wire
+    过滤: test_echoed_gap_filler_reply_is_suppressed
+    过滤: test_reply_leading_with_gap_filler_keeps_its_real_body
+    层级: 集成
+  假设 未发送相邻 user 轮合并：一轮完成后注入 memory recall 尾部提醒、紧接着操作者提交新提示（相邻两条纯文本 user 且都在 sent 边界之上）；存量回声投影：会话历史里已被冻结为真实 assistant 轮的占位句子；占位回声抑制：store 已含交替占位且 provider 逐字回声该句子；真实发言以占位开头：store 已含交替占位且 provider 回复以该句子开头、其后是真实正文
+  当 未发送相邻 user 轮合并：下一轮 run_turn 构造请求；存量回声投影：构造请求；占位回声抑制：该轮流式返回；真实发言以占位开头：该轮流式返回
+  那么 以下各条同时成立：
+    - 未发送相邻 user 轮合并：存储里不出现伪造的 assistant 占位（条数 0）；合并后的 user 轮保留两条原文、顺序不变（提醒在前、操作者提示收尾）；wire 请求角色交替且不含占位文本
+    - 存量回声投影：请求面不含占位句子；存储里被冻结的历史字节不变（投影只作用于请求视图）
+    - 占位回声抑制：逐字回声不进入存储、时间线与请求，该轮按空回复报错（EmptyResponse），不会被当成助手发言记入历史
+    - 真实发言以占位开头：只剥掉开头的占位句，其后正文原样进入存储（守卫不会吞掉真实工作）
+
+场景: 失败占位只带错误类别 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_failure_placeholder_carries_only_error_class
+    过滤: test_echoed_failure_placeholder_reply_is_suppressed
+    过滤: test_legacy_free_form_failure_placeholder_echo_is_suppressed
+    过滤: test_legacy_failure_placeholder_body_never_rides_the_wire
+    过滤: test_quoted_failure_tag_in_a_real_reply_still_rides_the_wire
+    过滤: test_reply_leading_with_failure_placeholder_keeps_its_real_body
+    层级: 集成
+  假设 失败占位只带错误类别：一次 provider 失败且上游正文是一段自由文本（含可疑片段）；占位回声抑制：store 已含失败占位且 provider 逐字回声该行（只带类别的新格式与携带上游正文的旧格式各一）；旧格式占位投影：会话历史里冻结着一条携带上游正文的旧格式占位；真实发言引用标签：会话历史里有一条模型真实发言，它以标签开头但括号之后还有自己的内容；真实发言以占位开头：store 已含失败占位且 provider 回复以该行开头、其后是真实正文
+  当 失败占位只带错误类别：失败回合结束；占位回声抑制：该轮流式返回；旧格式占位投影：构造请求；真实发言引用标签：构造请求；真实发言以占位开头：该轮流式返回
+  那么 以下各条同时成立：
+    - 失败占位只带错误类别：注入的 assistant 行形如 `[assistant error: <错误类别>]`，不含上游返回的自由文本正文（上游正文属外部数据、长度不受限，且该行会永久冻结进前缀）
+    - 占位回声抑制：逐字回声不进入存储与时间线，该轮按空回复报错（EmptyResponse）；旧格式（携带上游正文）的冻结副本同样被抑制，存量被污染会话自愈
+    - 旧格式占位投影：请求面不再携带上游正文，但该占位**行仍然存在**（099：模型要知道上一轮失败），正文收敛为兜底类别；存储里被冻结的字节不变（投影只作用于请求视图）
+    - 真实发言引用标签：占位识别同时要求标签与收尾的 `]`，因此引用了标签的真实发言仍完整出现在请求面（识别放宽会把真实发言从后续每次请求里静默删掉）
+    - 真实发言以占位开头：只剥掉开头那一行，其后正文原样进入存储
+
+场景: 占位投影不移动压缩跨度
+  测试:
+    过滤: test_sentinel_projection_keeps_collapse_spans_on_their_messages
+  假设 store 里有一处伪造占位排在若干条消息之前，且更靠后的工具轮被打成压缩跨度（跨度按 store 下标记录）
+  当 构造请求（占位投影与压缩跨度投影同时生效）
+  那么 跨度仍落在原来那几条消息上：被折叠的工具轮整体变成一个标记、不留没有宣告的 tool 结果（占位投影必须排在所有按下标定位的投影之后）
 
 ### Rule: core-turn-loop — 回合循环与压缩触发
 

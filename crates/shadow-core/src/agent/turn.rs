@@ -33,6 +33,215 @@ pub(crate) async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
 /// of a wedged child.
 const CANCEL_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Stream-side suppressor for harness-authored assistant lines echoed back as
+/// model text (production defect 2026-11-02, sessions 01a18cca / 01a194cb).
+///
+/// Two faces fabricate an assistant turn: the alternation sentinel
+/// (`ALTERNATION_GAP_FILLER`) and the failure placeholder
+/// (`[assistant error: <class>]`). Both sit right above the operator's prompt,
+/// and the model sometimes re-emitted such a line verbatim as its own reply.
+/// The echo was a legal pure-text reply, so it was stored as a genuine
+/// assistant turn and joined the frozen prefix; from then on every round
+/// re-emitted it (`completion_tokens=33`, no work) until the conversation was
+/// abandoned.
+///
+/// The guard holds back leading text that could still become one of the
+/// candidates until it diverges; an exact whole-reply echo is dropped
+/// entirely, so neither the message store, the timeline, nor the session log
+/// ever carries it. A real reply that merely STARTS with a candidate loses
+/// only that leading line.
+struct HarnessEchoGuard {
+    /// Every harness-authored assistant line the store currently carries —
+    /// the candidate set a verbatim echo is matched against. Closed and tiny:
+    /// one sentinel plus one tag per failure class actually present.
+    candidates: Vec<String>,
+    /// Received but not yet emitted: while it is a prefix of a candidate it
+    /// may still turn out to be a whole-reply echo.
+    pending: String,
+    /// Set once the reply diverged from every candidate; later chunks pass
+    /// straight through.
+    decided: bool,
+}
+
+impl HarnessEchoGuard {
+    fn new(candidates: Vec<String>) -> Self {
+        Self {
+            candidates,
+            pending: String::new(),
+            decided: false,
+        }
+    }
+
+    /// Feeds one text chunk, returning the text to emit now (empty while the
+    /// probe is still undecided).
+    fn feed(&mut self, chunk: &str) -> String {
+        if self.decided {
+            return chunk.to_owned();
+        }
+        self.pending.push_str(chunk);
+        // The decision is taken on the trimmed lead; the buffered bytes are
+        // only consumed once that decision is known (a still-plausible prefix
+        // keeps buffering, a divergence flushes what was held back).
+        let trimmed = self.pending.trim_start();
+        if self
+            .candidates
+            .iter()
+            .any(|candidate| candidate.starts_with(trimmed))
+        {
+            return String::new();
+        }
+        // Longest match wins so a candidate that is a prefix of another can
+        // never leave its own tail behind.
+        let stripped = self
+            .candidates
+            .iter()
+            .filter(|candidate| trimmed.starts_with(candidate.as_str()))
+            .max_by_key(|candidate| candidate.len())
+            .map(|candidate| trimmed[candidate.len()..].trim_start().to_owned());
+        self.decided = true;
+        let buffered = std::mem::take(&mut self.pending);
+        stripped.unwrap_or(buffered)
+    }
+
+    /// Flushes the tail at stream end: an exact echo is dropped, whereas a
+    /// partial prefix (the stream stopped mid-line) is a real truncated
+    /// reply and passes through unchanged.
+    fn finish(&mut self) -> String {
+        if self.decided {
+            return String::new();
+        }
+        self.decided = true;
+        let buffered = std::mem::take(&mut self.pending);
+        let trimmed = buffered.trim_start();
+        if self.candidates.iter().any(|candidate| candidate == trimmed) {
+            String::new()
+        } else {
+            buffered
+        }
+    }
+}
+
+/// Whether `message` is an assistant turn the HARNESS authored: the
+/// alternation sentinel (contract 112) or a failure placeholder (contract
+/// 099), whatever its vintage. Both are plain text with no tool calls (every
+/// adapter serializes them as a legal assistant turn) and both are produced
+/// from a fixed harness template, so the model can echo one back verbatim —
+/// this predicate feeds the echo guard's candidate set.
+///
+/// The failure face matches the TAG **and** the closing bracket, never the
+/// tag alone: placeholders frozen before the line was narrowed to the error
+/// class carry the provider's free-form body (which can be anything), while a
+/// model reply that merely QUOTES the tag at its start keeps its own text
+/// after the bracket and is real content, not an echo.
+fn is_harness_authored_assistant(message: &ChatMessage) -> bool {
+    message.role == "assistant"
+        && message.tool_calls.is_none()
+        && message.content.as_deref().is_some_and(|text| {
+            text == AgentLoop::ALTERNATION_GAP_FILLER
+                || (text.starts_with(AgentLoop::FAILURE_PLACEHOLDER_PREFIX) && text.ends_with(']'))
+        })
+}
+
+/// Every harness-authored assistant line the store currently carries — the
+/// echo guard's candidate set. An empty result means the session never
+/// fabricated an assistant turn, so the guard stays disarmed and streaming
+/// pays no buffering.
+fn harness_authored_assistant_lines(messages: &[ChatMessage]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for message in messages.iter().filter(|m| is_harness_authored_assistant(m)) {
+        let text = message.content.as_deref().unwrap_or_default();
+        if !lines.iter().any(|line| line == text) {
+            lines.push(text.to_owned());
+        }
+    }
+    lines
+}
+
+/// Whether `message` is the alternation sentinel and nothing else — the ONE
+/// harness line the request face drops.
+///
+/// The sentinel exists only to keep the STORE alternating (contract 112): a
+/// `[user, user]` run that straddles the frozen boundary cannot be merged
+/// without rewriting frozen bytes, so a filler is inserted instead. It carries
+/// no information about the conversation, and the model reads it as content —
+/// the 2026-11-02 defect proved that by echoing it back.
+///
+/// The failure placeholder is normalized rather than dropped: contract 099
+/// exists so the model learns the previous attempt failed, so the line stays on
+/// the wire with only its class (`without_legacy_failure_bodies`). Legality is
+/// unaffected either way — the adapters merge adjacent plain user turns
+/// themselves.
+fn is_alternation_sentinel(message: &ChatMessage) -> bool {
+    message.role == "assistant"
+        && message.tool_calls.is_none()
+        && message.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER)
+}
+
+/// Drops the alternation sentinel from the REQUEST face (production defect
+/// 2026-11-02, sessions 01a18cca / 01a194cb — the model copied the sentence
+/// into its own reply, and the copy then replayed forever).
+///
+/// Its store-side job is the alternation invariant, which the wire does not
+/// need: the Anthropic mapping merges adjacent plain user turns into one
+/// message and the OpenAI-compatible endpoints accept consecutive user turns.
+/// The projection is a pure function of the store, so the prefix stays stable
+/// across turns — one cold prefix where a legacy session's sentinels first
+/// disappear.
+fn without_alternation_sentinels(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| !is_alternation_sentinel(message))
+        .collect()
+}
+
+/// The class-only form of a LEGACY failure placeholder, or `None` when the
+/// message is not one.
+///
+/// The placeholder used to embed the provider's free-form body, which contract
+/// 005 then froze into every later request. That body is external data
+/// (contract 033) and unbounded, so a session written before the producer was
+/// narrowed keeps carrying third-party bytes into the model context forever.
+/// The body cannot be recovered into its class and the class vocabulary has a
+/// documented catch-all, so a legacy line collapses to it: the model still
+/// learns that the previous attempt failed (what contract 099 needs) without
+/// reading the gateway's body. Canonical lines — the only shape the current
+/// producer emits — pass through untouched.
+pub(super) fn projected_failure_placeholder(text: &str) -> Option<String> {
+    let class = text
+        .strip_prefix(AgentLoop::FAILURE_PLACEHOLDER_PREFIX)?
+        .strip_suffix(']')?;
+    let canonical =
+        !class.is_empty() && class.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_');
+    (!canonical).then(|| {
+        format!(
+            "{}{}]",
+            AgentLoop::FAILURE_PLACEHOLDER_PREFIX,
+            AgentLoop::FAILURE_CLASS_FALLBACK
+        )
+    })
+}
+
+/// Applies [`projected_failure_placeholder`] to the REQUEST face. Pure and
+/// gated by the caller on the store actually carrying a placeholder, so a
+/// session that never failed pays nothing.
+fn without_legacy_failure_bodies(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .map(|mut message| {
+            if message.role == "assistant"
+                && message.tool_calls.is_none()
+                && let Some(canonical) = message
+                    .content
+                    .as_deref()
+                    .and_then(projected_failure_placeholder)
+            {
+                message.content = Some(canonical);
+            }
+            message
+        })
+        .collect()
+}
+
 /// Contract 229: the per-turn consecutive stop-block cap. A stop hook may
 /// force continuation at most this many times within one turn; the next
 /// blocked verdict is recorded as a warning and the turn completes.
@@ -655,8 +864,21 @@ impl AgentLoop {
     /// (no tool calls) so every adapter serializes it as a legal assistant
     /// turn, and it is marked sent so it joins the next request's wire prefix
     /// (contract 005 immutability).
+    ///
+    /// The line carries the closed error CLASS only, never the provider's
+    /// free-form message: that message is external data (contract 033) and
+    /// unbounded (a gateway 502 body is whatever the gateway sent), and this
+    /// message is frozen into the prefix forever — embedding the body would
+    /// bypass the sanitize/boundary pipeline and freeze third-party bytes into
+    /// every later request. The class is still enough for the model to know
+    /// the previous attempt failed; the operator reads the details in the
+    /// timeline's `Error` event.
     pub(super) fn inject_assistant_failure_placeholder(&mut self, error: &LoopError) {
-        let placeholder = format!("[assistant error: {error}]");
+        let placeholder = format!(
+            "{}{}]",
+            Self::FAILURE_PLACEHOLDER_PREFIX,
+            classify_loop_error(error)
+        );
         // The dedup is ROLE-based, not content-based (contract 107): the
         // placeholder's job is to keep the next user injection from landing
         // adjacent to a user message — when the tail is ANY assistant message
@@ -688,12 +910,89 @@ impl AgentLoop {
     /// the model reads real context, not an opaque label.
     pub(super) const ALTERNATION_GAP_FILLER: &str = "(The previous turn was interrupted on purpose; its tool calls may have partially executed.)";
 
+    /// Leading tag of the assistant failure placeholder (contract 099). Kept a
+    /// constant so the shape recognizer (`is_harness_authored_assistant`) and
+    /// the producer cannot drift; the tag is followed by the closed error
+    /// class and `]`, never by provider text.
+    pub(super) const FAILURE_PLACEHOLDER_PREFIX: &str = "[assistant error: ";
+
+    /// The class a legacy free-form placeholder projects to: it says only
+    /// "the previous attempt failed", which is all contract 099 needs. The
+    /// value equals `classify_loop_error`'s catch-all arm by construction
+    /// (`test_legacy_placeholder_projects_to_the_classifier_fallback` pins
+    /// the pair) — that arm keeps its literal because a structural guard
+    /// reads it, so this constant cannot be spelled from it.
+    pub(super) const FAILURE_CLASS_FALLBACK: &str = "provider";
+
+    /// Whether `message` is a plain-text user turn: no tool carrier, no
+    /// parts face, and real text. Only these can be MERGED into one user
+    /// message by the alternation repair — anything richer keeps the
+    /// assistant gap-filler (the one shape every adapter serializes).
+    fn plain_text_user(message: &ChatMessage) -> bool {
+        message.role == "user"
+            && message.content_parts.is_none()
+            && message.tool_calls.is_none()
+            && message.tool_call_id.is_none()
+            && message.content.is_some()
+    }
+
+    /// The inclusive end of a maximal run of adjacent plain-text user turns
+    /// starting at `start`, when the run sits ABOVE the sent boundary.
+    /// `None` when the run is a single message (nothing to merge) or when
+    /// it touches frozen bytes — a merge rewrites the surviving message, so
+    /// it must never touch the stable prefix (contract 005).
+    ///
+    /// Why merging exists (production defect 2026-11-02, sessions
+    /// 01a18cca / 01a194cb): the tail-append reminder channels (memory
+    /// recall 160, lazy 172, steer, hook context) legitimately leave a user
+    /// turn above the operator's fresh prompt. The old repair put a
+    /// FABRICATED assistant message between the two; the model sometimes
+    /// echoed that sentence as its own reply, the echo was stored as a
+    /// genuine assistant turn, and from then on every round of every turn
+    /// re-emitted the same sentence (completion_tokens=33, empty turns)
+    /// until the conversation was abandoned. Merging preserves every byte
+    /// the model needed while never fabricating conversation content.
+    fn mergeable_user_run(messages: &[ChatMessage], start: usize, sent: usize) -> Option<usize> {
+        if start < sent || !Self::plain_text_user(&messages[start]) {
+            return None;
+        }
+        let mut end = start;
+        while end + 1 < messages.len()
+            && end + 1 >= sent
+            && Self::plain_text_user(&messages[end + 1])
+        {
+            end += 1;
+        }
+        (end > start).then_some(end)
+    }
+
+    /// Merges the plain-text user run `start..=end` into ONE user turn, in
+    /// content order with the blank-line separator the tail-append channels
+    /// already use between blocks. The first member's metadata (no tool
+    /// carrier, no parts face) is the merged message's shape by
+    /// construction.
+    fn merge_user_run(messages: &[ChatMessage], start: usize, end: usize) -> ChatMessage {
+        let mut merged = messages[start].clone();
+        let mut text = merged.content.take().unwrap_or_default();
+        for member in &messages[start + 1..=end] {
+            let part = member.content.as_deref().unwrap_or_default();
+            if !text.is_empty() && !part.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(part);
+        }
+        merged.content = Some(text);
+        merged
+    }
+
     /// Re-establishes role alternation after the orphan prune (contract 112):
     /// a timeout-dropped tool segment can leave the store ending
     /// `[user q1, user q2]`, and the prune removes the orphan WITHOUT
     /// restoring the alternation the Anthropic Messages API requires.
-    /// A `[user, user]` gap gets an assistant gap-filler between the two
-    /// turns; an `[assistant, assistant]` run drops every later member that
+    /// A `[user, user]` run above the sent boundary is MERGED into one user
+    /// turn (no fabricated assistant content — see `mergeable_user_run`);
+    /// a run that touches the frozen prefix gets an assistant gap-filler
+    /// instead. An `[assistant, assistant]` run drops every later member that
     /// is unsent (timeout remnants whose tool calls the prune already
     /// cleared — the first assistant anchors the turn, so no content is
     /// lost). The sent boundary moves with the repair: a gap-filler inserted
@@ -752,13 +1051,28 @@ impl AgentLoop {
                 && matches!(original[index].role.as_str(), "user" | "assistant")
                 && original[index].role == original[index + 1].role;
             if is_same_role_pair && original[index].role == "user" {
-                // A `[user, user]` gap gets an assistant gap-filler between
-                // the two turns. When the pair straddles the sent boundary
-                // (the common production shape — earlier exchanges frozen,
-                // the fresh prompt unsent), the filler joins the frozen
-                // prefix while the live prompt stays unsent. Inserting a
-                // filler breaks the run, so longer `[user, user, ...]`
-                // chains converge pair by pair.
+                // A `[user, user]` run ABOVE the sent boundary is MERGED
+                // into one user turn: both members are unsent harness tails
+                // plus the live prompt, and a fabricated assistant turn here
+                // handed the model a sentence it echoed back (see
+                // `mergeable_user_run`). Content order is preserved.
+                if let Some(end) = Self::mergeable_user_run(&original, index, sent) {
+                    let merged = Self::merge_user_run(&original, index, end);
+                    rebuilt.push(merged);
+                    if need_span_map {
+                        for slot in &mut orig_to_new[index..=end] {
+                            *slot = Some(rebuilt.len() - 1);
+                        }
+                    }
+                    index = end + 1;
+                    continue;
+                }
+                // A pair that touches the sent boundary cannot be merged
+                // without rewriting frozen bytes. It gets the assistant
+                // gap-filler between the two turns: the first member joins
+                // the frozen prefix while the live prompt stays unsent.
+                // Inserting a filler breaks the run, so longer
+                // `[user, user, ...]` chains converge pair by pair.
                 rebuilt.push(original[index].clone());
                 if need_span_map {
                     orig_to_new[index] = Some(rebuilt.len() - 1);
@@ -766,7 +1080,10 @@ impl AgentLoop {
                 if index < sent {
                     new_sent += 1;
                 }
-                rebuilt.push(ChatMessage::text("assistant", Self::ALTERNATION_GAP_FILLER));
+                rebuilt.push(ChatMessage::text(
+                    "assistant",
+                    AgentLoop::ALTERNATION_GAP_FILLER,
+                ));
                 if index < sent {
                     new_sent += 1;
                 }
@@ -1311,6 +1628,14 @@ impl AgentLoop {
         // so the assistant message it becomes must join the anchor's covered
         // face instead of being estimated a second time in the tail.
         let mut phase_covers_reply = false;
+        // Production defect 2026-11-02: harness-authored assistant lines used
+        // to be echoed back as pure-text replies and then replayed forever
+        // (see `HarnessEchoGuard`). The suppressor only arms when the store
+        // actually carries one — a session that never fabricated an assistant
+        // turn pays one cheap scan and no buffering.
+        let harness_lines = harness_authored_assistant_lines(self.prefix.conversation());
+        let mut echo_guard =
+            (!harness_lines.is_empty()).then(|| HarnessEchoGuard::new(harness_lines));
         loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
@@ -1334,6 +1659,13 @@ impl AgentLoop {
             };
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
+                    let text = match echo_guard.as_mut() {
+                        Some(guard) => guard.feed(&text),
+                        None => text,
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
                     self.emit_event(
                         events,
                         Event {
@@ -1538,6 +1870,30 @@ impl AgentLoop {
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
             }
+        }
+        // The echo guard's undecided tail: an exact whole-reply echo of a
+        // harness line is dropped here (nothing reached the store or the
+        // timeline); a truncated real reply passes through unchanged.
+        let tail = echo_guard
+            .as_mut()
+            .map_or_else(String::new, HarnessEchoGuard::finish);
+        if !tail.is_empty() {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.deps.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::TextDelta {
+                        index: *text_index,
+                        text: tail.clone(),
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+            *text_index += 1;
+            assistant_text.push_str(&tail);
         }
         // A stream that produced neither text nor tool calls is an empty
         // success the caller must not mistake for a real reply (contract
@@ -3346,6 +3702,43 @@ impl AgentLoop {
                 self.compaction.collapse().spans(),
                 offset,
             )
+        } else {
+            messages
+        };
+        // Alternation-sentinel request-view projection (production defect
+        // 2026-11-02): the fabricated filler never rides the wire. The store
+        // keeps it for its alternation invariant; the adapters re-establish
+        // legality themselves (the Anthropic mapping merges adjacent plain
+        // user turns, OpenAI-compatible endpoints accept them). Gated on the
+        // store actually carrying one, so a healthy session pays a single
+        // scan and no copy.
+        //
+        // LAST, after every index-bearing projection: a collapsed span is a
+        // store index, so dropping messages before this point would shift
+        // `project_collapse_view`'s ranges and let the marker cut a tool
+        // round in half (a dangling announcement, sticky provider 400). The
+        // drops only ever remove whole plain-text messages, so they cannot
+        // break the tool-pair adjacency the collapse view established.
+        let messages = if store.iter().any(is_alternation_sentinel) {
+            without_alternation_sentinels(messages)
+        } else {
+            messages
+        };
+        // Legacy failure-placeholder projection (production defect
+        // 2026-11-02): placeholders written before the producer was narrowed
+        // embed the provider's free-form body, and contract 005 froze that
+        // body into every later request — external data (033) the sanitize
+        // pipeline never saw. The line itself STAYS (contract 099: the model
+        // must know the previous attempt failed); only its body collapses to
+        // the class catch-all. Gated on the store carrying one.
+        let messages = if store.iter().any(|message| {
+            message.role == "assistant"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| projected_failure_placeholder(text).is_some())
+        }) {
+            without_legacy_failure_bodies(messages)
         } else {
             messages
         };
