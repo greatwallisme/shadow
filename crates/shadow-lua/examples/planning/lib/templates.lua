@@ -221,6 +221,12 @@ function templates.timing_line()
   return table.concat(parts, ", ")
 end
 
+-- 状态与勾选框是同一个事实。2026-11 的现场缺陷：模型把阶段改成 complete 却
+-- 留下 `- [ ]`（实测 7 份计划、20+ 个完成阶段仍在未勾选状态）。规程此前只说
+-- 「flip **Status:**」，从未要求翻勾选框，工具面也不碰它。这条规则是单源：
+-- SETUP 的建库规程、稳态注入尾句、plan_update 工具说明、写后校验都从它派生。
+templates.CHECKBOX_RULE = "When you set a phase to `complete`, flip every `- [ ]` item under that phase to `- [x]` — the status and the checkboxes are the same fact, and a completed phase with unchecked items contradicts itself."
+
 -- 生成规程：让模型能自己从零把三份文件建起来，不必翻 Lua 源码。
 --
 -- 第一条是硬约束：`shadow.fs.write_file` 从不创建父目录，`shadow.fs.mkdir`
@@ -252,7 +258,8 @@ templates.RULES = [[How to create the three planning files (read once, then foll
    plan directory by mtime, which is ambiguous when several plans exist.
 5. Keep `task_plan.md` current: flip `**Status:**` when a phase changes and
    refresh `## Next Step` in the same edit. The `plan_update` tool does this
-   in place and preserves every other byte of the file.]]
+   in place and preserves every other byte of the file.
+6. ]] .. templates.CHECKBOX_RULE
 
 -- 三份骨架的配对清单，供 /plan-init 逐个写出。
 templates.FILES = {

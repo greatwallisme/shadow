@@ -11,12 +11,12 @@
 | 面 | 名称 | 谁触发 | 作用 |
 |---|---|---|---|
 | hook | `user_prompt_submit` / `inject-plan` | 宿主，每回合 | 注入计划视图；计划文件缺失时改注入 SETUP 块 |
-| hook | `post_tool_use` / `sync-reminder` | 宿主，写计划文件后 | 提醒同步阶段状态；报告进度倒退 |
+| hook | `post_tool_use` / `sync-reminder` | 宿主，写计划文件后 | 提醒同步阶段状态；报告进度倒退；校验「complete 但仍有未勾选项」 |
 | hook | `stop` / `completion-gate` | 宿主，回合结束 | gated 模式下阻断未完成的计划 |
 | command | `/plan` | 操作员 | 显式查看当前计划（带参数时参数在前） |
 | command | `/session-catchup` | 操作员 | 读同项目旧会话（默认不读，需显式 `metadata`/`replay`） |
 | tool | `plan_init` | 模型 | **建三份计划文件**（带骨架与契约，不覆盖已有） |
-| tool | `plan_update` | 模型 | 按阶段标题改状态 / 替换 Next Step，原地保留其余字节 |
+| tool | `plan_update` | 模型 | 按阶段标题改状态 / 替换 Next Step，原地保留其余字节；置 `complete` 时同步把该阶段的 `- [ ]` 翻成 `- [x]` |
 
 ## 三份计划文件的契约
 
@@ -34,6 +34,12 @@
 
 即使计划正文是中文，这两个标记也保持英文拼写——同一份文件还会被别的宿主用
 `grep -F` 读取。
+
+**第三个字面标记是勾选框 `- [ ]` / `- [x]`**。它不是装饰：阶段标 `complete` 却
+留着未勾选项，就是状态与正文自相矛盾。规则单源在 `lib/templates.lua` 的
+`CHECKBOX_RULE`，由四个面共同投递——SETUP 建库规程、稳态注入尾句、`plan_update`
+的工具说明、写后校验的提醒文案。`plan_update` 置 `complete` 时机械翻勾选；
+`write`/`edit` 直改文件绕得开工具，写后钩子再核对一次并点名违约阶段。
 
 ## 建库怎么走
 

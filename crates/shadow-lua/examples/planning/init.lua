@@ -159,11 +159,16 @@ local function compose_injection(dir, scope, how, view, text, head_lines)
   --
   -- 读指令仍保留（findings 是后续回合的上下文来源），但写指令必须在场，
   -- 且两个动词绑定到同一份契约表，不再靠人记。
+  --
+  -- 2026-11 追加：勾选规则与文件时机同处稳态尾句。模型反复把阶段写成
+  -- complete 却留下 `- [ ]`，而这是本注入唯一每回合都到场的指令面；规则
+  -- 单源在 templates.CHECKBOX_RULE（SETUP、工具说明、写后校验同源）。
   sections[#sections + 1] = string.format(
     "[%s] Keep the plan files current — read findings.md for research context, "
-      .. "and %s.",
+      .. "and %s. %s",
     LABEL,
-    templates.timing_line()
+    templates.timing_line(),
+    templates.CHECKBOX_RULE
   )
 
   local body = table.concat(sections, "\n\n")
@@ -208,6 +213,45 @@ local function progress_regression_notice(dir, view, state_path, key)
     lost_checked,
     lost_complete,
     resolve.file(dir, "task_plan.md")
+  )
+end
+
+-- 完成阶段与勾选的一致性校验。
+--
+-- 2026-11 现场缺陷：模型把阶段改成 `**Status:** complete`，却把正文里的
+-- `- [ ]` 原样留着（实测 `.planning/` 下 7 份计划、20+ 个完成阶段）。现在
+-- 规程与工具都会翻勾选，但 `write`/`edit` 是整文件改写面，绕得开 `plan_update`
+-- 的自动勾选；所以每次写 `task_plan.md` 之后都必须再机械核对一次。
+--
+-- 返回可直接作为 post_tool_use feedback 的文案；无违约时返回 nil。
+local MAX_VIOLATION_PHASES = 5
+local function checkbox_sync_notice(dir, view)
+  local violations = plan.complete_phase_violations(view)
+  if #violations == 0 then
+    return nil
+  end
+  local named = {}
+  for index, phase in ipairs(violations) do
+    if index <= MAX_VIOLATION_PHASES then
+      named[#named + 1] = string.format(
+        "  - %s (%d unchecked)",
+        phase.heading,
+        phase.unchecked
+      )
+    end
+  end
+  local hidden = #violations - math.min(#violations, MAX_VIOLATION_PHASES)
+  local tail = hidden > 0 and string.format("\n  (+%d more phase(s))", hidden) or ""
+  return string.format(
+    "[%s] CHECKBOX SYNC NEEDED: %s has %d completed phase(s) with unchecked "
+      .. "items:\n%s%s\nFix it in the same turn: flip those items to `- [x]`, or "
+      .. "revert the phase to `in_progress` if the work really is unfinished. %s",
+    LABEL,
+    resolve.file(dir, "task_plan.md"),
+    #violations,
+    table.concat(named, "\n"),
+    tail,
+    templates.CHECKBOX_RULE
   )
 end
 
@@ -391,8 +435,9 @@ shadow.register_hook("post_tool_use", function(args)
       return {
         decision = "block",
         reason = string.format(
-          "[%s] %s updated. Keep task_plan.md's phase status and ## Next Step in "
-            .. "sync when this changes what is done or what happens next.",
+          "[%s] %s updated. Keep task_plan.md's phase status (and its `- [ ]` "
+            .. "items) and ## Next Step in sync when this changes what is done "
+            .. "or what happens next.",
           LABEL,
           basename(path)
         ),
@@ -403,6 +448,7 @@ shadow.register_hook("post_tool_use", function(args)
     if not dir then
       return nil
     end
+    local notices = {}
     local regression = progress_regression_notice(
       dir,
       view,
@@ -410,9 +456,18 @@ shadow.register_hook("post_tool_use", function(args)
       view_key(resolve.file(dir, "task_plan.md"), "guard")
     )
     if regression then
-      return { decision = "block", reason = regression }
+      notices[#notices + 1] = regression
     end
-    return nil
+    -- 状态与勾选的一致性：write/edit 是整文件改写面，绕得开 plan_update 的
+    -- 自动勾选，所以每次写后都必须再核对一次。
+    local checkbox = checkbox_sync_notice(dir, view)
+    if checkbox then
+      notices[#notices + 1] = checkbox
+    end
+    if #notices == 0 then
+      return nil
+    end
+    return { decision = "block", reason = table.concat(notices, "\n\n") }
   end)
   if not ok then
     return nil
@@ -488,8 +543,8 @@ shadow.register_hook("stop", function(args)
       decision = "block",
       reason = string.format(
         "[%s] Gated plan incomplete: phase '%s' is in_progress (%d/%d complete, "
-          .. "gate block %d/%d). Finish the phase, update task_plan.md's status, "
-          .. "then stop.",
+          .. "gate block %d/%d). Finish the phase, set its status to complete, "
+          .. "flip its `- [ ]` items to `- [x]`, then stop.",
         LABEL,
         active,
         view.complete,
@@ -758,8 +813,9 @@ shadow.register_tool(
 shadow.register_tool(
   "plan_update",
   "Update the active planning file (task_plan.md): set a phase's status or "
-    .. "replace the ## Next Step body. Edits in place — all other bytes, including "
-    .. "hand-written notes, are preserved. Returns the resulting phase counts.",
+    .. "replace the ## Next Step body. " .. templates.CHECKBOX_RULE
+    .. " Edits in place — all other bytes, including hand-written notes, are "
+    .. "preserved. Returns the resulting phase counts.",
   {
     type = "object",
     properties = {
@@ -841,6 +897,17 @@ shadow.register_tool(
           return string.format("phase '%s' not found; nothing updated", wanted)
         end
         changed[#changed + 1] = string.format("'%s' → %s", wanted, wanted_status)
+        -- 置 complete 时同步翻勾选：状态与勾选框是同一个事实。只动目标阶段，
+        -- 其它阶段的进度不能互相冒充。
+        if wanted_status == "complete" then
+          local flipped = plan.mark_items_complete(lines, wanted)
+          if flipped > 0 then
+            changed[#changed + 1] = string.format(
+              "marked %d unchecked item(s) as [x]",
+              flipped
+            )
+          end
+        end
       end
 
       if type(args) == "table" and type(args.next_step) == "string" then

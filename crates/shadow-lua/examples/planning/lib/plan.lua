@@ -44,7 +44,7 @@ end
 --   goal         = `## Goal` 段正文（去空行，首段）
 --   next_step    = `## Next Step` 段正文
 --   current      = `## Current Phase` 段正文
---   phases       = { {heading=, status=, body=}, ... } 按文档序
+--   phases       = { {heading=, status=, body=, checked=, unchecked=}, ... } 按文档序
 --   total/complete/in_progress/pending = 计数
 --   checked      = `- [x]` 行数（并行写守卫的进度信号）
 --   structured   = 是否存在 `### Phase` 标题（无则回退 head 视图）
@@ -86,6 +86,9 @@ function plan.parse(text)
     local is_heading = false
     if line:match("^##%s") then
       is_heading = true
+      -- 阶段块到下一个二级标题就结束。否则 `## Notes` 里的 `- [ ]` 会被算进
+      -- 最后一个阶段，新的勾选一致性校验就会对每一份“以备注收尾”的计划误报。
+      current_phase = nil
       local name = trimmed:gsub("^##%s*", "")
       if name == "Goal" then
         section = "goal"
@@ -120,10 +123,19 @@ function plan.parse(text)
         heading = trimmed:gsub("^###%s*", ""),
         status = "unknown",
         body = {},
+        checked = 0,
+        unchecked = 0,
       }
       view.phases[#view.phases + 1] = current_phase
       view.total = view.total + 1
       section = nil
+    elseif trimmed:match("^###%s") then
+      -- 非 Phase 的三级标题（如 `### Notes`）结束当前阶段块。
+      --
+      -- 边界必须与 `plan.mark_items_complete` 同口径：修复器在任何 `###`
+      -- 处停止翻勾选，若检测器仍把该标题下的 `- [ ]` 归给上一个阶段，
+      -- 就会报出修复器结构性无法处理的违约——校验永远消不掉。
+      current_phase = nil
     end
 
     -- 阶段内的状态行。
@@ -144,6 +156,12 @@ function plan.parse(text)
       end
       if line:match("^%s*%-%s") then
         current_phase.body[#current_phase.body + 1] = line
+      end
+      -- 阶段级勾选事实：完成阶段的未勾选项就是「状态与正文自相矛盾」的判据。
+      if line:match("^%s*%-%s*%[[xX]%]") then
+        current_phase.checked = current_phase.checked + 1
+      elseif line:match("^%s*%-%s*%[ %]") then
+        current_phase.unchecked = current_phase.unchecked + 1
       end
     end
 
@@ -204,6 +222,46 @@ end
 -- 全部阶段完成（无阶段时不算完成——CC issue #191：无 `### Phase` 不是“0/0 完成”）。
 function plan.all_complete(view)
   return view.total > 0 and view.complete == view.total
+end
+
+-- 已标 `complete` 但正文仍留未勾选项的阶段。
+--
+-- 状态与勾选框是同一个事实：`complete` 是阶段的收尾声明，正文里剩的 `- [ ]`
+-- 与它自相矛盾。返回阶段表（含 unchecked 计数），供写后校验点名与计数。
+function plan.complete_phase_violations(view)
+  local out = {}
+  for _, phase in ipairs(view.phases) do
+    if phase.status == "complete" and (phase.unchecked or 0) > 0 then
+      out[#out + 1] = phase
+    end
+  end
+  return out
+end
+
+-- 把一个阶段正文里的 `- [ ]` 原地改成 `- [x]`，返回改动行数。
+--
+-- 边界与 plan.parse 同口径：目标阶段从 `### <heading>` 开始，到下一个 `###`
+-- 或 `##` 标题结束。只改未勾选项，保留行首缩进与列表标记；其它阶段的勾选
+-- 一律不动（阶段之间的进度不能互相冒充）。
+function plan.mark_items_complete(lines, heading)
+  local wanted = (heading or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local in_phase = false
+  local flipped = 0
+  for index, line in ipairs(lines) do
+    local found = line:match("^###%s*(.+)$")
+    if found then
+      in_phase = found:gsub("%s+$", "") == wanted
+    elseif line:match("^##%s") then
+      in_phase = false
+    elseif in_phase then
+      local replaced, count = line:gsub("^(%s*%-%s*)%[ %]", "%1[x]", 1)
+      if count > 0 then
+        lines[index] = replaced
+        flipped = flipped + 1
+      end
+    end
+  end
+  return flipped
 end
 
 plan.STATUS_COMPLETE = STATUS_COMPLETE

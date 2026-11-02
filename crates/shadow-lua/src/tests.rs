@@ -4195,8 +4195,12 @@ async fn test_planning_plan_update_preserves_list_marker() {
         "structure intact:\n{written}"
     );
     assert!(
-        written.contains("- [ ] hand over"),
-        "untouched items keep their bytes:\n{written}"
+        written.contains("- [x] hand over"),
+        "completing a phase flips its unchecked items:\n{written}"
+    );
+    assert!(
+        written.contains("- [ ] write it"),
+        "items in other phases keep their bytes:\n{written}"
     );
 }
 
@@ -4230,6 +4234,206 @@ async fn test_planning_plan_update_replaces_next_step() {
     assert!(
         written.contains("## Current Phase"),
         "the following section survives:\n{written}"
+    );
+}
+
+#[tokio::test]
+async fn test_planning_plan_update_complete_marks_phase_items_done() {
+    // 2026-11 field defect: a phase was set to `complete` while its body still
+    // carried `- [ ]`. The status and the checkboxes are the same fact; the
+    // semantic update face must fix both in one write.
+    let (_load, project, _guard, registry) = planning_load_with_registry();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    let plan_path = project
+        .join(".planning")
+        .join("2026-10-24-probe")
+        .join("task_plan.md");
+    let tool = registry
+        .snapshot()
+        .into_iter()
+        .find(|(name, _)| name == "plan_update")
+        .map(|(_, tool)| tool)
+        .expect("plan_update registered");
+    let ctx = ToolContext::new(project.clone(), std::env::temp_dir());
+    let output = tool
+        .run(
+            &ctx,
+            json!({ "phase": "Phase 3: Ship", "status": "complete" }),
+        )
+        .await
+        .expect("the tool runs");
+    assert!(
+        output.text.contains("marked 1 unchecked item(s) as [x]"),
+        "the flip is reported, not silent: {}",
+        output.text
+    );
+    let written = std::fs::read_to_string(&plan_path).expect("plan readable");
+    assert!(
+        written.contains("- [x] hand over"),
+        "the completed phase's unchecked item is checked:\n{written}"
+    );
+    assert!(
+        !written.contains("- [ ] hand over"),
+        "the unchecked marker is gone:\n{written}"
+    );
+    assert!(
+        written.contains("- [ ] write it"),
+        "another phase's unchecked item is untouched:\n{written}"
+    );
+}
+
+#[test]
+fn test_planning_post_tool_validation_reports_completed_phase_with_unchecked_items() {
+    // `write`/`edit` can rewrite the whole file and bypass plan_update's flip.
+    // The post-write check must name every completed phase that still carries
+    // unchecked items, so the model can correct it in the same turn.
+    let (load, project, _guard) = planning_load();
+    let violating = SAMPLE_PLAN.replace(
+        "- [ ] hand over\n- **Status:** pending",
+        "- [ ] hand over\n- **Status:** complete",
+    );
+    seed_plan(&project, "2026-10-24-probe", &violating);
+    let binding = hook_for(&load, "post_tool_use");
+    let plan_path = project
+        .join(".planning")
+        .join("2026-10-24-probe")
+        .join("task_plan.md");
+    let context = json!({
+        "event": "post_tool_use",
+        "tool_name": "write",
+        "tool_input": { "path": plan_path.to_string_lossy() },
+        "cwd": project,
+        "session_id": "01a00000-0000-7000-8000-000000000444",
+    })
+    .to_string();
+    let out = call_hook(binding, &context);
+    assert!(
+        out.contains("CHECKBOX SYNC NEEDED"),
+        "the contradiction is named: {out}"
+    );
+    assert!(
+        out.contains("Phase 3: Ship") && out.contains("1 unchecked"),
+        "the phase and its count are named: {out}"
+    );
+    assert!(out.contains("`- [x]`"), "the fix is spelled out: {out}");
+
+    // Correcting the item silences the notice. Phase 1 is already consistent,
+    // so a clean plan must not produce a false positive.
+    let fixed = SAMPLE_PLAN.replace(
+        "- [ ] hand over\n- **Status:** pending",
+        "- [x] hand over\n- **Status:** complete",
+    );
+    seed_plan(&project, "2026-10-24-probe", &fixed);
+    let clean = call_hook(binding, &context);
+    assert!(
+        clean.is_empty(),
+        "a consistent plan draws no checkbox notice: {clean}"
+    );
+}
+
+#[test]
+fn test_planning_checkbox_validation_stops_at_section_boundaries() {
+    // A `- [ ]` in `## Notes` after the last phase is not that phase's item.
+    // The phase block ends at the next `##` (or non-Phase `###`) heading;
+    // attributing trailing notes to the last phase would false-positive on
+    // every plan that ends with one. Both boundaries must match what
+    // `plan.mark_items_complete` flips, or the notice could never be cleared.
+    let (load, project, _guard) = planning_load();
+    let plan = "# Task Plan: probe\n\n## Phases\n\n\
+        ### Phase 1: A\n\n- [x] done item\n- **Status:** complete\n\n\
+        ## Notes\n\n- [ ] this is a note, not a phase item\n";
+    seed_plan(&project, "2026-10-24-probe", plan);
+    let binding = hook_for(&load, "post_tool_use");
+    let plan_path = project
+        .join(".planning")
+        .join("2026-10-24-probe")
+        .join("task_plan.md");
+    let out = call_hook(
+        binding,
+        &json!({
+            "event": "post_tool_use",
+            "tool_name": "write",
+            "tool_input": { "path": plan_path.to_string_lossy() },
+            "cwd": project,
+            "session_id": "01a00000-0000-7000-8000-000000000666",
+        })
+        .to_string(),
+    );
+    assert!(
+        out.is_empty(),
+        "a note outside the phase is not a violation: {out}"
+    );
+
+    // A `###` sub-heading inside/after a phase ends it too. The DETECTOR and
+    // the FIXER must share that boundary: `mark_items_complete` stops flipping
+    // at any `###`, so a detector that kept attributing items past it would
+    // report a violation the fixer can never clear.
+    let with_subheading = "# Task Plan: probe\n\n## Phases\n\n\
+        ### Phase 1: A\n\n- [x] done item\n- **Status:** complete\n\n\
+        ### Notes\n\n- [ ] this is a note, not a phase item\n";
+    seed_plan(&project, "2026-10-24-probe", with_subheading);
+    let out = call_hook(
+        binding,
+        &json!({
+            "event": "post_tool_use",
+            "tool_name": "write",
+            "tool_input": { "path": plan_path.to_string_lossy() },
+            "cwd": project,
+            "session_id": "01a00000-0000-7000-8000-000000000777",
+        })
+        .to_string(),
+    );
+    assert!(
+        out.is_empty(),
+        "a `###` sub-heading ends the phase block for the detector too: {out}"
+    );
+}
+
+#[test]
+fn test_planning_steady_state_carries_the_checkbox_rule() {
+    // The rule must ride the steady-state injection, not only the SETUP block
+    // (which disappears once the three files exist). Single source:
+    // `templates.CHECKBOX_RULE`, also used by the tool description, RULES and
+    // the post-write check.
+    let (load, project, _guard) = planning_load();
+    seed_plan(&project, "2026-10-24-probe", SAMPLE_PLAN);
+    for name in ["findings.md", "progress.md"] {
+        std::fs::write(
+            project
+                .join(".planning")
+                .join("2026-10-24-probe")
+                .join(name),
+            "placeholder\n",
+        )
+        .expect("companion writes");
+    }
+    let sandbox = std::sync::Arc::clone(&load.hooks[0].sandbox);
+    let value = sandbox
+        .eval("local t = require('lib.templates'); return t.CHECKBOX_RULE")
+        .expect("templates loads");
+    let rule = sandbox
+        .value_to_json(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(!rule.is_empty(), "the rule has a single source");
+    let binding = hook_for(&load, "user_prompt_submit");
+    let out = call_hook(
+        binding,
+        &json!({
+            "event": "user_prompt_submit",
+            "cwd": project,
+            "session_id": "01a00000-0000-7000-8000-000000000555",
+        })
+        .to_string(),
+    );
+    assert!(
+        !out.contains("SETUP NEEDED"),
+        "the setup block must not be the carrier: {out}"
+    );
+    assert!(
+        out.contains(&rule),
+        "the steady-state injection carries the checkbox rule verbatim: {out}"
     );
 }
 

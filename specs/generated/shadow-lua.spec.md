@@ -511,7 +511,7 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - plan 解析与选择：指针优先；无指针取名字最新；根目录旧式 plan 可读；mtime 面取真实写入时间（不是名字）; plan_mtime 取 task_plan 与 progress 的较新者；progress 时间戳被归一化
     - 无 plan 时的 SETUP 面：前例输出 SETUP NEEDED 与三份骨架（不伪造 plan 视图、且不每回合重复）；后例仍注入视图并只 点名真正缺失的文件
     - plan 清单：多 plan 时逐条列出 slug 与阶段计数（事实，不给建议）；单 plan 时省略该块（零信息）
-    - 工具与命令面：工具进入 registry；状态改写只动状态字面量（markdown 列表标记保持）；Next Step 被替换； 命令面不做抑制（显式调用总能看 plan）、参数置于 plan 视图之前、无 plan 时给解释
+    - 工具与命令面：工具进入 registry；状态改写只动状态字面量（markdown 列表标记保持）；把阶段置为 complete 时同一阶段内的未勾选项翻成 `[x]`，其它阶段的勾选不动；Next Step 被替换； 命令面不做抑制（显式调用总能看 plan）、参数置于 plan 视图之前、无 plan 时给解释
 
 场景: plan_init 等 5 项见证
   测试:
@@ -547,3 +547,14 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - 工具后置提示与计数：提示只对规划文件出现；勾选框按字符类正确计数（`[xX]` 不是字面量）；越帽的 CJK 视图仍能 注入（按字符边界截断，不切坏多字节字符）
     - 状态作用域与持久：每会话各有项目内私有文件、安装目录零写入；重启后同一 session id 仍记得自己的抑制标记
     - catchup 面：默认模式零访问存储；metadata 只披露计数；回放逐条框住消息并隐藏 id、锚点前内容排除、 锚点后纳入；单会话不catchup；外来身份被隔离；无锚点给解释；未知模式报错；规划文件名必须 精确匹配基线名（后缀近似不算）
+
+场景: 完成阶段与勾选同步 等 4 项见证
+  测试:
+    过滤: test_planning_plan_update_complete_marks_phase_items_done
+    过滤: test_planning_post_tool_validation_reports_completed_phase_with_unchecked_items
+    过滤: test_planning_checkbox_validation_stops_at_section_boundaries
+    过滤: test_planning_steady_state_carries_the_checkbox_rule
+  假设 完成阶段与勾选同步：SAMPLE_PLAN 的 Phase 3 仍有一项 `- [ ]`；一次把该阶段置为 complete 的 plan_update；一次 write 后 `task_plan.md` 里出现「阶段 complete 但仍有未勾选项」；`## Notes` 里残留的 `- [ ]`；以及稳态注入
+  当 完成阶段与勾选同步：调用工具；写后钩子运行；注入
+  那么 以下各条同时成立：
+    - 完成阶段与勾选同步：plan_update 把目标阶段内全部 `- [ ]` 翻成 `- [x]` 并在回执里报数，其它阶段的勾选不动；写后钩子对每个「complete 但仍有未勾项」的阶段点名并给出数量与修法（翻成 `[x]` 或回退 in_progress）；阶段块之外的 `- [ ]` 不计入；稳态注入逐字携带同一条勾选规则（与建库规程同源）
