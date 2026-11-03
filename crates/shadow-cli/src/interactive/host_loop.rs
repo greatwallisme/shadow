@@ -253,6 +253,11 @@ pub(crate) enum IdleWake {
     /// (2026-10-22): the idle arm re-renders so the pinned band can appear,
     /// age and disappear without an operator keystroke.
     BandTick,
+    /// The branch-label poll elapsed (contract 230 revision, 2026-11-03):
+    /// the loop head's `refresh_stats` re-reads HEAD (TTL-throttled), so a
+    /// `git switch` made outside the session reaches the footer on an idle
+    /// session — no keystroke required. This marker only routes the wake.
+    BranchTick,
     /// A park-driven dialog signal arrived while idle (contract 169
     /// revision): a late park whose turn died right after — the idle arm
     /// consumes (drains) it so the stale signal can never linger into the
@@ -312,7 +317,7 @@ pub(crate) fn toolset_changed_notices<'a>(
 pub(crate) fn refresh_stats(
     agent: &AgentLoop,
     model: &mut Model,
-    branch: &str,
+    branch: &mut super::BranchLabel,
     diag: Option<&shadow_debug::DiagShare>,
 ) {
     let (used, window) = agent.ctx_snapshot().get();
@@ -350,6 +355,12 @@ pub(crate) fn refresh_stats(
     // again read as "at the wall but nothing happens" (the denominator is the
     // effective window, and the trigger sits 13,000 tokens BELOW it).
     let ctx_threshold = agent.context_manager().budget().autocompact_threshold;
+    // Contract 230 revision (2026-11-03): the branch label is re-read from
+    // the session cwd on this same injection path (TTL-throttled inside
+    // `BranchLabel::sync`), so a switch made outside the session reaches the
+    // footer without a keystroke — and a `/cd` reroot lands here too, with no
+    // second writer to drift.
+    branch.sync(&agent.tool_context().cwd().get(), std::time::Instant::now());
     model.stats = shadow_tui::render::UiStats {
         ctx_used: used,
         ctx_window: window,
@@ -357,7 +368,7 @@ pub(crate) fn refresh_stats(
         // Tenths of a percent (0..=1000): the display layer renders the
         // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,
-        branch: branch.to_owned(),
+        branch: branch.label().to_owned(),
         rss_bytes,
         cpu_milli_pct,
     };

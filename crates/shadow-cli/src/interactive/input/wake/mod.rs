@@ -14,7 +14,7 @@
 use crossterm::event::Event;
 
 use super::super::{
-    BACKGROUND_BAND_TICK, DreamReport, IdleWake, dream_report_from, surface_diag_alert,
+    BACKGROUND_BAND_TICK, BRANCH_TICK, DreamReport, IdleWake, dream_report_from, surface_diag_alert,
 };
 use super::KeyCtx;
 
@@ -64,6 +64,11 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     let additional_signal_rx = &mut *ctx.additional_signal_rx;
     let rx = &mut *ctx.rx;
     let dream = &mut *ctx.dream;
+    // Contract 230 revision: the footer branch label and the directory it is
+    // read from (snapshotted HERE, before the select, because the tick arm
+    // must not borrow the agent the run future may already hold).
+    let branch = &mut *ctx.branch;
+    let branch_cwd = ctx.tool_context.cwd().get();
     // REQ-SHADOW-041: the completion wake source, re-read PER ITERATION — a
     // /reload swaps the runner mid-session and an old handle would go silent
     // forever. `None` (no hooks) retires the arm.
@@ -332,6 +337,27 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // wake, no wasted paint.
     () = tokio::time::sleep(BACKGROUND_BAND_TICK), if band_running => {
         IdleWake::BandTick
+    }
+    // Contract 230 revision (2026-11-03): the footer's branch label is
+    // derived from the repository HEAD, so it needs its own clock — the
+    // idle loop otherwise repaints only on keys, and a `git switch` in
+    // another terminal stayed invisible until the operator typed.
+    //
+    // The arm loops until the label MOVES, and only then wakes the loop.
+    // An idle session must stay byte-silent and paint-free: the profile
+    // face measures exactly that quiet window (a per-second repaint starved
+    // its idle phase), and a repaint per tick would be pure cost with no
+    // visible change. The read itself is TTL-throttled to one `git
+    // rev-parse` per second (measured ~1.4 ms) by `BranchLabel::sync`.
+    () = async {
+        loop {
+            tokio::time::sleep(BRANCH_TICK).await;
+            if branch.sync(&branch_cwd, std::time::Instant::now()) {
+                break;
+            }
+        }
+    } => {
+        IdleWake::BranchTick
     }
     };
     Some(idle)

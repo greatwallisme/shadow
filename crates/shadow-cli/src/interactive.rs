@@ -63,8 +63,8 @@ pub(crate) use turn_feed::{
 // The submit/command-table cluster is re-exported at the parent path (same
 // rule as the other clusters: a file boundary, not an API boundary).
 pub(crate) use submit::{
-    BangResult, ExperimentalAction, SubmitRoute, bang_busy_rejection, bang_rejection_event,
-    bash_exec_event, cli_effort_to_display, completion_slash_entries, current_branch_in,
+    BangResult, BranchLabel, ExperimentalAction, SubmitRoute, bang_busy_rejection,
+    bang_rejection_event, bash_exec_event, cli_effort_to_display, completion_slash_entries,
     cycle_runtime_mode, discover_skills, dispatcher_for_profile, display_mode, event_exit_code,
     event_output, event_timed_out, experimental_output, host_args_notice, is_bang_cancel_key,
     mcp_panel_from, mcp_pending_count, render_filtered_dispatch, route_submit, run_bang_command,
@@ -157,7 +157,11 @@ pub(crate) struct TuiLoop<'a> {
     /// arm.
     runtime_mode: &'a mut shadow_tui::render::PermissionMode,
     runtime_effort: &'a mut shadow_tui::render::EffortLevel,
-    branch: String,
+    /// Contract 230 revision (2026-11-03): the footer's branch label is
+    /// derived state — `refresh_stats` re-reads it from the session cwd
+    /// (TTL-throttled), so a switch made outside the session reaches the
+    /// footer and `/cd` needs no second writer.
+    branch: BranchLabel,
     skills: Vec<shadow_skills::Skill>,
     /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
     /// boot (`None` when no project file existed), the boot `--no-approve`
@@ -728,7 +732,7 @@ async fn run_tui(
     // (the /resume selector's existing no-title row shape).
     let title_pending = fresh_session && session_id.is_some() && !startup_profile.is_minimal();
     let mut session_id = session_id;
-    let branch = current_branch_in(&agent.tool_context().cwd().get());
+    let branch = BranchLabel::at(&agent.tool_context().cwd().get());
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
     // assembly, where `--no-approve` was already folded into the display
@@ -2194,7 +2198,7 @@ async fn event_loop(
     // `return Ok(())` from inside would skip it (batch B18 made the select's
     // exit faces explicit, which is what surfaced the skip).
     'idle: loop {
-        refresh_stats(agent, model, &branch, diag.as_ref());
+        refresh_stats(agent, model, &mut branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
             let refreshed =
@@ -2517,7 +2521,6 @@ async fn submit_route(
     additional_signal_tx: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
     additional_watcher_stops: &mut Vec<crate::reload::WatcherStop>,
     watcher_supported: bool,
-    branch: &mut String,
     ide_client: &mut Option<shadow_ide::IdeClient>,
     ide_cache: &shadow_ide::CachedSelection,
 ) -> RouteOutcome {
@@ -2564,7 +2567,6 @@ async fn submit_route(
             additional_signal_tx,
             additional_watcher_stops,
             watcher_supported,
-            branch,
             ide_client,
             ide_cache,
         },
@@ -2589,6 +2591,14 @@ const REWAKE_CHAIN_CAP: u32 = 3;
 /// to press a key. One second matches the band's visible elapsed
 /// granularity, so a faster poll would repaint for nothing.
 const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often the idle loop wakes to re-read the footer's branch label
+/// (contract 230 revision, 2026-11-03). The label is derived from the
+/// repository HEAD, so without a clock a `git switch` made in another
+/// terminal stayed invisible until the operator typed. One second matches
+/// the band's cadence and sits above `BRANCH_LABEL_TTL`, so each tick buys a
+/// fresh `git rev-parse` (~1.4 ms measured).
+const BRANCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The turn select's shared exit funnel (REQ-SHADOW-041 residual closure
 /// with contract 184 F4): every terminal exit inside the select, a draw
@@ -14512,7 +14522,6 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
-        let mut branch = String::from("proj");
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
@@ -14558,7 +14567,6 @@ mod tests {
             None,
             &mut Vec::new(),
             true,
-            &mut branch,
             &mut ide_client,
             &ide_cache,
         )
@@ -14808,7 +14816,6 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
-        let mut branch = String::from("proj");
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
@@ -14854,7 +14861,6 @@ mod tests {
             None,
             &mut Vec::new(),
             false,
-            &mut branch,
             &mut ide_client,
             &ide_cache,
         )
@@ -14903,7 +14909,6 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
-        let mut branch = String::from("proj");
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
         super::submit_route(
             line,
@@ -14948,7 +14953,6 @@ mod tests {
             None,
             &mut Vec::new(),
             false,
-            &mut branch,
             &mut ide_client,
             cache,
         )
@@ -15035,7 +15039,6 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
-        let mut branch = String::from("proj");
         let locks = lock_dir
             .map(|d| shadow_ide::scan_lock_directory(d).unwrap_or_default())
             .unwrap_or_default();
@@ -15082,7 +15085,6 @@ mod tests {
                 additional_signal_tx: None,
                 additional_watcher_stops: &mut Vec::new(),
                 watcher_supported: false,
-                branch: &mut branch,
                 ide_client,
                 ide_cache,
             };
@@ -16026,7 +16028,6 @@ mod tests {
         let mut hinted_config_text: Option<String> = None;
         let mut reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
         let mut reload_watcher_stop: Option<crate::reload::WatcherStop> = None;
-        let mut branch = String::from("proj");
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
@@ -16072,7 +16073,6 @@ mod tests {
             None,
             &mut Vec::new(),
             true,
-            &mut branch,
             &mut ide_client,
             &ide_cache,
         )
@@ -16098,6 +16098,147 @@ mod tests {
         }
     }
 
+    /// Runs one `git` step in `dir` and asserts it succeeded.
+    fn git_step(dir: &std::path::Path, args: &[&str]) {
+        let step = std::process::Command::new("git")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(step.status.success(), "git {args:?} succeeds: {step:?}");
+    }
+
+    /// Builds a one-commit repository at `dir` sitting on branch `branch`.
+    fn git_repo_on(dir: &std::path::Path, branch: &str) {
+        std::fs::create_dir_all(dir).expect("repo dir");
+        git_step(dir, &["init", "-q"]);
+        git_step(dir, &["config", "user.email", "smoke@test"]);
+        git_step(dir, &["config", "user.name", "smoke"]);
+        git_step(dir, &["switch", "-q", "-c", branch]);
+        git_step(dir, &["commit", "--allow-empty", "-q", "-m", "fixture"]);
+    }
+
+    #[test]
+    fn test_footer_branch_label_follows_head_switch() {
+        // Contract 230 revision (2026-11-03): the footer branch label is
+        // DERIVED state, not a boot snapshot. The pre-fix label was read once
+        // at startup (and on `/cd`), so a `git switch` in another terminal
+        // left the footer showing the branch shadow was launched on.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("label-repo");
+        git_repo_on(&repo, "first");
+        // The throttle clock starts at the READ, so the base must precede
+        // `at` and the refresh step must clear the TTL by a margin.
+        let start = std::time::Instant::now();
+        let mut label = super::submit::BranchLabel::at(&repo);
+        assert_eq!(label.label(), "first", "the boot label is HEAD's branch");
+        // A switch OUTSIDE the session: the next stats refresh must follow it.
+        git_step(&repo, &["switch", "-q", "-c", "second"]);
+        // Inside the TTL the re-read is throttled (the 1 Hz cost bound).
+        label.sync(&repo, start);
+        assert_eq!(
+            label.label(),
+            "first",
+            "the TTL throttles the periodic re-read"
+        );
+        label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 2);
+        assert_eq!(
+            label.label(),
+            "second",
+            "the next refresh follows HEAD instead of the boot branch"
+        );
+        // A cwd move (/cd reroot) re-reads IMMEDIATELY — the new repository's
+        // branch beats the TTL, and the old repository's label never leaks.
+        let other = root.join("other-repo");
+        git_repo_on(&other, "elsewhere");
+        label.sync(&other, start + std::time::Duration::from_millis(1));
+        assert_eq!(label.label(), "elsewhere");
+        // Outside any repository the label degrades to the short directory
+        // name (the existing fallback, unchanged by the refresh).
+        assert!(
+            label.sync(&root, start + std::time::Duration::from_millis(2)),
+            "leaving the repository MOVES the label (branch name to dir name)"
+        );
+        assert_eq!(
+            label.label(),
+            root.file_name()
+                .expect("fixture root has a name")
+                .to_string_lossy()
+        );
+        // A repo with no `.git` directory in cwd (a subdirectory of the
+        // working tree) must still follow HEAD: the direct-HEAD fast path
+        // does not apply, so the `git` spawn stays the truth.
+        let nested = repo.join("nested/dir");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        assert!(!nested.join(".git").exists(), "no .git under the subdir");
+        label.sync(&nested, start + super::submit::BRANCH_LABEL_TTL * 120);
+        assert_eq!(label.label(), "second", "a subdirectory still reads HEAD");
+        git_step(&repo, &["switch", "-q", "-c", "third"]);
+        label.sync(&nested, start + super::submit::BRANCH_LABEL_TTL * 240);
+        assert_eq!(
+            label.label(),
+            "third",
+            "the fallback path follows a switch too"
+        );
+    }
+
+    #[test]
+    fn test_branch_label_unchanged_head_reports_no_move() {
+        // The cost guard AND the silence guard, in one property: when HEAD is
+        // untouched, `sync` reports NO move (the idle tick keeps waiting
+        // instead of repainting) — and that must hold for the direct-HEAD
+        // fast path (root cwd) and the `git`-spawn fallback (subdirectory)
+        // alike.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("steady-repo");
+        git_repo_on(&repo, "steady");
+        let start = std::time::Instant::now();
+        let mut label = super::submit::BranchLabel::at(&repo);
+        assert_eq!(label.label(), "steady");
+        let nested = repo.join("sub");
+        std::fs::create_dir_all(&nested).expect("subdir");
+        for cwd in [&repo, &nested] {
+            label.sync(cwd, start + super::submit::BRANCH_LABEL_TTL * 60);
+            assert!(
+                !label.sync(cwd, start + super::submit::BRANCH_LABEL_TTL * 120),
+                "an unchanged HEAD must not report a move ({cwd:?})"
+            );
+            assert_eq!(label.label(), "steady");
+        }
+    }
+
+    #[test]
+    fn test_branch_refresh_tick_armed_structural() {
+        // The "timely" half of contract 230 revision: the idle select must
+        // have an UNCONDITIONAL wake source for the refresh. Without it the
+        // label only moved when the operator pressed a key, so a branch
+        // switch in another terminal stayed invisible on an idle session.
+        let wake = include_str!("interactive/input/wake/mod.rs");
+        let production = wake.find("mod tests {").map_or(wake, |pos| &wake[..pos]);
+        assert!(
+            production.contains("tokio::time::sleep(BRANCH_TICK).await;"),
+            "the idle select arms the branch tick unconditionally"
+        );
+        // The tick must NOT wake on an unchanged HEAD: a wake repaints, and a
+        // per-second repaint keeps the terminal permanently non-silent (the
+        // profile face's idle phase never arms) for no visible change.
+        assert!(
+            production.contains("if branch.sync(&branch_cwd, std::time::Instant::now()) {"),
+            "the tick loops until the label actually moved"
+        );
+        assert!(
+            production.contains("IdleWake::BranchTick"),
+            "the tick routes its own wake kind"
+        );
+        let apply = include_str!("interactive/input/wake/apply.rs");
+        assert!(
+            apply.contains("IdleWake::BranchTick"),
+            "the wake lands as a re-enter (the loop head refreshes the stats)"
+        );
+    }
+
     #[test]
     fn test_footer_root_label_follows_cd() {
         // Contract 230 review fix: the footer root label derives from the
@@ -16108,7 +16249,7 @@ mod tests {
         let target = root.join("footer-tree");
         std::fs::create_dir_all(&target).expect("target dir");
         // Outside a git repository the label is the short directory name.
-        assert_eq!(super::current_branch_in(&target), "footer-tree");
+        assert_eq!(super::submit::current_branch_in(&target), "footer-tree");
         // Inside one it is the branch name.
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
@@ -16136,7 +16277,7 @@ mod tests {
             assert!(step.status.success(), "git {args:?} succeeds");
         }
         assert_eq!(
-            super::current_branch_in(&target),
+            super::submit::current_branch_in(&target),
             std::process::Command::new("git")
                 .args([
                     "-C",

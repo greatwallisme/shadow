@@ -26,15 +26,14 @@ use super::{
     AgentLoop, BangResult, COMPACT_SPINNER_TICK_MS, DreamBackground, ExperimentalAction,
     ResumeMatch, RouteOutcome, RouterState, SubmitRoute, UiAction, bang_busy_rejection,
     bang_rejection_event, bash_exec_event, busy_refusal_for, cli_effort_to_display,
-    current_branch_in, dispatch_subagent_view_key_with, dispatch_task_panel_key, event_exit_code,
-    event_output, event_timed_out, experimental_output, host_args_notice,
-    hydrate_subagent_view_logs, hydrate_task_card_streams, is_bang_cancel_key, key_router,
-    mcp_panel_from, mcp_pending_count, mcp_prompt_expansion, open_compact_pivot_picker,
-    open_resume_picker, open_rewind_picker, persist_exit_batch, rearm_additional_watchers,
-    reconcile_task_display, rename_session, render_filtered_dispatch, resolve_resume_arg,
-    resume_into_session, resume_no_match_message, run_bang_command, run_clear_command,
-    run_compact_command, run_remember_command, skill_line_override, skill_slash_activation_event,
-    start_bang_guard, transient_error_event,
+    dispatch_subagent_view_key_with, dispatch_task_panel_key, event_exit_code, event_output,
+    event_timed_out, experimental_output, host_args_notice, hydrate_subagent_view_logs,
+    hydrate_task_card_streams, is_bang_cancel_key, key_router, mcp_panel_from, mcp_pending_count,
+    mcp_prompt_expansion, open_compact_pivot_picker, open_resume_picker, open_rewind_picker,
+    persist_exit_batch, rearm_additional_watchers, reconcile_task_display, rename_session,
+    render_filtered_dispatch, resolve_resume_arg, resume_into_session, resume_no_match_message,
+    run_bang_command, run_clear_command, run_compact_command, run_remember_command,
+    skill_line_override, skill_slash_activation_event, start_bang_guard, transient_error_event,
 };
 
 /// The route handlers' view of the interactive loop: one field per
@@ -90,7 +89,6 @@ pub(super) struct RouteCtx<'a> {
     pub(super) additional_signal_tx: Option<&'a tokio::sync::mpsc::UnboundedSender<()>>,
     pub(super) additional_watcher_stops: &'a mut Vec<crate::reload::WatcherStop>,
     pub(super) watcher_supported: bool,
-    pub(super) branch: &'a mut String,
     /// The IDE integration client handle (REQ-SHADOW-049-IDE-CMD): owns the
     /// cancel channel for the background WebSocket pump tasks. `None` when
     /// the IDE integration has never been activated in this session.
@@ -1085,7 +1083,6 @@ async fn on_cd(ctx: RouteCtx<'_>, arg: Option<String>) -> RouteOutcome {
         reload_signal_rx,
         reload_watcher_stop,
         watcher_supported,
-        branch,
         ..
     } = ctx;
     let session_cwd = agent.tool_context().cwd().get();
@@ -1126,10 +1123,11 @@ async fn on_cd(ctx: RouteCtx<'_>, arg: Option<String>) -> RouteOutcome {
                     // tree against stale baselines). Discovery only:
                     // nothing applies, nothing fires — the
                     // application stays the /reload domain.
-                    // Contract 230 review fix: the footer root label
-                    // follows the session cwd (the branch/short-name
-                    // read runs over the NEW directory).
-                    *branch = current_branch_in(&outcome.dir);
+                    // Contract 230 revision (2026-11-03): the footer label
+                    // is derived, so `/cd` needs no write here — the next
+                    // refresh re-reads from the NEW session cwd (the
+                    // `BranchLabel::sync` cwd-move face reads immediately,
+                    // bypassing the TTL).
                     let rescan = crate::run::skills_rescan(&outcome.dir, None, project_trusted);
                     *skills = rescan.skills;
                     *config_text = std::fs::read_to_string(outcome.dir.join("shadow.toml")).ok();

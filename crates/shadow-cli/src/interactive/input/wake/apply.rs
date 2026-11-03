@@ -25,11 +25,15 @@ pub(in crate::interactive) async fn land(
     idle: IdleWake,
 ) -> std::io::Result<Wake> {
     match idle {
-        // The head-of-loop draw renders every state these three arms applied
-        // in the select itself.
-        IdleWake::Debounce | IdleWake::BandTick | IdleWake::Memory | IdleWake::DiagAlert => {
-            Ok(Wake::Reenter)
-        }
+        // The head-of-loop draw renders every state these arms applied
+        // in the select itself. `BranchTick` belongs here for the same
+        // reason: the loop head's `refresh_stats` is what re-reads the
+        // repository HEAD (contract 230 revision).
+        IdleWake::Debounce
+        | IdleWake::BandTick
+        | IdleWake::BranchTick
+        | IdleWake::Memory
+        | IdleWake::DiagAlert => Ok(Wake::Reenter),
         IdleWake::Approval => {
             // Queue revision (2026-10-23) — the D2 fix. The decision itself
             // lives in `idle_approval_wake` so it is reachable from a test:
@@ -535,7 +539,6 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
             additional_signal_tx.as_ref(),
             additional_watcher_stops,
             !model.startup_profile.is_minimal(),
-            branch,
             ide_client,
             ide_cache,
         )

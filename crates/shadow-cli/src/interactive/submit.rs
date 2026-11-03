@@ -995,3 +995,113 @@ pub(crate) fn current_branch_in(cwd: &std::path::Path) -> String {
                 .unwrap_or_default()
         })
 }
+
+/// The footer branch label (`UiStats::branch`), refreshed on demand.
+///
+/// Contract 230 revision (2026-11-03): the label is DERIVED state — the boot
+/// read pinned it to the branch checked out when shadow started, so a
+/// `git switch` made outside the session never reached the footer. The
+/// refresh re-reads the SESSION cwd, which is also why a `/cd` reroot needs
+/// no separate write.
+///
+/// [`BRANCH_LABEL_TTL`] bounds the cost: `refresh_stats` runs on every idle
+/// wake (each keystroke), and an unbounded re-read would spawn `git` per
+/// keypress. Two reads per second keeps the label timely at a measured
+/// ~1.4 ms per read, and the idle `BRANCH_TICK` (1 s) sits above the TTL, so
+/// the tick always performs a fresh read.
+#[derive(Debug, Clone)]
+pub(crate) struct BranchLabel {
+    /// The directory the current label was read from (the session cwd).
+    cwd: PathBuf,
+    label: String,
+    read_at: std::time::Instant,
+    /// The `.git/HEAD` stamp observed just BEFORE the read that produced
+    /// `label`, or `None` when HEAD is not directly readable from `cwd` (a
+    /// `.git` FILE — worktree / submodule — a subdirectory cwd, or a
+    /// non-repository). HEAD's content IS the branch name (`ref:
+    /// refs/heads/<name>`, or a raw sha when detached), so an unchanged
+    /// stamp proves the label cannot have moved and the `git` spawn can be
+    /// skipped. Stamping BEFORE the read is the safe direction: a switch
+    /// racing the read leaves a stale stamp, so the next tick re-reads.
+    head_stamp: Option<HeadStamp>,
+}
+
+/// One `.git/HEAD` file identity: modification time and length. The mtime is
+/// nanosecond-resolution wherever this runs, and a branch switch always
+/// rewrites the file, so an equal pair means the ref was not re-pointed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeadStamp(std::time::SystemTime, u64);
+
+impl HeadStamp {
+    /// Reads the stamp of `<cwd>/.git/HEAD`; `None` wherever the direct read
+    /// does not apply, leaving the `git` spawn as the only truth:
+    /// a `.git` FILE (worktree / submodule) points elsewhere, and a missing
+    /// `.git` may still be a repository above `cwd`.
+    fn of(cwd: &std::path::Path) -> Option<Self> {
+        let git = cwd.join(".git");
+        if !git.is_dir() {
+            return None;
+        }
+        let meta = std::fs::metadata(git.join("HEAD")).ok()?;
+        Some(Self(meta.modified().ok()?, meta.len()))
+    }
+}
+
+/// The refresh throttle: the label re-reads HEAD at most once per this
+/// period (and immediately whenever the session cwd moves — the `/cd` face
+/// never waits out the throttle).
+pub(crate) const BRANCH_LABEL_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl BranchLabel {
+    /// Reads the label for `cwd` now (the boot face and the `/cd` reroot).
+    pub(crate) fn at(cwd: &std::path::Path) -> Self {
+        Self::read_at(cwd, std::time::Instant::now())
+    }
+
+    fn read_at(cwd: &std::path::Path, now: std::time::Instant) -> Self {
+        // Stamp BEFORE the read (see `head_stamp`): the label then describes
+        // a state at least as old as the stamp, so a racing switch is caught
+        // on the next tick instead of being missed.
+        let head_stamp = HeadStamp::of(cwd);
+        Self {
+            cwd: cwd.to_path_buf(),
+            label: current_branch_in(cwd),
+            read_at: now,
+            head_stamp,
+        }
+    }
+
+    /// Re-reads the label when the cwd moved or the TTL elapsed; otherwise
+    /// keeps the cached read (the periodic-refresh throttle). Returns whether
+    /// the label MOVED — the idle tick loops until this is true, so an
+    /// unchanged HEAD produces no wake and therefore no repaint.
+    pub(crate) fn sync(&mut self, cwd: &std::path::Path, now: std::time::Instant) -> bool {
+        if cwd != self.cwd {
+            let previous = std::mem::replace(self, Self::read_at(cwd, now));
+            return previous.label != self.label;
+        }
+        if now.saturating_duration_since(self.read_at) < BRANCH_LABEL_TTL {
+            return false;
+        }
+        self.read_at = now;
+        // The cost guard: an unchanged HEAD cannot have moved the label, so
+        // the `git` spawn is skipped entirely — an idle session then spends
+        // one metadata read per tick, not a process launch. Stamped BEFORE
+        // the label read, so a switch racing it is caught next tick.
+        let stamp = HeadStamp::of(cwd);
+        if self.head_stamp.is_some() && stamp == self.head_stamp {
+            return false;
+        }
+        let label = current_branch_in(cwd);
+        let moved = label != self.label;
+        self.label = label;
+        self.head_stamp = stamp;
+        moved
+    }
+
+    /// The label as it stands (a git branch short name, or the cwd short
+    /// name outside a repository).
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+}

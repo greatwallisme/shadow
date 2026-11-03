@@ -1353,6 +1353,18 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   那么 页脚根标签跟随；同一目标是无操作；死亡的 watcher 被重新武装；重锚只重基发现面
     （不重写主链）；回合中被拒并给 notice；Minimal 档也允许（`/cd` 不是可选能力）
 
+场景: 页脚分支标签跟随仓库 HEAD
+  测试:
+    过滤: test_footer_branch_label_follows_head_switch
+    过滤: test_branch_label_unchanged_head_reports_no_move
+    过滤: test_branch_refresh_tick_armed_structural
+  层级: 单元
+  假设 进程启动后仓库在会话之外切换了分支（另一终端或 `!` 命令），会话未 `/cd`
+  当 下一次 stats 刷新
+  那么 页脚分支标签从启动时读到的名字更新为 HEAD 现在指向的分支；`/cd` 重锚到另一个仓库
+    后同样取该仓库的分支（启动时的一次性读取不得再把标签钉死在旧分支上）；HEAD 未变时
+    刷新不报告变化（空闲不重绘），且子目录 cwd 仍取所在仓库的分支
+
 场景: `/add-dir` 的解析与拒绝
   测试:
     过滤: test_add_dir_route_resolves_relative_and_canonical
