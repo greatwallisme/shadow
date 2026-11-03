@@ -1358,12 +1358,26 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_footer_branch_label_follows_head_switch
     过滤: test_branch_label_unchanged_head_reports_no_move
     过滤: test_branch_refresh_tick_armed_structural
+    过滤: test_branch_label_recovers_from_a_failed_read
+    过滤: test_branch_label_cost_guard_skips_unchanged_head
+    过滤: test_cd_route_refreshes_footer_branch
+    过滤: test_head_stamp_uses_the_head_content
+    过滤: test_head_stamp_walks_up_from_a_subdirectory
+    过滤: test_head_stamp_resolves_a_gitdir_file
+    过滤: test_head_stamp_refuses_the_reftable_backend
+    过滤: test_head_stamp_marks_an_absent_repository
+    过滤: test_unresolvable_gitdir_file_is_not_absent
+    过滤: test_bare_repository_cwd_is_recognised
+    过滤: test_detached_head_labels_the_short_sha
   层级: 单元
   假设 进程启动后仓库在会话之外切换了分支（另一终端或 `!` 命令），会话未 `/cd`
   当 下一次 stats 刷新
   那么 页脚分支标签从启动时读到的名字更新为 HEAD 现在指向的分支；`/cd` 重锚到另一个仓库
     后同样取该仓库的分支（启动时的一次性读取不得再把标签钉死在旧分支上）；HEAD 未变时
-    刷新不报告变化（空闲不重绘），且子目录 cwd 仍取所在仓库的分支
+    刷新不报告变化（空闲不重绘）且不派生 git，且子目录 cwd、worktree/submodule 的 `.git`
+    文件、裸仓库、reftable 后端与无仓库目录各取正确的标签；分离 HEAD 显示提交短 sha 而不是
+    字面量 `HEAD`——跳过派生的判据是 HEAD 的内容而非时间戳，读失败（unborn 分支、
+    safe.directory 拒绝、缺 git）与「走查没找到仓库但 git 答得出」两类都不缓存，一旦可读即跟上
 
 场景: `/add-dir` 的解析与拒绝
   测试:

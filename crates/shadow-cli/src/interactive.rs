@@ -2596,8 +2596,9 @@ const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs
 /// (contract 230 revision, 2026-11-03). The label is derived from the
 /// repository HEAD, so without a clock a `git switch` made in another
 /// terminal stayed invisible until the operator typed. One second matches
-/// the band's cadence and sits above `BRANCH_LABEL_TTL`, so each tick buys a
-/// fresh `git rev-parse` (~1.4 ms measured).
+/// the band's cadence and sits above `BRANCH_LABEL_TTL`, so each tick is due
+/// a refresh — which costs one HEAD read, not a `git` spawn, while HEAD is
+/// unchanged.
 const BRANCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The turn select's shared exit funnel (REQ-SHADOW-041 residual closure
@@ -15976,6 +15977,10 @@ mod tests {
         reload_watcher_stop: Option<crate::reload::WatcherStop>,
         skills: Vec<shadow_skills::Skill>,
         config_text: Option<String>,
+        /// The footer branch label after the production loop-head
+        /// `refresh_stats` that follows a `/cd` round — the route no longer
+        /// writes the label, so this is the wiring the round relies on.
+        footer_branch: String,
     }
 
     #[expect(
@@ -15988,6 +15993,9 @@ mod tests {
             .set_working_dir(cwd.to_path_buf())
             .await
             .expect("fixture roots the session cwd");
+        // The boot label, read at the OLD cwd (production reads it in
+        // `run_tui` before the first loop head).
+        let mut branch = super::BranchLabel::at(&agent.tool_context().cwd().get());
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Full;
         let mut terminal =
@@ -16089,12 +16097,17 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        // The idle loop head's refresh — the ONLY footer-label writer after a
+        // `/cd` round (the route itself no longer writes it).
+        super::refresh_stats(&agent, &mut model, &mut branch, None);
+        let footer_branch = model.stats.branch.clone();
         CdRouteFixture {
             notices,
             reload_signal_rx,
             reload_watcher_stop,
             skills,
             config_text,
+            footer_branch,
         }
     }
 
@@ -16108,6 +16121,20 @@ mod tests {
             .output()
             .expect("git runs");
         assert!(step.status.success(), "git {args:?} succeeds: {step:?}");
+    }
+
+    /// One `git` query in `dir`, trimmed and asserted to have succeeded.
+    fn git_query(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-C", &dir.to_string_lossy()])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?} succeeds: {out:?}");
+        String::from_utf8(out.stdout)
+            .expect("git output is utf8")
+            .trim()
+            .to_owned()
     }
 
     /// Builds a one-commit repository at `dir` sitting on branch `branch`.
@@ -16188,9 +16215,9 @@ mod tests {
     fn test_branch_label_unchanged_head_reports_no_move() {
         // The cost guard AND the silence guard, in one property: when HEAD is
         // untouched, `sync` reports NO move (the idle tick keeps waiting
-        // instead of repainting) — and that must hold for the direct-HEAD
-        // fast path (root cwd) and the `git`-spawn fallback (subdirectory)
-        // alike.
+        // instead of repainting) — and that must hold for the repository root
+        // AND a subdirectory of it (the stamp walks up, so neither reaches a
+        // `git` spawn).
         let (root, _guard) = temp_root_fixture();
         let repo = root.join("steady-repo");
         git_repo_on(&repo, "steady");
@@ -16210,6 +16237,109 @@ mod tests {
     }
 
     #[test]
+    fn test_branch_label_recovers_from_a_failed_read() {
+        // Contract 230 revision (2026-11-03) review fix: a FAILED read must
+        // not be cached. An unborn branch makes `rev-parse --abbrev-ref HEAD`
+        // fail, and the first commit resolves it WITHOUT rewriting
+        // `.git/HEAD` — a cached stamp froze the fallback label for the rest
+        // of the session.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("unborn-repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        git_step(&repo, &["init", "-q"]);
+        git_step(&repo, &["config", "user.email", "smoke@test"]);
+        git_step(&repo, &["config", "user.name", "smoke"]);
+        let start = std::time::Instant::now();
+        let mut label = super::submit::BranchLabel::at(&repo);
+        assert_eq!(
+            label.label(),
+            "unborn-repo",
+            "an unborn branch has no abbrev-ref, so the fallback shows"
+        );
+        // The commit that resolves HEAD; `.git/HEAD` keeps its bytes.
+        git_step(&repo, &["commit", "--allow-empty", "-q", "-m", "first"]);
+        assert!(
+            label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 2),
+            "the failed read is retried, so the label moves"
+        );
+        assert_eq!(
+            label.label(),
+            git_query(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "the footer follows the branch once HEAD resolves"
+        );
+    }
+
+    #[test]
+    fn test_branch_label_cost_guard_skips_unchanged_head() {
+        // The cost guard: an unchanged HEAD must not spawn `git`. Asserted on
+        // the read counter — both paths return the same label, so the boolean
+        // alone cannot tell a skipped read from a re-read.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("cost-repo");
+        git_repo_on(&repo, "steady");
+        let start = std::time::Instant::now();
+        let mut label = super::submit::BranchLabel::at(&repo);
+        let baseline = label.reads();
+        for step in 1..=5 {
+            assert!(
+                !label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * (10 * step)),
+                "an unchanged HEAD never reports a move"
+            );
+        }
+        assert_eq!(
+            label.reads(),
+            baseline,
+            "an unchanged HEAD adds no git read (the stamp fast path engages)"
+        );
+        // A rewritten HEAD must re-read exactly once and report the move.
+        git_step(&repo, &["switch", "-q", "-c", "moved"]);
+        assert!(
+            label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 100),
+            "the switch moves the label"
+        );
+        assert_eq!(label.reads(), baseline + 1, "one re-read for the switch");
+        // The guard must engage for the cwds that are NOT the repository root
+        // too — a subdirectory session and a non-repository session used to
+        // spawn `git` on every throttled refresh for their whole life.
+        let nested = repo.join("crates/deep");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        let mut sub = super::submit::BranchLabel::at(&nested);
+        let sub_baseline = sub.reads();
+        for step in 1..=5 {
+            assert!(
+                !sub.sync(
+                    &nested,
+                    start + super::submit::BRANCH_LABEL_TTL * (10 * step)
+                ),
+                "an unchanged HEAD reports no move from a subdirectory"
+            );
+        }
+        assert_eq!(
+            sub.reads(),
+            sub_baseline,
+            "a subdirectory session adds no git read (the stamp walks up)"
+        );
+        let plain = root.join("no-repo");
+        std::fs::create_dir_all(&plain).expect("plain dir");
+        let mut outside = super::submit::BranchLabel::at(&plain);
+        let outside_baseline = outside.reads();
+        for step in 1..=5 {
+            assert!(
+                !outside.sync(
+                    &plain,
+                    start + super::submit::BRANCH_LABEL_TTL * (10 * step)
+                ),
+                "an unchanged non-repository reports no move"
+            );
+        }
+        assert_eq!(
+            outside.reads(),
+            outside_baseline,
+            "a non-repository session adds no git read (the absent-repo stamp is stable)"
+        );
+    }
+
+    #[test]
     fn test_branch_refresh_tick_armed_structural() {
         // The "timely" half of contract 230 revision: the idle select must
         // have an UNCONDITIONAL wake source for the refresh. Without it the
@@ -16217,10 +16347,9 @@ mod tests {
         // switch in another terminal stayed invisible on an idle session.
         let wake = include_str!("interactive/input/wake/mod.rs");
         let production = wake.find("mod tests {").map_or(wake, |pos| &wake[..pos]);
-        assert!(
-            production.contains("tokio::time::sleep(BRANCH_TICK).await;"),
-            "the idle select arms the branch tick unconditionally"
-        );
+        let tick = production
+            .find("tokio::time::sleep(BRANCH_TICK).await;")
+            .expect("the idle select arms the branch tick");
         // The tick must NOT wake on an unchanged HEAD: a wake repaints, and a
         // per-second repaint keeps the terminal permanently non-silent (the
         // profile face's idle phase never arms) for no visible change.
@@ -16231,6 +16360,23 @@ mod tests {
         assert!(
             production.contains("IdleWake::BranchTick"),
             "the tick routes its own wake kind"
+        );
+        // UNCONDITIONAL is part of the contract: `(), if <cond> =>` would
+        // retire the wake whenever the condition is false, and every substring
+        // assertion above would still hold. Read the whole arm — its `() =
+        // async` head through its wake — so an added guard fails here.
+        let arm_start = production[..tick]
+            .rfind("() = async {")
+            .expect("the tick arm head precedes its sleep");
+        let arm_end = production[tick..]
+            .find("IdleWake::BranchTick")
+            .map(|pos| tick + pos)
+            .expect("the tick arm routes its wake");
+        let arm = &production[arm_start..arm_end];
+        assert!(
+            !arm.contains(", if"),
+            "the branch tick must carry no select guard (it is the label's only \
+             idle clock): {arm}"
         );
         let apply = include_str!("interactive/input/wake/apply.rs");
         assert!(
@@ -16249,7 +16395,7 @@ mod tests {
         let target = root.join("footer-tree");
         std::fs::create_dir_all(&target).expect("target dir");
         // Outside a git repository the label is the short directory name.
-        assert_eq!(super::submit::current_branch_in(&target), "footer-tree");
+        assert_eq!(super::BranchLabel::at(&target).label(), "footer-tree");
         // Inside one it is the branch name.
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
@@ -16277,7 +16423,7 @@ mod tests {
             assert!(step.status.success(), "git {args:?} succeeds");
         }
         assert_eq!(
-            super::submit::current_branch_in(&target),
+            super::BranchLabel::at(&target).label(),
             std::process::Command::new("git")
                 .args([
                     "-C",
@@ -16293,6 +16439,26 @@ mod tests {
                 .map(|name| name.trim().to_owned())
                 .unwrap_or_default(),
             "the in-repo label is the branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_route_refreshes_footer_branch() {
+        // Contract 230 revision (2026-11-03) review fix: the `/cd` round no
+        // longer writes the footer label (one writer: the refresh path). This
+        // is the route-level witness that the loop-head `refresh_stats` after
+        // the route carries the NEW repository's branch — the unit-level
+        // cwd-move face alone did not prove the wiring.
+        let (root, _guard) = temp_root_fixture();
+        let from = root.join("from-repo");
+        git_repo_on(&from, "before");
+        let to = root.join("to-repo");
+        git_repo_on(&to, "after");
+        let fixture = submit_cd_route(&format!("/cd {}", to.display()), &from).await;
+        assert_eq!(
+            fixture.footer_branch, "after",
+            "the refresh after /cd follows the new repository: {:?}",
+            fixture.notices
         );
     }
 

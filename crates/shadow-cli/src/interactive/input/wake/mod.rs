@@ -347,8 +347,9 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // An idle session must stay byte-silent and paint-free: the profile
     // face measures exactly that quiet window (a per-second repaint starved
     // its idle phase), and a repaint per tick would be pure cost with no
-    // visible change. The read itself is TTL-throttled to one `git
-    // rev-parse` per second (measured ~1.4 ms) by `BranchLabel::sync`.
+    // visible change. The read itself is TTL-throttled by
+    // `BranchLabel::sync`, and an unchanged HEAD is caught by the content
+    // stamp before any `git` spawn.
     () = async {
         loop {
             tokio::time::sleep(BRANCH_TICK).await;

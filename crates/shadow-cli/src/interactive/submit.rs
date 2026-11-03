@@ -968,32 +968,44 @@ pub(crate) fn is_bang_cancel_key(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
 }
 
-/// The git branch short name of `cwd`, or its short directory name outside
-/// a repository (for the footer stats; never fails). Contract 230 review
-/// fix: the label derives from the SESSION cwd — the process cwd never
-/// moves in this codebase (no `process.chdir` discipline), so the pre-fix
-/// one-shot process read pinned the footer label to the launch directory
-/// forever, `/cd` invisible.
-pub(crate) fn current_branch_in(cwd: &std::path::Path) -> String {
+/// The branch `git` reports for `cwd`, or `None` when `git` cannot answer:
+/// no repository, an unborn branch, a `safe.directory` refusal, no `git`
+/// binary. Kept apart from the fallback so [`BranchLabel`] never caches a
+/// read that FAILED — a cached fallback froze the footer for the rest of the
+/// session once git could answer again (2026-11-03 review defect).
+///
+/// A detached HEAD answers with the literal `HEAD`; that is no label, so the
+/// checkout's short sha stands in (2026-11-03 review: the periodic refresh
+/// made a mid-session `git checkout <tag>` swap the branch name for the
+/// meaningless token).
+fn git_branch(cwd: &std::path::Path) -> Option<String> {
+    let name = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if name != "HEAD" {
+        return Some(name);
+    }
+    run_git(cwd, &["rev-parse", "--short", "HEAD"])
+}
+
+/// One `git -C <cwd> <args>` query, trimmed; `None` when the command fails,
+/// prints nothing, or is not UTF-8.
+fn run_git(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
     std::process::Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
         .output()
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| {
-            cwd.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// The cwd's short directory name — the label outside a repository.
+fn short_dir_name(cwd: &std::path::Path) -> String {
+    cwd.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The footer branch label (`UiStats::branch`), refreshed on demand.
@@ -1004,47 +1016,125 @@ pub(crate) fn current_branch_in(cwd: &std::path::Path) -> String {
 /// refresh re-reads the SESSION cwd, which is also why a `/cd` reroot needs
 /// no separate write.
 ///
-/// [`BRANCH_LABEL_TTL`] bounds the cost: `refresh_stats` runs on every idle
-/// wake (each keystroke), and an unbounded re-read would spawn `git` per
-/// keypress. Two reads per second keeps the label timely at a measured
-/// ~1.4 ms per read, and the idle `BRANCH_TICK` (1 s) sits above the TTL, so
-/// the tick always performs a fresh read.
+/// [`BRANCH_LABEL_TTL`] bounds how often a read is even attempted:
+/// `refresh_stats` runs on every idle wake (each keystroke), and an
+/// unbounded re-read would spawn `git` per keypress. One attempt per half
+/// second keeps the label timely, and the idle `BRANCH_TICK` (1 s) sits above
+/// the TTL, so each tick is due a refresh. The refresh itself costs no
+/// process while HEAD is unchanged — [`HeadStamp`] answers first.
 #[derive(Debug, Clone)]
 pub(crate) struct BranchLabel {
     /// The directory the current label was read from (the session cwd).
     cwd: PathBuf,
     label: String,
     read_at: std::time::Instant,
-    /// The `.git/HEAD` stamp observed just BEFORE the read that produced
-    /// `label`, or `None` when HEAD is not directly readable from `cwd` (a
-    /// `.git` FILE — worktree / submodule — a subdirectory cwd, or a
-    /// non-repository). HEAD's content IS the branch name (`ref:
-    /// refs/heads/<name>`, or a raw sha when detached), so an unchanged
-    /// stamp proves the label cannot have moved and the `git` spawn can be
-    /// skipped. Stamping BEFORE the read is the safe direction: a switch
-    /// racing the read leaves a stale stamp, so the next tick re-reads.
+    /// The repository HEAD that produced `label`, or `None` where no stamp
+    /// can prove anything (only failed reads, and the cases [`HeadStamp::of`]
+    /// refuses). An equal stamp proves the label cannot have moved, so the
+    /// `git` spawn is skipped. Taken BEFORE the read: a switch racing the
+    /// read then leaves a stale stamp, and the next tick re-reads instead of
+    /// freezing.
     head_stamp: Option<HeadStamp>,
+    /// Label reads performed by this instance. Test-only witness for the
+    /// cost guard (an unchanged HEAD adds none).
+    #[cfg(test)]
+    reads: u32,
 }
 
-/// One `.git/HEAD` file identity: modification time and length. The mtime is
-/// nanosecond-resolution wherever this runs, and a branch switch always
-/// rewrites the file, so an equal pair means the ref was not re-pointed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HeadStamp(std::time::SystemTime, u64);
+/// What [`BranchLabel`] knows about the HEAD that produced the current label.
+///
+/// The stamp is HEAD's CONTENT, not its `(mtime, len)`: a timestamp is not
+/// proof. A branch switch of equal-length names inside one tick on a
+/// second-granularity filesystem (FAT, some SMB/NFS mounts) rewrites the file
+/// with an identical pair, and a timestamp-preserving restore replays one.
+/// The content IS the branch ref (`ref: refs/heads/<name>`, or the raw sha
+/// when detached), so an equal value really does prove the ref was not
+/// re-pointed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadStamp {
+    /// `<gitdir>/HEAD`'s content.
+    Head(String),
+    /// No repository is reachable from the cwd, so the label is the cwd's
+    /// short name — stable until the cwd moves or a repository appears.
+    NoRepo,
+}
 
 impl HeadStamp {
-    /// Reads the stamp of `<cwd>/.git/HEAD`; `None` wherever the direct read
-    /// does not apply, leaving the `git` spawn as the only truth:
-    /// a `.git` FILE (worktree / submodule) points elsewhere, and a missing
-    /// `.git` may still be a repository above `cwd`.
+    /// The stamp of the repository reachable from `cwd`; `None` where the
+    /// stamp cannot model what `git` will answer, leaving the `git` spawn as
+    /// the only truth:
+    /// - `GIT_DIR` / `GIT_WORK_TREE` point `git` at a repository the walk
+    ///   below cannot see,
+    /// - the reftable backend (`<gitdir>/reftable/`) keeps a constant
+    ///   `ref: refs/heads/.invalid` sentinel in HEAD and moves the ref
+    ///   under `reftable/`,
+    /// - HEAD is unreadable, or a `.git` FILE names a gitdir that does not
+    ///   resolve.
     fn of(cwd: &std::path::Path) -> Option<Self> {
-        let git = cwd.join(".git");
-        if !git.is_dir() {
+        if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
             return None;
         }
-        let meta = std::fs::metadata(git.join("HEAD")).ok()?;
-        Some(Self(meta.modified().ok()?, meta.len()))
+        match discover_git_dir(cwd) {
+            // Nothing to prove: the walk found no `.git` anywhere above.
+            GitDir::Absent => Some(Self::NoRepo),
+            // A `.git` exists but does not resolve — never claim stability.
+            GitDir::Unresolved => None,
+            GitDir::Found(gitdir) => {
+                if gitdir.join("reftable").is_dir() {
+                    return None;
+                }
+                std::fs::read_to_string(gitdir.join("HEAD"))
+                    .ok()
+                    .map(Self::Head)
+            }
+        }
     }
+}
+
+/// What [`discover_git_dir`] found, with the two "no directory" outcomes kept
+/// apart: `Absent` can license a stable `NoRepo` stamp (only when the matching
+/// read also fails — see [`BranchLabel::reread`]), while `Unresolved` must
+/// fall back to spawning `git` (a wrong-but-cached answer is the freeze
+/// defect).
+enum GitDir {
+    Found(PathBuf),
+    Absent,
+    Unresolved,
+}
+
+/// The git directory of the repository containing `cwd`, found by walking up
+/// (a subdirectory cwd is the common case; `git -C` walks the same way). A
+/// `.git` FILE is a linked worktree or a submodule and carries
+/// `gitdir: <path>`, relative to the file's own directory. A BARE repository
+/// has no `.git` at all: its own directory holds `HEAD` and `objects`, and
+/// `git -C` answers there, so the walk must recognise it — reporting `Absent`
+/// would cache a per-directory-name label that never follows a commit.
+fn discover_git_dir(cwd: &std::path::Path) -> GitDir {
+    for dir in cwd.ancestors() {
+        let candidate = dir.join(".git");
+        if candidate.is_dir() {
+            return GitDir::Found(candidate);
+        }
+        if candidate.is_file() {
+            let Ok(text) = std::fs::read_to_string(&candidate) else {
+                return GitDir::Unresolved;
+            };
+            let Some(target) = text.trim().strip_prefix("gitdir:") else {
+                return GitDir::Unresolved;
+            };
+            let path = dir.join(target.trim());
+            return if path.is_dir() {
+                GitDir::Found(path)
+            } else {
+                GitDir::Unresolved
+            };
+        }
+        // The bare layout: `HEAD` plus `objects/` directly in `dir`.
+        if dir == cwd && dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            return GitDir::Found(dir.to_path_buf());
+        }
+    }
+    GitDir::Absent
 }
 
 /// The refresh throttle: the label re-reads HEAD at most once per this
@@ -1059,16 +1149,50 @@ impl BranchLabel {
     }
 
     fn read_at(cwd: &std::path::Path, now: std::time::Instant) -> Self {
-        // Stamp BEFORE the read (see `head_stamp`): the label then describes
-        // a state at least as old as the stamp, so a racing switch is caught
-        // on the next tick instead of being missed.
-        let head_stamp = HeadStamp::of(cwd);
-        Self {
+        let mut label = Self {
             cwd: cwd.to_path_buf(),
-            label: current_branch_in(cwd),
+            label: String::new(),
             read_at: now,
-            head_stamp,
-        }
+            head_stamp: None,
+            #[cfg(test)]
+            reads: 0,
+        };
+        // Stamp BEFORE the read (see `head_stamp`).
+        let stamp = HeadStamp::of(cwd);
+        label.reread(cwd, stamp);
+        label
+    }
+
+    /// Re-reads the label and records the stamp that guards the next read.
+    /// Returns whether the label MOVED.
+    ///
+    /// A stamp is kept only when it is CONSISTENT with the outcome, because a
+    /// stamp licenses skipping every later read:
+    /// - a failed read is never cached under a HEAD stamp: HEAD's content can
+    ///   stay byte-identical while the reason git failed disappears — a fresh
+    ///   repository's first commit resolves an unborn branch without rewriting
+    ///   HEAD (the branch ref is already in it), and a `safe.directory`
+    ///   refusal or a missing `git` binary is fixed without touching it either;
+    /// - a walk that found no repository is never cached when git DID answer
+    ///   (a bare repository reached through `cwd` itself, or a `.git` the walk
+    ///   could not model): the fallback name would then be frozen.
+    ///
+    /// Caching either froze the footer for the rest of the session.
+    fn reread(&mut self, cwd: &std::path::Path, stamp: Option<HeadStamp>) -> bool {
+        self.count_read();
+        let git = git_branch(cwd);
+        let read_ok = git.is_some();
+        let next = git.unwrap_or_else(|| short_dir_name(cwd));
+        let moved = next != self.label;
+        self.label = next;
+        self.head_stamp = match (read_ok, stamp) {
+            (true, Some(HeadStamp::Head(content))) => Some(HeadStamp::Head(content)),
+            // The one failed read that IS stable: no repository anywhere, so
+            // the fallback is the cwd's short name.
+            (false, Some(HeadStamp::NoRepo)) => Some(HeadStamp::NoRepo),
+            _ => None,
+        };
+        moved
     }
 
     /// Re-reads the label when the cwd moved or the TTL elapsed; otherwise
@@ -1086,22 +1210,241 @@ impl BranchLabel {
         self.read_at = now;
         // The cost guard: an unchanged HEAD cannot have moved the label, so
         // the `git` spawn is skipped entirely — an idle session then spends
-        // one metadata read per tick, not a process launch. Stamped BEFORE
+        // a few metadata reads per tick, not a process launch. Stamped BEFORE
         // the label read, so a switch racing it is caught next tick.
         let stamp = HeadStamp::of(cwd);
-        if self.head_stamp.is_some() && stamp == self.head_stamp {
+        if let Some(previous) = self.head_stamp.as_ref()
+            && stamp.as_ref() == Some(previous)
+        {
             return false;
         }
-        let label = current_branch_in(cwd);
-        let moved = label != self.label;
-        self.label = label;
-        self.head_stamp = stamp;
-        moved
+        self.reread(cwd, stamp)
     }
 
     /// The label as it stands (a git branch short name, or the cwd short
     /// name outside a repository).
     pub(crate) fn label(&self) -> &str {
         &self.label
+    }
+
+    /// How many label reads this instance performed (the cost guard's
+    /// witness: an unchanged HEAD adds none).
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> u32 {
+        self.reads
+    }
+
+    /// Counts one label read (test builds only — the read counter exists to
+    /// witness the cost guard).
+    #[cfg(test)]
+    fn count_read(&mut self) {
+        self.reads += 1;
+    }
+
+    /// The production face of [`Self::count_read`]: nothing to count. It still
+    /// takes `&mut self` so the call site reads identically in both builds.
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the signature must match the test build's counter so the call site is shared"
+    )]
+    const fn count_read(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GitDir, HeadStamp, discover_git_dir};
+    use std::path::{Path, PathBuf};
+
+    /// Removes the fixture root on drop.
+    struct RootGuard(PathBuf);
+
+    impl Drop for RootGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_root() -> (PathBuf, RootGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-branch-stamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp root");
+        (dir.clone(), RootGuard(dir))
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(path, text).expect("fixture write");
+    }
+
+    #[test]
+    fn test_head_stamp_uses_the_head_content() {
+        // The stamp must be HEAD's CONTENT: an (mtime, len) pair lets an
+        // equal-length branch switch on a second-granularity filesystem look
+        // unchanged, which froze the label for a whole session.
+        let (root, _guard) = temp_root();
+        let repo = root.join("repo");
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/aaa\n");
+        let first = HeadStamp::of(&repo).expect("a repository stamp");
+        assert_eq!(
+            first,
+            HeadStamp::Head("ref: refs/heads/aaa\n".to_owned()),
+            "the stamp carries HEAD's exact content"
+        );
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/bbb\n");
+        let second = HeadStamp::of(&repo).expect("a repository stamp");
+        assert_ne!(
+            first, second,
+            "two same-length branch refs must differ (no mtime dependence)"
+        );
+    }
+
+    #[test]
+    fn test_head_stamp_walks_up_from_a_subdirectory() {
+        // The common cwd is a subdirectory: `git -C` walks up, and so must the
+        // stamp — otherwise the cost guard never engages and every tick spawns
+        // `git` for the life of the session.
+        let (root, _guard) = temp_root();
+        let repo = root.join("repo");
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+        let nested = repo.join("crates/deep");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        assert_eq!(
+            HeadStamp::of(&nested),
+            HeadStamp::of(&repo),
+            "the stamp is the containing repository's HEAD"
+        );
+    }
+
+    #[test]
+    fn test_head_stamp_resolves_a_gitdir_file() {
+        // A linked worktree / submodule has `.git` as a FILE naming the real
+        // gitdir; the stamp must follow it instead of giving up.
+        let (root, _guard) = temp_root();
+        let real = root.join("main.git");
+        write(&real.join("HEAD"), "ref: refs/heads/worktree\n");
+        let tree = root.join("tree");
+        write(&tree.join(".git"), "gitdir: ../main.git\n");
+        assert_eq!(
+            HeadStamp::of(&tree),
+            Some(HeadStamp::Head("ref: refs/heads/worktree\n".to_owned())),
+            "the .git file's gitdir is the stamp source"
+        );
+    }
+
+    #[test]
+    fn test_head_stamp_refuses_the_reftable_backend() {
+        // Reftable keeps a constant `ref: refs/heads/.invalid` in HEAD, so its
+        // content proves nothing. Refusing the stamp is what keeps the label
+        // following the real ref (under `<gitdir>/reftable/`).
+        let (root, _guard) = temp_root();
+        let repo = root.join("repo");
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/.invalid\n");
+        write(&repo.join(".git/reftable/tables.list"), "");
+        assert_eq!(
+            HeadStamp::of(&repo),
+            None,
+            "an unmodelled HEAD must fall back to the git read"
+        );
+    }
+
+    #[test]
+    fn test_head_stamp_marks_an_absent_repository() {
+        let (root, _guard) = temp_root();
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).expect("plain dir");
+        assert_eq!(
+            HeadStamp::of(&plain),
+            Some(HeadStamp::NoRepo),
+            "no repository above the cwd is a stable verdict"
+        );
+    }
+
+    #[test]
+    fn test_detached_head_labels_the_short_sha() {
+        // `rev-parse --abbrev-ref HEAD` answers the literal `HEAD` when the
+        // checkout is detached, which is no label at all. The refresh made
+        // that token reach the footer mid-session, so it stands in for the
+        // short sha instead.
+        let (root, _guard) = temp_root();
+        let repo = root.join("detached-repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "smoke@test"],
+            vec!["config", "user.name", "smoke"],
+            vec!["commit", "--allow-empty", "-q", "-m", "fixture"],
+            vec!["checkout", "-q", "--detach"],
+        ] {
+            let step = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            assert!(step.status.success(), "git {args:?} succeeds: {step:?}");
+        }
+        let label = super::BranchLabel::at(&repo);
+        let sha = std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "rev-parse",
+                "--short",
+                "HEAD",
+            ])
+            .output()
+            .expect("git runs");
+        let sha = String::from_utf8(sha.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned();
+        assert_ne!(label.label(), "HEAD", "the detached token is not a label");
+        assert_eq!(label.label(), sha, "the footer names the detached commit");
+    }
+
+    #[test]
+    fn test_bare_repository_cwd_is_recognised() {
+        // A bare repository has no `.git` DIRECTORY: `HEAD` and `objects/` sit
+        // in the cwd itself, and `git -C` answers there. Reporting the walk as
+        // "absent" would cache the directory name as a stable label, so the
+        // footer would never follow a commit made in the bare repo.
+        let (root, _guard) = temp_root();
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).expect("bare dir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", &bare.to_string_lossy()])
+            .output()
+            .expect("git runs");
+        assert!(init.status.success(), "git init --bare succeeds: {init:?}");
+        assert!(!bare.join(".git").exists(), "a bare repo has no .git");
+        assert!(
+            matches!(discover_git_dir(&bare), GitDir::Found(_)),
+            "the bare layout is the cwd's own gitdir"
+        );
+        assert!(
+            matches!(HeadStamp::of(&bare), Some(HeadStamp::Head(_))),
+            "the bare repository gets a content stamp, not a NoRepo verdict"
+        );
+    }
+
+    #[test]
+    fn test_unresolvable_gitdir_file_is_not_absent() {
+        // A `.git` FILE naming a missing gitdir must NOT be reported as
+        // `NoRepo`: caching that verdict would freeze the label, while the
+        // truth may still resolve once the directory comes back.
+        let (root, _guard) = temp_root();
+        let tree = root.join("tree");
+        write(&tree.join(".git"), "gitdir: ../missing.git\n");
+        assert!(matches!(discover_git_dir(&tree), GitDir::Unresolved));
+        assert_eq!(HeadStamp::of(&tree), None);
     }
 }
