@@ -1,16 +1,17 @@
-//! Diagnostics wiring for the `shadow` binary (REQ-SHADOW-047-CLI): the
-//! tracing subscriber (the ONLY subscriber face in the workspace — library
-//! crates keep the facade), the process-level sampler/detector assembly, the
-//! SIGUSR2 manual-incident face, and the `shadow stats` / `shadow doctor`
-//! read faces over the diagnostics home.
+//! Debug wiring for the `shadow` binary (REQ-SHADOW-DEBUG): the tracing
+//! subscriber (the ONLY subscriber face in the workspace — library crates keep
+//! the facade), the process-level sampler/detector assembly, the SIGUSR2
+//! manual-incident face, and the `shadow stats` / `shadow doctor` read faces
+//! over the project's `.shadow/debug/` root.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Once, OnceLock};
 
-use shadow_config::DiagnosticsSettings;
-use shadow_diag::{AlertRecord, DiagConfig, DiagHandle, DiagShare};
+use shadow_config::DebugSettings;
+use shadow_debug::{AlertRecord, DebugRoot, DiagConfig, DiagHandle, DiagShare};
+use shadow_protocol::DebugLevel;
 use shadow_protocol::metrics_log::{MetricsLogHeader, MetricsSampleRecord};
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -23,27 +24,39 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 /// The non-blocking log writer's queue bound (lines).
 const LOG_QUEUE_LINES: usize = 1024;
 
-/// Initializes tracing: a daily-rolled file under
-/// `<HOME>/.shadow/diagnostics/logs/` at the configured level, plus the
-/// in-memory ring the incident bundles draw from (always at `warn`), plus
-/// stderr ONLY when explicitly asked (`log_to_stderr` or `SHADOW_LOG` set)
-/// and never in interactive mode (the TUI owns the terminal). `SHADOW_LOG`
-/// overrides the configured level (the RUST_LOG-style developer face).
+/// The tracing filter level derived from the one `[debug] level` vocabulary.
+///
+/// `silent` keeps the log face at `warn` (the debug event surface is off, but
+/// the log ring still captures what incident bundles need); `trace` and
+/// `verbose` raise it, since both ask for more detail.
+#[must_use]
+pub const fn tracing_level(level: DebugLevel) -> &'static str {
+    match level {
+        DebugLevel::Off => "off",
+        DebugLevel::Silent => "warn",
+        DebugLevel::Trace => "debug",
+        DebugLevel::Verbose => "trace",
+    }
+}
+
+/// Initializes tracing: a daily-rolled file under the PROJECT's
+/// `.shadow/debug/logs/`, plus the in-memory ring incident bundles draw from.
+///
+/// The terminal is never a tracing sink: interactive mode owns it, and the
+/// headless faces carry their own protocol-clean stdout/stderr. The retired
+/// `log_to_stderr` / `SHADOW_LOG` faces point here instead.
 /// Idempotent: a second call is a no-op (tests drive several assemblies).
 pub fn init_tracing(
-    settings: &DiagnosticsSettings,
-    interactive: bool,
-    log_ring: Option<shadow_diag::LogRing>,
+    settings: &DebugSettings,
+    root: &DebugRoot,
+    log_ring: Option<shadow_debug::LogRing>,
 ) {
-    let env_level = std::env::var("SHADOW_LOG")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    let level = env_level.as_deref().unwrap_or(&settings.log_level);
-    let stderr_on = stderr_sink_enabled(interactive, settings.log_to_stderr, env_level.is_some());
-
+    let level = tracing_level(settings.level);
     let file_layer = (level != "off").then(|| {
-        let logs = shadow_diag::diagnostics_home()?.join("logs");
+        if !root.writable {
+            return None;
+        }
+        let logs = root.path.join("logs");
         std::fs::create_dir_all(&logs).ok()?;
         let appender = tracing_appender::rolling::Builder::new()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -69,73 +82,186 @@ pub fn init_tracing(
                 .with_filter(filter),
         )
     });
-    let stderr_layer = (stderr_on && level != "off").then(|| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(tracing_subscriber::filter::EnvFilter::new(level))
-    });
     let ring_layer = log_ring.map(|ring| {
-        shadow_diag::logring::RingLayer::new(ring).with_filter(
+        shadow_debug::logring::RingLayer::new(ring).with_filter(
             tracing_subscriber::filter::EnvFilter::new(if level == "off" { "warn" } else { level }),
         )
     });
-    // Some layers are None on purpose (off level, interactive stderr ban);
+    // Some layers are None on purpose (off level, unwritable root);
     // `with(None)` is a documented no-op.
     let _ = tracing_subscriber::registry()
-        .with(file_layer)
-        .with(stderr_layer)
+        .with(file_layer.flatten())
         .with(ring_layer)
         .try_init();
 }
 
-/// The diagnostics inputs every mode resolves off its prechecked config:
-/// the `[diagnostics]` settings plus the redacted effective-config snapshot
-/// the incident meta records (REQ-SHADOW-047-PROTOCOL). Resolving both in
-/// one place keeps the snapshot from being forgotten by any one mode.
+/// The debug inputs every mode resolves off its prechecked config: the
+/// `[debug]` settings, the project-level artifact root, and the redacted
+/// effective-config snapshot the incident meta records. Resolving all of them
+/// in one place keeps the snapshot from being forgotten by any one mode.
 #[derive(Debug, Clone)]
 pub struct DiagInputs {
-    /// The resolved `[diagnostics]` section.
-    pub settings: DiagnosticsSettings,
+    /// The resolved `[debug]` table.
+    pub settings: DebugSettings,
+    /// The project-level artifact root (resolved, with its write state).
+    pub root: DebugRoot,
+    /// The project directory the root was resolved against (`shadow doctor`
+    /// prints it; nothing reads the user's home as a fallback).
+    pub project_root: PathBuf,
     /// `Config::redacted_json` of the session's effective config, when one
     /// loaded (`set_config_snapshot` redacts once more through the protocol
     /// single source).
     pub snapshot: Option<serde_json::Value>,
+    /// The live fan-out, built on first use. The TUI panel and the webui
+    /// `/ws/debug` channel subscribe to it; nothing else owns a second bus.
+    broadcast: OnceLock<std::sync::Arc<shadow_debug::BroadcastSink>>,
 }
 
 impl DiagInputs {
-    /// Resolves both inputs; an unknown or mis-typed `[diagnostics]` key is
-    /// the loud startup failure (the 042 catalogue discipline).
+    /// Resolves the inputs; an unknown or mis-typed `[debug]` key is the loud
+    /// startup failure (the 042 catalogue discipline). A legacy
+    /// `[diagnostics]` table is migrated once, with one hint.
     pub fn resolve(config: Option<&shadow_config::Config>) -> Result<Self, String> {
+        let settings = shadow_config::debug_from_config(config)?;
+        if let Some(notice) = shadow_config::debug_migration_notice(config) {
+            static MIGRATION_HINT: Once = Once::new();
+            MIGRATION_HINT.call_once(|| tracing::warn!("{notice}"));
+        }
+        let project_root = project_root(config);
+        let root = shadow_debug::resolve_debug_root(&project_root, &settings.dir);
+        publish_root(&root.path);
+        if let Some(notice) = shadow_debug::degrade_notice(&root) {
+            tracing::warn!("{notice}");
+        }
         Ok(Self {
-            settings: shadow_config::diagnostics_from_config(config)?,
+            settings,
+            root,
+            project_root,
             snapshot: config.map(shadow_config::Config::redacted_json),
+            broadcast: OnceLock::new(),
         })
+    }
+
+    /// The level this session actually runs at: a process-level `--debug` can
+    /// only RAISE it, never lower a configured `trace`/`verbose`.
+    #[must_use]
+    pub fn effective_level(&self, debug_flag: bool) -> DebugLevel {
+        if debug_flag && !self.settings.level.emits_traces() {
+            DebugLevel::Trace
+        } else {
+            self.settings.level
+        }
+    }
+
+    /// The sink this session emits through.
+    ///
+    /// A `silent`/`off` level or an unwritable root yields the inert sink, so
+    /// an emitting site never grows an `Option` branch and a report builder
+    /// never runs. An armed session writes the file AND feeds the live
+    /// subscribers through one [`shadow_debug::Tee`].
+    #[must_use]
+    pub fn sink(&self, debug_flag: bool) -> shadow_debug::SinkHandle {
+        let level = self.effective_level(debug_flag);
+        if !level.emits_traces() {
+            return std::sync::Arc::new(shadow_debug::NullSink);
+        }
+        let live: shadow_debug::SinkHandle = self.broadcast_handle(level);
+        let Some(path) = self.root.events_path() else {
+            return live;
+        };
+        let file: shadow_debug::SinkHandle =
+            std::sync::Arc::new(shadow_debug::FileSink::open(path, level));
+        std::sync::Arc::new(shadow_debug::Tee::new(level, file, live))
+    }
+
+    /// The live fan-out for a subscriber (the `/ws/debug` channel and the rpc
+    /// `agent.debug` notification). `None` when the session emits nothing.
+    #[must_use]
+    pub fn broadcast(
+        &self,
+        debug_flag: bool,
+    ) -> Option<std::sync::Arc<shadow_debug::BroadcastSink>> {
+        self.effective_level(debug_flag)
+            .emits_traces()
+            .then(|| self.broadcast_handle(self.effective_level(debug_flag)))
+    }
+
+    fn broadcast_handle(&self, level: DebugLevel) -> std::sync::Arc<shadow_debug::BroadcastSink> {
+        std::sync::Arc::clone(
+            self.broadcast
+                .get_or_init(|| std::sync::Arc::new(shadow_debug::BroadcastSink::new(level, 256))),
+        )
     }
 }
 
-/// The stderr-sink decision (REQ-SHADOW-047-CLI): interactive mode NEVER
-/// writes the terminal (the TUI owns it — a log line would tear the frame);
-/// the headless faces add stderr only when asked (`log_to_stderr` or an
-/// explicit `SHADOW_LOG`).
-#[must_use]
-pub fn stderr_sink_enabled(interactive: bool, log_to_stderr: bool, env_level_set: bool) -> bool {
-    !interactive && (log_to_stderr || env_level_set)
+/// The debug root the in-session read faces (`/debug` panel) use.
+///
+/// Set once at [`DiagInputs::resolve`]: the panels are reachable from the
+/// event loop, which has no config handle, and a second resolution there would
+/// re-read the config mid-session.
+static DEBUG_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records the resolved root for the read faces (idempotent).
+fn publish_root(root: &Path) {
+    let _ = DEBUG_ROOT.set(root.to_path_buf());
 }
 
-/// Maps the config face into the diag runtime shape and spawns the
+/// The newest `limit` debug rows as single display lines, oldest first.
+///
+/// Reads the project's `events.jsonl` (and its rotated tail), so the `/debug`
+/// panel shows exactly what the file holds — the same projection the headless
+/// pointer line names.
+#[must_use]
+pub fn debug_rows(limit: usize) -> Vec<String> {
+    let Some(root) = DEBUG_ROOT.get() else {
+        return Vec::new();
+    };
+    let events = root.join(shadow_debug::EVENTS_FILE);
+    shadow_debug::FileSink::tail_at(&events, limit)
+        .iter()
+        .map(|line| shadow_debug::row_text_from_json(line))
+        .collect()
+}
+
+/// The `/debug` panel's event-log section: the newest rows, oldest first, with
+/// the hidden count named (an empty section would read as "nothing happened").
+#[must_use]
+pub fn debug_events_section(rows: &[String], limit: usize) -> String {
+    if rows.is_empty() {
+        return "\nevents: none yet (the log starts at level trace)\n".to_owned();
+    }
+    let mut out = format!("\nevents: {} most recent", rows.len().min(limit));
+    for row in rows.iter().take(limit) {
+        out.push_str("\n  ");
+        out.push_str(row);
+    }
+    out.push('\n');
+    out
+}
+
+/// The project directory artifacts belong to: the directory containing the
+/// loaded `shadow.toml` when there is one, the process cwd otherwise.
+fn project_root(config: Option<&shadow_config::Config>) -> PathBuf {
+    config
+        .and_then(shadow_config::Config::main_config_dir)
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Maps the config face into the debug runtime shape and spawns the
 /// sampler/detector task, the panic hook (once per process) and the SIGUSR2
-/// manual-incident face. Returns `None` when diagnostics are disabled or the
-/// home is unresolvable.
+/// manual-incident face. Returns `None` when the machinery is disabled or the
+/// root is unusable.
 pub fn assemble_diag(
     inputs: &DiagInputs,
-    session: shadow_diag::SessionCell,
-    log_ring: shadow_diag::LogRing,
+    session: shadow_debug::SessionCell,
+    log_ring: shadow_debug::LogRing,
+    debug_flag: bool,
     on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
 ) -> Option<DiagHandle> {
     let settings = &inputs.settings;
-    let home = shadow_diag::diagnostics_home()?;
     let incidents_keep = usize::try_from(settings.incidents_keep).unwrap_or(20);
-    install_panic_hook_once(&home, incidents_keep);
     let config = DiagConfig::new(
         settings.enabled,
         settings.sample_interval_ms,
@@ -145,10 +271,14 @@ pub fn assemble_diag(
         settings.loop_lag_ms,
         incidents_keep,
         settings.metrics_keep_days,
-        home,
+        inputs.root.path.clone(),
     )
-    .with_cpu_sustained_secs(settings.cpu_sustained_secs);
-    let handle = shadow_diag::spawn(config, session, Some(log_ring), on_alert)?;
+    .with_cpu_sustained_secs(settings.cpu_sustained_secs)
+    .with_ring_samples(settings.ring_samples)
+    .with_ring_logs(settings.ring_logs);
+    let sink = inputs.sink(debug_flag);
+    let handle = shadow_debug::spawn_with_sink(config, session, Some(log_ring), sink, on_alert)?;
+    install_panic_hook_once(handle.share());
     if let Some(snapshot) = inputs.snapshot.as_ref() {
         handle.set_config_snapshot(snapshot);
     }
@@ -169,11 +299,21 @@ pub fn assemble_headless(
     inputs: &DiagInputs,
     session_id: Option<String>,
     echo_stderr: bool,
+    debug_flag: bool,
 ) -> Option<DiagHandle> {
-    let log_ring = shadow_diag::LogRing::new(shadow_diag::DEFAULT_LOG_RING_CAP);
-    init_tracing(&inputs.settings, false, Some(log_ring.clone()));
+    let log_ring = shadow_debug::LogRing::new(
+        usize::try_from(inputs.settings.ring_logs).unwrap_or(shadow_debug::DEFAULT_LOG_RING_CAP),
+    );
+    init_tracing(&inputs.settings, &inputs.root, Some(log_ring.clone()));
+    // One pointer line, never the rows: a headless face says where the file
+    // is and at which level, so an operator does not have to guess. The rows
+    // themselves stay in the file (`--debug` no longer dumps bodies to stderr,
+    // which put an 80 KB request dump in the operator channel).
+    if debug_flag || inputs.settings.level.emits_traces() {
+        crate::err_out(inputs.root.pointer_line(inputs.effective_level(debug_flag)));
+    }
     let session = std::sync::Arc::new(std::sync::RwLock::new(session_id));
-    assemble_diag(inputs, session, log_ring, move |alert| {
+    assemble_diag(inputs, session, log_ring, debug_flag, move |alert| {
         log_alert(alert);
         if echo_stderr {
             crate::err_out(format!("shadow: warning: {}", alert_summary(alert)));
@@ -189,7 +329,7 @@ pub fn assemble_serve(
     inputs: &DiagInputs,
     session_id: &str,
 ) -> (Option<DiagHandle>, Option<shadow_server::MetricsSource>) {
-    let handle = assemble_headless(inputs, Some(session_id.to_owned()), false);
+    let handle = assemble_headless(inputs, Some(session_id.to_owned()), false, false);
     let metrics = handle.as_ref().map(|handle| {
         let share = handle.share();
         shadow_server::MetricsSource(std::sync::Arc::new(move || metrics_json(&share)))
@@ -213,11 +353,14 @@ pub fn metrics_json(share: &DiagShare) -> serde_json::Value {
     })
 }
 
-/// The panic hook installs once per process, at the configured retention.
-fn install_panic_hook_once(home: &std::path::Path, keep: usize) {
+/// The panic hook installs once per process, bound to the live diagnostics
+/// share so the crash bundle carries the sample ring, thread table, log ring
+/// and session id (the three sidecars that were 0 bytes in every historical
+/// panic bundle).
+fn install_panic_hook_once(share: DiagShare) {
     static PANIC_ONCE: Once = Once::new();
     PANIC_ONCE.call_once(|| {
-        shadow_diag::panic_hook::install_panic_hook(home.join("incidents"), keep);
+        shadow_debug::panic_hook::install_panic_hook_with_share(share);
     });
 }
 
@@ -238,7 +381,6 @@ pub fn log_alert(alert: &AlertRecord) {
 /// `--debug` trace body share it.
 #[must_use]
 pub fn alert_summary(alert: &AlertRecord) -> String {
-    use std::fmt::Write as _;
     let mut line = format!("resource alert {} ({}ms)", alert.alert, alert.duration_ms);
     if let Some(cpu) = alert.cpu_milli_pct {
         let _ = write!(line, ", cpu {:.1}%", f64::from(cpu) / 1_000.0);
@@ -252,44 +394,55 @@ pub fn alert_summary(alert: &AlertRecord) -> String {
     line
 }
 
+/// The debug root a read face uses: the project's `.shadow/debug`, with
+/// `--dir` overriding the configured relative directory. Pure resolution — a
+/// read face must not create directories it is only inspecting.
+#[must_use]
+fn read_root(dir: Option<&Path>) -> PathBuf {
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let configured = dir.map_or_else(|| PathBuf::from(".shadow/debug"), Path::to_path_buf);
+    shadow_debug::debug_home(&project, &configured)
+}
+
 /// `shadow doctor symbols`: resolve a bundle's stack offsets to names.
 ///
 /// Reads `crash.txt` from the bundle (the file the alert face writes the
-/// captured stack into) and hands the block to `shadow_diag::symbolize`. With
-/// no `--bundle`, the most recent incident bundle is used — the common case
-/// right after an alert.
+/// captured stack into) and hands the block to `shadow_debug::symbolize`. With
+/// no `--bundle`, the most recent incident bundle under the project's debug
+/// root is used — the common case right after an alert.
 #[must_use]
-pub fn symbols_cmd(bundle: Option<&std::path::Path>, binary: Option<&std::path::Path>) -> ExitCode {
+pub fn symbols_cmd(
+    bundle: Option<&std::path::Path>,
+    binary: Option<&std::path::Path>,
+    dir: Option<&Path>,
+) -> ExitCode {
     let bundle_dir = if let Some(dir) = bundle {
         dir.to_path_buf()
     } else {
-        let Some(diagnostics) = shadow_diag::diagnostics_home() else {
-            eprintln!("shadow doctor symbols: cannot resolve the diagnostics home");
-            return ExitCode::FAILURE;
-        };
-        let Some((name, _)) = list_incidents(&diagnostics).into_iter().next() else {
-            eprintln!(
+        let root = read_root(dir);
+        let Some((name, _)) = list_incidents(&root).into_iter().next() else {
+            crate::err_out(format!(
                 "shadow doctor symbols: no incident bundles under {}",
-                diagnostics.join("incidents").display()
-            );
+                root.join("incidents").display()
+            ));
             return ExitCode::FAILURE;
         };
-        diagnostics.join("incidents").join(name)
+        root.join("incidents").join(name)
     };
     let crash = bundle_dir.join("crash.txt");
     let text = match std::fs::read_to_string(&crash) {
         Ok(text) => text,
         Err(error) => {
-            eprintln!(
+            crate::err_out(format!(
                 "shadow doctor symbols: cannot read {}: {error}",
                 crash.display()
-            );
+            ));
             return ExitCode::FAILURE;
         }
     };
     print!(
         "{}",
-        shadow_diag::symbolize::render_symbolized(&text, binary)
+        shadow_debug::symbolize::render_symbolized(&text, binary)
     );
     ExitCode::SUCCESS
 }
@@ -308,7 +461,7 @@ fn spawn_signal_face(share: DiagShare) {
         };
         loop {
             signal.recv().await;
-            maybe_pprof_capture();
+            maybe_pprof_capture(&share);
             match share.manual_incident("manual") {
                 Ok(Some(dir)) => {
                     tracing::warn!(bundle = %dir.display(), "SIGUSR2: incident bundle written");
@@ -326,13 +479,14 @@ fn spawn_signal_face(share: DiagShare) {
 fn spawn_signal_face(_share: DiagShare) {}
 
 #[cfg(all(feature = "profiling", target_os = "linux", target_env = "gnu"))]
-fn maybe_pprof_capture() {
+fn maybe_pprof_capture(share: &DiagShare) {
     if std::env::var("SHADOW_PPROF").ok().as_deref() != Some("1") {
         return;
     }
+    let incidents = share.home().join("incidents");
     // The capture blocks for the profile window: a dedicated thread keeps it
     // off the async runtime.
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let Ok(guard) = pprof::ProfilerGuard::new(100) else {
             return;
         };
@@ -340,13 +494,8 @@ fn maybe_pprof_capture() {
         let Ok(report) = guard.report().build() else {
             return;
         };
-        let Some(home) = shadow_diag::diagnostics_home() else {
-            return;
-        };
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
-        let path = home
-            .join("incidents")
-            .join(format!("profile-{stamp}-{}.svg", std::process::id()));
+        let path = incidents.join(format!("profile-{stamp}-{}.svg", std::process::id()));
         if let Ok(file) = std::fs::File::create(&path)
             && report.flamegraph(file).is_ok()
         {
@@ -356,7 +505,7 @@ fn maybe_pprof_capture() {
 }
 
 #[cfg(not(all(feature = "profiling", target_os = "linux", target_env = "gnu")))]
-fn maybe_pprof_capture() {}
+fn maybe_pprof_capture(_share: &DiagShare) {}
 
 /// The `/status` panel's hook-execution section (C3).
 ///
@@ -460,13 +609,11 @@ pub fn resource_status_section(stats: &shadow_tui::render::UiStats) -> String {
     )
 }
 
-/// `shadow stats`: renders resource summaries from the metrics logs.
+/// `shadow stats`: renders resource summaries from the project's metrics logs.
 #[must_use]
-pub fn stats_cmd(last: Option<usize>, session: Option<&str>) -> ExitCode {
-    let Some(home) = shadow_diag::diagnostics_home() else {
-        crate::out("shadow stats: diagnostics home unresolvable (no HOME)");
-        return ExitCode::from(1);
-    };
+pub fn stats_cmd(last: Option<usize>, session: Option<&str>, dir: Option<&Path>) -> ExitCode {
+    let home = read_root(dir);
+    crate::out(format!("root: {}", home.display()));
     crate::out(render_stats(&home, last, session));
     ExitCode::SUCCESS
 }
@@ -616,15 +763,14 @@ fn summarize_file(path: &std::path::Path) -> String {
 
 /// The `shadow doctor` diagnostics section lines (incidents + metrics home).
 #[must_use]
-pub fn doctor_diagnostics_lines() -> Vec<String> {
-    let Some(home) = shadow_diag::diagnostics_home() else {
-        return vec!["diagnostics: home unresolvable (no HOME)".to_owned()];
-    };
-    let incidents = list_incidents(&home);
+pub fn doctor_diagnostics_lines(dir: Option<&Path>) -> Vec<String> {
+    let root = read_root(dir);
+    let incidents = list_incidents(&root);
     let mut lines = vec![format!(
-        "diagnostics: incidents: {} ({})",
+        "debug: root: {} · incidents: {} ({})",
+        root.display(),
         incidents.len(),
-        home.join("incidents").display()
+        root.join("incidents").display()
     )];
     for (name, _modified) in incidents.iter().take(3) {
         lines.push(format!("  {name}"));
@@ -711,29 +857,14 @@ mod tests {
     }
 
     #[test]
-    fn test_interactive_logs_stay_off_terminal() {
-        // Every interactive combination keeps the terminal sink off — the
-        // file sink is the only face; headless honors the explicit asks.
-        for log_to_stderr in [false, true] {
-            for env_level_set in [false, true] {
-                assert!(
-                    !stderr_sink_enabled(true, log_to_stderr, env_level_set),
-                    "interactive never writes the terminal ({log_to_stderr}, {env_level_set})"
-                );
-            }
-        }
-        assert!(
-            !stderr_sink_enabled(false, false, false),
-            "headless default: file only"
-        );
-        assert!(
-            stderr_sink_enabled(false, true, false),
-            "log_to_stderr opts in"
-        );
-        assert!(
-            stderr_sink_enabled(false, false, true),
-            "SHADOW_LOG opts in"
-        );
+    fn test_tracing_level_follows_the_single_vocabulary() {
+        // One four-value vocabulary drives both faces: `silent` keeps the log
+        // ring at `warn` (incident bundles still need it) while emitting no
+        // debug rows; there is no separate log_level key anymore.
+        assert_eq!(tracing_level(DebugLevel::Off), "off");
+        assert_eq!(tracing_level(DebugLevel::Silent), "warn");
+        assert_eq!(tracing_level(DebugLevel::Trace), "debug");
+        assert_eq!(tracing_level(DebugLevel::Verbose), "trace");
     }
 
     #[test]

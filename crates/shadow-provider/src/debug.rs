@@ -1,70 +1,46 @@
-//! Debug reporting sink (contract 191): the `--debug` surface's provider
-//! side. Adapters report a redacted request summary before dispatch, a
-//! response summary when the terminal usage chunk arrives, and a retry
-//! decision at every backoff step — all through one sink, all redacted
-//! through the shadow-protocol single source. No sink attached (the default
-//! no-`--debug` assembly) makes every report a no-op that never even runs
-//! the report builder.
+//! Provider-side debug reporting (REQ-SHADOW-DEBUG).
+//!
+//! Adapters report a redacted request summary before dispatch, a response
+//! summary when the terminal usage chunk arrives, and a retry decision at every
+//! backoff step — all through the ONE `shadow-debug` sink the host installed.
+//! There is no provider-local sink type: a second implementation would drift
+//! from the one that owns the file, the socket and the bounds.
+//!
+//! `report` runs the builder ONLY when the sink emits traces, so an unarmed
+//! session never serializes a request body.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::Stream;
-use shadow_protocol::{
-    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
-    DEBUG_CATEGORY_PROVIDER_WARMUP, strip_sensitive_leaves,
-};
+use shadow_debug::{DebugEvent, DebugLevel, SinkHandle};
+use shadow_protocol::{DebugChannel, strip_sensitive_leaves};
 
 use crate::ProviderError;
 use crate::provider::{ChatRequest, ProviderChunk, Streaming};
 
-/// One debug trace report handed to a [`DebugSink`]: a category from the
-/// `shadow_protocol::DEBUG_CATEGORY_*` vocabulary plus the redacted summary
-/// line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DebugTraceReport {
-    /// The reporting surface (`provider_request` / `provider_response` /
-    /// `retry_backoff` / ...).
-    pub category: &'static str,
-    /// The redacted, human-readable summary.
-    pub message: String,
-}
+/// The provider's debug sink: the `shadow-debug` handle, re-exported so
+/// adapters name one type.
+pub type DebugSink = SinkHandle;
 
-/// The adapter-side debug sink (contract 191): a shared closure the CLI
-/// installs to forward reports onto the live event bus. Constructor
-/// injection only — the `Provider` trait shape is unchanged. A newtype
-/// over the closure so the adapters' derived `Debug` never renders the
-/// callable (M-PUBLIC-DEBUG: the sink is an opaque handle).
-#[derive(Clone)]
-pub struct DebugSink(Arc<dyn Fn(DebugTraceReport) + Send + Sync>);
-
-impl DebugSink {
-    /// Builds a sink from a forwarding closure.
-    pub fn new(forward: impl Fn(DebugTraceReport) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(forward))
-    }
-
-    fn fire(&self, report: DebugTraceReport) {
-        (self.0)(report);
-    }
-}
-
-impl std::fmt::Debug for DebugSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DebugSink(..)")
-    }
-}
-
-/// Fires `build()`'s report at the sink when one is attached; NEVER runs
-/// the builder otherwise (the default no-`--debug` assembly attaches none,
-/// so the summaries cost nothing to skip — building them is the expensive
-/// half: a whole-request serialization for [`request_report`]). Callers
-/// pass the builder as a closure, not a pre-built report.
-pub fn report<F: FnOnce() -> DebugTraceReport>(sink: &Option<DebugSink>, build: F) {
-    if let Some(sink) = sink {
-        sink.fire(build());
-    }
+/// Fires `build()`'s report at the sink, and ONLY when the sink emits traces.
+///
+/// The closure is the point: without a sink (or at `silent`) the builder never
+/// runs — building a request report is the expensive half (a whole-request
+/// serialization).
+pub fn report<R: shadow_debug::DebugReport>(
+    sink: &Option<SinkHandle>,
+    build: impl FnOnce(DebugLevel) -> R,
+) {
+    let Some(sink) = sink.as_deref().filter(|sink| sink.is_armed()) else {
+        return;
+    };
+    // The build receives the armed level: the request row needs it to decide
+    // whether the physical payload belongs in the message (`verbose` only).
+    // `DebugReport::report` projects the typed report onto the wire row.
+    let report: DebugEvent =
+        shadow_debug::DebugReport::report(&build(shadow_debug::DebugSink::level(sink)));
+    sink.emit(report);
 }
 
 /// Replaces serialized image parts with byte-count placeholders, in place
@@ -104,7 +80,7 @@ fn scrub_trace_images(value: &mut serde_json::Value) {
 /// — a credential-shaped FIELD (neither name nor value) inside tool schemas
 /// never reaches the trace.
 #[must_use]
-pub fn request_report(request: &ChatRequest) -> DebugTraceReport {
+pub fn request_report(request: &ChatRequest, level: DebugLevel) -> DebugEvent {
     // PN-5 (batch 4c2, third-party review): the raw body serialized every
     // image's full base64 into the trace — a multi-megabyte line per image
     // turn, and a face contradicting the contract-181 red line (image
@@ -113,16 +89,27 @@ pub fn request_report(request: &ChatRequest) -> DebugTraceReport {
     // everything else keeps the full body.
     let mut value = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
     scrub_trace_images(&mut value);
-    let body = strip_sensitive_leaves(&value).to_string();
-    DebugTraceReport {
-        category: DEBUG_CATEGORY_PROVIDER_REQUEST,
-        message: format!(
-            "request model={} messages={} tools={} body={body}",
+    // The body is the "physical payload" half of the level vocabulary
+    // (`verbose`): at `trace` the same row carries only the counts, because
+    // a whole request dump even truncated at 512 chars is noise next to the
+    // summary it duplicates.
+    let body = if level == DebugLevel::Verbose {
+        format!(" body={}", strip_sensitive_leaves(&value))
+    } else {
+        String::new()
+    };
+    DebugEvent::new(
+        DebugChannel::Provider,
+        format!(
+            "request model={} messages={} tools={}{body}",
             request.model,
             request.messages.len(),
             request.tools.as_ref().map_or(0, Vec::len),
         ),
-    }
+    )
+    .field("model", &request.model)
+    .field("messages", request.messages.len())
+    .field("tools", request.tools.as_ref().map_or(0, Vec::len))
 }
 
 /// The response summary (contract 191): the terminal usage chunk's counts.
@@ -131,14 +118,17 @@ pub fn response_report(
     prompt_cache_hit_tokens: u64,
     prompt_cache_miss_tokens: u64,
     completion_tokens: u64,
-) -> DebugTraceReport {
-    DebugTraceReport {
-        category: DEBUG_CATEGORY_PROVIDER_RESPONSE,
-        message: format!(
+) -> DebugEvent {
+    DebugEvent::new(
+        DebugChannel::Provider,
+        format!(
             "response hit={prompt_cache_hit_tokens} miss={prompt_cache_miss_tokens} \
              completion={completion_tokens}"
         ),
-    }
+    )
+    .field("cache_hit", prompt_cache_hit_tokens)
+    .field("cache_miss", prompt_cache_miss_tokens)
+    .field("completion", completion_tokens)
 }
 
 /// The warm-up outcome summary (review 2026-09-25 PR-2/PR-10): the anthropic
@@ -150,12 +140,13 @@ pub fn response_report(
 pub fn warmup_report(
     status: crate::anthropic::WarmupStatus,
     error: Option<&ProviderError>,
-) -> DebugTraceReport {
+) -> DebugEvent {
     let detail = error.map_or_else(String::new, |e| format!(" error={e}"));
-    DebugTraceReport {
-        category: DEBUG_CATEGORY_PROVIDER_WARMUP,
-        message: format!("warmup status={status:?}{detail}"),
-    }
+    DebugEvent::new(
+        DebugChannel::Provider,
+        format!("warmup status={status:?}{detail}"),
+    )
+    .field("status", format!("{status:?}"))
 }
 
 /// Wraps a provider stream, reporting the terminal usage chunk through the
@@ -164,14 +155,14 @@ pub fn warmup_report(
 /// (zero wrapper cost).
 pub(crate) struct ReportingStream {
     inner: Streaming,
-    sink: Option<DebugSink>,
+    sink: Option<SinkHandle>,
 }
 
 impl ReportingStream {
     /// Boxes the reporting wrapper around `inner`, or returns `inner`
     /// verbatim when no sink is attached.
     #[must_use]
-    pub fn box_stream(inner: Streaming, sink: Option<DebugSink>) -> Streaming {
+    pub fn box_stream(inner: Streaming, sink: Option<SinkHandle>) -> Streaming {
         if sink.is_none() {
             return inner;
         }
@@ -191,7 +182,7 @@ impl Stream for ReportingStream {
                     completion_tokens,
                 },
             ))) => {
-                report(&self.sink, || {
+                report(&self.sink, |_level| {
                     response_report(
                         prompt_cache_hit_tokens,
                         prompt_cache_miss_tokens,
@@ -207,12 +198,10 @@ impl Stream for ReportingStream {
 
 #[cfg(test)]
 mod tests {
-    use shadow_protocol::{
-        DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
-        DEBUG_CATEGORY_PROVIDER_WARMUP,
-    };
+    use shadow_debug::{BroadcastSink, DebugLevel, SinkHandle};
+    use shadow_protocol::DebugChannel;
 
-    use super::{DebugTraceReport, request_report, response_report};
+    use super::{request_report, response_report};
     use crate::provider::{ChatMessage, ChatRequest};
 
     fn request_with_secret_tool() -> ChatRequest {
@@ -227,6 +216,18 @@ mod tests {
             stream: true,
             skip_cache_write: false,
         }
+    }
+
+    /// The recording face is `shadow-debug`'s broadcast sink — a test double
+    /// implemented here would be exactly the second sink implementation the
+    /// contract forbids.
+    fn recording_sink() -> (
+        SinkHandle,
+        tokio::sync::broadcast::Receiver<shadow_debug::DebugEvent>,
+    ) {
+        let sink = BroadcastSink::new(DebugLevel::Trace, 64);
+        let rx = sink.subscribe();
+        (std::sync::Arc::new(sink), rx)
     }
 
     #[test]
@@ -258,15 +259,15 @@ mod tests {
             stream: true,
             skip_cache_write: false,
         };
-        let report = request_report(&request);
+        let report = request_report(&request, DebugLevel::Verbose);
         assert!(
-            !report.message.contains("QUJD"),
+            !report.message().contains("QUJD"),
             "the base64 never reaches the trace"
         );
         assert!(
-            report.message.contains("image/png"),
+            report.message().contains("image/png"),
             "the media type and size survive as the placeholder: {:?}",
-            report.message.chars().take(400).collect::<String>()
+            report.message().chars().take(400).collect::<String>()
         );
     }
 
@@ -275,13 +276,13 @@ mod tests {
         // Contract 191: the request trace names the model and the message
         // count, and credential-shaped FIELDS are stripped wholesale —
         // neither the sensitive leaf name nor its value reaches the message.
-        let report = request_report(&request_with_secret_tool());
-        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_REQUEST);
-        assert!(report.message.contains("model=deepseek-v4-flash"));
-        assert!(report.message.contains("messages=1"));
-        assert!(report.message.contains("tools=1"));
+        let report = request_report(&request_with_secret_tool(), DebugLevel::Trace);
+        assert_eq!(report.channel(), DebugChannel::Provider);
+        assert!(report.message().contains("model=deepseek-v4-flash"));
+        assert!(report.message().contains("messages=1"));
+        assert!(report.message().contains("tools=1"));
         assert!(
-            !report.message.contains("api_key"),
+            !report.message().contains("api_key"),
             "the sensitive field name must not appear: {report:?}"
         );
     }
@@ -289,8 +290,14 @@ mod tests {
     #[test]
     fn test_response_report_shape() {
         let report = response_report(10, 5, 7);
-        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_RESPONSE);
-        assert_eq!(report.message, "response hit=10 miss=5 completion=7");
+        assert_eq!(report.channel(), DebugChannel::Provider);
+        assert_eq!(report.message(), "response hit=10 miss=5 completion=7");
+        let keys: Vec<&str> = report
+            .fields()
+            .iter()
+            .map(|field| field.key.as_str())
+            .collect();
+        assert_eq!(keys, ["cache_hit", "cache_miss", "completion"]);
     }
 
     #[test]
@@ -299,42 +306,72 @@ mod tests {
         // status and, on failure, carries the provider error — the diagnostic
         // face a rejected pre-write reaches the `--debug` panel through.
         let report = super::warmup_report(crate::anthropic::WarmupStatus::Warmed, None);
-        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_WARMUP);
-        assert_eq!(report.message, "warmup status=Warmed");
+        assert_eq!(report.channel(), DebugChannel::Provider);
+        assert_eq!(report.message(), "warmup status=Warmed");
         let failed = super::warmup_report(
             crate::anthropic::WarmupStatus::Failed,
             Some(&crate::ProviderError::Auth(
                 "no API key configured".to_owned(),
             )),
         );
-        assert!(failed.message.contains("status=Failed"), "{failed:?}");
-        assert!(failed.message.contains("error="), "{failed:?}");
-    }
-
-    #[test]
-    fn test_report_takes_static_category() {
-        // The category travels as &'static str: the wire vocabulary cannot
-        // be forged by a caller-owned String.
-        let report = DebugTraceReport {
-            category: DEBUG_CATEGORY_PROVIDER_REQUEST,
-            message: String::new(),
-        };
-        assert_eq!(report.category, "provider_request");
+        assert!(failed.message().contains("status=Failed"), "{failed:?}");
+        assert!(failed.message().contains("error="), "{failed:?}");
     }
 
     #[test]
     fn test_report_never_runs_builder_without_sink() {
-        // Contract 191 review fix: with no sink attached the builder must
-        // never run — the eager-call shape serialized the WHOLE request
-        // body on every no-`--debug` dispatch and threw it away.
+        // With no sink attached the builder must never run — the eager-call
+        // shape serialized the WHOLE request body on every dispatch.
         let mut built = false;
-        super::report(&None, || {
+        super::report(&None, |level| {
             built = true;
-            DebugTraceReport {
-                category: DEBUG_CATEGORY_PROVIDER_REQUEST,
-                message: String::new(),
-            }
+            request_report(&request_with_secret_tool(), level)
         });
         assert!(!built, "the builder must not run without a sink");
+    }
+
+    #[test]
+    fn test_request_body_is_verbose_only() {
+        // The level vocabulary's second half: `trace` carries the counts,
+        // `verbose` adds the physical payload. Without this, a trace-level
+        // session pays a whole-request serialization for a body the summary
+        // already duplicates.
+        let request = request_with_secret_tool();
+        let trace = super::request_report(&request, DebugLevel::Trace);
+        assert!(
+            !trace.message().contains("body="),
+            "trace carries counts only: {trace:?}"
+        );
+        let verbose = super::request_report(&request, DebugLevel::Verbose);
+        assert!(
+            verbose.message().contains("body="),
+            "verbose carries the payload: {verbose:?}"
+        );
+        assert!(
+            !verbose.message().contains("api_key"),
+            "the payload is still redacted: {verbose:?}"
+        );
+    }
+
+    #[test]
+    fn test_report_never_runs_builder_at_silent() {
+        // An installed-but-silent sink is the default session shape: the
+        // builder must not run there either (one virtual call, no allocation).
+        let sink = std::sync::Arc::new(BroadcastSink::new(DebugLevel::Silent, 8));
+        let mut built = false;
+        super::report(&Some(sink), |level| {
+            built = true;
+            request_report(&request_with_secret_tool(), level)
+        });
+        assert!(!built, "silent never builds a request body");
+    }
+
+    #[test]
+    fn test_report_reaches_an_armed_sink() {
+        let (sink, mut rx) = recording_sink();
+        super::report(&Some(sink), |_level| response_report(1, 2, 3));
+        let row = rx.try_recv().expect("the row reaches the sink");
+        assert_eq!(row.channel(), DebugChannel::Provider);
+        assert!(row.message().contains("hit=1"));
     }
 }

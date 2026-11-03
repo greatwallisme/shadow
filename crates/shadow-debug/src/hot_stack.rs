@@ -264,6 +264,37 @@ pub fn capture(target: ThreadTarget) -> Option<CapturedStack> {
     }
 }
 
+/// The calling thread's own capture target, when the platform can name it.
+///
+/// Used by the panic hook: a crash wants the stack of the thread that panicked,
+/// which is the caller, so it cannot take an id from a sampler sample.
+#[must_use]
+pub fn current_target() -> Option<ThreadTarget> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `gettid` is a plain syscall with no pointer arguments.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        (tid > 0).then(|| ThreadTarget::Unix(tid.cast_unsigned()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: both calls take and return the current thread's own handles.
+        let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+        (port != 0).then_some(ThreadTarget::Unix(port as u64))
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments; returns the calling thread's id.
+        Some(ThreadTarget::Windows(unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentThreadId()
+        }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
 /// How a platform names the thread whose stack is wanted.
 ///
 /// The identity differs by platform because the SAMPLER's per-thread source

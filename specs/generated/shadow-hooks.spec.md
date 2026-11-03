@@ -300,6 +300,19 @@ rewake 记录、rewake 通知、in-flight 注册表三者都有界、超界丢�
     - 种类标签与失败记录：种类标签为 `lua`、正常者状态 Ran；抛错者状态 Failed 且消息携带脚本错误文本、决策仍 Continue
     - 后台态不支持：状态为 Failed 且消息含「sync mode only」，可调用体一次都没被调用
 
+### Rule: hook-debug-row — 钩子执行的调试行
+
+同步钩子的耗时与退出码此前只活在有界内存轨迹里（持久事件词表只记失败）。
+
+场景: 每次同步执行一行 等 1 项见证
+  标签: critical
+  测试:
+    过滤: test_hook_run_emits_one_debug_row
+    层级: 单元
+  假设 一个装了 `CollectingSink` 的 runner，注册一个同步 command 钩子
+  当 派发
+  那么 恰好一行、通道为 `hooks`，message 含事件名、`status=ran` 与耗时字段
+
 ### Rule: hook-execution — 四种形态与封顶输出
 
 场景: 四种命令形态全部触发 等 2 项见证

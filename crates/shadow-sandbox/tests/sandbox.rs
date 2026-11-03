@@ -233,6 +233,47 @@ async fn test_core_gate_routes_through_sandbox() {
 }
 
 #[tokio::test]
+async fn test_sandboxed_run_emits_one_tools_row() {
+    // REQ-SHADOW-DEBUG (通道 B): the sandbox reports one row per run naming
+    // the isolation mode and the wall time — the one fact a tool card cannot
+    // show is which backend actually executed.
+    let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init")
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    let outcome = sandbox
+        .run_with_timeout(
+            &["true".to_owned()],
+            std::time::Duration::from_secs(5),
+            &PathBuf::from("."),
+        )
+        .await
+        .expect("runs");
+    assert_eq!(outcome.exit_code, Some(0));
+    let rows = sink.rows();
+    assert_eq!(rows.len(), 1, "one row per run: {rows:?}");
+    assert_eq!(rows[0].channel(), shadow_debug::DebugChannel::Tools);
+    assert!(
+        rows[0].message().contains("sandbox mode=LocalDirect"),
+        "{rows:?}"
+    );
+
+    // The default (no sink installed) is inert: no panic, no row.
+    let quiet = Sandbox::init(SandboxConfig::default()).await.expect("init");
+    quiet
+        .run_with_timeout(
+            &["true".to_owned()],
+            std::time::Duration::from_secs(5),
+            &PathBuf::from("."),
+        )
+        .await
+        .expect("runs");
+}
+
+#[tokio::test]
 async fn test_sandbox_child_env_strips_shadow_minimal() {
     // Contract 205: the session-scoped startup switch is stripped by the
     // SAME single spawn-face strip the bash tool's direct face uses — the

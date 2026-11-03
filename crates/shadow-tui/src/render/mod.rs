@@ -395,13 +395,6 @@ impl Notice {
         Self::new(NoticeLevel::Error, message)
     }
 
-    /// Creates a `--debug` trace notice (contract 191): the dim palette
-    /// face of the timeline.
-    #[must_use]
-    pub fn debug_trace(message: impl Into<String>) -> Self {
-        Self::new(NoticeLevel::Debug, message)
-    }
-
     fn new(level: NoticeLevel, message: impl Into<String>) -> Self {
         let message = message.into();
         let rendered = format!("* {message}");
@@ -2502,9 +2495,10 @@ pub struct Model {
     pub queued: shadow_core::toolkit::QueuedPrompts,
     /// Contextual stats (injected every tick by the loop).
     pub stats: UiStats,
-    /// REQ-SHADOW-047-TUI: whether the footer renders the resource readout
-    /// (`[diagnostics] tui_footer`, set once at startup). The readings stay
-    /// on `stats` either way — `/status` reads them on demand.
+    /// Whether the footer renders the resource readout. The `tui_footer`
+    /// key is retired (REQ-SHADOW-DEBUG): the field survives as an internal
+    /// toggle whose default is off, and the readings live in the `/debug`
+    /// panel — the footer's second row cost more than the readout was worth.
     pub show_resource_footer: bool,
     /// REQ-SHADOW-049-STATUS: the IDE integration status-bar fragment
     /// (`<file>` or `<file>:<start>-<end>`), produced by the CLI from the
@@ -4062,6 +4056,14 @@ impl Model {
             | EventKind::SessionTitleSet { .. }
             | EventKind::SessionClosed { .. }
             | EventKind::FileCheckpoint { .. }
+            // REQ-SHADOW-DEBUG rides the same group: the timeline renders NO
+            // debug rows. A debug row is not conversation, and one provider
+            // request dump was measured at 80,936 bytes — rendering it pushed
+            // the turn and the tool cards out of the 200-block budget. Rows
+            // land on the session sink instead (`.shadow/debug/events.jsonl`
+            // and the `/debug` panel); the wire variant survives only as a
+            // readable face for sessions recorded before the move.
+            | EventKind::DebugTrace { .. }
             // Contract 232 rides the same group: a workspace-dirs snapshot
             // is session-state bookkeeping — the resume face reads the set
             // through the store, and the operator-visible confirmation is
@@ -4429,13 +4431,6 @@ impl Model {
                 self.push_notice(Notice::warn(format!(
                     "cache break: hit {from} -> {to} (-{drop_tokens} tokens, {cause})"
                 )));
-            }
-            EventKind::DebugTrace { category, message } => {
-                // Contract 191: one dim timeline row per debug trace — the
-                // category names the surface, the message is the redacted
-                // summary. The persisted CacheBreakAlert keeps its regular
-                // warn row (190); this face is live-only.
-                self.push_notice(Notice::debug_trace(format!("{category} {message}")));
             }
             // REQ-SHADOW-047: a resource alert renders as a warning-level
             // timeline notice — the alert kind plus its readings, nothing
@@ -19458,10 +19453,12 @@ mod dream_tests {
     }
 
     #[test]
-    fn test_tui_debug_dim_render() {
-        // Contract 191: the debug trace lands on the timeline as a
-        // Debug-level notice — the dim palette face of the draw mapping —
-        // naming the category and carrying the summary.
+    fn test_tui_debug_trace_renders_no_timeline_row() {
+        // REQ-SHADOW-DEBUG: a debug row on the event stream (a legacy
+        // recording, or a mistaken emitter) must not enter the timeline — the
+        // surface moved to the `/debug` panel and the project's event log,
+        // and a whole request dump rendered inline pushed the conversation
+        // out of the block budget.
         let mut model = Model::new();
         model.apply(typed_event(
             1,
@@ -19471,24 +19468,11 @@ mod dream_tests {
             },
         ));
         assert!(
-            last_notice_contains(&model, "provider_request")
-                && last_notice_contains(&model, "request model=m messages=1"),
-            "the dim row names the category and the summary"
+            model.blocks.is_empty(),
+            "no timeline block is created for a debug row: {:?}",
+            model.blocks.len()
         );
-        let level = model
-            .blocks
-            .iter()
-            .rev()
-            .find_map(|block| match block {
-                TimelineBlock::Notice { level, .. } => Some(*level),
-                _ => None,
-            })
-            .expect("a notice block exists");
-        assert_eq!(
-            level,
-            NoticeLevel::Debug,
-            "the row carries the Debug level (dim palette in the draw mapping)"
-        );
+        assert!(!last_notice_contains(&model, "provider_request"));
     }
 
     #[test]

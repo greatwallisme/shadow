@@ -12,6 +12,7 @@
 //! is produced by [`EventKind`] internal tagging (`rename_all = "snake_case"`).
 
 pub mod child_env;
+pub mod debug;
 pub mod env_expand;
 pub mod event;
 pub mod gitprobe;
@@ -31,6 +32,11 @@ pub mod template_render;
 pub mod text;
 pub mod uri;
 
+pub use debug::{
+    DEBUG_CHANNELS, DEBUG_FIELDS_MAX, DEBUG_LEVELS, DEBUG_MESSAGE_MAX_CHARS,
+    DEBUG_TRUNCATION_MARKER, DebugChannel, DebugField, DebugLevel, parse_channel, parse_level,
+    truncate_debug_message,
+};
 pub use event::interrupt_marker;
 pub use event::{
     CHILD_OUTPUT_CAP_BYTES, CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, DEBUG_CATEGORIES,

@@ -606,6 +606,116 @@
     return true;
   }
 
+  // ---- debug panel (REQ-SHADOW-DEBUG) ----
+  //
+  // A second socket on /ws/debug streams the session's debug rows. It is the
+  // third switch carrier the operator asked for (config file + TUI /debug +
+  // webui); the panel opens on demand so the row stream never renders unless
+  // somebody is looking. Rows are capped: an unarmed session emits none, and
+  // an armed one can emit per tool call, so an unbounded list is a memory
+  // leak dressed as a feature.
+  var debugToggle = document.getElementById("debug-toggle");
+  var debugPanel = document.getElementById("debug-panel");
+  var debugState = document.getElementById("debug-state");
+  var debugRows = document.getElementById("debug-rows");
+  var MAX_DEBUG_ROWS = 200;
+  var debugWs = null;
+  var debugOpen = false;
+
+  function setDebugState(label, connected) {
+    if (!debugState) {
+      return;
+    }
+    debugState.textContent = label;
+    debugState.className = "state " + (connected ? "connected" : "disconnected");
+  }
+
+  function appendDebugRow(text, gap) {
+    if (!debugRows || !debugPanel || debugPanel.hidden) {
+      return;
+    }
+    var row = document.createElement("li");
+    if (gap) {
+      row.className = "gap";
+    }
+    row.textContent = text;
+    debugRows.appendChild(row);
+    while (debugRows.childElementCount > MAX_DEBUG_ROWS) {
+      debugRows.removeChild(debugRows.firstElementChild);
+    }
+    debugRows.scrollTop = debugRows.scrollHeight;
+  }
+
+  function closeDebugSocket() {
+    if (debugWs) {
+      debugWs.onclose = null;
+      debugWs.close();
+      debugWs = null;
+    }
+    setDebugState("closed", false);
+  }
+
+  function openDebugSocket() {
+    var proto = location.protocol === "https:" ? "wss:" : "ws:";
+    var url = proto + "//" + location.host + "/ws/debug";
+    var token = new URLSearchParams(location.search).get("token");
+    if (token) {
+      url += "?token=" + encodeURIComponent(token);
+    }
+    setDebugState("connecting", false);
+    debugWs = new WebSocket(url);
+    debugWs.onopen = function () {
+      setDebugState("connected", true);
+    };
+    debugWs.onmessage = function (frame) {
+      var row;
+      try {
+        row = JSON.parse(frame.data);
+      } catch (err) {
+        return;
+      }
+      if (row.type === "debug_gap") {
+        appendDebugRow(
+          "… " + row.dropped + " rows dropped (the socket fell behind)",
+          true
+        );
+        return;
+      }
+      if (row.type === "debug_unavailable") {
+        appendDebugRow(row.reason || "debug is off for this session", true);
+        return;
+      }
+      if (row.type !== "debug") {
+        return;
+      }
+      var fields = "";
+      if (row.fields && row.fields.length) {
+        fields = " " + row.fields
+          .map(function (f) { return f.key + "=" + f.value; })
+          .join(" ");
+      }
+      appendDebugRow(row.channel + " " + row.message + fields, false);
+    };
+    debugWs.onclose = function () {
+      // A silent session closes right after its explanation; say so instead
+      // of flipping to "closed" the way a real failure would.
+      setDebugState("closed", false);
+    };
+  }
+
+  if (debugToggle && debugPanel) {
+    debugToggle.addEventListener("click", function () {
+      debugOpen = !debugOpen;
+      debugPanel.hidden = !debugOpen;
+      debugToggle.setAttribute("aria-expanded", debugOpen ? "true" : "false");
+      if (debugOpen) {
+        openDebugSocket();
+      } else {
+        closeDebugSocket();
+      }
+    });
+  }
+
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
   loadProfileMarker();

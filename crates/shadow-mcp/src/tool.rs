@@ -147,13 +147,30 @@ impl Tool for McpTool {
                 });
             };
             let mut client = client.lock().await;
-            let text = client
-                .call_tool(&self.definition.name, args)
-                .await
-                .map_err(|e| ToolError::Execution {
-                    tool: self.definition.name.clone(),
-                    message: format!("{}: {e}", self.server_name),
-                })?;
+            // REQ-SHADOW-DEBUG: an MCP call is a network round inside a
+            // tool — the tool card shows total time, this row names the
+            // server and isolates the round-trip.
+            let started = std::time::Instant::now();
+            let called = client.call_tool(&self.definition.name, args).await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let ok = called.is_ok();
+            shadow_core::toolkit::debug::emit(ctx, || {
+                shadow_core::toolkit::debug::DebugEvent::new(
+                    shadow_core::toolkit::debug::DebugChannel::Tools,
+                    format!(
+                        "mcp server={} tool={} ok={ok} duration_ms={elapsed_ms}",
+                        self.server_name, self.definition.name
+                    ),
+                )
+                .field("server", &self.server_name)
+                .field("tool", &self.definition.name)
+                .field(shadow_core::toolkit::debug::FIELD_DURATION_MS, elapsed_ms)
+                .field(shadow_core::toolkit::debug::FIELD_OK, ok)
+            });
+            let text = called.map_err(|e| ToolError::Execution {
+                tool: self.definition.name.clone(),
+                message: format!("{}: {e}", self.server_name),
+            })?;
             let text = if self.trusted {
                 text
             } else {

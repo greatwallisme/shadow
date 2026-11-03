@@ -892,6 +892,43 @@ mod batch6_wu1_face_tests {
     }
 
     #[test]
+    fn test_app_js_debug_panel_streams_and_bounds_rows() {
+        // REQ-SHADOW-DEBUG: the webui is the third switch carrier (config
+        // file + TUI /debug + webui). The panel opens on demand, streams from
+        // the dedicated `/ws/debug` socket, renders a gap frame as a counted
+        // drop, and caps the row list — an armed session emits per tool call,
+        // so an unbounded list is a leak dressed as a feature.
+        let app = include_str!("../assets/app.js");
+        assert!(
+            app.contains("/ws/debug"),
+            "the panel reads the dedicated debug channel"
+        );
+        assert!(
+            app.contains("MAX_DEBUG_ROWS")
+                && app.contains("removeChild(debugRows.firstElementChild)"),
+            "the row list is capped: {app}"
+        );
+        assert!(
+            app.contains("debug_gap") && app.contains("debug_unavailable"),
+            "both control frames are rendered instead of silently dropped"
+        );
+        assert!(
+            app.contains("row.fields") && app.contains("row.channel"),
+            "a row renders its channel and its structured fields"
+        );
+        let index = include_str!("../assets/index.html");
+        assert!(
+            index.contains("id=\"debug-panel\"") && index.contains("aria-controls=\"debug-panel\""),
+            "the panel is a labelled region toggled by its button"
+        );
+        let style = include_str!("../assets/style.css");
+        assert!(
+            style.contains("#debug-panel[hidden] { display: none; }"),
+            "hidden must actually hide the fixed panel"
+        );
+    }
+
+    #[test]
     fn test_style_css_surface_variable_and_tool_card_face() {
         let style = include_str!("../assets/style.css");
         // Progressive enhancement: the legacy dark default comes first

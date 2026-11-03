@@ -450,6 +450,9 @@ pub(crate) struct HookAnnouncement {
 #[derive(Debug)]
 pub struct HookRunner {
     registry: Arc<HookRegistry>,
+    /// The session's debug sink (REQ-SHADOW-DEBUG): one row per synchronous
+    /// hook run. Inert until the host installs a real sink.
+    debug: shadow_debug::SinkHandle,
     env: Arc<dyn EnvSource>,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
     /// The `vault://` resolver for hook env / HTTP header references.
@@ -505,6 +508,7 @@ impl HookRunner {
     #[must_use]
     pub fn new(registry: Arc<HookRegistry>) -> Self {
         Self {
+            debug: Arc::new(shadow_debug::NullSink),
             registry,
             env: Arc::new(SystemEnv),
             agent_runner: None,
@@ -534,6 +538,15 @@ impl HookRunner {
             .lock()
             .map(|mut notices| std::mem::take(&mut *notices))
             .unwrap_or_default()
+    }
+
+    /// Installs the session's debug sink (REQ-SHADOW-DEBUG): one row per
+    /// synchronous hook run — a successful hook's duration was previously
+    /// visible only in a bounded in-memory trail.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_debug::SinkHandle) -> Self {
+        self.debug = sink;
+        self
     }
 
     /// Installs an injectable environment source (hermetic tests).
@@ -677,12 +690,41 @@ impl HookRunner {
                     }
                 },
             };
+            self.emit_row(&execution);
             summary.executions.push(execution);
             if summary.decision == HookDecision::Block {
                 break;
             }
         }
         Ok(summary)
+    }
+
+    /// Emits one debug row per hook run (REQ-SHADOW-DEBUG). A successful
+    /// hook's duration and exit code otherwise live only in the bounded
+    /// in-memory trail; the persisted event vocabulary carries failures only.
+    fn emit_row(&self, execution: &HookExecution) {
+        let label = execution.label.clone();
+        let status = match &execution.status {
+            HookStatus::Ran { .. } => "ran",
+            HookStatus::Blocked { .. } => "blocked",
+            HookStatus::TimedOut => "timed_out",
+            HookStatus::Failed { .. } => "failed",
+            HookStatus::SpawnedAsync => "async",
+        };
+        let duration_ms = execution.duration.map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+        let event_name = execution.event.as_str();
+        shadow_debug::emit_if_armed(&*self.debug, || {
+            shadow_debug::DebugEvent::new(
+                shadow_debug::DebugChannel::Hooks,
+                format!("hook {event_name} name={label} status={status} duration_ms={duration_ms}"),
+            )
+            .field("event", event_name)
+            .field("hook", &label)
+            .field("status", status)
+            .field(shadow_debug::field::FIELD_DURATION_MS, duration_ms)
+        });
     }
 
     /// Runs one hook synchronously with its timeout. A `once` hook is marked

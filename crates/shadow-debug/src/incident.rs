@@ -149,13 +149,14 @@ pub(crate) fn write_bundle(
     shared: &Arc<Shared>,
     reason: &str,
     trigger: Option<&AlertRecord>,
+    crash_override: Option<&str>,
 ) -> std::io::Result<Option<PathBuf>> {
     let samples = shared
         .ring
         .lock()
         .map(|ring| ring.samples())
         .unwrap_or_default();
-    if samples.is_empty() && trigger.is_none() {
+    if samples.is_empty() && trigger.is_none() && crash_override.is_none() {
         return Ok(None);
     }
     let thread_table = render_thread_table(samples.last());
@@ -166,7 +167,7 @@ pub(crate) fn write_bundle(
         started_wall: Some(shared.started_wall),
         uptime_secs: shared.started.elapsed().as_secs(),
     };
-    let mut crash: Option<String> = None;
+    let mut crash: Option<String> = crash_override.map(str::to_owned);
     if let Some(alert) = trigger {
         // The code attribution comes in two halves (2026-10-24): the phase the
         // cooperative mark reported, and the hot thread's captured stack. The
@@ -177,7 +178,7 @@ pub(crate) fn write_bundle(
             section.push_str(&stack.render("hot thread stack (innermost first):"));
             section
         });
-        crash = Some(format!(
+        let alert_record = format!(
             "alert: {}\ncpu_milli_pct: {:?}\nrss_bytes: {:?}\nduration_ms: {}\n\
              hot_thread: {:?}\nwatcher_phase: {:?}\n{stack_section}",
             alert.alert,
@@ -186,7 +187,11 @@ pub(crate) fn write_bundle(
             alert.duration_ms,
             alert.hot_thread,
             alert.watcher_phase
-        ));
+        );
+        crash = Some(match crash {
+            Some(previous) => format!("{previous}\n{alert_record}"),
+            None => alert_record,
+        });
     }
     let dir = shared.incidents.write(
         reason,
@@ -324,7 +329,7 @@ mod tests {
     #[test]
     fn test_incident_bundle_layout() {
         let temp =
-            std::env::temp_dir().join(format!("shadow-diag-test-layout-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shadow-debug-test-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let writer = IncidentWriter::new(temp.clone(), 5);
         let dir = writer
@@ -374,7 +379,7 @@ mod tests {
         // with, while the work went to the resumed one. Re-pointing the
         // host's session cell moves both on the next tick.
         let home =
-            std::env::temp_dir().join(format!("shadow-diag-test-follow-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shadow-debug-test-follow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
         let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
@@ -409,7 +414,7 @@ mod tests {
         // bound, or every later tick short-circuits and the samples stay in
         // the old session's file for the rest of the process.
         let home = std::env::temp_dir().join(format!(
-            "shadow-diag-test-follow-retry-{}",
+            "shadow-debug-test-follow-retry-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&home);
@@ -454,7 +459,7 @@ mod tests {
         // and metrics stayed off for the whole process. The binding must
         // describe what is ACTUALLY open.
         let home = std::env::temp_dir().join(format!(
-            "shadow-diag-test-initial-open-retry-{}",
+            "shadow-debug-test-initial-open-retry-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&home);
@@ -492,7 +497,7 @@ mod tests {
         // The failure counter behind the throttled warn: a switch that keeps
         // failing must be visible as a growing count, not silently retried.
         let home = std::env::temp_dir().join(format!(
-            "shadow-diag-test-switch-failures-{}",
+            "shadow-debug-test-switch-failures-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&home);
@@ -534,7 +539,7 @@ mod tests {
         // through the diag face, a bundle is written, and meta.json carries
         // the redaction marker — never the secret.
         let home =
-            std::env::temp_dir().join(format!("shadow-diag-test-redact-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shadow-debug-test-redact-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -585,7 +590,7 @@ mod tests {
     #[test]
     fn test_incident_keep_cap() {
         let temp =
-            std::env::temp_dir().join(format!("shadow-diag-test-keep-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shadow-debug-test-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let writer = IncidentWriter::new(temp.clone(), 3);
         for index in 0..6 {
@@ -614,7 +619,7 @@ mod tests {
     fn test_log_ring_feeds_bundle() {
         // The traces.log line flow: a ring carrying WARN rows lands verbatim.
         let ring = LogRing::new(8);
-        ring.push("WARN shadow_diag::test: synthetic".to_owned());
-        assert_eq!(ring.lines(), vec!["WARN shadow_diag::test: synthetic"]);
+        ring.push("WARN shadow_debug::test: synthetic".to_owned());
+        assert_eq!(ring.lines(), vec!["WARN shadow_debug::test: synthetic"]);
     }
 }

@@ -364,6 +364,10 @@ pub enum Command {
     },
     /// Run environment / configuration health checks.
     Doctor {
+        /// The debug artifact root to inspect (defaults to the project's
+        /// `.shadow/debug`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
         /// Offline symbolization for a diagnostics bundle's captured stack
         /// (REQ-SHADOW-047). Release artifacts are stripped, so a bundle
         /// records `module+0xoffset` coordinates; this resolves them against a
@@ -374,8 +378,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<DoctorCommand>,
     },
-    /// Print resource-usage summaries from the diagnostics metrics logs
-    /// (REQ-SHADOW-047: `~/.shadow/diagnostics/metrics/`).
+    /// Print resource-usage summaries from the project's debug metrics logs.
     Stats {
         /// Show only the N most recent metrics files.
         #[arg(long)]
@@ -385,6 +388,10 @@ pub enum Command {
         /// for the inherited top-level session-flag group.
         #[arg(long = "session", id = "stats_session")]
         session: Option<String>,
+        /// The debug artifact root to read (defaults to the project's
+        /// `.shadow/debug`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
     /// Sweep the current project's expired sessions and orphaned
     /// checkpoint blobs (contract 193 cleanup, 2026-10-03).
@@ -465,13 +472,17 @@ pub enum DoctorCommand {
     /// `cargo build --profile symbolized -p shadow-cli`.
     Symbols {
         /// The incident bundle directory (its `crash.txt` is read). Defaults to
-        /// the most recent bundle under `~/.shadow/diagnostics/incidents/`.
+        /// the most recent bundle under the project's `.shadow/debug/incidents/`.
         #[arg(long)]
         bundle: Option<PathBuf>,
         /// The artifact to resolve against. Defaults to each frame's own
         /// recorded module path.
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// The debug artifact root the default bundle search uses (defaults to
+        /// the project's `.shadow/debug`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -590,44 +601,6 @@ pub fn out(line: impl std::fmt::Display) {
 pub fn err_out(line: impl std::fmt::Display) {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{line}");
-}
-
-/// The `--debug` assembly pair (contract 191): the late-fill slot plus the
-/// provider sink bound to it. `build_provider` runs BEFORE the bus-owning
-/// agent loop exists, so the sink reads the slot at fire time; the caller
-/// fills it with [`shadow_core::agent::DebugTraceTx`] right after the loop
-/// is built. With the slot unfilled (or debug off) the sink is inert — a
-/// report that arrives before the loop exists is dropped, not queued.
-#[must_use]
-pub fn debug_assembly_pair(
-    debug: bool,
-) -> Option<(
-    Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>>,
-    shadow_provider::DebugSink,
-)> {
-    if !debug {
-        // The default (no --debug) assembly allocates nothing: no slot, no
-        // sink, and the adapters keep their `None` sink (zero emission).
-        return None;
-    }
-    let slot: Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>> =
-        Arc::new(std::sync::OnceLock::new());
-    let sink_slot = Arc::clone(&slot);
-    let sink = shadow_provider::DebugSink::new(move |report| {
-        if let Some(tx) = sink_slot.get() {
-            tx.send(report.category, report.message);
-        }
-    });
-    Some((slot, sink))
-}
-
-/// Fills the `--debug` slot with the loop's live-only forwarding handle.
-/// The single fill site shared by the three session modes.
-pub fn fill_debug_slot(
-    slot: &Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>>,
-    tx: shadow_core::agent::DebugTraceTx,
-) {
-    let _unused = slot.set(tx);
 }
 
 /// The global switch flags, grouped (contract 192): ONE struct rides the
@@ -866,22 +839,24 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             config_cmd(init)
         }
-        Some(Command::Doctor { action }) => {
+        Some(Command::Doctor { dir, action }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "doctor", NO_FLAGS) {
                 return code;
             }
             match action {
-                None => doctor_cmd(),
-                Some(DoctorCommand::Symbols { bundle, binary }) => {
-                    diag::symbols_cmd(bundle.as_deref(), binary.as_deref())
-                }
+                None => doctor_cmd(dir.as_deref()),
+                Some(DoctorCommand::Symbols {
+                    bundle,
+                    binary,
+                    dir,
+                }) => diag::symbols_cmd(bundle.as_deref(), binary.as_deref(), dir.as_deref()),
             }
         }
-        Some(Command::Stats { last, session }) => {
+        Some(Command::Stats { last, session, dir }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "stats", NO_FLAGS) {
                 return code;
             }
-            diag::stats_cmd(last, session.as_deref())
+            diag::stats_cmd(last, session.as_deref(), dir.as_deref())
         }
         Some(Command::Gc { dry_run }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "gc", NO_FLAGS) {
@@ -1283,6 +1258,7 @@ pub fn project_trusted_from_env(env: &dyn shadow_config::EnvSource) -> bool {
 pub(crate) async fn sandbox_gate(
     config: Option<&shadow_config::Config>,
     additional_dirs: shadow_core::toolkit::AdditionalDirsSlot,
+    debug_sink: shadow_debug::SinkHandle,
 ) -> Result<Option<std::sync::Arc<dyn shadow_core::toolkit::SandboxGate>>, String> {
     let Some(config) = config else {
         return Ok(None);
@@ -1315,9 +1291,12 @@ pub(crate) async fn sandbox_gate(
             .collect(),
         image: config.get_str("sandbox.image").map(str::to_owned),
     };
+    // REQ-SHADOW-DEBUG: the sandbox reports one row per run (mode + wall
+    // time); it takes the session sink at construction (channel B).
     let sandbox = shadow_sandbox::Sandbox::init(sandbox_config)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_debug_sink(debug_sink);
     // The gate holds the SAME additional-dirs slot the session context
     // will hold (2026-10-03 review F-8: one source — a slot join is the
     // boundary extension, no paired second write). The slot is created by
@@ -1545,22 +1524,28 @@ default = "medium"
 # enabled = false                  # 用量遥测
 # crash_reports = false            # 崩溃报告
 
-# ---- 运行时诊断（REQ-SHADOW-047：采样/检测/incident，全部本地文件，零外发）----
-# 产物落在 ~/.shadow/diagnostics/{logs,metrics,incidents}；shadow stats 读 metrics，
-# SIGUSR2 手动抓 incident，panic 自动落 crash bundle。
-# [diagnostics]
-# enabled = true                 # 总开关
+# ---- 调试（REQ-SHADOW-DEBUG：发射 + 采样/检测/incident，全部本地文件，零外发）----
+# 一张表管全部调试面。产物落在项目下 .shadow/debug/（events.jsonl / metrics /
+# incidents / logs），项目目录不可写时不落盘、提示一次、进程照常运行。
+# 档位：off 全关；silent 机制装配但一行不发（默认）；trace 每个决策点一行；
+# verbose 再加物理载荷摘要。headless 的 `--debug` 只能把档位抬到 trace。
+# `shadow stats` 读 metrics，`shadow doctor` 看 incident，SIGUSR2 手动抓 incident，
+# panic 自动落 crash bundle。TUI 时间线不渲染任何调试行：用 /debug 面板。
+# [debug]
+# enabled = true                 # 采样/检测机制总开关
+# level = "silent"               # off / silent / trace / verbose
+# dir = ".shadow/debug"          # 产物根（相对项目根；绝对路径原样使用）
 # sample_interval_ms = 1000      # 采样间隔
-# log_level = "warn"             # 滚动文件日志级别：off/error/warn/info/debug/trace
-# log_to_stderr = false          # 开发面：同时写 stderr（interactive 永不占屏）
-# tui_footer = false             # TUI footer 显示 RSS/CPU（窄屏会多占一行，/status 随时可看）
 # stall_cpu_milli_pct = 50000    # 自旋判定：单核占用阈值（千分比，50000=半核）
 # stall_secs = 10                # 自旋判定：持续秒数
-# cpu_sustained_secs = 30        # 持续高 CPU 告警：平均窗口秒数（阈值同 stall_cpu_milli_pct，不要求事件停滞）
+# cpu_sustained_secs = 30        # 持续高 CPU 告警：平均窗口秒数（阈值同上，不要求事件停滞）
 # rss_growth_mb_per_min = 50     # 内存增长告警斜率
 # loop_lag_ms = 500              # 事件循环卡顿告警阈值
 # incidents_keep = 20            # incident 保留数
 # metrics_keep_days = 7          # metrics 文件保留天数
+# ring_samples = 1800            # 采样环容量（1s 节拍下 30 分钟）
+# ring_logs = 2048               # 日志环行数（incident bundle 携带）
+# capture_stacks = true          # 告警时抓热线程栈（未武装时捕获拒绝发送）
 
 # ---- 跨会话记忆（十三键默认全部生效，注释形态即默认值）----
 # 记忆是纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型 read 消费；
@@ -1937,7 +1922,7 @@ fn config_init_cmd() -> ExitCode {
 }
 
 /// Runs environment / configuration health checks.
-fn doctor_cmd() -> ExitCode {
+fn doctor_cmd(dir: Option<&std::path::Path>) -> ExitCode {
     let mut ok = true;
     match crate::run::load_config() {
         Ok(config) => {
@@ -1998,7 +1983,7 @@ fn doctor_cmd() -> ExitCode {
     }
     // REQ-SHADOW-047-CLI: the runtime diagnostics face — the incident
     // bundles left by detector fires / SIGUSR2 / panics, newest first.
-    for line in diag::doctor_diagnostics_lines() {
+    for line in diag::doctor_diagnostics_lines(dir) {
         out(line);
     }
     if ok {

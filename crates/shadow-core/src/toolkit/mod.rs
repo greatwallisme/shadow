@@ -965,7 +965,7 @@ pub struct Gates {
 /// (`file_history` checkpoints, the LSP sync face, the skill activation
 /// record, the Lua run report) or hand the tool a place to delegate
 /// (`subagent`). A tool that cannot reach one simply records nothing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Observers {
     /// The file-checkpoint engine (contract 193): present when the host
     /// assembled checkpointing (config enabled AND a home dir resolved).
@@ -1007,6 +1007,48 @@ pub struct Observers {
     /// contexts, which simply have no skills face.
     pub skill_activations:
         std::sync::OnceLock<crate::toolkit::skill_activation::SharedSkillActivations>,
+    /// The debug sink every tool-owning crate emits through
+    /// (REQ-SHADOW-DEBUG): the ONE handle the host installed. A tool crate
+    /// reaches it from the context it already holds, so instrumentation never
+    /// needs a change in `shadow-core`. The default is the inert sink, so an
+    /// unarmed session pays one virtual call per site.
+    pub debug: shadow_debug::SinkHandle,
+}
+
+impl Default for Observers {
+    /// Every port absent; only the debug sink has a meaningful default (the
+    /// inert one), which is what lets an emitting site skip the `Option`
+    /// branch it would otherwise need.
+    fn default() -> Self {
+        Self {
+            file_history: None,
+            lsp_edit: None,
+            lsp_diagnostics: None,
+            subagent: None,
+            lua_run_report: LuaRunReportSlot::default(),
+            skill_activations: std::sync::OnceLock::new(),
+            debug: std::sync::Arc::new(shadow_debug::NullSink),
+        }
+    }
+}
+
+/// The debug emission face tool crates use (REQ-SHADOW-DEBUG).
+///
+/// A tool crate already depends on this crate for [`ToolContext`], so it
+/// reaches the session's sink from the context it holds — instrumenting a tool
+/// never requires touching `shadow-core`'s internals or adding a new
+/// dependency edge.
+pub mod debug {
+    pub use shadow_debug::field::{FIELD_ATTEMPT, FIELD_BYTES, FIELD_DURATION_MS, FIELD_OK};
+    pub use shadow_debug::{DebugChannel, DebugEvent, DebugReport, SinkHandle, emit_if_armed};
+
+    use super::ToolContext;
+
+    /// Emits `build()`'s row when — and only when — the session's sink emits
+    /// traces. The closure is the point: a `silent` session never formats it.
+    pub fn emit(ctx: &ToolContext, build: impl FnOnce() -> DebugEvent) {
+        emit_if_armed(&**ctx.debug(), build);
+    }
 }
 
 /// Remote-execution configuration.
@@ -1340,6 +1382,26 @@ impl ToolContext {
     /// Re-points the Lua run-report slot (contract 227).
     pub fn set_lua_run_report(&mut self, slot: LuaRunReportSlot) {
         self.observers.lua_run_report = slot;
+    }
+
+    /// The debug sink (REQ-SHADOW-DEBUG): the ONE emission surface. A tool
+    /// crate emits with `shadow_debug::emit_if_armed(ctx.debug(), || report)`
+    /// — the builder runs only when the session emits traces.
+    #[must_use]
+    pub fn debug(&self) -> &shadow_debug::SinkHandle {
+        &self.observers.debug
+    }
+
+    /// Installs the session's debug sink (one call at assembly).
+    pub fn set_debug_sink(&mut self, sink: shadow_debug::SinkHandle) {
+        self.observers.debug = sink;
+    }
+
+    /// Builder form of [`Self::set_debug_sink`].
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_debug::SinkHandle) -> Self {
+        self.observers.debug = sink;
+        self
     }
 
     /// The skill activation record cell (contract 234); unset on hosts with
@@ -3262,7 +3324,7 @@ mod tests {
         for (name, expected) in [
             ("Workspace", 7usize),
             ("Gates", 4),
-            ("Observers", 6),
+            ("Observers", 7),
             ("Remote", 4),
             ("SessionFace", 8),
             ("CallMeta", 3),

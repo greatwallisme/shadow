@@ -325,8 +325,10 @@ fn test_run_debug_stderr_output_191() {
 
 #[test]
 fn test_run_debug_stderr_output() {
-    // Contract 191: `run --debug` prints each trace row on stderr (the
-    // `debug <category> ...` line family) while stdout stays data-only.
+    // REQ-SHADOW-DEBUG: `run --debug` prints ONE pointer line on stderr and
+    // writes the rows to `<project>/.shadow/debug/events.jsonl`. The old face
+    // dumped each row on stderr, which put an 80 KB request body in the
+    // operator channel; stdout stays data-only.
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);
     let output = Command::new(binary())
@@ -340,12 +342,24 @@ fn test_run_debug_stderr_output() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert!(
-        stderr.contains("debug provider_request"),
-        "the request trace lands on stderr: {stderr}"
+        stderr.contains("debug: level=trace"),
+        "the pointer line names the level: {stderr}"
     );
     assert!(
-        !stdout.contains("debug provider_request"),
+        !stderr.contains("request model="),
+        "the row bodies stay in the file: {stderr}"
+    );
+    assert!(
+        !stdout.contains("debug: level="),
         "stdout stays data-only: {stdout}"
+    );
+    let events = dir.join(".shadow").join("debug").join("events.jsonl");
+    assert!(events.is_file(), "the event log is written");
+    let body = std::fs::read_to_string(&events).expect("events reads");
+    assert!(
+        body.lines()
+            .any(|line| line.contains("\"channel\":\"provider\"")),
+        "the provider request row lands in the file: {body}"
     );
 }
 
@@ -2521,11 +2535,11 @@ fn test_vault_cli_noninteractive_passwd_rotation() {
     );
 }
 
-// --- REQ-SHADOW-047-CLI: runtime diagnostics faces ---
+// --- REQ-SHADOW-DEBUG: debug read faces ---
 
-/// The rolled log files under the sandboxed diagnostics home.
+/// The rolled log files under the sandboxed project's debug root.
 fn diag_log_text(dir: &Path) -> String {
-    let logs = dir.join(".shadow").join("diagnostics").join("logs");
+    let logs = dir.join(".shadow").join("debug").join("logs");
     let mut text = String::new();
     if let Ok(entries) = std::fs::read_dir(&logs) {
         for entry in entries.flatten() {
@@ -2536,26 +2550,24 @@ fn diag_log_text(dir: &Path) -> String {
 }
 
 #[test]
-fn test_log_file_created_with_shadow_log() {
-    // SHADOW_LOG=debug arms the subscriber: a rolled file appears under the
-    // diagnostics home carrying debug-level lines. The fixture run drives a
-    // real assembly, so the core/provider facades actually emit.
-    let (dir, _guard) = temp_root();
+fn test_log_file_created_with_trace_level() {
+    // `[debug] level = "trace"` raises the log face: a rolled file appears
+    // under the PROJECT's `.shadow/debug/logs`. The fixture run drives a real
+    // assembly, so the core/provider facades actually emit.
+    let (dir, _guard) = temp_root_with_config("[debug]\nlevel = \"trace\"\n");
     let fixture = write_fixture(&dir);
     let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
         .arg(&fixture)
-        .env("SHADOW_LOG", "debug")
         .output()
         .expect("shadow runs");
     assert!(output.status.success(), "run succeeds: {output:?}");
-    let logs = dir.join(".shadow").join("diagnostics").join("logs");
+    let logs = dir.join(".shadow").join("debug").join("logs");
     let files: Vec<_> = std::fs::read_dir(&logs)
         .expect("logs dir exists")
         .flatten()
         .collect();
     assert!(!files.is_empty(), "a rolled log file exists");
-    // stdout stays the JSON report only: SHADOW_LOG's stderr face never
-    // pollutes stdout.
+    // stdout stays the JSON report only: the pointer line rides stderr.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let report: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("stdout is exactly the json report");
@@ -2564,8 +2576,8 @@ fn test_log_file_created_with_shadow_log() {
 
 #[test]
 fn test_log_level_default_drops_debug_lines() {
-    // Without SHADOW_LOG the configured default (`warn`) governs the file
-    // sink: no DEBUG/INFO line may land.
+    // The default level (`silent`) keeps the log face at `warn`: no
+    // DEBUG/INFO line may land.
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);
     let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
@@ -2581,7 +2593,7 @@ fn test_log_level_default_drops_debug_lines() {
 #[test]
 fn test_stats_renders_summary() {
     let (dir, _guard) = temp_root();
-    let metrics = dir.join(".shadow").join("diagnostics").join("metrics");
+    let metrics = dir.join(".shadow").join("debug").join("metrics");
     std::fs::create_dir_all(&metrics).expect("metrics dir");
     let header = serde_json::json!({
         "format": "shadow-metrics-log", "version": 1, "session_id": "s-1",
@@ -2638,7 +2650,7 @@ fn test_stats_empty_state() {
 #[test]
 fn test_doctor_lists_incidents() {
     let (dir, _guard) = temp_root();
-    let incidents = dir.join(".shadow").join("diagnostics").join("incidents");
+    let incidents = dir.join(".shadow").join("debug").join("incidents");
     std::fs::create_dir_all(incidents.join("20261021T010203-spin_suspected-42"))
         .expect("bundle dir");
     let output = sandboxed_shadow(&dir, &["doctor"])
@@ -2655,14 +2667,14 @@ fn test_sigusr2_triggers_incident_unix() {
     // A live rpc process (idle on stdin) receives SIGUSR2 after its first
     // samples: a `manual` bundle must appear. The sample interval is pinned
     // low through config so the ring is populated within the test budget.
-    let (dir, _guard) = temp_root_with_config("[diagnostics]\nsample_interval_ms = 100\n");
+    let (dir, _guard) = temp_root_with_config("[debug]\nsample_interval_ms = 100\n");
     let mut child = sandboxed_shadow(&dir, &["rpc"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("rpc spawns");
-    let incidents = dir.join(".shadow").join("diagnostics").join("incidents");
+    let incidents = dir.join(".shadow").join("debug").join("incidents");
     let manual_bundle = || {
         std::fs::read_dir(&incidents).ok().and_then(|entries| {
             entries

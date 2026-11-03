@@ -129,14 +129,14 @@ impl Command {
 /// until it is handled, instead of a runtime "unhandled built-in" error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
-    /// `/status`: the cache-diagnostics panel (contract 190). Host-driven
-    /// like `/effort` — the interactive loop intercepts the line at
-    /// `route_submit` and renders core's `status_text` in a floating card
-    /// above the activity row (contract 010 card-zone rule); this arm is
-    /// the dispatcher's own fallback face — v1's only production consumer is
-    /// the interactive host routing, no non-interactive consumer exists
-    /// (commands CM-2), and unit tests pin the readiness summary shape.
-    Status,
+    /// `/debug` (absorbing `/status`, REQ-SHADOW-DEBUG): the diagnostics
+    /// panel. Host-driven like `/effort` — the interactive loop intercepts
+    /// the line at `route_submit` and renders core's `status_text` plus the
+    /// resource / skills / hooks sections and the event-log tail in a
+    /// floating card above the activity row (contract 010 card-zone rule);
+    /// this arm is the dispatcher's own fallback face — the interaction
+    /// happens in the host, and unit tests pin the readiness summary shape.
+    Debug,
     /// `/help`: list the registered command names.
     Help,
     /// `/compact`: run one explicit compaction round over the live session
@@ -220,7 +220,7 @@ impl Builtin {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            Self::Status => "Show cache hit-rate and break diagnostics",
+            Self::Debug => "Show cache, resource, skills, hooks and debug events",
             Self::Help => "List the registered commands",
             Self::Compact => "Fold the conversation into a summary",
             Self::Dream => "Run the memory consolidation pass",
@@ -269,7 +269,11 @@ impl CommandDispatcher {
     #[must_use]
     pub fn new() -> Self {
         let mut dispatcher = Self::default();
-        dispatcher.register("status", Command::Builtin(Builtin::Status));
+        dispatcher.register("debug", Command::Builtin(Builtin::Debug));
+        // `/status` is an alias of `/debug` (REQ-SHADOW-DEBUG): the panel
+        // absorbed the old cache-only face, and the old spelling keeps
+        // working so muscle memory and scripts do not break.
+        dispatcher.register("status", Command::Builtin(Builtin::Debug));
         dispatcher.register("help", Command::Builtin(Builtin::Help));
         dispatcher.register("compact", Command::Builtin(Builtin::Compact));
         dispatcher.register("dream", Command::Builtin(Builtin::Dream));
@@ -499,8 +503,8 @@ impl CommandDispatcher {
 
     fn run_builtin(&self, kind: Builtin, _args: &str) -> CommandResult {
         match kind {
-            Builtin::Status => CommandResult::Output(format!(
-                "shadow status: ready ({} command(s) available)",
+            Builtin::Debug => CommandResult::Output(format!(
+                "shadow debug: ready ({} command(s) available)",
                 self.commands.len()
             )),
             Builtin::Help => {

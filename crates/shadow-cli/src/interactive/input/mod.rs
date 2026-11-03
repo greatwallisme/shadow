@@ -191,7 +191,6 @@ pub(super) struct KeyCtx<'a> {
     /// The memory arms' live face and the `--debug` trace drain (both wake
     /// the idle select; `None` retires their arms).
     pub(super) memory_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
-    pub(super) debug_rx: &'a mut Option<tokio::sync::broadcast::Receiver<shadow_protocol::Event>>,
     /// The diagnostics alert arm's open gate (a closed channel would spin the
     /// select hot — the 97afaf5 F2 lesson).
     pub(super) diag_alerts_open: &'a mut bool,
@@ -242,12 +241,14 @@ pub(super) struct KeyCtx<'a> {
     pub(super) notify_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     pub(super) question_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     pub(super) cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(super) debug_tx: &'a Option<shadow_core::agent::DebugTraceTx>,
+    /// The loop's debug emitter (REQ-SHADOW-DEBUG): rows land on the session
+    /// sink, never on the timeline.
+    pub(super) debug: &'a shadow_core::agent::DebugEmitter,
     pub(super) title_pending: &'a mut bool,
     pub(super) rewake_chain: &'a std::sync::Arc<std::sync::atomic::AtomicU32>,
-    pub(super) diag: &'a Option<shadow_diag::DiagShare>,
+    pub(super) diag: &'a Option<shadow_debug::DiagShare>,
     pub(super) diag_alert_rx:
-        &'a mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+        &'a mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
     pub(super) reload_signal_rx: &'a mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     pub(super) reload_watcher_stop: &'a mut Option<crate::reload::WatcherStop>,
     /// A per-event clone (the submit face takes it by value).

@@ -20,9 +20,9 @@ use shadow_tui::render::{Activity, Model, Renderer};
 
 use super::{
     ApprovalKey, DRAIN_BOUND, SubmitRoute, apply_approval_key, approval_confirmed, approval_step,
-    approval_view_key, bridge_cache_usage, busy_refusal_for, dispatch_subagent_view_key_with,
-    dispatch_task_panel_key, hydrate_subagent_view_logs, hydrate_task_card_streams, is_live_only,
-    key_router, persist_user_prompt, route_question_key, route_submit, surface_diag_alert,
+    approval_view_key, busy_refusal_for, dispatch_subagent_view_key_with, dispatch_task_panel_key,
+    hydrate_subagent_view_logs, hydrate_task_card_streams, is_live_only, key_router,
+    persist_user_prompt, route_question_key, route_submit, surface_diag_alert,
 };
 use super::{
     ApprovalSignal, DialogApprovalGate, DrawDecision, FlushLane, LiveTurnFlusher, MemoryArms,
@@ -381,7 +381,7 @@ pub(super) struct SettleCtx<'a> {
     rewake_bodies: &'a std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     prompt: &'a mut crate::editing::LineEdit,
     title_pending: &'a mut bool,
-    diag: Option<&'a shadow_diag::DiagShare>,
+    diag: Option<&'a shadow_debug::DiagShare>,
 }
 
 #[allow(
@@ -1012,13 +1012,13 @@ pub(crate) async fn drive_turn(
     router: &mut RouterState,
     prompt: &mut crate::editing::LineEdit,
     history_nav: &mut crate::history::HistoryNav,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    debug: &shadow_core::agent::DebugEmitter,
     title_pending: &mut bool,
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
     // REQ-SHADOW-047: the diagnostics face — the ticker's resource readout
     // source and the mid-turn alert drain channel.
-    diag: Option<&shadow_diag::DiagShare>,
-    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+    diag: Option<&shadow_debug::DiagShare>,
+    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
 ) -> TurnDrive {
     match snapshot_turn(
         line,
@@ -1062,7 +1062,7 @@ pub(crate) async fn drive_turn(
                 router,
                 prompt,
                 history_nav,
-                debug_tx,
+                debug,
                 title_pending,
                 rewake_chain,
                 diag,
@@ -1103,11 +1103,11 @@ pub(crate) async fn drive_loop(
     router: &mut RouterState,
     prompt: &mut crate::editing::LineEdit,
     history_nav: &mut crate::history::HistoryNav,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    debug: &shadow_core::agent::DebugEmitter,
     title_pending: &mut bool,
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
-    diag: Option<&shadow_diag::DiagShare>,
-    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+    diag: Option<&shadow_debug::DiagShare>,
+    diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
 ) -> TurnDrive {
     let TurnLive {
         rewake_notify,
@@ -1519,7 +1519,7 @@ pub(crate) async fn drive_loop(
             alert = diag_alert_rx.recv(), if diag_alerts_open => {
                 match alert {
                     Some(alert) => {
-                        surface_diag_alert(model, debug_tx, &alert);
+                        surface_diag_alert(model, &alert);
                         frame_dirty = true;
                     }
                     None => diag_alerts_open = false,
@@ -1556,7 +1556,7 @@ pub(crate) async fn drive_loop(
                                 model.activity.streaming = streaming;
                             }
                         }
-                        bridge_cache_usage(debug_tx, &first.kind);
+                        crate::interactive::bridge_cache_usage(debug, &first.kind);
                         model.apply(first);
                         drained += 1;
                         loop {
@@ -1577,7 +1577,7 @@ pub(crate) async fn drive_loop(
                                             model.activity.streaming = streaming;
                                         }
                                     }
-                                    bridge_cache_usage(debug_tx, &event.kind);
+                                    crate::interactive::bridge_cache_usage(debug, &event.kind);
                                     model.apply(event);
                                     drained += 1;
                                 }

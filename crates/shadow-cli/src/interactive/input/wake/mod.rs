@@ -54,9 +54,7 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     let completion_dirty = &mut *ctx.completion_dirty;
     let last_key_at = &mut *ctx.last_key_at;
     let memory_rx = &mut *ctx.memory_rx;
-    let debug_rx = &mut *ctx.debug_rx;
     let diag_alerts_open = &mut *ctx.diag_alerts_open;
-    let debug_tx = &ctx.debug_tx;
     let diag_alert_rx = &mut *ctx.diag_alert_rx;
     let notify_rx = &mut *ctx.notify_rx;
     let question_rx = &mut *ctx.question_rx;
@@ -145,7 +143,7 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // would spin the idle loop hot (the 97afaf5 F2 lesson).
     alert = diag_alert_rx.recv(), if *diag_alerts_open => {
         match alert {
-            Some(alert) => surface_diag_alert(model, debug_tx.as_ref(), &alert),
+            Some(alert) => surface_diag_alert(model, &alert),
             None => *diag_alerts_open = false,
         }
         IdleWake::DiagAlert
@@ -235,36 +233,6 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
             model.error_notice(format!("Error persisting dream events: {error}"));
         }
         IdleWake::Memory
-    }
-    // The 191 stderr drain arm (2026-09-23 face): forward every
-    // retained live-only trace row to stderr — the memory arms' gate
-    // decisions reach the redirected --debug log even while idle.
-    // The `if` precondition is load-bearing (the same shape as the
-    // mcp arm below): without `--debug` the receiver is None and an
-    // ungated arm future would resolve instantly, winning every
-    // select and spinning the idle loop hot (97afaf5 review F2).
-    debug_row = async {
-        match debug_rx.as_mut() {
-            Some(rx) => Some(rx.recv().await),
-            None => None,
-        }
-    }, if debug_rx.is_some() => {
-        // Forward the row that woke the arm through the one line
-        // shape, then drain everything still retained through the
-        // run side's shared helper — its loop is Lagged-tolerant
-        // (the review fix its doc pins), which this arm's old
-        // single-recv inline shape silently wasn't (97afaf5
-        // review F8).
-        if let Some(Ok(event)) = debug_row
-            && let shadow_protocol::EventKind::DebugTrace { category, message } =
-                event.kind
-        {
-            crate::err_out(crate::run::debug_trace_line(&category, &message));
-        }
-        if let Some(rx) = debug_rx.as_mut() {
-            crate::run::drain_debug_traces_to_stderr(rx);
-        }
-        IdleWake::Debounce
     }
     // The arm future must CONSTRUCT safely even after the task was
     // consumed (tokio::select! builds every arm expression before

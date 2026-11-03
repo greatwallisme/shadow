@@ -127,6 +127,10 @@ pub struct ServeState {
     /// diagnostics are disabled — the endpoint then answers
     /// `{"enabled": false}`.
     pub metrics: Option<MetricsSource>,
+    /// The debug fan-out (REQ-SHADOW-DEBUG) the `/ws/debug` channel
+    /// subscribes to; `None` when the session emits no trace rows, and the
+    /// channel then closes immediately with an explanatory frame.
+    pub debug: Option<std::sync::Arc<shadow_debug::BroadcastSink>>,
 }
 
 impl Clone for ServeState {
@@ -147,6 +151,7 @@ impl Clone for ServeState {
             current_submitter: Arc::clone(&self.current_submitter),
             next_connection: Arc::clone(&self.next_connection),
             metrics: self.metrics.clone(),
+            debug: self.debug.clone(),
         }
     }
 }
@@ -195,6 +200,15 @@ pub fn router(state: ServeState) -> Router {
         .route(
             "/metrics",
             get(metrics_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
+        // REQ-SHADOW-DEBUG: the debug rows, on their own channel. Same token
+        // gate as `/ws`: a debug row can name a model, a tool and a path.
+        .route(
+            "/ws/debug",
+            get(ws_debug_handler).layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 token_auth_middleware,
             )),
@@ -331,6 +345,84 @@ async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> im
     ws.max_frame_size(ws_max_message_bytes())
         .max_message_size(ws_max_message_bytes())
         .on_upgrade(move |socket| ws_session(socket, state))
+}
+
+/// The `/ws/debug` socket: one subscribe, one bounded forward loop.
+///
+/// The channel carries debug rows only — not the conversation stream — so a
+/// debug client can never render a turn or answer a gate. A lagged subscriber
+/// receives ONE `gap` frame naming the drop count and keeps going: the rows
+/// still retained stay receivable, which is the property the file sink's
+/// durable copy is for.
+async fn ws_debug_handler(
+    State(state): State<ServeState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.max_frame_size(ws_max_message_bytes())
+        .max_message_size(ws_max_message_bytes())
+        .on_upgrade(move |socket| ws_debug_session(socket, state))
+}
+
+async fn ws_debug_session(socket: WebSocket, state: ServeState) {
+    use futures::SinkExt as _;
+    use futures::StreamExt as _;
+    let (mut sink, mut stream) = socket.split();
+    let Some(bus) = state.debug.clone() else {
+        // Nothing to stream (`silent`/`off`): say so once instead of
+        // holding an idle socket a client would read as "no events yet".
+        let _ = sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "debug_unavailable",
+                    "reason": "this session emits no debug rows (level silent/off)",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = sink.close().await;
+        return;
+    };
+    let mut rows = bus.subscribe();
+    let mut closed = false;
+    while !closed {
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    // A debug socket is one-way; the client's ping/pong still
+                    // flows, and any text frame is simply ignored.
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => closed = true,
+                    Some(Ok(_)) => {}
+                }
+            }
+            row = rows.recv() => {
+                let text = match row {
+                    Ok(event) => {
+                        let level = shadow_debug::DebugSink::level(&*bus);
+                        Some(shadow_debug::frame_json(&event, level))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => Some(
+                        serde_json::json!({
+                            "type": "debug_gap",
+                            "dropped": dropped,
+                        })
+                        .to_string(),
+                    ),
+                    // The sink was dropped: no more rows can arrive.
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                };
+                match text {
+                    Some(text) => {
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            closed = true;
+                        }
+                    }
+                    None => closed = true,
+                }
+            }
+        }
+    }
+    let _ = sink.close().await;
 }
 
 /// The WS transport limit in bytes, DERIVED from the upload-validation caps

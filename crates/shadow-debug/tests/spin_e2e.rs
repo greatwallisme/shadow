@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use shadow_diag::{AlertRecord, DiagConfig};
+use shadow_debug::{AlertRecord, DiagConfig};
 use shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED;
 
 /// The burner publishes its own kernel tid here (a process-wide atomic, not a
@@ -19,13 +19,13 @@ static BURNER_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_live_spin_detected_and_attributed() {
-    let home = std::env::temp_dir().join(format!("shadow-diag-e2e-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("shadow-debug-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     // 100ms cadence, 1s stall window, threshold half a core: the burner
     // pins ~one full core, far above it.
     let config = DiagConfig::new(true, 100, 50_000, 1, 10_000, 60_000, 5, 1, home.clone());
     let (tx, rx) = std::sync::mpsc::channel::<AlertRecord>();
-    let handle = shadow_diag::spawn(
+    let handle = shadow_debug::spawn(
         config,
         std::sync::Arc::new(std::sync::RwLock::new(Some("e2e".to_owned()))),
         None,
@@ -127,7 +127,7 @@ async fn test_live_spin_detected_and_attributed() {
         "every frame is a module-relative coordinate, not a bare runtime address: {crash}"
     );
     // And the offline symbolizer must be able to read that block back.
-    let coordinates = shadow_diag::symbolize::parse_coordinates(&crash);
+    let coordinates = shadow_debug::symbolize::parse_coordinates(&crash);
     assert_eq!(
         coordinates.len(),
         stack.frames.len(),

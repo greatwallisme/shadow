@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-rollout"
 tags: [capability]
-satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
+satisfies: [REQ-SHADOW-011, REQ-SHADOW-031, REQ-SHADOW-DEBUG]
 ---
 
 ## 意图
@@ -60,6 +60,19 @@ fork / 检查点 / 提交历史：fork 在零点即空前缀、seq 从 1 起、�
 - 禁让事实回写的戳描述「扫描后的文件」（必须描述扫描**读到**的内容）
 
 ## 完成条件
+
+### Rule: rollout-debug-row — 落盘批次的调试行
+
+持久化是「回合结束时到底慢在哪」的第一个嫌疑面。
+
+场景: 每批一行、空批零行 等 1 项见证
+  标签: critical
+  测试:
+    过滤: test_append_batch_reports_one_store_row
+    层级: 单元
+  假设 一个装了 `CollectingSink` 的 store
+  当 依次追加空批与非空批
+  那么 空批零行；非空批恰好一行、通道为 `store`，message 含行数与 `ok` 字段
 
 ### Rule: session-write — 写入与恢复
 

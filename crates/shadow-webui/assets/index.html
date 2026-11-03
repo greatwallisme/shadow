@@ -11,7 +11,15 @@
     <h1>shadow</h1>
     <span id="profile-marker" class="profile minimal" hidden>minimal</span>
     <span id="conn-state" class="state disconnected" role="status">disconnected</span>
+    <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel">Debug</button>
   </header>
+  <aside id="debug-panel" hidden aria-label="debug events">
+    <div id="debug-head">
+      <strong>debug</strong>
+      <span id="debug-state" class="state disconnected" role="status">closed</span>
+    </div>
+    <ul id="debug-rows" aria-live="polite"></ul>
+  </aside>
   <main>
     <section id="transcript" aria-live="polite"></section>
     <form id="composer">

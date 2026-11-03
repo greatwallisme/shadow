@@ -409,6 +409,15 @@ pub(crate) fn session_store() -> shadow_rollout::SessionStore {
     shadow_rollout::SessionStore::new(root)
 }
 
+/// The store with the session's debug sink installed (REQ-SHADOW-DEBUG):
+/// persistence reports one row per append batch through the SAME sink every
+/// other channel uses.
+pub(crate) fn session_store_with_debug(
+    sink: shadow_debug::SinkHandle,
+) -> shadow_rollout::SessionStore {
+    session_store().with_debug_sink(sink)
+}
+
 /// Resolves the serve audit switch in ONE pass (contract 165): the
 /// `[serve] audit_enabled` switch (default on — remote access is the
 /// audit-compliance scenario). The trail itself lives INSIDE the audited
@@ -2932,7 +2941,10 @@ pub(crate) fn build_hook_runner(
     if startup_profile.is_minimal() {
         registry.disable_all(true);
     }
-    let mut runner = shadow_hooks::HookRunner::new(Arc::new(registry));
+    // REQ-SHADOW-DEBUG: the runner shares the session sink the tool context
+    // already holds, so hook duration/decision rows land in the same log.
+    let mut runner = shadow_hooks::HookRunner::new(Arc::new(registry))
+        .with_debug_sink(std::sync::Arc::clone(wired_context.debug()));
     if let Some(subagent) = wired_context.subagent().cloned() {
         runner = runner.with_agent_runner(Arc::new(HookSubagentBridge { subagent }));
     }
@@ -3534,8 +3546,9 @@ async fn sandbox_or_exit(
     config: Option<&shadow_config::Config>,
     additional_dirs: shadow_core::toolkit::AdditionalDirsSlot,
     json: bool,
+    debug_sink: shadow_debug::SinkHandle,
 ) -> Result<Option<Arc<dyn shadow_core::toolkit::SandboxGate>>, ExitCode> {
-    match crate::sandbox_gate(config, additional_dirs).await {
+    match crate::sandbox_gate(config, additional_dirs, debug_sink).await {
         Ok(sandbox) => Ok(sandbox),
         Err(e) => Err(fail(json, &e, 2)),
     }
@@ -4451,57 +4464,28 @@ async fn fail_turn(
     ExitCode::from(1)
 }
 
-/// The one `debug <category> <message>` stderr line shape — single source
-/// for the turn drain and the interactive idle drain (97afaf5 review F8:
-/// the idle arm kept a second copy of the format string).
-pub(crate) fn debug_trace_line(category: &str, message: &str) -> String {
-    format!("debug {category} {message}")
-}
-
-/// Drains the live debug rows a turn produced onto stderr (contract 191):
-/// one `debug <category> <message>` line per row, stdout untouched.
-/// Returns the rows forwarded. A lagged receiver keeps draining (review
-/// fix): `Lagged` reports the overflow once, but every row still retained
-/// in the ring stays receivable — breaking on it (the `while let Ok`
-/// shape) abandoned the retained tail exactly in the high-volume turns
-/// the debug face exists for.
-pub(crate) fn drain_debug_traces_to_stderr(
-    rx: &mut tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
-) -> usize {
-    let mut forwarded = 0usize;
-    loop {
-        match rx.try_recv() {
-            Ok(event) => {
-                if let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind {
-                    err_out(debug_trace_line(&category, &message));
-                    forwarded += 1;
-                }
-            }
-            Err(
-                tokio::sync::broadcast::error::TryRecvError::Empty
-                | tokio::sync::broadcast::error::TryRecvError::Closed,
-            ) => break,
-            // The Lagged signal carries no row of its own: falling through
-            // re-enters the drain for everything still retained.
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-        }
-    }
-    forwarded
-}
-
 /// The per-change step of the config watcher (contract 191): diffs the
 /// reloaded document against the last read and forwards the redacted
 /// summary as a `config_reload` trace. Factored out of the thread body so
 /// the diff→DebugTrace chain is testable without filesystem timing.
 pub(crate) fn forward_config_reload_trace(
-    tx: &shadow_core::agent::DebugTraceTx,
+    sink: &shadow_debug::SinkHandle,
     last: Option<&str>,
     current: &str,
 ) {
-    if let Some(summary) = shadow_config::reload::settings_diff_summary(last.unwrap_or(""), current)
-    {
-        tx.send(shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD, summary);
+    // The diff is the expensive half (a full document parse), so it runs only
+    // on an armed sink AND only when the change actually altered a key.
+    if !sink.is_armed() {
+        return;
     }
+    let Some(summary) = shadow_config::reload::settings_diff_summary(last.unwrap_or(""), current)
+    else {
+        return;
+    };
+    sink.emit(shadow_debug::DebugEvent::new(
+        shadow_debug::DebugChannel::Loop,
+        summary,
+    ));
 }
 
 /// The config watcher's re-arm cadence (contract 191 review fix): a plain
@@ -4517,9 +4501,9 @@ const CONFIG_WATCH_WAIT_STEP: std::time::Duration = std::time::Duration::from_se
 /// trace. Fire-and-forget: the thread dies with the process.
 pub(crate) fn spawn_config_reload_debug_watcher(
     cwd: std::path::PathBuf,
-    tx: shadow_core::agent::DebugTraceTx,
+    sink: shadow_debug::SinkHandle,
 ) {
-    spawn_config_reload_debug_watcher_for_profile(cwd, tx, shadow_protocol::StartupProfile::Full);
+    spawn_config_reload_debug_watcher_for_profile(cwd, sink, shadow_protocol::StartupProfile::Full);
 }
 
 /// [`spawn_config_reload_debug_watcher`] under an explicit startup profile
@@ -4529,7 +4513,7 @@ pub(crate) fn spawn_config_reload_debug_watcher(
 /// a profile face (rpc) keeps the Full-delegating wrapper unchanged.
 pub(crate) fn spawn_config_reload_debug_watcher_for_profile(
     cwd: std::path::PathBuf,
-    tx: shadow_core::agent::DebugTraceTx,
+    sink: shadow_debug::SinkHandle,
     startup_profile: shadow_protocol::StartupProfile,
 ) {
     if startup_profile.is_minimal() {
@@ -4571,7 +4555,7 @@ pub(crate) fn spawn_config_reload_debug_watcher_for_profile(
                     continue;
                 }
                 let current = std::fs::read_to_string(&config_path).unwrap_or_default();
-                forward_config_reload_trace(&tx, last.as_deref(), &current);
+                forward_config_reload_trace(&sink, last.as_deref(), &current);
                 last = Some(current);
             }
         })
@@ -4617,7 +4601,9 @@ pub async fn run(
     // provider or assembly work, with the same message and exit code the
     // post-assembly block used to surface. Resolution must precede the
     // assembly faces — the profile fold below feeds contract 206's gates.
-    let store = session_store();
+    // REQ-SHADOW-DEBUG: the store takes the session's sink (one store row per
+    // append batch).
+    let store = session_store_with_debug(diag_inputs.sink(debug));
     let resume = match &selection {
         crate::ResumeSelection::Continue => {
             // The degraded-row skip rides the SAME single-source face the
@@ -4677,13 +4663,17 @@ pub async fn run(
     // classified startup failure leaves no session file behind (205
     // review F3's ordering is untouched).
     let effective_profile = effective_startup_profile(&store, resume.as_deref(), startup_profile);
-    // The --debug pair (contract 191): the sink rides the provider; the
-    // slot fills right after the loop exists.
-    let debug_pair = crate::debug_assembly_pair(debug);
+    // The one sink this session emits through (REQ-SHADOW-DEBUG): the
+    // provider gets it at construction, the loop receives it right after
+    // construction, and the config watcher shares it. `silent`/`off` and an
+    // unwritable root both yield the inert sink, so nothing downstream grows
+    // an `Option` branch.
+    let debug_sink = diag_inputs.sink(debug);
     let provider = match build_provider_for_profile(
         fixture.as_deref(),
         config.as_ref(),
-        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+        (debug || diag_inputs.settings.level.emits_traces())
+            .then(|| std::sync::Arc::clone(&debug_sink)),
         effective_profile,
     ) {
         Ok(provider) => provider,
@@ -4734,7 +4724,14 @@ pub async fn run(
     // gate AND the tool context (2026-10-03 review F-8 — the compiler
     // forces the sharing at every assembly).
     let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
-    let sandbox = match sandbox_or_exit(config.as_ref(), additional_dirs.clone(), json).await {
+    let sandbox = match sandbox_or_exit(
+        config.as_ref(),
+        additional_dirs.clone(),
+        json,
+        diag_inputs.sink(debug),
+    )
+    .await
+    {
         Ok(sandbox) => sandbox,
         Err(code) => return code,
     };
@@ -4773,7 +4770,10 @@ pub async fn run(
         config.as_ref(),
         web_search,
         accepts_images,
-    );
+    )
+    // REQ-SHADOW-DEBUG: the tool layer shares the session's sink, so
+    // lua / lsp / mcp / sandbox emit without touching this assembly.
+    .with_debug_sink(std::sync::Arc::clone(&debug_sink));
     // Contract 156/161/203/204/207 and contract 164: the extension stage
     // (web tools → awaited MCP aggregate → LSP → Lua) lives in ONE shared home
     // now. This face awaits MCP before LSP — its own wire order, kept explicit
@@ -4842,9 +4842,7 @@ pub async fn run(
             collapse,
         },
     );
-    if let Some((slot, _)) = &debug_pair {
-        crate::fill_debug_slot(slot, agent.debug_trace_tx());
-    }
+    agent = agent.with_debug_sink(std::sync::Arc::clone(&debug_sink));
     agent = match apply_session_limits(agent, &limits) {
         Ok(agent) => agent,
         Err(e) => return fail(json, &e.to_string(), 2),
@@ -4980,7 +4978,7 @@ pub async fn run(
     // session (the metrics file and incident bundles name it; alerts go to
     // the diagnostics log and stderr, never the session JSONL); the guard
     // lives to the end of `run` — its Drop stops the sampler task.
-    let _diag = crate::diag::assemble_headless(&diag_inputs, session_id.clone(), true);
+    let _diag = crate::diag::assemble_headless(&diag_inputs, session_id.clone(), true, debug);
     // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
     // and lifecycle sink ride the session identity resolved above (the
     // non-interactive gate keeps both arms off unless
@@ -5030,9 +5028,6 @@ pub async fn run(
             err_out(format!("shadow: warning: failed to persist prompt: {e}"));
         }
     }
-    // The --debug drain face (contract 191): subscribe BEFORE the turn so
-    // the live rows stream to stderr as they fire; stdout stays data-only.
-    let debug_rx = debug_pair.is_some().then(|| agent.subscribe());
     let mut events = match agent.run_turn().await {
         Ok(events) => events,
         Err(e) => {
@@ -5059,9 +5054,6 @@ pub async fn run(
             .await;
         }
     };
-    if let Some(mut rx) = debug_rx {
-        drain_debug_traces_to_stderr(&mut rx);
-    }
     // Detached delegations (2026-10-19): `run` is turn-driven, so it delivers
     // completions at its own turn boundary and drives follow-up turns while
     // children are still running. Without this a `task background` here would
@@ -5644,19 +5636,19 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let agent = AgentLoop::new(provider, registry, context);
-        let mut rx = agent.subscribe();
-        let tx = agent.debug_trace_tx();
+        let _agent = AgentLoop::new(provider, registry, context);
+        let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
         super::forward_config_reload_trace(
-            &tx,
+            &(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle),
             Some("model = \"gpt-5\"\napi_key = \"sk-old\"\n"),
             "model = \"gpt-6\"\napi_key = \"sk-new\"\n",
         );
-        let event = rx.try_recv().expect("trace arrives");
-        let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind else {
-            panic!("a debug trace arrives, got {:?}", event.kind);
-        };
-        assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
+        let rows = sink.rows();
+        let row = rows.first().expect("the reload row reaches the sink");
+        assert_eq!(row.channel(), shadow_debug::DebugChannel::Loop);
+        let message = row.message();
         assert!(message.contains("model=\"gpt-6\""), "{message}");
         assert!(
             message.contains("api_key=\"<redacted>\""),
@@ -5705,35 +5697,6 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_drain_survives_lag() {
-        // Contract 191 review fix: a lagged broadcast receiver still holds
-        // every retained row behind the one-shot `Lagged` error — the drain
-        // must keep going, not abandon them (the `while let Ok` shape
-        // forwarded 0 rows here, killing the debug face exactly in the
-        // busy turns it exists for).
-        let (tx, mut rx) = tokio::sync::broadcast::channel::<shadow_protocol::Event>(2);
-        for i in 0..6u64 {
-            let event = shadow_protocol::Event {
-                seq: i,
-                ts: shadow_core::agent::session_clock().now(),
-                turn_id: "debug".to_owned(),
-                kind: shadow_protocol::EventKind::DebugTrace {
-                    category: shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE.to_owned(),
-                    message: format!("m{i}"),
-                },
-                origin: None,
-            };
-            let _unused = tx.send(event);
-        }
-        drop(tx);
-        let forwarded = super::drain_debug_traces_to_stderr(&mut rx);
-        assert_eq!(
-            forwarded, 2,
-            "the two retained rows drain past the Lagged signal"
-        );
-    }
-
-    #[test]
     fn test_config_reload_watcher_survives_quiet_period() {
         // Contract 191 review fix: the watcher thread must survive a quiet
         // period — the first cut read `next_change(..).is_some()`, which
@@ -5758,12 +5721,13 @@ mod tests {
         let config_path = cwd.join("shadow.toml");
         std::fs::write(&config_path, "model = \"gpt-5\"\n").expect("baseline writes");
 
-        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let agent = AgentLoop::new(provider, registry, context);
-        let mut rx = agent.subscribe();
-        super::spawn_config_reload_debug_watcher(cwd.clone(), agent.debug_trace_tx());
+        let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
+        super::spawn_config_reload_debug_watcher(
+            cwd.clone(),
+            std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle,
+        );
 
         // The old-bug death window: one silent second.
         std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -5772,11 +5736,11 @@ mod tests {
         let mut saw_reload = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if let Ok(event) = rx.try_recv()
-                && let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind
+            if sink
+                .rows()
+                .iter()
+                .any(|row| row.message().contains("model=\"gpt-6\""))
             {
-                assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
-                assert!(message.contains("model=\"gpt-6\""), "{message}");
                 saw_reload = true;
                 break;
             }
@@ -5787,15 +5751,12 @@ mod tests {
         // Path filter: a sibling file under the same watch root re-reads
         // nothing — no trace fires.
         std::fs::write(cwd.join("notes.md"), "not config\n").expect("sibling writes");
-        let mut stray = 0usize;
+        let before = sink.len();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
         while std::time::Instant::now() < deadline {
-            if rx.try_recv().is_ok() {
-                stray += 1;
-            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert_eq!(stray, 0, "sibling-file churn forwards no trace");
+        assert_eq!(sink.len(), before, "sibling-file churn forwards no trace");
     }
     /// The hermetic two-arg assembly the 158/159 test families drive: no
     /// store resolution, empty memory layer (fixtures must never touch the
@@ -15165,16 +15126,13 @@ shadow.register_tool(
         async fn two_turn_bodies(
             flip: Option<&shadow_flags::FlagState>,
         ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+            let rows = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+                shadow_debug::DebugLevel::Trace,
+            ));
+            let sink: shadow_provider::DebugSink =
+                std::sync::Arc::clone(&rows) as shadow_provider::DebugSink;
             let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let sink_bodies = std::sync::Arc::clone(&bodies);
-            let sink = shadow_provider::DebugSink::new(move |report| {
-                if report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST {
-                    sink_bodies
-                        .lock()
-                        .expect("bodies lock")
-                        .push(report.message);
-                }
-            });
+            let snapshot = std::sync::Arc::clone(&rows);
             let provider = Arc::new(
                 ScriptedProvider::new(
                     "deepseek-v4-flash",
@@ -15208,6 +15166,13 @@ shadow.register_tool(
             }
             agent.inject("two").expect("injects");
             agent.run_turn().await.expect("second turn");
+            let collected: Vec<String> = snapshot
+                .rows()
+                .into_iter()
+                .filter(|row| row.message().starts_with("request "))
+                .map(|row| row.message().to_owned())
+                .collect();
+            *bodies.lock().expect("bodies lock") = collected;
             bodies
         }
         let flags = shadow_flags::FlagState::from_overrides(Vec::<(String, bool)>::new());
@@ -15307,16 +15272,13 @@ shadow.register_tool(
         // the flip and control runs. This kills the old test's tautology:
         // the comparison mechanism is proven sensitive end to end.
         async fn two_turn_bodies_with_flags(flip: bool) -> Vec<String> {
+            let rows = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+                shadow_debug::DebugLevel::Trace,
+            ));
+            let sink: shadow_provider::DebugSink =
+                std::sync::Arc::clone(&rows) as shadow_provider::DebugSink;
             let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let sink_bodies = std::sync::Arc::clone(&bodies);
-            let sink = shadow_provider::DebugSink::new(move |report| {
-                if report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST {
-                    sink_bodies
-                        .lock()
-                        .expect("bodies lock")
-                        .push(report.message);
-                }
-            });
+            let snapshot = std::sync::Arc::clone(&rows);
             let provider = Arc::new(
                 ScriptedProvider::new(
                     "deepseek-v4-flash",
@@ -15390,6 +15352,13 @@ shadow.register_tool(
             agent.run_turn().await.expect("first turn");
             agent.inject("two").expect("injects");
             agent.run_turn().await.expect("second turn");
+            let collected: Vec<String> = snapshot
+                .rows()
+                .into_iter()
+                .filter(|row| row.message().starts_with("request "))
+                .map(|row| row.message().to_owned())
+                .collect();
+            *bodies.lock().expect("bodies lock") = collected;
             bodies.lock().expect("bodies lock").clone()
         }
         let leaky = two_turn_bodies_with_flags(true).await;
@@ -15588,35 +15557,26 @@ shadow.register_tool(
         let _ = &guard;
         let config_path = dir.join("shadow.toml");
         std::fs::write(&config_path, "model = \"gpt-5\"\n").expect("baseline writes");
-        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let agent = AgentLoop::new(provider, registry, context);
-        let mut rx = agent.subscribe();
+        let minimal_sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
         super::spawn_config_reload_debug_watcher_for_profile(
             dir.clone(),
-            agent.debug_trace_tx(),
+            std::sync::Arc::clone(&minimal_sink) as shadow_debug::SinkHandle,
             shadow_protocol::StartupProfile::Minimal,
         );
         std::fs::write(&config_path, "model = \"gpt-6\"\n").expect("change writes");
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
-        let mut stray = 0usize;
         while std::time::Instant::now() < deadline {
-            if rx.try_recv().is_ok() {
-                stray += 1;
-            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert_eq!(stray, 0, "the Minimal watcher never starts");
-        let control_provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
-        let control_registry = Arc::new(builtin_registry());
-        let control_context =
-            Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let control = AgentLoop::new(control_provider, control_registry, control_context);
-        let mut control_rx = control.subscribe();
+        assert_eq!(minimal_sink.len(), 0, "the Minimal watcher never starts");
+        let control_sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
         super::spawn_config_reload_debug_watcher_for_profile(
             dir.clone(),
-            control.debug_trace_tx(),
+            std::sync::Arc::clone(&control_sink) as shadow_debug::SinkHandle,
             shadow_protocol::StartupProfile::Full,
         );
         std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -15624,10 +15584,11 @@ shadow.register_tool(
         let mut saw_reload = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if let Ok(event) = control_rx.try_recv()
-                && let shadow_protocol::EventKind::DebugTrace { category, .. } = event.kind
+            if control_sink
+                .rows()
+                .iter()
+                .any(|row| row.message().contains("gpt-7"))
             {
-                assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
                 saw_reload = true;
                 break;
             }
@@ -16376,7 +16337,7 @@ mod custom_command_tests {
         assert!(
             status
                 .output()
-                .is_some_and(|text| text.contains("shadow status")),
+                .is_some_and(|text| text.contains("shadow debug")),
             "the built-in keeps its arm: {status:?}"
         );
         let note = dispatcher.dispatch_line("/note").await;

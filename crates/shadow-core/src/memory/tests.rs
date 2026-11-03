@@ -4680,31 +4680,31 @@ async fn test_stale_notices_queue_not_slot() {
 async fn test_dream_arm_gate_probes_emit_debug_traces() {
     // The 2C probe face: every gate exit emits a live-only debug trace with
     // its reason (visible under --debug, invisible on the TUI).
-    let (recaller, agent, _guard) = recaller_over("dream-probes", 1, |_| {
+    let (recaller, mut agent, _guard) = recaller_over("dream-probes", 1, |_| {
         vec![vec![ProviderChunk::Text {
             text: "quiet".to_owned(),
         }]]
     });
     // The sessions dir is unwired on this recaller, so the dream arm
     // reaches the inert-gate probe: the exact 2C face the smoke reads.
-    let mut rx = agent.subscribe();
+    let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    agent = agent.with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
     recaller
         .note_user_prompt("please remember this lesson")
         .await;
     recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
     let mut saw_inert = false;
     for _ in 0..20 {
-        match rx.try_recv() {
-            Ok(event) => {
-                if let EventKind::DebugTrace { category, message } = &event.kind
-                    && category == "memory"
-                    && message.contains("dream arm")
-                {
-                    saw_inert = true;
-                }
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        if sink.rows().iter().any(|row| {
+            row.channel() == shadow_protocol::DebugChannel::Memory
+                && row.message().contains("dream arm")
+        }) {
+            saw_inert = true;
+            break;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(
         saw_inert,

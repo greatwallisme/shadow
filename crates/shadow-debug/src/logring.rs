@@ -132,7 +132,7 @@ mod tests {
             lines[0]
         );
         assert!(
-            lines[0].contains("shadow_diag"),
+            lines[0].contains("shadow_debug"),
             "the target module rides the line: {}",
             lines[0]
         );

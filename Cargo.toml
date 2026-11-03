@@ -9,7 +9,7 @@ members = [
     "crates/shadow-contract",
     "crates/shadow-core",
     "crates/shadow-daemon",
-    "crates/shadow-diag",
+    "crates/shadow-debug",
     "crates/shadow-execpolicy",
     "crates/shadow-flags",
     "crates/shadow-frontmatter",
@@ -47,7 +47,7 @@ authors = ["greatwallisme"]
 [workspace.dependencies]
 mimalloc = "0.1.52"
 libmimalloc-sys = "0.1.49"
-# Stack capture for the diagnostics hot-thread face (shadow-diag): the crate
+# Stack capture for the diagnostics hot-thread face (shadow-debug): the crate
 # ships `trace_unsynchronized`, which skips its own global lock so it can be
 # called from a signal handler. The address-level walk is safe there; symbol
 # resolution is NOT and happens off the sampling path.
@@ -125,7 +125,7 @@ html2text = "0.17"
 # Windows OS-version snapshot for the environment block (contract 158):
 # RtlGetVersion lives under Wdk_System_SystemServices, OSVERSIONINFOW under
 # Win32_System_SystemInformation (windows-sys-0.59.0 sources verified).
-# The Threading snapshot / per-thread CPU face (shadow-diag) adds
+# The Threading snapshot / per-thread CPU face (shadow-debug) adds
 # Diagnostics_ToolHelp (CreateToolhelp32Snapshot) — that module is gated
 # behind its own feature and is not pulled in by the base Threading feature.
 windows-sys = { version = "0.59.0", features = [

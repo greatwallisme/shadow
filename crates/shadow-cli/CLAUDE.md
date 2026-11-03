@@ -32,10 +32,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   与 hooks/权限同一道显式闸），`ReloadFace.flags` 让重扫重判 `lua.enabled` 与
   `flags.experimental_lua`（关掉的通道不得被一次重载复活）。**工具永不重注册**——改工具表会
   移动 provider `tools` schema 并断缓存前缀
-- `diag.rs` — 诊断面的 CLI 侧：告警摘要、手动事故信号（`SIGUSR2`）、pprof 抓取，以及
-  `shadow doctor symbols [--bundle DIR] [--binary PATH]`（读 bundle 的 `crash.txt`，把
-  `module+0xoffset` 交给 `shadow_diag::symbolize` 还原函数名；`symbols` 是嵌套子命令，
-  故 `doctor` 的冻结 flag 列表仍为空）
+- `diag.rs` — 调试面的 CLI 侧（REQ-SHADOW-DEBUG）：`[debug]` 解析 + 项目级根
+  （`<project>/.shadow/debug/`）、一个 sink 的装配（`null` / `file` / `broadcast` / `tee`）、
+  告警摘要、手动事故信号（`SIGUSR2`）、pprof 抓取、`/debug` 面板的读面
+  （`debug_rows` / `debug_events_section`），以及 `shadow doctor [--dir]` /
+  `shadow doctor symbols [--bundle DIR] [--binary PATH] [--dir DIR]`（读 bundle 的
+  `crash.txt`，把 `module+0xoffset` 交给 `shadow_debug::symbolize` 还原函数名）/
+  `shadow stats [--last N] [--session ID] [--dir DIR]`。所有读面跟 cwd 或显式 `--dir`，
+  **不读用户级目录**
 - 另有两个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查 + 034 冻结面版本/上游基线可见面）；
   v1 曾有独立 `reload` 子命令，合约 228 退役（cli ledger v5）——会话内 `/reload` 接管五类热重载；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
 

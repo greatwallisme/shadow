@@ -929,19 +929,24 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
     过滤: test_debug_provider_request_redacted
     过滤: test_request_report_strips_and_counts
     过滤: test_report_never_runs_builder_without_sink
-    过滤: test_report_takes_static_category
+    过滤: test_report_never_runs_builder_at_silent
+    过滤: test_report_reaches_an_armed_sink
     过滤: test_request_report_omits_image_bytes
+    过滤: test_request_body_is_verbose_only
     过滤: test_response_report_shape
     过滤: test_warmup_report_shape
     过滤: test_debug_retry_backoff_trace
     层级: 单元
-  假设 请求追踪与脱敏：挂上 sink 后的一次派发，其中工具 schema 里藏着凭据形状的字段；无 sink 不构建：没有挂 sink；图像字节不进追踪：一个带图像的请求；响应与重试追踪：一次响应、一次预热结果、一次退避决策
-  当 请求追踪与脱敏：产追踪；无 sink 不构建：走上报路径；图像字节不进追踪：产追踪；响应与重试追踪：产追踪
+  假设 请求追踪与脱敏：挂上 sink 后的一次派发，其中工具 schema 里藏着凭据形状的字段；无 sink 不构建：没有挂 sink；惰性档位不构建：挂着 `silent` 档的 sink；图像字节不进追踪：一个带图像的请求；响应与重试追踪：一次响应、一次预热结果、一次退避决策；行进 sink：一次响应上报
+  当 请求追踪与脱敏：产追踪；无 sink 不构建：走上报路径；惰性档位不构建：同上；图像字节不进追踪：产追踪；响应与重试追踪：产追踪；行进 sink：上报
   那么 以下各条同时成立：
     - 请求追踪与脱敏：追踪点名模型与消息数；凭据形状字段被整体剥除，值与键都不出现
-    - 无 sink 不构建：构建闭包根本不执行（否则白白序列化整个请求）；类别是 `&'static str`，调用方伪造不了
+    - 无 sink 不构建：构建闭包根本不执行（否则白白序列化整个请求）
+    - 惰性档位不构建：`silent` 同样不构建——默认会话不付序列化成本
     - 图像字节不进追踪：追踪里不含图像 base64（旧形态会把整个 body 带进去）
-    - 响应与重试追踪：三者各有固定类别与消息形状（响应带 hit/miss/completion、预热带状态、退避带尝试号与毫秒数）
+    - 载荷只在 `verbose`：`trace` 的行只有计数（不带 `body=`），`verbose` 才带，且仍旧脱敏
+    - 响应与重试追踪：三者各有固定通道与消息形状（响应带 hit/miss/completion、预热带状态、退避带尝试号与毫秒数）
+    - 行进 sink：行落在 `shadow-debug` 的 sink 上，通道为 provider
 
 ### Rule: provider-sse-frame — SSE 帧解码
 

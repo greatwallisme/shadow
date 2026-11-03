@@ -183,6 +183,10 @@ pub async fn run(
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics,
+        // REQ-SHADOW-DEBUG: the SAME fan-out the tool layer and the loop
+        // emit into, so `/ws/debug` streams exactly what the file holds.
+        // `None` at `silent`/`off` — the channel then says why it is empty.
+        debug: diag_inputs.broadcast(false),
     };
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
@@ -493,7 +497,12 @@ async fn assemble_driver(
     // One slot for the driver: threaded to the sandbox gate AND the tool
     // context every session clones (2026-10-03 review F-8).
     let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
-    let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
+    let sandbox = crate::sandbox_gate(
+        config.as_ref(),
+        additional_dirs.clone(),
+        diag_inputs.sink(false),
+    )
+    .await?;
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);

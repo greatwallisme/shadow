@@ -50,6 +50,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
+        debug: None,
     }
 }
 
@@ -81,6 +82,9 @@ struct Fixture {
     /// The work dir an approval fixture's bash runs in (contract 231): the
     /// allow arm's observable marker lands here and nowhere else.
     work_dir: Option<std::path::PathBuf>,
+    /// The debug fan-out the spawned state carries (REQ-SHADOW-DEBUG):
+    /// `Some` for the `/ws/debug` scenarios.
+    debug: Option<std::sync::Arc<shadow_debug::BroadcastSink>>,
     _dir: TempDir,
     _spill: TempDir,
 }
@@ -224,9 +228,22 @@ impl Fixture {
             session_id,
             project_root,
             work_dir,
+            debug: None,
             _dir: dir,
             _spill: spill,
         }
+    }
+
+    /// Arms the `/ws/debug` fan-out (REQ-SHADOW-DEBUG) and returns the same
+    /// sink the state subscribes to, so a test emits rows it expects to see.
+    fn with_debug(mut self: Arc<Self>) -> (Arc<Self>, std::sync::Arc<shadow_debug::BroadcastSink>) {
+        let bus = std::sync::Arc::new(shadow_debug::BroadcastSink::new(
+            shadow_debug::DebugLevel::Trace,
+            64,
+        ));
+        let this = Arc::get_mut(&mut self).expect("unique fixture");
+        this.debug = Some(std::sync::Arc::clone(&bus));
+        (self, bus)
     }
 
     /// An asking fixture (contract 189): turn 1 parks on AskUserQuestion,
@@ -404,6 +421,7 @@ impl Fixture {
             .clone()
             .unwrap_or_else(|| Arc::new(shadow_core::toolkit::ParkApprovalGate::new()));
         let steer = self.steer.clone().unwrap_or_default();
+        let debug_bus = self.debug.clone();
         let state = ServeState {
             auth: configured(token),
             assets: WebAssets::embedded(),
@@ -425,6 +443,7 @@ impl Fixture {
             current_submitter: Arc::new(AtomicU64::new(0)),
             next_connection: Arc::new(AtomicU64::new(0)),
             metrics,
+            debug: debug_bus,
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -501,6 +520,57 @@ async fn next_json(
             return Ok(value);
         }
     }
+}
+
+/// Connects to the debug channel (REQ-SHADOW-DEBUG).
+async fn connect_debug(
+    addr: SocketAddr,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = format!("ws://{addr}/ws/debug?token={token}");
+    let (ws, _resp) = connect_async(url.into_client_request().expect("request builds"))
+        .await
+        .expect("debug ws connect");
+    ws
+}
+
+#[tokio::test]
+async fn test_ws_debug_streams_rows_and_refuses_without_token() {
+    // REQ-SHADOW-DEBUG: the debug channel is a separate socket behind the
+    // SAME token gate, and it streams exactly the rows the session emits.
+    let (fixture, bus) = Arc::new(Fixture::single_reply()).with_debug();
+    let addr = fixture.spawn("tok").await;
+    // No token: the handshake is refused before the upgrade.
+    let unauthenticated = connect_async(
+        format!("ws://{addr}/ws/debug")
+            .into_client_request()
+            .expect("request builds"),
+    )
+    .await;
+    assert!(unauthenticated.is_err(), "the token gate covers /ws/debug");
+
+    let mut ws = connect_debug(addr, "tok").await;
+    shadow_debug::DebugSink::emit(
+        &*bus,
+        shadow_debug::DebugEvent::new(shadow_debug::DebugChannel::Tools, "tool=read ok=true"),
+    );
+    let frame = next_json(&mut ws).await.expect("a debug frame arrives");
+    assert_eq!(frame["type"], "debug");
+    assert_eq!(frame["channel"], "tools");
+    assert_eq!(frame["level"], "trace");
+    assert_eq!(frame["message"], "tool=read ok=true");
+}
+
+#[tokio::test]
+async fn test_ws_debug_says_why_it_is_empty_at_silent() {
+    // A silent session has no fan-out: the channel answers once with the
+    // reason instead of holding a socket a client would read as "no events
+    // yet".
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("tok").await;
+    let mut ws = connect_debug(addr, "tok").await;
+    let frame = next_json(&mut ws).await.expect("an explanatory frame");
+    assert_eq!(frame["type"], "debug_unavailable");
 }
 
 /// Sends a user input frame.
@@ -2836,6 +2906,7 @@ async fn test_minimal_webui_shows_marker() {
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
+        debug: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

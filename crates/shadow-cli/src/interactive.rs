@@ -220,9 +220,6 @@ pub(crate) struct TuiLoop<'a> {
     /// revision retired the completion entries — the menu never lists MCP
     /// servers, `/mcp` is the only server surface).
     mcp_background: crate::run::McpBackgroundWiring,
-    /// Contract 191: the live-only debug handle (`None` without --debug);
-    /// drives the cache_usage bridge inside `drive_turn`.
-    debug_tx: Option<shadow_core::agent::DebugTraceTx>,
     /// Contract 192: the picker pre-open filter (`--resume` with no value
     /// or an ambiguous title) — `event_loop` opens the picker over the
     /// open-time summaries before its first frame.
@@ -232,9 +229,9 @@ pub(crate) struct TuiLoop<'a> {
     title_pending: bool,
     /// REQ-SHADOW-047: the diagnostics face (footer readout source; `None`
     /// when diagnostics are off).
-    diag: Option<shadow_diag::DiagShare>,
+    diag: Option<shadow_debug::DiagShare>,
     /// REQ-SHADOW-047: detector fires, drained by the idle and busy arms.
-    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
+    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
 }
 
 // The router cluster is re-exported at the parent path.
@@ -457,7 +454,6 @@ pub async fn run(
     add_dirs: Vec<String>,
 ) -> ExitCode {
     let mut session_id: Option<String> = None;
-    let store = crate::run::session_store();
     // The shared precheck runs FIRST — before any selection verdict (the
     // run face's order, contract 184 F5): a broken config file surfaces as
     // the config error it is, never behind a resume/picker diagnostic, so
@@ -482,6 +478,9 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
+    // REQ-SHADOW-DEBUG: the store takes the session's sink, so persistence
+    // reports one row per append batch on the store channel.
+    let store = crate::run::session_store_with_debug(diag_inputs.sink(debug));
     // The contract-192 startup faces resolve BEFORE the assembly (one
     // summaries pass per face — see [`resolve_startup_faces`]).
     let mut startup = match resolve_startup_faces(&selection, &store) {
@@ -513,9 +512,9 @@ pub async fn run(
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    // The --debug pair (contract 191): the sink rides the provider; the
-    // slot and the live-only handle fill right after the assembly lands.
-    let debug_pair = crate::debug_assembly_pair(debug);
+    // The one sink this session emits through (REQ-SHADOW-DEBUG): the
+    // provider takes it here, the loop takes it in `build_agent`.
+    let debug_sink = diag_inputs.sink(debug);
     // Contract 232: the seed inputs read BEFORE the assembly (build_agent
     // consumes the config); the seed itself runs right after it.
     let project_trusted_seed = config
@@ -533,7 +532,8 @@ pub async fn run(
         &mut session_id,
         Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::toolkit::ApprovalGate>),
         Some(Arc::clone(&question_gate)),
-        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+        (debug || diag_inputs.settings.level.emits_traces())
+            .then(|| std::sync::Arc::clone(&debug_sink)),
     )
     .await
     {
@@ -548,8 +548,15 @@ pub async fn run(
     // task, the SIGUSR2 manual-incident face and the panic hook. The alert
     // forwarder feeds an unbounded channel the TUI loop drains; the handle
     // guard lives to the end of `run` (its Drop stops the sampler task).
-    let diag_log_ring = shadow_diag::LogRing::new(shadow_diag::DEFAULT_LOG_RING_CAP);
-    crate::diag::init_tracing(&diag_inputs.settings, true, Some(diag_log_ring.clone()));
+    let diag_log_ring = shadow_debug::LogRing::new(
+        usize::try_from(diag_inputs.settings.ring_logs)
+            .unwrap_or(shadow_debug::DEFAULT_LOG_RING_CAP),
+    );
+    crate::diag::init_tracing(
+        &diag_inputs.settings,
+        &diag_inputs.root,
+        Some(diag_log_ring.clone()),
+    );
     let (diag_alert_tx, diag_alert_rx) = tokio::sync::mpsc::unbounded_channel();
     // The tool context's session cell IS the live session (every fork face
     // re-points it), so diagnostics follow `/resume`, `/clear` and the
@@ -558,24 +565,20 @@ pub async fn run(
         &diag_inputs,
         std::sync::Arc::clone(assembled.agent.tool_context().session_id_cell()),
         diag_log_ring,
-        move |alert| {
+        debug,
+        move |alert: &shadow_debug::AlertRecord| {
             let _ = diag_alert_tx.send(alert.clone());
         },
     );
-    let diag_share = diag_guard.as_ref().map(shadow_diag::DiagHandle::share);
-    // The slot fills from the SAME handle the assembly carried, so the
-    // provider sink and the bridges share one forwarding path (contract
-    // 191). The watcher starts here: baseline read at spawn, redacted diff
-    // per change (user decision option A).
-    if let (Some((slot, _)), Some(tx)) = (&debug_pair, &assembled.debug_tx) {
-        crate::fill_debug_slot(slot, tx.clone());
-        // Contract 207: a Minimal session starts no background prefetch —
-        // the profile-aware wrapper owns the gate, so the hot-reload
-        // watcher stays down even when `--debug` armed the slot (the trace
-        // channel itself still works for its other rows).
+    let diag_share = diag_guard.as_ref().map(shadow_debug::DiagHandle::share);
+    // The config hot-reload watcher shares the session's sink (REQ-SHADOW-DEBUG):
+    // baseline read at spawn, redacted diff per change. Contract 207: a Minimal
+    // session starts no background prefetch — the profile-aware wrapper owns
+    // that gate.
+    if debug_sink.is_armed() {
         crate::run::spawn_config_reload_debug_watcher_for_profile(
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            tx.clone(),
+            std::sync::Arc::clone(&debug_sink),
             assembled.startup_profile,
         );
     }
@@ -624,7 +627,6 @@ pub async fn run(
                 assembled,
                 diag_share,
                 diag_alert_rx,
-                diag_inputs.settings.tui_footer,
             )
             .await
         }
@@ -647,34 +649,31 @@ pub async fn run(
     }
 }
 
-/// The full-screen interactive loop.
-/// The cache_usage debug bridge (contract 191): under `--debug`, one
-/// TurnUsage row forwards as a `cache_usage` trace so the dim timeline
-/// shows the per-turn token flow without double-rendering the persisted
-/// usage event. Decision lives HERE (the assembly), the send is the core
-/// handle's — core never gains a UI judgment.
-fn bridge_cache_usage(
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+/// The per-turn cache-usage bridge (REQ-SHADOW-DEBUG): one `TurnUsage` event
+/// forwards as a `cache_usage` debug row so the per-turn token flow is
+/// readable in the panel and the file without double-rendering the persisted
+/// usage event.
+pub(crate) fn bridge_cache_usage(
+    debug: &shadow_core::agent::DebugEmitter,
     kind: &shadow_protocol::EventKind,
 ) {
-    if let Some(tx) = debug_tx
-        && let shadow_protocol::EventKind::TurnUsage {
-            prompt_cache_hit_tokens,
-            prompt_cache_miss_tokens,
-            completion_tokens,
-            ..
-        } = kind
+    if let shadow_protocol::EventKind::TurnUsage {
+        prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens,
+        completion_tokens,
+        ..
+    } = kind
     {
-        tx.send(
-            shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
+        debug.emit_with(shadow_protocol::DebugChannel::Context, || {
             format!(
-                "turn hit={prompt_cache_hit_tokens} miss={prompt_cache_miss_tokens} \
+                "cache_usage hit={prompt_cache_hit_tokens} miss={prompt_cache_miss_tokens} \
                  completion={completion_tokens}"
-            ),
-        );
+            )
+        });
     }
 }
 
+/// The full-screen interactive loop.
 #[allow(
     clippy::too_many_lines,
     reason = "one session assembly: terminal setup, signal wiring, the loop call and the exit dream each belong here; the pieces share no contract with the rest of the file"
@@ -695,10 +694,8 @@ async fn run_tui(
     assembled: TuiAssembly,
     // REQ-SHADOW-047: the diagnostics face — the footer readout's snapshot
     // source and the alert drain channel (None = diagnostics off).
-    diag: Option<shadow_diag::DiagShare>,
-    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_diag::AlertRecord>,
-    // REQ-SHADOW-047-TUI: `[diagnostics] tui_footer` (opt-in readout).
-    resource_footer: bool,
+    diag: Option<shadow_debug::DiagShare>,
+    diag_alert_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
 ) -> ExitCode {
     let TuiAssembly {
         mut agent,
@@ -711,7 +708,6 @@ async fn run_tui(
         mcp_background,
         lsp_manager,
         no_approve,
-        debug_tx,
         fresh_session,
         startup,
         startup_profile,
@@ -745,7 +741,9 @@ async fn run_tui(
         cli_effort_to_display,
     );
     model.permission_mode = runtime_mode;
-    model.show_resource_footer = resource_footer;
+    // `tui_footer` is retired: the footer readout stays off, and the numbers
+    // live in the `/debug` panel instead.
+    model.show_resource_footer = false;
     // Contract 205: the status-bar marker rides the same injection path —
     // the assembly resolved the session's effective profile (header on
     // resume), the TUI only displays it.
@@ -941,7 +939,6 @@ async fn run_tui(
             recaller_shared: recaller.clone(),
             memory_arms: &memory_arms,
             mcp_background,
-            debug_tx,
             startup_prefill: startup.picker_prefill,
             title_pending,
             diag,
@@ -2038,7 +2035,6 @@ async fn event_loop(
         recaller_shared,
         memory_arms,
         mut mcp_background,
-        debug_tx,
         startup_prefill,
         mut title_pending,
         flags,
@@ -2048,11 +2044,9 @@ async fn event_loop(
     // Review F-9: the turn-entry faces read the SHARED handle through one
     // derivation — no second field can drift from it.
     let recaller = recaller_shared.as_deref();
-    // Contract 191 (2026-09-23 face): the stderr drain of the memory arms'
-    // live-only traces — subscribed HERE so probes sent while a turn or the
-    // idle window runs are retained by the broadcast and drained on the next
-    // idle wake. Armed only under --debug (the debug_tx handle present).
-    let mut debug_rx = debug_tx.as_ref().map(|_| agent.subscribe());
+    // The cache-usage bridge reads the loop's emitter: rows land on the
+    // session sink (file + `/debug` fan-out), never on the TUI timeline.
+    let debug = agent.debug_emitter();
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
@@ -2249,7 +2243,6 @@ async fn event_loop(
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
                 memory_rx: &mut memory_rx,
-                debug_rx: &mut debug_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
                 history_entries: &mut history_entries,
@@ -2291,7 +2284,7 @@ async fn event_loop(
                 notify_rx: &mut notify_rx,
                 question_rx: &mut question_rx,
                 cancel: &cancel,
-                debug_tx: &debug_tx,
+                debug: &debug,
                 title_pending: &mut title_pending,
                 rewake_chain: &rewake_chain,
                 diag: &diag,
@@ -2340,7 +2333,6 @@ async fn event_loop(
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
                 memory_rx: &mut memory_rx,
-                debug_rx: &mut debug_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
                 history_entries: &mut history_entries,
@@ -2382,7 +2374,7 @@ async fn event_loop(
                 notify_rx: &mut notify_rx,
                 question_rx: &mut question_rx,
                 cancel: &cancel,
-                debug_tx: &debug_tx,
+                debug: &debug,
                 title_pending: &mut title_pending,
                 rewake_chain: &rewake_chain,
                 diag: &diag,
@@ -2782,13 +2774,13 @@ mod tests {
         // just the renderer.
         let production = interactive_production();
         let start = production
-            .find("fn on_status(")
-            .expect("the /status route exists");
+            .find("fn on_debug(")
+            .expect("the /debug route exists");
         let body = &production[start..];
         let body = &body[..body.find("\n}\n").expect("the arm closes at column 0")];
         assert!(
             body.contains("hook_status_section("),
-            "the /status panel must render the hook execution section: {body}"
+            "the /debug panel must render the hook execution section: {body}"
         );
         assert!(
             body.contains("hook_diagnostics()"),
@@ -2805,13 +2797,13 @@ mod tests {
         // steps — pin the call site.
         let production = interactive_production();
         let start = production
-            .find("fn on_status(")
-            .expect("the /status route exists");
+            .find("fn on_debug(")
+            .expect("the /debug route exists");
         let body = &production[start..];
         let body = &body[..body.find("\n}\n").expect("the arm closes at column 0")];
         assert!(
             body.contains("skill_status_section("),
-            "the /status panel must render the skill section: {body}"
+            "the /debug panel must render the skill section: {body}"
         );
         assert!(
             body.contains("skill_activation_summary()"),
@@ -3259,27 +3251,6 @@ mod tests {
         assert!(
             source.contains(concat!("fn", " try_dup")) && source.matches(spawn_needle).count() == 1,
             "watchdog must receive an owned duplicate of the shared probe"
-        );
-    }
-
-    #[test]
-    fn test_debug_idle_arm_gated_structural() {
-        // 97afaf5 review F2 regression guard: the idle select's debug drain
-        // arm must carry the `if debug_rx.is_some()` precondition. Without
-        // --debug the receiver is None; an ungated arm future resolves
-        // instantly, wins every select and spins the idle loop hot (a full
-        // redraw per iteration) — invisible under --debug, which is why the
-        // tmux smoke missed it. Source-scanned because the defect is the
-        // select's static shape, not a runtime state a unit test reaches.
-        let owned = interactive_production();
-        let source: &str = &owned;
-        let arm = source
-            .find("debug_row = async {")
-            .expect("the debug drain arm is present");
-        let gate = &source[arm..arm + 400];
-        assert!(
-            gate.contains("if debug_rx.is_some()"),
-            "the debug arm must be precondition-gated on the receiver: {gate}"
         );
     }
 
@@ -11822,7 +11793,7 @@ mod tests {
         // so the first assertion pins the NEW route; the completion and
         // dispatcher assertions below stay unchanged — the dispatcher's
         // `status` builtin remains the non-interactive fallback.
-        assert_eq!(route_submit("/status"), SubmitRoute::Status);
+        assert_eq!(route_submit("/status"), SubmitRoute::Debug);
         let mut prompt = crate::editing::LineEdit::from_text("/sta");
         let menu = crate::completion::MenuState {
             state: shadow_tui::complete::CompletionState::new(vec![
@@ -11856,21 +11827,31 @@ mod tests {
         // reach the provider), so submitting it can never become a user
         // message. Word-boundary guarded like the other built-ins: a bare
         // prefix match falls through to the dispatcher arm.
-        assert_eq!(route_submit("/status"), SubmitRoute::Status);
+        assert_eq!(route_submit("/status"), SubmitRoute::Debug);
         assert_eq!(
             route_submit("/status   "),
-            SubmitRoute::Status,
+            SubmitRoute::Debug,
             "trailing whitespace still routes to the panel"
         );
         assert_eq!(
             route_submit("/status cache"),
-            SubmitRoute::Status,
+            SubmitRoute::Debug,
             "arguments are ignored (the panel has no parameter form)"
         );
         assert_eq!(
             route_submit("/statusfoo"),
             SubmitRoute::Command("/statusfoo".to_owned()),
-            "a bare prefix match is NOT the status command"
+            "a bare prefix match is NOT the debug panel"
+        );
+        assert_eq!(
+            route_submit("/debug"),
+            SubmitRoute::Debug,
+            "/debug is the primary spelling"
+        );
+        assert_eq!(
+            route_submit("/debugfoo"),
+            SubmitRoute::Command("/debugfoo".to_owned()),
+            "the same word boundary guards /debug"
         );
         assert_eq!(
             route_submit("status"),
@@ -13922,7 +13903,7 @@ mod tests {
         let mut actual: Vec<&str> = minimal.names().collect();
         actual.sort_unstable();
         let mut expected: Vec<&str> = vec![
-            "status", "help", "compact", "effort", "rewind", "cd", "add-dir", "ide",
+            "debug", "status", "help", "compact", "effort", "rewind", "cd", "add-dir", "ide",
         ];
         expected.sort_unstable();
         assert_eq!(

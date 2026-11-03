@@ -74,10 +74,6 @@ impl Deps {
     }
 
     /// The clock.
-    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
-        &self.clock
-    }
-
     /// Replaces the clock (the `with_clock` builder, assembly time only).
     pub(crate) fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.clock = clock;

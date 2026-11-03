@@ -377,7 +377,7 @@ mod tests {
 
     /// A stack block exactly as `hot_stack` renders it.
     const BLOCK: &str = "hot thread stack (innermost first):
-  #0  shadow_diag::hot_stack::unix::on_capture_signal at /src/hot_stack.rs:212  [/opt/shadow+0x1b9374]
+  #0  shadow_debug::hot_stack::unix::on_capture_signal at /src/hot_stack.rs:212  [/opt/shadow+0x1b9374]
   #1  /lib/x86_64-linux-gnu/libc.so.6+0x3fd70
   #2  <no module>+0x1000
   ... truncated at 64 frames

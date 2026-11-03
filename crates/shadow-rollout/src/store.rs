@@ -247,7 +247,7 @@ pub enum ExportFormat {
 /// over long sessions). The caches are advisory: a hit is validated against
 /// the file's mtime/size, and a miss falls back to counting the file, so
 /// external writers to the same session stay correct.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SessionStore {
     root: PathBuf,
     counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, CountEntry>>>,
@@ -262,6 +262,27 @@ pub struct SessionStore {
     /// `start_seq`. On unix this is the same-process equivalent of the
     /// `flock`; cross-process ordering stays the `flock`'s job.
     append_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// The session's debug sink (REQ-SHADOW-DEBUG): one row per append batch,
+    /// with the batch's row count and its wall time. Inert until the host
+    /// installs one, so an unarmed session pays a virtual call per batch.
+    debug: shadow_debug::SinkHandle,
+}
+
+impl Default for SessionStore {
+    /// The default is the inert debug sink plus empty caches; every other
+    /// field is a plain container, so the derive would have worked had the
+    /// sink a `Default` (it does not — it is a trait object).
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            counts: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            fork_points: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            append_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            debug: std::sync::Arc::new(shadow_debug::NullSink),
+        }
+    }
 }
 
 /// The mtime + size of a session file at the time its count was cached, used
@@ -329,7 +350,15 @@ impl SessionStore {
                 std::collections::HashMap::new(),
             )),
             append_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            debug: std::sync::Arc::new(shadow_debug::NullSink),
         }
+    }
+
+    /// Installs the session's debug sink (REQ-SHADOW-DEBUG).
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_debug::SinkHandle) -> Self {
+        self.debug = sink;
+        self
     }
 
     /// The `<project>/.shadow` store root.
@@ -1120,6 +1149,34 @@ impl SessionStore {
     ///
     /// Returns an error when the session is unknown or the write fails.
     pub fn append_batch(&self, session_id: &str, events: &[Event]) -> Result<(), SessionError> {
+        let started = std::time::Instant::now();
+        let result = self.append_batch_inner(session_id, events);
+        if !events.is_empty() {
+            // REQ-SHADOW-DEBUG (store channel): one row per batch. The row
+            // names the count and the wall time — the two facts that answer
+            // "is persistence the thing that is slow".
+            let rows = events.len();
+            let ok = result.is_ok();
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let session = session_id.to_owned();
+            shadow_debug::emit_if_armed(&*self.debug, || {
+                shadow_debug::DebugEvent::new(
+                    shadow_debug::DebugChannel::Store,
+                    format!(
+                        "append session={session} rows={rows} ok={ok} duration_ms={elapsed_ms}"
+                    ),
+                )
+                .field("rows", rows)
+                .field(shadow_debug::field::FIELD_OK, ok)
+                .field(shadow_debug::field::FIELD_DURATION_MS, elapsed_ms)
+            });
+        }
+        result
+    }
+
+    /// The append body, unchanged except for its name: the wrapper above is
+    /// the only place measuring it.
+    fn append_batch_inner(&self, session_id: &str, events: &[Event]) -> Result<(), SessionError> {
         if events.is_empty() {
             return Ok(());
         }
@@ -5932,6 +5989,34 @@ mod tests {
             !exported.contains("tok-123"),
             "token must not survive export: {exported}"
         );
+    }
+
+    #[test]
+    fn test_append_batch_reports_one_store_row() {
+        // REQ-SHADOW-DEBUG (store channel): one row per non-empty batch, on
+        // the store channel, carrying the row count — and nothing at all on
+        // an empty batch (a no-op must not look like work).
+        let (root, _guard) = temp_root();
+        let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
+        let store = SessionStore::new(&root)
+            .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&id, &[])
+            .expect("empty batch is a no-op");
+        assert!(sink.rows().is_empty(), "an empty batch reports nothing");
+        store
+            .append_batch(&id, &[event(1, "a"), event(2, "b")])
+            .expect("batch appends");
+        let rows = sink.rows();
+        assert_eq!(rows.len(), 1, "one row per batch: {rows:?}");
+        assert_eq!(rows[0].channel(), shadow_debug::DebugChannel::Store);
+        assert!(rows[0].message().contains("rows=2"), "{rows:?}");
+        assert!(rows[0].message().contains("ok=true"), "{rows:?}");
     }
 
     #[test]

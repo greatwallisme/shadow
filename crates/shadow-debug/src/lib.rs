@@ -1,4 +1,4 @@
-//! shadow-diag — runtime observability core (REQ-SHADOW-047).
+//! shadow-debug — runtime observability core (REQ-SHADOW-047).
 //!
 //! The single home of the process self-observation machinery:
 //!
@@ -36,14 +36,19 @@ use chrono::{DateTime, Utc};
 use shadow_protocol::metrics_log::MetricsSampleRecord;
 
 pub mod detect;
+pub mod event;
+pub mod field;
+pub mod home;
 pub mod hot_stack;
 pub mod incident;
 pub mod logring;
 pub mod metrics;
 pub mod panic_hook;
 pub mod pe;
+pub mod report;
 pub mod ring;
 pub mod sampler;
+pub mod sink;
 pub mod symbolize;
 
 pub use detect::Detector;
@@ -57,12 +62,27 @@ pub const DEFAULT_LOG_RING_CAP: usize = 2048;
 pub use metrics::MetricsWriter;
 pub use sampler::Sampler;
 
-/// The diagnostics home root: `<HOME>/.shadow/diagnostics`. `None` when the
-/// platform home is unresolvable — every face degrades to disabled then.
-#[must_use]
-pub fn diagnostics_home() -> Option<PathBuf> {
-    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("diagnostics"))
-}
+pub use event::DebugEvent;
+pub use field::{FIELD_ATTEMPT, FIELD_BYTES, FIELD_DURATION_MS, FIELD_OK};
+pub use home::{
+    DebugRoot, debug_home, debug_root, degrade_notice, ensure_debug_home,
+    probe as debug_home_writable, resolve as resolve_debug_root,
+};
+pub use report::{DebugReport, bounded_fields, emit_if_armed};
+pub use shadow_protocol::{DebugChannel, DebugField, DebugLevel};
+pub use sink::{
+    BroadcastSink, CollectingSink, DebugSink, EVENTS_MAX_BYTES, FileSink, NullSink, SinkHandle,
+    Tee, frame_json, frame_value, row_text, row_text_from_json,
+};
+
+/// The debug root's directory name under a project's `.shadow`.
+pub const DEBUG_DIR_RELATIVE: &str = "debug";
+
+/// The event log's file name inside the debug root.
+pub const EVENTS_FILE: &str = "events.jsonl";
+
+/// The debug root's subdirectories, in creation order.
+pub const DEBUG_SUBDIRS: [&str; 3] = ["metrics", "incidents", "logs"];
 
 /// One detector fire (REQ-SHADOW-047): the payload behind the diagnostics
 /// log line, the incident bundle's trigger record and the host's TUI notice
@@ -96,6 +116,35 @@ pub struct AlertRecord {
     pub hot_stack: Option<hot_stack::CapturedStack>,
     /// Fire time.
     pub at: DateTime<Utc>,
+}
+
+/// Alerts are ordinary debug rows (REQ-SHADOW-DEBUG: 告警同源).
+///
+/// The detector's finding and "a tool ran for 8 seconds" land in the same
+/// event log, on the same channel vocabulary, so the panel and the file render
+/// one stream. The alert is not a second output path.
+impl report::DebugReport for AlertRecord {
+    fn report(&self) -> event::DebugEvent {
+        let mut row = event::DebugEvent::new(
+            shadow_protocol::DebugChannel::Resource,
+            format!("alert={} duration_ms={}", self.alert, self.duration_ms),
+        )
+        .field("alert", self.alert)
+        .field(field::FIELD_DURATION_MS, self.duration_ms);
+        if let Some(cpu) = self.cpu_milli_pct {
+            row = row.field("cpu_milli_pct", cpu);
+        }
+        if let Some(rss) = self.rss_bytes {
+            row = row.field("rss_bytes", rss);
+        }
+        if let Some(thread) = self.hot_thread.as_deref() {
+            row = row.field("hot_thread", thread);
+        }
+        if let Some(phase) = self.watcher_phase {
+            row = row.field("watcher_phase", phase);
+        }
+        row
+    }
 }
 
 /// Captures the hottest thread's stack for an alert that is about to fire.
@@ -164,7 +213,7 @@ pub struct DiagConfig {
 
 impl DiagConfig {
     /// Builds the runtime shape from plain parts so shadow-config does not
-    /// depend on shadow-diag (dependency direction: cli maps the parsed
+    /// depend on shadow-debug (dependency direction: cli maps the parsed
     /// config into this struct).
     #[must_use]
     #[expect(
@@ -200,10 +249,24 @@ impl DiagConfig {
 }
 
 impl DiagConfig {
-    /// Overrides the sustained-CPU window (`diagnostics.cpu_sustained_secs`).
+    /// Overrides the sustained-CPU window (`debug.cpu_sustained_secs`).
     #[must_use]
     pub fn with_cpu_sustained_secs(mut self, secs: u64) -> Self {
         self.cpu_sustained_secs = secs.max(1);
+        self
+    }
+
+    /// Overrides the sample ring capacity (`debug.ring_samples`).
+    #[must_use]
+    pub fn with_ring_samples(mut self, samples: u64) -> Self {
+        self.ring_samples = usize::try_from(samples).unwrap_or(1800).max(1);
+        self
+    }
+
+    /// Overrides the log ring capacity (`debug.ring_logs`).
+    #[must_use]
+    pub fn with_ring_logs(mut self, logs: u64) -> Self {
+        self.ring_logs = usize::try_from(logs).unwrap_or(2048).max(1);
         self
     }
 
@@ -276,6 +339,12 @@ impl DiagShare {
         self.shared.started.elapsed()
     }
 
+    /// The artifact root this assembly writes under.
+    #[must_use]
+    pub fn home(&self) -> &std::path::Path {
+        &self.shared.config.home
+    }
+
     /// Binds the effective-config snapshot the incident meta records
     /// (REQ-SHADOW-047-PROTOCOL). The value is redacted HERE through the
     /// protocol single source ([`shadow_protocol::redact::redact_sensitive_leaves`])
@@ -291,7 +360,7 @@ impl DiagShare {
     /// Writes an incident bundle on demand (the SIGUSR2 face's `manual`
     /// reason), returning the bundle directory.
     pub fn manual_incident(&self, reason: &str) -> std::io::Result<Option<PathBuf>> {
-        incident::write_bundle(&self.shared, reason, None)
+        incident::write_bundle(&self.shared, reason, None, None)
     }
 }
 
@@ -366,6 +435,9 @@ pub(crate) struct Shared {
     pub(crate) incidents: IncidentWriter,
     pub(crate) config_snapshot: RwLock<Option<String>>,
     pub(crate) last_incident_at: Mutex<Option<(/* alert */ &'static str, Instant)>>,
+    /// The one emission surface every row — alert or ordinary — goes through
+    /// (REQ-SHADOW-DEBUG: 告警同源).
+    pub(crate) sink: sink::SinkHandle,
 }
 
 /// The host's live session-id cell (the same `Arc` the tool context holds).
@@ -425,18 +497,38 @@ impl Shared {
     }
 }
 
-/// Spawns the sampler + detector task and returns the handle, or `None` when
-/// diagnostics are disabled or the home root is unusable. Must be called from
-/// within a tokio runtime.
-///
-/// `on_alert` runs on the sampler task on every detector fire (after the
-/// incident bundle is written) — keep it cheap and non-blocking (the host
-/// typically forwards onto a channel).
+/// Spawns the sampler with the default [`sink::NullSink`]: the machinery runs
+/// (ledger, metrics, incidents) but emits no debug rows. Hosts that armed debug
+/// output call [`spawn_with_sink`].
 #[must_use]
 pub fn spawn(
     config: DiagConfig,
     session: SessionCell,
     log_ring: Option<LogRing>,
+    on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
+) -> Option<DiagHandle> {
+    spawn_with_sink(
+        config,
+        session,
+        log_ring,
+        Arc::new(sink::NullSink),
+        on_alert,
+    )
+}
+
+/// Spawns the sampler + detector task over `sink` and returns the handle, or
+/// `None` when diagnostics are disabled or the home root is unusable. Must be
+/// called from within a tokio runtime.
+///
+/// `on_alert` runs on the sampler task on every detector fire (after the
+/// incident bundle is written) — keep it cheap and non-blocking (the host
+/// typically forwards onto a channel).
+#[must_use]
+pub fn spawn_with_sink(
+    config: DiagConfig,
+    session: SessionCell,
+    log_ring: Option<LogRing>,
+    sink: sink::SinkHandle,
     on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
 ) -> Option<DiagHandle> {
     if !config.enabled {
@@ -473,6 +565,7 @@ pub fn spawn(
         bound_session: Mutex::new(bound_session),
         session_switch_failures: std::sync::atomic::AtomicU64::new(0),
         config,
+        sink,
     });
     // Arm the hot-thread stack capture BEFORE the sampler can fire an alert,
     // and only when diagnostics actually started (every `assemble_*` entry point
@@ -531,8 +624,13 @@ pub(crate) fn fire_alert(
         due
     });
     if should_bundle {
-        let _ = incident::write_bundle(shared, alert.alert, Some(alert));
+        let _ = incident::write_bundle(shared, alert.alert, Some(alert), None);
     }
+    // 告警同源: the fire reaches the event log through the SAME sink as every
+    // other row. At `silent` the builder never runs (one virtual call), while
+    // the ledger / bundle / host notice below still happen — those are the
+    // incident path, not the debug stream.
+    report::emit_if_armed(&*shared.sink, || alert.clone());
     on_alert(alert);
 }
 
@@ -616,7 +714,7 @@ pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQue
     // Diagnostic breadcrumb: without this a zero rate is ambiguous between
     // "no events reached the watcher" and "the observer never fired".
     tracing::trace!(
-        target: "shadow_diag::watcher",
+        target: "shadow_debug::watcher",
         total,
         dropped = WATCHER_DROPPED.load(Ordering::Relaxed),
         "watcher counters read"
@@ -640,6 +738,52 @@ pub(crate) fn watcher_stats() -> Option<shadow_protocol::metrics_log::WatcherQue
         events_per_sec: rate,
         dropped: WATCHER_DROPPED.load(Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod alert_report_tests {
+    use super::*;
+
+    #[test]
+    fn test_alert_record_is_a_debug_report() {
+        // 告警同源: an alert is not a second output path. It goes through the
+        // SAME sink, into the SAME events.jsonl, on the same channel and field
+        // vocabulary as any ordinary row.
+        let dir =
+            std::env::temp_dir().join(format!("shadow-debug-alert-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(EVENTS_FILE);
+        let sink = sink::FileSink::open(path.clone(), shadow_protocol::DebugLevel::Trace);
+        let alert = AlertRecord {
+            alert: shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED,
+            cpu_milli_pct: Some(100_000),
+            rss_bytes: Some(64 * 1024 * 1024),
+            duration_ms: 12_000,
+            hot_thread: Some("shadow-watch".to_owned()),
+            watcher_phase: Some("watcher.flush"),
+            hot_stack: None,
+            at: Utc::now(),
+        };
+        report::emit_if_armed(&sink, || alert.clone());
+        let body = std::fs::read_to_string(&path).expect("event log");
+        let row: serde_json::Value =
+            serde_json::from_str(body.lines().next().expect("one row")).expect("valid row");
+        assert_eq!(
+            row["channel"], "resource",
+            "the alert rides the resource channel"
+        );
+        assert_eq!(row["level"], "trace");
+        assert_eq!(
+            row["fields"][0]["key"], "alert",
+            "the alert kind is an ordinary field"
+        );
+        assert_eq!(
+            row["fields"][0]["value"],
+            shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

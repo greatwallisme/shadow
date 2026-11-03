@@ -866,7 +866,7 @@ impl Provider for AnthropicProvider {
                 // the tracing log, while the request proceeds un-warmed per
                 // the contract 028 fallback.
                 let status = self.warmup_status();
-                crate::debug::report(&self.debug_sink, || {
+                crate::debug::report(&self.debug_sink, |_level| {
                     crate::debug::warmup_report(status, warmup_result.as_ref().err())
                 });
                 if let Err(error) = &warmup_result {
@@ -899,7 +899,9 @@ impl Provider for AnthropicProvider {
             // Contract 191: one redacted request summary per dispatch cycle (the
             // body is fixed across retry attempts; the best-effort warm-up
             // pre-write carries its own `provider_warmup` trace).
-            crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
+            crate::debug::report(&self.debug_sink, |level| {
+                crate::debug::request_report(&request, level)
+            });
             crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
     }

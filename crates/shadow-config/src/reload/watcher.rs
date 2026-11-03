@@ -89,8 +89,8 @@ fn is_structural(kind: notify::EventKind) -> bool {
 /// Receives `(events, dropped)` once per debounce step so a host that owns
 /// a diagnostics face can publish the watcher's queue state.
 ///
-/// A plain closure keeps `shadow-config` free of a `shadow-diag` dependency —
-/// the layering runs diag ABOVE config, so the dependency cannot point this
+/// A plain closure keeps `shadow-config` free of a `shadow-debug` dependency —
+/// the layering runs debug ABOVE config, so the dependency cannot point this
 /// way.
 pub type EventObserver = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
@@ -106,7 +106,7 @@ pub type EventObserver = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// A `&'static str` handed to a closure costs one store, allocates nothing, and
 /// is the same code on all three platforms.
 ///
-/// The closure shape keeps `shadow-config` free of a `shadow-diag`
+/// The closure shape keeps `shadow-config` free of a `shadow-debug`
 /// dependency, exactly like [`EventObserver`].
 pub type PhaseObserver = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 

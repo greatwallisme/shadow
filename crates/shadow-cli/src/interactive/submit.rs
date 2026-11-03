@@ -261,11 +261,11 @@ pub enum SubmitRoute {
     /// in the panel. No model turn, no session event. Parameter forms are
     /// retired: `/mcp` alone is the route.
     Mcp,
-    /// The status command (contract 190): the cache-diagnostics panel — a
-    /// purely local floating-card snapshot fed by the live window's
-    /// `status_text`. No model turn, no session event; the dispatcher's
-    /// `status` builtin stays the non-interactive fallback.
-    Status,
+    /// The debug panel (REQ-SHADOW-DEBUG): the cache-diagnostics section, the
+    /// resource readout, the skill/hook sections and the newest event-log rows
+    /// in one floating card. `/status` stays an alias — the panel absorbed it.
+    /// Purely local: no model turn, no session event.
+    Debug,
     /// The vault panel command (REQ-SHADOW-040-TUI): a purely local
     /// read-only entry inventory plus the in-panel masked unlock input. No
     /// model turn, no session event; the CLI `shadow vault` face stays the
@@ -577,17 +577,17 @@ pub(crate) fn route_submit(line: &str) -> SubmitRoute {
         // the route (no argument forms).
         return SubmitRoute::Vault;
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("/status")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 190: the host-intercepted status panel — it must win over
-        // the generic slash arm so the interactive `/status` never reaches
-        // the dispatcher's readiness receipt. Same word-boundary guard:
-        // "/statusxyz" is NOT this command. Arguments are ignored (the
-        // panel has no parameter form), the `/clear` discipline.
-        let _ = rest;
-        return SubmitRoute::Status;
+    // The debug panel absorbed `/status` (REQ-SHADOW-DEBUG): both spellings
+    // reach it, with the same word-boundary guard ("/statusxyz" is NOT this
+    // command). Arguments are ignored — the panel has no parameter form.
+    for word in ["/debug", "/status"] {
+        if let Some(rest) = trimmed
+            .strip_prefix(word)
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let _ = rest;
+            return SubmitRoute::Debug;
+        }
     }
     if let Some(rest) = trimmed
         .strip_prefix("/resume")

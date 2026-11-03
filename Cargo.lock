@@ -3690,7 +3690,7 @@ dependencies = [
  "shadow-contract",
  "shadow-core",
  "shadow-daemon",
- "shadow-diag",
+ "shadow-debug",
  "shadow-execpolicy",
  "shadow-flags",
  "shadow-hooks",
@@ -3789,7 +3789,7 @@ dependencies = [
  "sha2 0.11.0",
  "shadow-agents",
  "shadow-config",
- "shadow-diag",
+ "shadow-debug",
  "shadow-execpolicy",
  "shadow-frontmatter",
  "shadow-hooks",
@@ -3832,7 +3832,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "shadow-diag"
+name = "shadow-debug"
 version = "0.1.0"
 dependencies = [
  "backtrace",
@@ -3882,6 +3882,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "shadow-debug",
  "shadow-protocol",
  "shadow-vault",
  "thiserror 1.0.69",
@@ -3948,6 +3949,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "shadow-core",
+ "shadow-debug",
  "shadow-hooks",
  "shadow-protocol",
  "shadow-vault",
@@ -4011,6 +4013,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "shadow-debug",
  "shadow-protocol",
  "thiserror 1.0.69",
  "tokio",
@@ -4028,6 +4031,7 @@ dependencies = [
  "serde_json",
  "shadow-audit",
  "shadow-contract",
+ "shadow-debug",
  "shadow-protocol",
  "thiserror 1.0.69",
  "tokio",
@@ -4043,6 +4047,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-core",
+ "shadow-debug",
  "shadow-protocol",
  "tempfile",
  "thiserror 1.0.69",
@@ -4088,6 +4093,7 @@ dependencies = [
  "serde_json",
  "shadow-audit",
  "shadow-core",
+ "shadow-debug",
  "shadow-execpolicy",
  "shadow-protocol",
  "shadow-provider",

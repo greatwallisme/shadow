@@ -219,3 +219,42 @@ main {
 .tool-card-line { margin-top: 0.4rem; font-size: 0.9em; opacity: 0.85; }
 
 .tool-card-status.interrupted { opacity: 0.7; }
+
+/* Debug panel (REQ-SHADOW-DEBUG): the third switch carrier besides the config
+   file and the TUI's /debug. Hidden until the operator asks for it, and the
+   row list is bounded in app.js — a debug stream must never grow the DOM. */
+#debug-toggle { margin-left: auto; }
+#debug-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(36rem, 45vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg, #14161a);
+  border-left: 1px solid var(--border, #2a2d33);
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  z-index: 20;
+}
+#debug-panel[hidden] { display: none; }
+#debug-head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border, #2a2d33);
+}
+#debug-head .state { margin-left: auto; }
+#debug-rows {
+  margin: 0;
+  padding: 0.4rem 0.6rem;
+  list-style: none;
+  overflow-y: auto;
+  flex: 1;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+#debug-rows li { padding: 0.1rem 0; }
+#debug-rows li.gap { opacity: 0.7; font-style: italic; }

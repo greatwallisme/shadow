@@ -174,16 +174,19 @@ pub fn retry_backoff_report(
     attempt: u32,
     wait: Duration,
     error: &crate::ProviderError,
-) -> crate::debug::DebugTraceReport {
-    crate::debug::DebugTraceReport {
-        category: shadow_protocol::DEBUG_CATEGORY_RETRY_BACKOFF,
-        message: format!(
+) -> shadow_debug::DebugEvent {
+    shadow_debug::DebugEvent::new(
+        shadow_protocol::DebugChannel::Provider,
+        format!(
             "retry attempt={} wait_ms={} class={} error={error}",
             attempt,
             wait.as_millis(),
             retry_error_class(error),
         ),
-    }
+    )
+    .field(shadow_debug::field::FIELD_ATTEMPT, attempt)
+    .field("wait_ms", wait.as_millis())
+    .field("class", retry_error_class(error))
 }
 
 /// The retryable-error family of `error` (contract 191 debug face): the

@@ -70,9 +70,6 @@ pub(crate) struct TuiAssembly {
     /// already encodes the flag (ask + flag => never), but `display_mode`
     /// consumes the boolean face.
     pub(crate) no_approve: bool,
-    /// Contract 191: the live-only debug handle (`None` without --debug);
-    /// feeds the cache_usage bridge in `drive_turn` and the config watcher.
-    pub(crate) debug_tx: Option<shadow_core::agent::DebugTraceTx>,
     /// Contract 192: true when this run CREATED the session (no resume
     /// flag) — only a fresh session earns the post-first-turn auto title.
     pub(crate) fresh_session: bool,
@@ -144,7 +141,7 @@ pub(crate) async fn build_agent(
     let provider = crate::run::build_provider_for_profile(
         None,
         config.as_ref(),
-        debug_sink.clone(),
+        debug_sink.as_ref().map(std::sync::Arc::clone),
         startup_profile,
     )?;
     let model = provider.model().to_owned();
@@ -191,7 +188,14 @@ pub(crate) async fn build_agent(
     // One slot for the session: threaded to the sandbox gate AND the tool
     // context (2026-10-03 review F-8 — the compiler forces the sharing).
     let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
-    let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
+    let sandbox = crate::sandbox_gate(
+        config.as_ref(),
+        additional_dirs.clone(),
+        debug_sink
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(shadow_debug::NullSink)),
+    )
+    .await?;
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
@@ -217,6 +221,13 @@ pub(crate) async fn build_agent(
         config.as_ref(),
         web_search,
         accepts_images,
+    )
+    // REQ-SHADOW-DEBUG: the tool layer shares the session's sink (the inert
+    // one when the session emits nothing, so no site needs a branch).
+    .with_debug_sink(
+        debug_sink
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(shadow_debug::NullSink)),
     );
     // Contract 156/186/203/204/207 and contract 164: the whole extension
     // stage (web tools → LSP route table → LSP context faces → background
@@ -268,10 +279,6 @@ pub(crate) async fn build_agent(
     // through the caller's own error face).
     let agents = shadow_config::resolve_agent_settings(config.as_ref())?;
     let boundary = crate::run::child_boundary_from(&limits);
-    // Contract 191: the handle exists only under --debug (the sink marks
-    // the flag); the slot in the caller is filled from THIS handle so the
-    // provider sink and the bridges share one forwarding path.
-    let debug = debug_sink.is_some();
     let context = Arc::new(context);
     // Agents audit AG-3, the interactive face: with no MCP wiring pending
     // this registry IS the final one — verify now. With servers pending,
@@ -299,6 +306,12 @@ pub(crate) async fn build_agent(
             collapse,
         },
     );
+    // The session's one debug sink (REQ-SHADOW-DEBUG): the provider already
+    // holds it; the loop takes it here so every core surface (memory arms,
+    // turn loop, tool dispatch) emits into the same file and fan-out.
+    if let Some(sink) = debug_sink {
+        agent = agent.with_debug_sink(sink);
+    }
     // The minimum-window gate rides the shared funnel (shadow-144 revision
     // 2026-09-26 review fix F1): below the floor the auto-compaction
     // threshold lands at zero — startup fails loud, never a silently
@@ -367,7 +380,6 @@ pub(crate) async fn build_agent(
             .with_interactive(true),
         )
     });
-    let debug_tx = debug.then(|| agent.debug_trace_tx());
     // The resume seed runs AFTER the prompt assembly armed the
     // lazy-instruction tracker (205 review F1): seed_lazy_injected_from_events
     // re-enters injected paths into the dedup set, which only exists once the
@@ -416,7 +428,6 @@ pub(crate) async fn build_agent(
             mcp_background,
             lsp_manager,
             no_approve,
-            debug_tx,
             fresh_session: false,
             startup,
             startup_profile: effective_profile,
@@ -451,7 +462,6 @@ pub(crate) async fn build_agent(
             mcp_background,
             lsp_manager,
             no_approve,
-            debug_tx,
             // The fresh-session face (contract 192): this branch IS the
             // fresh-session path — build_agent's resume arm is above.
             fresh_session: true,

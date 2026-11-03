@@ -408,10 +408,11 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_run_debug_stderr_output
     过滤: test_run_debug_stderr_output_191
   层级: 集成
-  假设 一次成功运行
+  假设 一次成功运行；一次带 `--debug` 的运行
   当 检查标准输出
   那么 `--json` 时 stdout 只有 JSON（不含任何人类可读噪声）；非 `--json` 时 stdout 干净；
-    降级与 debug 一律走 stderr 且不带 ANSI
+    降级走 stderr 且不带 ANSI；`--debug` 只在 stderr 印一行指针（档位 + 产物根），
+    行体写进项目 `.shadow/debug/events.jsonl`，stdout 仍只有数据
 
 场景: 失败面各有报告
   测试:
@@ -1240,13 +1241,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
 
 场景: 日志面
   测试:
-    过滤: test_log_file_created_with_shadow_log
+    过滤: test_log_file_created_with_trace_level
     过滤: test_log_level_default_drops_debug_lines
-    过滤: test_interactive_logs_stay_off_terminal
   层级: 集成
-  假设 一次带 `SHADOW_LOG` 的运行
+  假设 一次 `[debug] level = "trace"` 的运行；一次默认档位的运行
   当 记录
-  那么 日志文件被创建、默认级别丢掉 debug 行、交互面日志不上终端（否则会打花 TUI）
+  那么 日志文件落在项目 `.shadow/debug/logs/`、默认档位（silent 对应 warn）丢掉 debug 行；
+    终端从来不是 tracing 汇（交互面会打花 TUI，headless 面只印指针行）
 
 <!-- 来源: shadow-009 输入行编辑与历史 -->
 
@@ -1467,7 +1468,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
 
 ### Rule: cli-status-panels — 状态面板
 
-场景: 状态面板分段
+场景: 调试面板分段
   测试:
     过滤: test_render_stats_summary
     过滤: test_render_stats_empty_state
@@ -1478,10 +1479,10 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_status_panel_carries_the_hook_execution_section
     过滤: test_status_panel_carries_the_skill_activation_section
   层级: 单元
-  假设 一次状态面板渲染
+  假设 一次 `/debug` 面板渲染（`/status` 是别名）
   当 渲染
   那么 摘要有内容、空态也可渲染；钩子段报告执行轨迹、技能段显示已激活与可用；两段都有界
-    （否则面板会挤掉缓存命中率那一行）
+    （否则面板会挤掉缓存命中率那一行）；面板读的是 `/debug` 路由
 
 场景: 诊断与性能面
   测试:
@@ -1926,7 +1927,6 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
 场景: 运行期面
   测试:
     过滤: test_debug_config_reload_summary
-    过滤: test_debug_drain_survives_lag
     过滤: test_config_reload_watcher_survives_quiet_period
     过滤: test_stranded_delegation_warning
     过滤: test_memory_trail_labels_distinguish_denial_from_settle
@@ -2014,13 +2014,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_tty_fd_resolution_matches_crossterm_rule
     过滤: test_no_watchdog_outside_tui_structural
     过滤: test_orphan_owner_kill_no_cpu_burn_structural
-    过滤: test_debug_idle_arm_gated_structural
     过滤: test_probe_negotiation_after_guard_structural
   层级: 守卫
   假设 生产源码
   当 扫描
   那么 读取面不用裸 fd 就绪门；tty fd 解析与 crossterm 规则一致；TUI 之外不装 watchdog；
-    孤儿 owner 被杀不空转 CPU；debug 空闲臂受门控；探针协商在 guard 之后
+    孤儿 owner 被杀不空转 CPU；探针协商在 guard 之后（调试行不再有时间线臂可门控——
+    它已不经过时间线）
 
 场景: 回合内按键与队列
   测试:

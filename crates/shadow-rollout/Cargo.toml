@@ -21,6 +21,8 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+# The debug emission surface single source (REQ-SHADOW-DEBUG).
+shadow-debug = { path = "../shadow-debug" }
 shadow-contract = { path = "../shadow-contract" }
 shadow-audit = { path = "../shadow-audit" }
 

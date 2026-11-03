@@ -1689,6 +1689,35 @@ fn lua_tool_with(
     )
 }
 
+#[tokio::test]
+async fn test_script_tool_run_emits_one_debug_row() {
+    // REQ-SHADOW-DEBUG (通道 A): a script tool reports through the sink its
+    // ToolContext carries — no change to `shadow-core`, and `silent` never
+    // builds the row.
+    let (tool, _guard) = lua_tool_with("emit_probe", "return \"ok\"", Duration::from_secs(5));
+    let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    tool.run(&ctx, json!({})).await.expect("runs");
+    let rows = sink.rows();
+    assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
+    assert_eq!(rows[0].channel(), shadow_protocol::DebugChannel::Tools);
+    assert!(
+        rows[0].message().contains("lua tool=emit_probe"),
+        "{rows:?}"
+    );
+
+    let silent = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Silent,
+    ));
+    let quiet_ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+        .with_debug_sink(std::sync::Arc::clone(&silent) as shadow_debug::SinkHandle);
+    tool.run(&quiet_ctx, json!({})).await.expect("runs");
+    assert!(silent.rows().is_empty(), "the default level emits nothing");
+}
+
 fn drained_slot_report(ctx: &ToolContext) -> shadow_core::toolkit::LuaRunReport {
     ctx.lua_run_report()
         .lock()

@@ -32,7 +32,7 @@ pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFie
 pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,
 };
-pub use debug::{DebugSink, DebugTraceReport};
+pub use debug::{DebugSink, report};
 pub use effort::EffortLevel;
 pub use error::ProviderError;
 pub use openai::{OpenAIProvider, OpenAIProviderConfig};

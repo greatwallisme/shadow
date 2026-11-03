@@ -1,12 +1,25 @@
 spec: capability
-name: "shadow-diag"
+name: "shadow-debug"
 tags: [capability]
-satisfies: [REQ-SHADOW-047-DIAG]
+satisfies: [REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
-进程自观测（REQ-SHADOW-047）。要解决的是「单核 100%、RSS 从 84 MB 涨到 2.49 GB」这类问题可复现、
-可定位：采样 → 四条规则判定 → 尸检 bundle / metrics JSONL / crash 文件。
+调试机制的唯一定义点（REQ-SHADOW-DEBUG），分两半，共用一份词汇与一个落盘根：
+
+**发射面**——`DebugSink`（一个 trait：`level` + `emit`）、`DebugReport`（各模块自有的报告结构）、
+`DebugEvent`（一条行的类型）、`emit_if_armed`（唯一调用形状）。这一半存在的理由只有一个：
+**新模块要能自己接上调试**。入口若长在业务 crate 上（历史形态：`AgentLoop` 的 `pub(crate)` 方法），
+`shadow-lua` / `shadow-lsp` / `shadow-sandbox` / `shadow-memory` / `shadow-mcp` / `shadow-skills` /
+`shadow-hooks` / `shadow-ide` / `shadow-daemon` 九个 crate 就一个发射点也没有——不是没人想写，
+是接了也够不到。本 crate 在依赖图底部，所以「取 sink + 定义报告 + 一行发射」不需要改
+`shadow-core`、`shadow-protocol` 或本 crate。
+
+**惰性**是发射面的硬性质：`emit_if_armed` 的构造闭包在档位不发射时**不执行**。没有这一条，
+插桩只能放在冷路径，而「哪个工具慢」这类问题恰恰在热路径上。
+
+**进程自观测**——采样 → 四条规则判定 → 尸检 bundle / metrics JSONL / crash 文件。
+要解决的是「单核 100%、RSS 从 84 MB 涨到 2.49 GB」这类问题可复现、可定位。
 
 四条规则，词表单源在 `shadow-protocol::RESOURCE_ALERT_KINDS`：`spin_suspected`（热 CPU **且** 事件
 心跳停滞）、`cpu_sustained`（窗口内平均高 CPU，**不要求**心跳停滞——诚实的高负载同样是问题）、
@@ -24,9 +37,16 @@ tid，未命名线程落 `unnamed` 桶。热线程栈经信号投递到**目标*
 逐条标明，不得被读作已在真机验证。
 
 硬不变量：观测者不得成为被观测者——所有缓冲固定上界、采样默认 1 s、单核 ≤4% / RSS ≤60 MB；
-纯本地零外发，不自产会话事件（`AlertRecord` 只落诊断日志、incident bundle 与宿主 notice，会话
-重放看不到告警）；缺失值用 `None` 而非零（零会读作「有 watcher 且空闲」「这些段是空的」这类
-另一个事实）。
+纯本地零外发，不自产会话事件（`AlertRecord` 经本 crate 的 sink 落到调试事件日志与 incident
+bundle，会话重放看不到告警）；缺失值用 `None` 而非零（零会读作「有 watcher 且空闲」「这些段是
+空的」这类另一个事实）。
+
+**一个落盘根**：项目的 `.shadow/debug/` 下的 `events.jsonl`、`metrics/`、`incidents/`、`logs/`。
+历史形态是用户级 `~/.shadow/diagnostics/`——两个项目同时跑会把 metrics 混进一个家目录，而项目的
+取证也不在项目里。项目目录不可写时不落盘、只提示一次、进程继续（不偷偷改写用户目录）。
+
+**告警与普通调试行同源**：`AlertRecord` 实现 `DebugReport`，于是「采样发现自旋」与「某个工具
+跑了 8 秒」在同一种行里，面板与文件同一段渲染。
 
 ## 边界
 
@@ -34,7 +54,7 @@ tid，未命名线程落 `unnamed` 桶。热线程栈经信号投递到**目标*
 
 - 本能力契约的变更面：它自己的 crate 与其既有跨层接触点（见下方细化范围）、以及本契约文件本身
 
-细化范围（说明性，不参与边界匹配）：crates/shadow-diag/**：src/{sampler,detect,incident,metrics,ring,logring,hot_stack,symbolize,pe,panic_hook,lib}.rs 与 tests/{idle_e2e,spin_e2e}.rs
+细化范围（说明性，不参与边界匹配）：crates/shadow-debug/**：src/{sink,event,home,sampler,detect,incident,metrics,ring,logring,hot_stack,symbolize,pe,panic_hook,lib}.rs 与 tests/{idle_e2e,spin_e2e}.rs
 
 能力契约不列路径 glob：guard 把同一份变更集套给目录内全部契约，per-crate 的 glob 会让任一单 crate
 提交把其余契约判 not covered；对显式 change set 的机械执法属 task 层契约（agent-spec 项目规则）。
@@ -49,6 +69,12 @@ tid，未命名线程落 `unnamed` 桶。热线程栈经信号投递到**目标*
 - 禁用 Mach absolute time 当纳秒读（Apple Silicon 上低报约 41 倍）
 - 禁告警入会话事件流；禁把 `AlertRecord` 写进会话重放可见的位置
 - 禁对未命名辅助线程用 `comm` 当身份（裸 `std::thread::spawn` 继承进程名，会伪装成主循环）
+- 禁在 `shadow-debug` 之外的 crate 自建 sink 实现或 debug 事件类型（发射面单源）
+- 禁业务 crate 用别的方式发射调试行：不自建 `println!`/`eprintln!`，也不拿 `tracing` 扮演
+  debug（那是日志面，`log_level` 与 `level` 是两条面，混用会让面板看不到）
+- 禁给纯函数 crate（`shadow-sanitize` / `shadow-frontmatter` / `shadow-ssh` / `shadow-vault` /
+  `shadow-skills`）加 sink 参数：无状态、无耗时、无决策，需要时由**调用方**测量
+- 禁把调试产物写到用户级目录，也禁在项目目录不可写时静默改道
 
 ## 完成条件
 
@@ -356,3 +382,47 @@ tid，未命名线程落 `unnamed` 桶。热线程栈经信号投递到**目标*
   那么 以下各条同时成立：
     - 装配诊断即武装捕获，真实自旋被检测并按名归因：告警携带目标线程的栈，bundle 的 `crash.txt` 含 `hot thread stack` 块， 每帧是 `module+0x` 坐标，且该块能被 `parse_coordinates` 原样读回 （解析出的坐标数 == 帧数）。捕获信号不得是 SIGUSR2——实测原本占用它会让 手动事故面从 `true` 变 `false`
     - 空闲进程保持安静：产生了样本快照且告警数为零——观测者不得喊狼来了
+
+### Rule: debug-emission — 发射面单源与惰性
+
+发射面存在的唯一理由是可接入性：任何 crate 都能在不改业务 crate 的前提下自己发射。
+因此形态必须收敛到一套——一个 trait、一个事件类型、一个调用形状。
+
+场景: 惰性发射 等 5 项见证
+  标签: critical
+  测试:
+    过滤: test_emit_if_armed_skips_build_when_silent
+    过滤: test_emit_if_armed_builds_once_when_tracing
+    过滤: test_null_sink_builds_nothing
+    过滤: test_fields_over_cap_are_refused
+    过滤: test_new_module_emits_without_touching_lower_crates
+    过滤: test_silent_emission_cost_stays_far_below_the_budget
+    层级: 单元
+  假设 惰性发射：档位为 `silent` 的 sink；追踪档：档位为 `trace` 的 sink；空 sink：未装 sink 的模块默认面；超限字段：字段数超过上界；新模块接入：一个只依赖本 crate 的假想模块；静默开销：20 万次 silent 发射
+  当 惰性发射：调用 `emit_if_armed` 并传入计数构造闭包；追踪档：同上；空 sink：同上；超限字段：构造一条超限行；新模块接入：定义报告结构并发射；静默开销：连续调用 `emit_if_armed`
+  那么 以下各条同时成立：
+    - 惰性发射：构造闭包调用计数为零，且没有任何行产出（只断言"没有行"会让「构建后丢弃」的实现也通过）
+    - 追踪档：构造计数恰为一次，且行携带通道、消息与字段
+    - 空 sink：构造计数为零、`is_armed` 为假——模块不需要 `Option` 分支
+    - 超限字段：整条行被拒绝而不是截断（静默丢字段会让行说谎），上界本身被接受
+    - 新模块接入：接入只需该模块内部文件；`shadow-core` / `shadow-protocol` / 本 crate 零改动
+    - 静默开销：20 万次合计 < 100 ms（< 0.5 µs/次）且报告构造零次——发射面本身不得成为性能回归
+
+### Rule: debug-home-project — 项目级落盘根与告警同源
+
+调试产物属于它描述的那个项目。用户级根会让并发项目的 metrics 混在一起，也让项目的取证
+不在项目里。且告警与普通调试行必须是同一种行——否则「发现自旋」与「工具慢」落在两条互不相通的路上。
+
+场景: 项目根与不可写退化 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_debug_home_resolves_under_project_root
+    过滤: test_unwritable_root_degrades_once_without_writing
+    过滤: test_alert_record_is_a_debug_report
+    层级: 单元
+  假设 项目根：默认相对目录与绝对覆写；不可写：项目 `.shadow` 只读；告警同源：一次检测器触发
+  当 项目根：解析并创建；不可写：装配并触发一次落盘；告警同源：发射
+  那么 以下各条同时成立：
+    - 项目根：根为项目下的 `.shadow/debug`，含 `events.jsonl` / `metrics` / `incidents` / `logs` 四个名字；相对路径按项目拼接、绝对路径原样使用，两者都不读家目录
+    - 不可写：不创建任何文件、只提示一次（第二次装配不再重复）、进程继续运行而不是报错退出
+    - 告警同源：`AlertRecord` 经同一 sink 落到同一份事件日志，且与普通行共用通道与字段词汇

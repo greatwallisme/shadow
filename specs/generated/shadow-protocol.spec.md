@@ -1,11 +1,15 @@
 spec: capability
 name: "shadow-protocol"
 tags: [capability]
-satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOCOL, REQ-SHADOW-047-PROTOCOL]
+satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOCOL, REQ-SHADOW-047-PROTOCOL, REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
 事件契约与会话 wire schema 的唯一真源（合约 001/017/022/041/043/047/081/186/189/234）。
+
+另承载调试词汇的**数据面**（`debug.rs`：通道 / 档位 / 字段 / 行上限 / 截断）。发射机制
+（sink trait、report trait、文件与广播实现）在 `shadow-debug`——本 crate 只说什么词存在，
+不说谁去发，否则协议层会长出行为和 I/O。
 
 这个 crate 保证的是**跨 crate 说的必须是同一件事**：`core` / `tui` / `cli` / `sdk` / `server` 共享
 的 `Event` 模型、JSONL 会话格式、JSON-RPC wire、敏感键清单、家目录解析、代理拨号、HTTP 客户端，
@@ -43,7 +47,7 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
 
 - 本能力契约的变更面：它自己的 crate 与其既有跨层接触点（见下方细化范围）、以及本契约文件本身
 
-细化范围（说明性，不参与边界匹配）：crates/shadow-protocol/**：src/ 下 event / session / rpc / redact / http / proxy / question /
+细化范围（说明性，不参与边界匹配）：crates/shadow-protocol/**：src/ 下 event / session / rpc / redact / http / proxy / question / debug /
 
 能力契约不列路径 glob：guard 把同一份变更集套给目录内全部契约，per-crate 的 glob 会让任一单 crate
 提交把其余契约判 not covered；对显式 change set 的机械执法属 task 层契约（agent-spec 项目规则）。
@@ -58,6 +62,7 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
 - 禁自建代理解析或 `no_proxy` 匹配——`proxy.rs` 是全局代理单源（234）
 - 禁在别处重定义家目录解析——`platform.rs` 是单源（186），跨 crate 结构守 `no_local_home_reads_outside_the_single_source` 封口
 - 禁自建 JSON-RPC wire 或应答策略——`rpc.rs` 是单源（含 `respond` 与 `classify_reply`）， 任何传输面（shadow rpc / SDK handle_rpc+serve / client）不得写第二份
+- 禁在本 crate 放调试发射机制——`debug.rs` 只有数据词汇与上限；sink trait、report trait、 文件/广播实现属于 `shadow-debug`（协议层不引行为与 I/O）
 - 禁把 `AskUserQuestion` 的 wire 类型再定义一份（189 单源）
 - 禁 schema 静默变更——v1 后只能走版本化迁移（034）
 
@@ -281,6 +286,41 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
     层级: 守卫
   当 遍历五类 category 常量
   那么 适配器、backoff、config、桥接层引用同一常量集而非字面量
+
+### Rule: debug-wire — 调试词汇与行上限
+
+调试发射面的**数据**在协议层，机制在 `shadow-debug`，两者必须分得清：本 crate 只定义有什么词，
+不定义谁来发。通道是封闭枚举而非字符串——开放词表会把面板变成一组没人承诺渲染的列。
+
+场景: 通道封闭与未知名拒绝 等 4 项见证
+  测试:
+    过滤: test_channels_catalogue_matches_enum
+    过滤: test_unknown_channel_name_is_rejected
+    过滤: test_levels_catalogue_matches_enum
+    过滤: test_only_trace_and_verbose_emit
+    过滤: test_unknown_level_name_is_rejected
+    层级: 守卫
+  假设 通道目录与枚举变体；第三方传入的自定字符串；档位目录与枚举变体；退役的六值词汇 `debug`
+  当 逐项比对；解析；逐项比对；解析
+  那么 以下各条同时成立：
+    - 通道目录项与枚举变体一一对应且顺序一致，九个通道名精确相等
+    - 未知通道返回错误并点名合法集合，绝不接受第三方自定义名
+    - 档位只有一个四值词表（off/silent/trace/verbose），逐项对应
+    - 只有 trace / verbose 发射行：silent 是默认档，机制装配但一行不产
+
+场景: 行上限在 UTF-8 边界上截断 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_truncate_leaves_short_messages_alone
+    过滤: test_truncate_cuts_on_a_char_boundary
+    过滤: test_field_roundtrips_on_the_wire
+    层级: 单元
+  假设 恰在上限内的消息；远超上限的多字节消息（历史形态：单条请求体 80,936 字节）；一条字段
+  当 截断；截断；序列化再反序列化
+  那么 以下各条同时成立：
+    - 上限内的消息逐字未改
+    - 截断按 `char` 计数并带 `…[truncated]` 标记，不切开多字节字符
+    - 字段以 `key` / `value` 两键往返逐值相等
 
 ### Rule: lsp-diagnostics-injection — LSP 诊断注入面（contract 204 收编）
 

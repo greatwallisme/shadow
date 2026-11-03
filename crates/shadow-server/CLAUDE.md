@@ -11,8 +11,14 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 - `GET /ws?token=...` — 认证双向事件流（`auth.rs` `TokenAuth`；`token_auth_middleware` 前置于
   WS upgrade extractor，未认证拿不到升级）
 - `GET /metrics?token=...` — 进程资源快照（REQ-SHADOW-047-SERVE）：与 `/ws` 同一
-  `token_auth_middleware` 门；载荷由装配侧注入的 `MetricsSource` 闭包产出（server 不依赖
-  shadow-diag），仅数值与枚举词；诊断关闭时答 `{"enabled": false}`
+  `token_auth_middleware` 门；载荷由装配侧注入的 `MetricsSource` 闭包产出，仅数值与枚举词；
+  诊断关闭时答 `{"enabled": false}`
+- `GET /ws/debug?token=...` — 调试行独立通道（REQ-SHADOW-DEBUG）：同一 token 门，订阅
+  `ServeState.debug`（装配侧注入的 `shadow_debug::BroadcastSink`）。帧形 `type=debug`
+  （channel/level/message/fields，单源 `shadow_debug::frame_json`）；落后一帧
+  `type=debug_gap` 带计数并继续（文件才是持久副本）；`silent`/`off` 时先答
+  `type=debug_unavailable` 再关——一个空 socket 会被读作「暂时还没有事件」。它与 `/ws` 完全
+  分离：调试客户端不能渲染回合、不能回答审批门
 - 传输面只做一类自有决策：忙或驱动（`driver.rs` `ServeRunner` 单飞忙判定）；执行决策全在
   装配侧——`driver.rs` `ServeDriver` trait 之后的 `ServeHarness` 包装 CLI 装配好的
   `shadow_sdk::AgentHarness`（128 嵌入者先例），回合真实驱动（162）、逐事件流式推送、

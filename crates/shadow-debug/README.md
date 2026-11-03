@@ -1,4 +1,4 @@
-# shadow-diag — 运行时观测与诊断
+# shadow-debug — 运行时观测与诊断
 
 进程自观测的唯一归属：「单核 100%、内存持续上涨」类问题可复现、可定位。
 
@@ -52,23 +52,23 @@ hot thread stack (innermost first):               ← 热线程栈
 
 ```rust
 // unix only
-shadow_diag::hot_stack::install_signal_handler();
+shadow_debug::hot_stack::install_signal_handler();
 ```
 
-`shadow_diag::spawn()` 已经替你做了这件事——它内部在启动采样线程前武装，
+`shadow_debug::spawn()` 已经替你做了这件事——它内部在启动采样线程前武装，
 所以 **run / rpc / interactive / serve 四个 CLI 入口都不需要额外动作**。
 幂等（`OnceLock`），重复调用无害。
 
 自己直接调 `capture()` 的库使用者才需要显式武装。要检查状态：
 
 ```rust
-shadow_diag::hot_stack::is_armed()   // bool
+shadow_debug::hot_stack::is_armed()   // bool
 ```
 
 ### 3.2 采集
 
 ```rust
-use shadow_diag::hot_stack::{self, ThreadTarget};
+use shadow_debug::hot_stack::{self, ThreadTarget};
 
 // Linux：tid 来自 /proc/self/task/<tid>/stat；捕获时用 tgkill(pid, tid, sig)
 let stack = hot_stack::capture(ThreadTarget::Unix(tid));
@@ -123,7 +123,7 @@ shadow doctor symbols \
 
 ```
 symbolized against: target/symbolized/shadow
-  target/symbolized/shadow+0x1b9374  shadow_diag::hot_stack::unix::on_capture_signal at src/hot_stack.rs:312
+  target/symbolized/shadow+0x1b9374  shadow_debug::hot_stack::unix::on_capture_signal at src/hot_stack.rs:312
   /lib/x86_64-linux-gnu/libc.so.6+0x3fd70  <unresolved: build has no symbols for this offset>
   (1/3 frames unresolved — build without line tables for those offsets)
 ```
@@ -182,9 +182,9 @@ msvc 构建的行表只在 `.pdb` 里，GNU `addr2line` 读不了，回落到 `l
 ## 7. 验证
 
 ```bash
-cargo test -p shadow-diag                                    # 含 live e2e
-cargo clippy -p shadow-diag --all-targets
-agent-spec lifecycle --code . specs/generated/shadow-diag.spec.md
+cargo test -p shadow-debug                                    # 含 live e2e
+cargo clippy -p shadow-debug --all-targets
+agent-spec lifecycle --code . specs/generated/shadow-debug.spec.md
 ```
 
 `tests/spin_e2e.rs` 是真燃烧线程的端到端：检测 → 按名归因 → bundle 含栈 →

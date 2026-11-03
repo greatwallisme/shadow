@@ -185,7 +185,7 @@ where
                     // counts failed dispatch CYCLES (see `CircuitBreaker`),
                     // recorded once, by the stream wrapper.
                     let wait = wait_for(&mut retry_after, &mut backoff);
-                    crate::debug::report(adapter.debug_sink(), || {
+                    crate::debug::report(adapter.debug_sink(), |_level| {
                         crate::backoff::retry_backoff_report(attempt_index, wait, &error)
                     });
                     tracing::warn!(

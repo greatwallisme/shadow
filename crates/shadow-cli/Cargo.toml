@@ -45,7 +45,7 @@ tracing = { workspace = true }
 # dependency-free.
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
-shadow-diag = { path = "../shadow-diag" }
+shadow-debug = { path = "../shadow-debug" }
 # Session-id grammar for the `/resume` argument (contract 192): UUID-shaped
 # arguments match the store directly, anything else is a title match.
 uuid = { workspace = true }

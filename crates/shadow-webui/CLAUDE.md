@@ -5,6 +5,9 @@
 ## 结构
 
 - `assets/index.html` / `assets/app.js` / `assets/style.css` — 源文件即产物；`lib.rs` 编译期 `include_str!` 内嵌进 `shadow` 二进制，由 `shadow-server` 消费
+- 调试面板（REQ-SHADOW-DEBUG）：页头 `Debug` 按钮 + 固定右侧面板，连 `/ws/debug`，
+  行数上限 `MAX_DEBUG_ROWS` 并裁剪；`debug_gap`（带 drop 计数）与 `debug_unavailable`
+  两种控制帧都渲染。它是调试的三个开关载体之一（config 文件 + TUI `/debug` + 本面板）
 
 ## 边界
 

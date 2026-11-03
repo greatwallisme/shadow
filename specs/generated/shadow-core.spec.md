@@ -3824,7 +3824,10 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_subagent_context_copies_accepts_images
     过滤: test_spilled_result_registers_file_state
     过滤: test_debug_disabled_zero_emission
-    过滤: test_debug_trace_handle_is_live_only
+    过滤: test_debug_emitter_reaches_the_installed_sink
+    过滤: test_debug_emitter_is_inert_by_default
+    过滤: test_turn_reports_loop_context_and_tool_rows
+    过滤: test_gate_decision_reports_one_gating_row
     过滤: test_usage_chunks_feed_cache_diagnostics
     过滤: test_failed_first_turn_not_misclassify_second
     过滤: test_lsp_diagnostics_drain_into_turn_tail
@@ -3833,12 +3836,15 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_lua_run_report_event_lands_in_session
     过滤: test_lua_run_report_error_face
     过滤: test_non_lua_tools_emit_no_report_and_slot_never_leaks
-  假设 图像与 parts 面：一次读图回合、一次上传、以及子代理上下文；溢出结果注册文件态：一个被溢出到文件的结果；调试面：未接 debug 装配；以及一个 trace 句柄；缓存诊断：两回合各以一条 usage 分片结束；以及首个回合在 usage 之前失败；LSP 诊断注入：一次编辑后的回合；一次回合中途推送；以及缓存前缀；lua 运行报告：一次脚本工具调用、一次失败的调用、以及一个非 lua 工具
+  假设 图像与 parts 面：一次读图回合、一次上传、以及子代理上下文；溢出结果注册文件态：一个被溢出到文件的结果；调试面：未接 debug 装配；一个装了 sink 的发射句柄；默认的惰性句柄；一次带工具调用的完整回合；一次需要审批的 bash 调用；缓存诊断：两回合各以一条 usage 分片结束；以及首个回合在 usage 之前失败；LSP 诊断注入：一次编辑后的回合；一次回合中途推送；以及缓存前缀；lua 运行报告：一次脚本工具调用、一次失败的调用、以及一个非 lua 工具
   当 图像与 parts 面：处理；溢出结果注册文件态：处理；调试面：处理；缓存诊断：处理；LSP 诊断注入：注入；lua 运行报告：处理
   那么 以下各条同时成立：
     - 图像与 parts 面：图像结果投影成 parts 消息；上传路径从 PNG 头戳上尺寸；子执行上下文携带 accepts_images 位
     - 溢出结果注册文件态：该文件被注册进文件态（179 批2修订）
-    - 调试面：未接线时零发射；句柄只做实时广播、不落任何持久面
+    - 调试面：未接线时零发射且构造闭包不执行；装了 sink 时行落在 sink 上（通道随行），
+      且永远不进会话事件流——会话 JSONL 是对话记录，不是调试草稿本
+    - 一回合三通道：回合结果走 `loop`、请求构成走 `context`、工具调用走 `tools`，同一 sink
+    - 审批决策一行：ask/deny 各报一行（工具、决策、权限类）；allow 静默
     - 缓存诊断：首回合是基线、次回合给出命中率；首回合失败不得让第二回合被判错
     - LSP 诊断注入：编辑后注入；回合中途推送在下一次请求之前落到上下文；注入是**追加**——每个既有字节不变
     - lua 运行报告：排水出的运行报告作为事件进入会话；失败报告携带分类错误面；非 lua 工具不产报告，且槽里 残留的陈旧报告绝不泄漏到下一次

@@ -26,7 +26,7 @@ mod planes;
 mod title;
 mod turn;
 
-pub use self::events::DebugTraceTx;
+pub use self::events::DebugEmitter;
 use self::events::EventPlane;
 pub(crate) use self::events::EventTap;
 // The isolation-audit surface (contract 201): the inventory constants and
@@ -564,6 +564,10 @@ pub struct AgentLoop {
     /// `impl` block reaching a bare field. Every access goes through
     /// [`HookPlane`]'s methods.
     hook_plane: HookPlane,
+    /// Where debug rows go (REQ-SHADOW-DEBUG). `NullSink` until the host
+    /// installs the project's sink; never an `Option`, so no emitting site
+    /// needs a branch.
+    debug_sink: shadow_debug::SinkHandle,
 }
 
 /// Result of one provider request phase.
@@ -666,6 +670,7 @@ impl AgentLoop {
             cancel,
             last_assistant_at: None,
             hook_plane: HookPlane::new(),
+            debug_sink: Arc::new(shadow_debug::NullSink),
         };
         // The window publishes at birth: a handle taken before the first
         // turn already reports the effective window (used stays 0).
@@ -1340,18 +1345,27 @@ impl AgentLoop {
         self.budget.next_turn_id()
     }
 
-    /// The live-only debug forwarding handle (contract 191): the `--debug`
-    /// assembly forwards provider / config-reload / usage reports through
-    /// it onto the same live bus the TUI, run and rpc faces consume. The
-    /// handle is inert unless something sends through it — gating lives at
-    /// the assembly, no UI judgment sinks into core.
+    /// The debug emission handle: every core surface reports through it, and
+    /// the host decides where rows land by installing a sink. The default
+    /// (`NullSink`) is inert, so an unarmed session pays one virtual call per
+    /// site and never formats a message.
     #[must_use]
-    pub fn debug_trace_tx(&self) -> DebugTraceTx {
-        DebugTraceTx::new(
-            self.events.bus_sender(),
-            Arc::clone(self.deps.clock()),
-            self.events.debug_seq(),
-        )
+    pub fn debug_emitter(&self) -> DebugEmitter {
+        DebugEmitter::new(std::sync::Arc::clone(&self.debug_sink))
+    }
+
+    /// Installs the host's debug sink (one call at assembly). Replaces the
+    /// default `NullSink`; the handle stays cloneable.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_debug::SinkHandle) -> Self {
+        self.debug_sink = sink;
+        self
+    }
+
+    /// The installed debug sink (the tool context shares it).
+    #[must_use]
+    pub fn debug_sink(&self) -> shadow_debug::SinkHandle {
+        std::sync::Arc::clone(&self.debug_sink)
     }
 
     /// The turn id of the turn that just completed (or is in flight): the
@@ -1509,8 +1523,8 @@ impl Provider for ScriptedProvider {
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         // Contract 191: the replay reports the redacted request face when
         // the `--debug` assembly attached a sink.
-        shadow_provider::debug::report(&self.debug_sink, || {
-            shadow_provider::debug::request_report(&request)
+        shadow_provider::debug::report(&self.debug_sink, |level| {
+            shadow_provider::debug::request_report(&request, level)
         });
         Box::pin(async move {
             if !self.delay.is_zero() {

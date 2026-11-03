@@ -77,9 +77,10 @@ struct RpcShared {
     out: LineSink,
     question_gate: Arc<shadow_core::toolkit::ParkQuestionGate>,
     cancel: shadow_core::agent::CancelHandle,
-    /// The `--debug` switch (contract 191): gates the `agent.debug`
-    /// notification drain in the run handler.
-    debug: bool,
+    /// The live fan-out (REQ-SHADOW-DEBUG): `Some` when the session emits
+    /// trace rows; the run handler drains it into `agent.debug` notification
+    /// frames. `None` keeps the drain arm off entirely.
+    debug_bus: Option<Arc<shadow_debug::BroadcastSink>>,
 }
 
 impl RpcShared {
@@ -239,12 +240,15 @@ pub async fn run(
         Ok(settings) => settings,
         Err(e) => return crate::run::fail(false, &e, 2),
     };
-    let _diag = crate::diag::assemble_headless(&diag_inputs, None, false);
-    let debug_pair = crate::debug_assembly_pair(debug);
+    let _diag = crate::diag::assemble_headless(&diag_inputs, None, false, debug);
+    // The session's one sink (REQ-SHADOW-DEBUG): the provider holds it from
+    // construction, the loop takes it below, the config watcher shares it.
+    let debug_sink = diag_inputs.sink(debug);
     let provider = match crate::run::build_provider_for_profile(
         None,
         config.as_ref(),
-        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+        (debug || diag_inputs.settings.level.emits_traces())
+            .then(|| std::sync::Arc::clone(&debug_sink)),
         startup_profile,
     ) {
         Ok(provider) => provider,
@@ -299,7 +303,13 @@ pub async fn run(
     // One slot for the session: threaded to the sandbox gate AND the tool
     // context (2026-10-03 review F-8).
     let additional_dirs = shadow_core::toolkit::AdditionalDirsSlot::default();
-    let sandbox = match crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await {
+    let sandbox = match crate::sandbox_gate(
+        config.as_ref(),
+        additional_dirs.clone(),
+        std::sync::Arc::clone(&debug_sink),
+    )
+    .await
+    {
         Ok(sandbox) => sandbox,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));
@@ -353,7 +363,9 @@ pub async fn run(
     // Contract 193 review: rpc never persists a session file, so no
     // checkpoint line could ever index the backup blobs — the engine
     // stands down for this face instead of leaking unindexed blobs.
-    .without_file_history();
+    .without_file_history()
+    // REQ-SHADOW-DEBUG: the tool layer shares the session's sink.
+    .with_debug_sink(std::sync::Arc::clone(&debug_sink));
     // Contract 156/161/183/203/204/207 and contract 164: the extension stage
     // (web tools → awaited MCP aggregate → LSP → Lua) lives in ONE shared home
     // now. The MCP reports ride the `mcp.servers` rpc method (contract 183),
@@ -504,16 +516,13 @@ pub async fn run(
         ))
     });
 
-    if let Some((slot, _)) = &debug_pair {
+    agent = agent.with_debug_sink(std::sync::Arc::clone(&debug_sink));
+    if debug_sink.is_armed() {
         // Contract 191 (review fix): the rpc face wires the SAME config
-        // hot-reload watcher interactive does — the slot alone left the
-        // spec's "interactive/rpc 装配 019 watcher" promise half-delivered
-        // (config_reload frames never fired over rpc).
-        let tx = agent.debug_trace_tx();
-        crate::fill_debug_slot(slot, tx.clone());
+        // hot-reload watcher interactive does, sharing the session sink.
         crate::run::spawn_config_reload_debug_watcher(
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            tx,
+            debug_sink,
         );
     }
     let shared = RpcShared {
@@ -523,9 +532,9 @@ pub async fn run(
         out: out_lane,
         question_gate,
         cancel,
-        // Contract 191: the rpc face forwards debug traces as
-        // `agent.debug` notification frames on the outbound lane.
-        debug,
+        // The rpc face forwards debug rows as `agent.debug` notification
+        // frames on the outbound lane.
+        debug_bus: diag_inputs.broadcast(debug),
     };
 
     // Contract 228: the rpc face arms the SAME extension watcher the
@@ -780,7 +789,7 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
             } else {
                 // Contract 191: subscribe BEFORE the turn so the live-only
                 // rows emitted during dispatch are all caught by the drain.
-                let mut debug_rx = shared.debug.then(|| agent.subscribe());
+                let mut debug_rx = shared.debug_bus.as_ref().map(|bus| bus.subscribe());
                 match agent.run_turn().await {
                     Ok(mut events) => {
                         // Contract 160: a successful turn feeds the
@@ -894,23 +903,17 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                         while let Some(rx) = debug_rx.as_mut() {
                             match rx.try_recv() {
                                 Ok(event) => {
-                                    if let shadow_protocol::EventKind::DebugTrace {
-                                        category,
-                                        message,
-                                    } = event.kind
-                                    {
-                                        // The outbound-notification single
-                                        // source — the same shape the
-                                        // gate's `agent.question` frame
-                                        // rides above.
-                                        shared.write_line(&rpc::notification_envelope(
-                                            "agent.debug",
-                                            &json!({
-                                                "category": category,
-                                                "message": message,
-                                            }),
-                                        ));
-                                    }
+                                    // The outbound-notification single
+                                    // source — the same shape the gate's
+                                    // `agent.question` frame rides above.
+                                    let level = shared.debug_bus.as_deref().map_or(
+                                        shadow_debug::DebugLevel::Off,
+                                        shadow_debug::DebugSink::level,
+                                    );
+                                    shared.write_line(&rpc::notification_envelope(
+                                        "agent.debug",
+                                        &shadow_debug::frame_value(&event, level),
+                                    ));
                                 }
                                 // Empty/closed end the drain (the rows
                                 // already forwarded stay forwarded). A
@@ -1189,7 +1192,7 @@ mod tests {
                 out: out_lane,
                 question_gate,
                 cancel,
-                debug: false,
+                debug_bus: None,
             },
             written,
         }
@@ -1204,14 +1207,15 @@ mod tests {
         // Contract 191: a --debug rpc session forwards the provider's
         // request trace as an `agent.debug` notification frame on the
         // outbound lane, ordered BEFORE the run's reply.
-        let slot: Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>> =
-            Arc::new(std::sync::OnceLock::new());
-        let sink_slot = Arc::clone(&slot);
-        let sink = shadow_provider::DebugSink::new(move |report| {
-            if let Some(tx) = sink_slot.get() {
-                tx.send(report.category, report.message);
-            }
-        });
+        // One broadcast sink feeds the provider AND the rpc drain: the
+        // production shape is a Tee, but a single fan-out is enough to prove
+        // the notification path.
+        let bus = Arc::new(shadow_debug::BroadcastSink::new(
+            shadow_debug::DebugLevel::Trace,
+            64,
+        ));
+        let sink: shadow_provider::DebugSink =
+            std::sync::Arc::clone(&bus) as shadow_provider::DebugSink;
         let scripted = ScriptedProvider::new(
             "rpc",
             vec![vec![shadow_provider::ProviderChunk::Text {
@@ -1220,11 +1224,7 @@ mod tests {
         )
         .with_debug_sink(sink);
         let mut fixture = fixture(shared_agent(Arc::new(scripted)));
-        fixture.shared.debug = true;
-        {
-            let agent = fixture.shared.agent.lock().await;
-            let _unused = slot.set(agent.debug_trace_tx());
-        }
+        fixture.shared.debug_bus = Some(bus);
         let reply = answer_line(
             &fixture.shared.clone(),
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
@@ -1239,9 +1239,8 @@ mod tests {
             serde_json::from_str(notification).expect("the frame is JSON");
         assert_eq!(value["jsonrpc"], "2.0");
         assert_eq!(
-            value["params"]["category"],
-            shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST,
-            "the provider request trace forwards"
+            value["params"]["channel"], "provider",
+            "the provider request row forwards"
         );
         assert!(
             value["params"]["message"]
@@ -1430,7 +1429,7 @@ mod tests {
                 out: out_lane,
                 question_gate,
                 cancel,
-                debug: false,
+                debug_bus: None,
             },
             written,
         }
@@ -1695,7 +1694,7 @@ mod tests {
                 out: super::LineSink::new(Arc::new(|_line: &str| {})),
                 question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
-                debug: false,
+                debug_bus: None,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
@@ -1775,7 +1774,7 @@ mod tests {
                 out: super::LineSink::new(Arc::new(|_line: &str| {})),
                 question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
-                debug: false,
+                debug_bus: None,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
         };

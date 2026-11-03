@@ -89,6 +89,37 @@ async fn test_pre_tool_use_blocked() {
 }
 
 #[tokio::test]
+async fn test_hook_run_emits_one_debug_row() {
+    // REQ-SHADOW-DEBUG: a synchronous hook run reports one row carrying the
+    // event, the label and its duration — a successful hook's cost otherwise
+    // lives only in the bounded in-memory trail.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Command(shell_argv("true")),
+        )
+        .matching("read"),
+    ));
+    let sink = Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new())
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    let mut context = ctx();
+    context.payload = EventPayload::tool(Some("read".to_owned()));
+    runner
+        .run(HookEvent::PreToolUse, &context, Some("read"))
+        .await
+        .expect("runs");
+    let rows = sink.rows();
+    assert_eq!(rows.len(), 1, "one row per synchronous run: {rows:?}");
+    assert_eq!(rows[0].channel(), shadow_debug::DebugChannel::Hooks);
+    assert!(rows[0].message().contains("hook pre_tool_use"), "{rows:?}");
+    assert!(rows[0].message().contains("status=ran"), "{rows:?}");
+}
+
+#[tokio::test]
 async fn test_config_change_exit_two_is_plain_failure() {
     // The exit-2 veto is RETIRED (2026-09-23 audit fix): `config_change` has
     // no dispatch face in v1 — contract 184 F2 rejects its config section —

@@ -23,6 +23,8 @@ tokio = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol", features = ["tokio-process"] }
+# The debug emission surface single source (REQ-SHADOW-DEBUG).
+shadow-debug = { path = "../shadow-debug" }
 # The `vault://` reference vocabulary single source: hook env values and
 # HTTP header values resolve at dispatch through this crate's types
 # (REQ-SHADOW-040), never a copied parser.

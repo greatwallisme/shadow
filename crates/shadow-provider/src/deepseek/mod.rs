@@ -304,7 +304,9 @@ impl Provider for DeepSeekProvider {
             // Contract 191: one redacted request summary per dispatch cycle.
             // The body is fixed across retry attempts, so it is built once
             // instead of re-serializing the whole history per attempt.
-            crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
+            crate::debug::report(&self.debug_sink, |level| {
+                crate::debug::request_report(&request, level)
+            });
             let body = self.build_body(&request);
             crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
@@ -758,17 +760,20 @@ mod tests {
         handle.join().expect("server thread joins");
     }
 
-    /// Captures debug reports into a shared vec (contract 191 test seam).
+    /// Captures debug rows through `shadow-debug`'s own collecting sink — a
+    /// local capture type here would be the second sink implementation the
+    /// contract forbids.
     fn debug_capture() -> (
-        std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>>,
+        std::sync::Arc<shadow_debug::CollectingSink>,
         crate::debug::DebugSink,
     ) {
-        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink_reports = std::sync::Arc::clone(&reports);
-        let sink = crate::debug::DebugSink::new(move |report| {
-            sink_reports.lock().expect("capture lock").push(report);
-        });
-        (reports, sink)
+        let sink = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+            shadow_debug::DebugLevel::Trace,
+        ));
+        (
+            std::sync::Arc::<shadow_debug::CollectingSink>::clone(&sink),
+            sink,
+        )
     }
 
     #[tokio::test]
@@ -789,19 +794,21 @@ mod tests {
             .expect("stream starts");
         while stream.next().await.is_some() {}
         thread.join().expect("server thread joins");
-        let reports = reports.lock().expect("capture lock");
+        let reports = reports.rows();
         assert!(
             reports.iter().any(|report| {
-                report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST
-                    && report.message.contains("model=deepseek-v4-flash")
-                    && report.message.contains("messages=1")
+                report.channel() == shadow_protocol::DebugChannel::Provider
+                    && report
+                        .message()
+                        .starts_with("request model=deepseek-v4-flash")
+                    && report.message().contains("messages=1")
             }),
             "request trace with model and count expected: {reports:?}"
         );
         assert!(
             reports.iter().any(|report| {
-                report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_RESPONSE
-                    && report.message.contains("hit=3")
+                report.channel() == shadow_protocol::DebugChannel::Provider
+                    && report.message().contains("hit=3")
             }),
             "response trace with usage counts expected: {reports:?}"
         );
@@ -822,23 +829,23 @@ mod tests {
         })]);
         let _stream = provider.stream_chat(request).await.expect("stream starts");
         thread.join().expect("server thread joins");
-        let reports = reports.lock().expect("capture lock");
+        let reports = reports.rows();
         assert!(
             reports
                 .iter()
-                .any(|report| report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST),
+                .any(|report| report.message().starts_with("request model=")),
             "a request trace fired: {reports:?}"
         );
-        for report in reports.iter() {
+        for report in &reports {
             assert!(
-                !report.message.contains("api_key"),
+                !report.message().contains("api_key"),
                 "the sensitive field name must not appear: {}",
-                report.message
+                report.message()
             );
             assert!(
-                !report.message.contains("sk-secret-value"),
+                !report.message().contains("sk-secret-value"),
                 "the secret value must not appear: {}",
-                report.message
+                report.message()
             );
         }
     }
@@ -870,13 +877,12 @@ mod tests {
         let provider = provider_at(format!("http://{addr}")).with_debug_sink(sink);
         let _ = provider.stream_chat(mock_request()).await;
         handle.join().expect("server thread joins");
-        let reports = reports.lock().expect("capture lock");
+        let reports = reports.rows();
         assert!(
             reports.iter().any(|report| {
-                report.category == shadow_protocol::DEBUG_CATEGORY_RETRY_BACKOFF
-                    && report.message.contains("attempt=0")
-                    && report.message.contains("wait_ms=")
-                    && report.message.contains("class=rate_limited")
+                report.message().contains("retry attempt=0")
+                    && report.message().contains("wait_ms=")
+                    && report.message().contains("class=rate_limited")
             }),
             "retry trace with attempt, delay and class expected: {reports:?}"
         );

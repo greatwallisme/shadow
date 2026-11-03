@@ -557,12 +557,11 @@ async fn test_warmup_failure_reports_diagnostic() {
         base_url: format!("{base_url}/v1"),
         ..AnthropicConfig::claude_sonnet()
     };
-    let reports: std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>> =
-        std::sync::Arc::default();
-    let sink_reports = std::sync::Arc::clone(&reports);
-    let sink = crate::debug::DebugSink::new(move |report| {
-        sink_reports.lock().expect("sink lock").push(report);
-    });
+    let reports = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let sink: crate::debug::DebugSink =
+        std::sync::Arc::<shadow_debug::CollectingSink>::clone(&reports);
     let provider = AnthropicProvider::with_credential(
         config,
         crate::credential::Secret::new("test-key".to_owned()),
@@ -584,11 +583,11 @@ async fn test_warmup_failure_reports_diagnostic() {
         WarmupStatus::Failed,
         "the rejected warm-up is terminal"
     );
-    let reports = reports.lock().expect("sink lock");
+    let reports = reports.rows();
     assert!(
         reports.iter().any(|report| {
-            report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_WARMUP
-                && report.message.contains("status=Failed")
+            report.channel() == shadow_protocol::DebugChannel::Provider
+                && report.message().contains("warmup status=Failed")
         }),
         "the warm-up failure reaches the debug face: {reports:?}"
     );
@@ -1366,12 +1365,11 @@ async fn test_anthropic_warm_up_invoked_production() {
         base_url: format!("{base_url}/v1"),
         ..AnthropicConfig::claude_sonnet()
     };
-    let reports: std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>> =
-        std::sync::Arc::default();
-    let sink_reports = std::sync::Arc::clone(&reports);
-    let sink = crate::debug::DebugSink::new(move |report| {
-        sink_reports.lock().expect("sink lock").push(report);
-    });
+    let reports = std::sync::Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let sink: crate::debug::DebugSink =
+        std::sync::Arc::<shadow_debug::CollectingSink>::clone(&reports);
     let provider = AnthropicProvider::with_credential(
         config,
         crate::credential::Secret::new("test-key".to_owned()),
@@ -1395,11 +1393,11 @@ async fn test_anthropic_warm_up_invoked_production() {
     );
     // The warm-up outcome reaches the debug face on the success path too
     // (review 2026-09-25 PR-2/PR-10 — both outcomes are reported).
-    let reports = reports.lock().expect("sink lock");
+    let reports = reports.rows();
     assert!(
         reports.iter().any(|report| {
-            report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_WARMUP
-                && report.message.contains("status=Warmed")
+            report.channel() == shadow_protocol::DebugChannel::Provider
+                && report.message().contains("warmup status=Warmed")
         }),
         "the successful warm-up reaches the debug face: {reports:?}"
     );

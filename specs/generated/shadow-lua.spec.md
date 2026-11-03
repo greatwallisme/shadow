@@ -272,6 +272,22 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - decision 非字符串：失败文本点名 `decision` 字段必须是字符串，而不是静默投影成 exit 0 的空操作 ——一张写错的决策表会读成「放行」
     - 表无法序列化：失败文本点名序列化失败及其原因，而不是落回「类型不对」
 
+### Rule: lua-tool-debug-row — 脚本工具的调试行
+
+脚本工具是用户代码，除了工具卡上的总耗时没有任何测量。通道 A（`ToolContext` 携带的 sink）
+让本 crate 自己发射，不需要改 `shadow-core`。
+
+场景: 每次脚本调用一行 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_script_tool_run_emits_one_debug_row
+    层级: 单元
+  假设 一个装了 `CollectingSink` 的 ToolContext（trace 档）；同一次运行但 sink 是 silent
+  当 执行脚本工具
+  那么 以下各条同时成立：
+    - 恰好一行、通道为 `tools`，消息点名工具与耗时字段
+    - silent 档一行都不产：默认会话不付构造成本
+
 ### Rule: stdlib-fs — 文件面与根序
 
 场景: 基本读写 等 6 项见证

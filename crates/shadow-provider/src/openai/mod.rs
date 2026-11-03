@@ -407,7 +407,9 @@ impl Provider for OpenAIProvider {
             // Contract 191: one redacted request summary per dispatch cycle (the
             // body is fixed across retry attempts) — build it once instead of
             // re-serializing the message history per attempt.
-            crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
+            crate::debug::report(&self.debug_sink, |level| {
+                crate::debug::request_report(&request, level)
+            });
             let body = self.build_body(&request);
             crate::reliability::run_reliable_dispatch(self, &body, None).await
         })
@@ -445,9 +447,12 @@ impl crate::reliability::ReliableAdapter for OpenAIProvider {
             if let Err(ProviderError::ParamRejected { param }) = &result {
                 // The adapter's discovery arm already recorded the capability;
                 // the operator-facing trace records the adaptation itself.
-                crate::debug::report(&self.debug_sink, || crate::debug::DebugTraceReport {
-                    category: "param_adapted",
-                    message: format!("endpoint rejected optional param {param}; stripped"),
+                crate::debug::report(&self.debug_sink, |_level| {
+                    shadow_debug::DebugEvent::new(
+                        shadow_protocol::DebugChannel::Provider,
+                        format!("endpoint rejected optional param {param}; stripped"),
+                    )
+                    .field("param", param)
                 });
             }
             result

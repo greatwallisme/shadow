@@ -133,7 +133,7 @@ fn thread_roles(previous: &RawSample, current: &RawSample, wall_ns: u128) -> Opt
         }
         let bucket = if thread.name.starts_with("tokio-rt") {
             &mut roles.runtime_milli_pct
-        } else if thread.name == "shadow-diag" {
+        } else if thread.name == "shadow-debug" {
             &mut roles.diagnostics_milli_pct
         } else if thread.name.starts_with("shadow-watch") || thread.name.starts_with("notify-rs") {
             &mut roles.watcher_milli_pct
@@ -236,7 +236,7 @@ pub(crate) fn spawn_lag_probe(
     })
 }
 
-/// The sampler thread: a dedicated OS thread (named `shadow-diag`, so the
+/// The sampler thread: a dedicated OS thread (named `shadow-debug`, so the
 /// per-thread attribution table names the observer itself) that samples,
 /// runs the detector and does every file write. Off the async runtime on
 /// purpose: the observer's procfs reads and appends must never compete with
@@ -250,7 +250,7 @@ pub(crate) fn spawn_sampler_thread(
     on_alert: impl Fn(&AlertRecord) + Send + Sync + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("shadow-diag".to_owned())
+        .name("shadow-debug".to_owned())
         .spawn(move || {
             let interval = shared.config.sample_interval;
             let mut sampler = Sampler::new();
@@ -897,7 +897,7 @@ mod tests {
                 },
                 RawThread {
                     tid: 4,
-                    name: "shadow-diag".to_owned(),
+                    name: "shadow-debug".to_owned(),
                     cpu_time_ns: 0,
                 },
                 RawThread {
@@ -927,7 +927,7 @@ mod tests {
                 },
                 RawThread {
                     tid: 4,
-                    name: "shadow-diag".to_owned(),
+                    name: "shadow-debug".to_owned(),
                     cpu_time_ns: 10_000_000,
                 },
                 RawThread {

@@ -258,6 +258,26 @@ satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE]
     - 有 token 返回快照：返回 200 且 JSON 含最新 RSS/CPU/uptime/告警计数
     - 端点清单契约：/metrics 在册且鉴权级别为 token
 
+### Rule: debug-channel — `/ws/debug` 独立通道
+
+调试行不搭会话流：它自己的 socket、自己的鉴权门、自己的背压语义。混进 `/ws` 会让调试客户端
+有机会渲染一个回合，或回答一个审批门。
+
+场景: 带 token 流式收行、无 token 拒绝 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_ws_debug_streams_rows_and_refuses_without_token
+    过滤: test_ws_debug_says_why_it_is_empty_at_silent
+    层级: 集成
+  假设 一个 armed 的调试 fan-out 与一个 silent 会话
+  当 分别连接 `/ws/debug`
+  那么 以下各条同时成立：
+    - 无 token 握手被拒（与 `/ws` 同一道 token 门）
+    - armed：行以 `type=debug` 帧到达，携带 channel / level / message
+    - silent：先收到一帧 `type=debug_unavailable` 说明原因，随后关闭——空 socket 会被读作
+      「暂时还没有事件」
+    - 落后时收到一帧 `type=debug_gap` 带 drop 计数，且继续接收仍保留的行（文件才是持久副本）
+
 ### Rule: serve-seq — 会话级序号
 
 场景: 重连后 seq 继续 等 4 项见证

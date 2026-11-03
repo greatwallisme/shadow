@@ -68,6 +68,10 @@ pub struct Sandbox {
     config: SandboxConfig,
     /// Container runtime selected at init (container mode only).
     runtime: Option<&'static str>,
+    /// The session's debug sink (REQ-SHADOW-DEBUG): one row per sandboxed
+    /// run, naming the mode and the wall time. Inert until the host installs
+    /// one.
+    debug: shadow_debug::SinkHandle,
 }
 
 /// Process-level deadline for one sandboxed run (contracts 122/126): a
@@ -132,6 +136,15 @@ impl Sandbox {
     /// Returns [`Error::Init`] when the configured isolation backend is
     /// unavailable (e.g. `bwrap` not on PATH): the caller must surface
     /// this explicitly, never downgrade to [`Mode::LocalDirect`].
+    /// Installs the session's debug sink (REQ-SHADOW-DEBUG). Channel B: the
+    /// sandbox is constructed at assembly, so it takes the sink there rather
+    /// than growing a parameter on every `run` call site.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_debug::SinkHandle) -> Self {
+        self.debug = sink;
+        self
+    }
+
     pub async fn init(config: SandboxConfig) -> Result<Self, Error> {
         // Review round 2 (R3): a DECLARED config root that does not exist at
         // init is a configuration typo — fail loudly here, not silently at
@@ -152,6 +165,7 @@ impl Sandbox {
             Mode::LocalDirect => Ok(Self {
                 config,
                 runtime: None,
+                debug: std::sync::Arc::new(shadow_debug::NullSink),
             }),
             Mode::Bubblewrap => {
                 for path in config.writable.iter().chain(config.readonly.iter()) {
@@ -171,6 +185,7 @@ impl Sandbox {
                 Ok(Self {
                     config,
                     runtime: None,
+                    debug: std::sync::Arc::new(shadow_debug::NullSink),
                 })
             }
             Mode::Container => {
@@ -206,6 +221,7 @@ impl Sandbox {
                 Ok(Self {
                     config,
                     runtime: Some(runtime),
+                    debug: std::sync::Arc::new(shadow_debug::NullSink),
                 })
             }
         }
@@ -531,6 +547,33 @@ impl Sandbox {
     ///
     /// The same faces [`Self::run_with_timeout`] documents.
     async fn run_wrapped(
+        &self,
+        wrapped: &[String],
+        run_timeout: Duration,
+        cwd: &Path,
+    ) -> Result<ExecOutcome, Error> {
+        let started = std::time::Instant::now();
+        let outcome = self.run_wrapped_inner(wrapped, run_timeout, cwd).await;
+        // REQ-SHADOW-DEBUG (tools channel): a sandboxed run reports its mode
+        // and wall time — the one fact the tool card cannot show is which
+        // isolation backend actually ran.
+        let ok = outcome.is_ok();
+        let mode = format!("{:?}", self.config.mode);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        shadow_debug::emit_if_armed(&*self.debug, || {
+            shadow_debug::DebugEvent::new(
+                shadow_debug::DebugChannel::Tools,
+                format!("sandbox mode={mode} ok={ok} duration_ms={elapsed_ms}"),
+            )
+            .field("mode", &mode)
+            .field(shadow_debug::field::FIELD_OK, ok)
+            .field(shadow_debug::field::FIELD_DURATION_MS, elapsed_ms)
+        });
+        outcome
+    }
+
+    /// The run body (measured by the wrapper above).
+    async fn run_wrapped_inner(
         &self,
         wrapped: &[String],
         run_timeout: Duration,

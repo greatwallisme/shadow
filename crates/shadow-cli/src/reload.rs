@@ -922,10 +922,10 @@ pub(crate) fn spawn_extension_reload_watcher_tuned(
             // Publish the watcher's queue state into the diagnostics face so
             // the NEXT incident of this class is legible from the metrics log
             // instead of requiring an attach to the live process.
-            shadow_diag::register_watcher();
+            shadow_debug::register_watcher();
             let observer: shadow_config::reload::watcher::EventObserver =
                 std::sync::Arc::new(|events: u64, dropped: u64| {
-                    shadow_diag::record_watcher_events(events, dropped);
+                    shadow_debug::record_watcher_events(events, dropped);
                 });
             // The phase face (2026-10-24): the watcher reports which step it
             // is in, so a spin alert names the LOOP and not just the thread —
@@ -935,7 +935,7 @@ pub(crate) fn spawn_extension_reload_watcher_tuned(
             // (the closure travels down, the mark lives here).
             let phase: shadow_config::reload::watcher::PhaseObserver =
                 std::sync::Arc::new(|label: &'static str| {
-                    shadow_diag::WATCHER_PHASE.enter(label);
+                    shadow_debug::WATCHER_PHASE.enter(label);
                 });
             let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch_with_phase_observer(
                 &roots,

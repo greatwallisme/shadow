@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-sandbox"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-SANDBOX]
+satisfies: [REQ-SHADOW-010-SANDBOX, REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
@@ -158,6 +158,19 @@ Linux 路径。
     - 超时参数生效：返回含「deadline」的错误且总耗时小于 2 秒（不等待完整 5 秒）
     - gate 透传注入的期限：返回错误且总耗时小于 2 秒——工具层配置的期限在沙箱路径上同样生效
     - 超时消息报实际生效期限：消息含实际截止值（期限减收割储备）而非名义期限
+
+### Rule: sandbox-debug-row — 每次运行一行
+
+沙箱路径与 direct 路径的差别（哪个隔离后端真正跑了）在工具卡上看不到。
+
+场景: 每次运行一行 等 1 项见证
+  标签: critical
+  测试:
+    过滤: test_sandboxed_run_emits_one_tools_row
+    层级: 集成
+  假设 一个装了 `CollectingSink` 的沙箱；一个未装 sink 的默认沙箱
+  当 各运行一条命令
+  那么 前者恰好一行、通道为 `tools`、message 含隔离模式；后者静默（默认惰性，不 panic）
 
 ### Rule: gate-adapter — core 适配面
 

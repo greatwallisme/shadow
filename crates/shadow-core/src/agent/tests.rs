@@ -5805,6 +5805,45 @@ async fn test_ask_decision_emits_permission_request_event() {
 }
 
 #[tokio::test]
+async fn test_gate_decision_reports_one_gating_row() {
+    // REQ-SHADOW-DEBUG (gating channel): an ask/deny decision is a decision
+    // point, so it reports one row naming the tool, the decision and the
+    // permission kind. An allow stays silent (the tool is the backstop).
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![
+            vec![bash_command("npm install lodash")],
+            vec![text_chunk("done")],
+        ],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let gate = Arc::new(crate::PolicyGate::new(
+        shadow_execpolicy::PermissionModel::default(),
+    ));
+    let sink = Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let context = Arc::new(
+        ToolContext::new(cwd, std::env::temp_dir())
+            .with_permission(gate)
+            .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle),
+    );
+    let mut loop_ = AgentLoop::new(provider, registry, context)
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    loop_.inject("install").expect("injects");
+    loop_.run_turn().await.expect("turn succeeds");
+    let rows = sink.rows();
+    let gating: Vec<_> = rows
+        .iter()
+        .filter(|row| row.channel() == shadow_debug::DebugChannel::Gating)
+        .collect();
+    assert_eq!(gating.len(), 1, "exactly one gating row: {rows:?}");
+    assert!(gating[0].message().contains("tool=bash"), "{gating:?}");
+    assert!(gating[0].message().contains("decision=ask"), "{gating:?}");
+}
+
+#[tokio::test]
 async fn test_deny_decision_emits_permission_denied_event() {
     // Under `--no-approve` a would-ask command is denied and the denial is
     // observable (contract 035).
@@ -14267,11 +14306,40 @@ async fn test_debug_disabled_zero_emission() {
     }
 }
 
-#[tokio::test]
-async fn test_debug_trace_handle_is_live_only() {
-    // Contract 191: the handle broadcasts to subscribers and touches
-    // nothing else — the seq counter orders the rows, and the
-    // persistence Vec stays out of the path entirely.
+#[test]
+fn test_debug_emitter_reaches_the_installed_sink() {
+    // REQ-SHADOW-DEBUG: a core surface emits through the loop's handle, and
+    // the row lands on the SINK the host installed — never on the session
+    // event stream (the JSONL is the conversation record).
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        Vec::new(),
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let sink = Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    let loop_ = AgentLoop::new(provider, registry, context)
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    let debug = loop_.debug_emitter();
+    debug.emit(shadow_protocol::DebugChannel::Context, "cache_usage hit=1");
+    debug.emit(shadow_protocol::DebugChannel::Context, "cache_usage hit=2");
+    let rows = sink.rows();
+    assert_eq!(rows.len(), 2, "both rows reach the sink");
+    assert!(
+        rows.iter()
+            .all(|row| row.channel() == shadow_protocol::DebugChannel::Context),
+        "the channel rides the row"
+    );
+    assert_eq!(rows[0].message(), "cache_usage hit=1");
+}
+
+#[test]
+fn test_debug_emitter_is_inert_by_default() {
+    // The default assembly installs nothing: a `NullSink` answers `armed`
+    // false, so `emit_with` never runs its builder (one virtual call).
     let (cwd, _guard) = temp_cwd();
     let provider = Arc::new(super::ScriptedProvider::new(
         "deepseek-v4-flash",
@@ -14280,31 +14348,77 @@ async fn test_debug_trace_handle_is_live_only() {
     let registry = Arc::new(builtin_registry());
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
     let loop_ = AgentLoop::new(provider, registry, context);
-    let mut rx = loop_.subscribe();
-    let tx = loop_.debug_trace_tx();
-    tx.send(
-        shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
-        String::from("hit=1"),
+    let debug = loop_.debug_emitter();
+    assert!(!debug.armed());
+    let mut built = false;
+    debug.emit_with(shadow_protocol::DebugChannel::Loop, || {
+        built = true;
+        "never".to_owned()
+    });
+    assert!(!built, "the builder never runs behind the default sink");
+}
+
+#[tokio::test]
+async fn test_turn_reports_loop_context_and_tool_rows() {
+    // REQ-SHADOW-DEBUG: one full turn reports on three channels through the
+    // ONE sink — the turn outcome (loop), the request composition (context)
+    // and the tool call (tools). None of them may enter the session event
+    // stream.
+    let (cwd, _guard) = temp_cwd();
+    std::fs::write(cwd.join("notes.txt"), "hello\n").expect("fixture writes");
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![read_call()], vec![text_chunk("done")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let sink = Arc::new(shadow_debug::CollectingSink::new(
+        shadow_debug::DebugLevel::Trace,
+    ));
+    // The production assembly installs the sink on BOTH faces (the context
+    // carries it to tool crates, the loop carries it to the turn/gating
+    // sites); the test mirrors that pair.
+    let context = Arc::new(
+        ToolContext::new(cwd, std::env::temp_dir())
+            .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle),
     );
-    tx.send(
-        shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
-        String::from("hit=2"),
-    );
-    let mut rows = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        rows.push(event);
-    }
-    assert_eq!(rows.len(), 2, "both rows reach the live bus");
+    let mut loop_ = AgentLoop::new(provider, registry, context)
+        .with_debug_sink(std::sync::Arc::clone(&sink) as shadow_debug::SinkHandle);
+    loop_.inject("read the file").expect("injects");
+    let events = loop_.run_turn().await.expect("turn succeeds");
+
+    let rows = sink.rows();
+    let channels: Vec<shadow_debug::DebugChannel> =
+        rows.iter().map(shadow_debug::DebugEvent::channel).collect();
     assert!(
-        rows.iter()
-            .all(|event| matches!(event.kind, EventKind::DebugTrace { .. })),
-        "only debug traces"
+        channels.contains(&shadow_debug::DebugChannel::Loop),
+        "the turn outcome row: {rows:?}"
     );
-    assert_eq!(rows[0].seq, 1);
-    assert_eq!(rows[1].seq, 2);
-    assert_eq!(
-        rows[0].turn_id, "debug",
-        "a live-only row belongs to no turn"
+    assert!(
+        channels.contains(&shadow_debug::DebugChannel::Context),
+        "the request composition row: {rows:?}"
+    );
+    assert!(
+        channels.contains(&shadow_debug::DebugChannel::Tools),
+        "the tool call row: {rows:?}"
+    );
+    let tool_row = rows
+        .iter()
+        .find(|row| row.channel() == shadow_debug::DebugChannel::Tools)
+        .expect("tool row");
+    assert!(tool_row.message().contains("tool=read"), "{tool_row:?}");
+    let loop_row = rows
+        .iter()
+        .find(|row| row.channel() == shadow_debug::DebugChannel::Loop)
+        .expect("loop row");
+    assert!(
+        loop_row.message().starts_with("turn outcome=ok"),
+        "{loop_row:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DebugTrace { .. })),
+        "no debug row enters the session event stream"
     );
 }
 
@@ -20370,7 +20484,6 @@ fn test_event_plane_owns_the_emission_pipeline() {
         "open_delta: Option<",
         "event_tap: Option<",
         "pending_events: Vec<",
-        "debug_seq: Arc<",
         "live_forwarded: std::collections::HashSet<",
         "event_bus: tokio::sync::broadcast::Sender<",
     ] {
@@ -20394,8 +20507,8 @@ fn test_event_plane_owns_the_emission_pipeline() {
         .collect();
     assert_eq!(
         fields.len(),
-        8,
-        "the plane owns exactly the eight event fields: {fields:?}"
+        7,
+        "the plane owns exactly the seven event fields: {fields:?}"
     );
     // Any visibility prefix counts (`pub`, `pub(super)`, `pub(crate)`):
     // a plane field reachable from a sibling face is the regression, not the
@@ -20809,6 +20922,7 @@ fn test_agent_loop_holds_one_field_per_plane() {
         "hook_plane: HookPlane,",
         "cancel: CancelFlag,",
         "last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,",
+        "debug_sink: shadow_debug::SinkHandle,",
     ];
     assert_eq!(
         fields.len(),

@@ -119,6 +119,24 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
     - 缓存姿态按资产分开：索引为 `no-cache`，两个子资源为同一份 immutable 常量（不得分叉成两种姿态）
     - 内容摘要走协议单源：经 `shadow-protocol` 的哈希单源得出（本 crate 不自建摘要）
 
+### Rule: webui-debug-panel — 调试面板
+
+config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webui 那一份必须按需打开、
+自带行数上界。
+
+场景: 面板按需开、行数有界 等 1 项见证
+  标签: critical
+  测试:
+    过滤: test_app_js_debug_panel_streams_and_bounds_rows
+    层级: 单元
+  假设 三个资产源面（index.html / app.js / style.css）
+  当 检查源
+  那么 以下各条同时成立：
+    - 面板是带 `aria-controls` 的按钮 + `hidden` 区段，CSS 真的隐藏固定面板
+    - 读 `/ws/debug`，行上限常量与裁剪语句同时存在
+    - `debug_gap` 与 `debug_unavailable` 两种控制帧都被渲染（不静默丢弃）
+    - 行渲染 channel 与结构化字段
+
 ### Rule: webui-client-behavior — 浏览器端行为（资产源面钉定）
 
 场景: 回合边界闭合 assistant 块 等 6 项见证

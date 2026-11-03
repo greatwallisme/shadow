@@ -20,6 +20,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
 shadow-core = { path = "../shadow-core" }
+# The debug emission surface single source (REQ-SHADOW-DEBUG).
+shadow-debug = { path = "../shadow-debug" }
 shadow-protocol = { path = "../shadow-protocol" }
 # Direct process-group kill in the RAII guard Drop (contract 128 R9 F8):
 # `libc::kill(-pgid, SIGKILL)` avoids spawning a `kill` subprocess on the

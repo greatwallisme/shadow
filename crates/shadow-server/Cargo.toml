@@ -32,6 +32,8 @@ shadow-sdk = { path = "../shadow-sdk" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
+# The debug fan-out the `/ws/debug` channel subscribes to (REQ-SHADOW-DEBUG).
+shadow-debug = { path = "../shadow-debug" }
 shadow-webui = { path = "../shadow-webui" }
 # Contract 165: the serve entry point appends sanitized audit records after
 # every persisted turn batch — the audit crate owns the projection, this

@@ -140,7 +140,7 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Cd(arg) => on_cd(ctx, arg).await,
         SubmitRoute::AddDir(arg) => on_add_dir(ctx, arg).await,
         SubmitRoute::Ide(arg) => on_ide(ctx, arg.as_deref()),
-        SubmitRoute::Status => on_status(ctx),
+        SubmitRoute::Debug => on_debug(ctx),
         SubmitRoute::Resume(arg) => on_resume(ctx, arg.as_deref()),
         SubmitRoute::Rewind => on_rewind(ctx),
         SubmitRoute::Rename(title) => on_rename(ctx, &title),
@@ -1269,17 +1269,25 @@ async fn on_add_dir(ctx: RouteCtx<'_>, arg: Option<String>) -> RouteOutcome {
 /// floating-card snapshot fed by the live window's `status_text`
 /// (steady hit rate plus the latest alert attribution). No provider
 /// round, no session event; Esc closes.
-fn on_status(ctx: RouteCtx<'_>) -> RouteOutcome {
+/// How many newest event-log rows the `/debug` panel shows. The panel's
+/// overflow window is tail-anchored, so an unbounded list would clip the
+/// cache and resource sections above it.
+const DEBUG_PANEL_ROWS: usize = 12;
+
+fn on_debug(ctx: RouteCtx<'_>) -> RouteOutcome {
     let RouteCtx { agent, model, .. } = ctx;
-    // REQ-SHADOW-047-TUI: the resource section rides the same panel
-    // — composed from the tick-injected UiStats snapshot, never a
-    // provider round.
+    // Four sections, one card: the cache diagnostics, the resource readout
+    // (from the tick-injected UiStats snapshot, never a provider round), the
+    // skill/hook sections, and the event log's tail. `/status` is an alias
+    // for this same face.
     let mut text = agent.cache_diagnostics().status_text();
     text.push_str(&crate::diag::resource_status_section(&model.stats));
     text.push_str(&crate::diag::skill_status_section(
         &agent.skill_activation_summary(),
     ));
     text.push_str(&crate::diag::hook_status_section(&agent.hook_diagnostics()));
+    let rows = crate::diag::debug_rows(DEBUG_PANEL_ROWS);
+    text.push_str(&crate::diag::debug_events_section(&rows, DEBUG_PANEL_ROWS));
     model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(&text));
     RouteOutcome::Handled
 }

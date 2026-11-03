@@ -527,6 +527,10 @@ impl AgentLoop {
         if self.is_cancelled() {
             return Err(LoopError::Cancelled);
         }
+        // REQ-SHADOW-DEBUG (loop channel): one row per turn. The row is built
+        // only when the session emits traces, so the default session pays one
+        // virtual call at each boundary and nothing else.
+        let turn_started = std::time::Instant::now();
         // A tool-execution segment dropped by a previous turn's timeout leaves
         // an unsent `assistant_tool_calls` message with no matching tool
         // results; pruning it keeps the next request well-formed instead of
@@ -854,6 +858,13 @@ impl AgentLoop {
         if result.is_err() {
             self.events.retain_failed_turn(&events);
         }
+        let elapsed_ms = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let outcome = failure_kind.clone().unwrap_or_else(|| "ok".to_owned());
+        let event_count = events.len();
+        let debug = self.debug_emitter();
+        debug.emit_with(shadow_protocol::DebugChannel::Loop, || {
+            format!("turn outcome={outcome} duration_ms={elapsed_ms} events={event_count}")
+        });
         result.map(|()| events)
     }
 
@@ -1599,6 +1610,20 @@ impl AgentLoop {
         }
         let schema_bytes = self.schema_bytes();
         let request = self.build_request(&schema_bytes);
+        // REQ-SHADOW-DEBUG (context channel): what the next request is made
+        // of. The message and tool counts are the two numbers that explain a
+        // prefix change; the body itself belongs to the provider's own row.
+        let message_count = request.messages.len();
+        let tool_count = request.tools.as_ref().map_or(0, Vec::len);
+        let schema_len = schema_bytes.len();
+        let model_name = request.model.clone();
+        self.debug_emitter()
+            .emit_with(shadow_protocol::DebugChannel::Context, || {
+                format!(
+                    "request model={model_name} messages={message_count} \
+                     tools={tool_count} schema_bytes={schema_len}"
+                )
+            });
         // Contract 197 2026-10-14 revision (operator field report): the
         // CONNECT await must race the cancel flag too. The chunk loop below
         // already races it per chunk, but `stream_chat` covers DNS, TCP, TLS,
@@ -3629,6 +3654,16 @@ impl AgentLoop {
             Decision::Allow => return false,
         };
         let asked = matches!(kind, EventKind::PermissionRequest { .. });
+        // REQ-SHADOW-DEBUG (gating channel): a decision the operator has to
+        // make — or that policy refuses — is a decision point, so it reports
+        // one row. `Allow` stays silent (the tool is the execution backstop).
+        let decision = if asked { "ask" } else { "deny" };
+        let permission_kind = verdict.permission_kind();
+        let tool_name = tool.to_owned();
+        self.debug_emitter()
+            .emit_with(shadow_protocol::DebugChannel::Gating, || {
+                format!("gate tool={tool_name} decision={decision} kind={permission_kind}")
+            });
         self.emit_event(
             events,
             Event {

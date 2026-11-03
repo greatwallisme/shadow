@@ -354,7 +354,23 @@ impl Tool for LspTool {
                     });
                 }
             };
-            Ok(self.execute(ctx, &args).await)
+            // REQ-SHADOW-DEBUG: one row per LSP operation — a server round
+            // is I/O the turn loop cannot attribute on its own.
+            let started = std::time::Instant::now();
+            let output = self.execute(ctx, &args).await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let operation = format!("{:?}", args.operation);
+            let ok = !output.is_error;
+            shadow_core::toolkit::debug::emit(ctx, || {
+                shadow_core::toolkit::debug::DebugEvent::new(
+                    shadow_core::toolkit::debug::DebugChannel::Tools,
+                    format!("lsp operation={operation} ok={ok} duration_ms={elapsed_ms}"),
+                )
+                .field("operation", &operation)
+                .field(shadow_core::toolkit::debug::FIELD_DURATION_MS, elapsed_ms)
+                .field(shadow_core::toolkit::debug::FIELD_OK, ok)
+            });
+            Ok(output)
         })
     }
 }

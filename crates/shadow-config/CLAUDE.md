@@ -12,6 +12,17 @@
 - 序列化输出中安全键值替换 `<redacted>`（清单单源 `shadow-protocol`）
 - 配置 schema 受 shadow-034 契约冻结：v1 后只能走版本化变更
 
+## 调试表（REQ-SHADOW-DEBUG）
+
+`[debug]` 是运行期观测与调试发射的**唯一**配置表（14 键：`enabled` / `level` / `dir` /
+`sample_interval_ms` / `stall_cpu_milli_pct` / `stall_secs` / `cpu_sustained_secs` /
+`rss_growth_mb_per_min` / `loop_lag_ms` / `incidents_keep` / `metrics_keep_days` /
+`ring_samples` / `ring_logs` / `capture_stacks`），读取面 `debug_from_config`。
+旧 `[diagnostics]` 段在没有 `[debug]` 时整体迁移（`debug_migration_notice` 提示一次），
+其中 `log_to_stderr` / `tui_footer` 已退役、报错并点名替代面。档位只有
+`off` / `silent` / `trace` / `verbose`（`shadow-protocol::DEBUG_LEVELS` 单源）——
+旧的六值 `log_level` 不存在了。
+
 ## 会话收割链键（REQ-SHADOW-042-CONFIG）
 
 `[hooks]` 表新增 `session_env`（布尔，**默认 false**）：开启后 hooks 面导出

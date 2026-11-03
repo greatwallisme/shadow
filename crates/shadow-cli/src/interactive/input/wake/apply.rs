@@ -376,7 +376,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
     let notify_rx = &mut *ctx.notify_rx;
     let question_rx = &mut *ctx.question_rx;
     let cancel = ctx.cancel;
-    let debug_tx = &ctx.debug_tx;
+    let debug = ctx.debug;
     let title_pending = &mut *ctx.title_pending;
     let rewake_chain = ctx.rewake_chain;
     let diag = &ctx.diag;
@@ -608,7 +608,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     router,
                     prompt,
                     history_nav,
-                    debug_tx.as_ref(),
+                    debug,
                     title_pending,
                     rewake_chain,
                     diag.as_ref(),
@@ -650,7 +650,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     router,
                     prompt,
                     history_nav,
-                    debug_tx.as_ref(),
+                    debug,
                     title_pending,
                     rewake_chain,
                     diag.as_ref(),

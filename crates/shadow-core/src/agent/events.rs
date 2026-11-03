@@ -9,12 +9,11 @@
 //! consumers, not emitters.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use shadow_protocol::{Event, EventKind, UserImagePart};
 use shadow_provider::ChatMessage;
 
-use super::{AgentLoop, Clock, HookVerdict, LoopError, next_seq};
+use super::{AgentLoop, HookVerdict, LoopError, next_seq};
 
 /// Which streamed block class an open delta run belongs to; text runs carry
 /// the latest fragment index the continuation rule compares against.
@@ -92,16 +91,12 @@ fn append_fragment(kind: &mut EventKind, fragment: &str) {
     }
 }
 
-/// The envelope turn id every debug trace carries (contract 191): a
-/// live-only bookkeeping row belongs to no turn.
-const DEBUG_TRACE_TURN_ID: &str = "debug";
-
 /// The loop's emission pipeline: every surface that records a turn's events
 /// — the retained failure view, the producer mirror, the open-delta run, the
-/// tap, the live bus, the control-plane queue, the live-forward ledger and the
-/// live-only debug seq — owned as ONE field whose state is private.
+/// tap, the live bus, the control-plane queue and the live-forward ledger —
+/// owned as ONE field whose state is private.
 ///
-/// The eight fields used to sit flat on [`AgentLoop`], so any sibling `impl`
+/// The fields used to sit flat on [`AgentLoop`], so any sibling `impl`
 /// block could reach a bare field and break invariants that only hold
 /// together: the mirror must absorb an event at the same position and in the
 /// same order as the retained list, the open-delta run must describe the tail
@@ -136,9 +131,6 @@ pub(super) struct EventPlane {
     /// drained into the next turn's stream, so they are persisted and
     /// resumed (contract 044).
     pending: Vec<Event>,
-    /// The live-only debug trace seq counter (contract 191): one process-
-    /// stable ordering source shared by every [`DebugTraceTx`] handle.
-    debug_seq: Arc<AtomicU64>,
     /// The live-forward dedup ledger (review fix 187-F7 / 188-F6): the
     /// record-identity fingerprint of every child record already delivered
     /// through this turn, insert-on-match. Cleared at each turn start —
@@ -169,7 +161,6 @@ impl EventPlane {
             open_delta: None,
             tap: None,
             pending: Vec::new(),
-            debug_seq: Arc::new(AtomicU64::new(0)),
             live_forwarded: std::collections::HashSet::new(),
             bus: tokio::sync::broadcast::channel(Self::BUS_CAPACITY).0,
         }
@@ -200,7 +191,7 @@ impl EventPlane {
         // diagnostics detector's "hot AND stagnant" spin rule reads its
         // delta. One relaxed fetch-add in the single anchor covers every
         // mode with zero per-mode wiring.
-        shadow_diag::bump_event_heartbeat();
+        shadow_debug::bump_event_heartbeat();
         if let Some(tap) = self.tap.as_ref() {
             tap.observe(&event);
         }
@@ -309,17 +300,6 @@ impl EventPlane {
         self.bus.subscribe()
     }
 
-    /// A handle onto the same live bus for the live-only debug face
-    /// (contract 191).
-    pub(super) fn bus_sender(&self) -> tokio::sync::broadcast::Sender<Event> {
-        self.bus.clone()
-    }
-
-    /// The debug trace seq counter shared by every [`DebugTraceTx`].
-    pub(super) fn debug_seq(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.debug_seq)
-    }
-
     /// The most recent FAILED turn's events (contract 068).
     pub(super) fn last_events(&self) -> &[Event] {
         &self.last_events
@@ -411,55 +391,61 @@ impl EventPlane {
     }
 }
 
-/// A live-only [`EventKind::DebugTrace`] forwarding handle (contract 191):
-/// the CLI captures one off the loop into the provider debug sink and the
-/// config-reload / TurnUsage bridges. [`DebugTraceTx::send`] places the row
-/// straight on the live broadcast bus — no persistence Vec push, no hook
-/// dispatch — and the session JSONL can never carry the kind (the
-/// `persists_mid_turn` negative arm is the second, enforcing layer). The
-/// seq is the loop's private counter: live-only rows are ordered within
-/// the process and consumed by category, never by seq.
+/// The loop's debug emission handle: the ONE shape every core surface uses
+/// to report a debug row.
+///
+/// It holds the `shadow-debug` sink the host installed (a `NullSink` by
+/// default), so a row lands wherever the host pointed the sink — the project's
+/// `events.jsonl`, the `/ws/debug` broadcast, or nothing at all. Rows never
+/// enter the session event stream: the session JSONL is the conversation's
+/// record, not a debug scratchpad, and a debug row in it would be replayed
+/// into every resume.
+///
+/// [`Self::emit_with`] is the lazy shape: the closure that formats the message
+/// runs ONLY when the sink emits traces, so a `silent` session pays one
+/// virtual call per site and no allocation.
 #[derive(Clone, Debug)]
-pub struct DebugTraceTx {
-    bus: tokio::sync::broadcast::Sender<Event>,
-    clock: Arc<dyn Clock>,
-    seq: Arc<AtomicU64>,
+pub struct DebugEmitter {
+    sink: shadow_debug::SinkHandle,
 }
 
-impl DebugTraceTx {
-    /// Assembles a handle from the loop's live bus, clock and seq counter
-    /// (`pub(super)`: only [`AgentLoop::debug_trace_tx`] constructs one).
-    pub(super) fn new(
-        bus: tokio::sync::broadcast::Sender<Event>,
-        clock: Arc<dyn Clock>,
-        seq: Arc<AtomicU64>,
-    ) -> Self {
-        Self { bus, clock, seq }
+impl DebugEmitter {
+    /// Wraps the installed sink.
+    #[must_use]
+    pub fn new(sink: shadow_debug::SinkHandle) -> Self {
+        Self { sink }
     }
 
-    /// Places one redacted trace row on the live bus. A missing subscriber
-    /// is fine (a headless window between subscribers), so the send result
-    /// is discarded like the anchor's broadcast. ZERO subscribers skips
-    /// the work entirely — the row is live-only (broadcast, no replay), so
-    /// nobody can ever read it and the Event construction plus the seq
-    /// advance are pure waste (97afaf5 review F16: the memory arms' gate
-    /// probes allocated on every turn end even with no `--debug`
-    /// subscriber).
-    pub fn send(&self, category: &str, message: String) {
-        if self.bus.receiver_count() == 0 {
-            return;
-        }
-        let event = Event {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-            ts: self.clock.now(),
-            turn_id: DEBUG_TRACE_TURN_ID.to_owned(),
-            kind: EventKind::DebugTrace {
-                category: category.to_owned(),
-                message,
-            },
-            origin: None,
-        };
-        let _unused = self.bus.send(event);
+    /// Whether the sink emits debug rows.
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.sink.is_armed()
+    }
+
+    /// The underlying sink, for a caller that needs to pass it further down.
+    #[must_use]
+    pub fn sink(&self) -> &shadow_debug::SinkHandle {
+        &self.sink
+    }
+
+    /// Emits one already-formatted row.
+    pub fn emit(&self, channel: shadow_protocol::DebugChannel, message: impl Into<String>) {
+        let message = message.into();
+        shadow_debug::emit_if_armed(&*self.sink, || {
+            shadow_debug::DebugEvent::new(channel, message)
+        });
+    }
+
+    /// Emits one row whose message is built lazily — the shape every hot path
+    /// uses (a `silent` session never runs `build`).
+    pub fn emit_with(
+        &self,
+        channel: shadow_protocol::DebugChannel,
+        build: impl FnOnce() -> String,
+    ) {
+        shadow_debug::emit_if_armed(&*self.sink, || {
+            shadow_debug::DebugEvent::new(channel, build())
+        });
     }
 }
 

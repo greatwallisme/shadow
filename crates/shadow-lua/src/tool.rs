@@ -66,6 +66,7 @@ impl Tool for LuaTool {
         args: serde_json::Value,
     ) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
+            let started = std::time::Instant::now();
             let sandbox = Arc::clone(&self.sandbox);
             let function = Arc::clone(&self.function);
             // Contract 227 blocking discipline: the WHOLE VM face — the json
@@ -93,11 +94,28 @@ impl Tool for LuaTool {
                 }
             })
             .await;
+            // REQ-SHADOW-DEBUG: script tools are user code, so nothing else
+            // measures them — one row per call, built only when the session
+            // emits traces.
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match executed {
                 // The report parks on every arm: success, script failure and
                 // blocking-task failure each own their run's report.
                 Ok(executed) => {
                     park_report(ctx, &self.definition.name, executed.report);
+                    let ok = executed.result.is_ok();
+                    shadow_core::toolkit::debug::emit(ctx, || {
+                        shadow_core::toolkit::debug::DebugEvent::new(
+                            shadow_core::toolkit::debug::DebugChannel::Tools,
+                            format!(
+                                "lua tool={} ok={ok} duration_ms={elapsed_ms}",
+                                self.definition.name
+                            ),
+                        )
+                        .field("tool", &self.definition.name)
+                        .field(shadow_core::toolkit::debug::FIELD_DURATION_MS, elapsed_ms)
+                        .field(shadow_core::toolkit::debug::FIELD_OK, ok)
+                    });
                     match executed.result {
                         Ok(text) => Ok(ToolOutput::ok(text)),
                         Err(error) => Err(lua_tool_error(&self.definition.name, &error)),

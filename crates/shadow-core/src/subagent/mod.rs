@@ -812,6 +812,10 @@ impl SubagentRuntime {
         // 子代理不注入 gate is structural — the field simply does not exist
         // on a child context).
         child_context.set_lsp_edit(self.context.lsp_edit().cloned());
+        // REQ-SHADOW-DEBUG: the debug sink is a session capability too — a
+        // child's tool calls land in the same file and fan-out as the
+        // parent's, attributed by the fields each report carries.
+        child_context.set_debug_sink(std::sync::Arc::clone(self.context.debug()));
         // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): the frozen
         // project-instruction snapshot rides every generation — the shared
         // slot means a grandchild prefix renders the same session string

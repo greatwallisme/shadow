@@ -63,7 +63,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 14,
+        snapshot_version: 15,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -111,12 +111,16 @@ pub fn cli_surface() -> CliContract {
             },
             CliCommand {
                 name: "doctor".to_owned(),
-                flags: Vec::new(),
+                flags: vec!["--dir".to_owned()],
             },
             CliCommand {
                 // REQ-SHADOW-047: the metrics-log summary viewer.
                 name: "stats".to_owned(),
-                flags: vec!["--last".to_owned(), "--session".to_owned()],
+                flags: vec![
+                    "--last".to_owned(),
+                    "--session".to_owned(),
+                    "--dir".to_owned(),
+                ],
             },
             CliCommand {
                 name: "gc".to_owned(),

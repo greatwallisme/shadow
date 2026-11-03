@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG, REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
@@ -414,18 +414,36 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
 
 场景: 诊断默认值与覆盖 等 3 项见证
   测试:
-    过滤: test_diagnostics_defaults
-    过滤: test_diagnostics_type_validation
-    过滤: test_diagnostics_unknown_key_rejected
+    过滤: test_debug_table_defaults_cover_every_key
     过滤: test_zero_telemetry_no_outbound
     过滤: test_crash_report_opt_in
     层级: 单元
-  假设 诊断默认值与覆盖：无该段 / 全部键显式设置 / 间隔写成字符串 / 日志级别非法；未知诊断键拒绝：诊断段写了一个错拼键；零遥测与崩溃上报 opt-in：默认配置 / global 层开启崩溃上报
-  当 诊断默认值与覆盖：解析；未知诊断键拒绝：解析；零遥测与崩溃上报 opt-in：读取两个开关
+  假设 诊断默认值与覆盖：无该段 / 全部键显式设置；零遥测与崩溃上报 opt-in：默认配置 / global 层开启崩溃上报
+  当 诊断默认值与覆盖：解析；零遥测与崩溃上报 opt-in：读取两个开关
   那么 以下各条同时成立：
-    - 诊断默认值与覆盖：缺席取需求钉定的默认（机制开、warn、1000ms、50%、10s、50MB 每分钟、500ms、20 份、7 天、 footer 与 stderr 关闭）；显式值覆盖；错类型与非法级别各自报错点名键
-    - 未知诊断键拒绝：报错点名该键并列出合法键目录
+    - 诊断默认值与覆盖：缺席取需求钉定的默认（机制开、`silent`、1000ms、50%、10s、50MB 每分钟、500ms、20 份、7 天）；显式值覆盖；错类型与非法级别各自报错点名键
     - 零遥测与崩溃上报 opt-in：默认两者皆关；显式开启后崩溃上报为真（遥测与崩溃上报都需显式 opt-in）
+
+### Rule: debug-config-single-table — 一张配置表
+
+两套配置描述同一件事时，合并必然要逐键对账，而没人会对账——旧表已有的键会在合并中静默消失
+（实测：`metrics_keep_days` 在我第一版合并表里就丢了）。所以表只能有一张。
+
+场景: 单表默认值与旧段迁移 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_debug_table_defaults_cover_every_key
+    过滤: test_legacy_diagnostics_section_migrates_once
+    过滤: test_retired_keys_name_their_replacement
+    过滤: test_metrics_keep_days_survives_the_merge
+    层级: 单元
+  假设 单表：无配置；旧段迁移：只有 `[diagnostics]` 段且含保留期键；退役键：`log_to_stderr` 或 `tui_footer`；合并完整性：旧表键全集
+  当 单表：解析；旧段迁移：解析；退役键：解析；合并完整性：解析
+  那么 以下各条同时成立：
+    - 单表：十四键全部有值（含 `metrics_keep_days`），档位词汇只有一个（`off`/`silent`/`trace`/`verbose`）
+    - 旧段迁移：键值映射进新表、产生一条迁移提示、`metrics_keep_days` 保留
+    - 退役键：报错并点名替代面（`tui_footer` 指向 `/debug` 面板，`log_to_stderr` 指向调试文件面）
+    - 合并完整性：旧表每个键在新表里都有对应项，缺一即失败
 
 ### Rule: config-file-history — 检查点存储位置
 

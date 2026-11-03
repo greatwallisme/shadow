@@ -25,6 +25,11 @@
   `install_plan`/`active_plan` 共享 cell；reqwest 投影面在 `shadow-provider::proxy`（本 crate 不引 reqwest）
 - `question.rs` — `AskUserQuestion` 共享 wire 类型单源（contract 189）：`QuestionPayload`/`QuestionSpec` 校验（1..4 问/2..4 项/header≤12/双唯一）、宿主回填结构 `QuestionAnswer`/`QuestionAnnotationEntry`/`QuestionOutcome`、serve/WebUI 原始作答上行 `RawQuestionAnswer`；结构体层 deny_unknown_fields（内标签枚举受 serde 限制，模块头如实记档）
 - `platform.rs` — 平台家目录解析单源（contract 186 修订，MC-8）：unix `$HOME` / windows `%USERPROFILE%` + 空值视为未设置；消费面=shadow-config 全局路径面、shadow-mcp 目录缓存、shadow-instructions 全局指令目录、shadow-cli 全局 skills 目录，**任何 crate 不得本地重定义家目录解析**（跨 crate 结构守卫 `no_local_home_reads_outside_the_single_source` 封口）；记档例外=shadow-ssh 的 known_hosts 基座（`~/.ssh` 域，contract 120 钉定 `HOME`→`USERPROFILE` 回退链，2026-09-28 复审已补空值过滤）
+- `debug.rs` — 调试词汇的**数据面**（REQ-SHADOW-DEBUG）：`DebugChannel`（九个通道的封闭枚举 +
+  `DEBUG_CHANNELS` 目录）、`DebugLevel`（`off`/`silent`/`trace`/`verbose` 四值 + `DEBUG_LEVELS`）、
+  `DebugField`、行上限（`DEBUG_FIELDS_MAX` / `DEBUG_MESSAGE_MAX_CHARS`）与
+  `truncate_debug_message`（按 `char` 截断）。**只放数据**：sink trait、report trait、文件/广播
+  实现都在 `shadow-debug`，本 crate 不长行为与 I/O
 - `hashing.rs` / `gitprobe.rs` — 前缀指纹与 git 状态探测
 
 ## 边界（合约硬约束）

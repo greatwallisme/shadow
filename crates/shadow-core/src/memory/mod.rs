@@ -48,7 +48,7 @@ use shadow_protocol::{Event, EventKind};
 use shadow_provider::Provider;
 use tokio::sync::Mutex;
 
-use crate::agent::{AgentLoop, DebugTraceTx};
+use crate::agent::{AgentLoop, DebugEmitter};
 use crate::subagent::ChildBoundary;
 use crate::toolkit::{
     PermissionGate, SandboxGate, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
@@ -1371,13 +1371,13 @@ async fn run_turn_end_dream(
     fork: Option<Fork>,
     sink: Option<MemoryEventSink>,
     notices: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
-    trace: Option<DebugTraceTx>,
+    trace: Option<DebugEmitter>,
     started_emitted: &Arc<std::sync::atomic::AtomicBool>,
     finished_emitted: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let probe = |message: String| {
         if let Some(trace) = trace.as_ref() {
-            trace.send("memory", message);
+            trace.emit(shadow_protocol::DebugChannel::Memory, message);
         }
     };
     let store = inputs.store.clone();
@@ -2447,15 +2447,16 @@ impl MemoryRecaller {
         let max_turns = self.settings.extract_max_turns;
         let denials = Arc::clone(&self.denials);
         let sink = shadow_protocol::lock::lock(&self.memory_sink).clone();
-        let trace = agent.debug_trace_tx();
-        trace.send(
-            "memory",
+        let trace = agent.debug_emitter();
+        trace.emit(
+            shadow_protocol::DebugChannel::Memory,
             format!(
                 "extraction arm: derivation due (cadence {})",
                 self.settings.extract_every_n_turns
             ),
         );
-        let probe = move |message: String| trace.send("memory", message);
+        let probe =
+            move |message: String| trace.emit(shadow_protocol::DebugChannel::Memory, message);
         state.inflight = Some(tokio::spawn(async move {
             let outcome =
                 run_extraction(provider, registry, context, facts, &store, &fork, max_turns).await;
@@ -2512,8 +2513,8 @@ impl MemoryRecaller {
     fn dream_arm(&self, agent: &AgentLoop) {
         // The 2C probe face (contract 191): every gate exit is visible
         // under `--debug`, each with its reason (user decision 2026-09-23).
-        let trace = agent.debug_trace_tx();
-        let probe = |message: String| trace.send("memory", message);
+        let trace = agent.debug_emitter();
+        let probe = |message: String| trace.emit(shadow_protocol::DebugChannel::Memory, message);
         if !self.settings.auto_dream_on_turn_end {
             probe("dream arm: off (auto_dream_on_turn_end=false)".to_owned());
             return;

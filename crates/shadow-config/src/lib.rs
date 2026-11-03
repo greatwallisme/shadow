@@ -2949,12 +2949,36 @@ pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<Collapse
     Ok(settings)
 }
 
-/// The built-in `[diagnostics]` catalogue (REQ-SHADOW-047-CONFIG): the only
-/// keys the section accepts — a typo fails loudly at load, the same
-/// discipline the `[features]`/`[compaction]` catalogues apply. All keys are
-/// NON-security (they steer local files and thresholds, never egress or
-/// credentials), so project layers may set them.
-const DIAGNOSTICS_KEYS: [&str; 12] = [
+/// The built-in `[debug]` catalogue (REQ-SHADOW-DEBUG): the only keys the
+/// section accepts — a typo fails loudly at load, the same discipline the
+/// `[features]`/`[compaction]` catalogues apply. All keys are NON-security
+/// (they steer local files and thresholds, never egress or credentials), so
+/// project layers may set them.
+///
+/// There is exactly ONE table. A second table describing the same thing would
+/// force a per-key reconciliation nobody performs, and the key nobody
+/// reconciles is the one that silently disappears (measured: `metrics_keep_days`
+/// was in the old table and missing from the first merged draft).
+pub const DEBUG_KEYS: [&str; 14] = [
+    "enabled",
+    "level",
+    "dir",
+    "sample_interval_ms",
+    "stall_cpu_milli_pct",
+    "stall_secs",
+    "cpu_sustained_secs",
+    "rss_growth_mb_per_min",
+    "loop_lag_ms",
+    "incidents_keep",
+    "metrics_keep_days",
+    "ring_samples",
+    "ring_logs",
+    "capture_stacks",
+];
+
+/// The legacy `[diagnostics]` catalogue, kept only so the migration can accept
+/// and translate it. New configuration must use `[debug]`.
+pub const LEGACY_DIAGNOSTICS_KEYS: [&str; 12] = [
     "enabled",
     "sample_interval_ms",
     "log_level",
@@ -2969,54 +2993,68 @@ const DIAGNOSTICS_KEYS: [&str; 12] = [
     "metrics_keep_days",
 ];
 
-/// The resolved `[diagnostics]` settings (REQ-SHADOW-047-CONFIG). Defaults
-/// are the REQ-pinned values: the mechanism ships on, cheap, and safe.
+/// The two legacy keys that have no replacement key: their old faces were
+/// retired (`tui_footer` → the `/debug` panel, `log_to_stderr` → the debug file
+/// face). Naming the replacement is the point — a bare "unknown key" would send
+/// the operator hunting for a new spelling that does not exist.
+const RETIRED_DIAGNOSTICS_KEYS: [(&str, &str); 2] = [
+    (
+        "tui_footer",
+        "diagnostics.tui_footer is retired; the RSS/CPU readout moved to the /debug panel",
+    ),
+    (
+        "log_to_stderr",
+        "diagnostics.log_to_stderr is retired; debug output lands in <project>/.shadow/debug/",
+    ),
+];
+
+/// The resolved `[debug]` settings (REQ-SHADOW-DEBUG). Defaults keep the
+/// mechanism assembled and emit nothing (`silent`): a session pays one virtual
+/// call per emission point and no formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticsSettings {
-    /// `diagnostics.enabled` — master switch (default true).
+pub struct DebugSettings {
+    /// `debug.enabled` — master switch for the sampler/detector machinery
+    /// (default true). `level = "off"` disables the emission surface; this key
+    /// disables the self-observation machinery.
     pub enabled: bool,
-    /// `diagnostics.sample_interval_ms` — sample cadence (default 1000).
+    /// `debug.level` — off / silent / trace / verbose (default silent).
+    pub level: shadow_protocol::DebugLevel,
+    /// `debug.dir` — the artifact root; a relative path resolves against the
+    /// project root (default `.shadow/debug`). Never the user's home.
+    pub dir: std::path::PathBuf,
+    /// `debug.sample_interval_ms` — sample cadence (default 1000).
     pub sample_interval_ms: u64,
-    /// `diagnostics.log_level` — off/error/warn/info/debug/trace (default
-    /// warn).
-    pub log_level: String,
-    /// `diagnostics.log_to_stderr` — developer face (default false; the
-    /// interactive TUI never writes the terminal regardless).
-    pub log_to_stderr: bool,
-    /// `diagnostics.tui_footer` — the footer RSS/CPU readout (default false:
-    /// opt-in, because at narrow widths the extra segment wraps the footer
-    /// onto a second row and reflows the layout when the first sample lands;
-    /// `/status` always shows the readings on demand).
-    pub tui_footer: bool,
-    /// `diagnostics.stall_cpu_milli_pct` — single-core spin threshold in
+    /// `debug.stall_cpu_milli_pct` — single-core spin threshold in
     /// milli-percent (default 50000 = half a core).
     pub stall_cpu_milli_pct: u64,
-    /// `diagnostics.stall_secs` — sustained seconds before a spin fires
-    /// (default 10).
+    /// `debug.stall_secs` — sustained seconds before a spin fires (default 10).
     pub stall_secs: u64,
-    /// `diagnostics.cpu_sustained_secs` — the trailing window the
-    /// sustained-CPU alert averages over (default 30).
+    /// `debug.cpu_sustained_secs` — the trailing window the sustained-CPU
+    /// alert averages over (default 30).
     pub cpu_sustained_secs: u64,
-    /// `diagnostics.rss_growth_mb_per_min` — memory-growth slope budget
-    /// (default 50).
+    /// `debug.rss_growth_mb_per_min` — memory-growth slope budget (default 50).
     pub rss_growth_mb_per_min: u64,
-    /// `diagnostics.loop_lag_ms` — event-loop wake-lag alert threshold
-    /// (default 500).
+    /// `debug.loop_lag_ms` — event-loop wake-lag alert threshold (default 500).
     pub loop_lag_ms: u64,
-    /// `diagnostics.incidents_keep` — incident bundle retention (default 20).
+    /// `debug.incidents_keep` — incident bundle retention (default 20).
     pub incidents_keep: u64,
-    /// `diagnostics.metrics_keep_days` — metrics file retention (default 7).
+    /// `debug.metrics_keep_days` — metrics file retention (default 7).
     pub metrics_keep_days: u64,
+    /// `debug.ring_samples` — sample ring capacity (default 1800).
+    pub ring_samples: u64,
+    /// `debug.ring_logs` — log ring capacity in lines (default 2048).
+    pub ring_logs: u64,
+    /// `debug.capture_stacks` — arm hot-thread stack capture (default true).
+    pub capture_stacks: bool,
 }
 
-impl Default for DiagnosticsSettings {
+impl Default for DebugSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            level: shadow_protocol::DebugLevel::Silent,
+            dir: std::path::PathBuf::from(".shadow/debug"),
             sample_interval_ms: 1000,
-            log_level: "warn".to_owned(),
-            log_to_stderr: false,
-            tui_footer: false,
             stall_cpu_milli_pct: 50_000,
             stall_secs: 10,
             cpu_sustained_secs: 30,
@@ -3024,85 +3062,244 @@ impl Default for DiagnosticsSettings {
             loop_lag_ms: 500,
             incidents_keep: 20,
             metrics_keep_days: 7,
+            ring_samples: 1800,
+            ring_logs: 2048,
+            capture_stacks: true,
         }
     }
 }
 
-/// Resolves the `[diagnostics]` keys (REQ-SHADOW-047-CONFIG). Absent section
-/// means the defaults; an unknown key or a wrong-shaped value fails the
-/// session build loudly (the 042 lesson: a new key must be registered into
-/// the six-layer merge's accepted set, never silently ignored).
+/// Resolves the `[debug]` table (REQ-SHADOW-DEBUG). Absent section means the
+/// defaults; an unknown key or a wrong-shaped value fails the session build
+/// loudly (the 042 lesson: a new key must be registered into the six-layer
+/// merge's accepted set, never silently ignored).
+///
+/// A legacy `[diagnostics]` table is migrated when (and only when) `[debug]` is
+/// absent: keys map one-for-one, its retired keys fail with their replacement
+/// named by [`debug_migration_notice`]'s sibling errors.
 ///
 /// # Errors
 ///
-/// Returns a diagnostic naming the offending key when a `[diagnostics]`
-/// entry is unknown, wrongly shaped, or the level word is outside the
-/// catalogue.
-pub fn diagnostics_from_config(config: Option<&Config>) -> Result<DiagnosticsSettings, String> {
-    let mut settings = DiagnosticsSettings::default();
+/// Returns a diagnostic naming the offending key when an entry is unknown,
+/// retired, wrongly shaped, or the level word is outside the catalogue.
+pub fn debug_from_config(config: Option<&Config>) -> Result<DebugSettings, String> {
+    let settings = DebugSettings::default();
     let Some(config) = config else {
         return Ok(settings);
     };
-    let Some(diagnostics) = config.get_table("diagnostics") else {
-        return Ok(settings);
-    };
-    for name in diagnostics.keys() {
-        if !DIAGNOSTICS_KEYS.contains(&name.as_str()) {
+    if let Some(debug) = config.get_table("debug") {
+        return debug_from_table(debug);
+    }
+    if let Some(legacy) = config.get_table("diagnostics") {
+        return debug_from_legacy(legacy);
+    }
+    Ok(settings)
+}
+
+/// Resolves the new `[debug]` table in isolation.
+fn debug_from_table(table: &toml::Table) -> Result<DebugSettings, String> {
+    let mut settings = DebugSettings::default();
+    for name in table.keys() {
+        if !DEBUG_KEYS.contains(&name.as_str()) {
             return Err(format!(
-                "diagnostics.{name}: unknown key (the supported set is: {})",
-                DIAGNOSTICS_KEYS.join(", ")
+                "debug.{name}: unknown key (the supported set is: {})",
+                DEBUG_KEYS.join(", ")
             ));
         }
     }
-    let bool_key = |name: &str, slot: &mut bool| -> Result<(), String> {
-        if let Some(value) = diagnostics.get(name) {
-            *slot = match value {
-                toml::Value::Boolean(flag) => *flag,
-                toml::Value::String(text) => parse_bool(text).ok_or_else(|| {
-                    format!("diagnostics.{name}: the value must be a boolean (true or false)")
-                })?,
-                _ => {
-                    return Err(format!(
-                        "diagnostics.{name}: the value must be a boolean (true or false)"
-                    ));
-                }
-            };
+    bool_key(table, "debug", "enabled", &mut settings.enabled)?;
+    bool_key(
+        table,
+        "debug",
+        "capture_stacks",
+        &mut settings.capture_stacks,
+    )?;
+    int_key(
+        table,
+        "debug",
+        "sample_interval_ms",
+        &mut settings.sample_interval_ms,
+    )?;
+    int_key(
+        table,
+        "debug",
+        "stall_cpu_milli_pct",
+        &mut settings.stall_cpu_milli_pct,
+    )?;
+    int_key(table, "debug", "stall_secs", &mut settings.stall_secs)?;
+    int_key(
+        table,
+        "debug",
+        "cpu_sustained_secs",
+        &mut settings.cpu_sustained_secs,
+    )?;
+    int_key(
+        table,
+        "debug",
+        "rss_growth_mb_per_min",
+        &mut settings.rss_growth_mb_per_min,
+    )?;
+    int_key(table, "debug", "loop_lag_ms", &mut settings.loop_lag_ms)?;
+    int_key(
+        table,
+        "debug",
+        "incidents_keep",
+        &mut settings.incidents_keep,
+    )?;
+    int_key(
+        table,
+        "debug",
+        "metrics_keep_days",
+        &mut settings.metrics_keep_days,
+    )?;
+    int_key(table, "debug", "ring_samples", &mut settings.ring_samples)?;
+    int_key(table, "debug", "ring_logs", &mut settings.ring_logs)?;
+    if let Some(value) = table.get("level") {
+        let level = value
+            .as_str()
+            .ok_or_else(|| "debug.level must be a string".to_owned())?;
+        settings.level =
+            shadow_protocol::parse_level(level).map_err(|error| format!("debug.level: {error}"))?;
+    }
+    if let Some(value) = table.get("dir") {
+        let dir = value
+            .as_str()
+            .ok_or_else(|| "debug.dir must be a string".to_owned())?;
+        settings.dir = std::path::PathBuf::from(dir);
+    }
+    Ok(settings)
+}
+
+/// Migrates the legacy `[diagnostics]` table onto [`DebugSettings`].
+fn debug_from_legacy(table: &toml::Table) -> Result<DebugSettings, String> {
+    let mut settings = DebugSettings::default();
+    for name in table.keys() {
+        if let Some((_, replacement)) = RETIRED_DIAGNOSTICS_KEYS
+            .iter()
+            .find(|(key, _)| *key == name.as_str())
+        {
+            return Err((*replacement).to_owned());
         }
-        Ok(())
-    };
-    let int_key = |name: &str, slot: &mut u64| -> Result<(), String> {
-        if let Some(value) = diagnostics.get(name) {
-            let integer = value
-                .as_integer()
-                .ok_or_else(|| format!("diagnostics.{name} must be an integer"))?;
-            *slot = u64::try_from(integer)
-                .map_err(|_sign| format!("diagnostics.{name} must be non-negative"))?;
+        if !LEGACY_DIAGNOSTICS_KEYS.contains(&name.as_str()) {
+            return Err(format!(
+                "diagnostics.{name}: unknown key (the supported set is: {})",
+                LEGACY_DIAGNOSTICS_KEYS.join(", ")
+            ));
         }
-        Ok(())
-    };
-    bool_key("enabled", &mut settings.enabled)?;
-    bool_key("log_to_stderr", &mut settings.log_to_stderr)?;
-    bool_key("tui_footer", &mut settings.tui_footer)?;
-    int_key("sample_interval_ms", &mut settings.sample_interval_ms)?;
-    int_key("stall_cpu_milli_pct", &mut settings.stall_cpu_milli_pct)?;
-    int_key("stall_secs", &mut settings.stall_secs)?;
-    int_key("cpu_sustained_secs", &mut settings.cpu_sustained_secs)?;
-    int_key("rss_growth_mb_per_min", &mut settings.rss_growth_mb_per_min)?;
-    int_key("loop_lag_ms", &mut settings.loop_lag_ms)?;
-    int_key("incidents_keep", &mut settings.incidents_keep)?;
-    int_key("metrics_keep_days", &mut settings.metrics_keep_days)?;
-    if let Some(value) = diagnostics.get("log_level") {
+    }
+    bool_key(table, "diagnostics", "enabled", &mut settings.enabled)?;
+    int_key(
+        table,
+        "diagnostics",
+        "sample_interval_ms",
+        &mut settings.sample_interval_ms,
+    )?;
+    int_key(
+        table,
+        "diagnostics",
+        "stall_cpu_milli_pct",
+        &mut settings.stall_cpu_milli_pct,
+    )?;
+    int_key(table, "diagnostics", "stall_secs", &mut settings.stall_secs)?;
+    int_key(
+        table,
+        "diagnostics",
+        "cpu_sustained_secs",
+        &mut settings.cpu_sustained_secs,
+    )?;
+    int_key(
+        table,
+        "diagnostics",
+        "rss_growth_mb_per_min",
+        &mut settings.rss_growth_mb_per_min,
+    )?;
+    int_key(
+        table,
+        "diagnostics",
+        "loop_lag_ms",
+        &mut settings.loop_lag_ms,
+    )?;
+    int_key(
+        table,
+        "diagnostics",
+        "incidents_keep",
+        &mut settings.incidents_keep,
+    )?;
+    int_key(
+        table,
+        "diagnostics",
+        "metrics_keep_days",
+        &mut settings.metrics_keep_days,
+    )?;
+    if let Some(value) = table.get("log_level") {
         let level = value
             .as_str()
             .ok_or_else(|| "diagnostics.log_level must be a string".to_owned())?;
-        if !matches!(level, "off" | "error" | "warn" | "info" | "debug" | "trace") {
-            return Err(format!(
-                "diagnostics.log_level: unknown level {level:?} (one of off / error / warn / info / debug / trace)"
-            ));
-        }
-        level.clone_into(&mut settings.log_level);
+        // The old six-value vocabulary was a LOG level; the new four-value one
+        // is the debug surface. Map honestly rather than dropping the setting:
+        // `debug`/`trace` were the only values that asked for more detail.
+        settings.level = match level {
+            "off" => shadow_protocol::DebugLevel::Off,
+            "error" | "warn" | "info" => shadow_protocol::DebugLevel::Silent,
+            "debug" => shadow_protocol::DebugLevel::Trace,
+            "trace" => shadow_protocol::DebugLevel::Verbose,
+            other => {
+                return Err(format!(
+                    "diagnostics.log_level: unknown level {other:?} (one of off / error / warn / info / debug / trace)"
+                ));
+            }
+        };
     }
     Ok(settings)
+}
+
+/// The one migration hint, returned when a legacy `[diagnostics]` table was
+/// seen and no `[debug]` table exists.
+///
+/// The caller prints it once per session (the assembly face), so an operator
+/// learns where the table moved without a warning per key or per tick.
+#[must_use]
+pub fn debug_migration_notice(config: Option<&Config>) -> Option<String> {
+    let config = config?;
+    if config.get_table("debug").is_some() {
+        return None;
+    }
+    config.get_table("diagnostics").map(|_| {
+        "[diagnostics] is deprecated and was migrated to [debug]; update shadow.toml \
+         (see shadow.toml.example), and note log_to_stderr / tui_footer are retired"
+            .to_owned()
+    })
+}
+
+/// Reads a boolean key from `table`, accepting the crate-wide boolean-string
+/// convention.
+fn bool_key(table: &toml::Table, section: &str, name: &str, slot: &mut bool) -> Result<(), String> {
+    if let Some(value) = table.get(name) {
+        *slot = match value {
+            toml::Value::Boolean(flag) => *flag,
+            toml::Value::String(text) => parse_bool(text).ok_or_else(|| {
+                format!("{section}.{name}: the value must be a boolean (true or false)")
+            })?,
+            _ => {
+                return Err(format!(
+                    "{section}.{name}: the value must be a boolean (true or false)"
+                ));
+            }
+        };
+    }
+    Ok(())
+}
+
+/// Reads a non-negative integer key from `table`.
+fn int_key(table: &toml::Table, section: &str, name: &str, slot: &mut u64) -> Result<(), String> {
+    if let Some(value) = table.get(name) {
+        let integer = value
+            .as_integer()
+            .ok_or_else(|| format!("{section}.{name} must be an integer"))?;
+        *slot = u64::try_from(integer)
+            .map_err(|_sign| format!("{section}.{name} must be non-negative"))?;
+    }
+    Ok(())
 }
 
 /// Resolves the single `[features] checkpointing` switch (contract 193).
@@ -3839,8 +4036,9 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        ConfigError, ConfigLoader, CredentialSource, Layer, VaultReference, VaultResolutionError,
-        VaultSource, diagnostics_from_config,
+        ConfigError, ConfigLoader, CredentialSource, DEBUG_KEYS, LEGACY_DIAGNOSTICS_KEYS, Layer,
+        VaultReference, VaultResolutionError, VaultSource, debug_from_config,
+        debug_migration_notice,
     };
     use toml::Table;
 
@@ -5150,75 +5348,166 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_diagnostics_defaults() {
-        // REQ-SHADOW-047-CONFIG: absent section -> the REQ-pinned defaults,
-        // mechanism on and cheap.
+    fn test_debug_table_defaults_cover_every_key() {
+        // REQ-SHADOW-DEBUG: one table, fourteen keys, one four-value level
+        // vocabulary. `silent` is the default: the machinery is assembled and
+        // emits nothing.
         let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
-        let settings = diagnostics_from_config(Some(&config)).expect("defaults resolve");
+        let settings = debug_from_config(Some(&config)).expect("defaults resolve");
+        assert_eq!(
+            DEBUG_KEYS.len(),
+            14,
+            "the catalogue is exactly fourteen keys"
+        );
+        assert!(
+            DEBUG_KEYS.contains(&"metrics_keep_days"),
+            "the easily-lost key is registered"
+        );
         assert!(settings.enabled);
-        assert_eq!(settings.log_level, "warn");
+        assert_eq!(settings.level, shadow_protocol::DebugLevel::Silent);
+        assert_eq!(settings.dir, std::path::PathBuf::from(".shadow/debug"));
         assert_eq!(settings.sample_interval_ms, 1000);
         assert_eq!(settings.stall_cpu_milli_pct, 50_000);
         assert_eq!(settings.stall_secs, 10);
+        assert_eq!(settings.cpu_sustained_secs, 30);
         assert_eq!(settings.rss_growth_mb_per_min, 50);
         assert_eq!(settings.loop_lag_ms, 500);
         assert_eq!(settings.incidents_keep, 20);
         assert_eq!(settings.metrics_keep_days, 7);
-        assert!(!settings.tui_footer, "the footer readout is opt-in");
-        assert!(!settings.log_to_stderr);
+        assert_eq!(settings.ring_samples, 1800);
+        assert_eq!(settings.ring_logs, 2048);
+        assert!(settings.capture_stacks);
+        assert_eq!(
+            shadow_protocol::DEBUG_LEVELS,
+            ["off", "silent", "trace", "verbose"],
+            "one level vocabulary, no second six-value set"
+        );
         // No config at all resolves identically.
-        let bare = diagnostics_from_config(None).expect("bare resolves");
+        let bare = debug_from_config(None).expect("bare resolves");
         assert_eq!(bare, settings);
     }
 
     #[test]
-    fn test_diagnostics_unknown_key_rejected() {
-        let global = toml::from_str("[diagnostics]\nenable = true\n").expect("parses global");
-        let config = loader_with(BTreeMap::new())
-            .with_global(global)
-            .load()
-            .expect("loads merged config");
-        let err = diagnostics_from_config(Some(&config)).expect_err("unknown key fails");
-        assert!(err.contains("diagnostics.enable"), "{err}");
-        assert!(
-            err.contains("sample_interval_ms"),
-            "the catalogue is named: {err}"
-        );
-    }
-
-    #[test]
-    fn test_diagnostics_type_validation() {
-        let global = toml::from_str("[diagnostics]\nsample_interval_ms = \"fast\"\n")
-            .expect("parses global");
-        let config = loader_with(BTreeMap::new())
-            .with_global(global)
-            .load()
-            .expect("loads merged config");
-        let err = diagnostics_from_config(Some(&config)).expect_err("wrong type fails");
-        assert!(err.contains("diagnostics.sample_interval_ms"), "{err}");
-
-        let global =
-            toml::from_str("[diagnostics]\nlog_level = \"loud\"\n").expect("parses global");
-        let config = loader_with(BTreeMap::new())
-            .with_global(global)
-            .load()
-            .expect("loads merged config");
-        let err = diagnostics_from_config(Some(&config)).expect_err("bad level fails");
-        assert!(err.contains("diagnostics.log_level"), "{err}");
-
-        // A fully-populated section resolves every override.
+    fn test_legacy_diagnostics_section_migrates_once() {
+        // A legacy table is translated, not ignored: a silently dropped key is
+        // exactly how `metrics_keep_days` disappeared in the first merge draft.
         let global = toml::from_str(
-            "[diagnostics]\nenabled = true\nsample_interval_ms = 250\nlog_level = \"debug\"\nstall_secs = 5\n",
+            "[diagnostics]\nsample_interval_ms = 250\nlog_level = \"debug\"\nmetrics_keep_days = 3\n",
         )
         .expect("parses global");
         let config = loader_with(BTreeMap::new())
             .with_global(global)
             .load()
             .expect("loads merged config");
-        let settings = diagnostics_from_config(Some(&config)).expect("overrides resolve");
+        let settings = debug_from_config(Some(&config)).expect("legacy table migrates");
         assert_eq!(settings.sample_interval_ms, 250);
-        assert_eq!(settings.log_level, "debug");
+        assert_eq!(settings.level, shadow_protocol::DebugLevel::Trace);
+        assert_eq!(settings.metrics_keep_days, 3);
+        let notice = debug_migration_notice(Some(&config)).expect("one migration hint");
+        assert!(notice.contains("[debug]"), "{notice}");
+        assert!(
+            notice.contains("log_to_stderr"),
+            "retired keys are named: {notice}"
+        );
+    }
+
+    #[test]
+    fn test_retired_keys_name_their_replacement() {
+        for (key, replacement) in [("tui_footer", "/debug"), ("log_to_stderr", ".shadow/debug")] {
+            let source = format!("[diagnostics]\n{key} = true\n");
+            let global = toml::from_str(&source).expect("parses global");
+            let config = loader_with(BTreeMap::new())
+                .with_global(global)
+                .load()
+                .expect("loads merged config");
+            let error = debug_from_config(Some(&config))
+                .expect_err("a retired key is an error, not a silent drop");
+            assert!(
+                error.contains(replacement),
+                "{key} must name its replacement {replacement:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metrics_keep_days_survives_the_merge() {
+        // Merge completeness, asserted two ways: every old key has a new
+        // counterpart, and the value itself crosses the migration intact.
+        for key in LEGACY_DIAGNOSTICS_KEYS {
+            if matches!(key, "log_level" | "log_to_stderr" | "tui_footer") {
+                continue;
+            }
+            assert!(
+                DEBUG_KEYS.contains(&key),
+                "legacy key {key} has no counterpart in [debug]"
+            );
+        }
+        let global = toml::from_str(
+            "[diagnostics]\nenabled = false\nmetrics_keep_days = 3\nincidents_keep = 9\n",
+        )
+        .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let settings = debug_from_config(Some(&config)).expect("migrates");
+        assert!(!settings.enabled);
+        assert_eq!(settings.metrics_keep_days, 3, "the retention key survives");
+        assert_eq!(settings.incidents_keep, 9);
+    }
+
+    #[test]
+    fn test_debug_table_type_validation() {
+        let global =
+            toml::from_str("[debug]\nsample_interval_ms = \"fast\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = debug_from_config(Some(&config)).expect_err("wrong type fails");
+        assert!(err.contains("debug.sample_interval_ms"), "{err}");
+
+        let global = toml::from_str("[debug]\nlevel = \"loud\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = debug_from_config(Some(&config)).expect_err("bad level fails");
+        assert!(err.contains("debug.level"), "{err}");
+
+        let global = toml::from_str("[debug]\nlevel = \"debug\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = debug_from_config(Some(&config)).expect_err("the six-value word is gone");
+        assert!(err.contains("silent"), "the legal set is named: {err}");
+
+        let global = toml::from_str("[debug]\nenabled = \"maybe\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let err = debug_from_config(Some(&config)).expect_err("bad bool fails");
+        assert!(err.contains("debug.enabled"), "{err}");
+
+        // A fully-populated table resolves every override.
+        let global = toml::from_str(
+            "[debug]\nenabled = true\nlevel = \"verbose\"\ndir = \"var/debug\"\n\
+             sample_interval_ms = 250\nstall_secs = 5\nring_logs = 64\ncapture_stacks = false\n",
+        )
+        .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let settings = debug_from_config(Some(&config)).expect("overrides resolve");
+        assert_eq!(settings.sample_interval_ms, 250);
+        assert_eq!(settings.level, shadow_protocol::DebugLevel::Verbose);
+        assert_eq!(settings.dir, std::path::PathBuf::from("var/debug"));
         assert_eq!(settings.stall_secs, 5);
+        assert_eq!(settings.ring_logs, 64);
+        assert!(!settings.capture_stacks);
     }
 
     #[test]

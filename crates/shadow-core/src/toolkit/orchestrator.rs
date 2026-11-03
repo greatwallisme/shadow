@@ -600,6 +600,23 @@ async fn run_one(
     // wait) is excluded by construction: the clock starts here, inside the
     // execution wrap, exactly where the `tool_call_started` record fires.
     outcome.duration = Some(run_started.elapsed());
+    // REQ-SHADOW-DEBUG (tools channel): every tool call reports one row —
+    // including the built-ins that had no instrumentation of their own. The
+    // already-measured duration rides it, so this is one extra virtual call.
+    let elapsed_ms = outcome.duration.map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    });
+    let tool_name = tool.definition().name.clone();
+    let ok = outcome.ok;
+    crate::toolkit::debug::emit(&call_ctx, || {
+        crate::toolkit::debug::DebugEvent::new(
+            crate::toolkit::debug::DebugChannel::Tools,
+            format!("call tool={tool_name} ok={ok} duration_ms={elapsed_ms}"),
+        )
+        .field("tool", &tool_name)
+        .field(crate::toolkit::debug::FIELD_DURATION_MS, elapsed_ms)
+        .field(crate::toolkit::debug::FIELD_OK, ok)
+    });
     // Contract 227: attach the run report the tool (if any) dropped into the
     // slot — drained again so it cannot leak into the next call. A tool
     // dropped by the outer timeout leaves nothing (its detached blocking

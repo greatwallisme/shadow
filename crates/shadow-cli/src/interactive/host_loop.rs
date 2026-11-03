@@ -86,18 +86,10 @@ pub(crate) struct LiveTurnFlusher {
 /// a long climb no longer stacks a row per fire. Nothing reaches the
 /// session JSONL: an alert is harness self-observation, not conversation.
 /// A notice, never stderr: the TUI owns the alternate screen.
-pub(crate) fn surface_diag_alert(
-    model: &mut Model,
-    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
-    alert: &shadow_diag::AlertRecord,
-) {
+pub(crate) fn surface_diag_alert(model: &mut Model, alert: &shadow_debug::AlertRecord) {
+    // The durable record is written by `shadow_debug::fire_alert` through the
+    // session sink; this face adds the operator-visible timeline row only.
     crate::diag::log_alert(alert);
-    if let Some(tx) = debug_tx {
-        tx.send(
-            shadow_protocol::DEBUG_CATEGORY_RESOURCE_ALERT,
-            crate::diag::alert_summary(alert),
-        );
-    }
     model.note_resource_alert(
         alert.alert,
         alert.duration_ms,
@@ -321,14 +313,14 @@ pub(crate) fn refresh_stats(
     agent: &AgentLoop,
     model: &mut Model,
     branch: &str,
-    diag: Option<&shadow_diag::DiagShare>,
+    diag: Option<&shadow_debug::DiagShare>,
 ) {
     let (used, window) = agent.ctx_snapshot().get();
     // REQ-SHADOW-047-TUI: the resource readout rides the SAME
     // snapshot-injection discipline — tick-read from the diagnostics
     // sampler's latest sample, never an event.
     let (rss_bytes, cpu_milli_pct) = diag
-        .and_then(shadow_diag::DiagShare::snapshot)
+        .and_then(shadow_debug::DiagShare::snapshot)
         .map_or((None, None), |sample| {
             (Some(sample.rss_bytes), Some(sample.cpu_milli_pct))
         });

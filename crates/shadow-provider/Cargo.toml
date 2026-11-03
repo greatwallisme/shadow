@@ -15,6 +15,9 @@ categories = ["development-tools"]
 [dependencies]
 serde = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+# The debug emission surface single source (REQ-SHADOW-DEBUG): the sink,
+# the event type and the bounds live there, never in this crate.
+shadow-debug = { path = "../shadow-debug" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
