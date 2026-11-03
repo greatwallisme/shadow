@@ -557,6 +557,10 @@ pub async fn run(
         &diag_inputs.root,
         Some(diag_log_ring.clone()),
     );
+    // The notices resolve() captured land in the log file now that a
+    // subscriber exists. Never on the terminal: the TUI owns the screen, so
+    // `flush_notices` uses the tracing face only.
+    drop(diag_inputs.flush_notices());
     let (diag_alert_tx, diag_alert_rx) = tokio::sync::mpsc::unbounded_channel();
     // The tool context's session cell IS the live session (every fork face
     // re-points it), so diagnostics follow `/resume`, `/clear` and the

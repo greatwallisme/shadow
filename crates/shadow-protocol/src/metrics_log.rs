@@ -1,6 +1,6 @@
 //! Metrics-log file family schema (REQ-SHADOW-047): the single source for
-//! the runtime resource-sampling JSONL files under the shadow diagnostics
-//! home (`<HOME>/.shadow/diagnostics/metrics/`). The first line is a
+//! the runtime resource-sampling JSONL files under the project's debug root
+//! (`<project>/.shadow/debug/metrics/`). The first line is a
 //! [`MetricsLogHeader`]; every following line is one [`MetricsSampleRecord`].
 //! The format is deliberately NOT the session-file format: samples are
 //! voluminous per-process telemetry that must never ride the session

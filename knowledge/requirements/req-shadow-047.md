@@ -13,9 +13,10 @@ shadow 缺乏运行时自观测：tracing 仅有 facade 无 subscriber（日志�
 （CPU/内存盲区，单核 100%、RSS 上涨类问题无法复现定位），无 panic/卡顿尸检机制。用户报告
 运行时反复出现单核 CPU 100% 与内存持续上涨，因无机制而无法准确复现与排查。
 
-本需求为跨 crate 特性，按 capability 归属分层拆分：诊断核心（采样/检测/尸检）落
-shadow-diag，wire schema 单源落 shadow-protocol，配置段落 shadow-config，CLI 暴露面落
-shadow-cli，TUI 读数落 shadow-tui，远程端点落 shadow-server。
+本需求为跨 crate 特性，按 capability 归属分层拆分：诊断核心（采样/检测/尸检）与调试发射面落
+shadow-debug（2026-11-03 由 shadow-diag 更名并合入发射机制），wire schema 单源落
+shadow-protocol，配置段落 shadow-config，CLI 暴露面落 shadow-cli，TUI 读数落 shadow-tui，
+远程端点落 shadow-server。
 
 ## Requirements
 

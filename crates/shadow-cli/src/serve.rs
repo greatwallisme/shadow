@@ -462,8 +462,21 @@ async fn assemble_driver(
         Err(e) => return Err(e),
     };
     let diag_inputs = crate::diag::DiagInputs::resolve(config.as_ref())?;
-    let provider =
-        crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
+    // REQ-SHADOW-DEBUG: the session's ONE sink. `/ws/debug` advertises this
+    // fan-out, so every emitting face the served session owns has to be wired
+    // to it — the provider, the tool context (which the child runtime copies),
+    // the loop, the hook runner and the store. Leaving them on `NullSink` made
+    // the advertised channel carry only sandbox and sampler rows.
+    let debug_sink = diag_inputs.sink(false);
+    let provider_sink = debug_sink
+        .is_armed()
+        .then(|| std::sync::Arc::clone(&debug_sink));
+    let provider = crate::run::build_provider_for_profile(
+        None,
+        config.as_ref(),
+        provider_sink,
+        startup_profile,
+    )?;
     let registry = if startup_profile.is_minimal() {
         shadow_core::builtin::minimal_core_registry()
     } else {
@@ -536,6 +549,9 @@ async fn assemble_driver(
         web_search,
         accepts_images,
     )
+    // The tool layer shares the session sink (lua / lsp / mcp emit through
+    // the context they already hold).
+    .with_debug_sink(std::sync::Arc::clone(&debug_sink))
     .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::toolkit::QuestionGate>);
     // Contract 232: the seed face rides the SHARED tool context at driver
     // assembly — every session cloned from it inherits the set (tool
@@ -690,6 +706,9 @@ async fn assemble_driver(
     // check at all — a degenerate config started a every-turn-auto-compact
     // session here while `run` rejected it. No `shadow:` prefix here: the
     // caller's `err_out` face adds it.
+    // The loop reaches the same sink (turn / context / gating rows) and the
+    // hook runner inherits it through `wired_context`.
+    agent = agent.with_debug_sink(std::sync::Arc::clone(&debug_sink));
     agent = crate::run::apply_session_limits(agent, &limits).map_err(|e| e.to_string())?;
     // Contract 174 revision (2026-09-24 review fix): the reminder switch
     // rides the same assembly point run/interactive use — serve parity, so
@@ -752,7 +771,9 @@ async fn assemble_driver(
     let harness = shadow_sdk::AgentHarness::from_assembled(agent);
     // Contract 189: the gate learns each park's call_id from the event bus
     // (the ToolCall id the client's answer frame carries).
-    let store = Arc::new(crate::run::session_store());
+    let store = Arc::new(crate::run::session_store_with_debug(std::sync::Arc::clone(
+        &debug_sink,
+    )));
     // Contract 193 cleanup (2026-10-03): the startup auto-sweep lands
     // before the server accepts connections — no session is active yet.
     crate::startup_gc_sweep(&store, None);
@@ -1079,6 +1100,55 @@ mod tests {
         assert!(
             source.contains(gate_share),
             "the driver receives the same arc the transport state carries"
+        );
+    }
+
+    #[test]
+    fn test_serve_assembly_shares_one_debug_sink() {
+        // REQ-SHADOW-DEBUG: `/ws/debug` advertises the session's fan-out, so
+        // EVERY emitting face the served session owns must be wired to the
+        // same sink. The original assembly wired only the sandbox, so an armed
+        // serve session streamed no loop / turn / provider / tool / hook /
+        // store rows at all. The full assembly needs a provider chain a unit
+        // test cannot resolve, so the structural guard pins the five installs
+        // (whitespace-flattened: rustfmt wraps the chained calls).
+        let source = include_str!("serve.rs");
+        let production = source.split("mod tests").next().unwrap_or(source);
+        let flat: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+        for (needle, why) in [
+            (
+                concat!("diag_", "inputs.sink(false)"),
+                "one session sink is built",
+            ),
+            (
+                concat!("then(||std::sync::Arc", "::clone(&debug_sink))"),
+                "the provider receives it",
+            ),
+            (
+                concat!(".with_debug_", "sink(std::sync::Arc::clone(&debug_sink))"),
+                "the tool context shares it",
+            ),
+            (
+                concat!(
+                    "agent=agent.with_debug_",
+                    "sink(std::sync::Arc::clone(&debug_sink))"
+                ),
+                "the loop shares it",
+            ),
+            (
+                concat!("session_store_with_", "debug(std::sync::Arc::clone("),
+                "the store shares it",
+            ),
+        ] {
+            assert!(flat.contains(needle), "{why}: {needle}");
+        }
+        // The hook runner reads the sink off the wired context, so the
+        // context's install covers it — a second path would be a second sink.
+        assert_eq!(
+            flat.matches(".with_debug_sink(").count(),
+            2,
+            "the loop and the tool context install explicitly; the hook runner \
+             inherits the context's sink"
         );
     }
 

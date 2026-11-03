@@ -7,7 +7,9 @@
 ## 发射面
 
 - `sink.rs` — `DebugSink`（`level` + `emit` 两个方法，`Send + Sync`），四个实现：
-  `NullSink`（默认，惰性）、`FileSink`（项目 `.shadow/debug/events.jsonl`，8 MiB 轮转），
+  `NullSink`（默认，惰性）、`FileSink`（项目 `.shadow/debug/events.jsonl`，8 MiB 轮转；
+  **先改名再开新文件**，否则新句柄仍指向被改名走的 inode；写失败丢句柄并 warn 一次，
+  下一行重开，路径可用即自愈），
   `BroadcastSink`（进程内分发：`/debug` 面板、rpc `agent.debug`、webui `/ws/debug`）、
   `Tee`（文件 + 广播）。`CollectingSink` 是跨 crate 测试的唯一录制面——**消费方不得自建第二份**。
 - `event.rs` — `DebugEvent`（通道 + 消息 + 有界字段，**不带档位**：档位在 sink 上，一行自报档位
@@ -15,8 +17,10 @@
 - `report.rs` — `DebugReport` trait 与 `emit_if_armed(sink, || report)`：**唯一调用形状**。
   闭包只在发射档位执行，`silent` 下不构造报告——这是懒性的可判别证明（构造计数）。
 - `field.rs` — 跨模块共享字段名（`duration_ms` / `bytes` / `ok` / `attempt`）。
-- `home.rs` — 落盘根 `<project>/.shadow/debug/`（相对项目根、绝对路径原样），`0700`，
-  不可写时 `degrade_notice` 只提示一次且不落盘、不改道家目录。
+- `home.rs` — 落盘根 `<project>/.shadow/debug/`（相对项目根、绝对路径原样），`0700`。
+  建目录/建布局失败（不可写、`metrics/` 被普通文件占位、chmod 被 ACL 拒）都算「不可用」：
+  `DebugRoot::disabled_at` 带原因，`degrade_notice` 只提示一次，不落盘、不改道家目录。
+  `[debug] dir` 是安全键（`SecurityKey::DebugDir`），项目层不得指向项目之外。
 
 ## 进程自观测（继承 shadow-diag 的 11 个模块）
 
@@ -46,6 +50,9 @@
 - 一切产物落 `<project>/.shadow/debug/`；项目目录不可写时不落盘、只提示一次、进程继续
 - 观测者不得成为问题：缓冲固定上界、采样默认 1 s、单核 ≤4% / RSS ≤60 MB
 - 栈采集的跨平台边界如实：Linux 真跑过；macOS/Windows 读取面只 `cargo check --target`
+- `[debug] capture_stacks = false` 必须真的关掉两面：`CAPTURE_STACKS` 旗标（`capture_hot_stack`
+  读它）+ 不安装信号 handler。`level = "off"` 必须同时停掉采样/metrics/incident（词表承诺
+  「no files」），`enabled = false` 是独立总开关；两者都不影响 panic 捕获（它不需要采样器）
 
 ## 验证
 

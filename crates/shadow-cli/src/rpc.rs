@@ -730,6 +730,44 @@ pub async fn run(
     ExitCode::SUCCESS
 }
 
+/// Forwards every debug row collected during a turn as `agent.debug`
+/// notification frames on the outbound lane.
+///
+/// Called for EVERY turn outcome, not just a successful one: the rows a failing
+/// turn produces (the loop's `turn outcome=<class>` row, the provider's retry
+/// and backoff rows) are the ones an operator needs most, and dropping them
+/// left the client with an error reply and no diagnostics.
+fn drain_debug_rows(
+    shared: &RpcShared,
+    rx: &mut Option<tokio::sync::broadcast::Receiver<shadow_debug::DebugEvent>>,
+) {
+    while let Some(rx) = rx.as_mut() {
+        match rx.try_recv() {
+            Ok(event) => {
+                let level = shared.debug_bus.as_deref().map_or(
+                    shadow_debug::DebugLevel::Off,
+                    shadow_debug::DebugSink::level,
+                );
+                shared.write_line(&rpc::notification_envelope(
+                    "agent.debug",
+                    &shadow_debug::frame_value(&event, level),
+                ));
+            }
+            // Empty/closed end the drain (the rows already forwarded stay
+            // forwarded). A lagged receiver KEEPS draining: `Lagged` reports
+            // the overflow once, but every retained frame stays receivable —
+            // breaking here abandoned the retained tail in the busy turns the
+            // debug face exists for. The signal carries no frame of its own,
+            // so the arm falls straight through.
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+        }
+    }
+}
+
 /// Dispatches one decoded request against the shared state — the FULL frozen
 /// vocabulary (the SDK reference face implements the Shared subset; this
 /// transport implements every entry).
@@ -787,158 +825,133 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                     "events": [interrupt_event()],
                 }))
             } else {
-                // Contract 191: subscribe BEFORE the turn so the live-only
-                // rows emitted during dispatch are all caught by the drain.
+                // Subscribe BEFORE the turn so the rows emitted during
+                // dispatch are all caught by the drain.
                 let mut debug_rx = shared.debug_bus.as_ref().map(|bus| bus.subscribe());
-                match agent.run_turn().await {
-                    Ok(mut events) => {
-                        // Contract 160: a successful turn feeds the
-                        // auto-memory observer (fire-and-forget).
-                        if let Some(recaller) = &shared.recaller {
-                            recaller.observe(&agent, &events).await;
-                        }
-                        // Contract 160 revision (+ second revision): consume
-                        // a prefetch that `agent.inject` started (zero-wait
-                        // — an unsettled selector is dropped).
-                        consume_parked_recall_into(
-                            shared.recaller.as_deref(),
-                            &mut agent,
-                            &mut events,
-                        )
-                        .await;
-                        // Detached delegations (2026-10-19): rpc is
-                        // turn-driven, so a finished child is delivered at
-                        // the turn boundary and the follow-up turn rides the
-                        // SAME response — the client sees one run's whole
-                        // result, never a late unsolicited turn.
-                        //
-                        // Drain before checking the counter (2026-10-19
-                        // review fix): a child pushes its completion and THEN
-                        // decrements, so the last child leaves `pending == 0`
-                        // with its result still queued; guarding on the
-                        // counter dropped exactly that record.
-                        loop {
-                            let delivery = shadow_core::subagent::deliver_delegation_completions(
+                let outcome = 'run: {
+                    match agent.run_turn().await {
+                        Ok(mut events) => {
+                            // Contract 160: a successful turn feeds the
+                            // auto-memory observer (fire-and-forget).
+                            if let Some(recaller) = &shared.recaller {
+                                recaller.observe(&agent, &events).await;
+                            }
+                            // Contract 160 revision (+ second revision): consume
+                            // a prefetch that `agent.inject` started (zero-wait
+                            // — an unsettled selector is dropped).
+                            consume_parked_recall_into(
+                                shared.recaller.as_deref(),
                                 &mut agent,
                                 &mut events,
-                            );
-                            for line in delivery.failure_lines() {
-                                crate::err_out(format!("shadow: warning: {line}"));
-                            }
-                            // C2 chain gate: past the unattended-hop cap the
-                            // queue stays put and the chain stops here. rpc is
-                            // request-driven, so the held results ride the
-                            // next request's boundary.
-                            if delivery.chain_refused > 0 {
-                                crate::err_out(format!(
-                                    "shadow: warning: {} background delegation completion(s) held \
+                            )
+                            .await;
+                            // Detached delegations (2026-10-19): rpc is
+                            // turn-driven, so a finished child is delivered at
+                            // the turn boundary and the follow-up turn rides the
+                            // SAME response — the client sees one run's whole
+                            // result, never a late unsolicited turn.
+                            //
+                            // Drain before checking the counter (2026-10-19
+                            // review fix): a child pushes its completion and THEN
+                            // decrements, so the last child leaves `pending == 0`
+                            // with its result still queued; guarding on the
+                            // counter dropped exactly that record.
+                            loop {
+                                let delivery =
+                                    shadow_core::subagent::deliver_delegation_completions(
+                                        &mut agent,
+                                        &mut events,
+                                    );
+                                for line in delivery.failure_lines() {
+                                    crate::err_out(format!("shadow: warning: {line}"));
+                                }
+                                // C2 chain gate: past the unattended-hop cap the
+                                // queue stays put and the chain stops here. rpc is
+                                // request-driven, so the held results ride the
+                                // next request's boundary.
+                                if delivery.chain_refused > 0 {
+                                    crate::err_out(format!(
+                                        "shadow: warning: {} background delegation completion(s) held \
                                      back — {} consecutive turns were driven by completions \
                                      alone; the next request delivers them",
-                                    delivery.chain_refused,
-                                    shadow_core::subagent::MAX_UNATTENDED_COMPLETION_CHAIN,
-                                ));
-                                break;
-                            }
-                            if delivery.delivered == 0 {
-                                if agent
-                                    .tool_context()
-                                    .subagent()
-                                    .is_none_or(|runner| runner.pending_background() == 0)
-                                {
+                                        delivery.chain_refused,
+                                        shadow_core::subagent::MAX_UNATTENDED_COMPLETION_CHAIN,
+                                    ));
                                     break;
                                 }
-                                let notify = agent
-                                    .tool_context()
-                                    .subagent()
-                                    .and_then(|runner| runner.completion_notify_internal());
-                                if let Some(notify) = notify {
-                                    let _ = tokio::time::timeout(
-                                        std::time::Duration::from_secs(5),
-                                        notify.notified(),
+                                if delivery.delivered == 0 {
+                                    if agent
+                                        .tool_context()
+                                        .subagent()
+                                        .is_none_or(|runner| runner.pending_background() == 0)
+                                    {
+                                        break;
+                                    }
+                                    let notify = agent
+                                        .tool_context()
+                                        .subagent()
+                                        .and_then(|runner| runner.completion_notify_internal());
+                                    if let Some(notify) = notify {
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            notify.notified(),
+                                        )
+                                        .await;
+                                    } else {
+                                        // A bare runner has no wake source: poll
+                                        // at a low rate instead of spinning this
+                                        // loop until the child lands.
+                                        tokio::time::sleep(std::time::Duration::from_millis(50))
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                                match agent.run_turn().await {
+                                    Ok(mut more) => events.append(&mut more),
+                                    Err(shadow_core::agent::LoopError::Cancelled) => {
+                                        break 'run Ok(json!({ "ok": false, "interrupted": true }));
+                                    }
+                                    Err(error) => break 'run Err(error.to_string()),
+                                }
+                            }
+                            // Contract 184 F4 revision (exit reap): rpc owns no
+                            // session store, so the background faces ride THIS
+                            // response's event face — the last stream a client
+                            // sees before the process may exit. REQ-SHADOW-041:
+                            // the asyncrewake completions join the same batch;
+                            // rpc has no wake face, so the reminder bodies drop
+                            // here and their facts ride the events.
+                            let mut reaped: Vec<shadow_protocol::Event> = agent
+                                .exit_background_harvest()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, kind)| {
+                                    // 187-F14: the envelope's turn id comes from
+                                    // the loop's own counter, not from `events` —
+                                    // the tail can be a child-attributed record
+                                    // whose turn id is a subagent_id.
+                                    agent.parent_envelope(
+                                        events.last().map_or(1, |e| e.seq + 1) + index as u64,
+                                        kind,
                                     )
-                                    .await;
-                                } else {
-                                    // A bare runner has no wake source: poll
-                                    // at a low rate instead of spinning this
-                                    // loop until the child lands.
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                }
-                                continue;
-                            }
-                            match agent.run_turn().await {
-                                Ok(mut more) => events.append(&mut more),
-                                Err(shadow_core::agent::LoopError::Cancelled) => {
-                                    return Ok(json!({ "ok": false, "interrupted": true }));
-                                }
-                                Err(error) => return Err(error.to_string()),
-                            }
+                                })
+                                .collect();
+                            events.append(&mut reaped);
+                            break 'run Ok(json!({ "ok": true, "events": events }));
                         }
-                        // Contract 184 F4 revision (exit reap): rpc owns no
-                        // session store, so the background faces ride THIS
-                        // response's event face — the last stream a client
-                        // sees before the process may exit. REQ-SHADOW-041:
-                        // the asyncrewake completions join the same batch;
-                        // rpc has no wake face, so the reminder bodies drop
-                        // here and their facts ride the events.
-                        let mut reaped: Vec<shadow_protocol::Event> = agent
-                            .exit_background_harvest()
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, kind)| {
-                                // 187-F14: the envelope's turn id comes from
-                                // the loop's own counter, not from `events` —
-                                // the tail can be a child-attributed record
-                                // whose turn id is a subagent_id.
-                                agent.parent_envelope(
-                                    events.last().map_or(1, |e| e.seq + 1) + index as u64,
-                                    kind,
-                                )
-                            })
-                            .collect();
-                        events.append(&mut reaped);
-                        // Contract 191: forwarded AFTER the reap fold and
-                        // BEFORE the response — the notification frames ride
-                        // the same serialized outbound lane, so a client
-                        // sees them ordered before the run's reply.
-                        while let Some(rx) = debug_rx.as_mut() {
-                            match rx.try_recv() {
-                                Ok(event) => {
-                                    // The outbound-notification single
-                                    // source — the same shape the gate's
-                                    // `agent.question` frame rides above.
-                                    let level = shared.debug_bus.as_deref().map_or(
-                                        shadow_debug::DebugLevel::Off,
-                                        shadow_debug::DebugSink::level,
-                                    );
-                                    shared.write_line(&rpc::notification_envelope(
-                                        "agent.debug",
-                                        &shadow_debug::frame_value(&event, level),
-                                    ));
-                                }
-                                // Empty/closed end the drain (the rows
-                                // already forwarded stay forwarded). A
-                                // lagged receiver KEEPS draining (review
-                                // fix): `Lagged` reports the overflow
-                                // once, but every retained frame stays
-                                // receivable — breaking here abandoned
-                                // the retained tail in the busy turns
-                                // the debug face exists for. The Lagged
-                                // signal carries no frame of its own, so
-                                // the arm falls straight through.
-                                Err(
-                                    tokio::sync::broadcast::error::TryRecvError::Empty
-                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
-                                ) => break,
-                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-                            }
+                        Err(shadow_core::agent::LoopError::Cancelled) => {
+                            break 'run Ok(json!({ "ok": false, "interrupted": true }));
                         }
-                        Ok(json!({ "ok": true, "events": events }))
+                        Err(e) => break 'run Err(e.to_string()),
                     }
-                    Err(shadow_core::agent::LoopError::Cancelled) => {
-                        Ok(json!({ "ok": false, "interrupted": true }))
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
+                };
+                // Forwarded AFTER the reap fold and BEFORE the response — the
+                // notification frames ride the same serialized outbound lane,
+                // so a client sees them ordered before the run's reply. This
+                // runs on EVERY outcome: a failed turn's rows are the ones the
+                // operator needs, and the old shape dropped them.
+                drain_debug_rows(shared, &mut debug_rx);
+                outcome
             }
         }
         // Contract 189: the cancel must land while an `agent.run` task still
@@ -1200,6 +1213,38 @@ mod tests {
 
     fn agent() -> AgentLoop {
         shared_agent(Arc::new(ScriptedProvider::new("rpc", Vec::new())))
+    }
+
+    #[tokio::test]
+    async fn test_rpc_debug_rows_survive_a_failed_turn() {
+        // The drain used to live INSIDE the successful-turn arm, so a failing
+        // or cancelled turn returned before it and its rows were dropped with
+        // the receiver — exactly the diagnostics an operator needs when a turn
+        // fails (the loop's `turn outcome=<class>` row and the provider's
+        // retry/error rows). The frame must arrive even though the reply is an
+        // error.
+        let bus = Arc::new(shadow_debug::BroadcastSink::new(
+            shadow_debug::DebugLevel::Trace,
+            64,
+        ));
+        let sink: shadow_provider::DebugSink =
+            std::sync::Arc::clone(&bus) as shadow_provider::DebugSink;
+        let scripted = ScriptedProvider::failing("rpc", "upstream refused").with_debug_sink(sink);
+        let mut fixture = fixture(shared_agent(Arc::new(scripted)));
+        fixture.shared.debug_bus = Some(bus);
+        let reply = answer_line(
+            &fixture.shared.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+        )
+        .await;
+        assert!(reply.contains("error"), "the turn fails: {reply}");
+        let written = fixture.written.lock().expect("written vec").clone();
+        assert!(
+            written
+                .iter()
+                .any(|line| line.contains(r#""method":"agent.debug""#)),
+            "a failed turn still forwards its debug rows: {written:?}"
+        );
     }
 
     #[tokio::test]

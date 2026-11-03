@@ -2,19 +2,27 @@
 
 进程自观测的唯一归属：「单核 100%、内存持续上涨」类问题可复现、可定位。
 
-基础层 crate，内部依赖仅 `shadow-protocol`。数据全部落在
-`~/.shadow/diagnostics/`，**零外发**（PRD §12.6 零遥测）。
+基础层 crate，内部依赖仅 `shadow-protocol`。数据全部落在项目自己的
+`<project>/.shadow/debug/`，**零外发**（PRD §12.6 零遥测）。项目目录不可写时不落盘、
+只提示一次、进程照常运行——绝不改写到用户级目录。
 
 ## 1. 它产出什么
 
 | 面 | 位置 | 内容 |
 | --- | --- | --- |
-| metrics | `diagnostics/metrics/<session>.jsonl` | 1 s 采样：RSS / VMS / CPU / 线程数 / fd / loop_lag / 每线程 CPU / 内存分解 / watcher 队列 |
-| incidents | `diagnostics/incidents/<ts>-<reason>-<pid>/` | 告警 bundle：`meta.json` / `samples.jsonl` / `threads.txt` / `traces.log` / `crash.txt` |
-| logs | `diagnostics/logs/shadow.<date>` | WARN 轨迹，几乎每行都是一个 incident/alert |
+| events | `.shadow/debug/events.jsonl`（8 MiB 轮转到 `.jsonl.1`） | 调试发射行：channel / level / message / bounded fields |
+| metrics | `.shadow/debug/metrics/<session>.jsonl` | 1 s 采样：RSS / VMS / CPU / 线程数 / fd / loop_lag / 每线程 CPU / 内存分解 / watcher 队列 |
+| incidents | `.shadow/debug/incidents/<ts>-<reason>-<pid>/` | 告警 bundle：`meta.json` / `samples.jsonl` / `threads.txt` / `traces.log` / `crash.txt` |
+| logs | `.shadow/debug/logs/shadow.<date>` | WARN 轨迹，几乎每行都是一个 incident/alert |
 
-三条检测规则：`spin_suspected`（单核热 + 事件心跳停滞）、`memory_growth`
-（60 s 斜率，最小 30 s 窗口）、`loop_lag`（唤醒延迟）。
+四条检测规则：`spin_suspected`（单核热 **且** 事件心跳停滞）、`cpu_sustained`（窗口内平均高 CPU，
+不要求心跳停滞）、`memory_growth`（60 s 斜率，最小 30 s 窗口）、`loop_lag`（唤醒延迟）。
+
+## 1.1 发射面（REQ-SHADOW-DEBUG）
+
+一个 `DebugSink` trait（`NullSink` / `FileSink` / `BroadcastSink` / `Tee`）、一个 `DebugEvent`、
+一个 `emit_if_armed` 调用形状。档位 `off` / `silent` / `trace` / `verbose`：`silent` 装配机制但
+一行不发（闭包不执行），`off` 连采样与产物一起停。
 
 ## 2. 告警里的代码归因：两个面
 
@@ -115,7 +123,7 @@ shadow doctor symbols --binary target/symbolized/shadow
 
 # 或者指定某个 bundle
 shadow doctor symbols \
-  --bundle ~/.shadow/diagnostics/incidents/20261023-034312-spin_suspected-1234 \
+  --bundle .shadow/debug/incidents/20261023-034312-spin_suspected-1234 \
   --binary target/symbolized/shadow
 ```
 

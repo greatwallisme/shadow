@@ -5,12 +5,17 @@
 //! - [`sampler`] — periodic process resource sampling (RSS / CPU / threads /
 //!   fds), Linux reading `/proc` in full (including per-thread attribution),
 //!   macOS / Windows on a minimal process-level face with `Option` degrade.
-//! - [`detect`] — threshold rules over the sample window: `spin_suspected`
-//!   (single core hot AND the event stream stagnant), `memory_growth`,
-//!   `loop_lag`.
+//! - [`detect`] — four threshold rules over the sample window:
+//!   `spin_suspected` (single core hot AND the event stream stagnant),
+//!   `cpu_sustained` (windowed average, no stagnation requirement),
+//!   `memory_growth`, `loop_lag`.
 //! - [`incident`] — the incident bundle writer: one directory per trigger
-//!   under `<HOME>/.shadow/diagnostics/incidents/`, bundling the sample ring
+//!   under `<project>/.shadow/debug/incidents/`, bundling the sample ring
 //!   tail, the per-thread table, the log ring and a redacted meta record.
+//! - [`sink`] / [`event`] / [`report`] — the emission surface
+//!   (REQ-SHADOW-DEBUG): one `DebugSink` trait, one `DebugEvent`, one
+//!   `emit_if_armed` call shape; every crate reports through it, and a
+//!   `silent` session never runs a report builder.
 //! - [`metrics`] — the metrics JSONL appender (schema single-sourced in
 //!   `shadow-protocol::metrics_log`): throttled writes, alert windows flush
 //!   every sample, bounded rotation.
@@ -147,6 +152,14 @@ impl report::DebugReport for AlertRecord {
     }
 }
 
+/// Whether hot-thread stack capture is armed (`debug.capture_stacks`).
+///
+/// Process-global because the detector calls [`capture_hot_stack`] without a
+/// handle onto the session config, the same reason [`hot_stack`] keeps its own
+/// armed flag. `true` is the documented default; the sampler assembly sets the
+/// configured value, and only an explicit `... = false` turns it off.
+static CAPTURE_STACKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Captures the hottest thread's stack for an alert that is about to fire.
 ///
 /// Deliberately takes the SAMPLE (not just a name): the capture needs a
@@ -155,9 +168,15 @@ impl report::DebugReport for AlertRecord {
 /// thread by construction (`hot_threads` is ordered).
 ///
 /// Returns `None` rather than failing: a diagnostics face must never withhold
-/// an alert because the stack could not be taken.
+/// an alert because the stack could not be taken. It also returns `None` when
+/// `debug.capture_stacks = false` — signalling a hot thread is a process-level
+/// side effect the operator can refuse, and a switch that is parsed but never
+/// consulted is a lie.
 #[must_use]
 pub fn capture_hot_stack(sample: &MetricsSampleRecord) -> Option<hot_stack::CapturedStack> {
+    if !CAPTURE_STACKS.load(Ordering::Relaxed) {
+        return None;
+    }
     let tid = sample.hot_threads.first()?.tid?;
     #[cfg(unix)]
     let captured = hot_stack::capture(hot_stack::ThreadTarget::Unix(tid));
@@ -207,6 +226,11 @@ pub struct DiagConfig {
     pub ring_samples: usize,
     /// Log ring capacity in lines (default 2048).
     pub ring_logs: usize,
+    /// Arm hot-thread stack capture on detector fires (default true). A
+    /// capture signals the hot thread and walks its stack — a process-level
+    /// side effect the operator can refuse with `debug.capture_stacks =
+    /// false`; when off, alerts still fire with their readings and no stack.
+    pub capture_stacks: bool,
     /// The diagnostics home root (tests point it at a tempdir).
     pub home: PathBuf,
 }
@@ -243,12 +267,20 @@ impl DiagConfig {
             metrics_keep_days,
             ring_samples: 1800,
             ring_logs: 2048,
+            capture_stacks: true,
             home,
         }
     }
 }
 
 impl DiagConfig {
+    /// Overrides hot-thread stack capture (`debug.capture_stacks`).
+    #[must_use]
+    pub fn with_capture_stacks(mut self, capture: bool) -> Self {
+        self.capture_stacks = capture;
+        self
+    }
+
     /// Overrides the sustained-CPU window (`debug.cpu_sustained_secs`).
     #[must_use]
     pub fn with_cpu_sustained_secs(mut self, secs: u64) -> Self {
@@ -579,8 +611,17 @@ pub fn spawn_with_sink(
     // The install itself is idempotent (`OnceLock` inside) and takes its own,
     // unclaimed signal (RT signal on Linux, SIGUSR1 on macOS) precisely so it
     // cannot disarm the manual-incident SIGUSR2 face; see `hot_stack`.
+    //
+    // `debug.capture_stacks = false` is the operator refusing the side effect:
+    // the flag is published for `capture_hot_stack`, and the handler is never
+    // installed (so nothing can be signalled even if a future caller forgets
+    // to check the flag).
+    let capture_stacks = shared.config.capture_stacks;
+    CAPTURE_STACKS.store(capture_stacks, Ordering::Relaxed);
     #[cfg(unix)]
-    hot_stack::install_signal_handler();
+    if capture_stacks {
+        hot_stack::install_signal_handler();
+    }
     let lag_ms = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let probe = sampler::spawn_lag_probe(shared.config.sample_interval, Arc::clone(&lag_ms));
@@ -783,6 +824,80 @@ mod alert_report_tests {
             shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod capture_switch_tests {
+    use super::*;
+
+    /// The flag `debug.capture_stacks` lands on, as the tests read it.
+    fn capture_armed() -> bool {
+        CAPTURE_STACKS.load(Ordering::Relaxed)
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("shadow-debug-capture-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn test_capture_stacks_defaults_on() {
+        assert!(
+            DiagConfig::new(
+                true,
+                1000,
+                50_000,
+                10,
+                50,
+                500,
+                20,
+                7,
+                PathBuf::from("/tmp/x")
+            )
+            .capture_stacks
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_publishes_the_capture_switch() {
+        // `debug.capture_stacks = false` is the operator refusing a
+        // process-level side effect. Two layers must follow: the flag the
+        // detector reads, and the handler install. This pins the flag half in
+        // a binary that does not exercise `spin_e2e`'s armed path (separate
+        // process), so a regression that ignores the switch shows up here.
+        let home = temp_home("off");
+        let config = DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 20, 7, home)
+            .with_capture_stacks(false);
+        let handle = spawn_with_sink(
+            config,
+            Arc::new(RwLock::new(None)),
+            None,
+            Arc::new(sink::NullSink),
+            |_alert| {},
+        )
+        .expect("the sampler starts on a writable home");
+        assert!(
+            !capture_armed(),
+            "the configured switch reaches the capture gate"
+        );
+        drop(handle);
+
+        let home = temp_home("on");
+        let config = DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 20, 7, home);
+        let handle = spawn_with_sink(
+            config,
+            Arc::new(RwLock::new(None)),
+            None,
+            Arc::new(sink::NullSink),
+            |_alert| {},
+        )
+        .expect("the sampler starts");
+        assert!(capture_armed(), "the default keeps capture armed");
+        drop(handle);
     }
 }
 

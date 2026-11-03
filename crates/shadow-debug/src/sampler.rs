@@ -76,17 +76,23 @@ impl Sampler {
         now: Instant,
         loop_lag_ms: Option<u64>,
     ) -> MetricsSampleRecord {
-        let (cpu_milli_pct, hot_threads) = match self.previous.take() {
+        // The previous read is BORROWED for every delta below and replaced
+        // once at the end. The old shape `take()`-ed it in the first match and
+        // then asked `as_ref()` for the role split — which saw `None` on every
+        // tick, so `thread_roles` was permanently absent from the samples (the
+        // per-role CPU attribution never reached metrics.jsonl or a bundle).
+        let previous = self.previous.as_ref();
+        let (cpu_milli_pct, hot_threads) = match previous {
             Some((previous, at)) => {
-                let wall_ns = now.saturating_duration_since(at).as_nanos();
+                let wall_ns = now.saturating_duration_since(*at).as_nanos();
                 (
                     cpu_milli_pct(previous.cpu_time_ns, raw.cpu_time_ns, wall_ns),
-                    hot_threads(&previous, &raw, wall_ns),
+                    hot_threads(previous, &raw, wall_ns),
                 )
             }
             None => (0, Vec::new()),
         };
-        let thread_roles = self.previous.as_ref().and_then(|(previous, at)| {
+        let thread_roles = previous.and_then(|(previous, at)| {
             let wall_ns = now.saturating_duration_since(*at).as_nanos();
             thread_roles(previous, &raw, wall_ns)
         });
@@ -944,6 +950,41 @@ mod tests {
         assert_eq!(roles.watcher_milli_pct, 20_000);
         assert_eq!(roles.diagnostics_milli_pct, 1_000);
         assert_eq!(roles.runlog_milli_pct, 2_000);
+    }
+
+    #[test]
+    fn test_thread_roles_reach_the_sample() {
+        // The role split is computed from the PREVIOUS read. `compute` used to
+        // `take()` that read for the CPU delta and then look it up again for
+        // the roles — `None` every tick, so `thread_roles` was permanently
+        // absent from every sample (and from every incident bundle). Asserting
+        // the field is `Some` with the expected bucket is what discriminates:
+        // the pure `thread_roles()` unit test passes either way.
+        let mut sampler = Sampler::new();
+        let one = |cpu: u128| RawSample {
+            per_thread: Some(vec![RawThread {
+                tid: 7,
+                name: "shadow-watch".to_owned(),
+                cpu_time_ns: cpu,
+            }]),
+            ..RawSample::default()
+        };
+        // Explicit instants: the delta is measured against the wall clock, and
+        // two back-to-back `Instant::now()` calls would divide by nanoseconds.
+        let start = Instant::now();
+        let first = sampler.compute(one(0), start, None);
+        assert!(
+            first.thread_roles.is_none(),
+            "no baseline on the first tick"
+        );
+        let second = sampler.compute(one(1_000_000_000), start + Duration::from_secs(1), None);
+        let roles = second
+            .thread_roles
+            .expect("the per-role split reaches the sample");
+        assert_eq!(
+            roles.watcher_milli_pct, 100_000,
+            "one core of watcher CPU over one second"
+        );
     }
 
     #[test]

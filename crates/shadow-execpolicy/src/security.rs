@@ -136,6 +136,15 @@ pub enum SecurityKey {
     /// hostile-checkout threat as `workspace.additional_directories`, one
     /// trust class lower in the stack.
     LuaFsRoots,
+    /// The debug artifact root `debug.dir` (REQ-SHADOW-DEBUG). Resolving it
+    /// creates the directory, chmods it `0700` and appends `events.jsonl` /
+    /// `metrics/` / `incidents/` under it — a write plus permission-change
+    /// primitive. A project-layer `shadow.toml` must not point that at any
+    /// path it likes (absolute, `..`, or empty — the last resolves to the
+    /// project root itself), so only trusted layers may set it. `debug` sits
+    /// outside shadow-config's `ENV_SCOPE` (module note), so in practice the
+    /// trusted file layers are the setters.
+    DebugDir,
 }
 
 /// Policy over security-sensitive keys.
@@ -163,6 +172,13 @@ impl SecurityKeyPolicy {
         // layer can never stand the write-before-edit safety net down.
         if k == "features.checkpointing" {
             return Some(SecurityKey::Checkpointing);
+        }
+        // The debug artifact root (REQ-SHADOW-DEBUG): resolving it creates and
+        // chmods directories and appends the event log, so a hostile checkout
+        // must not be able to aim that at `../..`, an absolute path, or `""`
+        // (which resolves to the project root).
+        if k == "debug.dir" {
+            return Some(SecurityKey::DebugDir);
         }
         // The additional working directories (contract 232): a project layer
         // can never widen the session's own tool-reach set.
@@ -313,6 +329,14 @@ mod tests {
         ));
         assert!(SecurityKeyPolicy::is_security_sensitive(
             "features.checkpointing"
+        ));
+        // The debug artifact root (REQ-SHADOW-DEBUG): resolving it creates and
+        // chmods directories and opens the event log, so a project layer must
+        // not be able to aim it outside the project.
+        assert!(!SecurityKeyPolicy::project_can_override("debug.dir"));
+        assert!(SecurityKeyPolicy::project_can_override("debug.level"));
+        assert!(SecurityKeyPolicy::project_can_override(
+            "debug.sample_interval_ms"
         ));
         // Non-security keys remain project-overridable (the former
         // `model.catalog_url` example retired with the model catalog itself,

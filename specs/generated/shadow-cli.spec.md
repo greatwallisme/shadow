@@ -1050,11 +1050,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
 场景: debug 与重唤醒
   测试:
     过滤: test_rpc_debug_notification_forwarded
+    过滤: test_rpc_debug_rows_survive_a_failed_turn
     过滤: test_rpc_run_response_harvests_rewake_completion
   层级: 集成
-  假设 一次 debug 通知与一次带重唤醒完成的运行
+  假设 一次 debug 通知、一次会失败的运行、一次带重唤醒完成的运行
   当 分派
-  那么 debug 通知被转发到订阅面；运行响应把重唤醒完成一并收割
+  那么 debug 通知被转发到订阅面；失败回合的 debug 行同样转发（排空在**每个**结果分支之后，
+    否则最需要的诊断恰好在失败时丢掉）；运行响应把重唤醒完成一并收割
 
 <!-- 来源: shadow-029 serve 接线 -->
 
@@ -1065,12 +1067,14 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_serve_wires_task_identity
     过滤: test_serve_assembly_arms_approval_gate_only_in_ask_mode
     过滤: test_serve_assembly_wires_steer_source_into_loop
+    过滤: test_serve_assembly_shares_one_debug_sink
     过滤: test_serve_token_vault_reference_resolved_at_assembly
   层级: 集成
   假设 一次 serve 装配
   当 组装
   那么 任务身份接线；审批门只在 ask 模式武装（其他模式不装）；steer 源接进 loop；serve token 的
-    vault 引用在装配时解析
+    vault 引用在装配时解析；/ws/debug 广告的 fan-out 必须是**真的**被装上的那一个——
+    provider / tool context / loop / store 全部共享同一个 sink，否则该通道只有 sandbox 与采样器行
 
 场景: 停机与前排收割
   测试:
@@ -1233,21 +1237,25 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_doctor_lists_incidents
     过滤: test_stats_renders_summary
     过滤: test_stats_empty_state
+    过滤: test_stats_reads_the_configured_debug_dir
   层级: 集成
-  假设 一次 doctor 与一次 stats
+  假设 一次 doctor 与一次 stats；一次配置了 `[debug] dir = "var/dbg"` 的 stats
   当 执行
   那么 doctor 读项目层、能识别环境与 auth 文件凭据来源、报告代理来源与冻结面状态、列出
-    incidents；stats 渲染摘要，空态可渲染
+    incidents；stats 渲染摘要，空态可渲染；且 stats/doctor/symbols 按写入侧同一规则解析产物根
+    （`shadow.toml` 所在项目根 + `[debug] dir`），配置过的 dir 不需要 `--dir` 也能读到
 
 场景: 日志面
   测试:
     过滤: test_log_file_created_with_trace_level
     过滤: test_log_level_default_drops_debug_lines
+    过滤: test_tracing_never_targets_the_terminal
   层级: 集成
-  假设 一次 `[debug] level = "trace"` 的运行；一次默认档位的运行
+  假设 一次 `[debug] level = "trace"` 的运行；一次默认档位的运行；一次生产 subscriber 体扫描
   当 记录
   那么 日志文件落在项目 `.shadow/debug/logs/`、默认档位（silent 对应 warn）丢掉 debug 行；
-    终端从来不是 tracing 汇（交互面会打花 TUI，headless 面只印指针行）
+    终端从来不是 tracing 汇（交互面会打花 TUI，headless 面只印指针行）——subscriber 里没有
+    stderr writer，也不读已退役的 `SHADOW_LOG`
 
 <!-- 来源: shadow-009 输入行编辑与历史 -->
 

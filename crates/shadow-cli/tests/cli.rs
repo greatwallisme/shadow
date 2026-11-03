@@ -2634,6 +2634,42 @@ fn test_stats_renders_summary() {
 }
 
 #[test]
+fn test_stats_reads_the_configured_debug_dir() {
+    // The writer resolves `<project>/<debug.dir>`; the read faces must resolve
+    // the SAME root. They used to join the process cwd with a hard-coded
+    // `.shadow/debug`, so a configured `dir` (or a config discovered in a
+    // parent directory) showed "no metrics yet" while the artifacts sat next
+    // to the config.
+    let (dir, _guard) = temp_root_with_config("[debug]\ndir = \"var/dbg\"\n");
+    let metrics = dir.join("var").join("dbg").join("metrics");
+    std::fs::create_dir_all(&metrics).expect("metrics dir");
+    let header = serde_json::json!({
+        "format": "shadow-metrics-log", "version": 1, "session_id": "s-1",
+        "pid": 7, "started_at": "2026-10-21T00:00:00Z",
+        "shadow_version": "0.1.0", "platform": "linux-x86_64"
+    });
+    let sample = serde_json::json!({
+        "ts": "2026-10-21T00:00:05Z", "rss_bytes": 44 * 1_048_576_u64,
+        "vms_bytes": 0, "cpu_milli_pct": 2_000, "threads": 9
+    });
+    std::fs::write(metrics.join("s-1.jsonl"), format!("{header}\n{sample}\n"))
+        .expect("metrics file");
+    let output = sandboxed_shadow(&dir, &["stats"])
+        .output()
+        .expect("stats runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("var/dbg"),
+        "the resolved root is the configured one: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 samples"),
+        "the configured root's metrics are read: {stdout}"
+    );
+}
+
+#[test]
 fn test_stats_empty_state() {
     let (dir, _guard) = temp_root();
     let output = sandboxed_shadow(&dir, &["stats"])

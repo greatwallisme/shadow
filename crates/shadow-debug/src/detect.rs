@@ -1,9 +1,10 @@
-//! The detector: threshold rules over the sample window. Three alert kinds
+//! The detector: threshold rules over the sample window. Four alert kinds
 //! (the `RESOURCE_ALERT_*` vocabulary): `spin_suspected` (single core hot
-//! AND the event-stream heartbeat stagnant), `memory_growth` (RSS slope over
-//! the window past budget), `loop_lag` (the sampler's own wake lag). Each
-//! kind carries a re-arm state so a sustained condition fires once, not
-//! every tick.
+//! AND the event-stream heartbeat stagnant), `cpu_sustained` (the windowed
+//! average past the threshold, whether or not events flow), `memory_growth`
+//! (RSS slope over the window past budget), `loop_lag` (the sampler's own
+//! wake lag). Each kind carries a re-arm state so a sustained condition fires
+//! once, not every tick.
 
 use chrono::{DateTime, Utc};
 use shadow_protocol::event::{

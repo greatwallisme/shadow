@@ -278,6 +278,10 @@ satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE]
       「暂时还没有事件」
     - 落后时收到一帧 `type=debug_gap` 带 drop 计数，且继续接收仍保留的行（文件才是持久副本）
 
+通道能收到什么，取决于宿主把同一个 sink 装到了哪些面：装配侧必须把 `/ws/debug` 订阅的那个
+fan-out 也装到 provider / tool context / loop / store，否则通道只会有 sandbox 与采样器行——
+一个开着却几乎空着的调试通道比没有更误导。
+
 ### Rule: serve-seq — 会话级序号
 
 场景: 重连后 seq 继续 等 4 项见证

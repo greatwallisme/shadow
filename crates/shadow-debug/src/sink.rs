@@ -66,12 +66,17 @@ pub const EVENTS_MAX_BYTES: u64 = 8 * 1024 * 1024;
 ///
 /// A write failure (full disk, a root that turned read-only after assembly) is
 /// dropped rather than propagated: the sink describes work that already
-/// happened, so failing it must not fail that work.
+/// happened, so failing it must not fail that work. The failure is not silent:
+/// it warns once and drops the broken handle so the next row reopens the path
+/// (a transient full disk heals; a path that became a directory keeps warning
+/// instead of promising a log that never grows).
 #[derive(Debug)]
 pub struct FileSink {
     path: PathBuf,
     level: DebugLevel,
     file: Mutex<Option<std::fs::File>>,
+    /// One-shot guard for the "this sink stopped writing" warning.
+    warned: std::sync::atomic::AtomicBool,
 }
 
 impl FileSink {
@@ -83,6 +88,7 @@ impl FileSink {
             path,
             level,
             file: Mutex::new(file),
+            warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -94,6 +100,7 @@ impl FileSink {
             path: PathBuf::new(),
             level,
             file: Mutex::new(None),
+            warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -102,6 +109,28 @@ impl FileSink {
             .create(true)
             .append(true)
             .open(path)
+    }
+
+    /// Rotates `path` to `path.1` (dropping the older generation), then opens
+    /// the fresh file.
+    ///
+    /// The ORDER is the whole correctness condition: a handle opens the inode
+    /// it was created on, so opening the replacement BEFORE the rename hands
+    /// the sink a handle to the file just moved away — every later row lands
+    /// in `events.jsonl.1`, `events.jsonl` stops existing, and the next
+    /// rotation renames a fresh empty file over the retained history. The
+    /// destination is removed first because Windows `rename` refuses to
+    /// replace an existing file (unix replacement is equivalent).
+    ///
+    /// A failed rename leaves the current handle in place: the file then grows
+    /// past the cap, which is strictly better than losing the rows.
+    fn rotate(&self, slot: &mut Option<std::fs::File>) {
+        let rotated = self.path.with_extension("jsonl.1");
+        drop(std::fs::remove_file(&rotated));
+        if std::fs::rename(&self.path, &rotated).is_err() {
+            return;
+        }
+        *slot = Self::open_file(&self.path).ok();
     }
 
     /// The log path (the pointer line prints it).
@@ -145,6 +174,12 @@ impl DebugSink for FileSink {
         let Ok(mut guard) = self.file.lock() else {
             return;
         };
+        // A missing handle is retried: the path may have been moved, or a
+        // transient failure cleared it. Both are cheap to re-check (one
+        // `open(2)` per dropped row, only while the sink is broken).
+        if guard.is_none() {
+            *guard = Self::open_file(&self.path).ok();
+        }
         let Some(file) = guard.as_mut() else {
             return;
         };
@@ -162,17 +197,26 @@ impl DebugSink for FileSink {
         });
         let mut line = row.to_string();
         line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
+        if file.write_all(line.as_bytes()).is_err() || file.flush().is_err() {
+            // The row is lost either way (the sink describes work that already
+            // happened), but an operator who was promised a log at this path
+            // must learn that it stopped. Drop the handle so the next row
+            // reopens it; a permanent cause then warns exactly once per open.
+            *guard = None;
+            if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "debug event log stopped accepting writes; rows are being dropped"
+                );
+            }
+            return;
+        }
         // Rotate AFTER the write so a single oversized row is recorded once.
         if file
             .metadata()
             .is_ok_and(|meta| meta.len() >= EVENTS_MAX_BYTES)
-            && let Ok(fresh) = Self::open_file(&self.path)
         {
-            let rotated = self.path.with_extension("jsonl.1");
-            drop(std::fs::rename(&self.path, &rotated));
-            *file = fresh;
+            Self::rotate(self, &mut guard);
         }
     }
 }
@@ -464,6 +508,85 @@ mod tests {
             "the over-cap row is refused, the next one still lands: {body}"
         );
         assert!(body.contains("kept"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_sink_rotation_keeps_the_live_file_live() {
+        // The defect this pins: opening the replacement handle BEFORE the
+        // rename handed the sink the inode being rotated away, so every row
+        // after the first rotation landed in `events.jsonl.1`, `events.jsonl`
+        // stopped existing, and the NEXT rotation renamed a fresh empty file
+        // over the retained history. Driven by shrinking the cap instead of
+        // writing 8 MiB.
+        let dir = temp_dir("rotate");
+        let path = dir.join("events.jsonl");
+        let sink = FileSink::open(path.clone(), DebugLevel::Trace);
+        // Fill past the cap with two rows, then force one rotation.
+        std::fs::write(
+            &path,
+            vec![b'x'; usize::try_from(EVENTS_MAX_BYTES).expect("cap")],
+        )
+        .expect("padding writes");
+        sink.emit(row(DebugChannel::Loop, "trigger"));
+        sink.emit(row(DebugChannel::Loop, "after-rotation"));
+
+        assert!(path.is_file(), "the live log exists after rotating");
+        let live = std::fs::read_to_string(&path).expect("live log reads");
+        assert!(
+            live.contains("after-rotation"),
+            "the post-rotation row lands in the LIVE file: {live:?}"
+        );
+        let rotated = std::fs::read_to_string(path.with_extension("jsonl.1"))
+            .expect("the rotated tail exists");
+        assert!(
+            rotated.contains("trigger") && !rotated.contains("after-rotation"),
+            "the trigger row belongs to the rotated generation, the next row does not: {rotated:?}"
+        );
+
+        // A second rotation must not destroy the generation it replaces, and
+        // the live file must keep receiving rows afterwards.
+        std::fs::write(
+            &path,
+            vec![b'y'; usize::try_from(EVENTS_MAX_BYTES).expect("cap")],
+        )
+        .expect("padding writes");
+        sink.emit(row(DebugChannel::Loop, "second-rotation"));
+        sink.emit(row(DebugChannel::Loop, "after-second"));
+        let live = std::fs::read_to_string(&path).expect("live log reads");
+        assert!(live.contains("after-second"), "{live:?}");
+        let rotated = std::fs::read_to_string(path.with_extension("jsonl.1"))
+            .expect("the rotated tail exists");
+        assert!(
+            rotated.starts_with("yy")
+                && rotated.contains("second-rotation")
+                && !rotated.contains("after-second"),
+            "the newest generation replaced the older one: {rotated:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_sink_reopens_once_the_path_recovers() {
+        // A sink that opens onto an unusable path keeps the inert handle and
+        // retries on the next row, so a transient cause (a directory squatting
+        // on the file during startup, a mount that appears later) does not
+        // leave the session's log dead for the rest of the process. The
+        // write-error half of the same path is structurally identical (both
+        // branches assign `None`), but a write error cannot be produced
+        // portably in a unit test: on unix a handle to an unlinked inode keeps
+        // accepting writes.
+        let dir = temp_dir("heal");
+        let path = dir.join("events.jsonl");
+        std::fs::create_dir(&path).expect("directory squats on the path");
+        let sink = FileSink::open(path.clone(), DebugLevel::Trace);
+        assert!(!sink.is_open(), "the squatted path opens no handle");
+        sink.emit(row(DebugChannel::Loop, "lost"));
+        std::fs::remove_dir(&path).expect("the squatter goes away");
+        sink.emit(row(DebugChannel::Loop, "healed"));
+        let body = std::fs::read_to_string(&path).expect("log body");
+        assert!(body.contains("healed"), "{body}");
+        assert!(!body.contains("lost"), "{body}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

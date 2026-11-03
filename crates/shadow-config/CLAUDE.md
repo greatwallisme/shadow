@@ -18,10 +18,15 @@
 `sample_interval_ms` / `stall_cpu_milli_pct` / `stall_secs` / `cpu_sustained_secs` /
 `rss_growth_mb_per_min` / `loop_lag_ms` / `incidents_keep` / `metrics_keep_days` /
 `ring_samples` / `ring_logs` / `capture_stacks`），读取面 `debug_from_config`。
-旧 `[diagnostics]` 段在没有 `[debug]` 时整体迁移（`debug_migration_notice` 提示一次），
-其中 `log_to_stderr` / `tui_footer` 已退役、报错并点名替代面。档位只有
+旧 `[diagnostics]` 段整体迁移（`debug_migration_notice` 提示一次）：存在 `[debug]` 时
+**先迁旧表再由新表覆盖**（旧表独有的键不会丢），迁移提示仍触发。其中
+`log_to_stderr` / `tui_footer` 已退役、报错并点名替代面。档位只有
 `off` / `silent` / `trace` / `verbose`（`shadow-protocol::DEBUG_LEVELS` 单源）——
 旧的六值 `log_level` 不存在了。
+
+`dir` 是**安全键**（`shadow-execpolicy::security::SecurityKey::DebugDir`）：解析它会创建并
+`0700` 目录、在其下追加 `events.jsonl`，是写入+改权限原语，项目层不得指向项目之外
+（绝对路径 / `..` / 空串都会越界）。其余键非安全，项目层可设。
 
 ## 会话收割链键（REQ-SHADOW-042-CONFIG）
 

@@ -100,9 +100,10 @@ bundle，会话重放看不到告警）；缺失值用 `None` 而非零（零会
     - 每线程归因：输出按 CPU 降序的线程归因表且线程名来自 comm；无 per-thread 面时归因为空而非报错
     - 热线程携带 tid 身份：每行携带 `tid` 使它们可区分——`comm` 不是身份：事故 bundle 里三行都叫 `shadow`，被误读成主循环
 
-场景: 未命名桶吃掉 comm 碰撞 等 3 项见证
+场景: 未命名桶吃掉 comm 碰撞 等 4 项见证
   测试:
     过滤: test_thread_roles_separate_the_unnamed_bucket
+    过滤: test_thread_roles_reach_the_sample
     过滤: test_sampler_partial_fields_degrade
     过滤: test_sampler_self_cost_below_budget
     层级: 单元
@@ -110,6 +111,9 @@ bundle，会话重放看不到告警）；缺失值用 `None` 而非零（零会
   当 未命名桶吃掉 comm 碰撞：按角色分组统计 CPU；平台降级：执行采样；采样自身开销达标：连续执行 1000 次完整读取（status + stat + fd walk + task walk）
   那么 以下各条同时成立：
     - 未命名桶吃掉 comm 碰撞：该线程落入 `unnamed` 桶而非伪装成主循环（"unnamed 组 100%"立刻可见）
+    - 角色分拆真的进入样本：第二次采样（有基线）的 `thread_roles` 必须是 `Some` 且分桶数值对得上——
+      纯函数 `thread_roles()` 全绿也说明不了这条：`compute` 曾把上次读数 `take()` 掉再查一次，
+      于是每一帧的角色分拆都是 `None`，metrics 与 incident bundle 里从来没有每角色 CPU
     - 平台降级：记录照常产出，缺失字段为 None/零（fds None、hot_threads 空、无基线时 CPU 为零）
     - 采样自身开销达标：总耗时低于 2 s（2 ms/次预算）且采样器不得成为热线程
 
@@ -131,6 +135,21 @@ bundle，会话重放看不到告警）；缺失值用 `None` 而非零（零会
     - lag 探针：准确唤醒为零、差值毫秒数正确且负值钳为零
 
 ### Rule: diag-detect — 规则检测
+
+栈采集是进程级副作用（向热线程投信号）。`debug.capture_stacks = false` 是操作者拒绝它：
+旗标必须真的关掉 `capture_hot_stack`，handler 也不得安装——一个被解析却从不被查询的开关
+是在说谎。
+
+场景: 栈采集开关 等 2 项见证
+  测试:
+    过滤: test_capture_stacks_defaults_on
+    过滤: test_spawn_publishes_the_capture_switch
+    层级: 单元
+  假设 默认值：`DiagConfig::new`；开关关/开：`spawn_with_sink` 分别以 `capture_stacks=false` 与默认值装配
+  当 默认值：读取；开关关/开：采样器启动后读旗标
+  那么 以下各条同时成立：
+    - 默认值：捕获默认开启（未配置即武装）
+    - 开关关/开：关时旗标为假（`capture_hot_stack` 直接返回 None），默认时为真——配置值必须到达判定点
 
 场景: 自旋判定 等 6 项见证
   标签: critical
@@ -413,16 +432,31 @@ bundle，会话重放看不到告警）；缺失值用 `None` 而非零（零会
 调试产物属于它描述的那个项目。用户级根会让并发项目的 metrics 混在一起，也让项目的取证
 不在项目里。且告警与普通调试行必须是同一种行——否则「发现自旋」与「工具慢」落在两条互不相通的路上。
 
-场景: 项目根与不可写退化 等 3 项见证
+场景: 项目根、布局失败与不可写退化 等 5 项见证
   标签: critical
   测试:
     过滤: test_debug_home_resolves_under_project_root
     过滤: test_unwritable_root_degrades_once_without_writing
+    过滤: test_layout_obstruction_disables_artifacts_with_a_reason
     过滤: test_alert_record_is_a_debug_report
+    过滤: test_file_sink_rotation_keeps_the_live_file_live
     层级: 单元
-  假设 项目根：默认相对目录与绝对覆写；不可写：项目 `.shadow` 只读；告警同源：一次检测器触发
-  当 项目根：解析并创建；不可写：装配并触发一次落盘；告警同源：发射
+  假设 项目根：默认相对目录与绝对覆写；不可写：项目 `.shadow` 只读；布局失败：`metrics/` 位置被普通文件占位；告警同源：一次检测器触发；轮转：事件日志越过 8 MiB 上界后继续写
+  当 项目根：解析并创建；不可写：装配并触发一次落盘；布局失败：解析；告警同源：发射；轮转：连续两次越过上界
   那么 以下各条同时成立：
     - 项目根：根为项目下的 `.shadow/debug`，含 `events.jsonl` / `metrics` / `incidents` / `logs` 四个名字；相对路径按项目拼接、绝对路径原样使用，两者都不读家目录
     - 不可写：不创建任何文件、只提示一次（第二次装配不再重复）、进程继续运行而不是报错退出
+    - 布局失败：`0700` 建立不了就当「不可用」——不交出发射路径，且提示点名真实原因（不是笼统的 not writable）
     - 告警同源：`AlertRecord` 经同一 sink 落到同一份事件日志，且与普通行共用通道与字段词汇
+    - 轮转：先改名再开新文件；轮转后的行落进**活**文件 `events.jsonl`，旧一代在 `.jsonl.1`；第二次轮转替换的是被替换的那一代而不是把历史清空
+
+场景: 事件日志写面自愈 等 2 项见证
+  测试:
+    过滤: test_file_sink_appends_json_lines_in_order
+    过滤: test_file_sink_reopens_once_the_path_recovers
+    层级: 单元
+  假设 正常追加：一个可写的日志路径；路径阻塞：`events.jsonl` 位置起初是个目录、随后被移除
+  当 正常追加：连续发射两行；路径阻塞：先在阻塞状态下发射，再在恢复后发射
+  那么 以下各条同时成立：
+    - 正常追加：每行一条 JSON、字段与顺序对得上
+    - 路径阻塞：阻塞期间的行丢弃，恢复后的行落盘——句柄按需重开，一次瞬时原因不会让本进程的日志永久失效

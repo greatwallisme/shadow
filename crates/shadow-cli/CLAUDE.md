@@ -38,8 +38,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   （`debug_rows` / `debug_events_section`），以及 `shadow doctor [--dir]` /
   `shadow doctor symbols [--bundle DIR] [--binary PATH] [--dir DIR]`（读 bundle 的
   `crash.txt`，把 `module+0xoffset` 交给 `shadow_debug::symbolize` 还原函数名）/
-  `shadow stats [--last N] [--session ID] [--dir DIR]`。所有读面跟 cwd 或显式 `--dir`，
-  **不读用户级目录**
+  `shadow stats [--last N] [--session ID] [--dir DIR]`。所有读面按写入侧同一规则解析产物根
+  （`shadow.toml` 所在项目根 + `[debug] dir`），显式 `--dir` 覆盖；**不读用户级目录**。
+  sink 在一个 `DiagInputs` 上**只构造一次**（`OnceLock` + `Tee`），四个消费方共享同一句柄与
+  同一份轮转状态；migration/degrade 提示在 resolve 时**收集**，`init_tracing` 之后才
+  `flush_notices`（resolve 时还没有 subscriber，直接 warn 会丢，且 degrade 的一次性旗标会被
+  白白消耗）。服务面（serve）必须把同一个 sink 装上 provider / tool context / loop / store，
+  否则 `/ws/debug` 只会有 sandbox 与采样器行
 - 另有两个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查 + 034 冻结面版本/上游基线可见面）；
   v1 曾有独立 `reload` 子命令，合约 228 退役（cli ledger v5）——会话内 `/reload` 接管五类热重载；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
 

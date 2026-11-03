@@ -28,12 +28,37 @@ use crate::{DEBUG_DIR_RELATIVE, DEBUG_SUBDIRS};
 pub struct DebugRoot {
     /// The absolute directory every artifact lands under.
     pub path: PathBuf,
-    /// False on a read-only project: the process keeps running with artifacts
-    /// disabled and says so once.
+    /// False when the directory cannot be created, written, or made private:
+    /// the process keeps running with artifacts disabled and says why once.
     pub writable: bool,
+    /// Why artifacts are disabled, when [`Self::writable`] is false. `None`
+    /// for a healthy root. The operator-facing line names this verbatim so a
+    /// permission problem is not reported as "not writable" when the directory
+    /// IS writable but could not be made private.
+    pub disable_reason: Option<String>,
 }
 
 impl DebugRoot {
+    /// A healthy root at `path`.
+    #[must_use]
+    pub fn writable_at(path: PathBuf) -> Self {
+        Self {
+            path,
+            writable: true,
+            disable_reason: None,
+        }
+    }
+
+    /// A root whose artifacts are disabled for `reason`.
+    #[must_use]
+    pub fn disabled_at(path: PathBuf, reason: impl Into<String>) -> Self {
+        Self {
+            path,
+            writable: false,
+            disable_reason: Some(reason.into()),
+        }
+    }
+
     /// The event log's path, when the root is writable.
     #[must_use]
     pub fn events_path(&self) -> Option<PathBuf> {
@@ -50,8 +75,9 @@ impl DebugRoot {
         if self.writable {
             format!("debug: level={} -> {}", level.as_str(), self.path.display())
         } else {
+            let why = self.disable_reason.as_deref().unwrap_or("not writable");
             format!(
-                "debug: {} is not writable — artifacts disabled for this session",
+                "debug: {} — artifacts disabled for this session ({why})",
                 self.path.display()
             )
         }
@@ -104,17 +130,26 @@ pub fn probe(root: &Path) -> bool {
 }
 
 /// Resolves [`DebugRoot`] for a project: the configured directory, its
-/// writability, and best-effort creation of the four-artifact layout.
+/// writability, and creation of the four-artifact layout.
+///
+/// The layout creation is part of the writability decision, NOT best effort.
+/// The privacy promise is that the root is `0700`; if that cannot be
+/// established (a directory owned by another user, an ACL that refuses the
+/// mode change, a path component that is not a directory) then writing request
+/// bodies there would expose them to whoever else can read the directory — the
+/// session runs with artifacts disabled and says why.
 #[must_use]
 pub fn resolve(project_root: &Path, configured: &Path) -> DebugRoot {
     let path = debug_home(project_root, configured);
-    let writable = probe(&path);
-    if writable {
-        // Best-effort: a failure here surfaces as not-writable on the next
-        // probe rather than aborting the session.
-        let _ = ensure_debug_home(&path);
+    if !probe(&path) {
+        return DebugRoot::disabled_at(path, "not writable");
     }
-    DebugRoot { path, writable }
+    match ensure_debug_home(&path) {
+        Ok(()) => DebugRoot::writable_at(path),
+        Err(error) => {
+            DebugRoot::disabled_at(path, format!("cannot make the root private: {error}"))
+        }
+    }
 }
 
 /// Whether an unwritable root has already printed its one notice.
@@ -252,11 +287,34 @@ mod tests {
     }
 
     #[test]
+    fn test_layout_obstruction_disables_artifacts_with_a_reason() {
+        // The privacy promise is that the root is `0700`; establishing the
+        // four-artifact layout is part of that decision, not best effort. A
+        // regular file where `metrics/` belongs makes `ensure_debug_home` fail
+        // deterministically, and the old code swallowed that error while still
+        // reporting the root writable — so the session wrote request bodies into
+        // a root whose mode it never managed to set.
+        let base = temp_dir("layout-blocked");
+        let root = debug_home(&base, Path::new(".shadow/debug"));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("metrics"), b"blocker").expect("file on metrics/");
+        let resolved = resolve(&base, Path::new(".shadow/debug"));
+        assert!(
+            !resolved.writable,
+            "an unestablishable layout disables artifacts"
+        );
+        assert!(resolved.events_path().is_none(), "no events path");
+        let line = resolved.pointer_line(shadow_protocol::DebugLevel::Trace);
+        assert!(
+            line.contains("cannot make the root private"),
+            "the reason is named, not generalized to 'not writable': {line}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_pointer_line_names_level_and_path() {
-        let root = DebugRoot {
-            path: PathBuf::from("/work/proj/.shadow/debug"),
-            writable: true,
-        };
+        let root = DebugRoot::writable_at(PathBuf::from("/work/proj/.shadow/debug"));
         let line = root.pointer_line(DebugLevel::Verbose);
         assert!(line.contains("level=verbose"), "{line}");
         assert!(line.contains("/work/proj/.shadow/debug"), "{line}");

@@ -397,10 +397,10 @@ satisfies: [REQ-SHADOW-010-POLICY]
     过滤: test_lsp_server_family_is_security_key
     过滤: test_mcp_server_family_is_security_key
     层级: 单元
-  假设 项目层无法覆盖安全键：项目配置试图覆盖 provider API key、telemetry、audit、sandbox 强制、autoMode、 `permissions.mode`、checkpointing 与 `proxy.*` 家族；全部 provider 凭据类均敏感：`provider.<name>` 下的 api_key / api_key_env / auth_file / keyring / base_url；hooks 命令族是安全键：`shadow_hooks::HookEvent` 全事件词表
+  假设 项目层无法覆盖安全键：项目配置试图覆盖 provider API key、telemetry、audit、sandbox 强制、autoMode、 `permissions.mode`、checkpointing、`debug.dir` 与 `proxy.*` 家族；全部 provider 凭据类均敏感：`provider.<name>` 下的 api_key / api_key_env / auth_file / keyring / base_url；hooks 命令族是安全键：`shadow_hooks::HookEvent` 全事件词表
   当 项目层无法覆盖安全键：逐个询问 `project_can_override`；全部 provider 凭据类均敏感：逐个询问是否安全敏感与项目可否覆盖；bash 命令前缀是安全键：分类 `tools.bash.command_prefix`；hooks 命令族是安全键：对每个事件的 `command` 与 `prompt` 两形分类；LSP 服务器族是安全键：对 `lsp.servers.<name>.command` / `.env` / `.settings` / `.initialization_options` 分类；MCP 服务器族是安全键：对 `mcp.servers.<name>.command` / `.args` / `.env` / `.headers` / `.url` / `.transport` / `.trusted` 分类
   那么 以下各条同时成立：
-    - 项目层无法覆盖安全键：全部为 false；非安全键（如 provider 默认项）仍可覆盖
+    - 项目层无法覆盖安全键：全部为 false；非安全键（如 provider 默认项）仍可覆盖；`debug.dir` 是安全键（解析它会建目录、`0700` 并追加事件日志，属写入+改权限原语），同段的 `debug.level` / `debug.sample_interval_ms` 仍项目可覆盖
     - 全部 provider 凭据类均敏感：全部敏感且不可覆盖；端点覆盖（base_url）与密钥同威胁等级；非密钥项（如 model）仍可覆盖
     - bash 命令前缀是安全键：归入 BashCommandPrefix 且项目不可覆盖
     - hooks 命令族是安全键：两形均归入 HookCommand 并不可覆盖；相邻可观测键（url / timeout_ms / failure_policy / on_timeout）仍项目可覆盖

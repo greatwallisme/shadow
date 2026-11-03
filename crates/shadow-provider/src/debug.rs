@@ -75,10 +75,16 @@ fn scrub_trace_images(value: &mut serde_json::Value) {
     }
 }
 
-/// The request summary (contract 191): model, message and tool counts and
-/// the FULL body, field-stripped through the shadow-protocol single source
-/// — a credential-shaped FIELD (neither name nor value) inside tool schemas
-/// never reaches the trace.
+/// The request summary (contract 191): model, message and tool counts and,
+/// at `verbose` only, the FULL body field-stripped through the
+/// shadow-protocol single source — a credential-shaped FIELD (neither name nor
+/// value) inside tool schemas never reaches the trace.
+///
+/// The body is built INSIDE the `verbose` arm. Serializing the whole history
+/// and tool schema is the expensive half of this report, and at `trace` the
+/// result used to be thrown away immediately — the exact cost the lazy
+/// `report` builder exists to avoid (and `--debug` raises a session to
+/// `trace`, so the default armed session paid it on every dispatch).
 #[must_use]
 pub fn request_report(request: &ChatRequest, level: DebugLevel) -> DebugEvent {
     // PN-5 (batch 4c2, third-party review): the raw body serialized every
@@ -87,13 +93,9 @@ pub fn request_report(request: &ChatRequest, level: DebugLevel) -> DebugEvent {
     // bytes never leave the request path in byte form). Image parts
     // project as counted placeholders before the sensitive-leaf strip;
     // everything else keeps the full body.
-    let mut value = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
-    scrub_trace_images(&mut value);
-    // The body is the "physical payload" half of the level vocabulary
-    // (`verbose`): at `trace` the same row carries only the counts, because
-    // a whole request dump even truncated at 512 chars is noise next to the
-    // summary it duplicates.
     let body = if level == DebugLevel::Verbose {
+        let mut value = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
+        scrub_trace_images(&mut value);
         format!(" body={}", strip_sensitive_leaves(&value))
     } else {
         String::new()

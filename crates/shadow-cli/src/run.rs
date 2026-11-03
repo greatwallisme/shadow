@@ -15126,8 +15126,13 @@ shadow.register_tool(
         async fn two_turn_bodies(
             flip: Option<&shadow_flags::FlagState>,
         ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+            // Verbose, not Trace: the guard compares the serialized REQUEST
+            // BYTES. At `trace` the row carries only model / message / tool
+            // COUNTS, so a flag that altered a message body or a tool
+            // description while leaving the counts untouched compared equal
+            // and slipped through.
             let rows = std::sync::Arc::new(shadow_debug::CollectingSink::new(
-                shadow_debug::DebugLevel::Trace,
+                shadow_debug::DebugLevel::Verbose,
             ));
             let sink: shadow_provider::DebugSink =
                 std::sync::Arc::clone(&rows) as shadow_provider::DebugSink;
@@ -15272,8 +15277,10 @@ shadow.register_tool(
         // the flip and control runs. This kills the old test's tautology:
         // the comparison mechanism is proven sensitive end to end.
         async fn two_turn_bodies_with_flags(flip: bool) -> Vec<String> {
+            // Verbose: the positive control compares real request bytes, so
+            // the body must be in the row (see the tautology guard above).
             let rows = std::sync::Arc::new(shadow_debug::CollectingSink::new(
-                shadow_debug::DebugLevel::Trace,
+                shadow_debug::DebugLevel::Verbose,
             ));
             let sink: shadow_provider::DebugSink =
                 std::sync::Arc::clone(&rows) as shadow_provider::DebugSink;

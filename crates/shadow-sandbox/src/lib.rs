@@ -129,13 +129,6 @@ pub struct ExecOutcome {
 }
 
 impl Sandbox {
-    /// Creates a sandbox in the configured mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Init`] when the configured isolation backend is
-    /// unavailable (e.g. `bwrap` not on PATH): the caller must surface
-    /// this explicitly, never downgrade to [`Mode::LocalDirect`].
     /// Installs the session's debug sink (REQ-SHADOW-DEBUG). Channel B: the
     /// sandbox is constructed at assembly, so it takes the sink there rather
     /// than growing a parameter on every `run` call site.
@@ -145,6 +138,13 @@ impl Sandbox {
         self
     }
 
+    /// Creates a sandbox in the configured mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Init`] when the configured isolation backend is
+    /// unavailable (e.g. `bwrap` not on PATH): the caller must surface
+    /// this explicitly, never downgrade to [`Mode::LocalDirect`].
     pub async fn init(config: SandboxConfig) -> Result<Self, Error> {
         // Review round 2 (R3): a DECLARED config root that does not exist at
         // init is a configuration typo — fail loudly here, not silently at

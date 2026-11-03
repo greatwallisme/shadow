@@ -445,6 +445,16 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
     - 退役键：报错并点名替代面（`tui_footer` 指向 `/debug` 面板，`log_to_stderr` 指向调试文件面）
     - 合并完整性：旧表每个键在新表里都有对应项，缺一即失败
 
+场景: 双表共存时旧表仍被迁移 等 1 项见证
+  测试:
+    过滤: test_legacy_table_survives_a_coexisting_debug_table
+    层级: 单元
+  假设 两表同时存在：全局层同时写了 `[diagnostics]`（含 `metrics_keep_days` / `incidents_keep`）
+    与 `[debug]`（含同名 `metrics_keep_days`）
+  当 解析
+  那么 旧表先迁、`[debug]` 覆盖同名键、旧表独有的键保留；迁移提示仍触发——直接返回 `[debug]`
+    会让旧表独有的键静默消失，而这正是本规则要消灭的失败形态
+
 ### Rule: config-file-history — 检查点存储位置
 
 场景: 项目内 blob 池 等 2 项见证

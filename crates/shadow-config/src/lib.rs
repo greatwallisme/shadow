@@ -2951,9 +2951,11 @@ pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<Collapse
 
 /// The built-in `[debug]` catalogue (REQ-SHADOW-DEBUG): the only keys the
 /// section accepts — a typo fails loudly at load, the same discipline the
-/// `[features]`/`[compaction]` catalogues apply. All keys are NON-security
-/// (they steer local files and thresholds, never egress or credentials), so
-/// project layers may set them.
+/// `[features]`/`[compaction]` catalogues apply. Every key is NON-security
+/// (they steer local files and thresholds, never egress or credentials) except
+/// `dir`: resolving it creates and chmods directories and appends the event
+/// log under them, so it is `SecurityKey::DebugDir` and a project layer can
+/// never point it outside the project.
 ///
 /// There is exactly ONE table. A second table describing the same thing would
 /// force a per-key reconciliation nobody performs, and the key nobody
@@ -3074,31 +3076,36 @@ impl Default for DebugSettings {
 /// loudly (the 042 lesson: a new key must be registered into the six-layer
 /// merge's accepted set, never silently ignored).
 ///
-/// A legacy `[diagnostics]` table is migrated when (and only when) `[debug]` is
-/// absent: keys map one-for-one, its retired keys fail with their replacement
-/// named by [`debug_migration_notice`]'s sibling errors.
+/// A legacy `[diagnostics]` table is migrated: keys map one-for-one and its
+/// retired keys fail with their replacement named. When BOTH tables are
+/// present the legacy one is migrated FIRST and `[debug]` overrides it — the
+/// alternative (returning `[debug]` alone) silently drops every legacy key
+/// the operator had set, which is exactly the loss this migration exists to
+/// prevent.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic naming the offending key when an entry is unknown,
 /// retired, wrongly shaped, or the level word is outside the catalogue.
 pub fn debug_from_config(config: Option<&Config>) -> Result<DebugSettings, String> {
-    let settings = DebugSettings::default();
     let Some(config) = config else {
-        return Ok(settings);
+        return Ok(DebugSettings::default());
     };
-    if let Some(debug) = config.get_table("debug") {
-        return debug_from_table(debug);
+    let base = match config.get_table("diagnostics") {
+        Some(legacy) => debug_from_legacy(legacy)?,
+        None => DebugSettings::default(),
+    };
+    match config.get_table("debug") {
+        Some(debug) => debug_from_table(base, debug),
+        None => Ok(base),
     }
-    if let Some(legacy) = config.get_table("diagnostics") {
-        return debug_from_legacy(legacy);
-    }
-    Ok(settings)
 }
 
-/// Resolves the new `[debug]` table in isolation.
-fn debug_from_table(table: &toml::Table) -> Result<DebugSettings, String> {
-    let mut settings = DebugSettings::default();
+/// Applies the new `[debug]` table over `base`.
+fn debug_from_table(
+    mut settings: DebugSettings,
+    table: &toml::Table,
+) -> Result<DebugSettings, String> {
     for name in table.keys() {
         if !DEBUG_KEYS.contains(&name.as_str()) {
             return Err(format!(
@@ -3253,17 +3260,15 @@ fn debug_from_legacy(table: &toml::Table) -> Result<DebugSettings, String> {
     Ok(settings)
 }
 
-/// The one migration hint, returned when a legacy `[diagnostics]` table was
-/// seen and no `[debug]` table exists.
+/// The one migration hint, returned whenever a legacy `[diagnostics]` table was
+/// seen — including when `[debug]` is also present, because that case still
+/// migrates the legacy keys (and the operator should delete the old table).
 ///
 /// The caller prints it once per session (the assembly face), so an operator
 /// learns where the table moved without a warning per key or per tick.
 #[must_use]
 pub fn debug_migration_notice(config: Option<&Config>) -> Option<String> {
     let config = config?;
-    if config.get_table("debug").is_some() {
-        return None;
-    }
     config.get_table("diagnostics").map(|_| {
         "[diagnostics] is deprecated and was migrated to [debug]; update shadow.toml \
          (see shadow.toml.example), and note log_to_stderr / tui_footer are retired"
@@ -5408,6 +5413,38 @@ pub(crate) mod tests {
         assert!(
             notice.contains("log_to_stderr"),
             "retired keys are named: {notice}"
+        );
+    }
+
+    #[test]
+    fn test_legacy_table_survives_a_coexisting_debug_table() {
+        // Both tables present: the legacy one is migrated first and [debug]
+        // overrides it. Returning [debug] alone silently dropped every legacy
+        // key (the requirement's "读到即整体迁移" says the legacy table must be
+        // read, not ignored), and the hint must still fire so the operator
+        // knows to delete it.
+        let global = toml::from_str(
+            "[diagnostics]\nmetrics_keep_days = 30\nincidents_keep = 9\n\
+             [debug]\nlevel = \"trace\"\nmetrics_keep_days = 5\n",
+        )
+        .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let settings = debug_from_config(Some(&config)).expect("both tables resolve");
+        assert_eq!(
+            settings.metrics_keep_days, 5,
+            "[debug] wins over the legacy value"
+        );
+        assert_eq!(
+            settings.incidents_keep, 9,
+            "a legacy key absent from [debug] survives"
+        );
+        assert_eq!(settings.level, shadow_protocol::DebugLevel::Trace);
+        assert!(
+            debug_migration_notice(Some(&config)).is_some(),
+            "the hint fires even when [debug] is present"
         );
     }
 
