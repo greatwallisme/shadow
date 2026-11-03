@@ -1993,19 +1993,20 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   测试:
     过滤: test_recall_source_installed_on_trusted_session
     过滤: test_recall_source_absent_on_untrusted_and_minimal
+    过滤: test_every_production_recaller_attaches_the_recall_port
   层级: 集成
-  假设 受信且记忆开启的会话；未受信项目、极简剖面、记忆关闭（enabled=false）三档
+  假设 受信且记忆开启的会话；未受信项目、极简剖面、记忆关闭（enabled=false）三档；四个入口各自的装配段
   当 各入口完成装配
-  那么 受信且开启的会话上下文装上召回端口，选择器用会话同一 provider（不存在第二个模型）；其余三档不安装，零读取零注入；子代理子上下文永不继承该端口
+  那么 受信且开启的会话上下文装上召回端口，选择器用会话同一 provider（不存在第二个模型）；其余三档不安装，零读取零注入；子代理子上下文永不继承该端口；**每一个**构造了 recaller 的入口都必须装上端口（构造数与安装数逐文件相等——漏装的入口会付一次选择器却把结果丢掉）
 
 场景: 回合收尾丢弃未就绪句柄
   测试:
     过滤: test_turn_end_drops_unready_recall_without_event
     过滤: test_turn_end_finish_is_idempotent
   层级: 集成
-  假设 选择器在回合结束后仍未就绪；另一回合里收尾被调用两次
-  当 回合收尾
-  那么 不注入任何消息、不写 MemoryRecallInjected 事件、不为召回补发 provider 请求；句柄被丢弃，下一次用户提交重新启动一次选择；收尾重复调用安全（第二次是空操作）
+  假设 选择器在回合结束后仍未就绪；另一回合里收尾被调用两次；第三个回合以失败收尾
+  当 回合收尾（成功、失败、取消三种结局都执行）
+  那么 不注入任何消息、不写 MemoryRecallInjected 事件、不为召回补发 provider 请求；句柄被丢弃，下一次用户提交重新启动一次选择；收尾重复调用安全（第二次是空操作）；失败与取消的回合同样收尾（漏掉的收尾会让旧选择落进下一个 prompt）
 
 <!-- 来源: shadow-230 `/cd` 沙箱提示 -->
 

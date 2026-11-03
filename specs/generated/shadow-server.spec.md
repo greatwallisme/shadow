@@ -368,6 +368,17 @@ fan-out 也装到 provider / tool context / loop / store，否则通道只会有
     - 用户输入图片校验：合法链路完整走通；后四种分别被拒或降级（空集降级为纯文本，不当作错误）
     - 帧上限不得低于校验上限：帧上限不低于校验上限——否则一个合法帧在校验之前就被传输层拒掉
 
+### Rule: serve-recall-pump — 召回选择器的启动与收尾
+
+场景: 提交启动选择器且每条结局都收尾
+  测试:
+    过滤: test_serve_submit_pumps_the_recall_slot_structural
+    过滤: test_serve_assembly_applies_prompt_layers_structural
+  层级: 集成
+  假设 serve 的装配建好了召回器并装上端口；一个被提交的 prompt；三种回合结局（成功、失败、harness 中途被丢弃）
+  当 serve 提交一条用户消息并驱动真实回合
+  那么 选择器在 prompt 被接受**之后**才启动（被拒的 prompt 不付选择器的钱）；回合结束时收尾落在结局分支**之后**，三种结局都关闭槽位（只在成功分支收尾会让旧选择活到下一次提交）；执行体自身不装配召回器——它只借 CLI 装配建好的那一个
+
 ### Rule: serve-audit — 审计写入
 
 场景: 回合追加审计记录 等 4 项见证

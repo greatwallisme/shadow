@@ -4886,7 +4886,7 @@ pub async fn run(
     // re-resolve).
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         let boundary = child_boundary_from(&limits);
-        shadow_core::memory::MemoryRecaller::new(
+        std::sync::Arc::new(shadow_core::memory::MemoryRecaller::new(
             store,
             settings,
             Arc::clone(&provider),
@@ -4896,8 +4896,17 @@ pub async fn run(
             // The frozen `<project-context>` layer doubles as the extraction
             // prompt's do-not-re-extract checklist (2026-10-14).
             prompt_layers.project_context.clone(),
-        )
+        ))
     });
+    // Contract 160 (2026-11-03 revision): the port rides the loop's tool
+    // context — that is what makes the turn loop take a settled selection at
+    // its next request head. Without the attach the selector still runs (and
+    // bills), then the close-out drops its payload: recall silently dead on
+    // this entry point.
+    if let Some(recaller) = recaller.as_ref() {
+        let installed = agent.set_recall_source(std::sync::Arc::clone(recaller) as _);
+        debug_assert!(installed, "run attaches the recall port exactly once");
+    }
     // The session identity resolves AFTER the assembly: a classified
     // startup failure ([memory] / [compaction]) must not leave a session
     // file behind (205 review F3), and the resume seed re-enters injected
@@ -4997,7 +5006,15 @@ pub async fn run(
     }
     let prompt_event = match agent.submit_prompt(&prompt) {
         Ok(event) => event,
-        Err(e) => return fail(json, &e.to_string(), 2),
+        Err(e) => {
+            // Contract 160 (2026-11-03 revision): the selector started just
+            // above for a prompt that was never accepted — close it out, or it
+            // settles against words no turn will ever carry.
+            if let Some(recaller) = recaller.as_ref() {
+                recaller.finish_recall_prefetch();
+            }
+            return fail(json, &e.to_string(), 2);
+        }
     };
     // C2: a REAL operator submission re-arms the unattended completion chain —
     // the same reset the interactive host's `rewake_chain.store(0)` performs.
@@ -5043,6 +5060,12 @@ pub async fn run(
                 .unwrap_or_default();
             if let Some(line) = stranded_delegation_warning(queued, pending) {
                 err_out(line);
+            }
+            // Contract 160 (2026-11-03 revision): the failed turn closes its
+            // recall slot too — an orphaned selector would otherwise be
+            // joined by nothing and dropped only at process exit.
+            if let Some(recaller) = recaller.as_ref() {
+                recaller.finish_recall_prefetch();
             }
             return fail_turn(
                 json,
@@ -16891,5 +16914,129 @@ mod recall_port_tests {
             !recaller.recall_settled(),
             "close-out discards whatever had not settled"
         );
+    }
+}
+
+#[cfg(test)]
+mod recall_port_wiring_tests {
+    //! Contract 160 (2026-11-03 revision): every production recaller is
+    //! attached to its loop, and every turn-driving face pumps it.
+    //!
+    //! This is the guard the revision itself needed: `run` and `rpc` built a
+    //! recaller, started a selector on every prompt, and never installed the
+    //! port — so the payload was billed and then dropped at the close-out,
+    //! and recall was silently dead on two of the four entries. Two
+    //! invariants, both mechanical:
+    //!
+    //! 1. CONSTRUCTION SITES attach: a file that builds a `MemoryRecaller` in
+    //!    production code also calls `set_recall_source` there, once per
+    //!    construction.
+    //! 2. TURN FACES pump: a file that starts a selector also closes the slot
+    //!    out (the close-out may sit in a different file from the start — the
+    //!    serve face starts it in the driver, which is why the two lists are
+    //!    separate).
+
+    /// One source file's production text (everything before its test module).
+    fn production(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(file);
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{file}: the source is readable: {e}"));
+        source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&source)
+            .to_owned()
+    }
+
+    /// The sibling server crate's driver (the serve face's submit path).
+    fn server_driver_production() -> String {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../shadow-server/src/driver.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("driver.rs: the source is readable: {e}"));
+        source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&source)
+            .to_owned()
+    }
+
+    /// The interactive face's turn driver (its own file since the 2026-10
+    /// split; the recaller itself is built by the shared assembly).
+    fn turn_feed_production() -> String {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interactive/turn_feed.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("turn_feed.rs: the source is readable: {e}"));
+        source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&source)
+            .to_owned()
+    }
+
+    #[test]
+    fn test_every_production_recaller_attaches_the_recall_port() {
+        // Invariant 1: construction implies attachment, once per construction.
+        for (file, text) in [
+            ("run.rs", production("run.rs")),
+            ("rpc.rs", production("rpc.rs")),
+            ("serve.rs", production("serve.rs")),
+            ("assembly/mod.rs", production("assembly/mod.rs")),
+        ] {
+            let built = text.matches("MemoryRecaller::new(").count();
+            let attached = text.matches("set_recall_source(").count();
+            assert!(
+                built > 0,
+                "{file}: expected a recaller construction site in production code"
+            );
+            assert_eq!(
+                attached, built,
+                "{file}: every recaller construction must be followed by \
+                 set_recall_source (a recaller nobody attaches bills a \
+                 selector and then discards its payload)"
+            );
+        }
+        // Invariant 2: every face that starts a selector also closes it out,
+        // on EVERY outcome. The exact counts are deliberate: one close-out per
+        // exit arm (a success-only close-out leaks an in-flight selector past
+        // a failed turn, and that selection rides the NEXT prompt). A count
+        // dropping means an arm lost its close-out; a count rising means a new
+        // exit arm appeared and must be reviewed, not silently accepted —
+        // extend the expected set with a reason.
+        for (file, text, expected_closes) in [
+            // success arm + failure arm + the rejected-prompt early return
+            // (the selector had already started for a prompt the loop refused).
+            ("run.rs", production("run.rs"), 3usize),
+            // after the outcome block (success / cancelled / error) +
+            // the pre-cancelled run arm + `agent.reset` (a pre-reset
+            // selection must not survive it).
+            ("rpc.rs", production("rpc.rs"), 3),
+            // Serve's turn driver is the server crate's: serve.rs only
+            // assembles, the driver submits and drives. One close-out after
+            // the outcome block.
+            (
+                "../shadow-server/src/driver.rs",
+                server_driver_production(),
+                1,
+            ),
+            // settle's success arm + its failure arm + the failed-submission
+            // early return in `snapshot_turn` (no turn runs, so nothing else
+            // would close the selector that prompt just started).
+            ("interactive/turn_feed.rs", turn_feed_production(), 3),
+        ] {
+            assert!(
+                text.contains("start_recall_prefetch("),
+                "{file}: the entry must start the selector on a submitted prompt"
+            );
+            assert_eq!(
+                text.matches("finish_recall_prefetch(").count(),
+                expected_closes,
+                "{file}: one close-out per exit arm (a success-only close-out \
+                 leaks a selector past a failed turn)"
+            );
+        }
     }
 }

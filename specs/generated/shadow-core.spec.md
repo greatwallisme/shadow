@@ -4091,22 +4091,23 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_recall_injection_appends_to_tail_only
     过滤: test_recall_dropped_after_last_request
     层级: 集成
-  假设 选择器在回合第 3 个请求返回后落了结果，此前消息列表已有 2 条历史召回注入体；另一回合选择器在最后一个请求返回后才落结果
+  假设 选择器在回合第 3 个请求返回后落了结果，此前消息列表已有 2 条历史召回注入体；另一回合选择器在最后一个请求返回后才落结果，且它被卡在 provider 里直到收尾之后
   当 每次 provider 请求组装前泵一次；回合收尾时再泵一次
   那么 以下各条同时成立：
     - 注入体作为一条 user 消息追加在消息列表尾部，前缀里已存在的消息字节完全未变（只追加，不改写）
     - 恰好写出一条 `MemoryRecallInjected` 事件，topics 与注入体里的块头一致
     - 最后一个请求之后才就绪的结果被丢弃：不追加消息、不写事件、不为它额外发起一次 provider 请求
+    - 收尾先 abort 再放行它（provider 在收尾之后才返回）：迟到的选择不得落进槽、不得被下一次注入取走
 
 场景: 未就绪不等待 等 2 项见证
   测试:
     过滤: test_recall_not_ready_does_not_block
     过滤: test_recall_single_request_turn_gets_nothing
     层级: 集成
-  假设 选择器始终不返回；另一回合只有一次 provider 请求（纯问答）
+  假设 选择器始终不返回（provider 永远停在 gate 上）；另一回合只有一次 provider 请求（纯问答）
   当 每次请求组装前泵一次
   那么 以下各条同时成立：
-    - 请求不被等待：回合的请求次数与未安装召回端口时逐次相同
+    - 请求不被等待：选择器被卡在 provider 里时，同一次调用内的试取立即返回空（等待型实现对被测回合会挂死而非返回）
     - 未就绪时零注入、零 `MemoryRecallInjected` 事件
     - 单请求回合不产生注入（选择器来不及就绪），回合正常完成（已接受的边界：纯问答回合拿不到召回）
 
@@ -4149,7 +4150,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_recall_selector_request_body_bounded
     层级: 单元
   假设 一个 147 行的索引清单与一句多词查询
-  当 组装选择器请求
+  当 组装选择器请求（断言落在 provider 实际收到的 `ChatRequest` 上，不是源码文本）
   那么 请求体带 `max_tokens` 上限与 `skip_cache_write`，且不带任何工具表（选择器不再持有 read / grep / glob）
 
 ### Rule: core-subagent-spawn — 派生与深度

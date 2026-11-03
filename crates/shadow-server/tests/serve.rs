@@ -2128,6 +2128,50 @@ fn test_serve_assembly_applies_prompt_layers_structural() {
     );
 }
 
+#[test]
+fn test_serve_submit_pumps_the_recall_slot_structural() {
+    // Contract 160 (2026-11-03 revision): serve is the fourth entry, and its
+    // submit path is the server crate's — so the selector must start HERE (the
+    // CLI serve assembly only builds the recaller and attaches the port). Two
+    // properties, both mechanical:
+    //
+    // 1. the start sits AFTER `submit_prompt_with_images`, so a prompt the
+    //    loop refuses never bills a selector;
+    // 2. the close-out sits AFTER the outcome match's last arm, so success,
+    //    failure and a dropped harness ALL close the slot (a success-only
+    //    close-out leaks a selector into the next submit).
+    let driver_source = std::fs::read_to_string("src/driver.rs").expect("driver source readable");
+    let production = driver_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&driver_source);
+    let accepted = production
+        .find("submit_prompt_with_images(")
+        .expect("the submit path accepts the prompt");
+    let started = production
+        .find("start_recall_prefetch(")
+        .expect("the submit path starts the recall selector");
+    assert!(
+        accepted < started,
+        "the selector starts only after the prompt is accepted"
+    );
+    assert!(
+        production.contains("note_user_prompt("),
+        "the prose gate still arms beside the selector"
+    );
+    let last_arm = production
+        .find("None => {}")
+        .expect("the dropped-harness arm is the last outcome arm");
+    let closed = production
+        .find("finish_recall_prefetch(")
+        .expect("the turn end closes the recall slot");
+    assert!(
+        last_arm < closed,
+        "the close-out follows EVERY outcome arm (a success-only close-out \
+         leaves a selector running past a failed turn)"
+    );
+}
+
 // --- Contract 029/031: auth + protocol behavior ---
 
 #[test]

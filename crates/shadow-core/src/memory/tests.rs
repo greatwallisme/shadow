@@ -24,6 +24,11 @@ use crate::toolkit::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 struct Scripted {
     calls: AtomicUsize,
     responses: Vec<Vec<ProviderChunk>>,
+    /// Every request this provider was handed, in call order — the wire face
+    /// a test asserts on when the property lives in the REQUEST rather than
+    /// the reply (the selector's `max_tokens` / `skip_cache_write` / tool
+    /// table).
+    seen: std::sync::Mutex<Vec<ChatRequest>>,
 }
 
 impl Scripted {
@@ -31,7 +36,13 @@ impl Scripted {
         Self {
             calls: AtomicUsize::new(0),
             responses,
+            seen: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The requests received so far, in call order.
+    fn requests(&self) -> Vec<ChatRequest> {
+        shadow_protocol::lock::lock(&self.seen).clone()
     }
 
     /// A single quiet text response (the extractor's "done" shape).
@@ -111,6 +122,85 @@ impl Provider for Stalled {
     }
 }
 
+/// A provider that serves `inner`'s script for its first `ok_calls` calls and
+/// then fails with a non-retryable error — the failed-turn fixture (a recall
+/// injection that lands before the turn dies).
+#[derive(Debug)]
+struct FailsAfter {
+    inner: Scripted,
+    ok_calls: usize,
+}
+
+impl Provider for FailsAfter {
+    fn capability(&self) -> &ProviderCapability {
+        self.inner.capability()
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "fails-after"
+    }
+
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        if self.inner.calls.load(Ordering::SeqCst) >= self.ok_calls {
+            return Box::pin(async {
+                Err(ProviderError::Auth(
+                    "fixture: the turn fails after the recall landed".to_owned(),
+                ))
+            });
+        }
+        self.inner.stream_chat(request)
+    }
+}
+
+/// A provider whose stream parks on a notify gate before any chunk: the
+/// "selector is in flight" fixture the close-out must be able to cancel.
+#[derive(Debug)]
+struct ParkedSelector {
+    gate: Arc<tokio::sync::Notify>,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Provider for ParkedSelector {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "parked-selector"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let gate = Arc::clone(&self.gate);
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.store(true, Ordering::SeqCst);
+            gate.notified().await;
+            let chunks: Vec<Result<ProviderChunk, ProviderError>> = vec![
+                Ok(ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                }),
+                Ok(terminal_usage()),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
 fn terminal_usage() -> ProviderChunk {
     ProviderChunk::Usage {
         prompt_cache_hit_tokens: 0,
@@ -135,9 +225,10 @@ impl Provider for Scripted {
 
     fn stream_chat(
         &self,
-        _request: ChatRequest,
+        request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        shadow_protocol::lock::lock(&self.seen).push(request);
         let response: Vec<_> = match self.responses.get(idx) {
             Some(round) => round.iter().map(|chunk| Ok(chunk.clone())).collect(),
             None => Vec::new(),
@@ -2651,6 +2742,7 @@ fn test_recall_selector_context_inherits_parent_sandbox() {
         store_dir: store.dir().to_path_buf(),
         accepts_images: false,
         instructions_context: String::new(),
+        trace: None,
     };
     let wrapper = super::child_sandbox_for(&facts).expect("facts carry the sandbox");
     // Inside the store: exempt (the parent gate is never consulted).
@@ -5047,16 +5139,12 @@ async fn test_recall_injected_before_next_request() {
 
 #[tokio::test]
 async fn test_recall_not_ready_does_not_block() {
-    // A selector that never settles must never make a take wait: the first
-    // take returns immediately with `None`. (The blocking shape would hang
-    // this future forever; the deadline proves it returned.)
-    let (recaller, agent, _guard) = recaller_over("recall-not-ready", 1, |_| {
-        vec![vec![ProviderChunk::Text {
-            text: "user-role".to_owned(),
-        }]]
-    });
-    recaller
-        .store()
+    // A selector that never settles must never make a take wait. `Stalled`
+    // sleeps past any test deadline, so a take that awaited the selector
+    // would hang this test to the harness timeout — reaching the assertions
+    // below is itself the proof of the sync shape.
+    let (store, guard) = guarded_store("recall-not-ready");
+    store
         .append(&MemoryEntry {
             name: "user-role".to_owned(),
             description: "who the user is".to_owned(),
@@ -5064,26 +5152,38 @@ async fn test_recall_not_ready_does_not_block() {
             body: "data scientist".to_owned(),
         })
         .expect("append");
+    let provider: Arc<dyn Provider> = Arc::new(Stalled);
+    let (agent, registry, _context, _ctx_guard) = assembled_agent(Arc::clone(&provider));
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+        String::new(),
+    );
     assert!(recaller.start_recall_prefetch(&agent, "what is the user role"));
     // Take immediately, in the same tick the selector was spawned.
     let first = super::RecallSource::try_take(&recaller, agent.messages());
+    assert!(first.is_none(), "a take before settlement yields nothing");
     assert!(
-        first.is_none() || first.is_some(),
-        "the take returns without waiting for the selector"
+        !recaller.recall_settled(),
+        "the stalled selector cannot have settled inside this tick — a take \
+         that waited for it would have blocked here forever"
     );
+    drop(guard);
 }
 
 #[tokio::test]
 async fn test_recall_dropped_after_last_request() {
     // Close-out aborts an unsettled selector: no payload can land after the
     // turn, so nothing can be injected on a turn nobody is asking about.
-    let (recaller, agent, _guard) = recaller_over("recall-closeout", 1, |_| {
-        vec![vec![ProviderChunk::Text {
-            text: "user-role".to_owned(),
-        }]]
-    });
-    recaller
-        .store()
+    // The selector here is parked INSIDE the provider's stream when the
+    // close-out runs, and the gate is released AFTER it — removing the abort
+    // lets that release deposit a stale payload and this test goes red.
+    let (store, guard) = guarded_store("recall-closeout");
+    store
         .append(&MemoryEntry {
             name: "user-role".to_owned(),
             description: "who the user is".to_owned(),
@@ -5091,11 +5191,45 @@ async fn test_recall_dropped_after_last_request() {
             body: "data scientist".to_owned(),
         })
         .expect("append");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider: Arc<dyn Provider> = Arc::new(ParkedSelector {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    });
+    let (agent, registry, _context, _ctx_guard) = assembled_agent(Arc::clone(&provider));
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+        String::new(),
+    );
     assert!(recaller.start_recall_prefetch(&agent, "what is the user role"));
+    // Wait until the selector is inside the provider (past every queueing
+    // point, parked on the gate) — the "in flight" state a close-out must be
+    // able to cancel.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the selector reaches the provider"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     recaller.finish_recall_prefetch();
+    // Release AFTER the close-out: an unaborted selector deposits here.
+    gate.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         !recaller.recall_settled(),
         "close-out clears any settled payload"
+    );
+    assert!(
+        super::RecallSource::try_take(&recaller, agent.messages()).is_none(),
+        "nothing that settles after the close-out can be injected"
     );
     // Idempotent: a second close-out is a no-op, not a panic.
     recaller.finish_recall_prefetch();
@@ -5103,6 +5237,7 @@ async fn test_recall_dropped_after_last_request() {
         !recaller.recall_settled(),
         "the second close-out is a no-op"
     );
+    drop(guard);
 }
 
 #[tokio::test]
@@ -5169,74 +5304,172 @@ async fn test_recall_all_surfaced_writes_no_event() {
 
 #[tokio::test]
 async fn test_recall_injection_failure_writes_no_event() {
-    // An inject the loop refuses leaves the take having produced no usable
-    // payload — the caller writes no event (the failure arm of the pump).
-    // An empty body is the drivable failure: `inject_memory_recall` refuses
-    // it, so no message lands and no event may be built.
-    let agent = {
-        let (_recaller, mut agent, guard) = recaller_with_topic("recall-inject-fail", "user-role");
-        agent
-            .inject_memory_recall("")
-            .expect_err("an empty payload is refused");
-        // The refused payload left the context untouched.
-        assert!(
-            agent
-                .messages()
-                .iter()
-                .all(|m| m.content.as_deref() != Some("")),
-            "the refused payload never entered the context"
-        );
-        drop(guard);
-        agent
-    };
+    // `emit_tail_injection` is infallible, so the ONLY way the pump produces
+    // no event is a take that yields nothing — a selection that resolved to
+    // no legal stem. The test drives BOTH branches through the real turn
+    // loop (a non-resolving selector, then a resolving one) so it can tell
+    // "the pump declined a payload" apart from "the pump never ran": the
+    // second half would go red if the port were missing or the event were
+    // written unconditionally.
+    let (recaller, agent, _guard) = recaller_over("recall-inject-fail", 1, |_| {
+        vec![
+            // Selector 1: names nothing on the manifest.
+            vec![
+                ProviderChunk::Text {
+                    text: "no-such-topic".to_owned(),
+                },
+                terminal_usage(),
+            ],
+            Scripted::quiet("ok"),
+            // Selector 2: names the seeded stem.
+            vec![
+                ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                },
+                terminal_usage(),
+            ],
+            Scripted::quiet("ok"),
+        ]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let recaller = Arc::new(recaller);
+    let port: Arc<dyn super::RecallSource> = Arc::clone(&recaller) as _;
+    let mut agent = agent;
+    assert!(
+        agent.set_recall_source(port),
+        "the recall port attaches once"
+    );
+    // Half one: the selector resolves to nothing, so the pump writes nothing.
+    let empty_events =
+        run_turn_with_settled_selector(&recaller, &mut agent, "what is the user role about").await;
+    assert!(
+        !empty_events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MemoryRecallInjected { .. })),
+        "a take that produced nothing writes no recall event"
+    );
     assert!(
         !agent.messages().iter().any(|m| m
             .content
             .as_deref()
             .is_some_and(|c| c.contains("recalled memory"))),
-        "no recall message was injected"
+        "no recall message entered the context"
+    );
+    // Half two (the control): the same pump, a selector that DOES resolve,
+    // writes exactly one event — proof the negative half is a refusal and not
+    // a dead port.
+    let resolved_events =
+        run_turn_with_settled_selector(&recaller, &mut agent, "and what is the user role about")
+            .await;
+    assert_eq!(
+        resolved_events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::MemoryRecallInjected { .. }))
+            .count(),
+        1,
+        "a resolving selection writes exactly one recall event"
     );
 }
 
-#[test]
-fn test_recall_selector_request_body_bounded() {
-    // The selector's request is a one-shot: capped output, no cache write,
-    // and no tool table (it answers from the manifest alone).
-    let source = include_str!("mod.rs");
-    let body = source
-        .split("async fn run_recall_selector")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("the selector body is present");
+/// Starts a selector, waits for it to settle, then runs one turn so the
+/// request head takes the payload (or declines it). Returns the turn's event
+/// stream (a SUCCESSFUL turn's only view — [`AgentLoop::last_events`] retains
+/// failures alone).
+async fn run_turn_with_settled_selector(
+    recaller: &MemoryRecaller,
+    agent: &mut AgentLoop,
+    prompt: &str,
+) -> Vec<Event> {
     assert!(
-        body.contains("with_max_output_tokens(Some(SELECTOR_MAX_OUTPUT_TOKENS))"),
-        "the selector request carries an output ceiling"
+        recaller.start_recall_prefetch(agent, prompt),
+        "selector starts"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !recaller.recall_settled() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the selector settles in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    agent.submit_prompt(prompt).expect("submit");
+    agent.run_turn().await.expect("the turn runs")
+}
+
+#[tokio::test]
+async fn test_recall_selector_request_body_bounded() {
+    // The selector's request is a one-shot: capped output, no cache write, and
+    // no tool table (it answers from the manifest alone). Asserted on the
+    // REQUEST the provider actually received — a source grep cannot tell a
+    // builder that sets the fields from a wire request that lost them.
+    let (store, guard) = guarded_store("recall-selector-wire");
+    store
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("user-role")]));
+    let (agent, registry, _context, _ctx_guard) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+        String::new(),
+    );
+    assert!(recaller.start_recall_prefetch(&agent, "what is the user role about"));
+    assert!(
+        wait_for_selection(&recaller, &agent).await.is_some(),
+        "the selector answers with the seeded stem"
+    );
+    let requests = provider.requests();
+    let selector = requests.first().expect("the selector issued one request");
+    assert_eq!(
+        selector.max_tokens,
+        Some(super::SELECTOR_MAX_OUTPUT_TOKENS),
+        "the selector request carries the output ceiling"
     );
     assert!(
-        body.contains("with_skip_cache_write()"),
+        selector.skip_cache_write,
         "the selector request skips the cache write"
     );
     assert!(
-        body.contains("let child_registry = ToolRegistry::new();"),
-        "the selector builds an EMPTY tool registry"
-    );
-    assert!(
-        !body.contains("child_registry.register"),
-        "no tool is registered into the selector's table"
+        selector.tools.as_ref().is_none_or(Vec::is_empty),
+        "the selector request carries no tool table: {:?}",
+        selector.tools
     );
     assert_eq!(
         super::RECALL_SELECTOR_MAX_TURNS,
         1,
         "with no tool table the selector answers in one turn"
     );
+    drop(guard);
 }
 
 #[test]
 fn test_recall_absent_in_child_context() {
-    // The port rides `ToolContext`, and the subagent child builder copies the
-    // context field-by-field — so a child never carries it. Structural: the
-    // assertion is on the builder's source, which is what makes the guarantee
-    // not a runtime check.
+    // The port rides `ToolContext`, and the subagent child builder builds a
+    // FRESH context and copies fields into it one by one — so a child never
+    // carries it. Two assertions, because "no `set_recall` call" alone would
+    // still pass if the builder ever cloned the parent's whole `Observers`:
+    //
+    // 1. the builder starts from `ToolContext::new` (not from the parent's
+    //    context or its observers), and
+    // 2. it never touches the recall port by name.
     let subagent_source = include_str!("../subagent/mod.rs");
     let child_builder = subagent_source
         .split("pub fn child_context_for")
@@ -5244,8 +5477,16 @@ fn test_recall_absent_in_child_context() {
         .and_then(|rest| rest.split("\n    }\n").next())
         .expect("child_context_for is present");
     assert!(
+        child_builder.contains("ToolContext::new("),
+        "the child context is assembled from scratch, not inherited wholesale"
+    );
+    assert!(
         !child_builder.contains("set_recall"),
         "the child builder never installs the recall port"
+    );
+    assert!(
+        !child_builder.contains("observers()") && !child_builder.contains("observers("),
+        "the child builder never reaches the parent's observer set"
     );
 }
 
@@ -5300,20 +5541,56 @@ fn test_recall_source_absent_when_disabled() {
 
 #[tokio::test]
 async fn test_recall_survives_turn_failure() {
-    // A payload injected at an earlier request head stays in the context even
-    // when the turn later fails: it is a message, not turn-scoped state.
-    let (recaller, agent, _guard) = recaller_with_topic("recall-after-failure", "user-role");
-    assert!(recaller.start_recall_prefetch(&agent, "what is the user role about"));
-    let injection = wait_for_selection(&recaller, &agent)
-        .await
-        .expect("the topic surfaces");
+    // The pump injects at a request head, then the provider dies on that very
+    // request: the injected message and its audit event outlive the turn.
+    // Both are what the session file records, so a resume replays the body
+    // verbatim (the write/resume half is pinned end-to-end by
+    // `test_run_recall_event_persisted_in_conversation_order` in shadow-cli).
+    let (store, guard) = guarded_store("recall-after-failure");
+    store
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    // Call 0 is the selector (it answers with the seeded stem); call 1 is the
+    // turn's first request, which fails — the injection has already landed at
+    // that request's head.
+    let provider: Arc<dyn Provider> = Arc::new(FailsAfter {
+        inner: Scripted::new(vec![Scripted::quiet("user-role")]),
+        ok_calls: 1,
+    });
+    let (agent, registry, _context, _ctx_guard) = assembled_agent(Arc::clone(&provider));
+    let recaller = Arc::new(MemoryRecaller::new(
+        store,
+        settings(1),
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+        String::new(),
+    ));
     let mut agent = agent;
+    assert!(
+        agent.set_recall_source(Arc::clone(&recaller) as _),
+        "the recall port attaches once"
+    );
+    assert!(recaller.start_recall_prefetch(&agent, "what is the user role about"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !recaller.recall_settled() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the selector settles in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     agent
-        .inject_memory_recall(&injection.body)
-        .expect("the payload lands");
-    // Simulate the turn unwinding after the injection: nothing about the
-    // failure removes injected messages.
-    recaller.finish_recall_prefetch();
+        .submit_prompt("what is the user role about")
+        .expect("submit");
+    let failed = agent.run_turn().await;
+    assert!(failed.is_err(), "the provider fails the turn");
     assert!(
         agent.messages().iter().any(|m| m
             .content
@@ -5321,6 +5598,14 @@ async fn test_recall_survives_turn_failure() {
             .is_some_and(|c| c.contains("recalled memory"))),
         "the injected message outlives the turn it landed in"
     );
+    assert!(
+        agent
+            .last_events()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MemoryRecallInjected { .. })),
+        "the audit event is in the failed turn's stream, so persistence sees it"
+    );
+    drop(guard);
 }
 
 #[tokio::test]

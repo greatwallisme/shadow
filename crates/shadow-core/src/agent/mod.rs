@@ -800,22 +800,26 @@ impl AgentLoop {
         self
     }
 
-    /// Installs (or stands down) the memory recall port on this loop's tool
-    /// context (contract 160, 2026-11-03 revision).
+    /// Installs the memory recall port on this loop's tool context (contract
+    /// 160, 2026-11-03 revision).
     ///
     /// The port rides `ToolContext` because that is the object the subagent
     /// child builder copies field-by-field — so "children never recall" is
     /// structural, not a runtime check. The slot is a `OnceLock`, so the
     /// attach works after the loop was built (the recaller needs the agent to
     /// collect its session facts) even though the context `Arc` is shared by
-    /// then; a second attach is refused and reported, never silently applied.
+    /// then. Install-only: a second attach is refused (`false`), and there is
+    /// deliberately no detach — the port's lifetime IS the session's.
     #[must_use]
     pub fn set_recall_source(&self, source: Arc<dyn crate::memory::RecallSource>) -> bool {
         self.deps.context().set_recall(source)
     }
 
     /// Marks every request this loop builds as one-shot (contract 160,
-    /// 2026-11-03 revision): the adapter leaves NO cache write behind.
+    /// 2026-11-03 revision): the Anthropic adapter places no message-level
+    /// cache marker, so the request pays the uncached read price instead of
+    /// the 1.25x write premium. The static-core and tool breakpoints are
+    /// shared-prefix sections and stay as the provider plans them.
     ///
     /// For internal children whose prompt no later request shares — the
     /// recall selector is the first. Its prefix diverges from the parent's at

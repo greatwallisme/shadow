@@ -510,6 +510,11 @@ impl ServeDriver for ServeHarness {
             // derivation (the non-interactive gate keeps the automatic arms
             // off unless auto_extract_noninteractive is set).
             if let Some(recaller) = recaller.as_ref() {
+                // Contract 160 (2026-11-03 revision): the selector starts on
+                // the submitted prompt and the turn loop takes its payload at
+                // the next request head — the same instant every other entry
+                // uses, so serve's recall lands inside the turn too.
+                let _started = recaller.start_recall_prefetch(guard.agent_ref(), text);
                 recaller.note_user_prompt(text).await;
             }
             let audit = self.audit.clone();
@@ -695,6 +700,14 @@ impl ServeDriver for ServeHarness {
                     // The harness was dropped mid-turn (process shutdown):
                     // nothing to persist beyond the prompt already sent.
                     None => {}
+                }
+
+                // Contract 160 (2026-11-03 revision): every outcome closes the
+                // recall slot — a selector left running past its turn would
+                // settle for words nobody is asking about any more and ride
+                // the following submit.
+                if let Some(recaller) = &recaller {
+                    recaller.finish_recall_prefetch();
                 }
 
                 // Contract 184 F4 + REQ-SHADOW-041 serve tail: the

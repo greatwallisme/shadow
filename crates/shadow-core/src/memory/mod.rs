@@ -2227,6 +2227,11 @@ struct ExtractionFacts {
     /// mid-session — the dedup reference is what the session's system
     /// prompt carries, not what the disk says at extraction time.
     instructions_context: String,
+    /// The session's debug emitter, carried so a side-query that produced
+    /// nothing usable can say WHY (contract 160, 2026-11-03 revision: the
+    /// selector's one-turn cap turned an empty reply into a silent give-up —
+    /// indistinguishable on the operator's side from "no topic matched").
+    trace: Option<DebugEmitter>,
 }
 
 impl std::fmt::Debug for ExtractionFacts {
@@ -2243,6 +2248,7 @@ impl std::fmt::Debug for ExtractionFacts {
                 "instructions_context",
                 &format_args!("<{} bytes>", self.instructions_context.len()),
             )
+            .field("trace", &self.trace.is_some())
             .finish()
     }
 }
@@ -2290,6 +2296,7 @@ impl MemoryRecaller {
                 store_dir: store.dir().to_path_buf(),
                 accepts_images: tool_context.accepts_images(),
                 instructions_context,
+                trace: Some(agent.debug_emitter()),
             },
             store,
             settings,
@@ -2831,19 +2838,21 @@ impl MemoryRecaller {
             .is_some_and(|handle| !handle.is_finished())
     }
 
-    /// Starts the per-turn recall prefetch (contract 160 revision,
-    /// 2026-09-02; the CC `startRelevantMemoryPrefetch` shape): a multi-word
-    /// user prompt spawns the selector side-query — a minimal child over the
-    /// SAME provider that picks up to five topic files from the manifest.
+    /// Starts the per-turn recall selector (contract 160 revision,
+    /// 2026-09-02; the CC `startRelevantMemoryPrefetch` shape; re-pointed by
+    /// the 2026-11-03 revision): a multi-word user prompt spawns the selector
+    /// side-query — a minimal child over the SAME provider that picks up to
+    /// five topic files from the manifest.
     /// Single-word prompts skip (not enough context for a meaningful
-    /// selection). Returns `None` when memory is off, the prompt is a single
+    /// selection). Returns `false` when memory is off, the prompt is a single
     /// word, or the SESSION CAP has already been reached — the cap is a
     /// PRE-SPAWN gate (CC line 2485: past `MAX_SESSION_BYTES` the prefetch
     /// does not start at all, saving the selector round entirely), counted
     /// from the LIVE context of `agent` so resume inherits the budget and
-    /// compaction resets it. The caller consumes the result at the first
-    /// safe point AFTER the turn — the zero-wait discipline: the turn never
-    /// blocks on the selector, and an unsettled prefetch is dropped.
+    /// compaction resets it. A TRUE return means a selector is now in flight:
+    /// the turn loop takes its payload at the next request head, and the
+    /// turn's close-out aborts it if it has not settled. Superseding an
+    /// in-flight selector is deliberate (the latest prompt wins).
     #[must_use]
     pub fn start_recall_prefetch(&self, agent: &AgentLoop, user_prompt: &str) -> bool {
         if !self.settings.enabled {
@@ -2868,14 +2877,23 @@ impl MemoryRecaller {
         if scan_surfaced_state(agent.messages()).recall_bytes >= RECALL_MAX_SESSION_BYTES {
             return false;
         }
-        let Ok(mut slot) = self.prefetch.lock() else {
-            return false;
-        };
-        // A running selector is not displaced: this turn's work would lose
-        // its race to a prompt that has not started yet.
-        if slot.is_running() {
-            return false;
+        let mut slot = shadow_protocol::lock::lock(&self.prefetch);
+        // The LATEST submission wins (contract 160, 2026-11-03 revision): a
+        // selector still running belongs to a prompt that has just been
+        // superseded — the rpc face can carry two `agent.inject` calls
+        // before one `agent.run`, and the interactive face can still hold a
+        // leaked selector from a turn that ended on its error arm. Abort it
+        // and start over rather than injecting a selection chosen for words
+        // nobody is asking about any more.
+        if let Some(handle) = slot.handle.take() {
+            handle.abort();
         }
+        slot.settled = None;
+        // The ticket this selector deposits under. A close-out (or a newer
+        // submission) bumps it, so a selector already past its last await
+        // cannot resurrect its payload after `abort()` failed to preempt it.
+        slot.generation = slot.generation.wrapping_add(1);
+        let generation = slot.generation;
         let provider = Arc::clone(&self.provider);
         let registry = Arc::clone(&self.registry);
         let prompt = user_prompt.to_owned();
@@ -2891,10 +2909,10 @@ impl MemoryRecaller {
         // The slot is shared with the spawned task: the selection deposits
         // itself here instead of being awaited at the request head.
         let deposited = Arc::clone(&self.prefetch);
-        slot.settled = None;
         slot.handle = Some(tokio::spawn(async move {
             let selection = run_recall_selector(provider, registry, &prompt, facts, topics).await;
-            if let Ok(mut slot) = deposited.lock() {
+            let mut slot = shadow_protocol::lock::lock(&deposited);
+            if slot.generation == generation {
                 slot.settled = Some(selection);
             }
         }));
@@ -2905,9 +2923,9 @@ impl MemoryRecaller {
     /// poll this instead of stealing the payload they then assert on).
     #[must_use]
     pub fn recall_settled(&self) -> bool {
-        self.prefetch
-            .lock()
-            .is_ok_and(|slot| slot.settled.is_some())
+        shadow_protocol::lock::lock(&self.prefetch)
+            .settled
+            .is_some()
     }
 
     /// Closes out the turn's recall state (contract 160, 2026-11-03
@@ -2915,13 +2933,17 @@ impl MemoryRecaller {
     /// the turn — a payload for a finished turn is stale, and injecting it
     /// on the next turn would answer a prompt nobody is asking any more.
     /// Idempotent: a second call finds an empty slot and does nothing.
+    ///
+    /// `abort()` cannot preempt a task that is already past its last await,
+    /// so the ticket is bumped too: the deposit checks it and drops a
+    /// selection whose turn has closed.
     pub fn finish_recall_prefetch(&self) {
-        if let Ok(mut slot) = self.prefetch.lock() {
-            if let Some(handle) = slot.handle.take() {
-                handle.abort();
-            }
-            slot.settled = None;
+        let mut slot = shadow_protocol::lock::lock(&self.prefetch);
+        if let Some(handle) = slot.handle.take() {
+            handle.abort();
         }
+        slot.settled = None;
+        slot.generation = slot.generation.wrapping_add(1);
     }
 
     /// Takes the settled selection, filtered against the LIVE context
@@ -2939,9 +2961,7 @@ impl MemoryRecaller {
         messages: &[shadow_provider::ChatMessage],
     ) -> Option<RecallInjection> {
         let selection = {
-            let Ok(mut slot) = self.prefetch.lock() else {
-                return None;
-            };
+            let mut slot = shadow_protocol::lock::lock(&self.prefetch);
             slot.settled.take()?
         };
         if selection.selected.is_empty() {
@@ -3080,6 +3100,11 @@ struct PrefetchSlot {
     handle: Option<tokio::task::JoinHandle<()>>,
     /// The settled selection waiting to be taken (at most one).
     settled: Option<RecallSelection>,
+    /// The deposit ticket: a spawned selector writes `settled` only while
+    /// this still equals the value it started under. The close-out and every
+    /// new submission bump it, which is what makes `abort()`'s inability to
+    /// preempt a running poll harmless.
+    generation: u64,
 }
 
 impl std::fmt::Debug for PrefetchSlot {
@@ -3271,8 +3296,14 @@ async fn run_recall_selector(
         cwd,
         timeout,
         boundary,
+        trace,
         ..
     } = facts;
+    let probe = |message: String| {
+        if let Some(trace) = trace.as_ref() {
+            trace.emit(shadow_protocol::DebugChannel::Memory, message);
+        }
+    };
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.set_timeout(timeout);
     context.set_sandbox(sandbox);
@@ -3300,8 +3331,11 @@ async fn run_recall_selector(
     )
     // The reply is at most five filenames; the ceiling stops the model from
     // spending a full output budget on prose the parser would discard anyway.
-    // One-shot request (`with_skip_cache_write`): this prefix is never
-    // reused, so a cache write is pure premium.
+    // One-shot request (`with_skip_cache_write`): the adapter places no
+    // MESSAGE-level cache marker, so the volatile tail (this prompt, this
+    // reply) is never written. The shared static-core section keeps its
+    // breakpoint — selectors reuse that prefix across calls, so it is a real
+    // entry, not a dead one.
     .with_max_output_tokens(Some(SELECTOR_MAX_OUTPUT_TOKENS))
     .with_skip_cache_write();
     child.set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
@@ -3314,11 +3348,23 @@ async fn run_recall_selector(
             Ok(turn_events) => {
                 reply = shadow_protocol::retained_streamed_text(&turn_events).join("");
                 if reply.trim().is_empty() {
+                    // The turn cap is 1, so `continue` leaves the loop the
+                    // same way a `break` would — the prompt simply gets no
+                    // recall. That is a legitimate outcome (the model chose
+                    // silence), so it is not an error; it is, however,
+                    // indistinguishable from a broken selector unless it is
+                    // traced.
+                    probe("recall selector returned no text; no topic selected".to_owned());
                     continue;
                 }
                 break;
             }
-            Err(_) => return RecallSelection::default(),
+            Err(error) => {
+                probe(format!(
+                    "recall selector failed ({error}); no topic selected"
+                ));
+                return RecallSelection::default();
+            }
         }
     }
     // Resolve the reply lines back to listed stems against the LEGAL stem

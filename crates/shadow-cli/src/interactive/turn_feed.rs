@@ -514,6 +514,14 @@ pub(super) async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
             let events = agent.last_events().to_vec();
             model.error_notice(format!("turn failed: {e}"));
             turn_failed = true;
+            // Contract 160 (2026-11-03 revision): the close-out runs on the
+            // FAILURE arm too. A selector left alive here settles after the
+            // turn, and the next prompt — whose own selector cannot start
+            // while one runs — would inherit a selection made for the words
+            // of the failed turn.
+            if let Some(recaller) = recaller {
+                recaller.finish_recall_prefetch();
+            }
             events
         }
     };
@@ -818,6 +826,13 @@ pub(super) async fn snapshot_turn(
         Ok(event) => event,
         Err(e) => {
             model.error_notice(format!("{e}"));
+            // Contract 160 (2026-11-03 revision): the selector started a few
+            // lines above, but no turn will run — close it out, or it settles
+            // for a prompt that was never submitted and rides the NEXT one
+            // (this early return bypasses turn_settle entirely).
+            if let Some(recaller) = recaller.as_deref() {
+                recaller.finish_recall_prefetch();
+            }
             // Contract 223 2026-09-29b revision (review F-1): the failed
             // submission does not strand the lines queued behind it — the
             // next head rides the same drain chain (history record + route),

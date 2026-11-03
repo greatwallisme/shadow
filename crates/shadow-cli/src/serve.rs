@@ -762,6 +762,15 @@ async fn assemble_driver(
             prompt_layers.project_context.clone(),
         ))
     });
+    // Contract 160 (2026-11-03 revision): the port rides the loop's tool
+    // context — every entry that builds a recaller attaches it, so a settled
+    // selection is taken at the turn loop's next request head. Without the
+    // attach this face would pay for a selector (started at submit) and then
+    // let the close-out discard it.
+    if let Some(recaller) = recaller.as_ref() {
+        let installed = agent.set_recall_source(Arc::clone(recaller) as _);
+        debug_assert!(installed, "serve attaches the recall port exactly once");
+    }
     // Contract 231 revision (F-14): fill the steer closure's set-once slot
     // now that the recaller resolved — memory off leaves it empty and the
     // closure's prose-gate arm stays dormant.

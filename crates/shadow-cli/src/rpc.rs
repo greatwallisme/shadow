@@ -515,6 +515,14 @@ pub async fn run(
             session_layers.project_context.clone(),
         ))
     });
+    // Contract 160 (2026-11-03 revision): the port rides the loop's tool
+    // context — the turn loop takes a settled selection at its next request
+    // head. Without the attach `agent.inject` still starts (and bills) a
+    // selector whose payload the run's close-out then drops.
+    if let Some(recaller) = recaller.as_ref() {
+        let installed = agent.set_recall_source(Arc::clone(recaller) as _);
+        debug_assert!(installed, "rpc attaches the recall port exactly once");
+    }
 
     agent = agent.with_debug_sink(std::sync::Arc::clone(&debug_sink));
     if debug_sink.is_armed() {
@@ -821,6 +829,12 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
             if agent.is_cancelled() {
                 // A pre-cancelled run must not drive the provider: return the
                 // interrupt marker per the protocol, not a -32000 error.
+                // Contract 160 (2026-11-03 revision): this arm never drives a
+                // turn, so it closes the recall slot itself — the selector an
+                // `agent.inject` started has nowhere to land here.
+                if let Some(recaller) = &shared.recaller {
+                    recaller.finish_recall_prefetch();
+                }
                 Ok(json!({
                     "ok": true,
                     "events": [interrupt_event()],
@@ -839,10 +853,8 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                             }
                             // Contract 160 (2026-11-03 revision): the payload
                             // was injected by the turn loop at a request head.
-                            // Close out: abort a selector that never settled.
-                            if let Some(recaller) = &shared.recaller {
-                                recaller.finish_recall_prefetch();
-                            }
+                            // The close-out lives after the outcome block, so
+                            // it also covers the failed / cancelled arms.
                             // Detached delegations (2026-10-19): rpc is
                             // turn-driven, so a finished child is delivered at
                             // the turn boundary and the follow-up turn rides the
@@ -943,6 +955,14 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                         Err(e) => break 'run Err(e.to_string()),
                     }
                 };
+                // Contract 160 (2026-11-03 revision): the recall close-out
+                // runs on EVERY outcome. A failed or cancelled run that left
+                // its selector alive would settle after the turn, and the
+                // next prompt's selector cannot start while one runs — so
+                // the stale selection would ride the following run.
+                if let Some(recaller) = &shared.recaller {
+                    recaller.finish_recall_prefetch();
+                }
                 // Forwarded AFTER the reap fold and BEFORE the response — the
                 // notification frames ride the same serialized outbound lane,
                 // so a client sees them ordered before the run's reply. This
