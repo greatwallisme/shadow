@@ -52,6 +52,14 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   settle 双面共享 `settle_core` 单源——dream 面（180）规范化重写文件（unparsable
   诊断携带真实解析原因，200 字帽防模型原行回灌用户面），提取面 `extraction_settle`
   索引单面不重写文件（重写即清用户字节，钉死）；事件面=事件时序拆分（DreamStarted 先发）+ MemorySaved 横幅
+- `memory/` 的 2026-11-02 修订（operator 报告「提取很慢、索引出错、从没整理过」）：
+  dream 每回合用自身 turn clock 卡预算（`dream_pass` 里 `with_turn_timeout(remaining)`），
+  外层 `timeout_at` 只剩背停兜底——此前 129 次记录里 117 次死在背停丢 future；
+  节流锚改成持久文件 `.dream-attempt`（进程内时钟随会话清零，每个新会话重烧一次）；
+  完成戳 `.consolidation-stamp` 只被「真的整合了」推进（超时且零写入不推进）；
+  settle 的 `updated` 按内容比对、新增 `removed` 计数（旧形把每个已存在文件都报 updated）；
+  活动日志每日 48KB 帽（裁最旧行并写 `digest truncated` 头）；dream 提示词给出合并/删除
+  授权、4KiB 召回上限、120 文件目标，并说明索引条目由 `description` 重建（手改无效）
   （saved/improved）+ MemoryStaleReminder 下回合头 tail 注入（缓存前缀不变，
   wire v24）；门链 DebugTrace 探针（2C，--debug 可见）；召回注入体块头 stem 与
   正文同过卫生

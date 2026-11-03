@@ -176,9 +176,11 @@ name (the topic stays indexed, with a warning) — keep them equal so the index
 stays predictable.
 
 **Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index,
-not a memory — each entry should be one line, under ~150 characters:
-`- [Title](file.md) — one-line hook`. It has no frontmatter. Never write memory
-content directly into `MEMORY.md`.
+not a memory — each entry is one line, `topic-name — one-line hook` (the name
+IS the file name; no link syntax). It has no frontmatter. Never write memory
+content directly into `MEMORY.md` — it is rebuilt from the topic files'
+`description` frontmatter after every pass, so a hand-written line does not
+survive. To change an entry, change that file's `description`.
 
 - `MEMORY.md` is always loaded into the system prompt — lines after 200 will be
   truncated, so keep the index concise

@@ -148,6 +148,13 @@ pub(crate) fn project(
     if let Err(error) = write_digest_days(&logs_dir, &per_day) {
         return degrade(format!("cannot write the activity digest: {error}"));
     }
+    // Days that received no event this run are never re-written, so a day
+    // that grew oversized BEFORE the budget existed would stay oversized for
+    // ever (measured: 213–384 KB per day on this machine). Stat-only in the
+    // steady state; the read happens only for a file over budget.
+    if let Err(error) = cap_oversized_days(&logs_dir) {
+        return degrade(format!("cannot cap the activity digest: {error}"));
+    }
     if let Err(error) = write_cursor(&cursor_path, &cursor) {
         return degrade(format!("cannot advance the activity-log cursor: {error}"));
     }
@@ -193,7 +200,27 @@ fn project_session_file(
     Some(max_seq)
 }
 
-/// Appends each day's new digest lines to `logs/YYYY/MM/YYYY-MM-DD.md`.
+/// Per-day digest byte budget. Measured on this machine before the cap: one
+/// day's digest reached 213–384 KB (2.1k–3.8k lines), and the dream prompt
+/// told the reflection to read the most recent 1–3 days — so a single pass
+/// pulled ~0.6–1 MB of digest into a forked session on top of the inherited
+/// conversation, and then ran out of its whole budget before it could write
+/// anything. The digest exists to point at signal: past this budget the
+/// OLDEST lines are dropped and the file says so, so the pass always reads a
+/// bounded, recent window.
+pub(crate) const DAY_MAX_BYTES: usize = 48 * 1024;
+
+/// The marker written at the head of a truncated day file, so a reader can
+/// tell a short day from a capped one.
+fn truncation_marker(dropped: usize) -> String {
+    format!(
+        "> [digest truncated: {dropped} older line(s) dropped at the {DAY_MAX_BYTES}-byte daily budget]"
+    )
+}
+
+/// Appends each day's new digest lines to `logs/YYYY/MM/YYYY-MM-DD.md`, then
+/// trims the day file back under [`DAY_MAX_BYTES`] by dropping its oldest
+/// lines (a day bucket is chronological, so the tail is the newest signal).
 fn write_digest_days(
     logs_dir: &Path,
     per_day: &BTreeMap<String, Vec<String>>,
@@ -214,8 +241,88 @@ fn write_digest_days(
         for line in lines {
             writeln!(file, "{line}").map_err(|error| format!("cannot append {day}: {error}"))?;
         }
+        drop(file);
+        cap_day_file(&day_path)?;
     }
     Ok(())
+}
+
+/// Caps every day file under `logs/` that exceeded [`DAY_MAX_BYTES`],
+/// including days no session touched this run. Best-effort per file: one
+/// unreadable or unwritable day must not fail the whole projection.
+fn cap_oversized_days(logs_dir: &Path) -> Result<(), String> {
+    for year in std::fs::read_dir(logs_dir).into_iter().flatten().flatten() {
+        let year_dir = year.path();
+        if !year_dir.is_dir() {
+            continue;
+        }
+        for month in std::fs::read_dir(&year_dir).into_iter().flatten().flatten() {
+            let month_dir = month.path();
+            if !month_dir.is_dir() {
+                continue;
+            }
+            for day in std::fs::read_dir(&month_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let path = day.path();
+                if path.extension().is_none_or(|ext| ext != "md") {
+                    continue;
+                }
+                let oversized =
+                    std::fs::metadata(&path).is_ok_and(|meta| meta.len() > DAY_MAX_BYTES as u64);
+                if oversized {
+                    cap_day_file(&path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Trims one day file to [`DAY_MAX_BYTES`] from the tail. Byte-identical
+/// content skips the rewrite, so a day under budget costs one read.
+fn cap_day_file(day_path: &Path) -> Result<(), String> {
+    let Ok(content) = std::fs::read_to_string(day_path) else {
+        return Ok(());
+    };
+    if content.len() <= DAY_MAX_BYTES {
+        return Ok(());
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    // Walk from the end so the newest lines survive; a previous truncation
+    // marker is not content — it is rewritten below and never counted.
+    let total_lines = lines
+        .iter()
+        .filter(|line| !line.starts_with("> [digest truncated:"))
+        .count();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    for line in lines.iter().rev() {
+        if line.starts_with("> [digest truncated:") {
+            continue;
+        }
+        let cost = line.len() + 1;
+        if bytes + cost > DAY_MAX_BYTES {
+            break;
+        }
+        bytes += cost;
+        kept.push(line);
+    }
+    let dropped = total_lines - kept.len();
+    if dropped == 0 {
+        return Ok(());
+    }
+    kept.reverse();
+    let mut rendered = truncation_marker(dropped);
+    rendered.push('\n');
+    for line in kept {
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    std::fs::write(day_path, rendered)
+        .map_err(|error| format!("cannot trim the day digest: {error}"))
 }
 
 /// Swaps the cursor file atomically (tmp + rename): a torn cursor costs at

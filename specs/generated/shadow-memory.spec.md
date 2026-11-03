@@ -14,10 +14,13 @@ shadow-core（160/180）。
 
 四条硬不变量：
 
-1. **索引行格式跨 crate 单源**（contract 109）。`index_line` 是唯一
-   `- [name](name.md) — hook` 构造器，本 crate `append` 与 shadow-core settle
-   共用；守卫扫两份记忆源生产段恰一处模板。去重按**行内链接槽解析**
-   （`index_line_target`）匹配、禁回退整行子串——描述是模型写的文本，可锻键
+1. **索引行格式跨 crate 单源**（contract 109，2026-11-02 瘦身）。`index_line` 是唯一
+   `- name — hook` 构造器，本 crate `append` 与 shadow-core settle
+   共用；守卫扫两份记忆源生产段恰一处模板。名字每行只出现一次——旧链接形
+   `- [name](name.md) — hook` 把名字写两遍，143 条真实记忆因此超出 25 KiB
+   帽、字母序最前的条目被写时裁剪吃掉。去重按**行首名字槽解析**
+   （`index_line_name`）匹配、禁回退整行子串——描述是模型写的文本，可锻键；
+   解析同时认旧链接形，迁移不堆重复行
 2. **条目名消毒单源**（contract 103）。`safe_topic_name` 只拒不改：append 与
    dream settle 两写路径拼接前同源拦截路径穿越；消毒名即文件名即索引键
    （坐标统一）
@@ -46,8 +49,8 @@ shadow-core（160/180）。
 - 禁引入向量/embedding/语义检索依赖——记忆=结构化 markdown（no_vector 结构守卫 钉 Cargo.toml 不含 embedding/vector/qdrant/semantic 四词）
 - 禁复活已退役机械 dream 面——DreamPass/grep_recall/absolutize_dates 等符号零残留 （结构守卫钉死）
 - 禁自写 frontmatter 切分——shadow-frontmatter 唯一单源
-- 禁手写 `- [name](name.md)` 索引行模板——index_line 唯一构造器（跨 crate 守卫）
-- 禁去重回退整行子串匹配——必须解析链接槽（描述可锻键，5dafde2 修订）
+- 禁手写 `- name — hook` 索引行模板——index_line 唯一构造器（跨 crate 守卫）
+- 禁去重回退整行子串匹配——必须解析行首名字槽（描述可锻键，5dafde2 修订）
 - 禁让原始条目名直达路径拼接——safe_topic_name 唯一消毒面（103 单源结构守卫）
 - 禁重写被拒名——拒绝即拒绝，不静默改名落盘
 - 禁复活 grep-recall 检索面——LLM 选择预取（160 修订）取代之
@@ -97,7 +100,7 @@ shadow-core（160/180）。
     - 消毒单源结构守卫：无 dir.join(format!("{}.md", entry.name)) 原始名拼接；safe_topic_name 存在——所有主题路径拼接走消毒名
     - settle 工具面守卫：../escape 拒、bash-injection 通过——dream 管线任意处产出的非法名 写前即拒
 
-### Rule: index-coordinate — 索引坐标系统（contract 109）
+### Rule: index-coordinate — 索引坐标系统（contract 109；2026-11-02 瘦身形）
 
 场景: 追加与索引基线 等 6 项见证
   测试:
@@ -109,15 +112,15 @@ shadow-core（160/180）。
     过滤: test_index_line_single_source
     过滤: test_append_dedup_key_not_forged_by_description
     层级: 单元
-  假设 追加与索引基线：两次 append 不同主题；同名追加去重：同主题两次 append；空白填充名三坐标统一：主题名带首尾空白；索引行统一格式：三主题 append 后读回索引；索引行跨 crate 单源结构守卫：扫本 crate 与 shadow-core memory 生产源；去重键不可被描述伪造：b 的描述写 see (a.md) for details，随后 append a
-  当 追加与索引基线：append；同名追加去重：第二次 append；空白填充名三坐标统一：append；索引行统一格式：逐行检查；索引行跨 crate 单源结构守卫：数 format!("- [ 模板；去重键不可被描述伪造：append 两主题
+  假设 追加与索引基线：两次 append 不同主题；同名追加去重：同主题两次 append；空白填充名三坐标统一：主题名带首尾空白；索引行统一格式：三主题 append 后读回索引；索引行跨 crate 单源结构守卫：扫本 crate 与 shadow-core memory 生产源；去重键不可被描述伪造：b 的描述写 see a for details，随后 append a，再 append 描述尾巴伪造整行形状的 c
+  当 追加与索引基线：append；同名追加去重：第二次 append；空白填充名三坐标统一：append；索引行统一格式：逐行检查；索引行跨 crate 单源结构守卫：数 format!("- {name} — ") 模板；去重键不可被描述伪造：append 三主题
   那么 以下各条同时成立：
     - 追加与索引基线：各主题文件落盘、索引行含两主题——追加不丢先前行
-    - 同名追加去重：索引恰一条该主题行且为 (name.md) 统一形——重追加就地替换不堆叠（109）
+    - 同名追加去重：索引恰一条该主题行且为 `- name — hook` 形——重追加就地替换不堆叠（109）
     - 空白填充名三坐标统一：文件/索引行/去重键同用 trim 后名——旧代码 trim 落文件却索引原名的不一致 封死
-    - 索引行统一格式：每行含 .md) 统一形、行形如主题条目——旧裸 (name) 行不可混入
-    - 索引行跨 crate 单源结构守卫：两 crate 生产段恰一处模板；index_line 公开可跨 crate 调；core settle 消费 单源而非手写；(name.md) 链接坐标恰出现在唯一模板；index_line_target 解析消费 至少两处
-    - 去重键不可被描述伪造：两主题各保一行、b 行存活——按解析链接槽去重，模型写的描述不可替换 别主题行（5dafde2）
+    - 索引行统一格式：行首即主题名、不含 `](` 链接、名字每行只出现一次——旧链接形重复名字占掉半个字节帽
+    - 索引行跨 crate 单源结构守卫：两 crate 生产段恰一处模板；index_line 公开可跨 crate 调；core settle 消费 单源而非手写；`- {name} — ` 模板恰出现一次；index_line_name 解析消费 至少两处
+    - 去重键不可被描述伪造：三主题各保一行、b 与 a 行存活、c 的描述尾巴不产生坐标——按行首名字槽去重，模型写的描述不可替换别主题行（5dafde2）
 
 场景: 单行钩预算裁剪
   测试:
@@ -125,7 +128,16 @@ shadow-core（160/180）。
     层级: 单元
   假设 超长中文钩
   当 index_line 构造
-  那么 行不超单行字节预算、UTF-8 有效、链接坐标存活；普通钩逐字保留—— 单行超预算不再连自身把整个索引裁空
+  那么 行不超单行字节预算、UTF-8 有效、名字坐标存活；普通钩逐字保留—— 单行超预算不再连自身把整个索引裁空
+
+场景: 旧链接行就地迁移与旧形可解析
+  测试:
+    过滤: test_index_line_name_parses_compact_and_legacy
+    过滤: test_append_migrates_legacy_line_in_place
+    层级: 单元
+  假设 盘上一份 2026-11-02 之前写下的链接形索引：alpha 行为 `- [alpha-topic](alpha-topic.md) — 旧钩`，另有一条 other 行；解析形态对照：紧凑形、旧链接形、尾巴伪造形、无分隔符形、名字带空格形、链接目标与标签不一致形
+  当 解析同一主题的名字；随后 append 该主题
+  那么 紧凑形与旧链接形解析出同一个名字、伪造尾巴只解析出自身名字、其余畸形形返回 None；append 后旧行被就地替换成紧凑形、行数不变、兄弟行不受影响——格式迁移不堆叠重复行
 
 ### Rule: index-caps — 索引双帽与截断
 
@@ -148,6 +160,14 @@ shadow-core（160/180）。
     - 空索引零行：line_count/byte_count 均 0、无截断标记、WARNING 空——[""] 分裂伪影 不是行（MEM-7）
     - 双帽下直通：内容原样、两标记 false、WARNING 空
     - 超行帽截断：恰前 200 行注入、WARNING 点名 217 lines (limit: 200) 与 Only part of it was loaded
+
+场景: 紧凑形恢复索引容量
+  测试:
+    过滤: test_compact_format_restores_index_capacity
+    层级: 单元
+  假设 143 条真实记忆形状：名约 39 字节、钩 32 个 CJK 字；对照同一批条目的旧链接形
+  当 两种形状各写一次 write_index_capped
+  那么 紧凑形 0 驱逐、143 行全部在场；旧链接形驱逐数大于 0——这正是旧格式让头部条目被吃掉的容量回归，夹具仍能区分两种形状
 
 场景: 超字节帽在新行处截断 等 2 项见证
   测试:

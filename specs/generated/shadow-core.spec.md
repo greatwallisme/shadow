@@ -3923,7 +3923,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 抽取沉降：fork 写入被沉降、保存横幅发出；索引写在 stem 下且不改写正文；主题文件不被触碰；不可用 stem 仍被拒；扫描上限的丢弃被诊断；戳只决定**已完成**的尝试；manifest 与 dream 摘要经清洗； dream 的 added/updated 计数反映**跑之前**的快照
     - 抽取沙箱：子代理继承父沙箱但 store 被豁免（它要能写记忆）：允许 `rm` store 里的 md、允许只读管道、 拒绝写形状；store 豁免在 sandbox exec 上声明 store 与 transcript 两个挂载；沙箱化 `rm` 真的 到达真实沙箱；路径含空格也被准入；父目录逃逸被拒（`path_within` 的回落也不放过）
 
-### Rule: core-dream — dream 四阶段
+### Rule: core-dream — dream 四阶段（2026-11-02 超时与整理修订）
 
 场景: 四阶段 等 4 项见证
   测试:
@@ -3960,6 +3960,64 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 沉降失败与拒绝：被拒与被拒文件都保留原样并给具名诊断（绝不删掉操作者的内容）；无法解析者的诊断被截断； 放弃时戳不被更新（否则下次会跳过它）
     - dream 提示词与装配：闸门探测产 debug 追踪；注册表暴露只读 bash 面；真的改写了才挂陈旧提示（没改写就不挂）； 结果诊断后缀被渲染
     - 轮末 dream：轮末 dream 默认启用并触发；小时与会话门控被遵守；扫描节流生效；锁被占用时跳过；忙时零 发射；started 先于 finish
+
+场景: 卡住的回合按预算收尾而不是被背停丢弃
+  标签: critical
+  测试:
+    过滤: test_hung_round_settles_instead_of_dying_on_the_backstop
+    层级: 集成
+  假设 一个永远不返回的 provider；一次预算已到期的 dream 回合
+  当 回合末臂跑完并被排水
+  那么 回合因自身预算被取消、反思以协作超时结束、settle 仍然执行；完成事件写 timed out 与 settled，不写 abandoned；consolidate 锁被释放——旧形态是外层背停把 future 直接丢掉（实测 129 次里有 117 次），settle 与锁释放都不执行
+
+场景: 节流锚跨进程存活
+  标签: critical
+  测试:
+    过滤: test_dream_scan_throttle_anchor_survives_process_restart
+    层级: 集成
+  假设 一个新进程（新 recaller）与一个新鲜的磁盘锚；对照一个两小时前的旧锚
+  当 回合末臂尝试扫描
+  那么 新鲜锚在会话目录列举之前就拦住本次扫描、零事件；旧锚放行、pass 开始且锚被推进——旧形态的进程内时钟随进程清零，于是每个新会话立刻重试一次刚烧完预算的 pass
+
+场景: 完成戳只被真正的整合推进
+  标签: critical
+  测试:
+    过滤: test_should_write_stamp_decides_completed_attempts_only
+    层级: 单元
+  假设 六种收尾：成功、超时且零写入、超时但有写入、注入被拒、锁忙、锁竞争；对照一次错误返回
+  当 判定是否推进完成戳；对照一次外层背停的 Elapsed
+  那么 成功、注入被拒、超时但有写入推进；超时且零写入不推进（烧完预算没产出不是整合）；锁忙/竞争/错误返回/背停丢弃不推进——一次彻底失败的 dream 不许把下次尝试推迟一整个 dream_min_hours
+
+场景: 结算计数只认真实变化与真实合并
+  标签: critical
+  测试:
+    过滤: test_dream_settle_counts_only_real_changes_and_retirements
+    过滤: test_dream_settle_added_updated_reflect_pre_pass_snapshot
+    层级: 单元
+  假设 三个主题的库；一次什么都不写的 pass；随后一次把 beta 合进 alpha 并改写正文的 pass
+  当 两次各跑一次 dream settle
+  那么 空跑三个计数全为 0；合并后 updated 恰 1、removed 恰 1、added 0，且被合掉的主题从索引消失——旧形态把每个已存在文件都报成 updated（实测 "0 added, 139 updated" 的空转）并且从不报告合并
+
+场景: 活动日志按日预算裁剪
+  标签: critical
+  测试:
+    过滤: test_activity_log_day_budget_drops_oldest_lines
+    层级: 单元
+  假设 一天的摘要已被追加到 179 KB；随后同一会话再落一条新事件；另有一个当天完全没有新事件的 100 KB 旧日文件
+  当 投影跑到该日文件并做一次全目录扫描
+  那么 两个文件都被裁回 48 KiB 帽内、被裁文件头写明 digest truncated、最新会话的行仍在、最旧的行被丢弃——旧形态一天可达 384 KB，而提示词让反思读最近 1–3 天，单次 pass 光摘要就要拉约 1 MB；只写路径上的裁剪还漏掉不再有事件的旧日
+
+场景: dream 提示词的整理授权与有界读取窗口
+  标签: critical
+  测试:
+    过滤: test_dream_prompt_carries_merge_and_delete_authority
+    过滤: test_dream_prompt_reads_a_bounded_log_window
+    过滤: test_dream_prompt_references_index_caps
+    过滤: test_dream_prompt_asset_matches_compiled_structural
+    层级: 单元
+  假设 dream 提示词资产与编译进去的那份
+  当 结构扫描并逐条检查
+  那么 授权段写明可以合并、可以删除、4 KiB 召回上限、120 个文件目标；索引段写明条目由 description 重建（手改不生效）；日志段写明只读最近一天加前一天尾部与 48 KB 帽；两份拷贝逐字节相同——旧提示词既没给合并/删除授权，又教模型手改索引行（那条指令空转），还让它读最近 1–3 天
 
 ### Rule: core-memory-recall — 召回与注入
 

@@ -690,7 +690,7 @@ invalidationCauses: [...]                 # 归因诊断用
 > **明确排除向量记忆召回**：不引入 embedding、向量库、语义检索；即使 roadmap 也不考虑。召回一律结构化。
 
 - **目录**：`<project_root>/.shadow/memory/`（记忆随项目走）。
-- **索引**：`MEMORY.md`（无 frontmatter，≤200 行 / 25KB，每行 `- [Title](file.md) — one-line hook`）。
+- **索引**：`MEMORY.md`（无 frontmatter，≤200 行 / 25KB，每行 `<topic-name> — one-line hook`，名字只出现一次；索引行由主题文件 frontmatter 的 `description` 重建，手改行不生效，要改条目就改该文件的 `description`）。
 - **主题文件**：每记忆一 markdown，YAML frontmatter：`name` / `description` / `type`；type 四类：`user` / `feedback` / `project` / `reference`，预留 `diary` 扩展位；`feedback`/`project` 用 `**Why:**` / `**How to apply:**` 结构。
 - **自动写入**：会话查询循环结束时，fork 一个受限子代理（只允许读写记忆目录）自动沉淀纠错/偏好/技术决策。
 - **召回（无向量）**：`MEMORY.md` 索引常驻 system prompt + **grep 检索**（`grep -rn "<term>" <memoryDir> --include="*.md"`）+ **LLM 侧查询选择**主题文件（扫描上限 200 文件、每轮 ≤5 个、每文件 ≤200 行/4KB，带时间戳与 stale 提示）。

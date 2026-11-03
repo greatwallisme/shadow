@@ -594,8 +594,10 @@ fn test_memory_layer_single_read_with_truncation() {
 
 #[tokio::test]
 async fn test_index_lines_point_to_readable_files() {
-    // Every index line's relative target resolves to a real file under the
-    // layer's directory header — the read-consumption loop has no dead links.
+    // Every index line names a topic whose `<name>.md` resolves to a real file
+    // under the layer's directory header — the read-consumption loop has no
+    // dead names. The compact format carries the name alone, so the target is
+    // derived the same way the recall selector derives it.
     let (store, _guard) = guarded_store("links");
     for name in ["alpha-topic", "beta-topic"] {
         store
@@ -613,18 +615,22 @@ async fn test_index_lines_point_to_readable_files() {
         .next()
         .and_then(|line| line.strip_prefix("Memory directory: "))
         .expect("directory header line");
-    for line in layer
-        .lines()
-        .filter(|l| l.starts_with("- [") && l.contains("](") && l.contains(".md)"))
-    {
-        let target = line
-            .split("](")
-            .nth(1)
-            .and_then(|rest| rest.split(')').next())
-            .expect("link target");
-        let path = Path::new(header_dir).join(target);
+    let mut checked = 0usize;
+    for line in layer.lines() {
+        // The layer also carries the literacy section's own bullets; only an
+        // entry whose head is a safe topic name is an index line.
+        let Some((name, _hook)) = line.strip_prefix("- ").and_then(|r| r.split_once(" — "))
+        else {
+            continue;
+        };
+        if shadow_memory::safe_topic_name(name).as_deref() != Some(name) {
+            continue;
+        }
+        let path = Path::new(header_dir).join(format!("{name}.md"));
         assert!(path.exists(), "index line {line:?} resolves to {path:?}");
+        checked += 1;
     }
+    assert_eq!(checked, 2, "both index lines were actually examined");
 }
 
 #[tokio::test]
@@ -1013,6 +1019,132 @@ fn test_activity_log_cursor_appends_only_new_events() {
 }
 
 #[test]
+fn test_activity_log_day_budget_drops_oldest_lines() {
+    // Operator report 2026-11-02: one day's digest reached 213–384 KB, and a
+    // pass that read "the most recent 1–3 days" pulled ~1 MB before it could
+    // write anything. The day file is now capped, and what it drops is the
+    // OLDEST tail of the day — the newest signal must survive.
+    let (store, project_root, ts, _guard) = seeded_activity_session("activity-budget");
+    let projection = super::activity_log::project(&store, &project_root, ts);
+    assert!(projection.error.is_none());
+    let day = ts.format("%Y/%m/%Y-%m-%d").to_string();
+    let digest_path = projection.logs_dir.join(format!("{day}.md"));
+    // Append a day's worth of older lines directly, then project again so the
+    // cap runs over a realistically oversized file.
+    let bulk: String = (0..3000).fold(String::new(), |mut acc, i| {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            acc,
+            "> 00:{:02} old line {i} with padding to make the day overflow",
+            i % 60
+        );
+        acc
+    });
+    let existing = std::fs::read_to_string(&digest_path).expect("digest");
+    std::fs::write(&digest_path, format!("{bulk}{existing}")).expect("bulk digest");
+    assert!(
+        std::fs::metadata(&digest_path).expect("meta").len()
+            > super::activity_log::DAY_MAX_BYTES as u64
+    );
+    // The cap runs on the write path, so the pass needs one new event to
+    // reach it (that is also the production shape: the file grows, the write
+    // trims it back).
+    let tail = serde_json::json!({
+        "seq": 7,
+        "ts": ts.to_rfc3339(),
+        "turn_id": "t7",
+        "kind": {"type": "user_prompt", "text": "the newest question"},
+    })
+    .to_string();
+    let session = project_root.join("sessions").join("01sessionabc.jsonl");
+    let lines_before = std::fs::read_to_string(&session).expect("session");
+    std::fs::write(&session, format!("{lines_before}\n{tail}")).expect("session append");
+    super::activity_log::project(&store, &project_root, ts);
+    let capped = std::fs::read_to_string(&digest_path).expect("capped digest");
+    assert!(
+        capped.len() <= super::activity_log::DAY_MAX_BYTES + 200,
+        "the day file is capped ({} bytes)",
+        capped.len()
+    );
+    assert!(
+        capped.starts_with("> [digest truncated:"),
+        "a capped day says so at the head: {}",
+        capped.lines().next().unwrap_or_default()
+    );
+    assert!(
+        capped.contains("session 01sessio"),
+        "the newest session survives the trim: {capped}"
+    );
+    assert!(
+        !capped.contains("old line 0\n"),
+        "the oldest lines are the ones dropped"
+    );
+    // A day that receives no new event must STILL be capped: the budget only
+    // ever ran on the write path, so pre-existing oversized days (the
+    // measured 213–384 KB files) would otherwise stay unbounded for ever.
+    let stale_day = ts.format("%Y/%m/2000-01-01.md").to_string();
+    let stale_path = projection.logs_dir.join(stale_day);
+    std::fs::create_dir_all(stale_path.parent().expect("month dir")).expect("dirs");
+    let mut stale_bulk = String::new();
+    for i in 0..3000 {
+        use std::fmt::Write as _;
+        let _ = writeln!(stale_bulk, "> 00:00 stale day line {i} with padding");
+    }
+    std::fs::write(&stale_path, stale_bulk).expect("stale day");
+    super::activity_log::project(&store, &project_root, ts);
+    let capped_stale = std::fs::read_to_string(&stale_path).expect("capped stale day");
+    assert!(
+        capped_stale.len() <= super::activity_log::DAY_MAX_BYTES + 200,
+        "an untouched oversized day is capped too ({} bytes)",
+        capped_stale.len()
+    );
+}
+
+#[test]
+fn test_dream_prompt_carries_merge_and_delete_authority() {
+    // Operator decision 2026-11-02: a dream pass may merge and delete topic
+    // files. The prompt must say so — otherwise the reflection keeps
+    // appending near-duplicates and nothing ever shrinks the store (143 files
+    // and 890 KB with no consolidation in between).
+    let prompt = super::DREAM_PROMPT_TEMPLATE;
+    for marker in [
+        "authority to MERGE",
+        "**Merge** when two files describe the same subject",
+        "**Delete** a file when it is superseded",
+        "first 4 KiB",
+        "at most 120 surviving topic files",
+    ] {
+        assert!(prompt.contains(marker), "the prompt carries {marker:?}");
+    }
+    // The index is rebuilt by the settle, so the prompt must stop telling the
+    // model to hand-edit index lines (that instruction was inert).
+    assert!(
+        prompt.contains("regenerated from the topic files' `description` frontmatter"),
+        "the prompt names the real write path for index entries"
+    );
+}
+
+#[test]
+fn test_dream_prompt_reads_a_bounded_log_window() {
+    // The digest read window narrowed with the day budget: one full day plus
+    // a tail of the previous one, and the cap tells the reader not to chase
+    // dropped lines.
+    let prompt = super::DREAM_PROMPT_TEMPLATE;
+    assert!(
+        prompt.contains("Read the most recent day in full"),
+        "the prompt names the bounded window"
+    );
+    assert!(
+        prompt.contains("48KB") && prompt.contains("digest truncated"),
+        "the prompt names the daily budget and its marker"
+    );
+    assert!(
+        !prompt.contains("Read the most recent 1–3 days"),
+        "the unbounded window instruction is retired"
+    );
+}
+
+#[test]
 fn test_dream_prompt_asset_matches_compiled_structural() {
     // The 180 dream-prompt asset rides the same two-copy discipline: the
     // reviewed finalization asset and the crate-internal compiled copy are
@@ -1092,6 +1224,64 @@ fn test_dream_settle_added_updated_reflect_pre_pass_snapshot() {
     let settle = super::dream_settle(&store, &baseline).expect("settle succeeds");
     assert_eq!(settle.added, 2, "the two new topics count as added");
     assert_eq!(settle.updated, 1, "the rewritten topic counts as updated");
+    assert_eq!(settle.removed, 0, "nothing was retired");
+}
+
+#[test]
+fn test_dream_settle_counts_only_real_changes_and_retirements() {
+    // Operator report 2026-11-02: every pass reported "0 added, 139 updated"
+    // whether or not it wrote anything, because the split compared PATHS
+    // rather than CONTENT. A pass that re-reads the store must report zeros,
+    // and a merge (two files into one) must surface as a removal instead of
+    // hiding in a shrinking file count.
+    let (store, _guard) = guarded_store("settle-honest");
+    let entries = [
+        ("alpha", "alpha hook", "alpha body"),
+        ("beta", "beta hook", "beta body"),
+        ("gamma", "gamma hook", "gamma body"),
+    ];
+    for (name, description, body) in entries {
+        store
+            .append(&MemoryEntry {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                kind: MemoryType::Project,
+                body: body.to_owned(),
+            })
+            .expect("append");
+    }
+    // A pass that writes nothing: all three counters stay at zero.
+    let (baseline, _) = super::snapshot_topic_files(&store);
+    let settle = super::dream_settle(&store, &baseline).expect("settle");
+    assert_eq!(
+        (settle.added, settle.updated, settle.removed),
+        (0, 0, 0),
+        "a no-op pass reports no consolidation: {settle:?}"
+    );
+    // A pass that MERGES beta into alpha and rewrites alpha's body.
+    std::fs::remove_file(store.dir().join("beta.md")).expect("merge removes beta");
+    store
+        .append(&MemoryEntry {
+            name: "alpha".to_owned(),
+            description: "alpha hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "alpha body plus beta's fact".to_owned(),
+        })
+        .expect("rewrite alpha");
+    let settle = super::dream_settle(&store, &baseline).expect("settle after merge");
+    assert_eq!(
+        settle.updated, 1,
+        "only alpha's content changed: {settle:?}"
+    );
+    assert_eq!(settle.removed, 1, "the merge is reported: {settle:?}");
+    assert_eq!(settle.added, 0, "{settle:?}");
+    assert!(
+        !store
+            .read_index()
+            .iter()
+            .any(|line| line.starts_with("- beta — ")),
+        "the merged-away topic leaves the index"
+    );
 }
 
 /// A deterministic sandbox double for the inheritance test: it records every
@@ -1636,14 +1826,17 @@ fn test_dream_prompt_instructs_date_absolutization() {
 #[test]
 fn test_dream_prompt_references_index_caps() {
     // The CC feedback loop: the Prune instruction names the line cap (the
-    // same number the read-time truncation enforces) and the verbose-line
-    // demotion rule.
+    // same number the read-time truncation enforces) and the per-entry
+    // budget that keeps the whole index inside its byte cap.
     assert!(
         DREAM_PROMPT_TEMPLATE.contains("{{INDEX_MAX_LINES}}"),
         "the template carries the cap marker"
     );
     assert!(DREAM_PROMPT_TEMPLATE.contains("under 25KB"));
-    assert!(DREAM_PROMPT_TEMPLATE.contains("Demote verbose entries"));
+    assert!(
+        DREAM_PROMPT_TEMPLATE.contains("Keep each `description` under ~100 characters"),
+        "the prompt names the per-entry budget that keeps the index inside its cap"
+    );
 }
 
 #[test]
@@ -2058,7 +2251,12 @@ async fn test_dream_four_phases() {
     .await
     .expect("dream pass runs");
     assert!(outcome.ok, "the reflection pass settles successfully");
-    assert_eq!(outcome.topics_added + outcome.topics_updated, 2);
+    // The scripted reflection wrote nothing, so the honest report is zero:
+    // counting every pre-existing file as "updated" was the defect that made
+    // a no-op pass look like a full consolidation.
+    assert_eq!(outcome.topics_added, 0, "{outcome:?}");
+    assert_eq!(outcome.topics_updated, 0, "{outcome:?}");
+    assert_eq!(outcome.topics_removed, 0, "{outcome:?}");
     assert!(
         outcome.summary.contains("Consolidated"),
         "the reflection summary rides the outcome"
@@ -2066,7 +2264,7 @@ async fn test_dream_four_phases() {
     let index = recaller.store().read_index();
     assert!(index.len() <= shadow_memory::INDEX_MAX_LINES);
     assert!(
-        index.iter().any(|line| line.contains("(dup.md)")),
+        index.iter().any(|line| line.starts_with("- dup — ")),
         "the rebuilt index keeps the surviving topic"
     );
     // The park is keyed on the CONTENT diff, not the settle counts
@@ -2784,11 +2982,11 @@ fn test_dream_settle_refused_file_kept_and_diagnosed() {
     let index = store.read_index();
     assert_eq!(index.len(), 2, "both topics are indexed");
     assert!(
-        index.iter().any(|line| line.contains("(good-topic.md)")),
+        index.iter().any(|line| line.starts_with("- good-topic — ")),
         "the index line points at the legal topic: {index:?}"
     );
     assert!(
-        index.iter().any(|line| line.contains("(planted.md)")),
+        index.iter().any(|line| line.starts_with("- planted — ")),
         "the corrected topic is indexed under its file stem: {index:?}"
     );
     assert!(
@@ -2860,7 +3058,7 @@ async fn test_extraction_settle_indexes_under_stem_without_rewriting() {
     assert!(
         index
             .iter()
-            .any(|line| line.contains("(feedback_authoritative_docs.md)")),
+            .any(|line| line.starts_with("- feedback_authoritative_docs — ")),
         "indexed under the file stem: {index:?}"
     );
     assert_eq!(settle.diagnostics.len(), 1, "one correction diagnostic");
@@ -2913,8 +3111,12 @@ fn test_dream_outcome_diagnostics_suffix_renders() {
     };
     let suffix = outcome.diagnostics_suffix();
     assert!(
-        suffix.contains("evicted 2"),
+        suffix.contains("dropped 2 leading line(s)"),
         "the eviction renders: {suffix}"
+    );
+    assert!(
+        suffix.contains("name-sorted"),
+        "the eviction wording is truthful about WHICH lines went: {suffix}"
     );
     assert!(
         suffix.contains("dream: broken: unparsable frontmatter"),
@@ -3061,7 +3263,7 @@ async fn test_extraction_run_settles_fork_writes() {
         "the hand-written index line is replaced by the rebuild: {index:?}"
     );
     assert!(
-        index.iter().all(|line| !line.contains("(broken.md)")),
+        index.iter().all(|line| !line.starts_with("- broken — ")),
         "the refused file earns no rebuilt line: {index:?}"
     );
     assert!(
@@ -3104,7 +3306,7 @@ async fn test_extraction_settle_leaves_topic_files_untouched() {
     );
     let index = recaller.store().read_index();
     assert!(
-        index.iter().any(|line| line.contains("(notes.md)")),
+        index.iter().any(|line| line.starts_with("- notes — ")),
         "the parsed topic still earns its rebuilt index line: {index:?}"
     );
     assert!(
@@ -3581,6 +3783,52 @@ async fn test_turn_end_dream_scan_throttle() {
 }
 
 #[tokio::test]
+async fn test_dream_scan_throttle_anchor_survives_process_restart() {
+    // Operator report 2026-11-02: the throttle was a process-local clock, so
+    // every new session re-scanned (and re-attempted) immediately — the
+    // measured shape was one abandoned pass per session, three in a row within
+    // 50 minutes. The anchor is now a file, and a FRESH anchor blocks the arm
+    // before the sessions listing runs.
+    let (sessions, _sessions_guard) = guarded_temp("dream-anchor-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-anchor", &sessions);
+    std::fs::write(
+        recaller.store().dream_attempt_path(),
+        chrono::Utc::now().to_rfc3339(),
+    )
+    .expect("anchor");
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "a fresh on-disk anchor blocks the scan in a brand-new session"
+    );
+    // A stale anchor lets the arm through, and passing rewrites the anchor.
+    let stale = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+    std::fs::File::options()
+        .write(true)
+        .open(recaller.store().dream_attempt_path())
+        .and_then(|file| file.set_modified(stale))
+        .expect("age the anchor");
+    recaller.observe(&agent, &quiet_turn_events(2, "y")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        seen.lock().is_ok_and(|log| log
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamStarted { .. }))),
+        "a stale anchor lets the pass start"
+    );
+    let aged = std::fs::metadata(recaller.store().dream_attempt_path())
+        .and_then(|meta| meta.modified())
+        .expect("anchor mtime");
+    assert!(aged > stale, "the passing scan advanced the anchor");
+}
+
+#[tokio::test]
 async fn test_turn_end_dream_skip_under_lock() {
     // The locked path of the shared body (the arms' only fire path): a held
     // lock yields the typed Locked skip, the lock file is untouched and
@@ -3617,6 +3865,44 @@ async fn test_turn_end_dream_skip_under_lock() {
     assert!(
         !outcome.ok,
         "a skipped pass never reports a successful settle"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_hung_round_settles_instead_of_dying_on_the_backstop() {
+    // Operator report 2026-11-02: 117 of 129 recorded passes ended at exactly
+    // `dream_timeout_secs + settle grace` because the outer backstop DROPPED
+    // the pass future. Each round is now bounded by the same budget through
+    // the child's own turn clock, so the pass reaches its settle and reports
+    // the cooperative cause instead.
+    let (sessions, _sessions_guard) = guarded_temp("dream-hung-round-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-hung-round", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    recaller.drain(None).await;
+    let events = seen.lock().map(|log| log.clone()).unwrap_or_default();
+    let summary = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::DreamFinished { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .expect("the pass landed its finish half");
+    assert!(
+        summary.contains("timed out") && summary.contains("settled"),
+        "the pass ended through its own budget and still settled: {summary}"
+    );
+    assert!(
+        !summary.contains("abandoned"),
+        "the outer backstop did not drop the future: {summary}"
+    );
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the settled pass released the lock"
     );
 }
 
@@ -3724,17 +4010,24 @@ fn stalled_dream_arm(
 
 #[tokio::test]
 async fn test_should_write_stamp_decides_completed_attempts_only() {
-    // Contract 180 (the 2026-09-24 second review revision): the stamp
-    // decision is a pure function. Completed attempts (success, typed skip,
-    // cooperative timeout) advance the hours-gate anchor; an errored pass,
-    // a busy/race lock skip and an outer-backstop discard never do — one
+    // Contract 180 (the 2026-09-24 second review revision, 2026-11-02
+    // revision for the timeout arm): the stamp decision is a pure function.
+    // A completed attempt advances the hours-gate anchor; an errored pass, a
+    // busy/race lock skip and an outer-backstop discard never do — one
     // thoroughly failed dream must not push the next attempt a whole
-    // dream_min_hours away.
+    // dream_min_hours away. A timed-out pass counts only when it actually
+    // consolidated: burning the budget and writing nothing is not a
+    // consolidation.
     let success = Ok(super::DreamOutcome {
         ok: true,
         ..Default::default()
     });
     let timed_out = Ok(super::DreamOutcome {
+        skip: Some(super::DreamSkip::TimedOut),
+        ..Default::default()
+    });
+    let timed_out_with_work = Ok(super::DreamOutcome {
+        topics_updated: 1,
         skip: Some(super::DreamSkip::TimedOut),
         ..Default::default()
     });
@@ -3752,7 +4045,14 @@ async fn test_should_write_stamp_decides_completed_attempts_only() {
     });
     let errored = Err(shadow_memory::MemoryError::Locked);
     assert!(super::should_write_stamp(&success));
-    assert!(super::should_write_stamp(&timed_out));
+    assert!(
+        !super::should_write_stamp(&timed_out),
+        "a timed-out pass that wrote nothing must not defer the next attempt"
+    );
+    assert!(
+        super::should_write_stamp(&timed_out_with_work),
+        "a timed-out pass that did consolidate advances the anchor"
+    );
     assert!(super::should_write_stamp(&inject_rejected));
     assert!(!super::should_write_stamp(&locked), "no attempt ran");
     assert!(!super::should_write_stamp(&raced), "no attempt ran");
@@ -3797,17 +4097,19 @@ async fn test_consolidation_stamp_untouched_on_abandon() {
         !recaller.store().consolidation_stamp_path().exists(),
         "no stamp exists before any completed attempt"
     );
-    // Drain with the default budget: the pass's own outer backstop (1s
-    // timeout + 30s settle grace) fires inside it, so the hung pass is
-    // DISCARDED (Elapsed — its settle never ran) rather than cooperatively
-    // finished, exactly the abandoned shape the scenario pins.
+    // Drain with the default budget. The hung provider no longer outlives
+    // the pass: the per-round deadline cancels the turn, the reflection ends
+    // as a cooperative TimedOut, and the settle still runs (the 2026-11-02
+    // revision — 117 of 129 recorded passes used to die on the outer
+    // backstop). What the scenario really pins is unchanged: the abandoned
+    // attempt must not move the completion stamp.
     recaller.drain(None).await;
     let events = wait_for_events(&seen).await;
     assert!(
         events
             .iter()
-            .any(|event| matches!(event.kind, EventKind::DreamFinished { ok: false, .. })),
-        "the discarded pass still lands its finish half: {events:?}"
+            .any(|event| matches!(event.kind, EventKind::DreamFinished { .. })),
+        "the abandoned pass still lands its finish half: {events:?}"
     );
     assert!(
         !recaller.store().consolidation_stamp_path().exists(),
@@ -3849,8 +4151,8 @@ async fn test_drain_dream_budget_outlasts_the_pass() {
         .expect("started half present");
     let finished_idx = events
         .iter()
-        .position(|event| matches!(event.kind, EventKind::DreamFinished { ok, .. } if !ok))
-        .expect("the pass finished under its own backstop");
+        .position(|event| matches!(event.kind, EventKind::DreamFinished { .. }))
+        .expect("the pass finished under its own budget");
     assert!(
         started_idx < finished_idx,
         "the pair lands in true order: {events:?}"
@@ -3990,7 +4292,7 @@ async fn test_dream_arm_in_flight_slot_not_overwritten() {
         .expect("the first pass's started half");
     let finished_idx = events
         .iter()
-        .position(|event| matches!(event.kind, EventKind::DreamFinished { ok: false, .. }))
+        .position(|event| matches!(event.kind, EventKind::DreamFinished { .. }))
         .expect("drain waited out the retained first pass");
     assert!(started_idx < finished_idx, "the pair completes: {events:?}");
 }
@@ -4465,7 +4767,7 @@ fn test_startup_repair_indexes_orphan_topic_file() {
     assert!(
         index
             .iter()
-            .any(|line| line.contains("(project_orphan.md)")),
+            .any(|line| line.starts_with("- project_orphan — ")),
         "the repair derives the missing index line: {index:?}"
     );
     assert!(
@@ -4540,7 +4842,7 @@ fn test_startup_repair_diagnoses_without_deleting() {
         store
             .read_index()
             .iter()
-            .any(|line| line.contains("(user_role.md)")),
+            .any(|line| line.starts_with("- user_role — ")),
         "the healthy neighbour still earns its line"
     );
 }
@@ -4566,7 +4868,7 @@ fn test_backstop_repair_fragment_is_appended_and_indexes_files() {
         store
             .read_index()
             .iter()
-            .any(|line| line.contains("(project_orphan.md)")),
+            .any(|line| line.starts_with("- project_orphan — ")),
         "the aborted pass's files are indexed after the repair"
     );
 }

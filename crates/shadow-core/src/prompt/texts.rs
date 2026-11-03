@@ -167,8 +167,11 @@ their work.
   remove the entry.
 - Saving a memory is two steps: write the topic file (frontmatter `name`,
   `description`, `type`), then add ONE index line to `MEMORY.md`
-  (`- [Title](file.md) — one-line hook`, under ~150 characters). Never write
-  memory content directly into `MEMORY.md` — lines after 200 are truncated.
+  (`topic-name — one-line hook`, no link syntax). Never write memory content
+  directly into `MEMORY.md` — it is regenerated from the topic files'
+  `description` frontmatter, so a hand-written line does not survive; to change
+  an entry, change that file's `description`. Index lines are truncated after
+  200 lines.
 - `type` is a closed vocabulary: exactly one of `user` (who the user is),
   `feedback` (how to approach work), `project` (context not derivable from
   the repo), or `reference` (pointers to external systems). Any other word

@@ -738,11 +738,21 @@ impl DreamTrigger {
 pub struct DreamOutcome {
     /// Topic files that exist after the pass and did not before.
     pub topics_added: usize,
-    /// Topic files rewritten in place (merged / corrected content).
+    /// Topic files whose CONTENT changed during the pass (merged, corrected,
+    /// normalized). A file the pass merely re-read does not count: the report
+    /// used to claim every pre-existing file as "updated", which made a pass
+    /// that wrote nothing look like a full consolidation.
     pub topics_updated: usize,
-    /// Oldest index lines the settle's rebuild evicted under the write-time
-    /// caps (contract 180 keep-and-diagnose revision, review MEM-5 — the
-    /// eviction is surfaced, not silent).
+    /// Topic files present before the pass and gone after it (a merge or a
+    /// retirement the reflection performed). Surfaced so the operator can see
+    /// real consolidation instead of inferring it from a shrinking file
+    /// count.
+    pub topics_removed: usize,
+    /// Index lines the settle's rebuild evicted under the write-time caps
+    /// (contract 180 keep-and-diagnose revision, review MEM-5 — the eviction
+    /// is surfaced, not silent). The settle rebuilds from a NAME-SORTED topic
+    /// listing, so the dropped slice is the alphabetically first entries, not
+    /// the oldest.
     pub index_pruned: usize,
     /// One line per store file the settle refused (kept on disk, not
     /// indexed) — the keep-and-diagnose trail the report faces append
@@ -773,12 +783,13 @@ impl DreamOutcome {
     /// refused file is rendered, never tallied away.
     #[must_use]
     pub fn diagnostics_suffix(&self) -> String {
-        use std::fmt::Write as _;
         let mut tail = String::new();
         if self.index_pruned > 0 {
             let _ = write!(
                 tail,
-                "; index cap evicted {} oldest line(s) (topic files remain)",
+                "; index cap dropped {} leading line(s) — the rebuild is \
+                 name-sorted, so these are the alphabetically first topics \
+                 (their files remain)",
                 self.index_pruned
             );
         }
@@ -855,13 +866,19 @@ impl DreamLimits {
 pub struct DreamSettleReport {
     /// Topic files that exist after the settle and did not before (the
     /// dream face's count; the extraction settle does not consume it and
-    /// leaves both counters at zero).
+    /// leaves all three counters at zero).
     pub added: usize,
-    /// Topic files rewritten in place by the settle's normalization (the
+    /// Topic files whose CONTENT differs from the pre-pass snapshot (the
     /// dream face's count; zero under the extraction settle).
     pub updated: usize,
-    /// Oldest index lines the write-time cap evicted during the rebuild
-    /// (surfaced — the write-side counterpart of the read-time WARNING).
+    /// Topic files the pass retired: present in the pre-pass snapshot and
+    /// gone at settle time (the dream face's count; zero under the
+    /// extraction settle, which never deletes).
+    pub removed: usize,
+    /// Index lines the write-time cap dropped during the rebuild (surfaced —
+    /// the write-side counterpart of the read-time WARNING). The rebuild is
+    /// name-sorted, so these are the alphabetically first topics, not the
+    /// oldest.
     pub index_pruned: usize,
     /// One line per refused file, `<file>: <reason>` — unparsable
     /// frontmatter, an unsafe topic name, a name/file mismatch, or a
@@ -1078,7 +1095,7 @@ fn settle_core(
         // the file already sits inside the store, so its own name can never
         // escape it, and a one-field typo no longer makes a memory
         // index-invisible. The stem must validate to itself: a trim-altered
-        // stem would point the `- [name](name.md)` index link at a
+        // stem would point the index line at a
         // nonexistent file. With no usable stem the historical
         // keep-and-diagnose refusal stands. Either way the rejected
         // frontmatter value rides the diagnostic through the same hygiene
@@ -1137,13 +1154,15 @@ fn settle_core(
             }
         }
         // The added/updated split is the dream face's report; the extraction
-        // face has no baseline and never consumes the counts (both stay
-        // zero).
+        // face has no baseline and never consumes the counts (all stay zero).
+        // "Updated" compares CONTENT against the pre-pass snapshot: a file the
+        // pass only re-read is unchanged, and reporting it as updated made a
+        // no-op pass indistinguishable from a real consolidation.
         if let Some(baseline) = baseline {
-            if seen_before(baseline, path) {
-                report.updated += 1;
-            } else {
-                report.added += 1;
+            match baseline.iter().find(|(before_path, _)| before_path == path) {
+                None => report.added += 1,
+                Some((_, before_content)) if before_content != content => report.updated += 1,
+                Some(_) => {}
             }
         }
         entries.push((name, parsed));
@@ -1156,6 +1175,11 @@ fn settle_core(
         .map(|(name, entry)| shadow_memory::index_line(name, &entry.description))
         .collect();
     report.index_pruned = store.write_index_capped(&lines)?;
+    // Retirements are a dream-face count: the extraction settle passes no
+    // baseline and never deletes, so it stays zero there.
+    if let Some(baseline) = baseline {
+        report.removed = count_removed(baseline, &before);
+    }
     Ok(report)
 }
 
@@ -1175,10 +1199,15 @@ fn snapshot_topic_files(store: &MemoryStore) -> (Vec<(PathBuf, String)>, usize) 
     (snapshot, dropped)
 }
 
-/// True when `path` was already present in the pre-pass snapshot `before`
-/// (the added/updated split for the settle report).
-fn seen_before(before: &[(PathBuf, String)], path: &Path) -> bool {
-    before.iter().any(|(existing, _)| existing == path)
+/// Counts the topic files the pass retired: present in the PRE-pass snapshot
+/// but absent from the post-pass scan. A merge or a deletion the reflection
+/// performed is real consolidation, so it must be visible in the report — the
+/// file count silently shrinking was the only witness before.
+fn count_removed(baseline: &[(PathBuf, String)], after: &[(PathBuf, String)]) -> usize {
+    baseline
+        .iter()
+        .filter(|(path, _)| !after.iter().any(|(existing, _)| existing == path))
+        .count()
 }
 
 /// The consolidate lock held RAII-style (contract 180 second revision): the
@@ -1534,18 +1563,37 @@ fn write_consolidation_stamp(store: &MemoryStore) {
     let _ = std::fs::write(store.consolidation_stamp_path(), Utc::now().to_rfc3339());
 }
 
+/// The attempt anchor write: the turn-end arm's scan throttle reads this
+/// file's mtime, so the throttle survives a process restart. The completion
+/// stamp cannot serve here — it deliberately does not move on an abandoned
+/// attempt, which is exactly the attempt shape the throttle must space out.
+fn write_dream_attempt(store: &MemoryStore) {
+    let _ = std::fs::write(store.dream_attempt_path(), Utc::now().to_rfc3339());
+}
+
 /// Whether one settled dream attempt may move the consolidation stamp
-/// (contract 180, the 2026-09-24 second review revision): only a COMPLETED
-/// attempt counts — success, a typed skip the pass finished under, or the
-/// cooperative timeout whose settle still ran. An `Err` pass produced zero
-/// output and never reached the settle, so it is not an attempt. A
+/// (contract 180, the 2026-09-24 second review revision; 2026-11-02 revision
+/// for the timeout arm): only an attempt that either ran out its work or
+/// actually consolidated counts. The cooperative timeout reached its settle,
+/// but when it changed nothing it burned a full budget without producing a
+/// consolidation — moving the hours gate there would defer the next attempt
+/// four hours for no gain (the shape this revision removed: 117 of 129
+/// recorded passes timed out and moved the anchor anyway). A timed-out pass
+/// that DID add, update or merge topics is real work and moves the anchor.
+/// An `Err` pass produced zero output and never reached the settle. A
 /// busy/race lock skip is likewise not an attempt (no pass ran); the two
 /// early-return arms keep that shape unreachable at both call sites today,
 /// and this predicate keeps the invariant by construction rather than by
 /// caller discipline.
 fn should_write_stamp(outcome: &Result<DreamOutcome, shadow_memory::MemoryError>) -> bool {
     match outcome {
-        Ok(outcome) => !matches!(outcome.skip, Some(DreamSkip::Locked | DreamSkip::LockRace)),
+        Ok(outcome) => match outcome.skip {
+            Some(DreamSkip::Locked | DreamSkip::LockRace) => false,
+            Some(DreamSkip::TimedOut) => {
+                outcome.topics_added + outcome.topics_updated + outcome.topics_removed > 0
+            }
+            _ => true,
+        },
         Err(_) => false,
     }
 }
@@ -1632,6 +1680,10 @@ async fn dream_with_lock(
 }
 
 /// The dream pass without the lock (internal to [`dream_with_lock`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pass reads as one narrative: pre-pass snapshot, fork assembly, the budgeted round loop, and the settle that legalizes the store on both the full and the abandoned path; splitting it would hide which state each phase owns"
+)]
 async fn dream_pass(
     inputs: DreamInputs,
     fork: Option<Fork>,
@@ -1715,9 +1767,28 @@ async fn dream_pass(
             abandoned = true;
             break;
         }
+        // Each ROUND is bounded by the remaining budget through the child's
+        // OWN whole-turn clock (contract 038/143), never by an outer
+        // `timeout_at` around the pass. The round-head check alone let one
+        // provider round consume the whole budget and then let the outer
+        // backstop drop the future mid-flight — measured on this machine:
+        // 117 of 129 recorded passes ended that way, every one at exactly
+        // `dream_timeout_secs + settle grace`. A cancelled turn keeps the
+        // loop's own shutdown path, so the settle below always runs.
+        if let Some(deadline) = limits.deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            child = child.with_turn_timeout(remaining.max(Duration::from_secs(1)));
+        }
         // A turn with no tool calls is the reflection finishing with its
         // report; a failed turn counts toward the one-retry budget.
-        let Ok(turn_events) = child.run_turn().await else {
+        let turn_result = child.run_turn().await;
+        // The round clock fired (or the caller stopped): end the reflection
+        // NOW instead of spending the retry on a budget that is gone.
+        if limits.fired() {
+            abandoned = true;
+            break;
+        }
+        let Ok(turn_events) = turn_result else {
             consecutive_failures += 1;
             if consecutive_failures >= 2 {
                 break;
@@ -1752,6 +1823,7 @@ async fn dream_pass(
     Ok(DreamOutcome {
         topics_added: settle.added,
         topics_updated: settle.updated,
+        topics_removed: settle.removed,
         index_pruned: settle.index_pruned,
         diagnostics: {
             let mut diagnostics = settle.diagnostics;
@@ -1765,7 +1837,7 @@ async fn dream_pass(
         },
         // The settle ran on both paths — the full pass and the abandoned
         // pass legalize the store alike; the skip face carries WHY the
-        // reflection stopped (never a hardcoded false for an abandonment
+        // reflection stopped (never a fixed false for an abandonment
         // that actually settled, contract 180 second revision).
         ok: true,
         // The reflection summary is model-authored text riding the same
@@ -1870,18 +1942,20 @@ pub fn dream_report_text(
             Some(DreamSkip::TimedOut) => (
                 report.ok,
                 format!(
-                    "warning: dream timed out; settled ({} topics added, {} updated){}",
+                    "warning: dream timed out; settled ({}, {} updated, {} merged away){}",
                     report.topics_added,
                     report.topics_updated,
+                    report.topics_removed,
                     report.diagnostics_suffix()
                 ),
             ),
             _ => (
                 report.ok,
                 format!(
-                    "dream consolidated ({} topics added, {} updated){}",
+                    "dream consolidated ({} topics added, {} updated, {} merged away){}",
                     report.topics_added,
                     report.topics_updated,
+                    report.topics_removed,
                     report.diagnostics_suffix()
                 ),
             ),
@@ -2055,15 +2129,6 @@ pub struct MemoryRecaller {
     /// completing between two drains must both reach the model (97afaf5
     /// review F12: the slot overwrite dropped the earlier notice).
     pending_stale: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
-    /// The last turn-end dream attempt (the scan throttle's clock, CC
-    /// `SCAN_THROTTLE_MS` analog): a window that already scanned does not
-    /// re-list the sessions directory every turn. Its own lock, not the
-    /// recall state's — the arm's gate scan is synchronous filesystem work
-    /// (stamp mtime + a sessions-directory listing) and the state mutex is
-    /// on the prompt-submit path via `note_user_prompt`; holding state
-    /// across the scan turned background memory work into input latency
-    /// (97afaf5 review F15).
-    last_dream_attempt: std::sync::Mutex<Option<std::time::Instant>>,
     /// The turn-end dream task (97afaf5 review F4): tracked so `drain` can
     /// await it at exit — an untracked task dies with the runtime mid-pass,
     /// stranding a DreamStarted without its DreamFinished in the session
@@ -2071,13 +2136,15 @@ pub struct MemoryRecaller {
     /// will clear) and, on a hard-exit path, leaving the consolidate lock
     /// to its full stale window. The in-flight flags ride the entry (the
     /// H-3 revision) so drain's close-out pairs exactly the dangling half.
-    /// Its own lock for the same reason as the throttle clock above.
+    /// Its own lock rather than the recall state's: the arm's bookkeeping is
+    /// synchronous filesystem work while the state mutex sits on the
+    /// prompt-submit path (97afaf5 review F15).
     dream_task: std::sync::Mutex<Option<DreamInflight>>,
 }
 
 /// Manual `Debug` for the recaller: the sink holds an opaque closure that
 /// neither implements `Debug` nor has anything secret to hide — the derived
-/// shape for every other field, a placeholder arm for the sink.
+/// shape for every other field, an opaque arm for the sink.
 impl std::fmt::Debug for MemoryRecaller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryRecaller")
@@ -2233,7 +2300,6 @@ impl MemoryRecaller {
             session_sources: std::sync::Mutex::new(None),
             memory_sink: std::sync::Mutex::new(None),
             pending_stale: Arc::new(std::sync::Mutex::new(Vec::new())),
-            last_dream_attempt: std::sync::Mutex::new(None),
             dream_task: std::sync::Mutex::new(None),
         }
     }
@@ -2465,8 +2531,7 @@ impl MemoryRecaller {
             probe("dream arm: previous pass still in flight; skipping".to_owned());
             return;
         }
-        let now = std::time::Instant::now();
-        // Hours gate: the consolidation stamp's mtime is the last finished
+        // Hours gate: the consolidation stamp's mtime is the last COMPLETED
         // attempt (contract 180, 2026-09-24 revision — the transient lock's
         // mtime died with its RAII drop on every pass, leaving the gate
         // permanently open); a missing stamp means never consolidated
@@ -2490,20 +2555,25 @@ impl MemoryRecaller {
                 return;
             }
         }
-        let throttle_hit = {
-            let mut last = shadow_protocol::lock::lock(&self.last_dream_attempt);
-            let hit = last.is_some_and(|at| {
-                now.duration_since(at) < Duration::from_secs(self.settings.dream_scan_throttle_secs)
-            });
-            if !hit {
-                *last = Some(now);
-            }
-            hit
-        };
-        if throttle_hit {
-            probe("dream arm: scan throttle window holds".to_owned());
+        // Scan throttle (CC `SCAN_THROTTLE_MS` analog): a window that already
+        // scanned does not re-list the sessions directory every turn. The
+        // anchor is a FILE, not a process-local clock — the clock reset with
+        // every session, so a fresh process re-scanned (and re-attempted a
+        // pass that had just burned its whole budget) immediately; the
+        // measured shape was one abandoned pass per session. A failed attempt
+        // now holds the window exactly like a successful one. The anchor
+        // deliberately does NOT move the completion stamp: a failed pass is
+        // not a consolidation.
+        if let Some(age) = file_mtime_secs(&self.store.dream_attempt_path())
+            .map(|secs| unix_now_secs().saturating_sub(secs))
+            && age < i64::try_from(self.settings.dream_scan_throttle_secs).unwrap_or(i64::MAX)
+        {
+            probe(format!(
+                "dream arm: scan throttle window holds (attempt {age}s ago)"
+            ));
             return;
         }
+        write_dream_attempt(&self.store);
         // Session-count gate: top-level session files touched since the last
         // consolidation, current session excluded (CC `getRecentSessions`).
         // Without a wired sessions directory the arm stays inert — the gate

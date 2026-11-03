@@ -368,15 +368,15 @@ fn test_append_and_index() {
 
 // ---------------------------------------------------------------------------
 // Contract 109: the index line format and the dedup key share one coordinate
-// system (`index_line` single source, `(name.md)` form), and the file path,
+// system (`index_line` single source, name-at-head form), and the file path,
 // line and key all use the sanitized name.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn test_append_same_topic_dedups_index() {
     // Re-appending the same topic replaces its index line instead of piling
-    // up duplicates (the old line format `(name)` never matched the dedup
-    // search `(name.md)` — contract 109).
+    // up duplicates — the dedup key and the written line share one coordinate
+    // system (contract 109).
     let (store, _guard) = store();
     store
         .append(&entry(
@@ -404,8 +404,10 @@ fn test_append_same_topic_dedups_index() {
         "a re-appended topic has exactly one index line: {index:?}"
     );
     assert!(
-        index.iter().any(|line| line.contains("(alpha-topic.md)")),
-        "the line uses the unified (name.md) form: {index:?}"
+        index
+            .iter()
+            .any(|line| line.starts_with("- alpha-topic — ")),
+        "the line uses the compact name form: {index:?}"
     );
 }
 
@@ -434,16 +436,17 @@ fn test_append_trimmed_name_index_matches_file() {
     );
     let index = store.read_index();
     assert!(
-        index.iter().any(|line| line.contains("(padded.md)")),
-        "the index line references the trimmed file: {index:?}"
+        index.iter().any(|line| line.starts_with("- padded — ")),
+        "the index line names the trimmed file: {index:?}"
     );
 }
 
 #[test]
 fn test_index_file_lines_uniform_format() {
-    // Every index line is the unified `(name.md)` form — no bare `(name)`
-    // lines from the old append format may mix in (contract 109 file-output
-    // dimension).
+    // Every index line is the compact `- name — hook` form: it carries the
+    // topic name exactly once, at the line head, so 143 real entries fit the
+    // 25 KiB cap instead of being evicted by duplicated names (contract 109
+    // file-output dimension, 2026-11-02 revision).
     let (store, _guard) = store();
     for topic in ["one-topic", "two-topic", "three-topic"] {
         store
@@ -454,12 +457,19 @@ fn test_index_file_lines_uniform_format() {
     assert!(!index.is_empty());
     for line in &index {
         assert!(
-            line.contains(".md)"),
-            "every index line uses the (name.md) form: {line}"
+            line.starts_with("- ") && !line.contains("]("),
+            "every index line uses the compact name form: {line}"
         );
-        assert!(
-            !line.contains("— ") || line.starts_with("- ["),
-            "line shape is a topic entry: {line}"
+        // The name appears exactly once — the whole point of the slim format.
+        let name = line
+            .trim_start_matches("- ")
+            .split_once(" — ")
+            .map(|(name, _)| name)
+            .expect("compact shape");
+        assert_eq!(
+            line.matches(name).count(),
+            1,
+            "the name appears once per line: {line}"
         );
     }
 }
@@ -479,8 +489,8 @@ fn test_index_line_single_source() {
         .split("\n#[cfg(test)]")
         .next()
         .unwrap_or(core_source);
-    let templates = production.matches("format!(\"- [").count()
-        + core_production.matches("format!(\"- [").count();
+    let templates = production.matches("format!(\"- {name} — \")").count()
+        + core_production.matches("format!(\"- {name} — \")").count();
     assert_eq!(
         templates, 1,
         "exactly one index-line template exists across both writers"
@@ -494,35 +504,29 @@ fn test_index_line_single_source() {
         "the dream settle consumes the single source instead of hand-writing the shape"
     );
     // The template and the dedup key share one coordinate — now by
-    // CONSTRUCTION and PARSE, not by substring: the `(name.md)` shape exists
+    // CONSTRUCTION and PARSE, not by substring: the name-at-head shape exists
     // exactly once (the builder's template) and append's dedup reads the
-    // line's link slot back through `index_line_target`, so description text
-    // can never forge another topic's key (review round 5dafde2).
+    // line's name back through `index_line_name`, so description text can
+    // never forge another topic's key (review round 5dafde2).
     assert_eq!(
-        production.matches("({name}.md)").count(),
+        production.matches("\"- {name} — \"").count(),
         1,
-        "the link coordinate exists only in the single template"
+        "the name coordinate exists only in the single template"
     );
     assert!(
-        production.matches("index_line_target(").count() >= 2,
-        "append's dedup consumes the parsed link slot, not a substring"
+        production.matches("index_line_name(").count() >= 2,
+        "append's dedup consumes the parsed name slot, not a substring"
     );
 }
 
 #[test]
 fn test_append_dedup_key_not_forged_by_description() {
-    // Review round 5dafde2: dedup matches the PARSED `(target.md)` link
-    // slot, never a substring of the whole line — a model-written
-    // description naming another topic must not be able to replace that
-    // topic's index line.
+    // Review round 5dafde2: dedup matches the PARSED name slot, never a
+    // substring of the whole line — a model-written description naming
+    // another topic must not be able to replace that topic's index line.
     let (store, _guard) = store();
     store
-        .append(&entry(
-            "b",
-            "see (a.md) for details",
-            MemoryType::User,
-            "body",
-        ))
+        .append(&entry("b", "see a for details", MemoryType::User, "body"))
         .expect("append b");
     store
         .append(&entry("a", "hook a", MemoryType::User, "body"))
@@ -530,19 +534,30 @@ fn test_append_dedup_key_not_forged_by_description() {
     let index = store.read_index();
     assert_eq!(index.len(), 2, "both topics keep an index line: {index:?}");
     assert!(
-        index.iter().any(|l| l.starts_with("- [b](b.md)")),
+        index.iter().any(|l| l.starts_with("- b — ")),
         "b's line survived a's append: {index:?}"
     );
     assert!(
-        index.iter().any(|l| l.starts_with("- [a](a.md)")),
+        index.iter().any(|l| l.starts_with("- a — ")),
         "a got its own line: {index:?}"
+    );
+    // A description whose TAIL mimics a whole line still cannot forge a key:
+    // the head is the only coordinate, and it is parsed by position.
+    store
+        .append(&entry("c", "- a — forged", MemoryType::User, "body"))
+        .expect("append c");
+    let index = store.read_index();
+    assert_eq!(index.len(), 3, "the forged tail added no coordinate");
+    assert!(
+        index.iter().any(|l| l.starts_with("- a — ")),
+        "a's own line is untouched: {index:?}"
     );
     // Same-name append still replaces its OWN line (the dedup contract).
     store
         .append(&entry("a", "hook a v2", MemoryType::User, "body"))
         .expect("re-append a");
     let index = store.read_index();
-    assert_eq!(index.len(), 2, "no duplicate line was pushed");
+    assert_eq!(index.len(), 3, "no duplicate line was pushed");
     assert!(
         index.iter().any(|l| l.contains("hook a v2")),
         "a's line was replaced in place: {index:?}"
@@ -554,7 +569,7 @@ fn test_index_line_clips_hook_to_budget() {
     // Review round 5dafde2: one line can never exceed the whole byte
     // budget — an oversized hook would evict the entire index including
     // its own line under the write-time cap. The clip cuts at a char
-    // boundary and always preserves the `(name.md)` link coordinate.
+    // boundary and always preserves the name coordinate.
     let line = index_line("t", &"汉".repeat(20_000));
     assert!(
         line.len() <= super::INDEX_LINE_MAX_BYTES,
@@ -563,11 +578,98 @@ fn test_index_line_clips_hook_to_budget() {
     );
     let _ = std::str::from_utf8(line.as_bytes()).expect("the clip stays valid UTF-8");
     assert!(
-        line.starts_with("- [t](t.md) — "),
-        "the link coordinate survives the clip: {line}"
+        line.starts_with("- t — "),
+        "the name coordinate survives the clip: {line}"
     );
     // A plain hook rides verbatim (the cap is a backstop, not a trimmer).
-    assert_eq!(index_line("t", "hook"), "- [t](t.md) — hook");
+    assert_eq!(index_line("t", "hook"), "- t — hook");
+}
+
+#[test]
+fn test_index_line_name_parses_compact_and_legacy() {
+    // The compact writer and the legacy link form resolve to the SAME
+    // coordinate, so a store migrated by the next settle cannot stack a
+    // duplicate line for a topic appended before the rebuild.
+    assert_eq!(
+        super::index_line_name("- alpha-topic — hook"),
+        Some("alpha-topic")
+    );
+    assert_eq!(
+        super::index_line_name("- [alpha-topic](alpha-topic.md) — hook"),
+        Some("alpha-topic")
+    );
+    // A description that mimics a coordinate cannot forge one: only the head
+    // is parsed.
+    assert_eq!(
+        super::index_line_name("- beta — see alpha-topic for details"),
+        Some("beta")
+    );
+    // Malformed shapes dedup as themselves (None), never as a topic.
+    assert_eq!(super::index_line_name("plain hand-written line"), None);
+    assert_eq!(super::index_line_name("- has space — hook"), None);
+    assert_eq!(
+        super::index_line_name("- [alpha](other.md) — mismatched target"),
+        None
+    );
+    assert_eq!(super::index_line_name("- no-hook-separator"), None);
+}
+
+#[test]
+fn test_append_migrates_legacy_line_in_place() {
+    // An index written by the pre-2026-11-02 link format is rewritten in
+    // place on the next append: one line for the topic, in the new shape.
+    let (store, _guard) = store();
+    std::fs::write(
+        store.index_path(),
+        "- [alpha-topic](alpha-topic.md) — old legacy hook\n- [other](other.md) — other hook\n",
+    )
+    .expect("seed legacy index");
+    store
+        .append(&entry(
+            "alpha-topic",
+            "new hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append");
+    let index = store.read_index();
+    assert_eq!(index.len(), 2, "no duplicate line was pushed: {index:?}");
+    assert!(
+        index.iter().any(|line| line == "- alpha-topic — new hook"),
+        "the legacy line was replaced by the compact form: {index:?}"
+    );
+    assert!(
+        index.iter().any(|line| line.contains("other")),
+        "the sibling line is untouched: {index:?}"
+    );
+}
+
+#[test]
+fn test_compact_format_restores_index_capacity() {
+    // The real store shape that forced head eviction: 143 topics, ~39-byte
+    // names, 96-byte hooks (32 CJK chars). The legacy link form repeats the
+    // name, so the same set overflowed the 25 KiB cap and the write dropped
+    // live entries; the compact form keeps every one of them.
+    let (store, _guard) = store();
+    let names: Vec<String> = (0..143)
+        .map(|i| format!("project_topic_number_{i:03}_with_long_name"))
+        .collect();
+    let hook = "知".repeat(32);
+    let compact: Vec<String> = names.iter().map(|n| index_line(n, &hook)).collect();
+    let pruned = store.write_index_capped(&compact).expect("write compact");
+    assert_eq!(pruned, 0, "every compact entry fits the cap");
+    assert_eq!(store.read_index().len(), 143);
+    // Control: the same entries in the retired link shape do NOT fit — that
+    // is the capacity regression this format change removes.
+    let legacy: Vec<String> = names
+        .iter()
+        .map(|n| format!("- [{n}]({n}.md) — {hook}"))
+        .collect();
+    let pruned = store.write_index_capped(&legacy).expect("write legacy");
+    assert!(
+        pruned > 0,
+        "the legacy link form overflowed the cap (fixture still discriminates)"
+    );
 }
 
 #[test]

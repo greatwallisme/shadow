@@ -231,28 +231,54 @@ fn clip_on_char_boundary(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// Extracts the dedup coordinate of one index line: the `(target)` link slot
-/// of the `- [name](target.md) — hook` shape, parsed from its POSITION in the
-/// line — never substring-matched against the whole line. The description is
-/// model-written text riding the line tail, so a description like
-/// `see (a.md) for details` must not be able to forge another topic's key.
-/// Returns `None` for lines without the shape (a hand-written non-entry line
-/// dedups as itself: it can never be found by a topic-name search).
-fn index_line_target(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("- [")?;
-    let open = rest.find("](")?;
-    let after = rest.get(open + 2..)?;
-    let close = after.find(')')?;
-    Some(&after[..close])
+/// Extracts the dedup coordinate of one index line: the topic NAME, parsed
+/// from its POSITION in the line — never substring-matched against the whole
+/// line. The description is model-written text riding the line tail, so a
+/// description like `see a for details` must not be able to forge another
+/// topic's key.
+///
+/// Two shapes are accepted:
+///
+/// - the compact form `- name — hook` (the current writer);
+/// - the legacy link form `- [name](name.md) — hook`, still on disk until the
+///   next settle rebuilds the index. Both resolve to the same name, so a
+///   re-append replaces the stale line instead of stacking a duplicate.
+///
+/// Returns `None` for lines without either shape (a hand-written non-entry
+/// line dedups as itself: it can never be found by a topic-name search).
+fn index_line_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("- ")?;
+    if let Some(linked) = rest.strip_prefix('[') {
+        let open = linked.find("](")?;
+        let after = linked.get(open + 2..)?;
+        let close = after.find(')')?;
+        let label = linked.get(..open)?;
+        let target = &after[..close];
+        // The label IS the coordinate; the target must be that same file, or
+        // the line is malformed and dedups as itself.
+        let expected = format!("{label}.md");
+        return (target == expected).then_some(label);
+    }
+    let (name, _hook) = rest.split_once(" — ")?;
+    let safe = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    safe.then_some(name)
 }
 
 /// Builds a topic index line from a VALIDATED name and description (contract
 /// 109): the single format source for BOTH writers — `append` here and the
 /// dream settle in `shadow-core` — so the line format and the dedup key (the
-/// `(name.md)` link slot, read back by [`index_line_target`]) can never drift
-/// apart. No caller may hand-write the `- [name](name.md) — hook` shape (the
-/// cross-crate structural guard scans both crates' production source for a
-/// second template).
+/// name at the line head, read back by [`index_line_name`]) can never drift
+/// apart. No caller may hand-write the shape (the cross-crate structural
+/// guard scans both crates' production source for a second template).
+///
+/// The name appears exactly ONCE per line. The earlier link form repeated it
+/// (`- [name](name.md) — hook`), which cost ~41 bytes per entry on top of the
+/// hook; at 143 topics that overhead alone was half the 25 KiB index and
+/// forced the write cap to evict live entries. The memory directory is
+/// already named in the layer header, so `<dir>/<name>.md` is the file.
 #[must_use]
 pub fn index_line(name: &str, description: &str) -> String {
     // The description folds to one line at the LAST choke point before the
@@ -261,11 +287,11 @@ pub fn index_line(name: &str, description: &str) -> String {
     let description = description.replace(['\r', '\n'], " ");
     // The hook is clipped so ONE line can never exceed the whole byte
     // budget: an oversized line would evict the entire index including
-    // itself (pruning is oldest-first, and its own line would be last
-    // out). Only the hook tail is clipped — the link coordinate rides
+    // itself (pruning drops head lines, and its own line would be last
+    // out). Only the hook tail is clipped — the name coordinate rides
     // the line head and always survives, so the dedup parse keeps
     // working (review round 5dafde2).
-    let head = format!("- [{name}]({name}.md) — ");
+    let head = format!("- {name} — ");
     let budget = INDEX_LINE_MAX_BYTES.saturating_sub(head.len());
     let description = clip_on_char_boundary(&description, budget);
     format!("{head}{description}")
@@ -349,6 +375,16 @@ impl MemoryStore {
         self.dir.join(".consolidation-stamp")
     }
 
+    /// The dream-attempt path: the persistent record of the last attempt
+    /// START, whatever its outcome — the turn-end arm's scan throttle anchor.
+    /// Distinct from [`Self::consolidation_stamp_path`] because an abandoned
+    /// pass must space the NEXT attempt out without moving the hours gate
+    /// (a failed pass is not a consolidation).
+    #[must_use]
+    pub fn dream_attempt_path(&self) -> PathBuf {
+        self.dir.join(".dream-attempt")
+    }
+
     /// Appends (or replaces) one topic file and its index line.
     ///
     /// Returns the number of OLDEST index lines the write-time cap evicted
@@ -374,15 +410,15 @@ impl MemoryStore {
         // (contract 109).
         let line = index_line(&name, &entry.description);
         let mut index = self.read_index();
-        // Dedup matches the PARSED link slot (`index_line_target`), never a
-        // substring of the whole line: the description tail is model-written
+        // Dedup matches the PARSED name coordinate (`index_line_name`), never
+        // a substring of the whole line: the description tail is model-written
         // text, and a substring search would let a description like
-        // `see (a.md) for details` replace a's line instead of b's own
-        // (review round 5dafde2).
-        let key = format!("{name}.md");
+        // `see a for details` replace a's line instead of b's own (review
+        // round 5dafde2). A legacy link line for the same topic is replaced in
+        // place, so the format migrates without stacking a duplicate.
         match index
             .iter()
-            .position(|l| index_line_target(l) == Some(key.as_str()))
+            .position(|l| index_line_name(l) == Some(name.as_str()))
         {
             Some(pos) => index[pos] = line,
             None => index.push(line),
@@ -420,10 +456,16 @@ impl MemoryStore {
 
     /// Writes the index, pruning when it would exceed the caps.
     ///
-    /// Returns the number of pruned (oldest) lines so the callers can surface
-    /// the eviction — the write-side counterpart of the read-time truncation
+    /// Returns the number of pruned lines so the callers can surface the
+    /// eviction — the write-side counterpart of the read-time truncation
     /// WARNING (contract 025 revision, review MEM-5). The pruned lines'
     /// topic files stay on disk; only their index lines are gone.
+    ///
+    /// Pruning drops leading lines. For an index built by [`append`] that is
+    /// insertion order, but the settle rebuilds the lines from a NAME-SORTED
+    /// topic listing: there the dropped slice is the alphabetically first
+    /// entries, not the oldest. Callers must not describe the eviction as an
+    /// age signal.
     ///
     /// # Errors
     ///
@@ -441,7 +483,9 @@ impl MemoryStore {
             if drop_total >= lines.len() {
                 break;
             }
-            // Prune the oldest (first) line; its topic file stays on disk.
+            // Prune the leading line; its topic file stays on disk. The
+            // settle's name-sorted rebuild makes this the alphabetically
+            // first entry, so it is a position drop, never an age signal.
             bytes = bytes.saturating_sub(lines[drop_total].len() + 1);
             drop_total += 1;
             pruned += 1;
