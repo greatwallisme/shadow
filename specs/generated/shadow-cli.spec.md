@@ -544,7 +544,8 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   假设 各类被注入并被持久化的内容
   当 恢复
   那么 每一个通道都按原有形状重放：钩子上下文、上传图像（parts 面）、图像结果、重唤醒尾消息
-    （且已交付的正文不重复）、steer、召回（按会话序）、LSP 诊断、文件变更通知、lua 运行报告、
+    （且已交付的正文不重复）、steer、召回（落在该回合事件批次内、按请求头位置，不在回合结束后追加）、
+    LSP 诊断、文件变更通知、lua 运行报告、
     推理增量（纯文本回合不带）；bash_exec 映射成用户文本、被排除的 `!!` 不映射；会话文件形态与
     记录样例资产一致
 
@@ -1988,6 +1989,24 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 装配
   那么 未受信不打开库；受信的库落在项目内；缺配置时门是**关闭**的（缺省不放行）
 
+场景: 召回端口随装配安装
+  测试:
+    过滤: test_recall_source_installed_on_trusted_session
+    过滤: test_recall_source_absent_on_untrusted_and_minimal
+  层级: 集成
+  假设 受信且记忆开启的会话；未受信项目、极简剖面、记忆关闭（enabled=false）三档
+  当 各入口完成装配
+  那么 受信且开启的会话上下文装上召回端口，选择器用会话同一 provider（不存在第二个模型）；其余三档不安装，零读取零注入；子代理子上下文永不继承该端口
+
+场景: 回合收尾丢弃未就绪句柄
+  测试:
+    过滤: test_turn_end_drops_unready_recall_without_event
+    过滤: test_turn_end_finish_is_idempotent
+  层级: 集成
+  假设 选择器在回合结束后仍未就绪；另一回合里收尾被调用两次
+  当 回合收尾
+  那么 不注入任何消息、不写 MemoryRecallInjected 事件、不为召回补发 provider 请求；句柄被丢弃，下一次用户提交重新启动一次选择；收尾重复调用安全（第二次是空操作）
+
 <!-- 来源: shadow-230 `/cd` 沙箱提示 -->
 
 ### Rule: cli-cd-sandbox — `/cd` 的沙箱提示
@@ -2499,7 +2518,6 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   测试:
     过滤: test_interactive_resume_seeds_agent_and_persists
     过滤: test_interactive_resume_title_ambiguous_prefills_picker
-    过滤: test_interactive_recall_failure_pushes_no_event
     过滤: test_rewire_memory_session_retargets_sources
     过滤: test_queue_restore_keeps_draft
     过滤: test_skill_activation_on_slash_submit
@@ -2509,9 +2527,11 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   层级: 集成
   假设 各类交互恢复与键属主
   当 处理
-  那么 恢复种下 agent 并持久化；歧义标题预填选择器；召回失败不推事件（失败不是一条记忆事件）；
+  那么 恢复种下 agent 并持久化；歧义标题预填选择器；
     记忆会话重指时换源；队列恢复保留草稿；技能激活在斜杠提交时发生；键属主优先级跟随面板阶梯、
     且在取任何可变面之前就决定；pty e2e 平台门控
+<!-- 「召回失败不推事件」不再由 CLI 守卫：注入点已移入 core 的请求头，改由
+     core-memory-recall-timing 的 test_recall_injection_failure_writes_no_event 行为级钉住。 -->
 
 场景: 装配语法面（run）
   测试:

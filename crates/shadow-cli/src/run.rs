@@ -4988,12 +4988,13 @@ pub async fn run(
     }
     attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
-    // UserPrompt event in one call (contract 076). Contract 160 revision:
-    // the recall prefetch rides the submission; a one-shot run consumes it
-    // right after the turn.
-    let prefetch = recaller
-        .as_ref()
-        .and_then(|r| r.start_recall_prefetch(&agent, &prompt));
+    // UserPrompt event in one call (contract 076). Contract 160 (2026-11-03
+    // revision): the selector starts here and the TURN LOOP injects its
+    // payload at the next request head, so a one-shot run sees it inside
+    // this same turn instead of after it.
+    if let Some(recaller) = recaller.as_ref() {
+        let _started = recaller.start_recall_prefetch(&agent, &prompt);
+    }
     let prompt_event = match agent.submit_prompt(&prompt) {
         Ok(event) => event,
         Err(e) => return fail(json, &e.to_string(), 2),
@@ -5128,31 +5129,11 @@ pub async fn run(
     // (fire-and-forget; the derivation itself never blocks this path).
     if let Some(recaller) = &recaller {
         recaller.observe(&agent, &events).await;
-        // Contract 160 revision: consume the recall prefetch after the turn
-        // (zero-wait — an unsettled selector is dropped). The payload lands
-        // as a tail user reminder message plus its audit event APPENDED to
-        // the turn's event list, so the persisted file order (prompt → turn
-        // events → recall) matches the real conversation order and the
-        // --json report carries the recall event like every other transport
-        // (review findings 2/14, persist-order fix).
-        if let Some(prefetch) = prefetch
-            && let Some(injection) = recaller.collect_recall_prefetch(&agent, prefetch).await
-        {
-            if let Err(e) = agent.inject_memory_recall(&injection.body) {
-                err_out(format!("shadow: warning: memory recall inject failed: {e}"));
-            } else {
-                // 187-F14: parent-attributed turn id from the loop counter,
-                // never positional (the tail of `events` can be a
-                // child-attributed record whose turn id is a subagent_id).
-                events.push(agent.parent_envelope(
-                    events.last().map_or(1, |e| e.seq + 1),
-                    shadow_protocol::EventKind::MemoryRecallInjected {
-                        topics: injection.stems,
-                        content: injection.body,
-                    },
-                ));
-            }
-        }
+        // Contract 160 (2026-11-03 revision): the payload is no longer
+        // appended here — the turn loop injected it at a request head, so it
+        // already sits inside `events` in conversation order. Only the
+        // close-out remains: abort a selector that never settled.
+        recaller.finish_recall_prefetch();
     }
     // Contract 184 F4 revision (exit reap): before the final persistence,
     // reap completed / cancelled background hook dispatches and fold their
@@ -5704,7 +5685,7 @@ mod tests {
         // the first silent second. Sleep PAST that window, then a real
         // shadow.toml change must still forward a config_reload trace; a
         // sibling-file write must not (the path filter).
-        struct TempDirGuard {
+        pub(super) struct TempDirGuard {
             path: std::path::PathBuf,
         }
         impl Drop for TempDirGuard {
@@ -5794,7 +5775,7 @@ mod tests {
     };
 
     /// A guarded temp working directory removed on drop (contract 040).
-    struct TempDirGuard {
+    pub(super) struct TempDirGuard {
         path: PathBuf,
     }
 
@@ -5815,7 +5796,7 @@ mod tests {
         }
     }
 
-    fn temp_dir() -> (PathBuf, TempDirGuard) {
+    pub(super) fn temp_dir() -> (PathBuf, TempDirGuard) {
         let guard = TempDirGuard::new();
         (guard.path.clone(), guard)
     }
@@ -6706,7 +6687,7 @@ mod tests {
                 body: "data scientist, focused on observability".to_owned(),
             })
             .expect("append seeds the topic");
-        let recaller = shadow_core::memory::MemoryRecaller::new(
+        let recaller = std::sync::Arc::new(shadow_core::memory::MemoryRecaller::new(
             memory_store,
             shadow_config::MemorySettings {
                 auto_extract: false,
@@ -6718,32 +6699,42 @@ mod tests {
             Arc::clone(&registry),
             shadow_core::subagent::ChildBoundary::default(),
             String::new(),
-        );
+        ));
         let (session_dir, _session_guard) = temp_dir();
         let store = shadow_rollout::SessionStore::new(session_dir);
         let sid = store
             .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
             .expect("session creates");
-        // run()'s tail, in run()'s order: prefetch first, then the prompt
-        // event persisted on its own, then the turn, then the consume.
+        // run()'s tail, in run()'s order (contract 160, 2026-11-03
+        // revision): the selector starts BEFORE the prompt is submitted, the
+        // TURN LOOP injects its payload at a request head, and the CLI does
+        // no injection of its own any more.
         let prompt = "what is the user role";
-        let prefetch = recaller
-            .start_recall_prefetch(&agent, prompt)
-            .expect("multi-word prompt spawns the prefetch");
+        assert!(
+            recaller.start_recall_prefetch(&agent, prompt),
+            "multi-word prompt spawns the selector"
+        );
         let prompt_event = agent.submit_prompt(prompt).expect("submit succeeds");
         store.append(&sid, &prompt_event).expect("prompt persists");
-        // Wait for the selector to settle before the turn so response slot
-        // 0 stays the selector's (production consumption is zero-wait
-        // either way; the scripts must hold for the assertions below).
+        // The port rides the loop's context (the same install the real
+        // assembly performs) — that is what makes the turn loop pump.
+        let recall_port: Arc<dyn shadow_core::memory::RecallSource> =
+            std::sync::Arc::clone(&recaller) as _;
+        assert!(
+            agent.set_recall_source(recall_port),
+            "the recall port attaches once"
+        );
+        // Wait for the selector to settle so response slot 0 stays the
+        // selector's; the turn itself never waits (the take is a try-take).
         let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !prefetch.is_finished() {
+        while !recaller.recall_settled() {
             assert!(
                 std::time::Instant::now() < settle_deadline,
                 "the selector settles in time"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let mut events = agent.run_turn().await.expect("turn runs");
+        let events = agent.run_turn().await.expect("turn runs");
         assert!(
             events
                 .iter()
@@ -6751,22 +6742,20 @@ mod tests {
             "the turn produces the assistant reply"
         );
         recaller.observe(&agent, &events).await;
-        let injection = recaller
-            .collect_recall_prefetch(&agent, prefetch)
-            .await
-            .expect("the settled selector surfaces the seeded topic");
-        assert_eq!(injection.stems, vec!["user-role".to_owned()]);
-        agent
-            .inject_memory_recall(&injection.body)
-            .expect("the recall payload injects");
-        let recall_body = injection.body.clone();
-        events.push(agent.parent_envelope(
-            events.last().map_or(1, |e| e.seq + 1),
-            shadow_protocol::EventKind::MemoryRecallInjected {
-                topics: injection.stems,
-                content: injection.body,
-            },
-        ));
+        recaller.finish_recall_prefetch();
+        // The injection happened INSIDE the turn: the event is already in
+        // this turn's stream, not appended by the CLI afterwards.
+        let injected = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                shadow_protocol::EventKind::MemoryRecallInjected { topics, content } => {
+                    Some((topics.clone(), content.clone()))
+                }
+                _ => None,
+            })
+            .expect("the turn loop injected the settled recall");
+        assert_eq!(injected.0, vec!["user-role".to_owned()]);
+        let recall_body = injected.1;
         store
             .append_batch(&sid, &events)
             .expect("the turn batch persists");
@@ -6801,9 +6790,12 @@ mod tests {
                 )
             })
             .expect("recall event");
+        // Contract 160 (2026-11-03 revision): the payload is injected at the
+        // request head, so it sits BETWEEN the prompt and the reply that
+        // request produced — not after the whole turn.
         assert!(
-            prompt_index < assistant_index && assistant_index < recall_index,
-            "file order = conversation order: prompt → turn events → recall"
+            prompt_index < recall_index && recall_index < assistant_index,
+            "file order = conversation order: prompt → recall → reply"
         );
         for (expected, event) in (1u64..).zip(&loaded.events) {
             assert_eq!(
@@ -6816,17 +6808,21 @@ mod tests {
             .iter()
             .filter_map(|m| m.content.as_deref())
             .collect();
+        // The needle must be UNIQUE to the assistant turn: the seeded topic
+        // body also says "data scientist", so a short needle would match the
+        // recall message and make the ordering assertion compare an index
+        // with itself.
         let assistant_position = contents
             .iter()
-            .position(|c| c.contains("data scientist"))
+            .position(|c| c.contains("the user is a data scientist"))
             .expect("assistant replays");
         let recall_position = contents
             .iter()
             .position(|c| c.contains("recalled memory"))
             .expect("recall replays");
         assert!(
-            assistant_position < recall_position,
-            "resume replays the assistant reply before the recall body"
+            recall_position < assistant_position,
+            "resume replays the recall body before the reply it preceded"
         );
         assert_eq!(
             contents[recall_position], recall_body,
@@ -10486,7 +10482,7 @@ mod tests {
     // --- shadow-159: AGENTS.md chain eager injection ---
 
     /// Writes a file inside `root`, creating parent directories.
-    fn write_tree_file(root: &Path, rel: &str, content: &str) {
+    pub(super) fn write_tree_file(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("fixture dirs create");
@@ -16737,6 +16733,163 @@ mod custom_command_tests {
         assert!(
             joined.contains("hooker/init.lua") && joined.contains("not_an_event"),
             "the warning names the script and the event: {joined}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recall_port_tests {
+    //! Contract 160 (2026-11-03 revision): the recall port's install gate.
+    //!
+    //! The port rides the loop's `ToolContext` once, at assembly. These tests
+    //! pin the two faces the assembly promises: the same-provider selector (no
+    //! second model exists) and the three doors that leave the port
+    //! uninstalled.
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use shadow_core::agent::{AgentLoop, ScriptedProvider};
+    use shadow_core::builtin::builtin_registry;
+    use shadow_core::toolkit::ToolContext;
+
+    use super::tests::{temp_dir, write_tree_file};
+
+    fn bare_agent() -> AgentLoop {
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        AgentLoop::new(provider, registry, context)
+    }
+
+    #[test]
+    fn test_recall_source_installed_on_trusted_session() {
+        // The selector runs on the SESSION's provider — shadow configures one
+        // model, so there is no "small model" to pick from. Pinning this here
+        // is what stops a future edit from quietly introducing a second one.
+        let (dir, _guard) = temp_dir();
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            shadow_memory::MemoryStore::open(&dir).expect("store"),
+            shadow_config::MemorySettings::default(),
+            Arc::new(ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "x".to_owned(),
+                }]],
+            )),
+            &bare_agent(),
+            Arc::new(builtin_registry()),
+            shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
+        );
+        // The port is the recaller itself, installed on the loop's context.
+        let agent = bare_agent();
+        let port: Arc<dyn shadow_core::memory::RecallSource> = Arc::new(recaller);
+        assert!(
+            agent.set_recall_source(port),
+            "the assembly installs the port exactly once"
+        );
+        assert!(
+            agent.tool_context().recall().is_some(),
+            "the main loop carries the recall port"
+        );
+    }
+
+    #[test]
+    fn test_recall_source_absent_on_untrusted_and_minimal() {
+        // Three doors, one verdict: untrusted (no store), Minimal (pipeline
+        // off) and `enabled=false` all produce NO recaller, so nothing ever
+        // attaches a port. The gate is upstream of the loop — this test pins
+        // the absence, which is what makes "zero reads" true.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, ".shadow/memory/MEMORY.md", "- planted — line\n");
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads untrusted config");
+        let (store, _settings) =
+            super::open_memory_store_in(Some(&untrusted), &dir).expect("resolves");
+        assert!(
+            store.is_none(),
+            "an untrusted project yields no store, so no recaller can exist"
+        );
+        // And the loop itself is born without a port.
+        let agent = bare_agent();
+        assert!(
+            agent.tool_context().recall().is_none(),
+            "a loop nobody installed a port on never recalls"
+        );
+    }
+
+    #[test]
+    fn test_turn_end_finish_is_idempotent() {
+        // The close-out is safe to call twice: the interactive settle can run
+        // it and the exit path can run it again.
+        let (dir, _guard) = temp_dir();
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            shadow_memory::MemoryStore::open(&dir).expect("store"),
+            shadow_config::MemorySettings::default(),
+            Arc::new(ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "x".to_owned(),
+                }]],
+            )),
+            &bare_agent(),
+            Arc::new(builtin_registry()),
+            shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
+        );
+        recaller.finish_recall_prefetch();
+        recaller.finish_recall_prefetch();
+        assert!(
+            !recaller.recall_settled(),
+            "a double close-out leaves nothing settled"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_end_drops_unready_recall_without_event() {
+        // An unsettled selector at close-out produces nothing: no payload, so
+        // no event and no extra provider request. The assertion is on the
+        // port's observable state — the loop emits only what it takes.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_memory::MemoryStore::open(&dir).expect("store");
+        store
+            .append(&shadow_memory::MemoryEntry {
+                name: "user-role".to_owned(),
+                description: "who the user is".to_owned(),
+                kind: shadow_memory::MemoryType::User,
+                body: "data scientist".to_owned(),
+            })
+            .expect("append");
+        let agent = bare_agent();
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::MemorySettings::default(),
+            Arc::new(ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                }]],
+            )),
+            &agent,
+            Arc::new(builtin_registry()),
+            shadow_core::subagent::ChildBoundary::default(),
+            String::new(),
+        );
+        assert!(recaller.start_recall_prefetch(&agent, "what is the user role"));
+        recaller.finish_recall_prefetch();
+        assert!(
+            !recaller.recall_settled(),
+            "close-out discards whatever had not settled"
         );
     }
 }

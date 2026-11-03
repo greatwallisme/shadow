@@ -33,6 +33,13 @@ pub(crate) struct Deps {
     context: Arc<ToolContext>,
     /// The timestamp source (deterministic in tests).
     clock: Arc<dyn Clock>,
+    /// The one-shot-request flag (contract 160, 2026-11-03 revision): when
+    /// set, every request this loop builds asks the adapter to leave NO cache
+    /// write behind. Installed at construction for internal children whose
+    /// prompt no later request shares (the recall selector), so they pay the
+    /// uncached read price instead of the 1.25x cache-write premium. A real
+    /// session keeps it `false` — its prefix IS the cache entry.
+    skip_cache_write: bool,
 }
 
 impl Deps {
@@ -50,7 +57,18 @@ impl Deps {
             orchestrator,
             context,
             clock,
+            skip_cache_write: false,
         }
+    }
+
+    /// Marks this loop's requests as one-shot (see the field doc).
+    pub(crate) fn set_skip_cache_write(&mut self) {
+        self.skip_cache_write = true;
+    }
+
+    /// Whether this loop's requests skip the cache write.
+    pub(crate) fn skip_cache_write(&self) -> bool {
+        self.skip_cache_write
     }
 
     /// The provider handle (the same `Arc` the loop streams on).
@@ -81,7 +99,9 @@ impl Deps {
 
     /// Mutable access to the context slot for tests that must retune the
     /// context the loop already owns (`Arc::get_mut` before a turn pins it).
-    /// Test-only by construction: production never swaps the context.
+    /// Test-only: the recall port attaches through the context's own
+    /// `OnceLock` instead (contract 160, 2026-11-03 revision), so production
+    /// never needs a mutable context handle.
     #[cfg(test)]
     pub(crate) fn context_mut(&mut self) -> &mut Arc<ToolContext> {
         &mut self.context

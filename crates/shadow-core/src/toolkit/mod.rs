@@ -985,6 +985,19 @@ pub struct Observers {
     /// (`child_context_for`) deliberately never carries it, so diagnostics
     /// inject at main-loop turn boundaries only.
     pub lsp_diagnostics: Option<Arc<dyn LspDiagnosticsSource>>,
+    /// The memory recall port (contract 160, 2026-11-03 revision): present
+    /// ONLY on the main session's context — the subagent context builder
+    /// (`child_context_for`) never carries it, so a recall never injects into
+    /// a child turn. The turn loop takes a settled selection before EVERY
+    /// provider request.
+    ///
+    /// A [`std::sync::OnceLock`], not a plain `Option`, because the port is
+    /// attached AFTER the loop is built (the recaller needs the agent to
+    /// collect its session facts) and the context `Arc` is already shared by
+    /// then — the same late-attach discipline `skill_activations` and the
+    /// cancel flag use. Set-once: a second attach is refused rather than
+    /// silently replacing the live port.
+    pub recall: std::sync::OnceLock<Arc<dyn crate::memory::RecallSource>>,
     /// The nested-turn runner for the `task` tool (contract 188/208): absent
     /// past the delegation ceiling or on a host that never wired one, which
     /// the registry reads as "the `task` tool does not exist".
@@ -1024,6 +1037,7 @@ impl Default for Observers {
             file_history: None,
             lsp_edit: None,
             lsp_diagnostics: None,
+            recall: std::sync::OnceLock::new(),
             subagent: None,
             lua_run_report: LuaRunReportSlot::default(),
             skill_activations: std::sync::OnceLock::new(),
@@ -1359,6 +1373,20 @@ impl ToolContext {
     #[must_use]
     pub fn lsp_diagnostics(&self) -> Option<&Arc<dyn LspDiagnosticsSource>> {
         self.observers.lsp_diagnostics.as_ref()
+    }
+
+    /// The memory recall port (contract 160, 2026-11-03 revision) — main
+    /// session only by construction.
+    #[must_use]
+    pub fn recall(&self) -> Option<&Arc<dyn crate::memory::RecallSource>> {
+        self.observers.recall.get()
+    }
+
+    /// Installs the memory recall port (contract 160, 2026-11-03 revision).
+    /// Returns `false` when a port is already attached: the assembly attaches
+    /// once, and a silent second attach would leave two live selectors.
+    pub fn set_recall(&self, source: Arc<dyn crate::memory::RecallSource>) -> bool {
+        self.observers.recall.set(source).is_ok()
     }
 
     /// The nested-turn runner behind the `task` tool (contract 188/208).
@@ -3324,7 +3352,7 @@ mod tests {
         for (name, expected) in [
             ("Workspace", 7usize),
             ("Gates", 4),
-            ("Observers", 7),
+            ("Observers", 8),
             ("Remote", 4),
             ("SessionFace", 8),
             ("CallMeta", 3),

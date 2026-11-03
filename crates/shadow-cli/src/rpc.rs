@@ -797,16 +797,17 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                 {
                     runner.reset_completion_chain();
                 }
-                // Contract 160 revision: the recall prefetch rides every
-                // VALIDATED inject on the rpc transport — the park happens
-                // only after `agent.inject` accepted the payload, so a
-                // rejected inject (empty message, post-cancel) leaves no
-                // parked handle for an unrelated later run to consume
-                // (review finding 6, park-timing fix).
+                // Contract 160 (2026-11-03 revision): the selector starts on
+                // every VALIDATED inject — only after `agent.inject` accepted
+                // the payload, so a rejected inject (empty message,
+                // post-cancel) starts no selector at all (review finding 6,
+                // park-timing fix). The payload is injected by the TURN LOOP
+                // at its next request head, so no handle travels between the
+                // inject and run requests any more.
                 if injected.is_ok()
                     && let Some(recaller) = &shared.recaller
                 {
-                    recaller.park_recall_prefetch(&agent, message);
+                    let _started = recaller.start_recall_prefetch(&agent, message);
                     // Contract 160 (2026-09-23 revision): the prose gate
                     // arms on the injected user message — >=3 words enables
                     // the next due derivation.
@@ -836,15 +837,12 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                             if let Some(recaller) = &shared.recaller {
                                 recaller.observe(&agent, &events).await;
                             }
-                            // Contract 160 revision (+ second revision): consume
-                            // a prefetch that `agent.inject` started (zero-wait
-                            // — an unsettled selector is dropped).
-                            consume_parked_recall_into(
-                                shared.recaller.as_deref(),
-                                &mut agent,
-                                &mut events,
-                            )
-                            .await;
+                            // Contract 160 (2026-11-03 revision): the payload
+                            // was injected by the turn loop at a request head.
+                            // Close out: abort a selector that never settled.
+                            if let Some(recaller) = &shared.recaller {
+                                recaller.finish_recall_prefetch();
+                            }
                             // Detached delegations (2026-10-19): rpc is
                             // turn-driven, so a finished child is delivered at
                             // the turn boundary and the follow-up turn rides the
@@ -998,13 +996,12 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
             let agent = shared.agent.lock().await;
             agent.reset();
             // A reset draws the line under the PREVIOUS conversation: a
-            // prefetch parked for a pre-reset prompt must never be consumed
-            // by a post-reset run (review finding 9 — a stale selection
-            // would inject recall for a prompt that no longer exists).
-            // Dropping the handle detaches the selector task (zero-wait
-            // discipline — the result is discarded either way).
+            // selection still in flight for a pre-reset prompt must never
+            // ride a post-reset request (review finding 9 — a stale selection
+            // would inject recall for a prompt that no longer exists). The
+            // close-out aborts it and clears any settled payload.
             if let Some(recaller) = &shared.recaller {
-                let _ = recaller.take_parked_recall_prefetch();
+                recaller.finish_recall_prefetch();
             }
             Ok(json!({ "ok": true }))
         }
@@ -1059,38 +1056,6 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
         // taken there and carried through.
         "mcp.servers" => Ok(json!({ "servers": *shared.mcp_reports })),
         other => Err(rpc::unknown_method_message(other)),
-    }
-}
-
-/// Consumes a parked recall prefetch into the turn's event list (contract
-/// 160 revision + second revision): take the parked handle → collect
-/// (zero-wait — an unsettled selector is dropped) → inject the payload →
-/// push the `MemoryRecallInjected` event ONLY when the inject accepted the
-/// body. The push gate matches the run/interactive transports (a rejected
-/// inject leaves zero event behind — review finding 12); the helper is
-/// shared by the run arm so every run consumes exactly like the batch face
-/// (review finding 2).
-async fn consume_parked_recall_into(
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    agent: &mut AgentLoop,
-    events: &mut Vec<shadow_protocol::Event>,
-) {
-    let Some(recaller) = recaller else {
-        return;
-    };
-    if let Some(prefetch) = recaller.take_parked_recall_prefetch()
-        && let Some(injection) = recaller.collect_recall_prefetch(agent, prefetch).await
-    {
-        if agent.inject_memory_recall(&injection.body).is_err() {
-            return;
-        }
-        events.push(agent.parent_envelope(
-            events.last().map_or(1, |e| e.seq + 1),
-            shadow_protocol::EventKind::MemoryRecallInjected {
-                topics: injection.stems,
-                content: injection.body,
-            },
-        ));
     }
 }
 
@@ -1755,8 +1720,8 @@ mod tests {
             "the empty inject is rejected: {value}"
         );
         assert!(
-            recaller.take_parked_recall_prefetch().is_none(),
-            "a rejected inject leaves NO parked prefetch"
+            !recaller.recall_settled(),
+            "a rejected inject starts no selector (nothing can settle)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1811,6 +1776,13 @@ mod tests {
             shadow_core::subagent::ChildBoundary::default(),
             String::new(),
         ));
+        // Contract 160 (2026-11-03 revision): the port rides the loop's
+        // context, so the run's request head takes the payload — the same
+        // install the real assembly performs.
+        assert!(
+            agent.set_recall_source(Arc::clone(&recaller) as _),
+            "the recall port attaches once"
+        );
         let fixture = Fixture {
             shared: RpcShared {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
@@ -1837,6 +1809,10 @@ mod tests {
         // Sleep so the spawned selector task claims response slot 0 (the
         // stem) before the run's own request — deterministic settlement.
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            recaller.recall_settled(),
+            "the selector settled during the inject round trip"
+        );
         let response = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
@@ -1852,8 +1828,8 @@ mod tests {
              run response (finding 2: the run path consumes): {response}"
         );
         assert!(
-            recaller.take_parked_recall_prefetch().is_none(),
-            "the run consumed the parked slot (no stale handle survives)"
+            !recaller.recall_settled(),
+            "the turn loop took the settled payload (nothing stale survives)"
         );
         // A second inject parks again; cancel + reset MUST clear the slot
         // (finding 9).
@@ -1873,8 +1849,8 @@ mod tests {
         )
         .await;
         assert!(
-            recaller.take_parked_recall_prefetch().is_none(),
-            "agent.reset clears the parked slot"
+            !recaller.recall_settled(),
+            "agent.reset clears any settled payload and aborts the selector"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

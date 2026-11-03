@@ -360,9 +360,7 @@ pub(crate) enum TurnSettleOutcome {
 pub(super) struct SettleCtx<'a> {
     /// The run future's outcome: the turn's event list, or its failure.
     result: Result<Vec<shadow_protocol::Event>, shadow_core::LoopError>,
-    /// The recall prefetch started at submission (consumed here, zero-wait).
-    prefetch: Option<shadow_core::memory::RecallPrefetch>,
-    /// The memory face (observation + prefetch consumption).
+    /// The memory face (observation + turn close-out).
     recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
     agent: &'a mut AgentLoop,
     model: &'a mut Model,
@@ -391,7 +389,6 @@ pub(super) struct SettleCtx<'a> {
 pub(super) async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
     let SettleCtx {
         result,
-        prefetch,
         agent,
         model,
         terminal,
@@ -480,46 +477,14 @@ pub(super) async fn turn_settle(ctx: SettleCtx<'_>) -> TurnSettleOutcome {
                     });
                 }
             }
-            // Contract 160 revision: consume the recall
-            // prefetch AFTER the turn (zero-wait — an
-            // unsettled selector is dropped). A payload
-            // lands as a tail user reminder message plus
-            // the persisted audit event.
-            if let Some(recaller) = recaller
-                && let Some(prefetch) = prefetch
-                && let Some(injection) = recaller.collect_recall_prefetch(agent, prefetch).await
-            {
-                // Contract 160 (2026-09-03 revision): a failed
-                // injection pushes NO recall event anywhere —
-                // run/rpc already do; persisting and applying
-                // here would write an audit event that does not
-                // match the real context and --resume would
-                // rebuild from it (third-party review MEM-N2).
-                if let Err(e) = agent.inject_memory_recall(&injection.body) {
-                    model.warn_notice(format!("inject failed: {e}"));
-                } else {
-                    // 187-F14: parent-attributed turn id from the
-                    // loop counter, never positional (the tail of
-                    // `events` can be a child-attributed record).
-                    let recall_event = agent.parent_envelope(
-                        events.last().map_or(1, |e| e.seq + 1),
-                        shadow_protocol::EventKind::MemoryRecallInjected {
-                            topics: injection.stems,
-                            content: injection.body,
-                        },
-                    );
-                    if let Some(store) = store {
-                        persist_turn_tail(
-                            store,
-                            session_id,
-                            std::slice::from_ref(&recall_event),
-                            0,
-                            model,
-                        );
-                    }
-                    model.apply(recall_event);
-                    model.flush_text();
-                }
+            // Contract 160 (2026-11-03 revision): the recall payload is no
+            // longer consumed here. The selector settles during the turn and
+            // the TURN LOOP injects it at the next request head, so it lands
+            // inside this turn's event batch instead of trailing it. Only
+            // the close-out remains: an unsettled selector is aborted rather
+            // than left to answer a prompt nobody is asking any more.
+            if let Some(recaller) = recaller {
+                recaller.finish_recall_prefetch();
             }
             events
         }
@@ -651,7 +616,6 @@ pub(crate) struct TurnLive {
     rewake_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     rewake_unlogged: std::sync::Arc<std::sync::Mutex<Vec<shadow_hooks::HookRewakeNotice>>>,
     turn_history_entries: Vec<shadow_rollout::HistoryEntry>,
-    prefetch: Option<shadow_core::memory::RecallPrefetch>,
     ticker: tokio::time::Interval,
     turn_started: std::time::Instant,
     turn_rx: tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
@@ -811,24 +775,22 @@ pub(super) async fn snapshot_turn(
         })));
     // Submit the prompt through the single entry: inject plus the
     // matching UserPrompt event in one call (contract 076).
-    // Contract 160 revision: the recall prefetch rides the
-    // submission — the selector side-query runs CONCURRENTLY with
-    // the turn and is consumed after it (zero-wait: the turn
-    // never blocks on the selection).
     // A HARNESS body (blocking rewake notice / delegation completion) is
     // delivered as a turn but is not an operator prompt (REQ-SHADOW-041:
     // 来源标注 harness). Neither memory face may fire on it: the 160 recall
     // side-query would run a selector round against a reminder block, and
     // the prose gate would arm a derivation off harness prose — a body of
     // >=3 words armed `prose_seen` on every completion, so memory could
-    // derive from text the operator never wrote. The prefetch slot stays
-    // `None` and the turn simply runs without a recall injection.
-    let prefetch = match origin {
-        shadow_core::toolkit::QueuedOrigin::User => recaller
-            .as_deref()
-            .and_then(|r| r.start_recall_prefetch(agent, line)),
-        shadow_core::toolkit::QueuedOrigin::Harness => None,
-    };
+    // derive from text the operator never wrote, so a harness turn starts no
+    // selector and simply runs without a recall injection.
+    // For a real operator prompt the selector starts HERE and settles during
+    // the turn; the TURN LOOP takes its payload at the next request head
+    // (contract 160, 2026-11-03 revision), so it rides this same turn.
+    if origin == shadow_core::toolkit::QueuedOrigin::User
+        && let Some(recaller) = recaller.as_deref()
+    {
+        let _started = recaller.start_recall_prefetch(agent, line);
+    }
     // Contract 160 (2026-09-23 revision): the prose gate arms on real user
     // input — a prompt of >=3 words enables the next due derivation.
     if origin == shadow_core::toolkit::QueuedOrigin::User
@@ -963,7 +925,6 @@ pub(super) async fn snapshot_turn(
         rewake_bodies,
         rewake_unlogged,
         turn_history_entries,
-        prefetch,
         ticker,
         turn_started,
         turn_rx,
@@ -1116,7 +1077,6 @@ pub(crate) async fn drive_loop(
         rewake_bodies,
         rewake_unlogged,
         turn_history_entries,
-        prefetch,
         mut ticker,
         turn_started,
         mut turn_rx,
@@ -1200,7 +1160,6 @@ pub(crate) async fn drive_loop(
                 drop(run);
                 let settled = turn_settle(SettleCtx {
                     result,
-                    prefetch,
                     recaller: recaller.map(std::convert::AsRef::as_ref),
                     agent,
                     model,

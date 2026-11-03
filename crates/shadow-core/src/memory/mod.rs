@@ -2106,10 +2106,13 @@ pub struct MemoryRecaller {
     /// derivation lands while one is already in flight; the exit drain runs
     /// one merged pass over a fresh fork when any marker exists).
     pending: Mutex<Vec<String>>,
-    /// The single parked prefetch slot (the rpc transport's
-    /// inject-then-run pair parks the handle at inject and takes it at the
-    /// run's completion arm).
-    parked: std::sync::Mutex<Option<RecallPrefetch>>,
+    /// The single in-flight selector slot (contract 160, 2026-11-03
+    /// revision): the spawned selector task deposits its settled selection
+    /// here on completion, and the request head takes it. One slot, not a
+    /// queue — a prompt cannot have two live selections, and a superseded
+    /// one is dropped rather than injected late. `Arc` because the spawned
+    /// task must reach it without borrowing the recaller.
+    prefetch: Arc<std::sync::Mutex<PrefetchSlot>>,
     /// The interactive-face bit (contract 160 2026-09-23): the automatic
     /// arms run here by default; the non-interactive faces need
     /// `auto_extract_noninteractive`.
@@ -2294,7 +2297,7 @@ impl MemoryRecaller {
             registry,
             state: Mutex::new(RecallState::default()),
             pending: Mutex::new(Vec::new()),
-            parked: std::sync::Mutex::new(None),
+            prefetch: Arc::new(std::sync::Mutex::new(PrefetchSlot::default())),
             denials: Arc::new(std::sync::Mutex::new(Vec::new())),
             interactive: false,
             session_sources: std::sync::Mutex::new(None),
@@ -2842,32 +2845,36 @@ impl MemoryRecaller {
     /// safe point AFTER the turn — the zero-wait discipline: the turn never
     /// blocks on the selector, and an unsettled prefetch is dropped.
     #[must_use]
-    pub fn start_recall_prefetch(
-        &self,
-        agent: &AgentLoop,
-        user_prompt: &str,
-    ) -> Option<RecallPrefetch> {
+    pub fn start_recall_prefetch(&self, agent: &AgentLoop, user_prompt: &str) -> bool {
         if !self.settings.enabled {
-            return None;
+            return false;
         }
         // The CC single-word gate: prompts without whitespace lack the
         // context a selection would need.
         if !user_prompt.trim().contains(' ') {
-            return None;
+            return false;
         }
         // One listing serves the whole prefetch: the gate, the manifest
         // and the selection resolution all walk the same topic set, so it
         // is read once here and threaded through.
         let topics = self.store.topic_files();
         if topics.is_empty() {
-            return None;
+            return false;
         }
-        // The session-cap gate rides the spawn decision (CC pre-spawn form):
-        // the byte count scans the live context, so both faces of the CC
-        // semantics hold — resume sees the injected bodies (budget carries)
-        // and compaction drops them (budget resets).
+        // The PRE-SPAWN cap check stays as a cost gate (it saves the whole
+        // selector round); the AUTHORITATIVE check rides the injection
+        // instant, because the context may cross the ceiling between spawn
+        // and injection.
         if scan_surfaced_state(agent.messages()).recall_bytes >= RECALL_MAX_SESSION_BYTES {
-            return None;
+            return false;
+        }
+        let Ok(mut slot) = self.prefetch.lock() else {
+            return false;
+        };
+        // A running selector is not displaced: this turn's work would lose
+        // its race to a prompt that has not started yet.
+        if slot.is_running() {
+            return false;
         }
         let provider = Arc::clone(&self.provider);
         let registry = Arc::clone(&self.registry);
@@ -2881,61 +2888,70 @@ impl MemoryRecaller {
         // replacing the interim SelectorRuntime subset struct (review
         // round 2, reuse finding).
         let facts = self.facts.clone();
-        Some(RecallPrefetch {
-            handle: tokio::spawn(async move {
-                run_recall_selector(provider, registry, &prompt, facts, topics).await
-            }),
-        })
+        // The slot is shared with the spawned task: the selection deposits
+        // itself here instead of being awaited at the request head.
+        let deposited = Arc::clone(&self.prefetch);
+        slot.settled = None;
+        slot.handle = Some(tokio::spawn(async move {
+            let selection = run_recall_selector(provider, registry, &prompt, facts, topics).await;
+            if let Ok(mut slot) = deposited.lock() {
+                slot.settled = Some(selection);
+            }
+        }));
+        true
     }
 
-    /// Parks a prefetch started by a transport whose inject and run arrive
-    /// as SEPARATE requests (the rpc `agent.inject` / `agent.run` pair):
-    /// the single slot holds the handle until the run's completion arm
-    /// takes it; a second park overwrites the first (the stale selection is
-    /// dropped — its prompt was superseded). Called only AFTER the inject
-    /// payload has passed validation — a rejected inject must leave no
-    /// parked handle behind (contract 160 revision, park-timing fix).
-    pub fn park_recall_prefetch(&self, agent: &AgentLoop, user_prompt: &str) {
-        if let Some(prefetch) = self.start_recall_prefetch(agent, user_prompt)
-            && let Ok(mut slot) = self.parked.lock()
-        {
-            slot.replace(prefetch);
+    /// Whether a selection has settled and is waiting to be taken (tests
+    /// poll this instead of stealing the payload they then assert on).
+    #[must_use]
+    pub fn recall_settled(&self) -> bool {
+        self.prefetch
+            .lock()
+            .is_ok_and(|slot| slot.settled.is_some())
+    }
+
+    /// Closes out the turn's recall state (contract 160, 2026-11-03
+    /// revision): an unsettled selection is ABORTED, not left to land after
+    /// the turn — a payload for a finished turn is stale, and injecting it
+    /// on the next turn would answer a prompt nobody is asking any more.
+    /// Idempotent: a second call finds an empty slot and does nothing.
+    pub fn finish_recall_prefetch(&self) {
+        if let Ok(mut slot) = self.prefetch.lock() {
+            if let Some(handle) = slot.handle.take() {
+                handle.abort();
+            }
+            slot.settled = None;
         }
     }
 
-    /// Takes the parked prefetch, if any (the rpc run arm).
-    pub fn take_parked_recall_prefetch(&self) -> Option<RecallPrefetch> {
-        shadow_protocol::lock::lock(&self.parked).take()
-    }
-
-    /// Consumes a settled prefetch (contract 160 revision): returns the
-    /// injection payload when the selector finished (zero-wait — `None` both
-    /// when still running and when nothing was selected), filters
-    /// already-surfaced topics scanned from the LIVE context (the CC
-    /// `filterDuplicateMemoryAttachments` face — `agent` carries the same
-    /// message list the cap gate scanned). Each topic body is capped at
-    /// [`RECALL_MAX_FILE_BYTES`] with a pointer note (the CC
-    /// `readMemoriesForSurfacing` truncation semantics).
-    pub async fn collect_recall_prefetch(
+    /// Takes the settled selection, filtered against the LIVE context
+    /// (contract 160, 2026-11-03 revision): `None` while the selector runs,
+    /// when it selected nothing, when every topic already surfaced, and when
+    /// the session byte ceiling is reached. Sync and non-blocking — the
+    /// caller is the turn loop's request head, which must never wait on a
+    /// model call to assemble a request.
+    ///
+    /// The cap and the surfaced set are decided HERE (the injection
+    /// instant), not at spawn: the context grows while the selector runs, so
+    /// a spawn-time verdict can be stale by the time the payload lands.
+    fn recall_injection(
         &self,
-        agent: &AgentLoop,
-        prefetch: RecallPrefetch,
+        messages: &[shadow_provider::ChatMessage],
     ) -> Option<RecallInjection> {
-        if !prefetch.handle.is_finished() {
+        let selection = {
+            let Ok(mut slot) = self.prefetch.lock() else {
+                return None;
+            };
+            slot.settled.take()?
+        };
+        if selection.selected.is_empty() {
             return None;
         }
-        let outcome = prefetch.handle.await.ok()?;
-        if outcome.selected.is_empty() {
+        let state = scan_surfaced_state(messages);
+        if state.recall_bytes >= RECALL_MAX_SESSION_BYTES {
             return None;
         }
-        // The surfaced filter reads the live context at consume time —
-        // whatever injections landed since the prefetch started are caught
-        // here too (a belt-and-suspenders pass, CC's redundant-check form).
-        // It compares the RENDERED stem (the sanitized form the injection
-        // block head carries), so the filter and the block head can never
-        // disagree about what has already surfaced.
-        let state = scan_surfaced_state(agent.messages());
-        let fresh: Vec<(&RecallCandidate, String)> = outcome
+        let fresh: Vec<(&RecallCandidate, String)> = selection
             .selected
             .iter()
             .map(|candidate| (candidate, sanitize_memory_text(&candidate.stem)))
@@ -2984,6 +3000,17 @@ impl MemoryRecaller {
         }
         body.push_str(shadow_instructions::REMINDER_CLOSE);
         Some(RecallInjection { stems, body })
+    }
+}
+
+/// The port the turn loop drives: the recaller IS the `RecallSource`.
+///
+/// Implemented on the recaller itself rather than on a wrapper so the
+/// assembly installs `Arc<MemoryRecaller>` into the context's observer slot
+/// — one object, one lifecycle, no second handle to keep in sync.
+impl RecallSource for MemoryRecaller {
+    fn try_take(&self, messages: &[shadow_provider::ChatMessage]) -> Option<RecallInjection> {
+        self.recall_injection(messages)
     }
 }
 
@@ -3042,29 +3069,49 @@ fn truncate_recall_body(raw: &str) -> RecallBodyCap {
     }
 }
 
-/// One in-flight recall selection (contract 160 revision): the join handle
-/// of the selector side-query. Dropped without awaiting when the turn ends
-/// first (the zero-wait discipline — the tokio task detaches and its result
-/// is discarded).
-pub struct RecallPrefetch {
-    handle: tokio::task::JoinHandle<RecallSelection>,
+/// The one in-flight selector (contract 160, 2026-11-03 revision): the
+/// spawned side-query deposits its settled selection here, and the request
+/// head takes it. The handle is kept only so the turn's close-out can abort
+/// a still-running selector — the result is never awaited on the request
+/// path (that would put a model call in front of every provider request).
+#[derive(Default)]
+struct PrefetchSlot {
+    /// The running selector, when one is in flight.
+    handle: Option<tokio::task::JoinHandle<()>>,
+    /// The settled selection waiting to be taken (at most one).
+    settled: Option<RecallSelection>,
 }
 
-impl RecallPrefetch {
-    /// Whether the selector side-query has settled (tests poll this instead
-    /// of awaiting — the production path never waits).
-    #[must_use]
-    pub fn is_finished(&self) -> bool {
-        self.handle.is_finished()
-    }
-}
-
-impl std::fmt::Debug for RecallPrefetch {
+impl std::fmt::Debug for PrefetchSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecallPrefetch")
-            .field("finished", &self.handle.is_finished())
-            .finish()
+        f.debug_struct("PrefetchSlot")
+            .field("running", &self.is_running())
+            .field("settled", &self.settled.is_some())
+            .finish_non_exhaustive()
     }
+}
+
+impl PrefetchSlot {
+    fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+}
+
+/// The memory recall port (contract 160, 2026-11-03 revision).
+///
+/// One method, sync and non-blocking: the turn loop calls it before EVERY
+/// provider request assembly, so a selection that settled during the
+/// previous request's round trip rides the very next one. `None` covers all
+/// three "nothing to inject" causes (still running, selected nothing, every
+/// topic already surfaced) — the caller must never distinguish them by
+/// waiting.
+pub trait RecallSource: Send + Sync + std::fmt::Debug {
+    /// Takes the settled selection's injection payload, filtered against
+    /// `messages` (already-surfaced topics and the session byte budget are
+    /// both decided HERE — the injection instant, not the spawn instant).
+    fn try_take(&self, messages: &[shadow_provider::ChatMessage]) -> Option<RecallInjection>;
 }
 
 /// The injected payload one settled prefetch produced: the topic stems (the
@@ -3197,17 +3244,19 @@ fn scan_surfaced_state(messages: &[shadow_provider::ChatMessage]) -> SurfacedSta
 /// empty selection — a broken recall never breaks the turn.
 async fn run_recall_selector(
     provider: Arc<dyn Provider>,
-    registry: Arc<ToolRegistry>,
+    _registry: Arc<ToolRegistry>,
     query: &str,
     facts: ExtractionFacts,
     topics: Vec<PathBuf>,
 ) -> RecallSelection {
+    // No tool table (contract 160, 2026-11-03 revision): the selector picks
+    // from the manifest's name+description alone. Handing it read/grep/glob
+    // bought a second round trip on every recall and a tool-schema prefix on
+    // a request no later request shares — for a judgement its prompt never
+    // asked it to make by reading files. `registry` stays in the signature
+    // because the child-loop builder takes it; the table it receives is
+    // empty, so the model answers in ONE turn.
     let child_registry = ToolRegistry::new();
-    for name in ["read", "grep", "glob"] {
-        if let Some(tool) = registry.get(name) {
-            child_registry.register(tool);
-        }
-    }
     // The selector gets the session cwd (the store and the project it
     // indexes live under it) and the SESSION per-call tool timeout —
     // process defaults would read the wrong tree under serve/`cd`, and a
@@ -3248,7 +3297,13 @@ async fn run_recall_selector(
         Arc::new(context),
         None,
         &boundary,
-    );
+    )
+    // The reply is at most five filenames; the ceiling stops the model from
+    // spending a full output budget on prose the parser would discard anyway.
+    // One-shot request (`with_skip_cache_write`): this prefix is never
+    // reused, so a cache write is pure premium.
+    .with_max_output_tokens(Some(SELECTOR_MAX_OUTPUT_TOKENS))
+    .with_skip_cache_write();
     child.set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
     if child.inject(&prompt).is_err() {
         return RecallSelection::default();
@@ -3357,8 +3412,14 @@ fn normalize_reply_stem(line: &str) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_owned())
 }
 
-/// The recall selector's turn cap (it answers in one or two turns).
-const RECALL_SELECTOR_MAX_TURNS: usize = 2;
+/// The recall selector's turn cap. One turn: the selector has no tool table
+/// (2026-11-03 revision), so its single reply IS the answer. A second turn
+/// could only repeat itself.
+const RECALL_SELECTOR_MAX_TURNS: usize = 1;
+
+/// The selector's output ceiling (contract 160, 2026-11-03 revision): five
+/// filenames plus slack. Anything longer is prose the parser discards.
+const SELECTOR_MAX_OUTPUT_TOKENS: u64 = 200;
 
 /// The parent sandbox with the store directory exempted: every path check
 /// delegates to the parent boundary (the extraction child's read family runs

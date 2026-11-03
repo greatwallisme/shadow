@@ -800,6 +800,35 @@ impl AgentLoop {
         self
     }
 
+    /// Installs (or stands down) the memory recall port on this loop's tool
+    /// context (contract 160, 2026-11-03 revision).
+    ///
+    /// The port rides `ToolContext` because that is the object the subagent
+    /// child builder copies field-by-field — so "children never recall" is
+    /// structural, not a runtime check. The slot is a `OnceLock`, so the
+    /// attach works after the loop was built (the recaller needs the agent to
+    /// collect its session facts) even though the context `Arc` is shared by
+    /// then; a second attach is refused and reported, never silently applied.
+    #[must_use]
+    pub fn set_recall_source(&self, source: Arc<dyn crate::memory::RecallSource>) -> bool {
+        self.deps.context().set_recall(source)
+    }
+
+    /// Marks every request this loop builds as one-shot (contract 160,
+    /// 2026-11-03 revision): the adapter leaves NO cache write behind.
+    ///
+    /// For internal children whose prompt no later request shares — the
+    /// recall selector is the first. Its prefix diverges from the parent's at
+    /// byte 0 (different system prompt, no tool table), so a cache entry it
+    /// wrote could never be read; skipping the write turns a 1.25x premium
+    /// into a plain uncached read. Builder-time, like the other
+    /// request-shaping setters.
+    #[must_use]
+    pub fn with_skip_cache_write(mut self) -> Self {
+        self.deps.set_skip_cache_write();
+        self
+    }
+
     /// The SINGLE budget rebuild point behind the window and output
     /// builders: replaces the prefix manager AND resizes the installed
     /// auto-compaction driver around one resolved (window, output-ceiling)

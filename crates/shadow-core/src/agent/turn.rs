@@ -1233,6 +1233,11 @@ impl AgentLoop {
             // skips the field), so the 仅主循环 gate is structural: a
             // child turn reads `None` here and pays one branch.
             self.lsp_diagnostics_before_request(turn_id, events);
+            // Memory recall (contract 160, 2026-11-03 revision): taken at
+            // every request head so a selection that settled during the
+            // previous round trip rides THIS one. Sync try-take — a running
+            // selector costs the request nothing.
+            self.recall_before_request(turn_id, events);
             // Freshness scan (contract 225): externally changed tracked
             // files inject AFTER the diagnostics block — the tail order the
             // model reads is [LSP findings, file-change notices, queued
@@ -3400,6 +3405,32 @@ impl AgentLoop {
         }
     }
 
+    /// Memory recall at the request head (contract 160, 2026-11-03 revision).
+    ///
+    /// The selector starts at prompt submission; its payload lands here, on
+    /// the first request assembled after it settles. The take is SYNC and
+    /// non-blocking: a running selector costs this request nothing, and the
+    /// payload simply rides a later one. Before this revision the payload was
+    /// held until the turn ended and injected for the NEXT turn — which meant
+    /// a long turn (median 34 provider requests, max 755) never saw it at all.
+    ///
+    /// `try_take` already decided the surfaced-set filter and the session
+    /// byte ceiling against the live message list, so an injection here is
+    /// final: no second gate, no dedup at another face.
+    fn recall_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        let Some(source) = self.deps.context().recall().cloned() else {
+            return;
+        };
+        let Some(injection) = source.try_take(self.prefix.conversation()) else {
+            return;
+        };
+        let kind = EventKind::MemoryRecallInjected {
+            topics: injection.stems,
+            content: injection.body.clone(),
+        };
+        self.emit_tail_injection(events, turn_id, injection.body, kind);
+    }
+
     /// Runs the request-assembly freshness scan (contract 225): tracked
     /// files whose disk moved past the model's read surface as CC-parity
     /// notices — one `FileChangeNotice` event per changed file, telling
@@ -3799,7 +3830,7 @@ impl AgentLoop {
             // field from the capability table instead.
             max_tokens: self.budget.max_output_tokens(),
             stream: true,
-            skip_cache_write: false,
+            skip_cache_write: self.deps.skip_cache_write(),
         }
     }
 

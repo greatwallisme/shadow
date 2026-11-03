@@ -380,6 +380,17 @@ pub(crate) async fn build_agent(
             .with_interactive(true),
         )
     });
+    // Contract 160 (2026-11-03 revision): the recall port rides the loop's
+    // tool context, which is what makes the turn loop take a settled
+    // selection at its next request head. Memory off (or Minimal) leaves it
+    // uninstalled — zero reads, zero injections, no per-request branch.
+    if let Some(recaller) = recaller.as_ref() {
+        let installed = agent.set_recall_source(std::sync::Arc::clone(recaller) as _);
+        debug_assert!(
+            installed,
+            "assembly installs the recall port before the loop shares its context"
+        );
+    }
     // The resume seed runs AFTER the prompt assembly armed the
     // lazy-instruction tracker (205 review F1): seed_lazy_injected_from_events
     // re-enters injected paths into the dedup set, which only exists once the

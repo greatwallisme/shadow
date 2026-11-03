@@ -2247,13 +2247,16 @@ fn guard_parent_attributed_envelopes_use_loop_turn_id() {
     // paths stay wired through the single constructor (a count dropping to
     // zero means the write path vanished; an uncounted site appearing means
     // a new face joined — extend the expected set, never widen the pattern).
-    // rpc: the reap batch + the parked-recall consumption. run: the recall
-    // injection + the exit reap batch — the batch map already covers the
-    // asyncrewake completions (REQ-SHADOW-041: they join the SAME harvest
-    // kinds list; the 3381-region site lives in the test module).
-    // interactive: the exit reap batch + the parked-recall consumption +
-    // the rewake event minting (log_rewake_events, REQ-SHADOW-041).
-    let expected: &[(&str, usize)] = &[("rpc.rs", 2), ("run.rs", 2), ("interactive.rs", 3)];
+    // rpc: the reap batch only — the parked-recall consumption site is GONE
+    // (contract 160, 2026-11-03 revision): the recall payload is injected by
+    // the turn loop at a request head, so rpc no longer mints that envelope.
+    // run: the exit reap batch — its recall-injection site is gone for the
+    // same reason (the batch map covers the asyncrewake completions,
+    // REQ-SHADOW-041: they join the SAME harvest kinds list; the
+    // 3381-region site lives in the test module).
+    // interactive: the exit reap batch + the rewake event minting
+    // (log_rewake_events, REQ-SHADOW-041) — its recall site is gone too.
+    let expected: &[(&str, usize)] = &[("rpc.rs", 1), ("run.rs", 1), ("interactive.rs", 2)];
     for (file, expected_count) in expected {
         let non_test = if *file == "interactive.rs" {
             interactive_production_joined()
