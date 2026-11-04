@@ -306,6 +306,59 @@ fn test_webui_phase0_screenshot_matches_baseline() {
 }
 
 #[test]
+fn test_webui_screenshot_ignores_the_blinking_caret() {
+    // The caret is the trap this gate fell into: `#message` carries
+    // `autofocus`, and Chromium blinks its caret in the page's own text
+    // colour, so a capture taken at a different blink phase differs by exactly
+    // the caret's pixels. That failure names no defect — the page is identical
+    // — yet it made the baseline red under load for a whole phase.
+    //
+    // The baseline test above cannot prove this on its own: it compares one
+    // capture to one committed image, so a mutation that re-enables the caret
+    // only goes red when the phase happens to disagree. Six captures spanning
+    // several blink periods turn that into a deterministic property: they must
+    // all be the same bytes.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    // Without a focused field there is no caret, and this test would then pass
+    // while measuring nothing.
+    let focused = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify({id: (document.activeElement || {}).id || '', \
+               rows: document.querySelectorAll('#session-list .session-row').length})",
+        ))
+        .expect("evaluate");
+    let focused: serde_json::Value =
+        serde_json::from_str(focused.as_str().expect("string payload")).expect("json");
+    assert_eq!(
+        focused["id"], "message",
+        "the composer must hold focus for the caret to exist at all: {focused}"
+    );
+
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..6 {
+        frames.push(rt.block_on(browser.screenshot_png()).expect("screenshot"));
+        rt.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        });
+    }
+    let first = frames.first().expect("six frames").clone();
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(
+            frame == &first,
+            "capture {index} differs from capture 0: the shot still depends on \
+             when it was taken (a blinking caret or an unsettled frame). \
+             {} vs {} bytes",
+            frame.len(),
+            first.len()
+        );
+    }
+}
+
+#[test]
 fn test_webui_phase0_assets_keep_their_cache_posture() {
     // A phase-0 gate that needs no browser: adding the empty state must not
     // disturb the asset table or the caching posture the Web UI depends on.
@@ -569,5 +622,35 @@ async fn test_session_state_carries_the_configured_effort() {
         serde_json::Value::Null,
         "an unconfigured effort is JSON null (not an empty string, which would \
          render as an empty chip): {absent}"
+    );
+}
+
+#[test]
+fn test_webui_harness_launches_with_deterministic_painting() {
+    // The zero-tolerance baseline gate is only meaningful if the browser paints
+    // the same page the same way twice. Measured, not assumed: without
+    // `--disable-partial-raster`, roughly one run in three under load differs
+    // from its own neighbours by a handful of ±1-channel pixels on antialiased
+    // edges, which turns the baseline red while the layout is untouched.
+    //
+    // The invariance cannot be witnessed by comparing captures inside one page
+    // (six captures from one instance always match — measured), so the launch
+    // flags are held here instead: removing the flag makes this red
+    // deterministically, while the flake it prevents was a coin toss.
+    let harness = include_str!("webui_e2e/mod.rs");
+    assert!(
+        harness.contains(r#".arg("--disable-partial-raster")"#),
+        "the browser must disable partial raster, or a capture can land \
+         mid-repaint and differ from an identical page"
+    );
+    assert!(
+        harness.contains("caret-color: transparent"),
+        "the harness must freeze the caret before capturing: the composer \
+         autofocuses and a caret's blink phase is not a property under test"
+    );
+    assert!(
+        harness.contains("document.fonts.ready"),
+        "a capture must wait for the webfonts: a fallback face rasterizes \
+         different glyph shapes into the same box"
     );
 }

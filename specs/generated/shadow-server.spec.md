@@ -527,21 +527,25 @@ fan-out 也装到 provider / tool context / loop / store，否则通道只会有
 且判定必须能变红——一个不会红的门禁不是门禁。门禁的宿主是服务面（它供出静态资产并起真
 Chromium），所以见证测试在本 crate 的集成测试里；`shadow-webui` 契约只声明它供出的资产形状。
 
-场景: 空时间线不呈现白屏 等 4 项见证
+场景: 空时间线不呈现白屏 等 6 项见证
   标签: critical
   测试:
     过滤: test_webui_phase0_page_is_not_blank
     过滤: test_webui_phase0_no_console_errors
     过滤: test_webui_phase0_screenshot_matches_baseline
+    过滤: test_webui_screenshot_ignores_the_blinking_caret
+    过滤: test_webui_harness_launches_with_deterministic_painting
     过滤: test_webui_phase0_assets_keep_their_cache_posture
     层级: 集成
-  假设 空时间线不呈现白屏：serve 起在临时端口，浏览器首次打开首页且尚无任何事件；控制台零报错：同一次加载；截图与基线逐像素一致：同一页在 1280×900 视口；资产缓存姿态不变：内嵌资产表
+  假设 空时间线不呈现白屏：serve 起在临时端口，浏览器首次打开首页且尚无任何事件；控制台零报错：同一次加载；截图与基线逐像素一致：同一页在 1280×900 视口，且该页带 `autofocus` 输入框与未完成的异步取数；资产缓存姿态不变：内嵌资产表
   当 空时间线不呈现白屏：页面加载完成；控制台零报错：页面加载并等待迟到的资源错误；截图与基线逐像素一致：截取视口；资产缓存姿态不变：读取索引与子资源的 Cache-Control
   那么 以下各条同时成立：
     - 空时间线不呈现白屏：`#empty-state` 存在且其文本非空（空时间线不得是一张白纸）
     - 控制台零报错：没有任何异常、`console.error` 或资源 404（`/favicon.ico` 也必须有应答）
     - 截图与基线逐像素一致：差异像素数为零，并在失败时点名第一个差异坐标
+    - 截图只反映页面本身，不反映拍摄时刻：抓图前冻结插入符（`#message` 带 `autofocus`，颜色与正文同色，闪烁相位不得进入基线）、等到 `document.fonts.ready` 与可渲染帧，且光栅化确定性（同一页同一视口下逐字节相同）——否则门禁会在负载下随机变红，那种红不指向任何缺陷
     - 资产缓存姿态不变：索引为 `no-cache`，内容寻址子资源为同一份 immutable 常量，且索引内含空态
+
 
 ### Rule: webui-history-replay — 会话面驱动真实浏览器回放（Phase 3）
 

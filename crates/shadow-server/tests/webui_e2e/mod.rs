@@ -123,6 +123,13 @@ impl Browser {
             .arg("--no-sandbox")
             .arg("--disable-gpu")
             .arg("--disable-dev-shm-usage")
+            // Deterministic rasterization, measured not assumed. Without it, a
+            // capture can land mid-repaint and differ from byte-identical
+            // neighbours in a handful of ±1-channel antialiased pixels (the
+            // search field's rounded left edge, the session row, the composer
+            // card) — a difference that names no defect but turns the zero
+            // tolerance gate red.
+            .arg("--disable-partial-raster")
             // Port 0 asks the browser to choose one and publish it in
             // DevToolsActivePort — no fixed port, so parallel test processes
             // cannot collide.
@@ -276,13 +283,33 @@ impl Browser {
         }
     }
 
-    /// Captures a PNG of the current viewport.
+    /// Captures a PNG of the current viewport, frozen to a deterministic frame.
+    ///
+    /// Two things on a live page are outside any layout under test, and both
+    /// were measured to move the capture between otherwise identical runs:
+    ///
+    /// * **the text caret** — `#message` carries `autofocus`, so the field has
+    ///   focus and Chromium blinks its caret at ~530ms. The committed baseline
+    ///   was captured in the *lit* phase, so every run that landed in the dark
+    ///   phase differed by exactly the caret's 20 pixels (x=318, y=802..821).
+    ///   That is the flake this gate used to report under load — the load
+    ///   itself never mattered, only which phase the capture fell in.
+    /// * **web fonts still arriving** — a capture taken before
+    ///   `document.fonts.ready` can rasterize a fallback face.
+    ///
+    /// So: hide the caret, wait for the fonts, then let two frames pass so the
+    /// whole page is painted before the shot. `caret-color` is the only
+    /// property touched — it is not layout, and `#message:focus-visible` keeps
+    /// its border, so the focus ring still reaches the baseline exactly as the
+    /// shipped page draws it. Ten separate browser processes under load
+    /// produced byte-identical captures after this.
     ///
     /// # Errors
     ///
     /// Returns the CDP error, or a decode error when the payload is not
     /// base64 (a protocol violation, never a normal path).
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>, String> {
+        self.settle_for_capture().await?;
         let result = self
             .call_session(
                 "Page.captureScreenshot",
@@ -296,6 +323,40 @@ impl Browser {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| format!("screenshot base64: {e}"))
+    }
+
+    /// Removes the two sources of capture-to-capture drift a live page has.
+    ///
+    /// Idempotent: the injected stylesheet is guarded by a marker id, so a
+    /// test that snapshots several times does not stack stylesheets (and a
+    /// growing `document.styleSheets` would itself be a state change).
+    async fn settle_for_capture(&mut self) -> Result<(), String> {
+        const FREEZE: &str = r"
+            (function () {
+              if (!document.getElementById('e2e-capture-freeze')) {
+                var style = document.createElement('style');
+                style.id = 'e2e-capture-freeze';
+                // The caret is ink, not layout, and its blink phase is not a
+                // property under test: hide it so a capture is a function of
+                // the page alone.
+                style.textContent =
+                  'input, textarea, [contenteditable] { caret-color: transparent !important; }';
+                document.head.appendChild(style);
+              }
+              return document.fonts.ready.then(function () {
+                return new Promise(function (resolve) {
+                  requestAnimationFrame(function () {
+                    requestAnimationFrame(function () { resolve(true); });
+                  });
+                });
+              });
+            })()
+        ";
+        let settled = self.evaluate(FREEZE).await?;
+        if settled != Value::Bool(true) {
+            return Err(format!("the page never reached a settled frame: {settled}"));
+        }
+        Ok(())
     }
 
     /// Sets the viewport, so a test can assert narrow layouts.
