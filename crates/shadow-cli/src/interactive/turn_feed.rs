@@ -368,7 +368,7 @@ pub(super) struct SettleCtx<'a> {
     renderer: &'a Renderer,
     store: Option<&'a shadow_rollout::SessionStore>,
     session_id: Option<&'a str>,
-    branch: &'a mut super::BranchLabel,
+    branch: &'a super::BranchShare,
     approval_gate: &'a DialogApprovalGate,
     notify_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: &'a shadow_core::toolkit::ParkQuestionGate,
@@ -973,7 +973,7 @@ pub(crate) async fn drive_turn(
     renderer: &Renderer,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
-    branch: &mut super::BranchLabel,
+    branch: &super::BranchShare,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: &shadow_core::toolkit::ParkQuestionGate,
@@ -1066,7 +1066,7 @@ pub(crate) async fn drive_loop(
     renderer: &Renderer,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
-    branch: &mut super::BranchLabel,
+    branch: &super::BranchShare,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: &shadow_core::toolkit::ParkQuestionGate,
@@ -1358,16 +1358,17 @@ pub(crate) async fn drive_loop(
                 model.stats.ctx_used = used;
                 model.stats.ctx_window = window;
                 // Contract 230 revision (2026-11-03): the branch label is
-                // re-read on this tick too. A tool can move HEAD mid-turn
+                // refreshed mid-turn too. A tool can move HEAD mid-turn
                 // (`git switch` run by the model or an `!` command's
                 // successor), and waiting for the completion arm left the
                 // footer naming the old branch for the rest of a long turn.
-                // TTL-throttled inside `sync` (one `git rev-parse` per
-                // second), so the 100 ms tick stays cheap; `tool_context` is
-                // a shared `&` here — the run future's `&mut agent` borrow
-                // does not cover it.
-                branch.sync(&tool_context.cwd().get(), std::time::Instant::now());
-                branch.label().clone_into(&mut model.stats.branch);
+                // The read happens on the poller thread; this tick only
+                // clones the published snapshot — `tool_context` is a shared
+                // `&` here, so the run future's `&mut agent` borrow does not
+                // cover it either.
+                if let Some(label) = branch.label_for(&tool_context.cwd().get()) {
+                    label.clone_into(&mut model.stats.branch);
+                }
                 // The background-delegation band's mid-turn data source
                 // (2026-10-22): a detached child's records never reach the
                 // model, so the row set is POLLED here — the same reconcile

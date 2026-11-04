@@ -254,7 +254,7 @@ pub(super) struct KeyCtx<'a> {
     /// A per-event clone (the submit face takes it by value).
     pub(super) additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     pub(super) additional_watcher_stops: &'a mut Vec<crate::reload::WatcherStop>,
-    pub(super) branch: &'a mut crate::interactive::BranchLabel,
+    pub(super) branch: &'a crate::interactive::BranchShare,
     pub(super) ide_client: &'a mut Option<shadow_ide::IdeClient>,
     pub(super) ide_cache: &'a shadow_ide::CachedSelection,
 }

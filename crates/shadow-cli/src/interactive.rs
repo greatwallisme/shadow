@@ -63,7 +63,7 @@ pub(crate) use turn_feed::{
 // The submit/command-table cluster is re-exported at the parent path (same
 // rule as the other clusters: a file boundary, not an API boundary).
 pub(crate) use submit::{
-    BangResult, BranchLabel, ExperimentalAction, SubmitRoute, bang_busy_rejection,
+    BangResult, BranchPoller, BranchShare, ExperimentalAction, SubmitRoute, bang_busy_rejection,
     bang_rejection_event, bash_exec_event, cli_effort_to_display, completion_slash_entries,
     cycle_runtime_mode, discover_skills, dispatcher_for_profile, display_mode, event_exit_code,
     event_output, event_timed_out, experimental_output, host_args_notice, is_bang_cancel_key,
@@ -157,11 +157,12 @@ pub(crate) struct TuiLoop<'a> {
     /// arm.
     runtime_mode: &'a mut shadow_tui::render::PermissionMode,
     runtime_effort: &'a mut shadow_tui::render::EffortLevel,
-    /// Contract 230 revision (2026-11-03): the footer's branch label is
-    /// derived state — `refresh_stats` re-reads it from the session cwd
-    /// (TTL-throttled), so a switch made outside the session reaches the
-    /// footer and `/cd` needs no second writer.
-    branch: BranchLabel,
+    /// Contract 230 revision (2026-11-03), off-thread pass: the footer's
+    /// branch label is derived state owned by the `BranchPoller` thread.
+    /// The loop holds only the reader face, so no spot in the TUI touches
+    /// the filesystem or spawns `git` for this label — a hung mount stalls
+    /// the poller alone, never key handling or the shutdown watch.
+    branch: BranchShare,
     skills: Vec<shadow_skills::Skill>,
     /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
     /// boot (`None` when no project file existed), the boot `--no-approve`
@@ -732,7 +733,19 @@ async fn run_tui(
     // (the /resume selector's existing no-title row shape).
     let title_pending = fresh_session && session_id.is_some() && !startup_profile.is_minimal();
     let mut session_id = session_id;
-    let branch = BranchLabel::at(&agent.tool_context().cwd().get());
+    // Contract 230 revision (2026-11-03), off-thread pass: the boot read
+    // seeds the poller, which owns every subsequent filesystem touch and
+    // `git` spawn for this label on its own thread.
+    let branch = {
+        let boot = crate::interactive::submit::BranchLabel::at(&agent.tool_context().cwd().get());
+        BranchPoller::spawn(agent.tool_context().cwd().clone(), boot)
+    };
+    if !branch.started() {
+        // The footer keeps the seed label; nothing else degrades — the loop
+        // reads an empty snapshot and leaves the last frame in place. Say so
+        // rather than let a silently frozen label read as a live one.
+        tracing::warn!("footer branch poller did not start; the label stays at its boot value");
+    }
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
     // assembly, where `--no-approve` was already folded into the display
@@ -929,7 +942,7 @@ async fn run_tui(
             session_id: &mut session_id,
             runtime_mode: &mut runtime_mode,
             runtime_effort: &mut runtime_effort,
-            branch,
+            branch: branch.share(),
             skills,
             config_text,
             local_config_text,
@@ -2026,7 +2039,7 @@ async fn event_loop(
         session_id,
         runtime_mode,
         runtime_effort,
-        mut branch,
+        branch,
         mut skills,
         mut config_text,
         mut local_config_text,
@@ -2198,7 +2211,7 @@ async fn event_loop(
     // `return Ok(())` from inside would skip it (batch B18 made the select's
     // exit faces explicit, which is what surfaced the skip).
     'idle: loop {
-        refresh_stats(agent, model, &mut branch, diag.as_ref());
+        refresh_stats(agent, model, &branch, diag.as_ref());
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
             let refreshed =
@@ -2301,7 +2314,7 @@ async fn event_loop(
                 reload_watcher_stop: &mut reload_watcher_stop,
                 additional_signal_tx: additional_signal_tx.clone(),
                 additional_watcher_stops: &mut additional_watcher_stops,
-                branch: &mut branch,
+                branch: &branch,
                 ide_client: &mut ide_client,
                 ide_cache: &ide_cache,
             };
@@ -2391,7 +2404,7 @@ async fn event_loop(
                 reload_watcher_stop: &mut reload_watcher_stop,
                 additional_signal_tx: additional_signal_tx.clone(),
                 additional_watcher_stops: &mut additional_watcher_stops,
-                branch: &mut branch,
+                branch: &branch,
                 ide_client: &mut ide_client,
                 ide_cache: &ide_cache,
             },
@@ -2521,6 +2534,7 @@ async fn submit_route(
     additional_signal_tx: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
     additional_watcher_stops: &mut Vec<crate::reload::WatcherStop>,
     watcher_supported: bool,
+    branch: &BranchShare,
     ide_client: &mut Option<shadow_ide::IdeClient>,
     ide_cache: &shadow_ide::CachedSelection,
 ) -> RouteOutcome {
@@ -2567,6 +2581,7 @@ async fn submit_route(
             additional_signal_tx,
             additional_watcher_stops,
             watcher_supported,
+            branch,
             ide_client,
             ide_cache,
         },
@@ -2591,15 +2606,6 @@ const REWAKE_CHAIN_CAP: u32 = 3;
 /// to press a key. One second matches the band's visible elapsed
 /// granularity, so a faster poll would repaint for nothing.
 const BACKGROUND_BAND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How often the idle loop wakes to re-read the footer's branch label
-/// (contract 230 revision, 2026-11-03). The label is derived from the
-/// repository HEAD, so without a clock a `git switch` made in another
-/// terminal stayed invisible until the operator typed. One second matches
-/// the band's cadence and sits above `BRANCH_LABEL_TTL`, so each tick is due
-/// a refresh — which costs one HEAD read, not a `git` spawn, while HEAD is
-/// unchanged.
-const BRANCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The turn select's shared exit funnel (REQ-SHADOW-041 residual closure
 /// with contract 184 F4): every terminal exit inside the select, a draw
@@ -14524,6 +14530,7 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let sharing = super::submit::BranchShare::for_test();
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
@@ -14568,6 +14575,7 @@ mod tests {
             None,
             &mut Vec::new(),
             true,
+            &sharing,
             &mut ide_client,
             &ide_cache,
         )
@@ -14818,6 +14826,7 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let sharing = super::submit::BranchShare::for_test();
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
@@ -14862,6 +14871,7 @@ mod tests {
             None,
             &mut Vec::new(),
             false,
+            &sharing,
             &mut ide_client,
             &ide_cache,
         )
@@ -14911,6 +14921,7 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let sharing = super::submit::BranchShare::for_test();
         super::submit_route(
             line,
             &mut agent,
@@ -14954,6 +14965,7 @@ mod tests {
             None,
             &mut Vec::new(),
             false,
+            &sharing,
             &mut ide_client,
             cache,
         )
@@ -15040,6 +15052,7 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let sharing = super::submit::BranchShare::for_test();
         let locks = lock_dir
             .map(|d| shadow_ide::scan_lock_directory(d).unwrap_or_default())
             .unwrap_or_default();
@@ -15086,6 +15099,7 @@ mod tests {
                 additional_signal_tx: None,
                 additional_watcher_stops: &mut Vec::new(),
                 watcher_supported: false,
+                branch: &sharing,
                 ide_client,
                 ide_cache,
             };
@@ -15995,7 +16009,9 @@ mod tests {
             .expect("fixture roots the session cwd");
         // The boot label, read at the OLD cwd (production reads it in
         // `run_tui` before the first loop head).
-        let mut branch = super::BranchLabel::at(&agent.tool_context().cwd().get());
+        let mut branch = super::submit::BranchLabel::at(&agent.tool_context().cwd().get());
+        let sharing = super::submit::BranchShare::for_test();
+        sharing.publish_for_test(&agent.tool_context().cwd().get(), branch.label());
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Full;
         let mut terminal =
@@ -16037,6 +16053,7 @@ mod tests {
         let mut reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
         let mut reload_watcher_stop: Option<crate::reload::WatcherStop> = None;
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
+        let sharing = super::submit::BranchShare::for_test();
         let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
@@ -16081,6 +16098,7 @@ mod tests {
             None,
             &mut Vec::new(),
             true,
+            &sharing,
             &mut ide_client,
             &ide_cache,
         )
@@ -16099,7 +16117,9 @@ mod tests {
             .collect::<Vec<_>>();
         // The idle loop head's refresh — the ONLY footer-label writer after a
         // `/cd` round (the route itself no longer writes it).
-        super::refresh_stats(&agent, &mut model, &mut branch, None);
+        branch.sync(&agent.tool_context().cwd().get());
+        sharing.publish_for_test(&agent.tool_context().cwd().get(), branch.label());
+        super::refresh_stats(&agent, &mut model, &sharing, None);
         let footer_branch = model.stats.branch.clone();
         CdRouteFixture {
             notices,
@@ -16156,36 +16176,33 @@ mod tests {
         let (root, _guard) = temp_root_fixture();
         let repo = root.join("label-repo");
         git_repo_on(&repo, "first");
-        // The throttle clock starts at the READ, so the base must precede
-        // `at` and the refresh step must clear the TTL by a margin.
-        let start = std::time::Instant::now();
+        // The poller's beat is now the only clock, so a sync is always due.
         let mut label = super::submit::BranchLabel::at(&repo);
         assert_eq!(label.label(), "first", "the boot label is HEAD's branch");
-        // A switch OUTSIDE the session: the next stats refresh must follow it.
+        // A switch OUTSIDE the session: the next beat must follow it.
         git_step(&repo, &["switch", "-q", "-c", "second"]);
-        // Inside the TTL the re-read is throttled (the 1 Hz cost bound).
-        label.sync(&repo, start);
         assert_eq!(
-            label.label(),
-            "first",
-            "the TTL throttles the periodic re-read"
+            label.sync(&repo),
+            super::submit::SyncOutcome::Moved,
+            "the switch moves the label"
         );
-        label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 2);
         assert_eq!(
             label.label(),
             "second",
             "the next refresh follows HEAD instead of the boot branch"
         );
         // A cwd move (/cd reroot) re-reads IMMEDIATELY — the new repository's
-        // branch beats the TTL, and the old repository's label never leaks.
+        // branch is picked up on the very next sync, and the old repository's
+        // label never leaks.
         let other = root.join("other-repo");
         git_repo_on(&other, "elsewhere");
-        label.sync(&other, start + std::time::Duration::from_millis(1));
+        assert_eq!(label.sync(&other), super::submit::SyncOutcome::Moved);
         assert_eq!(label.label(), "elsewhere");
         // Outside any repository the label degrades to the short directory
         // name (the existing fallback, unchanged by the refresh).
-        assert!(
-            label.sync(&root, start + std::time::Duration::from_millis(2)),
+        assert_eq!(
+            label.sync(&root),
+            super::submit::SyncOutcome::Moved,
             "leaving the repository MOVES the label (branch name to dir name)"
         );
         assert_eq!(
@@ -16195,15 +16212,15 @@ mod tests {
                 .to_string_lossy()
         );
         // A repo with no `.git` directory in cwd (a subdirectory of the
-        // working tree) must still follow HEAD: the direct-HEAD fast path
-        // does not apply, so the `git` spawn stays the truth.
+        // working tree) must still follow HEAD: the walk finds the parent's
+        // `.git`, and the `git` spawn stays the truth.
         let nested = repo.join("nested/dir");
         std::fs::create_dir_all(&nested).expect("nested dir");
         assert!(!nested.join(".git").exists(), "no .git under the subdir");
-        label.sync(&nested, start + super::submit::BRANCH_LABEL_TTL * 120);
+        label.sync(&nested);
         assert_eq!(label.label(), "second", "a subdirectory still reads HEAD");
         git_step(&repo, &["switch", "-q", "-c", "third"]);
-        label.sync(&nested, start + super::submit::BRANCH_LABEL_TTL * 240);
+        assert_eq!(label.sync(&nested), super::submit::SyncOutcome::Moved);
         assert_eq!(
             label.label(),
             "third",
@@ -16213,23 +16230,21 @@ mod tests {
 
     #[test]
     fn test_branch_label_unchanged_head_reports_no_move() {
-        // The cost guard AND the silence guard, in one property: when HEAD is
-        // untouched, `sync` reports NO move (the idle tick keeps waiting
-        // instead of repainting) — and that must hold for the repository root
-        // AND a subdirectory of it (the stamp walks up, so neither reaches a
-        // `git` spawn).
+        // The silence guard: when HEAD is untouched, `sync` reports NO move
+        // (the poller then wakes nobody, so the idle session stays
+        // paint-free) — for the repository root AND a subdirectory of it.
         let (root, _guard) = temp_root_fixture();
         let repo = root.join("steady-repo");
         git_repo_on(&repo, "steady");
-        let start = std::time::Instant::now();
         let mut label = super::submit::BranchLabel::at(&repo);
         assert_eq!(label.label(), "steady");
         let nested = repo.join("sub");
         std::fs::create_dir_all(&nested).expect("subdir");
         for cwd in [&repo, &nested] {
-            label.sync(cwd, start + super::submit::BRANCH_LABEL_TTL * 60);
-            assert!(
-                !label.sync(cwd, start + super::submit::BRANCH_LABEL_TTL * 120),
+            label.sync(cwd);
+            assert_eq!(
+                label.sync(cwd),
+                super::submit::SyncOutcome::Skipped,
                 "an unchanged HEAD must not report a move ({cwd:?})"
             );
             assert_eq!(label.label(), "steady");
@@ -16249,7 +16264,6 @@ mod tests {
         git_step(&repo, &["init", "-q"]);
         git_step(&repo, &["config", "user.email", "smoke@test"]);
         git_step(&repo, &["config", "user.name", "smoke"]);
-        let start = std::time::Instant::now();
         let mut label = super::submit::BranchLabel::at(&repo);
         assert_eq!(
             label.label(),
@@ -16258,8 +16272,9 @@ mod tests {
         );
         // The commit that resolves HEAD; `.git/HEAD` keeps its bytes.
         git_step(&repo, &["commit", "--allow-empty", "-q", "-m", "first"]);
-        assert!(
-            label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 2),
+        assert_eq!(
+            label.sync(&repo),
+            super::submit::SyncOutcome::Moved,
             "the failed read is retried, so the label moves"
         );
         assert_eq!(
@@ -16272,17 +16287,17 @@ mod tests {
     #[test]
     fn test_branch_label_cost_guard_skips_unchanged_head() {
         // The cost guard: an unchanged HEAD must not spawn `git`. Asserted on
-        // the read counter — both paths return the same label, so the boolean
+        // the read counter — both paths return the same label, so the outcome
         // alone cannot tell a skipped read from a re-read.
         let (root, _guard) = temp_root_fixture();
         let repo = root.join("cost-repo");
         git_repo_on(&repo, "steady");
-        let start = std::time::Instant::now();
         let mut label = super::submit::BranchLabel::at(&repo);
         let baseline = label.reads();
-        for step in 1..=5 {
-            assert!(
-                !label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * (10 * step)),
+        for _ in 0..5 {
+            assert_eq!(
+                label.sync(&repo),
+                super::submit::SyncOutcome::Skipped,
                 "an unchanged HEAD never reports a move"
             );
         }
@@ -16293,24 +16308,19 @@ mod tests {
         );
         // A rewritten HEAD must re-read exactly once and report the move.
         git_step(&repo, &["switch", "-q", "-c", "moved"]);
-        assert!(
-            label.sync(&repo, start + super::submit::BRANCH_LABEL_TTL * 100),
-            "the switch moves the label"
-        );
+        assert_eq!(label.sync(&repo), super::submit::SyncOutcome::Moved);
         assert_eq!(label.reads(), baseline + 1, "one re-read for the switch");
         // The guard must engage for the cwds that are NOT the repository root
         // too — a subdirectory session and a non-repository session used to
-        // spawn `git` on every throttled refresh for their whole life.
+        // spawn `git` on every beat for their whole life.
         let nested = repo.join("crates/deep");
         std::fs::create_dir_all(&nested).expect("nested dir");
         let mut sub = super::submit::BranchLabel::at(&nested);
         let sub_baseline = sub.reads();
-        for step in 1..=5 {
-            assert!(
-                !sub.sync(
-                    &nested,
-                    start + super::submit::BRANCH_LABEL_TTL * (10 * step)
-                ),
+        for _ in 0..5 {
+            assert_eq!(
+                sub.sync(&nested),
+                super::submit::SyncOutcome::Skipped,
                 "an unchanged HEAD reports no move from a subdirectory"
             );
         }
@@ -16323,12 +16333,10 @@ mod tests {
         std::fs::create_dir_all(&plain).expect("plain dir");
         let mut outside = super::submit::BranchLabel::at(&plain);
         let outside_baseline = outside.reads();
-        for step in 1..=5 {
-            assert!(
-                !outside.sync(
-                    &plain,
-                    start + super::submit::BRANCH_LABEL_TTL * (10 * step)
-                ),
+        for _ in 0..5 {
+            assert_eq!(
+                outside.sync(&plain),
+                super::submit::SyncOutcome::Skipped,
                 "an unchanged non-repository reports no move"
             );
         }
@@ -16340,49 +16348,197 @@ mod tests {
     }
 
     #[test]
-    fn test_branch_refresh_tick_armed_structural() {
-        // The "timely" half of contract 230 revision: the idle select must
-        // have an UNCONDITIONAL wake source for the refresh. Without it the
-        // label only moved when the operator pressed a key, so a branch
-        // switch in another terminal stayed invisible on an idle session.
+    fn test_footer_branch_reads_stay_off_the_loop_structural() {
+        // Review pass 2026-11-03: the whole point of the poller is that NO
+        // loop-side path can block on the filesystem or spawn `git`. Reading
+        // three files for two needles would not notice a new blocking call
+        // appearing later, so the guard scans the WHOLE interactive
+        // production surface: the only files allowed to touch the repository
+        // are the ones owning the poller thread.
+        const READ_HELPERS: [&str; 3] = ["HeadStamp::of(", "discover_git_dir(", "git_branch("];
+        let production = interactive_production();
+        // The poller module (submit.rs) is the single allowed home; it also
+        // defines `interactive_production`, so it is read separately below.
+        // submit.rs annotates test-only FIELDS with `#[cfg(test)]`, so the
+        // split has to be the test MODULE: truncating at the first marker
+        // would stop before the reader even appears.
+        let submit = include_str!("interactive/submit.rs");
+        let submit_production = submit
+            .find("\n#[cfg(test)]\nmod tests {")
+            .map_or(submit, |pos| &submit[..pos]);
+        for needle in READ_HELPERS {
+            let count = submit_production.matches(needle).count();
+            assert!(
+                count > 0,
+                "the poller must still hold the reader ({needle}) — a zero count \
+                 means the scan lost its target"
+            );
+        }
+        // Every OTHER file in the surface must be free of them.
+        let sibling_sources: [(&str, &str); 4] = [
+            ("host_loop.rs", include_str!("interactive/host_loop.rs")),
+            ("turn_feed.rs", include_str!("interactive/turn_feed.rs")),
+            ("wake/mod.rs", include_str!("interactive/input/wake/mod.rs")),
+            ("routes.rs", include_str!("interactive/routes.rs")),
+        ];
+        for (name, source) in sibling_sources {
+            let production_part = source
+                .find("#[cfg(test)]")
+                .map_or(source, |pos| &source[..pos]);
+            for needle in READ_HELPERS {
+                assert!(
+                    !production_part.contains(needle),
+                    "{name} must not read the repository on the loop side \
+                     ({needle}); that work belongs to the poller thread"
+                );
+            }
+            assert!(
+                !production_part.contains("Command::new(\"git\")"),
+                "{name} must not spawn git on the loop side"
+            );
+        }
+        // The loop side reads the published snapshot instead.
+        assert!(
+            production.contains("label_for("),
+            "the loop consumes the published snapshot"
+        );
+        // And the idle select waits on the poller's signal rather than
+        // sleeping its own clock: a private timer there would reintroduce a
+        // second source of truth for "when to re-read".
         let wake = include_str!("interactive/input/wake/mod.rs");
-        let production = wake.find("mod tests {").map_or(wake, |pos| &wake[..pos]);
-        let tick = production
-            .find("tokio::time::sleep(BRANCH_TICK).await;")
-            .expect("the idle select arms the branch tick");
-        // The tick must NOT wake on an unchanged HEAD: a wake repaints, and a
-        // per-second repaint keeps the terminal permanently non-silent (the
-        // profile face's idle phase never arms) for no visible change.
+        let wake_production = wake.find("mod tests {").map_or(wake, |pos| &wake[..pos]);
         assert!(
-            production.contains("if branch.sync(&branch_cwd, std::time::Instant::now()) {"),
-            "the tick loops until the label actually moved"
+            wake_production.contains("() = branch.moved() =>"),
+            "the idle arm awaits the poller's move signal"
         );
         assert!(
-            production.contains("IdleWake::BranchTick"),
-            "the tick routes its own wake kind"
-        );
-        // UNCONDITIONAL is part of the contract: `(), if <cond> =>` would
-        // retire the wake whenever the condition is false, and every substring
-        // assertion above would still hold. Read the whole arm — its `() =
-        // async` head through its wake — so an added guard fails here.
-        let arm_start = production[..tick]
-            .rfind("() = async {")
-            .expect("the tick arm head precedes its sleep");
-        let arm_end = production[tick..]
-            .find("IdleWake::BranchTick")
-            .map(|pos| tick + pos)
-            .expect("the tick arm routes its wake");
-        let arm = &production[arm_start..arm_end];
-        assert!(
-            !arm.contains(", if"),
-            "the branch tick must carry no select guard (it is the label's only \
-             idle clock): {arm}"
+            !wake_production.contains("BRANCH_TICK"),
+            "no private branch clock remains in the idle select"
         );
         let apply = include_str!("interactive/input/wake/apply.rs");
         assert!(
             apply.contains("IdleWake::BranchTick"),
-            "the wake lands as a re-enter (the loop head refreshes the stats)"
+            "the wake still lands as a re-enter (the loop head refreshes the stats)"
         );
+    }
+
+    #[test]
+    fn test_branch_share_reads_do_not_touch_the_filesystem() {
+        // The behavioural half of the structural guard: a published snapshot
+        // is readable after the directory it names is GONE. If the read path
+        // still consulted the filesystem (or spawned git) this would fall
+        // back to a directory-name label or panic.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("published-repo");
+        git_repo_on(&repo, "published");
+        let share = super::submit::BranchShare::for_test();
+        share.publish_for_test(&repo, "published");
+        std::fs::remove_dir_all(&repo).expect("the fixture repository is removed");
+        assert_eq!(
+            share.label_for(&repo).as_deref(),
+            Some("published"),
+            "the snapshot outlives the repository it describes"
+        );
+        // A cwd with no snapshot answers None (the caller keeps its frame).
+        assert_eq!(share.label_for(&root), None);
+    }
+
+    #[test]
+    fn test_branch_poller_publishes_and_stops() {
+        // The poller publishes the seed label immediately (the first frame
+        // must not wait out a beat) and its Drop stops the thread promptly.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("poller-repo");
+        git_repo_on(&repo, "polled");
+        let slot = shadow_core::toolkit::CwdSlot::new(repo.clone());
+        let poller = super::BranchPoller::spawn(slot, super::submit::BranchLabel::at(&repo));
+        assert!(poller.started(), "the poller thread starts");
+        let share = poller.share();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if share.label_for(&repo).as_deref() == Some("polled") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the seed label is published without waiting for a beat"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Drop must stop the thread within its bounded wait.
+        let started = std::time::Instant::now();
+        drop(poller);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "Drop stops an idle poller without waiting out a full beat: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_branch_poller_skips_spawn_on_unchanged_head() {
+        // The cost guard in place: five beats over an untouched HEAD must not
+        // add a single label read. The beat is short here so the assertion is
+        // about the real thread, not a helper called by the test.
+        let (root, _guard) = temp_root_fixture();
+        let repo = root.join("quiet-repo");
+        git_repo_on(&repo, "quiet");
+        let boot = super::submit::BranchLabel::at(&repo);
+        // `spawn_at` takes the interval so the beats land inside the window.
+        let slot = shadow_core::toolkit::CwdSlot::new(repo.clone());
+        let poller = super::BranchPoller::spawn_at_for_test(
+            slot,
+            boot,
+            std::time::Duration::from_millis(20),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let reads = poller.label_reads_for_test();
+        assert_eq!(
+            reads, 0,
+            "an unchanged HEAD adds no read across ten beats (the stamp skips)"
+        );
+        drop(poller);
+    }
+
+    #[test]
+    fn test_branch_poller_nudge_rereads_immediately() {
+        // `/cd` must not wait for a beat. The interval here is 60 s, so a
+        // read inside the window can ONLY come from the nudge.
+        let (root, _guard) = temp_root_fixture();
+        let from = root.join("from-repo");
+        git_repo_on(&from, "before");
+        let to = root.join("to-repo");
+        git_repo_on(&to, "after");
+        let slot = shadow_core::toolkit::CwdSlot::new(from.clone());
+        let poller = super::BranchPoller::spawn_at_for_test(
+            slot.clone(),
+            super::submit::BranchLabel::at(&from),
+            std::time::Duration::from_mins(1),
+        );
+        let share = poller.share();
+        let seeded = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while share.label_for(&from).as_deref() != Some("before") {
+            assert!(
+                std::time::Instant::now() < seeded,
+                "the poller publishes its seed before the first beat"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The `/cd` reroot: the slot moves, then the nudge.
+        slot.set(to.clone());
+        share.nudge();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if share.label_for(&to).as_deref() == Some("after") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the nudge re-reads within a thread wake, not within a 60 s beat"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(poller);
     }
 
     #[test]
@@ -16395,7 +16551,10 @@ mod tests {
         let target = root.join("footer-tree");
         std::fs::create_dir_all(&target).expect("target dir");
         // Outside a git repository the label is the short directory name.
-        assert_eq!(super::BranchLabel::at(&target).label(), "footer-tree");
+        assert_eq!(
+            super::submit::BranchLabel::at(&target).label(),
+            "footer-tree"
+        );
         // Inside one it is the branch name.
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
@@ -16423,7 +16582,7 @@ mod tests {
             assert!(step.status.success(), "git {args:?} succeeds");
         }
         assert_eq!(
-            super::BranchLabel::at(&target).label(),
+            super::submit::BranchLabel::at(&target).label(),
             std::process::Command::new("git")
                 .args([
                     "-C",

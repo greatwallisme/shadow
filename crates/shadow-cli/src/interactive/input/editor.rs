@@ -341,6 +341,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                 additional_signal_tx.as_ref(),
                 &mut *additional_watcher_stops,
                 !model.startup_profile.is_minimal(),
+                branch,
                 &mut *ide_client,
                 ide_cache,
             )
@@ -505,6 +506,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         additional_signal_tx.as_ref(),
                                         &mut *additional_watcher_stops,
                                         !model.startup_profile.is_minimal(),
+                                        branch,
                                         &mut *ide_client,
                                         ide_cache,
                                     )
@@ -691,6 +693,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         additional_signal_tx.as_ref(),
                                         &mut *additional_watcher_stops,
                                         !model.startup_profile.is_minimal(),
+                                        branch,
                                         &mut *ide_client,
                                         ide_cache,
                                     )

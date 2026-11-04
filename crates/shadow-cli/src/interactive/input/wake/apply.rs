@@ -389,7 +389,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
     let reload_watcher_stop = &mut *ctx.reload_watcher_stop;
     let additional_signal_tx = ctx.additional_signal_tx.clone();
     let additional_watcher_stops = &mut *ctx.additional_watcher_stops;
-    let branch = &mut *ctx.branch;
+    let branch = ctx.branch;
     let ide_client = &mut *ctx.ide_client;
     let ide_cache = ctx.ide_cache;
     let history = ctx.history;
@@ -539,6 +539,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
             additional_signal_tx.as_ref(),
             additional_watcher_stops,
             !model.startup_profile.is_minimal(),
+            branch,
             ide_client,
             ide_cache,
         )

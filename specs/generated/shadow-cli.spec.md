@@ -1357,7 +1357,6 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   测试:
     过滤: test_footer_branch_label_follows_head_switch
     过滤: test_branch_label_unchanged_head_reports_no_move
-    过滤: test_branch_refresh_tick_armed_structural
     过滤: test_branch_label_recovers_from_a_failed_read
     过滤: test_branch_label_cost_guard_skips_unchanged_head
     过滤: test_cd_route_refreshes_footer_branch
@@ -1378,6 +1377,21 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     文件、裸仓库、reftable 后端与无仓库目录各取正确的标签；分离 HEAD 显示提交短 sha 而不是
     字面量 `HEAD`——跳过派生的判据是 HEAD 的内容而非时间戳，读失败（unborn 分支、
     safe.directory 拒绝、缺 git）与「走查没找到仓库但 git 答得出」两类都不缓存，一旦可读即跟上
+
+场景: 页脚分支标签的读数不阻塞输入循环
+  测试:
+    过滤: test_branch_poller_publishes_and_stops
+    过滤: test_branch_poller_nudge_rereads_immediately
+    过滤: test_branch_poller_skips_spawn_on_unchanged_head
+    过滤: test_branch_share_reads_do_not_touch_the_filesystem
+    过滤: test_footer_branch_reads_stay_off_the_loop_structural
+  层级: 单元
+  假设 会话 cwd 落在一个会长时间阻塞的文件系统上（硬挂载的 NFS/SMB，服务器已消失）
+  当 页脚需要刷新分支标签（空闲节拍、回合内 tick、`/cd` 之后）
+  那么 读取只发生在 poller 线程上：TUI 任务克隆已发布的快照，不触达文件系统、不派生进程，
+    因此按键、流式重绘与关机 watch 都不被拖住；`/cd` 经 nudge 让新仓库的分支在一次线程
+    唤醒内落地而不是等下一个节拍；HEAD 未变时 poller 不派生 git，停止信号让线程在下一次
+    唤醒内退出
 
 场景: `/add-dir` 的解析与拒绝
   测试:

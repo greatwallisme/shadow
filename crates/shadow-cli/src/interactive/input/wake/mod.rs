@@ -14,7 +14,7 @@
 use crossterm::event::Event;
 
 use super::super::{
-    BACKGROUND_BAND_TICK, BRANCH_TICK, DreamReport, IdleWake, dream_report_from, surface_diag_alert,
+    BACKGROUND_BAND_TICK, DreamReport, IdleWake, dream_report_from, surface_diag_alert,
 };
 use super::KeyCtx;
 
@@ -64,11 +64,10 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     let additional_signal_rx = &mut *ctx.additional_signal_rx;
     let rx = &mut *ctx.rx;
     let dream = &mut *ctx.dream;
-    // Contract 230 revision: the footer branch label and the directory it is
-    // read from (snapshotted HERE, before the select, because the tick arm
-    // must not borrow the agent the run future may already hold).
-    let branch = &mut *ctx.branch;
-    let branch_cwd = ctx.tool_context.cwd().get();
+    // Contract 230 revision + the off-thread pass: the branch arm awaits the
+    // POLLER's "label moved" signal. Borrowed here (not inside the arm) so
+    // the arm body holds no other field's borrow.
+    let branch = ctx.branch;
     // REQ-SHADOW-041: the completion wake source, re-read PER ITERATION — a
     // /reload swaps the runner mid-session and an old handle would go silent
     // forever. `None` (no hooks) retires the arm.
@@ -343,21 +342,14 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // idle loop otherwise repaints only on keys, and a `git switch` in
     // another terminal stayed invisible until the operator typed.
     //
-    // The arm loops until the label MOVES, and only then wakes the loop.
-    // An idle session must stay byte-silent and paint-free: the profile
-    // face measures exactly that quiet window (a per-second repaint starved
-    // its idle phase), and a repaint per tick would be pure cost with no
-    // visible change. The read itself is TTL-throttled by
-    // `BranchLabel::sync`, and an unchanged HEAD is caught by the content
-    // stamp before any `git` spawn.
-    () = async {
-        loop {
-            tokio::time::sleep(BRANCH_TICK).await;
-            if branch.sync(&branch_cwd, std::time::Instant::now()) {
-                break;
-            }
-        }
-    } => {
+    // The clock lives on the POLLER thread (review pass 2026-11-03): this
+    // arm only awaits the poller's "the label moved" signal, so the idle
+    // select never touches the filesystem and never spawns `git` — a hung
+    // mount stalls the poller alone. Only a real MOVE wakes the loop: an
+    // idle session must stay byte-silent and paint-free (the profile face
+    // measures exactly that quiet window), and a per-beat repaint would be
+    // pure cost with no visible change.
+    () = branch.moved() => {
         IdleWake::BranchTick
     }
     };

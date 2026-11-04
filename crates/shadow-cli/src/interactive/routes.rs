@@ -89,6 +89,12 @@ pub(super) struct RouteCtx<'a> {
     pub(super) additional_signal_tx: Option<&'a tokio::sync::mpsc::UnboundedSender<()>>,
     pub(super) additional_watcher_stops: &'a mut Vec<crate::reload::WatcherStop>,
     pub(super) watcher_supported: bool,
+    /// The poller's reader face: the ONLY thing a route may do with the
+    /// footer label is ask it to re-read (`/cd` moved the session cwd, and
+    /// the poller's next beat would otherwise be up to `BRANCH_POLL_INTERVAL`
+    /// away). The route cannot read the label — a snapshot for the old cwd
+    /// is what the loop already has.
+    pub(super) branch: &'a super::BranchShare,
     /// The IDE integration client handle (REQ-SHADOW-049-IDE-CMD): owns the
     /// cancel channel for the background WebSocket pump tasks. `None` when
     /// the IDE integration has never been activated in this session.
@@ -1083,6 +1089,7 @@ async fn on_cd(ctx: RouteCtx<'_>, arg: Option<String>) -> RouteOutcome {
         reload_signal_rx,
         reload_watcher_stop,
         watcher_supported,
+        branch,
         ..
     } = ctx;
     let session_cwd = agent.tool_context().cwd().get();
@@ -1123,11 +1130,15 @@ async fn on_cd(ctx: RouteCtx<'_>, arg: Option<String>) -> RouteOutcome {
                     // tree against stale baselines). Discovery only:
                     // nothing applies, nothing fires — the
                     // application stays the /reload domain.
-                    // Contract 230 revision (2026-11-03): the footer label
-                    // is derived, so `/cd` needs no write here — the next
-                    // refresh re-reads from the NEW session cwd (the
-                    // `BranchLabel::sync` cwd-move face reads immediately,
-                    // bypassing the TTL).
+                    // Contract 230 revision (2026-11-03) + off-thread pass:
+                    // the footer label is derived by the POLLER thread, so
+                    // `/cd` writes no label — it NUDGES. Without the nudge
+                    // the new repository's branch would wait up to
+                    // `BRANCH_POLL_INTERVAL`; with it the re-read is one
+                    // thread wake away (microseconds). A `/cd` that lands on
+                    // the same branch name publishes the same snapshot, so
+                    // the loop is not woken for a no-op repaint.
+                    branch.nudge();
                     let rescan = crate::run::skills_rescan(&outcome.dir, None, project_trusted);
                     *skills = rescan.skills;
                     *config_text = std::fs::read_to_string(outcome.dir.join("shadow.toml")).ok();

@@ -317,7 +317,7 @@ pub(crate) fn toolset_changed_notices<'a>(
 pub(crate) fn refresh_stats(
     agent: &AgentLoop,
     model: &mut Model,
-    branch: &mut super::BranchLabel,
+    branch: &super::BranchShare,
     diag: Option<&shadow_debug::DiagShare>,
 ) {
     let (used, window) = agent.ctx_snapshot().get();
@@ -355,12 +355,14 @@ pub(crate) fn refresh_stats(
     // again read as "at the wall but nothing happens" (the denominator is the
     // effective window, and the trigger sits 13,000 tokens BELOW it).
     let ctx_threshold = agent.context_manager().budget().autocompact_threshold;
-    // Contract 230 revision (2026-11-03): the branch label is re-read from
-    // the session cwd on this same injection path (TTL-throttled inside
-    // `BranchLabel::sync`), so a switch made outside the session reaches the
-    // footer without a keystroke — and a `/cd` reroot lands here too, with no
-    // second writer to drift.
-    branch.sync(&agent.tool_context().cwd().get(), std::time::Instant::now());
+    // Contract 230 revision (2026-11-03) + the off-thread pass: the footer
+    // label is a SNAPSHOT the poller publishes on its own thread. Nothing
+    // here touches the filesystem or spawns a process, so a hung mount cannot
+    // stall this injection path. `None` (no snapshot for this cwd yet) keeps
+    // the previous frame instead of blanking the segment.
+    if let Some(label) = branch.label_for(&agent.tool_context().cwd().get()) {
+        model.stats.branch = label;
+    }
     model.stats = shadow_tui::render::UiStats {
         ctx_used: used,
         ctx_window: window,
@@ -368,7 +370,7 @@ pub(crate) fn refresh_stats(
         // Tenths of a percent (0..=1000): the display layer renders the
         // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,
-        branch: branch.label().to_owned(),
+        branch: model.stats.branch.clone(),
         rss_bytes,
         cpu_milli_pct,
     };

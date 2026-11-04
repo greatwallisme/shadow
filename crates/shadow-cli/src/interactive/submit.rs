@@ -14,6 +14,7 @@
 //! would be a behaviour change, not a refactor.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crossterm::event::Event;
 use std::str::FromStr as _;
@@ -1008,37 +1009,51 @@ fn short_dir_name(cwd: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// The footer branch label (`UiStats::branch`), refreshed on demand.
+/// The footer branch label (`UiStats::branch`), read on the POLLER thread.
 ///
 /// Contract 230 revision (2026-11-03): the label is DERIVED state — the boot
 /// read pinned it to the branch checked out when shadow started, so a
-/// `git switch` made outside the session never reached the footer. The
-/// refresh re-reads the SESSION cwd, which is also why a `/cd` reroot needs
-/// no separate write.
+/// `git switch` made outside the session never reached the footer.
 ///
-/// [`BRANCH_LABEL_TTL`] bounds how often a read is even attempted:
-/// `refresh_stats` runs on every idle wake (each keystroke), and an
-/// unbounded re-read would spawn `git` per keypress. One attempt per half
-/// second keeps the label timely, and the idle `BRANCH_TICK` (1 s) sits above
-/// the TTL, so each tick is due a refresh. The refresh itself costs no
-/// process while HEAD is unchanged — [`HeadStamp`] answers first.
+/// Second pass (2026-11-03 review): this type performs the blocking work —
+/// the `.git` walk and the `git` spawn — so it must never run on the TUI
+/// task. [`BranchPoller`] owns it on a dedicated thread; the loop only reads
+/// [`BranchShare`]'s published snapshot. A hung mount (NFS/SMB server gone)
+/// therefore stalls the poller alone, never key handling, streaming repaints
+/// or the shutdown watch.
+///
+/// The poller's `park_timeout` cadence IS the throttle, so there is no
+/// timestamp here: one beat, at most one read.
 #[derive(Debug, Clone)]
 pub(crate) struct BranchLabel {
     /// The directory the current label was read from (the session cwd).
     cwd: PathBuf,
     label: String,
-    read_at: std::time::Instant,
     /// The repository HEAD that produced `label`, or `None` where no stamp
     /// can prove anything (only failed reads, and the cases [`HeadStamp::of`]
     /// refuses). An equal stamp proves the label cannot have moved, so the
     /// `git` spawn is skipped. Taken BEFORE the read: a switch racing the
-    /// read then leaves a stale stamp, and the next tick re-reads instead of
+    /// read then leaves a stale stamp, and the next beat re-reads instead of
     /// freezing.
     head_stamp: Option<HeadStamp>,
-    /// Label reads performed by this instance. Test-only witness for the
-    /// cost guard (an unchanged HEAD adds none).
+    /// Label reads performed by this instance. Test-only witness for the cost
+    /// guard: an unchanged HEAD must add none (comparing the returned value
+    /// cannot tell a skipped read from a re-read).
     #[cfg(test)]
     reads: u32,
+}
+
+/// What one [`BranchLabel::sync`] did — the caller needs to tell "skipped"
+/// from "read and unchanged", which the label value alone cannot express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncOutcome {
+    /// HEAD is unchanged: the stamp short-circuited before any read, so no
+    /// `git` process ran.
+    Skipped,
+    /// A read ran and the label did not move.
+    ReadUnchanged,
+    /// A read ran and the label moved.
+    Moved,
 }
 
 /// What [`BranchLabel`] knows about the HEAD that produced the current label.
@@ -1137,22 +1152,13 @@ fn discover_git_dir(cwd: &std::path::Path) -> GitDir {
     GitDir::Absent
 }
 
-/// The refresh throttle: the label re-reads HEAD at most once per this
-/// period (and immediately whenever the session cwd moves — the `/cd` face
-/// never waits out the throttle).
-pub(crate) const BRANCH_LABEL_TTL: std::time::Duration = std::time::Duration::from_millis(500);
-
 impl BranchLabel {
-    /// Reads the label for `cwd` now (the boot face and the `/cd` reroot).
+    /// Reads the label for `cwd` now (the boot face, before the UI is live,
+    /// and the seed the poller starts from).
     pub(crate) fn at(cwd: &std::path::Path) -> Self {
-        Self::read_at(cwd, std::time::Instant::now())
-    }
-
-    fn read_at(cwd: &std::path::Path, now: std::time::Instant) -> Self {
         let mut label = Self {
             cwd: cwd.to_path_buf(),
             label: String::new(),
-            read_at: now,
             head_stamp: None,
             #[cfg(test)]
             reads: 0,
@@ -1178,13 +1184,14 @@ impl BranchLabel {
     ///   could not model): the fallback name would then be frozen.
     ///
     /// Caching either froze the footer for the rest of the session.
-    fn reread(&mut self, cwd: &std::path::Path, stamp: Option<HeadStamp>) -> bool {
+    fn reread(&mut self, cwd: &std::path::Path, stamp: Option<HeadStamp>) -> SyncOutcome {
         self.count_read();
         let git = git_branch(cwd);
         let read_ok = git.is_some();
         let next = git.unwrap_or_else(|| short_dir_name(cwd));
         let moved = next != self.label;
         self.label = next;
+        self.cwd = cwd.to_path_buf();
         self.head_stamp = match (read_ok, stamp) {
             (true, Some(HeadStamp::Head(content))) => Some(HeadStamp::Head(content)),
             // The one failed read that IS stable: no repository anywhere, so
@@ -1192,37 +1199,38 @@ impl BranchLabel {
             (false, Some(HeadStamp::NoRepo)) => Some(HeadStamp::NoRepo),
             _ => None,
         };
-        moved
+        if moved {
+            SyncOutcome::Moved
+        } else {
+            SyncOutcome::ReadUnchanged
+        }
     }
 
-    /// Re-reads the label when the cwd moved or the TTL elapsed; otherwise
-    /// keeps the cached read (the periodic-refresh throttle). Returns whether
-    /// the label MOVED — the idle tick loops until this is true, so an
-    /// unchanged HEAD produces no wake and therefore no repaint.
-    pub(crate) fn sync(&mut self, cwd: &std::path::Path, now: std::time::Instant) -> bool {
+    /// Re-reads the label when the cwd moved or HEAD's stamp changed;
+    /// otherwise keeps the cached read. The CALLER paces this — the poller's
+    /// `park_timeout` is the only clock, so an unchanged HEAD costs one stamp
+    /// read and no `git` process.
+    pub(crate) fn sync(&mut self, cwd: &std::path::Path) -> SyncOutcome {
         if cwd != self.cwd {
-            let previous = std::mem::replace(self, Self::read_at(cwd, now));
-            return previous.label != self.label;
+            let stamp = HeadStamp::of(cwd);
+            return self.reread(cwd, stamp);
         }
-        if now.saturating_duration_since(self.read_at) < BRANCH_LABEL_TTL {
-            return false;
-        }
-        self.read_at = now;
         // The cost guard: an unchanged HEAD cannot have moved the label, so
-        // the `git` spawn is skipped entirely — an idle session then spends
-        // a few metadata reads per tick, not a process launch. Stamped BEFORE
-        // the label read, so a switch racing it is caught next tick.
+        // the `git` spawn is skipped entirely. Stamped BEFORE the label read,
+        // so a switch racing it is caught on the next beat.
         let stamp = HeadStamp::of(cwd);
         if let Some(previous) = self.head_stamp.as_ref()
             && stamp.as_ref() == Some(previous)
         {
-            return false;
+            return SyncOutcome::Skipped;
         }
         self.reread(cwd, stamp)
     }
 
     /// The label as it stands (a git branch short name, or the cwd short
-    /// name outside a repository).
+    /// name outside a repository). Test-only: production reads the published
+    /// [`BranchSnapshot`] through [`BranchShare`], never a live label.
+    #[cfg(test)]
     pub(crate) fn label(&self) -> &str {
         &self.label
     }
@@ -1234,21 +1242,311 @@ impl BranchLabel {
         self.reads
     }
 
-    /// Counts one label read (test builds only — the read counter exists to
-    /// witness the cost guard).
+    /// Counts one label read (test builds only).
     #[cfg(test)]
     fn count_read(&mut self) {
-        self.reads += 1;
+        self.reads = self.reads.saturating_add(1);
     }
 
-    /// The production face of [`Self::count_read`]: nothing to count. It still
-    /// takes `&mut self` so the call site reads identically in both builds.
+    /// The production face of [`Self::count_read`]: nothing to count. The
+    /// signature is shared with the test build so the call site reads the
+    /// same either way.
     #[cfg(not(test))]
     #[expect(
         clippy::unused_self,
         reason = "the signature must match the test build's counter so the call site is shared"
     )]
     const fn count_read(&mut self) {}
+
+    /// The published form of this label.
+    fn snapshot(&self) -> BranchSnapshot {
+        BranchSnapshot {
+            cwd: self.cwd.clone(),
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// The point the poller publishes: the label together with the directory it
+/// describes. Carrying the cwd is what lets a consumer refuse a snapshot
+/// taken before a `/cd` that has not been re-read yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchSnapshot {
+    cwd: PathBuf,
+    label: String,
+}
+
+/// How often the poller re-reads HEAD. The poller's own beat is the ONLY
+/// throttle: `refresh_stats` runs on every wake and the mid-turn ticker every
+/// 100 ms, so a read per call would spawn `git` per keystroke. Half a second
+/// keeps an out-of-session `git switch` effectively immediate (the boot face
+/// measured 0.76–1.03 s for the whole switch), and `/cd` does not wait for a
+/// beat at all — [`BranchShare::nudge`] wakes the thread at once.
+pub(crate) const BRANCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The TUI-side face of the poller: a published snapshot, never a read.
+///
+/// Every method here is filesystem-free and process-free by construction —
+/// that is the whole point of the split, and the structural guard pins it
+/// (no `HeadStamp::of` / `git_branch` outside the poller thread).
+#[derive(Debug, Clone)]
+pub(crate) struct BranchShare {
+    shared: Arc<BranchShared>,
+}
+
+#[derive(Debug)]
+struct BranchShared {
+    snapshot: std::sync::RwLock<Option<BranchSnapshot>>,
+    /// Fires when the published label MOVED (a `/cd` landing on the same
+    /// branch name is not a move: nothing visible changed).
+    moved: tokio::sync::Notify,
+    /// The `/cd` face's request for an immediate re-read.
+    refresh_now: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+    /// Set by the thread right before it returns (the bounded-join witness).
+    finished: std::sync::atomic::AtomicBool,
+    /// Label reads the thread has performed (the cost guard's witness; the
+    /// boot read is the seed, so callers subtract it).
+    #[cfg(test)]
+    reads: std::sync::RwLock<u32>,
+    /// The poller's own handle, so `nudge` and `Drop` can unpark it.
+    parker: std::sync::Mutex<Option<std::thread::Thread>>,
+}
+
+impl BranchShare {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(BranchShared {
+                snapshot: std::sync::RwLock::new(None),
+                moved: tokio::sync::Notify::new(),
+                refresh_now: std::sync::atomic::AtomicBool::new(false),
+                stop: std::sync::atomic::AtomicBool::new(false),
+                finished: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                reads: std::sync::RwLock::new(0),
+                parker: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    /// The label the poller published for `cwd`, or `None` while no snapshot
+    /// covers it — the caller then keeps the previous frame rather than
+    /// blanking the footer (a `/cd` whose nudge has not landed yet).
+    pub(crate) fn label_for(&self, cwd: &std::path::Path) -> Option<String> {
+        let snapshot = shadow_protocol::lock::read(&self.shared.snapshot);
+        snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.cwd == cwd)
+            .map(|snapshot| snapshot.label.clone())
+    }
+
+    /// Asks the poller to re-read now instead of at its next beat. Safe
+    /// before the thread starts: the body checks the flag before parking.
+    pub(crate) fn nudge(&self) {
+        self.shared
+            .refresh_now
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.unpark();
+    }
+
+    /// Resolves when the poller publishes a MOVED label. `notify_one` (not
+    /// `notify_waiters`) is deliberate: a move published while nobody waits
+    /// leaves a permit, so the next `moved()` returns at once instead of the
+    /// change waiting for an unrelated keystroke.
+    pub(crate) async fn moved(&self) {
+        self.shared.moved.notified().await;
+    }
+
+    fn unpark(&self) {
+        let parker = shadow_protocol::lock::lock(&self.shared.parker);
+        if let Some(thread) = parker.as_ref() {
+            thread.unpark();
+        }
+    }
+}
+
+/// Owns the thread that reads the label. Dropping it stops the thread.
+pub(crate) struct BranchPoller {
+    share: BranchShare,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BranchPoller {
+    /// Starts the poller over the shared cwd slot, seeded with the boot read
+    /// so the first frame already carries a label. The slot is shared, so a
+    /// `/cd` reaches the next beat with no extra plumbing.
+    pub(crate) fn spawn(cwd: shadow_core::toolkit::CwdSlot, boot: BranchLabel) -> Self {
+        Self::spawn_at(cwd, boot, BRANCH_POLL_INTERVAL)
+    }
+
+    /// The interval is injectable so a test can make the beat unreachable and
+    /// prove the NUDGE (not the clock) produced the read.
+    fn spawn_at(
+        cwd: shadow_core::toolkit::CwdSlot,
+        boot: BranchLabel,
+        interval: std::time::Duration,
+    ) -> Self {
+        let share = BranchShare::new();
+        let shared = Arc::clone(&share.shared);
+        let spawned = std::thread::Builder::new()
+            .name("shadow-branch".to_owned())
+            .spawn(move || poll_loop(&shared, &cwd, boot, interval));
+        Self {
+            share,
+            thread: match spawned {
+                Ok(handle) => Some(handle),
+                // A failed spawn is reported by the caller (the footer keeps
+                // the boot label); there is no thread to stop.
+                Err(error) => {
+                    tracing::warn!(%error, "footer branch poller thread failed to start");
+                    None
+                }
+            },
+        }
+    }
+
+    /// Whether the poller thread actually started.
+    pub(crate) fn started(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// The cloneable reader face.
+    pub(crate) fn share(&self) -> BranchShare {
+        self.share.clone()
+    }
+
+    /// Starts a poller with an explicit beat (tests only: a beat that never
+    /// fires is what proves the nudge, and a short beat is what proves the
+    /// cost guard).
+    #[cfg(test)]
+    pub(crate) fn spawn_at_for_test(
+        cwd: shadow_core::toolkit::CwdSlot,
+        boot: BranchLabel,
+        interval: std::time::Duration,
+    ) -> Self {
+        Self::spawn_at(cwd, boot, interval)
+    }
+
+    /// How many beats performed a label READ (a skipped beat is not a read).
+    /// Surfaced through the poller so the cost guard is measurable from the
+    /// outside; the poller publishes it in `BranchSnapshot`'s sibling slot.
+    #[cfg(test)]
+    pub(crate) fn label_reads_for_test(&self) -> u32 {
+        shadow_protocol::lock::read(&self.share.shared.reads).saturating_sub(1)
+    }
+}
+
+impl BranchShare {
+    /// A poller-less reader face for tests that only need the type (a route
+    /// fixture never reads the label). Its snapshot is empty, so `label_for`
+    /// answers `None` and callers keep their previous frame — exactly the
+    /// production behaviour before the first beat.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new()
+    }
+
+    /// Publishes a label for `cwd` without a thread — the consumer-side
+    /// tests need a snapshot but must not start one (the point of those
+    /// tests is that reading it touches no filesystem).
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, cwd: &std::path::Path, label: &str) {
+        *shadow_protocol::lock::write(&self.shared.snapshot) = Some(BranchSnapshot {
+            cwd: cwd.to_path_buf(),
+            label: label.to_owned(),
+        });
+    }
+}
+
+/// The poller body: a beat (or a nudge), one read, one publish.
+///
+/// Every filesystem touch and every `git` spawn in the branch-label feature
+/// happens on THIS thread, which is why a hung mount cannot freeze the UI.
+fn poll_loop(
+    shared: &BranchShared,
+    cwd: &shadow_core::toolkit::CwdSlot,
+    mut label: BranchLabel,
+    interval: std::time::Duration,
+) {
+    set_parker(shared);
+    // Publish the boot read at once: the first frame must not show an empty
+    // branch segment while waiting out the first beat.
+    let mut published = label.snapshot();
+    *shadow_protocol::lock::write(&shared.snapshot) = Some(published.clone());
+    loop {
+        if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        // A nudge skips the wait entirely; an unpark that arrives after the
+        // swap still lands (park consumes the token immediately).
+        if !shared
+            .refresh_now
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            std::thread::park_timeout(interval);
+            if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        let outcome = label.sync(&cwd.get());
+        record_reads(shared, &label);
+        let snapshot = label.snapshot();
+        if snapshot == published {
+            continue;
+        }
+        *shadow_protocol::lock::write(&shared.snapshot) = Some(snapshot.clone());
+        published = snapshot;
+        // Only a MOVE wakes the loop: a cwd move that lands on the same name
+        // changes nothing on screen, so it must not repaint.
+        if outcome == SyncOutcome::Moved {
+            shared.moved.notify_one();
+        }
+    }
+    shared
+        .finished
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Registers the running thread's handle so `nudge` and `Drop` can unpark it.
+fn set_parker(shared: &BranchShared) {
+    let mut parker = shadow_protocol::lock::lock(&shared.parker);
+    *parker = Some(std::thread::current());
+}
+
+/// Publishes the thread's read count (the cost guard's witness, test builds
+/// only).
+#[cfg(test)]
+fn record_reads(shared: &BranchShared, label: &BranchLabel) {
+    *shadow_protocol::lock::write(&shared.reads) = label.reads();
+}
+
+/// The production face of [`record_reads`]: nothing to publish.
+#[cfg(not(test))]
+const fn record_reads(_shared: &BranchShared, _label: &BranchLabel) {}
+
+impl Drop for BranchPoller {
+    fn drop(&mut self) {
+        self.share
+            .shared
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.share.unpark();
+        // Bounded wait, then detach. Joining unconditionally would let a
+        // poller stuck inside a hung mount hold the session's exit — the very
+        // freeze this split exists to prevent. In the normal path the thread
+        // sees the stop on its next wake, so this exits within ~2 ms.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !self
+            .share
+            .shared
+            .finished
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.thread = None;
+    }
 }
 
 #[cfg(test)]
