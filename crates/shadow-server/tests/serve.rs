@@ -51,6 +51,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        sessions: None,
     }
 }
 
@@ -76,6 +77,8 @@ struct Fixture {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     store: Arc<SessionStore>,
     session_id: String,
+    /// The driver's own current-session cell (what the HTTP faces report).
+    session_pointer: shadow_server::driver::SessionPointer,
     /// The project root the audit path resolved against (exposed so the
     /// audit scenarios compute the exact file the driver writes).
     project_root: std::path::PathBuf,
@@ -213,8 +216,18 @@ impl Fixture {
         // Contract 231 revision (2026-10-03 F-4): the SAME gate arcs the
         // Fixture exposes ride into the driver, so the turn task's tail
         // releases what a dead turn left parked.
-        .with_park_gates(approvals.clone(), questions.clone());
-        let session_id = serve_harness.session_id().to_owned();
+        .with_park_gates(approvals.clone(), questions.clone())
+        // The activation face: the REAL resume semantics live in the CLI
+        // assembly (message reconstruction, usage anchor, directory restore,
+        // prompt rebuild) and are covered by the CLI's own resume tests. This
+        // fixture installs a seed that records the call, so the transport
+        // scenarios here prove the HAND-OFF (id resolution, single-flight,
+        // pointer publication) without pretending to be the resume itself.
+        .with_activate_seed(Arc::new(|_agent, _target| Ok(())));
+        let session_id = serve_harness.session_id();
+        // The SAME pointer cell the driver writes: a fixture-built pointer
+        // would let the HTTP faces report a session the driver never drives.
+        let session_pointer = serve_harness.session_pointer();
         // Every fixture's work dir is exposed (2026-10-03 F-13): the deny
         // scenarios assert the refused tool never created its marker there.
         let work_dir = Some(dir.path().join("work"));
@@ -226,6 +239,7 @@ impl Fixture {
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             store,
             session_id,
+            session_pointer,
             project_root,
             work_dir,
             debug: None,
@@ -444,6 +458,14 @@ impl Fixture {
             next_connection: Arc::new(AtomicU64::new(0)),
             metrics,
             debug: debug_bus,
+            // The scripted fixtures carry a real store, so the history face
+            // is available to them: the transport scenarios that assert the
+            // session file also read it back through the same HTTP surface
+            // an operator uses.
+            sessions: Some(shadow_server::SessionFace {
+                store: Arc::clone(&self.store),
+                session: Arc::clone(&self.session_pointer),
+            }),
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -818,38 +840,54 @@ async fn test_webui_versioned_asset_url_resolves_by_bare_path() {
         "no-cache"
     );
     let html = index.text().await.expect("index body");
-    let versioned = html
-        .split("src=\"")
-        .nth(1)
-        .expect("script tag")
-        .split('"')
-        .next()
-        .expect("script URL")
-        .to_owned();
+    // EVERY module script the page loads, not just the first: the shell grew
+    // past one file (model / render / app), and a versioned URL that 404s on
+    // any of them leaves the page half-dead while the first one answers.
+    let scripts: Vec<String> = html
+        .match_indices("src=\"")
+        .map(|(at, marker)| &html[at + marker.len()..])
+        .map(|rest| rest.split('"').next().unwrap_or_default().to_owned())
+        .filter(|url| {
+            // A versioned asset URL carries `?v=...`; the extension sits
+            // before it, so parse the path out instead of matching the tail.
+            let path = url.split('?').next().unwrap_or_default();
+            std::path::Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        })
+        .collect();
     assert!(
-        versioned.starts_with("/app.js?v="),
-        "the index references a versioned script URL: {versioned}"
+        scripts.iter().any(|url| url.starts_with("/app.js?v=")),
+        "the index references a versioned app script: {scripts:?}"
     );
-    let script = http()
-        .get(format!("http://{addr}{versioned}"))
-        .send()
-        .await
-        .expect("versioned script answered");
-    assert_eq!(script.status(), StatusCode::OK);
-    assert_eq!(
-        script
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .expect("script content type"),
-        "application/javascript; charset=utf-8"
-    );
-    assert_eq!(
-        script
-            .headers()
-            .get(axum::http::header::CACHE_CONTROL)
-            .expect("script cache header"),
-        "public, max-age=31536000, immutable"
-    );
+    for versioned in scripts {
+        assert!(
+            versioned.contains(".js?v="),
+            "every script URL is versioned (cache-busting is not optional hot reload): {versioned}"
+        );
+        let script = http()
+            .get(format!("http://{addr}{versioned}"))
+            .send()
+            .await
+            .expect("versioned script answered");
+        assert_eq!(script.status(), StatusCode::OK, "{versioned}");
+        assert_eq!(
+            script
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .expect("script content type"),
+            "application/javascript; charset=utf-8",
+            "{versioned}"
+        );
+        assert_eq!(
+            script
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .expect("script cache header"),
+            "public, max-age=31536000, immutable",
+            "{versioned}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1939,7 +1977,7 @@ async fn test_serve_failed_turn_classified_error_stream() {
         shadow_protocol::StartupProfile::Full,
     )
     .expect("creates");
-    let session_id = serve_harness.session_id().to_owned();
+    let session_id = serve_harness.session_id();
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2892,7 +2930,7 @@ async fn test_serve_assembles_with_minimal_profile() {
         shadow_protocol::StartupProfile::Minimal,
     )
     .expect("session creates");
-    let loaded = store.resume(serve_harness.session_id()).expect("resumes");
+    let loaded = store.resume(&serve_harness.session_id()).expect("resumes");
     assert_eq!(
         loaded.header.startup_profile,
         shadow_protocol::StartupProfile::Minimal,
@@ -2951,6 +2989,7 @@ async fn test_minimal_webui_shows_marker() {
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        sessions: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -4329,4 +4368,350 @@ async fn test_serve_wedged_submitter_does_not_stall_the_turn() {
             None => break,
         }
     }
+}
+
+// --- Contract 192 on the remote surface: the session history and switch face ---
+
+/// Asserts a response carries no filesystem path. The store's `Display` names
+/// the absolute path it failed on, and a browser response must never carry a
+/// map of the operator's machine.
+fn assert_no_path_leak(body: &str) {
+    for marker in ["/home/", "/tmp/", "/var/", "\\Users\\"] {
+        assert!(
+            !body.contains(marker),
+            "the response must not carry a filesystem path: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_sessions_list_requires_the_token() {
+    // The history face carries conversation content — prompts, tool
+    // arguments (which can hold file bodies), model names. It sits behind the
+    // SAME token gate as `/ws`; a second, weaker check would be a hole.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    for url in [
+        format!("http://{addr}/api/sessions"),
+        format!("http://{addr}/api/sessions/{}/events", fixture.session_id),
+    ] {
+        let response = http().get(&url).send().await.expect("answered");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "an unauthenticated history read is refused: {url}"
+        );
+    }
+    let activated = http()
+        .post(format!(
+            "http://{addr}/api/sessions/{}/activate",
+            fixture.session_id
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        activated.status(),
+        StatusCode::UNAUTHORIZED,
+        "an unauthenticated switch is refused"
+    );
+}
+
+#[tokio::test]
+async fn test_sessions_list_names_the_current_session() {
+    // The client must be able to tell the DRIVEN session from a merely
+    // listed one: without that, clicking a row cannot decide whether to show
+    // the composer.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let list: serde_json::Value = http()
+        .get(format!("http://{addr}/api/sessions?token=t"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        list["current_session_id"], fixture.session_id,
+        "the driven session is named in the list face"
+    );
+    let rows = list["sessions"].as_array().expect("rows");
+    assert!(
+        rows.iter().any(|row| row["id"] == fixture.session_id),
+        "the driven session lists: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_session_events_serve_the_tail_window_with_file_seqs() {
+    // The window's cursor is the FILE's dense seq, never the transport's
+    // counter: the two are different sequences, and a client that pages with
+    // wire seqs requests a window that does not exist.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let socket = connect(addr, "t").await;
+    let mut socket = socket;
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "user_input", "text": "go"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("sends");
+    // Drive the turn to completion so the batch is persisted.
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), socket.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let frame: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if frame["type"] == "turn_completed" {
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("the turn ends with its boundary: {other:?}"),
+        }
+    }
+    let body: serde_json::Value = http()
+        .get(format!(
+            "http://{addr}/api/sessions/{}/events?token=t&limit=3",
+            fixture.session_id
+        ))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    let events = body["events"].as_array().expect("events");
+    assert_eq!(events.len(), 3, "the page honours its limit: {body}");
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|event| event["seq"].as_u64().expect("file seq"))
+        .collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "file seqs are dense, so a page is contiguous: {seqs:?}"
+    );
+    assert_eq!(
+        body["first_seq"].as_u64(),
+        seqs.first().copied(),
+        "first_seq names the window's own head"
+    );
+    assert_eq!(
+        body["last_seq"].as_u64(),
+        seqs.last().copied(),
+        "last_seq names the window's own tail"
+    );
+    assert_eq!(
+        body["has_more_before"], true,
+        "the first turn is longer than one page"
+    );
+    assert_eq!(body["has_more_after"], false, "the tail has nothing newer");
+}
+
+#[tokio::test]
+async fn test_session_events_refuses_bad_queries_and_ids() {
+    // Refusal, not silent truncation: a client asking for something the wire
+    // shape cannot express must see a 400, never a page that quietly is not
+    // what it asked for.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    for query in [
+        "limit=0".to_owned(),
+        "limit=100000".to_owned(),
+        "before=5&after=6".to_owned(),
+    ] {
+        let response = http()
+            .get(format!(
+                "http://{addr}/api/sessions/{}/events?token=t&{query}",
+                fixture.session_id
+            ))
+            .send()
+            .await
+            .expect("answered");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "a contradictory or over-wide page is refused: {query}"
+        );
+    }
+    // A traversal-shaped id costs a 400 before any store probe runs. The path
+    // is URL-encoded so the router (not a client) is what refuses it.
+    let response = http()
+        .get(format!(
+            "http://{addr}/api/sessions/..%2F..%2Fetc%2Fpasswd/events?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "an escape-shaped id is refused by the charset rule"
+    );
+    let body = response.text().await.expect("body");
+    assert_no_path_leak(&body);
+}
+
+#[tokio::test]
+async fn test_session_events_reports_a_degraded_session_without_content() {
+    // A row the list face already calls degraded must not start serving
+    // content through the event face: the two surfaces agree or an operator
+    // resumes a session the picker told them was unreadable.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let unknown = "0198c0de-0000-7000-8000-00000000dead";
+    let response = http()
+        .get(format!(
+            "http://{addr}/api/sessions/{unknown}/events?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.text().await.expect("body");
+    assert!(body.contains("not_found"), "{body}");
+    assert_no_path_leak(&body);
+}
+
+#[tokio::test]
+async fn test_activate_switches_the_driven_session() {
+    // The switch is the whole point: after it the process's next turn
+    // appends to the target, and every id-keyed face reports the new id.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    // A second, EMPTY session in the same store: the switch has somewhere to
+    // go, and it is not the one the fixture started on.
+    let target = fixture
+        .store
+        .create("phase3-model", shadow_protocol::StartupProfile::Full)
+        .expect("creates a second session");
+    assert_ne!(target, fixture.session_id);
+    let body: serde_json::Value = http()
+        .post(format!(
+            "http://{addr}/api/sessions/{target}/activate?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(body["session_id"], target, "{body}");
+    assert_eq!(
+        body["current_session_id"], target,
+        "every id-keyed face reports the new session: {body}"
+    );
+    let list: serde_json::Value = http()
+        .get(format!("http://{addr}/api/sessions?token=t"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(list["current_session_id"], target);
+    // And a submission lands in the NEW session's file, not the old one.
+    let before = fixture
+        .store
+        .session_event_count(&fixture.session_id)
+        .expect("counts the original");
+    let socket = connect(addr, "t").await;
+    let mut socket = socket;
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "user_input", "text": "after the switch"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("sends");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), socket.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let frame: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if frame["type"] == "turn_completed" {
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("the turn ends with its boundary: {other:?}"),
+        }
+    }
+    let after_original = fixture
+        .store
+        .session_event_count(&fixture.session_id)
+        .expect("counts the original");
+    assert_eq!(
+        after_original, before,
+        "the turn did not land in the session we switched AWAY from"
+    );
+    assert!(
+        fixture
+            .store
+            .session_event_count(&target)
+            .expect("counts the target")
+            > 0,
+        "the turn landed in the session we switched TO"
+    );
+}
+
+#[tokio::test]
+async fn test_activate_refuses_unknown_and_busy() {
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let unknown = "0198c0de-0000-7000-8000-00000000beef";
+    let response = http()
+        .post(format!(
+            "http://{addr}/api/sessions/{unknown}/activate?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "an unknown id is refused"
+    );
+    // A turn in flight owns the session: swapping the conversation under it
+    // would corrupt both the running turn and the file it persists into.
+    let fixture = Arc::new(Fixture::delayed_single(std::time::Duration::from_millis(
+        1500,
+    )));
+    let addr = fixture.spawn("t").await;
+    let other = fixture
+        .store
+        .create("phase3-model", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    let mut socket = connect(addr, "t").await;
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "user_input", "text": "hold the slot"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("sends");
+    // Wait until the driver reports the slot held, not by sleeping blind.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !fixture.runner.is_in_flight() {
+        assert!(std::time::Instant::now() < deadline, "the turn admits");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let response = http()
+        .post(format!(
+            "http://{addr}/api/sessions/{other}/activate?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a switch mid-turn is refused"
+    );
+    let body: serde_json::Value = response.json().await.expect("json");
+    assert_eq!(body["error"], "busy");
 }

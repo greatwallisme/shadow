@@ -1086,6 +1086,24 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 处理
   那么 停机等 in-flight 的轮末 dream 收完；回合尾部收割重唤醒完成（serve 面原先完全没有排空）
 
+场景: 真二进制的首页可用
+  测试:
+    过滤: test_real_serve_binary_serves_a_usable_webui
+  层级: 集成
+  假设 `shadow` 二进制以 `serve` 启动并绑定临时端口
+  当 打开其首页
+  那么 首页带空态且控制台干净——这一条覆盖 CLI 装配（进程内路由测不到装配断线）
+
+场景: 切换会话注入真实 resume 语义
+  测试:
+    过滤: test_activate_seed_resumes_the_target_conversation
+  层级: 集成
+  假设 一个「有提示与目录记录」的会话、一个全新的空 agent，以及一次装配注入的激活闭包
+  当 激活闭包按目标会话 id 运行
+  那么 目标会话的提示成为对话历史的一部分；额外工作目录按目标会话的记录**替换**（contract 232）；
+    额外指令层在该会话的信任口径下被重新合成（闭包恢复的是集合，合成是闭包自己的职责）。
+    这条断言跑的是**真实闭包**而不是夹具——夹具只能证明交接成功，而 resume 本身才是会错的那一半
+
 <!-- 来源: shadow-030 vault 命令行 -->
 
 ### Rule: cli-vault — vault 子命令

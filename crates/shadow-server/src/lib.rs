@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{State, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -37,7 +37,7 @@ use shadow_protocol::{Event, EventKind};
 use shadow_webui::WebAssets;
 
 use crate::auth::{TokenAuth, token_from_query};
-use crate::driver::ServeRunner;
+use crate::driver::{ActivateError, ServeRunner, SessionPointer};
 
 /// The `/metrics` snapshot source (REQ-SHADOW-047-SERVE): a host-supplied
 /// closure producing the JSON body, so the transport stays free of any
@@ -50,6 +50,26 @@ pub struct MetricsSource(pub Arc<dyn Fn() -> serde_json::Value + Send + Sync>);
 impl std::fmt::Debug for MetricsSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MetricsSource(..)")
+    }
+}
+
+/// The read/switch face over this serve process's session store.
+///
+/// The transport is not the store's owner — the CLI assembly is — so the
+/// handler set receives exactly what it needs: the store it may READ, and the
+/// one pointer cell every id-keyed face already shares (so the HTTP faces and
+/// persistence can never disagree about which session is current).
+#[derive(Clone)]
+pub struct SessionFace {
+    /// The store this process appends to (read-only from here).
+    pub store: Arc<shadow_rollout::SessionStore>,
+    /// The shared current-session cell (see [`SessionPointer`]).
+    pub session: SessionPointer,
+}
+
+impl std::fmt::Debug for SessionFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionFace").finish_non_exhaustive()
     }
 }
 
@@ -131,6 +151,11 @@ pub struct ServeState {
     /// subscribes to; `None` when the session emits no trace rows, and the
     /// channel then closes immediately with an explanatory frame.
     pub debug: Option<std::sync::Arc<shadow_debug::BroadcastSink>>,
+    /// The session history/switch face (contract 192 on the remote
+    /// surface); `None` for a store-less entry point, and the `/api/sessions`
+    /// endpoints then answer `503 no_session_store` — a different operator
+    /// fact from "this session does not exist".
+    pub sessions: Option<SessionFace>,
 }
 
 impl Clone for ServeState {
@@ -152,6 +177,7 @@ impl Clone for ServeState {
             next_connection: Arc::clone(&self.next_connection),
             metrics: self.metrics.clone(),
             debug: self.debug.clone(),
+            sessions: self.sessions.clone(),
         }
     }
 }
@@ -216,6 +242,35 @@ pub fn router(state: ServeState) -> Router {
         .route(
             "/ws/debug",
             get(ws_debug_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
+        // Contract 192 on the remote surface: the session list and one
+        // session's event window. Both carry conversation content — prompts,
+        // tool arguments (which can hold file bodies), model names — so they
+        // sit behind the SAME token gate as `/ws`. Never a second, weaker
+        // check: the history face is the live face's content, replayed.
+        .route(
+            "/api/sessions",
+            get(sessions_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
+        .route(
+            "/api/sessions/{id}/events",
+            get(session_events_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
+        // Switching the driven session is a WRITE: it changes which file the
+        // next turn appends to, so it takes the token gate AND is the only
+        // `/api/sessions` surface that is not a GET.
+        .route(
+            "/api/sessions/{id}/activate",
+            axum::routing::post(activate_handler).layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 token_auth_middleware,
             )),
@@ -298,6 +353,282 @@ async fn meta_handler(State(state): State<ServeState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "startup_profile": state.startup_profile.as_str(),
     }))
+}
+
+/// The list-face row shape (contract 192): the same facts the CLI picker
+/// renders, projected for the browser. Every field is read-side metadata; the
+/// projection adds nothing the store did not already resolve.
+#[derive(serde::Serialize)]
+struct SessionRow {
+    id: String,
+    title: Option<String>,
+    title_source: Option<String>,
+    first_prompt: Option<String>,
+    model: String,
+    created_at: String,
+    modified: String,
+    size: u64,
+    event_count: u64,
+    closed: bool,
+    parent_id: Option<String>,
+    /// `oversized` / `corrupt` / `too-new`, or absent on a healthy row — the
+    /// store's own words, never re-derived here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded: Option<String>,
+}
+
+fn session_row(summary: &shadow_rollout::SessionSummary) -> SessionRow {
+    SessionRow {
+        id: summary.session_id.clone(),
+        title: summary.title.as_ref().map(|title| title.title.clone()),
+        title_source: summary.title.as_ref().map(|title| title.source.to_owned()),
+        first_prompt: summary.first_prompt.clone(),
+        model: summary.model.clone(),
+        created_at: summary.created_at.to_rfc3339(),
+        modified: system_time_rfc3339(summary.modified),
+        size: summary.size,
+        event_count: summary.event_count,
+        closed: summary.closed,
+        parent_id: summary.parent_id.clone(),
+        degraded: summary.degraded.map(|d| d.reason().to_owned()),
+    }
+}
+
+/// One `SystemTime` as RFC3339. A pre-epoch mtime is reported as the epoch:
+/// the alternative is an error where the only thing at stake is an ordering
+/// hint the row already carries in `size` and `event_count`.
+fn system_time_rfc3339(time: std::time::SystemTime) -> String {
+    let stamp: chrono::DateTime<chrono::Utc> = time.into();
+    stamp.to_rfc3339()
+}
+
+/// The wire word for one store error. The store's `Display` carries absolute
+/// paths (a filesystem map of the operator's machine), so it never reaches a
+/// response body.
+const fn store_error_kind(error: &shadow_rollout::SessionError) -> &'static str {
+    use shadow_rollout::SessionError as E;
+    match error {
+        E::NotFound { .. } => "not_found",
+        E::SessionIdInvalid { .. } => "invalid_session_id",
+        E::TooLarge { .. } => "too_large",
+        E::VersionTooNew { .. } => "too_new",
+        E::Corrupt { .. } => "corrupt",
+        E::Io { .. }
+        | E::UnknownParent { .. }
+        | E::ForkPointRequired { .. }
+        | E::ForkChainTooDeep { .. }
+        | E::ForkCycle { .. } => "io",
+    }
+}
+
+/// The HTTP status for one store error: 404 for a missing id, 400 for an id
+/// the charset rule refuses (a client-side bug, not a missing session), 413
+/// for an over-limit file, 409 for a session that exists but cannot be read
+/// (a real operator fact: the row is listed as degraded), 500 otherwise.
+const fn store_error_status(error: &shadow_rollout::SessionError) -> StatusCode {
+    use shadow_rollout::SessionError as E;
+    match error {
+        E::NotFound { .. } => StatusCode::NOT_FOUND,
+        E::SessionIdInvalid { .. } => StatusCode::BAD_REQUEST,
+        E::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        E::VersionTooNew { .. } | E::Corrupt { .. } => StatusCode::CONFLICT,
+        E::Io { .. }
+        | E::UnknownParent { .. }
+        | E::ForkPointRequired { .. }
+        | E::ForkChainTooDeep { .. }
+        | E::ForkCycle { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn store_error_response(error: &shadow_rollout::SessionError) -> axum::response::Response {
+    (
+        store_error_status(error),
+        Json(serde_json::json!({ "error": store_error_kind(error) })),
+    )
+        .into_response()
+}
+
+/// The `503` a store-less entry point answers: "this instance has no session
+/// face" is a different operator fact from "that session does not exist", and
+/// folding them together would send an operator hunting for a session that is
+/// right there.
+fn no_session_store() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "no_session_store" })),
+    )
+        .into_response()
+}
+
+/// The current session id, published for the client so it can tell the driven
+/// session from a merely-listed one.
+fn current_session_id(state: &ServeState) -> Option<String> {
+    let face = state.sessions.as_ref()?;
+    Some(match face.session.read() {
+        Ok(id) => id.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    })
+}
+
+/// `GET /api/sessions` — every session in this store, newest activity first
+/// (the store already orders and already degrades the damaged rows).
+async fn sessions_handler(State(state): State<ServeState>) -> axum::response::Response {
+    let Some(face) = state.sessions.as_ref() else {
+        return no_session_store();
+    };
+    let mut summaries = face.store.session_summaries();
+    let current = current_session_id(&state);
+    // The list face skips a header-only root session on purpose (every fresh
+    // session starts as one). That rule is wrong for exactly one row: the
+    // session this process is driving RIGHT NOW — a client joining before the
+    // first turn would otherwise see no row for where it is.
+    if let Some(current_id) = current.as_deref()
+        && !summaries.iter().any(|row| row.session_id == current_id)
+        && let Some(row) = face.store.session_summary_including_empty(current_id)
+    {
+        summaries.insert(0, row);
+    }
+    let rows: Vec<SessionRow> = summaries.iter().map(session_row).collect();
+    Json(serde_json::json!({
+        "current_session_id": current,
+        "sessions": rows,
+    }))
+    .into_response()
+}
+
+/// The `/api/sessions/{id}/events` query. `limit` is clamped to
+/// [`EVENTS_LIMIT_MAX`] by refusal, not truncation: a client asking for
+/// 100,000 gets a 400 it can see, not a page that silently is not what it
+/// asked for. `before` and `after` are mutually exclusive for the same
+/// reason — the wire shape cannot express "both ends at once", and guessing
+/// which one the caller meant would page into the wrong window.
+#[derive(serde::Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+/// The default page size: enough for a screenful of dense turns, small enough
+/// that first paint is one cheap request.
+const EVENTS_LIMIT_DEFAULT: usize = 200;
+
+/// The hard page ceiling. A page is rendered, not archived: past this the
+/// browser cost dominates and the caller should page, not widen.
+const EVENTS_LIMIT_MAX: usize = 500;
+
+/// `GET /api/sessions/{id}/events` — one window of a session's stream.
+async fn session_events_handler(
+    State(state): State<ServeState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<EventsQuery>,
+) -> axum::response::Response {
+    let Some(face) = state.sessions.as_ref() else {
+        return no_session_store();
+    };
+    let Some(anchor) = events_anchor(&query) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_query" })),
+        )
+            .into_response();
+    };
+    let limit = query.limit.unwrap_or(EVENTS_LIMIT_DEFAULT);
+    if limit == 0 || limit > EVENTS_LIMIT_MAX {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_query" })),
+        )
+            .into_response();
+    }
+    let store = Arc::clone(&face.store);
+    let read_id = id.clone();
+    // The scan is a file read: keep it off the runtime worker so a large
+    // session cannot stall the WS fan-out of a running turn.
+    let read =
+        tokio::task::spawn_blocking(move || store.load_window(&read_id, anchor, limit)).await;
+    let window = match read {
+        Ok(Ok(window)) => window,
+        Ok(Err(error)) => return store_error_response(&error),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "io" })),
+            )
+                .into_response();
+        }
+    };
+    // Operator projection on the way out (the live frame's rule, contract
+    // 181/033): the 033 envelope is addressed to the MODEL, and an inline
+    // image reference is a byte payload the browser cannot use. Rendering
+    // either one in a browser shows a plain `ls` as `<external-data>`.
+    let events: Vec<Event> = window
+        .events
+        .into_iter()
+        .map(project_for_operator)
+        .collect();
+    Json(serde_json::json!({
+        "session_id": id,
+        "events": events,
+        "first_seq": window.first_seq,
+        "last_seq": window.last_seq,
+        "has_more_before": window.has_more_before,
+        "has_more_after": window.has_more_after,
+    }))
+    .into_response()
+}
+
+/// Resolves the query into a window anchor. `None` means the request is
+/// contradictory (`before` and `after` together) — the caller answers 400.
+fn events_anchor(query: &EventsQuery) -> Option<shadow_rollout::WindowAnchor> {
+    use shadow_rollout::WindowAnchor;
+    match (query.before, query.after) {
+        (Some(_), Some(_)) => None,
+        (Some(before), None) => Some(WindowAnchor::Before(before)),
+        (None, Some(after)) => Some(WindowAnchor::After(after)),
+        (None, None) => Some(WindowAnchor::Tail),
+    }
+}
+
+/// `POST /api/sessions/{id}/activate` — switch the driven session.
+///
+/// This is the one `/api/sessions` surface that WRITES: after it succeeds the
+/// next turn appends to `{id}` instead of the previously driven session. The
+/// resume semantics themselves live in the injected seed closure (contract
+/// 192 lives in the CLI assembly; the transport must not grow a second,
+/// weaker copy).
+async fn activate_handler(
+    State(state): State<ServeState>,
+    AxumPath(id): AxumPath<String>,
+) -> axum::response::Response {
+    // The charset rule runs before the driver sees the id: an escape-shaped
+    // id must cost a 400, never a store probe.
+    if let Err(error) = shadow_rollout::store::validate_session_id(&id) {
+        return store_error_response(&error);
+    }
+    match state.driver.activate(&id).await {
+        Ok(active) => Json(serde_json::json!({
+            "session_id": active,
+            "current_session_id": current_session_id(&state),
+        }))
+        .into_response(),
+        Err(ActivateError::NotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response(),
+        Err(ActivateError::Busy) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "busy" })),
+        )
+            .into_response(),
+        Err(ActivateError::Seed(_)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "seed_failed" })),
+        )
+            .into_response(),
+        Err(ActivateError::Unavailable) => no_session_store(),
+    }
 }
 
 async fn index_handler(State(state): State<ServeState>) -> impl IntoResponse {
@@ -696,6 +1027,11 @@ async fn emit_error_shared(
 fn session_state_summary(state: &ServeState) -> serde_json::Value {
     serde_json::json!({
         "type": "session_state",
+        // Which session this process currently drives (contract 192 on the
+        // remote surface): after an activation, every OTHER connected tab
+        // learns the switch from this frame instead of silently appending
+        // its next submission to a session its operator is not looking at.
+        "current_session_id": current_session_id(state),
         "turn_in_flight": state.driver.is_in_flight(),
         "pending_approval": state.approvals.pending().map(|ask| {
             serde_json::json!({
@@ -1044,6 +1380,20 @@ async fn ws_session(socket: WebSocket, state: ServeState) {
 /// session JSONL carries keeps its envelope.
 fn renumber(mut event: Event, state: &ServeState) -> Event {
     event.seq = state.next_seq();
+    project_for_operator(event)
+}
+
+/// The operator projection an outbound frame carries: the 033 data-boundary
+/// envelope is addressed to the MODEL (rendering it in a browser showed a
+/// plain `ls` as `<external-data>`), an inline image reference becomes the
+/// byte-free summary the browser can actually render, and an uploaded image
+/// payload strips to nothing (it is already on the session file).
+///
+/// One implementation, two surfaces: the live frame ([`renumber`]) and the
+/// history replay both call this, so a replayed turn looks exactly like the
+/// turn did live. The PERSISTED event is never touched — this runs on the
+/// way out only.
+fn project_for_operator(mut event: Event) -> Event {
     match &mut event.kind {
         EventKind::ToolResult {
             reference: reference @ shadow_protocol::ToolResultRef::Image { .. },

@@ -432,3 +432,73 @@ fan-out 也装到 provider / tool context / loop / store，否则通道只会有
     - 终端路径不挂起：到期限时放弃且不挂起；排空后仍能存活一次；许可交给待发公告（公告不得被饿死）
     - gap 帧不推进重播锚点：锚点不因 gap 帧前移——否则客户端会跳过它其实没收到的帧
     - 记录最后投递的 seq：最后投递的 seq 被记住（续播的锚点）
+### Rule: session-history-face — 会话历史与切换面（contract 192 远程面）
+
+三个只读面加一个写面，全部落在 `/ws` 之外的 HTTP 上：`GET /api/sessions`（列表）、
+`GET /api/sessions/{id}/events`（事件窗口）、`POST /api/sessions/{id}/activate`（切换驱动目标）。
+历史面承载的是**对话内容本身**——提示文本、工具参数（可能含整份文件体）、模型名——所以它必须
+与 `/ws` 共用同一道 token 门，绝不是第二道更弱的检查。切换是唯一的写面：成功后下一回合追加到目标
+会话，因此它同时受单飞槽保护（回合在飞时拒绝，而不是把会话从正在跑的回合脚下换掉）。
+
+分页游标是**会话文件自己的稠密 `seq`**，不是传输层的连接序号；两者是不同的序列，混用会请求一个
+不存在的窗口。仓储层错误一律映射成稳定的 wire 词，绝不把 `Display`（含绝对路径）放进响应体。
+
+场景: 历史面与切换面同受 token 门 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_sessions_list_requires_the_token
+    过滤: test_sessions_list_names_the_current_session
+    层级: 集成
+  假设 历史面与切换面同受 token 门：serve 已启动且有一个当前会话；列表面要能区分「被驱动的」与「仅列出的」：同上
+  当 历史面与切换面同受 token 门：不带 token 请求 `GET /api/sessions`、`GET /api/sessions/{id}/events` 与 `POST /api/sessions/{id}/activate`；列表面要能区分「被驱动的」与「仅列出的」：带 token 请求 `GET /api/sessions`
+  那么 以下各条同时成立：
+    - 历史面与切换面同受 token 门：三个面都答 401（含那个写面——切换是唯一非 GET 的 `/api/sessions` 面）
+    - 列表面要能区分「被驱动的」与「仅列出的」：响应含 `current_session_id` 且等于被驱动的会话，`sessions` 中的行含该 id（缺了它，客户端点了行也无法决定是否显示输入框）
+
+场景: 事件窗口以文件 seq 分页并拒绝表达不了的查询 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_session_events_serve_the_tail_window_with_file_seqs
+    过滤: test_session_events_refuses_bad_queries_and_ids
+    层级: 集成
+  假设 事件窗口以文件 seq 分页并拒绝表达不了的查询：一回合已跑完且批次已落盘；`limit=0`、`limit=100000`、`before` 与 `after` 同时给出，以及一个 URL 编码的穿越形状 id
+  当 事件窗口以文件 seq 分页并拒绝表达不了的查询：请求 `GET /api/sessions/{id}/events?limit=3`；请求上述四种查询
+  那么 以下各条同时成立：
+    - 事件窗口以文件 seq 分页：返回 3 条、`seq` 稠密连续、`first_seq`/`last_seq` 各指名窗口自己的两端、`has_more_before`=true、`has_more_after`=false
+    - 事件窗口拒绝表达不了的查询：四种都答 400 而不是静默截断或猜一端；穿越形状的 id 在任何 store 探针之前就被字符集规则拒掉，且响应体不带路径
+
+场景: 切换驱动目标 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_activate_switches_the_driven_session
+    过滤: test_activate_refuses_unknown_and_busy
+    过滤: test_session_events_reports_a_degraded_session_without_content
+    层级: 集成
+  假设 切换驱动目标：同一 store 内有第二个（空）会话；未知 id 与回合一回合在飞；一个不存在但格式合法的 id
+  当 切换驱动目标：`POST /api/sessions/{target}/activate`，随后提交一回合；未知 id / 回合在飞时再切换；请求该不存在 id 的事件窗口
+  那么 以下各条同时成立：
+    - 切换后下一回合落到目标：响应 `session_id` 与 `current_session_id` 都等于目标，列表面的 `current_session_id` 随之为目标；提交的回合**不**落进被离开的会话（其事件数不变）且目标事件数增长
+    - 未知 id 答 404、回合在飞答 409/`busy`：单飞槽在整段激活期间被持有，会话不会从正在跑的回合脚下被换掉
+    - 不可读的会话不从事件面泄内容：答 404/`not_found`，响应体不带文件系统路径（列表已经把它标成降级，事件面必须同口径）
+
+### Rule: webui-browser-gates — 真浏览器门禁（Phase 0）
+
+资产源面的字符串断言看不见白屏、控制台错误与布局塌陷。这三类缺陷必须在真实浏览器里判定，
+且判定必须能变红——一个不会红的门禁不是门禁。门禁的宿主是服务面（它供出静态资产并起真
+Chromium），所以见证测试在本 crate 的集成测试里；`shadow-webui` 契约只声明它供出的资产形状。
+
+场景: 空时间线不呈现白屏 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_phase0_page_is_not_blank
+    过滤: test_webui_phase0_no_console_errors
+    过滤: test_webui_phase0_screenshot_matches_baseline
+    过滤: test_webui_phase0_assets_keep_their_cache_posture
+    层级: 集成
+  假设 空时间线不呈现白屏：serve 起在临时端口，浏览器首次打开首页且尚无任何事件；控制台零报错：同一次加载；截图与基线逐像素一致：同一页在 1280×900 视口；资产缓存姿态不变：内嵌资产表
+  当 空时间线不呈现白屏：页面加载完成；控制台零报错：页面加载并等待迟到的资源错误；截图与基线逐像素一致：截取视口；资产缓存姿态不变：读取索引与子资源的 Cache-Control
+  那么 以下各条同时成立：
+    - 空时间线不呈现白屏：`#empty-state` 存在且其文本非空（空时间线不得是一张白纸）
+    - 控制台零报错：没有任何异常、`console.error` 或资源 404（`/favicon.ico` 也必须有应答）
+    - 截图与基线逐像素一致：差异像素数为零，并在失败时点名第一个差异坐标
+    - 资产缓存姿态不变：索引为 `no-cache`，内容寻址子资源为同一份 immutable 常量，且索引内含空态

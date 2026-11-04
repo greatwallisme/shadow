@@ -729,3 +729,47 @@ fork / 检查点 / 提交历史：fork 在零点即空前缀、seq 从 1 起、�
   那么 以下各条同时成立：
     - 写入往返与覆盖：依次得到第二次与前一次的内容，且两次写后目标旁都没有 staging 残留
     - 写失败报错且不留残留：返回错误、staging 兄弟文件被清理、目标本身未被触碰（不预测 staging 名——它现在带每调用 序号）
+
+### Rule: event-window — 会话事件窗口分页
+
+场景: 窗口三向取数 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_load_window_tail_returns_the_newest_events
+    过滤: test_load_window_before_pages_up_without_gaps
+    过滤: test_load_window_after_tops_up_from_the_anchor
+    过滤: test_load_window_of_a_header_only_session_is_empty
+    层级: 单元
+  假设 窗口三向取数：一个有 10 条事件的会话；同一会话按 `Before(8)` 向上翻页；同一会话按 `After(2)` 从锚点补齐；一个只有头部的零事件会话
+  当 窗口三向取数：`load_window(Tail, 3)`；`load_window(Before(8), 3)`；`load_window(After(2), 3)`；`load_window(Tail, 10)`
+  那么 以下各条同时成立：
+    - 尾部窗口给最新事件：返回 seq 8..10，`first_seq`=8、`last_seq`=10、`has_more_before`=true、`has_more_after`=false（首屏要的是会话停在哪里，不是从哪里开始）
+    - 向上翻页无空洞：返回 seq 5..7——锚点下方最新的三条，不是最早的——两向 `has_more` 都为 true；若从错的一端驱逐，就会丢掉紧邻锚点的行并翻出一个洞
+    - 从锚点补齐向上：返回 seq 3..5——锚点上方最早的三条，两向 `has_more` 都为 true；若此处改取最新窗口，调用方把锚点推进到 `last_seq` 后会永远重复同一页，永远到不了夹在中间的事件
+    - 只有头部的会话：空事件、`first_seq` 与 `last_seq` 均为 None、两向 `has_more` 均为 false（空窗口不是错误）
+
+场景: 窗口与全量读取同口径 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_load_window_trims_a_torn_tail
+    过滤: test_load_window_rejects_a_too_new_version
+    过滤: test_load_window_rejects_unknown_and_invalid_ids
+    层级: 单元
+  假设 窗口与全量读取同口径：三条事件后追加一行无换行的残 JSON；一个头部版本为 `CURRENT_SESSION_VERSION+1` 的文件；id 为 `../../etc/passwd` 与一个格式合法但不存在的 id
+  当 窗口与全量读取同口径：`load_window(Tail, 2)`；`load_window(Tail, 10)`；分别 `load_window(Tail, 10)`
+  那么 以下各条同时成立：
+    - 撕裂尾被修剪：返回 seq 2..3 而不报 Corrupt（与 `read_session` 共用 contract 052 的同一谓词）；已终止但解析不出的行仍报 Corrupt（真损坏不许被当成撕裂尾吞掉）
+    - 太新的版本被拒：返回 `VersionTooNew` 而不是 `Corrupt`，也不是静默给出错读的事件——版本门在迁移之前，迁移会改写版本号，门放后面就是死代码
+    - 穿越形状与未知 id：前者返回 `SessionIdInvalid`（路径规则在 store，传入输层就不再有第二份），后者返回 `NotFound`
+
+### Rule: live-session-row — 当前会话的空行也列出
+
+场景: 只有头部的当前会话仍有列表行
+  测试:
+    过滤: test_session_summary_including_empty_is_the_picker_row_for_the_live_session
+    层级: 单元
+  假设 一个刚创建、零事件的会话，以及同一个会话追加一条提示之后；另有一个不存在但格式合法的 id
+  当 分别调用 `session_summaries()` 与 `session_summary_including_empty()`
+  那么 列表面按设计跳过只有头部的会话（每个新会话都从这一形态开始），而当前会话面仍给出该行且 `event_count`=0；
+    有内容之后两面给出**同一行**（一个构造，不是第二份投影：`event_count`/`size`/`model`/`closed` 逐项相等）；
+    不存在的 id 在两面都缺席——这个分支放宽的是「只有头部」，不是「是否存在」

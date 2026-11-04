@@ -78,6 +78,46 @@ fn auth_from_env() -> Result<TokenAuth, String> {
     build_serve_auth(token_env, resolver)
 }
 
+/// Builds the resume face the transport calls when an operator switches the
+/// driven session (contract 192 on the remote surface).
+///
+/// The semantics are THIS crate's — message reconstruction, the provider
+/// usage anchor, the additional-directory replace and the prompt-layer
+/// rebuild — so the transport receives them as an injected closure instead of
+/// growing a second, weaker copy. Extracted (not inlined into the assembly)
+/// so a test drives the REAL closure: a fixture seed would only prove the
+/// hand-off, and the resume itself is the part that can be wrong.
+fn build_activate_seed(
+    store: Arc<shadow_rollout::SessionStore>,
+    recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+    project_trusted: bool,
+    layers: crate::run::SessionPromptLayers,
+) -> shadow_server::driver::ActivateSeed {
+    Arc::new(
+        move |agent: &mut shadow_core::agent::AgentLoop, target: &str| {
+            let loaded = crate::run::seed_from_store(agent, target, &store)?;
+            // Contract 232: the additional set REPLACES with the target's
+            // recorded truth, and the layer recomposes under this session's trust
+            // stance — the same shape `/resume` uses mid-session.
+            let warnings = crate::add_dir::restore_additional_dirs(
+                agent,
+                &loaded.events,
+                project_trusted,
+                true,
+            );
+            let prompt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
+            agent.toolset_changed_rebuild(prompt);
+            // The memory wiring follows the switch (contract 160 revision): the
+            // resumed session owns the subsequent turn-end persistence.
+            crate::rewire_memory_session(recaller.as_deref(), Some(&store), Some(target), None);
+            for line in warnings {
+                tracing::warn!(name: "serve.activate.dir_warning", warning = %line);
+            }
+            Ok(())
+        },
+    )
+}
+
 /// The assembled serve faces (contract 231 revision): everything the run
 /// loop needs after assembly, named instead of a growing position tuple.
 /// The transport faces (`questions` / `approvals` / `steer`) are the SAME
@@ -89,7 +129,11 @@ struct AssembledServe {
     approvals: Arc<shadow_core::toolkit::ParkApprovalGate>,
     steer: shadow_core::toolkit::QueuedPrompts,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
-    session_id: String,
+    /// The one current-session cell (contract 192 on the remote surface):
+    /// every id-keyed face below reads it, so a switch reaches all of them.
+    session: shadow_server::driver::SessionPointer,
+    /// The store the history face reads (read-only from the transport).
+    store: Arc<shadow_rollout::SessionStore>,
     /// The session effort level for the session-end hook's identity export
     /// (REQ-SHADOW-042-HOOKS): the agent handle is gone by the time the
     /// face fires, so the value rides the assembly.
@@ -137,7 +181,8 @@ pub async fn run(
         approvals,
         steer,
         recaller,
-        session_id: serve_session_id,
+        session: serve_session,
+        store: serve_store,
         effort: serve_effort,
         cwd: serve_cwd,
         session_end_runner,
@@ -145,8 +190,9 @@ pub async fn run(
     } = assembled;
     // REQ-SHADOW-047-CLI: diagnostics bound to the serving session; the
     // guard lives to the end of `run`.
-    let (_diag_guard, metrics) = crate::diag::assemble_serve(&diag_inputs, &serve_session_id);
-    spawn_retention_janitor(&serve_cwd, &serve_session_id);
+    let (_diag_guard, metrics) =
+        crate::diag::assemble_serve(&diag_inputs, &read_session(&serve_session));
+    spawn_retention_janitor(&serve_cwd, Arc::clone(&serve_session));
     // The single-flight guard is cloned out BEFORE the runner moves into
     // the server state: the shutdown arm reads the already-admitted turn's
     // occupancy after the server future (and the runner with it) is gone.
@@ -187,6 +233,13 @@ pub async fn run(
         // emit into, so `/ws/debug` streams exactly what the file holds.
         // `None` at `silent`/`off` — the channel then says why it is empty.
         debug: diag_inputs.broadcast(false),
+        // Contract 192 on the remote surface: the history head and the
+        // switch face over the SAME store and the SAME current-session cell
+        // persistence uses.
+        sessions: Some(shadow_server::SessionFace {
+            store: Arc::clone(&serve_store),
+            session: Arc::clone(&serve_session),
+        }),
     };
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
@@ -222,8 +275,13 @@ pub async fn run(
             // SAME session_end funnel as the signal arm — the session exists
             // (the assembly created it) even when the listener dies (bind /
             // accept failure), and the pre-fix shape exited without the fire.
-            fire_serve_session_end(&session_end_runner, &serve_cwd, &serve_session_id, serve_effort.as_deref())
-                .await;
+            fire_serve_session_end(
+                &session_end_runner,
+                &serve_cwd,
+                &read_session(&serve_session),
+                serve_effort.as_deref(),
+            )
+            .await;
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -240,8 +298,13 @@ pub async fn run(
             // reload, so boot config IS the live hooks; the agent handle
             // is gone with the server future). A failure is a warning
             // line, never a blocked exit.
-            fire_serve_session_end(&session_end_runner, &serve_cwd, &serve_session_id, serve_effort.as_deref())
-                .await;
+            fire_serve_session_end(
+                &session_end_runner,
+                &serve_cwd,
+                &read_session(&serve_session),
+                serve_effort.as_deref(),
+            )
+            .await;
             ExitCode::SUCCESS
         }
     };
@@ -251,7 +314,10 @@ pub async fn run(
     // process. The cwd is the one the assembly resolved and the retention
     // janitor ticks (2026-09-25 review fix F-8: one root, threaded, not a
     // re-read of the process cwd).
-    crate::interactive::sweep_session_tasks(&serve_cwd, &serve_session_id);
+    // The sweep covers the session the process ENDED on, not the one it
+    // started with: a switch re-points the pointer, and each session's task
+    // companion must be closed out under its own id.
+    crate::interactive::sweep_session_tasks(&serve_cwd, &read_session(&serve_session));
     exit_code
 }
 
@@ -264,27 +330,47 @@ pub async fn run(
 /// mount must not pin a runtime worker) and skips THIS session's own live
 /// store: a month of task idleness must not age the serving session's list out
 /// from under it.
-fn spawn_retention_janitor(serve_cwd: &std::path::Path, session_id: &str) {
+fn spawn_retention_janitor(
+    serve_cwd: &std::path::Path,
+    session: shadow_server::driver::SessionPointer,
+) {
     let retention_root = serve_cwd.to_path_buf();
-    let janitor_session = session_id.to_owned();
+    let janitor_session = session;
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_hours(1));
         ticker.tick().await;
         loop {
             ticker.tick().await;
             let root = retention_root.clone();
-            let own = janitor_session.clone();
+            // The pointer is read EVERY tick: after a switch the newly
+            // adopted session is the one a sweep must not age out, and the
+            // one we left is no longer exempt.
+            let own = Arc::clone(&janitor_session);
             let _ = tokio::task::spawn_blocking(move || {
+                let current = read_session(&own);
                 shadow_core::builtin::TaskStore::retention_sweep(
                     &root,
                     shadow_core::builtin::TASK_RETENTION,
                     chrono::Utc::now(),
-                    Some(own.as_str()),
+                    Some(current.as_str()),
                 )
             })
             .await;
         }
     });
+}
+
+/// Reads the current session id from the shared pointer cell.
+///
+/// A poisoned lock means a holder panicked mid-read; the id is a plain
+/// `String` whose bytes are never partially written, so recovering the guard
+/// is the correct move — refusing to name the session would be strictly
+/// worse than reading the last value.
+fn read_session(session: &shadow_server::driver::SessionPointer) -> String {
+    match session.read() {
+        Ok(id) => id.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
 }
 
 /// The shutdown signal sources, registered at ENTRY (contract 162 revision,
@@ -801,6 +887,19 @@ async fn assemble_driver(
     // Contract 231 revision (2026-10-03 F-4): the SAME gate arcs the
     // transport's ServeState carries ride into the driver, so the turn
     // task's tail can release what a dead turn left parked.
+    // Contract 192 on the remote surface: the resume semantics live in this
+    // crate (message reconstruction, the usage anchor, the additional-directory
+    // restore, the prompt-layer rebuild), so the transport receives them as an
+    // injected closure instead of growing a second, weaker copy.
+    let project_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let activate_seed = build_activate_seed(
+        Arc::clone(&store),
+        recaller.clone(),
+        project_trusted,
+        prompt_layers.clone(),
+    );
     let serve_harness = ServeHarness::new(
         harness,
         Arc::clone(&store),
@@ -809,7 +908,8 @@ async fn assemble_driver(
         &cwd,
         startup_profile,
     )?
-    .with_park_gates(Some(Arc::clone(&approvals)), Some(Arc::clone(&questions)));
+    .with_park_gates(Some(Arc::clone(&approvals)), Some(Arc::clone(&questions)))
+    .with_activate_seed(activate_seed);
     // The turn-end dream arm's gate inputs and lifecycle sink ride the one
     // serve session through the shared wiring point (97afaf5 review F6:
     // neither setter was reached on this face, so the arm stayed
@@ -818,21 +918,18 @@ async fn assemble_driver(
     // UI's live face is the transport stream, persistence is this sink.
     // The exit boundary is the shutdown arm's drain (contract 162 graceful
     // shutdown) — this is per-session wiring.
+    let serve_session_id = serve_harness.session_id();
+    let serve_session = serve_harness.session_pointer();
     if let Some(recaller) = recaller.as_ref() {
-        crate::wire_memory_session(
-            recaller,
-            &store,
-            Some(serve_harness.session_id().to_owned()),
-            None,
-        );
+        crate::wire_memory_session(recaller, &store, Some(serve_session_id), None);
     }
     // Contract 174 revision (2026-09-24 review fix): the shutdown arm
-    // sweeps THIS session's task store — the id rides out beside the
-    // runner (the runner itself drops into the server state). The resolved
-    // cwd rides with it too: the close-arm sweep and the retention janitor
-    // must hit the SAME root the store was created under, not a re-read of
-    // the process cwd (2026-09-25 review fix F-8).
-    let serve_session_id = serve_harness.session_id().to_owned();
+    // sweeps the session the process ENDS on — the pointer rides out beside
+    // the runner (the runner itself drops into the server state), and the
+    // sweep reads it at exit so a switch is covered. The resolved cwd rides
+    // with it too: the close-arm sweep and the retention janitor must hit
+    // the SAME root the store was created under, not a re-read of the
+    // process cwd (2026-09-25 review fix F-8).
     // Contract 229: the session_end runner rides out of the assembly —
     // the shutdown drain fires it after the server future is gone (the
     // agent handle lives and dies inside the driver). Boot entries + the
@@ -858,7 +955,8 @@ async fn assemble_driver(
         approvals,
         steer,
         recaller,
-        session_id: serve_session_id,
+        session: serve_session,
+        store,
         effort: crate::run::resolve_effort(config.as_ref())?.map(|level| level.as_str().to_owned()),
         cwd,
         session_end_runner,
@@ -906,7 +1004,7 @@ mod tests {
             shadow_protocol::StartupProfile::Full,
         )
         .expect("builds");
-        let sid = serve_harness.session_id().to_owned();
+        let sid = serve_harness.session_id();
         let out = shadow_core::builtin::TaskCreateTool
             .run(
                 &context,
@@ -925,6 +1023,107 @@ mod tests {
 
     /// Temp project root removed on drop (the interactive tests' guard
     /// shape, local to this module).
+    /// The REAL activation closure (not a fixture): a session with a prompt
+    /// and an answer must come back as conversation history when an operator
+    /// switches to it. This is the face the transport calls, so a defect here
+    /// silently resumes an empty agent — the turn then answers with no memory
+    /// of the session the operator clicked.
+    #[tokio::test]
+    async fn test_activate_seed_resumes_the_target_conversation() {
+        let guard = ServeTestDir::new("activate-seed");
+        let store = std::sync::Arc::new(shadow_rollout::SessionStore::new(
+            guard.path.join(".shadow"),
+        ));
+        // A source session: one prompt and one answer, persisted.
+        let source = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let prompt = shadow_protocol::Event {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::UserPrompt {
+                text: "what did we decide about the cache prefix?".to_owned(),
+                display_text: String::new(),
+                images: Vec::new(),
+            },
+            origin: None,
+        };
+        store.append(&source, &prompt).expect("appends the prompt");
+        // A recorded additional working directory: the switch must REPLACE
+        // the set with the target session's truth (contract 232), or the
+        // resumed session keeps working in directories the operator removed.
+        let extra_dir = guard.path.join("extra-root");
+        std::fs::create_dir_all(&extra_dir).expect("extra dir creates");
+        // Instructions inside the root: the composed layer is only non-empty
+        // when the root carries something to compose, and the layer slot is
+        // exactly what the switch must set (the seed restores the SET; the
+        // composed layer is this closure's own job).
+        std::fs::write(extra_dir.join("AGENTS.md"), "extra-root-marker\n")
+            .expect("writes the extra instructions");
+        let dirs_record = shadow_protocol::Event {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::WorkspaceDirsChanged {
+                dirs: vec![extra_dir.to_string_lossy().into_owned()],
+            },
+            origin: None,
+        };
+        store
+            .append(&source, &dirs_record)
+            .expect("appends the directory record");
+        // A fresh agent with an empty conversation, as a serve process has
+        // before any switch.
+        let provider = std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
+            "test-model",
+            vec![],
+        ));
+        let registry = std::sync::Arc::new(shadow_core::builtin::builtin_registry());
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(
+            guard.path.clone(),
+            guard.path.join("spill"),
+        ));
+        let mut agent = shadow_core::agent::AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn shadow_provider::Provider>,
+            std::sync::Arc::clone(&registry),
+            std::sync::Arc::clone(&context),
+        );
+        assert!(agent.messages().is_empty(), "the fresh agent starts empty");
+        assert!(
+            agent.tool_context().additional_dirs().get().is_empty(),
+            "the fresh agent starts with no additional roots"
+        );
+        let seed = super::build_activate_seed(
+            std::sync::Arc::clone(&store),
+            None,
+            // Trusted, or the instruction layer is (correctly) never composed
+            // — this test is about the compose step running at all.
+            true,
+            crate::run::SessionPromptLayers::default(),
+        );
+        seed(&mut agent, &source).expect("the real seed runs");
+        let messages = agent.messages();
+        assert!(
+            messages.iter().any(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("cache prefix"))),
+            "the resumed conversation carries the target session's prompt: {messages:?}"
+        );
+        let restored = agent.tool_context().additional_dirs().get();
+        assert!(
+            restored.iter().any(|dir| dir.ends_with("extra-root")),
+            "the target session's additional root is restored: {restored:?}"
+        );
+        let layer = agent.tool_context().additional_context().get();
+        assert!(
+            layer.contains("extra-root-marker"),
+            "the additional-instruction layer is recomposed for the resumed \
+             session (the seed restores the set only): {layer:?}"
+        );
+    }
+
     struct ServeTestDir {
         path: std::path::PathBuf,
     }
@@ -1272,7 +1471,7 @@ mod tests {
             shadow_protocol::StartupProfile::Full,
         )
         .expect("serve harness builds");
-        let session_id = serve_harness.session_id().to_owned();
+        let session_id = serve_harness.session_id();
         let runner = shadow_server::driver::ServeRunner::new(Box::new(serve_harness));
         let mut stream = runner
             .try_submit("hello", Vec::new())

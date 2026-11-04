@@ -129,6 +129,40 @@ pub struct LoadedSession {
     pub raw_version: u32,
 }
 
+/// One page of a session's event stream ([`SessionStore::load_window`]).
+///
+/// The window is addressed by the file's own dense `seq` (the append-side
+/// numbering), never by a transport counter: the two are different
+/// sequences, and a reader that mixes them silently pages into a window
+/// that does not exist.
+#[derive(Debug, Clone)]
+pub struct EventWindow {
+    /// The events inside the window, in append order.
+    pub events: Vec<Event>,
+    /// First event's `seq`, `None` for an empty window.
+    pub first_seq: Option<u64>,
+    /// Last event's `seq`, `None` for an empty window.
+    pub last_seq: Option<u64>,
+    /// Older events exist outside the window (the upward-page signal).
+    pub has_more_before: bool,
+    /// Newer events exist outside the window (the top-up signal).
+    pub has_more_after: bool,
+}
+
+/// Which end of a session's stream [`SessionStore::load_window`] reads
+/// from. The three shapes are the three real reader intents — first paint,
+/// page up, top up — so the invalid "both `before` and `after`" combination
+/// is unrepresentable instead of an error a caller must remember to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAnchor {
+    /// The newest `limit` events (the history face's first paint).
+    Tail,
+    /// The newest `limit` events with `seq < before` (paging up).
+    Before(u64),
+    /// The oldest `limit` events with `seq > after` (topping up).
+    After(u64),
+}
+
 /// A resolved session title (contract 192): the display text plus the
 /// source vocabulary constant that set it (`TITLE_SOURCE_USER` wins over
 /// `TITLE_SOURCE_AUTO` regardless of append order).
@@ -1618,6 +1652,137 @@ impl SessionStore {
         })
     }
 
+    /// One page of a session's event stream, addressed by the file's own
+    /// dense `seq` (the append-side numbering; see [`WindowAnchor`]).
+    ///
+    /// Single pass, `O(window)` memory: [`Self::load`] materializes the
+    /// whole file, which a paging face must not do because a session file
+    /// may be [`SESSION_SIZE_LIMIT`] while a page is a few hundred events.
+    /// Only the selected lines are migrated and parsed; the rest of the scan
+    /// reads and discards.
+    ///
+    /// The window is a leaf-file window: a fork child pages its OWN lines,
+    /// and its dense seqs already start past the inherited prefix, so a
+    /// client can page a child exactly like a root session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::load`] vocabulary: `NotFound` / `TooLarge` /
+    /// `Corrupt` / `VersionTooNew` / `SessionIdInvalid`.
+    pub fn load_window(
+        &self,
+        session_id: &str,
+        anchor: WindowAnchor,
+        limit: usize,
+    ) -> Result<EventWindow, SessionError> {
+        let path = self.session_path(session_id)?;
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let len = fs::metadata(&path)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        if len > SESSION_SIZE_LIMIT {
+            return Err(SessionError::TooLarge {
+                path: path.clone(),
+                limit: SESSION_SIZE_LIMIT,
+            });
+        }
+        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut header_line: Option<String> = None;
+        let mut window = WindowScan::new(anchor, limit);
+        loop {
+            let mut raw = String::new();
+            let read = reader
+                .read_line(&mut raw)
+                .map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            if read == 0 {
+                break;
+            }
+            let terminated = raw.ends_with('\n');
+            let line = raw.trim_end_matches(['\n', '\r']);
+            if header_line.is_none() {
+                header_line = Some(line.to_owned());
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            // The torn-tail rule (contract 052) rides the same predicate as
+            // `read_session`: an unterminated final line is trimmed only when
+            // it does not parse. A terminated invalid line is real corruption
+            // and is reported below.
+            if !terminated && serde_json::from_str::<Event>(line).is_err() {
+                break;
+            }
+            let seq = event_line_seq(line).ok_or_else(|| SessionError::Corrupt {
+                path: path.clone(),
+                detail: "invalid event line: missing seq".to_owned(),
+            })?;
+            window.push(seq, line);
+            if !terminated {
+                break;
+            }
+        }
+        let header_line = header_line.ok_or_else(|| SessionError::Corrupt {
+            path: path.clone(),
+            detail: "empty session file: no header line".to_owned(),
+        })?;
+        // Version gate BEFORE migration (contract 046 / 190): migration
+        // rewrites the version, so gating after it would be dead code, and a
+        // too-new file must surface as its own fact, not as `Corrupt`.
+        gate_version(&header_line, session_id)?;
+        if window.lines.is_empty() {
+            return Ok(EventWindow {
+                events: Vec::new(),
+                first_seq: None,
+                last_seq: None,
+                has_more_before: window.has_more_before(),
+                has_more_after: window.has_more_after(),
+            });
+        }
+        let mut lines: Vec<&str> = Vec::with_capacity(window.lines.len() + 1);
+        lines.push(header_line.as_str());
+        lines.extend(window.lines.iter().map(|(_, line)| line.as_str()));
+        // The migrations apply per line (the header decides which steps are
+        // in range; the event transforms carry no cross-line state), so a
+        // window migrates exactly like the full stream would.
+        let migrated =
+            shadow_contract::migrate_session(&lines).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
+        let mut events = Vec::with_capacity(window.lines.len());
+        for line in migrated.lines.iter().skip(1) {
+            let event: Event = serde_json::from_str(line).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: format!("invalid event line: {e}"),
+            })?;
+            events.push(event);
+        }
+        let first_seq = events.first().map(|event| event.seq);
+        let last_seq = events.last().map(|event| event.seq);
+        Ok(EventWindow {
+            events,
+            first_seq,
+            last_seq,
+            has_more_before: window.has_more_before(),
+            has_more_after: window.has_more_after(),
+        })
+    }
+
     /// Reads a single session file (no parent walk), running the header AND
     /// the event lines through the contract's single migration transform so
     /// every read path (`load`, `resume`, fork-prefix walks) normalizes old
@@ -1925,6 +2090,37 @@ impl SessionStore {
         path: &Path,
         stamp: FileStamp,
     ) -> Option<SessionSummary> {
+        self.session_summary_inner(session_id, path, stamp, false)
+    }
+
+    /// One row for the CURRENT session, even when it is still header-only.
+    ///
+    /// The list face skips a header-only root session on purpose — every
+    /// fresh session starts as one, and listing them would drown the picker
+    /// in empty rows. That rule is wrong for exactly one row: the session a
+    /// live process is driving RIGHT NOW. A remote client that joins before
+    /// the first turn must still see where it is, or the interface shows an
+    /// empty history with no explanation of which session it belongs to.
+    ///
+    /// Reads the SAME construction as the list face (one row shape, no
+    /// second projection); the only difference is the header-only arm.
+    #[must_use]
+    pub fn session_summary_including_empty(&self, session_id: &str) -> Option<SessionSummary> {
+        let path = self.session_path(session_id).ok()?;
+        let stamp = Self::file_stamp(&path)?;
+        self.session_summary_inner(session_id, &path, stamp, true)
+    }
+
+    /// The row construction both faces share (the `include_empty` flag is the
+    /// ONE difference between the picker face and the live-current-session
+    /// face — never a second projection).
+    fn session_summary_inner(
+        &self,
+        session_id: &str,
+        path: &Path,
+        stamp: FileStamp,
+        include_empty: bool,
+    ) -> Option<SessionSummary> {
         let raw = match read_header_json(path) {
             Ok(raw) => raw,
             // `Corrupt` (unparseable/bounded-overflow header) degrades per
@@ -2031,6 +2227,9 @@ impl SessionStore {
                     return Some(Self::facts_summary(
                         session_id, &header, stamp, facts, inherited,
                     ));
+                }
+                _ if include_empty => {
+                    return Some(Self::facts_summary(session_id, &header, stamp, facts, 0));
                 }
                 _ => return None,
             }
@@ -2935,6 +3134,95 @@ fn gate_version(header_line: &str, session_id: &str) -> Result<u64, SessionError
     gate_version_value(&raw, session_id)
 }
 
+/// The `seq` of one raw event line, without materializing the event.
+///
+/// The window scan must not pay full deserialization for the lines it
+/// discards, and it must not hold them either: a session file carries large
+/// tool payloads, so only the `seq` field is decoded.
+fn event_line_seq(line: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct SeqOnly {
+        seq: u64,
+    }
+    serde_json::from_str::<SeqOnly>(line)
+        .ok()
+        .map(|only| only.seq)
+}
+
+/// The streaming window accumulator behind [`SessionStore::load_window`].
+///
+/// Holds at most `limit` raw lines plus two booleans, so the scan's memory is
+/// `O(window)` regardless of the file size. A zero limit is clamped to one:
+/// an empty window cannot express "the newest event", which is the only
+/// reason a caller asks for a window at all.
+struct WindowScan {
+    anchor: WindowAnchor,
+    limit: usize,
+    lines: std::collections::VecDeque<(u64, String)>,
+    /// Older events fell outside the window.
+    older: bool,
+    /// Newer events fell outside the window.
+    newer: bool,
+}
+
+impl WindowScan {
+    fn new(anchor: WindowAnchor, limit: usize) -> Self {
+        Self {
+            anchor,
+            limit: limit.max(1),
+            lines: std::collections::VecDeque::new(),
+            older: false,
+            newer: false,
+        }
+    }
+
+    fn push(&mut self, seq: u64, line: &str) {
+        match self.anchor {
+            WindowAnchor::Tail => {
+                if self.lines.len() == self.limit {
+                    self.lines.pop_front();
+                    self.older = true;
+                }
+                self.lines.push_back((seq, line.to_owned()));
+            }
+            // Paging up keeps the NEWEST `limit` events below the anchor, so
+            // the rolling eviction is the same one the tail window uses.
+            WindowAnchor::Before(before) => {
+                if seq < before {
+                    if self.lines.len() == self.limit {
+                        self.lines.pop_front();
+                        self.older = true;
+                    }
+                    self.lines.push_back((seq, line.to_owned()));
+                } else {
+                    self.newer = true;
+                }
+            }
+            // Topping up keeps the OLDEST `limit` events above the anchor:
+            // once the window is full, every further match is newer than it.
+            WindowAnchor::After(after) => {
+                if seq > after {
+                    if self.lines.len() < self.limit {
+                        self.lines.push_back((seq, line.to_owned()));
+                    } else {
+                        self.newer = true;
+                    }
+                } else {
+                    self.older = true;
+                }
+            }
+        }
+    }
+
+    fn has_more_before(&self) -> bool {
+        self.older
+    }
+
+    fn has_more_after(&self) -> bool {
+        self.newer
+    }
+}
+
 /// Counts the number of already-written event lines in a session file.
 ///
 /// Blank lines are not events (the read side skips them), so they are excluded
@@ -3657,8 +3945,8 @@ mod tests {
 
     use super::{
         ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
-        SessionStore, TAIL_WINDOW, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, count_events,
-        redact_value, session_file_name,
+        SessionStore, TAIL_WINDOW, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, WindowAnchor,
+        count_events, redact_value, session_file_name,
     };
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -9882,6 +10170,222 @@ mod tests {
         assert!(
             full.contains("aa") && full.contains("bb"),
             "no floor scans everything: {full:?}"
+        );
+    }
+
+    /// A prompt event (never merged by the contract-155 delta projection, so
+    /// one append is exactly one file line — the window tests count lines).
+    fn window_prompt(text: &str) -> Event {
+        Event {
+            seq: 0,
+            ts: Utc::now(),
+            turn_id: "turn-window".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: text.to_owned(),
+                display_text: String::new(),
+                images: Vec::new(),
+            },
+            origin: None,
+        }
+    }
+
+    /// Appends `count` prompts and returns the store's session id.
+    fn window_session(root: &Path, count: usize) -> (SessionStore, String) {
+        let store = SessionStore::new(root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        for index in 0..count {
+            store
+                .append(&id, &window_prompt(&format!("prompt-{index}")))
+                .expect("appends");
+        }
+        (store, id)
+    }
+
+    #[test]
+    fn test_load_window_tail_returns_the_newest_events() {
+        // First paint: the history face wants where the session ENDED, not
+        // where it began — the tail window is the only useful default.
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 10);
+        let window = store
+            .load_window(&id, WindowAnchor::Tail, 3)
+            .expect("reads the tail");
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![8, 9, 10]);
+        assert_eq!(window.first_seq, Some(8));
+        assert_eq!(window.last_seq, Some(10));
+        assert!(window.has_more_before, "seven older events are outside");
+        assert!(!window.has_more_after, "the tail has nothing newer");
+    }
+
+    #[test]
+    fn test_load_window_before_pages_up_without_gaps() {
+        // Paging up keeps the NEWEST events below the anchor, so two pages
+        // tile the stream contiguously — a rolling eviction from the wrong
+        // end would drop the events adjacent to the anchor and page around
+        // a hole.
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 10);
+        let window = store
+            .load_window(&id, WindowAnchor::Before(8), 3)
+            .expect("pages up");
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![5, 6, 7]);
+        assert!(window.has_more_before);
+        assert!(window.has_more_after, "8..10 sit above the anchor");
+    }
+
+    #[test]
+    fn test_load_window_after_tops_up_from_the_anchor() {
+        // Topping up must keep the OLDEST events above the anchor: the
+        // caller advances its own anchor to the window's last seq, so a
+        // newest-window here would re-deliver the same tail forever and
+        // never reach the events in between.
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 10);
+        let window = store
+            .load_window(&id, WindowAnchor::After(2), 3)
+            .expect("tops up");
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+        assert!(window.has_more_before, "1..2 sit below the anchor");
+        assert!(window.has_more_after, "6..10 are past this page");
+    }
+
+    #[test]
+    fn test_load_window_of_a_header_only_session_is_empty() {
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 0);
+        let window = store
+            .load_window(&id, WindowAnchor::Tail, 10)
+            .expect("reads an empty stream");
+        assert!(window.events.is_empty());
+        assert_eq!(window.first_seq, None);
+        assert_eq!(window.last_seq, None);
+        assert!(!window.has_more_before);
+        assert!(!window.has_more_after);
+    }
+
+    #[test]
+    fn test_load_window_rejects_unknown_and_invalid_ids() {
+        // The path escape rule is the store's, not the transport's: the same
+        // `validate_session_id` guards `session_path` here, so a traversal
+        // attempt never reaches the filesystem.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let err = store
+            .load_window("../../etc/passwd", WindowAnchor::Tail, 10)
+            .expect_err("a traversal-shaped id is refused");
+        assert!(
+            matches!(err, SessionError::SessionIdInvalid { .. }),
+            "{err:?}"
+        );
+        let err = store
+            .load_window(
+                "0198c0de-0000-7000-8000-0000000000ee",
+                WindowAnchor::Tail,
+                10,
+            )
+            .expect_err("an unknown id is refused");
+        assert!(matches!(err, SessionError::NotFound { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_load_window_trims_a_torn_tail() {
+        // Contract 052: a crash mid-append leaves a partial JSON tail with no
+        // closing newline. The window face must trim it exactly like
+        // `read_session`, not report the whole session as corrupt.
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 3);
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        file.write_all(
+            b"{\"seq\":4,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"type\":\"user_pro",
+        )
+        .expect("writes a torn tail");
+        drop(file);
+        let window = store
+            .load_window(&id, WindowAnchor::Tail, 2)
+            .expect("the torn tail is trimmed");
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+    }
+
+    #[test]
+    fn test_load_window_rejects_a_too_new_version() {
+        // The version gate must run BEFORE the window read produces events:
+        // a file this binary cannot understand must surface as its own fact
+        // (contract 046/190), never as `Corrupt` or as silently wrong events.
+        use shadow_protocol::CURRENT_SESSION_VERSION;
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-0000000000ed";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":{},\"session_id\":\"{id}\"}}\n",
+                CURRENT_SESSION_VERSION + 1
+            ),
+        )
+        .expect("writes a too-new header");
+        let err = store
+            .load_window(id, WindowAnchor::Tail, 10)
+            .expect_err("a newer schema is refused");
+        assert!(matches!(err, SessionError::VersionTooNew { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_session_summary_including_empty_is_the_picker_row_for_the_live_session() {
+        // The picker skips a header-only session on purpose (every fresh
+        // session starts as one), but the session a live process is driving
+        // right now must still have a row — a client joining before the first
+        // turn would otherwise see no row for where it is.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        assert!(
+            !store
+                .session_summaries()
+                .iter()
+                .any(|row| row.session_id == id),
+            "the picker list skips a header-only session"
+        );
+        let live = store
+            .session_summary_including_empty(&id)
+            .expect("the live session still has a row");
+        assert_eq!(live.session_id, id);
+        assert_eq!(live.event_count, 0);
+
+        // Once it has content the two faces are the SAME row: one
+        // construction, not a second projection that could drift.
+        store.append(&id, &window_prompt("first")).expect("appends");
+        let picker = store
+            .session_summaries()
+            .into_iter()
+            .find(|row| row.session_id == id)
+            .expect("listed now");
+        let live = store
+            .session_summary_including_empty(&id)
+            .expect("still one row");
+        assert_eq!(picker.event_count, live.event_count);
+        assert_eq!(picker.size, live.size);
+        assert_eq!(picker.model, live.model);
+        assert_eq!(picker.closed, live.closed);
+        // An id that names no session is still absent: the arm widens the
+        // header-only case, never the existence rule.
+        assert!(
+            store
+                .session_summary_including_empty("0198c0de-0000-7000-8000-00000000ffff")
+                .is_none()
         );
     }
 }

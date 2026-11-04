@@ -128,29 +128,6 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
     - 缓存姿态按资产分开：索引为 `no-cache`，两个子资源为同一份 immutable 常量（不得分叉成两种姿态）
     - 内容摘要走协议单源：经 `shadow-protocol` 的哈希单源得出（本 crate 不自建摘要）
 
-### Rule: webui-browser-gates — 真浏览器门禁（Phase 0）
-
-资产源面的字符串断言看不见白屏、控制台错误与布局塌陷。这三类缺陷必须在真实浏览器里判定，
-且判定必须能变红——一个不会红的门禁不是门禁。
-
-场景: 空时间线不呈现白屏 等 4 项见证
-  标签: critical
-  测试:
-    过滤: test_webui_phase0_page_is_not_blank
-    过滤: test_webui_phase0_no_console_errors
-    过滤: test_webui_phase0_screenshot_matches_baseline
-    过滤: test_webui_phase0_assets_keep_their_cache_posture
-    过滤: test_real_serve_binary_serves_a_usable_webui
-    层级: 集成
-  假设 空时间线不呈现白屏：serve 起在临时端口，浏览器首次打开首页且尚无任何事件；控制台零报错：同一次加载；截图与基线逐像素一致：同一页在 1280×900 视口；资产缓存姿态不变：内嵌资产表；真二进制可用：`shadow` 二进制以 `serve` 启动
-  当 空时间线不呈现白屏：页面加载完成；控制台零报错：页面加载并等待迟到的资源错误；截图与基线逐像素一致：截取视口；资产缓存姿态不变：读取索引与子资源的 Cache-Control；真二进制可用：打开其首页
-  那么 以下各条同时成立：
-    - 空时间线不呈现白屏：`#empty-state` 存在且其文本非空（空时间线不得是一张白纸）
-    - 控制台零报错：没有任何异常、`console.error` 或资源 404（`/favicon.ico` 也必须有应答）
-    - 截图与基线逐像素一致：差异像素数为零，并在失败时点名第一个差异坐标
-    - 资产缓存姿态不变：索引为 `no-cache`，内容寻址子资源为同一份 immutable 常量，且索引内含空态
-    - 真二进制可用：真二进制供出的首页带空态且控制台干净（覆盖 CLI 装配）
-
 ### Rule: empty-state-dismissal — 首条内容到达即撤下空态
 
 空态是首屏占位，不是时间线的一部分。它必须在内第一份真实内容落地时离开 DOM：留在上面会挤在

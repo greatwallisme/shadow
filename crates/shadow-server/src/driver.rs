@@ -20,6 +20,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 
 use shadow_audit::AuditLog;
@@ -103,6 +104,57 @@ pub const BUSY_MESSAGE: &str = "a turn is already in flight; try again after it 
 /// rejection the empty-prompt submit produces.
 pub const INVALID_PROMPT_MESSAGE: &str =
     "the prompt text is empty; send a non-empty user_input text";
+
+/// The session this serve process currently drives (contract 192's session
+/// switch, carried onto the remote surface).
+///
+/// ONE shared cell, written only by an accepted activation and read by every
+/// id-keyed face: persistence, the HTTP history face, the shutdown sweep, the
+/// retention janitor and the session-end hook. A per-face copy would let the
+/// faces disagree the moment a switch lands — the shutdown sweep would close
+/// out the session the process no longer drives while the tasks of the one it
+/// does drive leak.
+pub type SessionPointer = Arc<RwLock<String>>;
+
+/// Re-seeds the agent conversation from an existing session — the resume
+/// semantics of contract 192.
+///
+/// The implementation lives in the CLI assembly (it owns the message
+/// reconstruction, the usage anchor, the additional-directory restore and the
+/// prompt-layer rebuild), so it is injected here instead of duplicated: the
+/// transport must not grow a second, weaker resume path.
+pub type ActivateSeed =
+    Arc<dyn Fn(&mut shadow_core::agent::AgentLoop, &str) -> Result<(), String> + Send + Sync>;
+
+/// Why a session activation was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateError {
+    /// The id does not name a session in this store.
+    NotFound(String),
+    /// A turn is in flight: the harness is mid-turn, so swapping the
+    /// conversation under it would corrupt both the running turn and the
+    /// session it persists into.
+    Busy,
+    /// The seed failed (corrupt / too-new / too-large session, or a recovery
+    /// step refused).
+    Seed(String),
+    /// This instance was assembled without an activation face (the transport
+    /// fixtures, or a store-less entry point).
+    Unavailable,
+}
+
+impl ActivateError {
+    /// The operator-facing wire word for this refusal.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::Busy => "busy",
+            Self::Seed(_) => "seed_failed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
 
 /// Single-flight guard over the one in-flight turn (contract 162): an
 /// atomic Acquire/Release flag claimed by compare-exchange. A second
@@ -189,6 +241,26 @@ impl ServeRunner {
         self.cancel.cancel();
     }
 
+    /// Switches the driven session (contract 192 on the remote surface).
+    ///
+    /// The single-flight slot is claimed for the whole activation: a turn in
+    /// flight answers [`ActivateError::Busy`] instead of having the
+    /// conversation swapped out from under it, and a submit racing the
+    /// switch cannot start a turn before the new conversation is reseeded.
+    /// The lease is held locally and released with this call.
+    ///
+    /// # Errors
+    ///
+    /// [`ActivateError::Busy`] with a turn in flight; otherwise the driver's
+    /// own refusal (unknown id / seed failure / no activation face).
+    pub async fn activate(&self, target: &str) -> Result<String, ActivateError> {
+        let Some(_lease) = self.guard.try_acquire() else {
+            return Err(ActivateError::Busy);
+        };
+        let mut driver = self.driver.lock().await;
+        driver.activate(target).await
+    }
+
     /// Claims the slot and opens one turn stream.
     /// `Err(SubmitError::Busy)` when a turn is already in flight — the
     /// caller answers the busy frame; the in-flight turn is never
@@ -259,7 +331,11 @@ pub struct TurnLease {
 pub struct ServeHarness {
     harness: Arc<tokio::sync::Mutex<shadow_sdk::AgentHarness>>,
     store: Arc<SessionStore>,
-    session_id: String,
+    /// The one current-session cell every id-keyed face reads.
+    session: SessionPointer,
+    /// The injected resume semantics; `None` when this instance was built
+    /// without an activation face (see [`ActivateError::Unavailable`]).
+    activate_seed: Option<ActivateSeed>,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     audit: Option<AuditLog>,
     /// The turn-cancellation handle (contract 231), prefetched at
@@ -290,7 +366,7 @@ pub fn audit_log_path(project_root: &std::path::Path, session_id: &str) -> PathB
 impl std::fmt::Debug for ServeHarness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeHarness")
-            .field("session_id", &self.session_id)
+            .field("session_id", &self.current_session_id())
             .finish_non_exhaustive()
     }
 }
@@ -346,7 +422,8 @@ impl ServeHarness {
             cancel_handle: harness.agent_ref().cancel_handle(),
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
-            session_id,
+            session: Self::pointer_to(session_id),
+            activate_seed: None,
             recaller,
             audit,
             approval_gate: None,
@@ -354,10 +431,74 @@ impl ServeHarness {
         })
     }
 
-    /// The rollout session this harness appends to.
+    /// The pointer cell holding one session id, in the shape every id-keyed
+    /// face shares.
     #[must_use]
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub fn pointer_to(session_id: String) -> SessionPointer {
+        Arc::new(RwLock::new(session_id))
+    }
+
+    /// The session this harness currently appends to — read from the shared
+    /// cell, so a switch is visible to every face at once.
+    #[must_use]
+    pub fn session_id(&self) -> String {
+        self.current_session_id()
+    }
+
+    /// The shared pointer cell (for the HTTP faces and the shutdown sweep).
+    #[must_use]
+    pub fn session_pointer(&self) -> SessionPointer {
+        Arc::clone(&self.session)
+    }
+
+    fn current_session_id(&self) -> String {
+        // A poisoned lock means a previous holder panicked mid-read; the id
+        // itself is a plain String whose bytes are never partially written,
+        // so recovering the guard is the correct move — refusing to name the
+        // session would be strictly worse than reading the last value.
+        match self.session.read() {
+            Ok(id) => id.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Installs the injected resume semantics (contract 192 on the remote
+    /// surface). Without it [`ServeDriver::activate`] answers
+    /// [`ActivateError::Unavailable`] instead of silently doing nothing.
+    #[must_use]
+    pub fn with_activate_seed(mut self, seed: ActivateSeed) -> Self {
+        self.activate_seed = Some(seed);
+        self
+    }
+
+    /// Switches this harness to an existing session: re-seeds the agent
+    /// conversation and re-points the identity cell. The CALLER has already
+    /// proved the id exists and that no turn is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActivateError::Seed`] when the resume read or a recovery
+    /// step refuses, [`ActivateError::Unavailable`] without an activation
+    /// face.
+    pub async fn reseed_to(&mut self, target: &str) -> Result<String, ActivateError> {
+        let Some(seed) = self.activate_seed.clone() else {
+            return Err(ActivateError::Unavailable);
+        };
+        let mut guard = self.harness.lock().await;
+        seed(guard.agent_mut(), target).map_err(ActivateError::Seed)?;
+        // Contract 174: the session-scoped task store keys on the identity
+        // cell, so it follows the switch — the tasks of the session we just
+        // left must not answer the next turn.
+        guard.context().set_session_id(Some(target.to_owned()));
+        drop(guard);
+        match self.session.write() {
+            Ok(mut id) => target.clone_into(&mut id),
+            Err(poisoned) => {
+                let mut id = poisoned.into_inner();
+                target.clone_into(&mut id);
+            }
+        }
+        Ok(target.to_owned())
     }
 
     /// Shares the parked-ask gates with the driver (contract 231 revision,
@@ -458,6 +599,21 @@ impl ServeDriver for ServeHarness {
         self.cancel_handle.clone()
     }
 
+    fn activate<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ActivateError>> + Send + 'a>> {
+        Box::pin(async move {
+            // The existence probe runs HERE, not in the caller: the store is
+            // this harness's, and an id outside it must not reach the seed
+            // closure at all (the closure would have to re-derive the rule).
+            if !self.store.session_exists(target) {
+                return Err(ActivateError::NotFound(target.to_owned()));
+            }
+            self.reseed_to(target).await
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one submit script: inject → subscribe → spawn → drive → persist in the order the contract-162 stream semantics demand; splitting it would hide the ordering constraints the wire and the session file share"
@@ -518,7 +674,7 @@ impl ServeDriver for ServeHarness {
                 recaller.note_user_prompt(text).await;
             }
             let audit = self.audit.clone();
-            let session_id = self.session_id.clone();
+            let session_id = self.current_session_id();
             // Contract 231 revision (F-4): the parked-ask gates ride the
             // task so its tail can release whatever a dead turn left
             // parked.
@@ -1054,6 +1210,22 @@ pub trait ServeDriver: Send + std::fmt::Debug {
     /// discipline, mirrored here). Idempotent: no in-flight turn makes it a
     /// harmless no-op.
     fn cancel_handle(&self) -> shadow_core::agent::CancelHandle;
+
+    /// Switches the session this driver appends to (contract 192 on the
+    /// remote surface). The caller has already claimed the single-flight
+    /// slot, so no turn can be in flight here.
+    ///
+    /// The future resolves to the id the driver now drives — the caller
+    /// publishes that value instead of assuming the argument took effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns the driver's refusal: unknown id, a seed failure, or no
+    /// activation face assembled.
+    fn activate<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ActivateError>> + Send + 'a>>;
 }
 
 #[cfg(test)]

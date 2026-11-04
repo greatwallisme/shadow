@@ -92,6 +92,7 @@ async fn start_serve() -> ServeFixture {
         |_payload, _call_id| {},
     )));
     let approvals = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
+    let session_pointer = serve_harness.session_pointer();
 
     let state = ServeState {
         auth: shadow_server::auth::TokenAuth::from_config("test-token").expect("token"),
@@ -110,6 +111,10 @@ async fn start_serve() -> ServeFixture {
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        sessions: Some(shadow_server::SessionFace {
+            store,
+            session: session_pointer,
+        }),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
