@@ -42,6 +42,41 @@ fn content_version(body: &str) -> String {
     format!("{:016x}", shadow_protocol::fnv1a(body.as_bytes()))
 }
 
+/// The index document with every subresource URL carrying its content hash
+/// (`?v=`, webui NU-8). That query is what lets the subresources cache
+/// `immutable` — a new binary ships new hashes, so a long-lived cache entry
+/// can never serve stale code to a fresh page. The lookup key stays the bare
+/// path; the server strips the query before resolving.
+///
+/// The rewrites are anchored to the exact attribute forms: an unanchored path
+/// replace would also rewrite any future prose, comment or source-map
+/// reference mentioning the path.
+fn versioned_index() -> String {
+    // One row per subresource: the attribute form in `index.html`, and the
+    // body whose hash it carries. Adding an asset is one row.
+    const VERSIONED: [(&str, &str); 6] = [
+        ("src=\"/app.js\"", include_str!("../assets/app.js")),
+        ("href=\"/style.css\"", include_str!("../assets/style.css")),
+        ("src=\"/model.js\"", include_str!("../assets/model.js")),
+        (
+            "src=\"/sessions.js\"",
+            include_str!("../assets/sessions.js"),
+        ),
+        ("src=\"/render.js\"", include_str!("../assets/render.js")),
+        (
+            "href=\"/favicon.svg\"",
+            include_str!("../assets/favicon.svg"),
+        ),
+    ];
+    let mut index = include_str!("../assets/index.html").to_owned();
+    for (attribute, body) in VERSIONED {
+        let bare = &attribute[..attribute.len() - 1];
+        let versioned = format!("{bare}?v={}\"", content_version(body));
+        index = index.replace(attribute, &versioned);
+    }
+    index
+}
+
 /// All embedded Web UI assets, keyed by URL path.
 #[derive(Debug, Clone)]
 pub struct WebAssets {
@@ -55,67 +90,31 @@ impl WebAssets {
     /// `-> Self` signature can never produce).
     #[must_use]
     pub fn embedded() -> Self {
-        // The index is rewritten once per load: the subresource URLs gain
-        // a content-hash query (`?v=`, webui NU-8), which is what lets
-        // them cache `immutable` — a new binary ships new hashes, so the
-        // long-lived cache entries can never serve stale code to a fresh
-        // page. The rewrite is anchored to the exact attribute forms: an
-        // unanchored path replace would also rewrite any future prose,
-        // comment or source-map reference mentioning the path. The
-        // lookup key stays the bare path; the server strips the query
-        // before resolving (`uri.path()`).
-        let index = include_str!("../assets/index.html")
-            .replace(
-                "src=\"/app.js\"",
-                &format!(
-                    "src=\"/app.js?v={}\"",
-                    content_version(include_str!("../assets/app.js"))
-                ),
-            )
-            .replace(
-                "href=\"/style.css\"",
-                &format!(
-                    "href=\"/style.css?v={}\"",
-                    content_version(include_str!("../assets/style.css"))
-                ),
-            )
-            .replace(
-                "src=\"/model.js\"",
-                &format!(
-                    "src=\"/model.js?v={}\"",
-                    content_version(include_str!("../assets/model.js"))
-                ),
-            )
-            .replace(
-                "src=\"/render.js\"",
-                &format!(
-                    "src=\"/render.js?v={}\"",
-                    content_version(include_str!("../assets/render.js"))
-                ),
-            )
-            .replace(
-                "href=\"/favicon.svg\"",
-                &format!(
-                    "href=\"/favicon.svg?v={}\"",
-                    content_version(include_str!("../assets/favicon.svg"))
-                ),
-            );
         let files = [
             (
                 "/",
                 Asset {
-                    body: Cow::Owned(index),
+                    body: Cow::Owned(versioned_index()),
                     mime: "text/html; charset=utf-8",
                     cache_control: "no-cache",
                 },
             ),
-            // The timeline model (pure data) and the renderer (model → DOM)
-            // are separate assets so each stays navigable; load order is the
-            // dependency order declared in index.html.
+            // The timeline model (pure data), the session transport (sidebar
+            // and history windows) and the renderer (model → DOM) are separate
+            // assets so each stays navigable; load order is the dependency
+            // order declared in index.html.
             (
                 "/model.js",
                 Asset {
                     body: Cow::Borrowed(include_str!("../assets/model.js")),
+                    mime: "application/javascript; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            (
+                "/sessions.js",
+                Asset {
+                    body: Cow::Borrowed(include_str!("../assets/sessions.js")),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -1366,6 +1365,267 @@ mod timeline_model_tests {
         assert!(
             render.contains("body.hidden = !body.hidden"),
             "the tool row expands to show the body"
+        );
+    }
+}
+
+#[cfg(test)]
+mod history_replay_tests {
+    //! Phase 3: the sidebar and the history replay. The behavioural witnesses
+    //! for these live in `shadow-server`'s CDP suite (a real browser against a
+    //! real store); what is pinned here are the STRUCTURAL properties that
+    //! would let that behaviour rot silently — one token site, no HTML
+    //! interpretation of disk-sourced strings, and an ordering guarantee the
+    //! replay depends on.
+
+    fn index_html() -> &'static str {
+        include_str!("../assets/index.html")
+    }
+
+    fn sessions_js() -> &'static str {
+        include_str!("../assets/sessions.js")
+    }
+
+    fn app_js() -> &'static str {
+        include_str!("../assets/app.js")
+    }
+
+    #[test]
+    fn test_index_html_declares_the_session_sidebar() {
+        let index = index_html();
+        assert!(
+            index.contains("id=\"sidebar\"") && index.contains("id=\"session-list\""),
+            "the sidebar and its list container are in the document, not built by script"
+        );
+        assert!(
+            index.contains("aria-label=\"sessions\"") && index.contains("aria-label=\"会话列表\""),
+            "both the region and the list carry accessible names"
+        );
+        // Load order is the dependency order: app.js consumes ShadowSessions,
+        // so it must be declared after it.
+        let sessions_at = index.find("/sessions.js").expect("sessions.js referenced");
+        let app_at = index.find("/app.js").expect("app.js referenced");
+        assert!(
+            sessions_at < app_at,
+            "sessions.js loads before app.js (app.js calls ShadowSessions.create)"
+        );
+    }
+
+    #[test]
+    fn test_sessions_js_has_no_inner_html_and_one_http_helper() {
+        let src = sessions_js();
+        // A session title comes from a file on disk. Interpreting any of it as
+        // HTML is an injection face, so the sidebar only ever writes text.
+        assert!(
+            !src.contains("innerHTML") && !src.contains("outerHTML"),
+            "the sidebar must never interpret disk-sourced strings as HTML"
+        );
+        assert!(
+            src.contains("textContent"),
+            "rows are built from text nodes"
+        );
+        // One URL builder + one fetch call site: the token is added in exactly
+        // one place, so no face can slip a request past the gate.
+        assert_eq!(
+            src.matches("fetch(").count(),
+            1,
+            "exactly one fetch call site (the token site is the URL builder)"
+        );
+        assert_eq!(
+            src.matches("token=").count(),
+            1,
+            "the token is appended in exactly one place"
+        );
+        assert!(
+            src.contains("credentials: \"omit\""),
+            "history requests never ride cookies"
+        );
+    }
+
+    #[test]
+    fn test_sessions_js_marks_the_current_session_row() {
+        let src = sessions_js();
+        // The client must be able to tell the session it is DRIVING from one
+        // it is merely looking at, or clicking a row cannot decide whether to
+        // adopt it.
+        assert!(
+            src.contains("aria-current"),
+            "the driven row is marked for both sighted and assistive readers"
+        );
+        assert!(
+            src.contains("current_session_id"),
+            "the marker comes from the server's own fact, not a local guess"
+        );
+        // Fallback order must match the CLI picker: title, then first prompt,
+        // then the id. A row always renders something.
+        let title = src
+            .split("function rowTitle(row)")
+            .nth(1)
+            .expect("rowTitle")
+            .split("function rowMeta")
+            .next()
+            .expect("rowTitle body");
+        let title_at = title.find("row.title").expect("title first");
+        let prompt_at = title.find("row.first_prompt").expect("prompt second");
+        let id_at = title.find("row.id").expect("id last");
+        assert!(
+            title_at < prompt_at && prompt_at < id_at,
+            "fallback order is title → first_prompt → id"
+        );
+        assert!(
+            src.contains("row.degraded"),
+            "a degraded row still lists and says why"
+        );
+    }
+
+    #[test]
+    fn test_app_js_replays_history_before_live_frames() {
+        let src = app_js();
+        // Replay must be issued on open, before any frame is applied.
+        let onopen = src
+            .split("ws.onopen = function ()")
+            .nth(1)
+            .expect("onopen arm")
+            .split("ws.onmessage")
+            .next()
+            .expect("onopen body");
+        assert!(
+            onopen.contains("replay("),
+            "the socket open path replays the file window"
+        );
+        assert!(
+            onopen.contains("sessions.load()"),
+            "the sidebar is refreshed on every (re)connection"
+        );
+        // A frame that lands mid-replay is buffered, not applied: applying it
+        // would be wiped by the replay's reset, or drawn twice.
+        assert!(
+            src.contains("pendingFrames.push(event)"),
+            "frames arriving during a replay are buffered"
+        );
+        // The declaration `var replayInFlight = false;` is the first match, so
+        // the drain is the segment after the SECOND one.
+        let drain = src
+            .split("replayInFlight = false;")
+            .nth(2)
+            .expect("drain arm")
+            .split("return body;")
+            .next()
+            .expect("drain body");
+        assert!(
+            drain.contains("pendingFrames.shift()"),
+            "the buffer drains in arrival order once the replay lands"
+        );
+    }
+
+    #[test]
+    fn test_model_supports_reset_and_turn_replacement() {
+        let src = include_str!("../assets/model.js");
+        for name in [
+            "function reset(",
+            "function removeTurn(",
+            "function findTurn(",
+        ] {
+            assert!(src.contains(name), "the model exposes `{name}`");
+        }
+        let reset = src
+            .split("function reset()")
+            .nth(1)
+            .expect("reset body")
+            .split("function removeTurn")
+            .next()
+            .expect("reset scope");
+        assert!(
+            reset.contains("timeline.turns = []") && reset.contains("timeline.current = null"),
+            "reset drops both the turn list and the running pointer (a stale pointer \
+             would let the next frame append to a turn that no longer exists)"
+        );
+        // The model is still pure data after gaining these.
+        for forbidden in ["document.", "createElement", "textContent"] {
+            assert!(
+                !src.contains(forbidden),
+                "reset/removeTurn must not make the model touch the DOM (`{forbidden}`)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_app_js_replay_skips_unknown_events() {
+        let src = app_js();
+        // The replay path takes a flag; the unknown-event row is LIVE only.
+        assert!(
+            src.contains("function handleEvent(event, replay)"),
+            "the event chain knows which mode it is in"
+        );
+        let fallback = src
+            .split("} else if (event.seq !== undefined")
+            .nth(1)
+            .expect("unknown-event arm")
+            .split("pushNotice")
+            .next()
+            .expect("arm guard");
+        assert!(
+            fallback.contains("!replay"),
+            "the `[seq] type` diagnostic row is suppressed during replay"
+        );
+        // Control-plane arms are history during replay: opening the approval
+        // slot or a question dialog for a decision already made would show a
+        // pending-looking card with no way to answer it.
+        for arm in [
+            "event.type === \"permission_request\" && kind.decision === \"ask\"",
+            "event.type === \"permission_granted\"",
+            "event.type === \"permission_denied\"",
+        ] {
+            let at = src.find(arm).expect("control-plane arm");
+            let guard = &src[at..(at + arm.len() + 40).min(src.len())];
+            assert!(
+                guard.contains("!replay"),
+                "`{arm}` is guarded against the replay path"
+            );
+        }
+    }
+
+    #[test]
+    fn test_app_js_tops_up_from_the_replay_anchor() {
+        let src = app_js();
+        assert!(
+            src.contains("topUp()"),
+            "the turn boundary tops up from the file"
+        );
+        let top_up = src
+            .split("function topUp()")
+            .nth(1)
+            .expect("topUp body")
+            .split("function connect()")
+            .next()
+            .expect("topUp scope");
+        assert!(
+            top_up.contains("after: replayAnchor"),
+            "paging uses the FILE seq anchor, never a wire seq"
+        );
+        assert!(
+            top_up.contains("last_seq"),
+            "the anchor advances to what the server reported, not to a local guess"
+        );
+        assert!(
+            top_up.contains("has_more_after"),
+            "a window that is not the whole gap keeps paging instead of truncating"
+        );
+        // The anchor is set from the replay response, not from a frame seq.
+        let replay = src
+            .split("function replay(sessionId)")
+            .nth(1)
+            .expect("replay body")
+            .split("function topUpApply")
+            .next()
+            .expect("replay scope");
+        assert!(
+            replay.contains("body.last_seq"),
+            "the anchor comes from the window response's `last_seq`"
+        );
+        assert!(
+            !replay.contains("event.seq"),
+            "a replayed event's seq is not used as an anchor"
         );
     }
 }

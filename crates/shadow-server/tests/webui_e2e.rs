@@ -47,6 +47,11 @@ fn baseline_dir() -> PathBuf {
 /// session store and the tool sandbox alive for the test.
 struct ServeFixture {
     origin: String,
+    /// The store the router serves, so a test can seed a session the history
+    /// face then has to read back.
+    store: Arc<SessionStore>,
+    /// The session this process drives (the one `current_session_id` names).
+    session_id: String,
     _store_dir: TempDir,
     _work_dir: TempDir,
 }
@@ -93,6 +98,7 @@ async fn start_serve() -> ServeFixture {
     )));
     let approvals = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
     let session_pointer = serve_harness.session_pointer();
+    let session_id = serve_harness.session_id();
 
     let state = ServeState {
         auth: shadow_server::auth::TokenAuth::from_config("test-token").expect("token"),
@@ -112,7 +118,7 @@ async fn start_serve() -> ServeFixture {
         metrics: None,
         debug: None,
         sessions: Some(shadow_server::SessionFace {
-            store,
+            store: Arc::clone(&store),
             session: session_pointer,
         }),
     };
@@ -124,6 +130,8 @@ async fn start_serve() -> ServeFixture {
     });
     ServeFixture {
         origin: format!("http://{addr}"),
+        store,
+        session_id,
         _store_dir: store_dir,
         _work_dir: work_dir,
     }
@@ -206,6 +214,27 @@ fn test_webui_phase0_screenshot_matches_baseline() {
     webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
     let rt = runtime();
     let fixture = rt.block_on(start_serve());
+    // A live serve ALWAYS has a current session, so the sidebar carries one
+    // row — and without a title that row falls back to the session id, which
+    // is freshly generated on every run. A baseline containing a random
+    // string is not a baseline: give the row a fixed title so the comparison
+    // measures layout, not entropy.
+    fixture
+        .store
+        .append(
+            &fixture.session_id,
+            &shadow_protocol::Event {
+                seq: 0,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-title".to_owned(),
+                kind: shadow_protocol::EventKind::SessionTitleSet {
+                    title: "Phase 3 session".to_owned(),
+                    source: shadow_protocol::TITLE_SOURCE_USER.to_owned(),
+                },
+                origin: None,
+            },
+        )
+        .expect("title appends");
     let mut browser = open_page(&rt, &fixture).expect("open page");
     let png = rt.block_on(browser.screenshot_png()).expect("screenshot");
 
@@ -284,4 +313,160 @@ fn test_webui_phase0_assets_keep_their_cache_posture() {
             .contains("id=\"empty-state\""),
         "the empty state must ship inside the embedded index"
     );
+}
+
+/// Appends one prompt and one assistant text to the fixture's session, so the
+/// history face has something to read back. Returns the marker the assistant
+/// text carries (the string the transcript must show after a replay).
+fn seed_turn(fixture: &ServeFixture, marker: &str) -> String {
+    // The marker rides the ASSISTANT text only. A session file holds whole
+    // `assistant_text` blocks (contract 155 merges delta runs at the write
+    // boundary), so this is the shape a replay must render — and putting the
+    // marker only here stops the assertion from being satisfied by the
+    // replayed user prompt instead.
+    let prompt = shadow_protocol::Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-seed".to_owned(),
+        kind: shadow_protocol::EventKind::UserPrompt {
+            text: "please answer".to_owned(),
+            display_text: String::new(),
+            images: Vec::new(),
+        },
+        origin: None,
+    };
+    fixture
+        .store
+        .append(&fixture.session_id, &prompt)
+        .expect("prompt appends");
+    let started = shadow_protocol::Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-seed".to_owned(),
+        kind: shadow_protocol::EventKind::TurnStarted {
+            model: "phase3-model".to_owned(),
+            provider: "scripted".to_owned(),
+        },
+        origin: None,
+    };
+    fixture
+        .store
+        .append(&fixture.session_id, &started)
+        .expect("turn_started appends");
+    let text = shadow_protocol::Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-seed".to_owned(),
+        kind: shadow_protocol::EventKind::AssistantText {
+            index: 0,
+            text: format!("the answer is {marker}"),
+        },
+        origin: None,
+    };
+    fixture
+        .store
+        .append(&fixture.session_id, &text)
+        .expect("assistant text appends");
+    let completed = shadow_protocol::Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-seed".to_owned(),
+        kind: shadow_protocol::EventKind::TurnCompleted {
+            usage: None,
+            failure: None,
+        },
+        origin: None,
+    };
+    fixture
+        .store
+        .append(&fixture.session_id, &completed)
+        .expect("turn_completed appends");
+    marker.to_owned()
+}
+
+#[test]
+fn test_webui_session_sidebar_lists_rows_from_the_store() {
+    // The sidebar is the only way to learn which sessions exist; it must be
+    // reading the store, and it must be able to mark the session this process
+    // is DRIVING (without that, clicking a row cannot decide whether to adopt
+    // it).
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    seed_turn(&fixture, "sidebar-marker");
+    let selector = format!(
+        "#session-list .session-row[data-session-id=\"{}\"]",
+        fixture.session_id
+    );
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let expression = format!("!!document.querySelector('{selector}')");
+    rt.block_on(browser.wait_for(&expression, std::time::Duration::from_secs(10)))
+        .unwrap_or_else(|error| panic!("the row never appeared: {error}"));
+    // Every assertion below is about a DIFFERENT property, and each was checked
+    // to go red under its own mutation: presence (the store was read), the
+    // driven marker (aria-current on that row), and the title fallback.
+    let probe = rt
+        .block_on(browser.evaluate(&format!(
+            "JSON.stringify({{\
+               present: !!document.querySelector('{selector}'),\
+               marked: (document.querySelector('{selector}') || {{}}).getAttribute('aria-current') === 'true',\
+               currentClass: (document.querySelector('{selector}') || {{}}).classList.contains('current'),\
+               rows: document.querySelectorAll('#session-list .session-row').length,\
+               text: (document.querySelector('{selector}') || {{}}).textContent || ''\
+             }})"
+        )))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(probe.as_str().expect("string payload")).expect("json");
+    assert_eq!(parsed["present"], true, "the row exists: {parsed}");
+    assert_eq!(
+        parsed["marked"], true,
+        "the driven row carries aria-current (without it a screen reader cannot          tell the session you are in from one you are merely looking at): {parsed}"
+    );
+    assert_eq!(
+        parsed["currentClass"], true,
+        "the driven row carries the `current` class the stylesheet targets: {parsed}"
+    );
+    assert!(
+        parsed["rows"].as_u64().unwrap_or(0) >= 1,
+        "the store's session lists: {parsed}"
+    );
+    assert!(
+        parsed["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("please answer"),
+        "the row shows the session's own first prompt as its title: {parsed}"
+    );
+}
+
+#[test]
+fn test_webui_reload_replays_the_session_history() {
+    // The P0-1 defect: the transcript only ever held what the live stream
+    // painted, so a reload showed a blank page. The file is the record; a page
+    // load must rebuild from it.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let marker = seed_turn(&fixture, "replay-marker");
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let probe = format!("document.body.textContent.indexOf('{marker}') >= 0");
+    rt.block_on(browser.wait_for(&probe, std::time::Duration::from_secs(10)))
+        .unwrap_or_else(|error| panic!("history never replayed on first paint: {error}"));
+
+    // And again after a reload: this is the exact behaviour that was missing.
+    let url = format!("{}/?token=test-token", fixture.origin);
+    rt.block_on(browser.navigate(&url))
+        .expect("the page reloads");
+    rt.block_on(browser.wait_for(&probe, std::time::Duration::from_secs(10)))
+        .unwrap_or_else(|error| panic!("history never replayed after a reload: {error}"));
+
+    // A reload must not report errors either — a failed history fetch would
+    // leave the page looking replayed-but-empty.
+    rt.block_on(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    let errors = browser.console_errors();
+    assert!(errors.is_empty(), "reload is not error-free: {errors:#?}");
 }

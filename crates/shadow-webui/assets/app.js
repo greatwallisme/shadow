@@ -38,6 +38,19 @@
 
   var model = ShadowModel.create();
   var renderer = ShadowRender.create();
+  // The token rides the URL query (?token=...), the same one the WS handshake
+  // uses. Every history request goes through the sessions module, so there is
+  // one place that builds a URL — and therefore one place that adds the token.
+  var serveToken = new URLSearchParams(location.search).get("token") || "";
+  var sessions = ShadowSessions.create({
+    token: serveToken,
+    onOpen: function (sessionId) {
+      return replay(sessionId);
+    },
+    onError: function (error) {
+      pushNotice("session list: " + ((error && error.code) || "unavailable"), "notice");
+    }
+  });
 
   // Every mutation lands in the model, then one batched reconciliation runs.
   function flush() {
@@ -613,6 +626,14 @@
     turnRunning = event.turn_in_flight === true;
     stopPending = false;
     renderSendButton();
+    if (event.turn_in_flight === true) {
+      // Reconnecting into a running turn: its first half is broadcast-only
+      // until the batch lands at turn end, so say so instead of showing a
+      // silently truncated turn.
+      historyNotice("a turn is running — its earlier output is completed when it ends");
+    } else {
+      historyNotice("");
+    }
     if (event.pending_approval) {
       openApprovalCard(
         event.pending_approval.tool,
@@ -637,10 +658,17 @@
     }
   }
 
-  // One wire frame → model mutations. The chain keeps the wire vocabulary in
-  // one place; every arm ends in `flush()` so a frame never leaves the DOM
-  // behind the model.
-  function handleEvent(event) {
+  // One frame → model mutations. The chain keeps the wire vocabulary in one
+  // place; every arm ends in `flush()` so a frame never leaves the DOM behind
+  // the model.
+  //
+  // `replay` is true while the timeline is being rebuilt from a session file.
+  // Two rules differ there:
+  //   - a `user_prompt` DOES render (live, the composer already drew it);
+  //   - an event this client has no face for is SKIPPED, not reported — a
+  //     replayed window carries the whole vocabulary, and the old
+  //     `[seq] type` fallback turned one replay into a wall of noise.
+  function handleEvent(event, replay) {
     var kind = event.kind || {};
     var turnId = typeof event.turn_id === "string" ? event.turn_id : "";
     if (event.type === "turn_started") {
@@ -652,22 +680,31 @@
       turnRunning = false;
       stopPending = false;
       renderSendButton();
+      historyNotice("");
       expireApprovalCards();
+      if (!replay) {
+        // The turn's batch is on disk now: replace the live-rendered blocks
+        // with the file version (a reconnect mid-turn only saw the broadcast
+        // half). No-op when nothing is past the anchor.
+        topUp();
+      }
       var settled = model.settleTurn(turnId, event.seq);
       // The turn boundary sweeps unresolved tool cards to "interrupted" and
       // closes the streaming block so the next turn opens a fresh one.
       sweepRunningToolCards(settled);
       model.closeStreaming();
-    } else if (event.type === "permission_request" && kind.decision === "ask") {
+    } else if (event.type === "permission_request" && kind.decision === "ask" && !replay) {
+        // A replayed ask is history, not a live question: opening the slot for
+        // it would show a pending-looking card for a decision already made.
       if (!pendingApproval || pendingApproval.settled) {
         pushNotice("waiting for your approval: " + (kind.tool || "?"));
       }
       openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
-    } else if (event.type === "permission_granted") {
+    } else if (event.type === "permission_granted" && !replay) {
       resolveApprovalCard(kind.tool || "?", true);
-    } else if (event.type === "permission_denied") {
+    } else if (event.type === "permission_denied" && !replay) {
       resolveApprovalCard(kind.tool || "?", false);
-    } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
+    } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion" && !replay) {
       openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
       pushNotice("the assistant is asking you a question");
     } else if (event.type === "tool_call") {
@@ -708,8 +745,24 @@
       model.push("reasoning", { text: kind.text || "", open: false }, turnId);
     } else if (event.type === "text_delta") {
       model.appendText("assistant", kind.text || "", turnId);
+    } else if (event.type === "assistant_text") {
+      // The whole-block form. This is what a session FILE holds: contract 155
+      // merges a contiguous delta run into one `assistant_text` line at the
+      // write boundary, so replay never sees `text_delta`. Without this arm a
+      // replayed turn shows the prompts and no answers.
+      model.push("assistant", { text: kind.text || "", open: false }, turnId);
+      model.closeStreaming();
     } else if (event.type === "user_prompt") {
-      // The server echoes the prompt; the composer already rendered it.
+      // Live, the server echoes a prompt the composer already rendered. On
+      // replay there is no composer paint to rely on: the prompt IS the turn's
+      // first block. `display_text` is the display face; `text` is the model
+      // face (a prompt can carry harness-only prefixes).
+      if (replay) {
+        var shown = typeof kind.display_text === "string" && kind.display_text !== ""
+          ? kind.display_text
+          : kind.text || "";
+        model.push("user", { text: shown }, turnId);
+      }
       model.closeStreaming();
     } else if (event.type === "error") {
       // The answer error frame closes the dialog it serves; the server's
@@ -725,13 +778,160 @@
       }
       model.closeStreaming();
       model.push("error", { text: (kind.kind || "error") + ": " + (kind.message || "") }, turnId);
-    } else if (event.seq !== undefined) {
+    } else if (event.seq !== undefined && !replay) {
       // Not yet consumed by a dedicated face (Phase 4 owns the remaining
-      // event vocabulary). Reported as a line rather than dropped silently.
+      // event vocabulary). Reported as a line rather than dropped silently —
+      // LIVE only: a replay must not manufacture rows for the 38 kinds it does
+      // not render yet.
       pushNotice("[" + event.seq + "] " + event.type);
       model.closeStreaming();
     }
     flush();
+  }
+
+  // ---- history replay (design spec Phase 3, proposal §4.2 方案 B) ----
+  //
+  // A page load or a reconnect starts with an EMPTY timeline, and the session
+  // file is the only complete record of what happened. Two steps, in order:
+  //
+  //   1. replay the newest window (`?limit=200`, no anchor) and rebuild;
+  //   2. keep appending live frames, and top up from the file when a turn
+  //      completes — a reconnect MID-turn only saw the frames that were
+  //      broadcast, and the file version of that turn is authoritative.
+  //
+  // The cursor is the FILE seq (`first_seq` / `last_seq` from the response),
+  // never a wire seq: the server renumbers frames on the way out, so a wire
+  // seq used as a paging anchor requests a window that does not exist.
+  var replayAnchor = null;
+  var replayInFlight = false;
+  // Frames that arrived while a replay was rebuilding the timeline.
+  var pendingFrames = [];
+
+  function historyNotice(text) {
+    var node = document.getElementById("history-notice");
+    if (node === null) {
+      return;
+    }
+    if (typeof text === "string" && text !== "") {
+      node.textContent = text;
+      node.hidden = false;
+    } else {
+      node.textContent = "";
+      node.hidden = true;
+    }
+  }
+
+  // Replays one window's events into the model. `events` are `Event` JSON
+  // (file shape: the discriminator is `kind.type`); live frames carry a
+  // flattened top-level `type` as well, so normalizing here lets both feed the
+  // same handler.
+  function applyEvents(events) {
+    for (var i = 0; i < events.length; i += 1) {
+      var event = events[i];
+      if (event === null || typeof event !== "object") {
+        continue;
+      }
+      if (typeof event.type !== "string" && event.kind && typeof event.kind.type === "string") {
+        event.type = event.kind.type;
+      }
+      handleEvent(event, true);
+    }
+  }
+
+  // Rebuilds the whole timeline from the newest window of `sessionId`.
+  function replay(sessionId) {
+    if (typeof sessionId !== "string" || sessionId === "") {
+      return Promise.resolve(null);
+    }
+    replayInFlight = true;
+    return sessions
+      .window(sessionId, null)
+      .then(function (body) {
+        model.reset();
+        expireApprovalCards();
+        applyEvents(Array.isArray(body.events) ? body.events : []);
+        replayAnchor = typeof body.last_seq === "number" ? body.last_seq : null;
+        // The rebuilt timeline may end mid-turn (a crash, or a reconnect into
+        // a running turn): keep the streaming affordances honest.
+        turnRunning = false;
+        renderSendButton();
+        flush();
+        return body;
+      })
+      .catch(function (error) {
+        replayAnchor = null;
+        model.reset();
+        flush();
+        historyNotice(
+          error && error.code === "no_session_store"
+            ? "this serve instance has no session store — history is unavailable"
+            : "history could not be loaded (" + ((error && error.code) || "error") + ")"
+        );
+        return null;
+      })
+      .then(function (body) {
+        replayInFlight = false;
+        // Drain in arrival order. The reset already ran, so these land on top
+        // of the rebuilt timeline exactly as they would have live.
+        while (pendingFrames.length > 0) {
+          handleEvent(pendingFrames.shift());
+        }
+        return body;
+      });
+  }
+
+  // Replaces the live-rendered blocks of the turns in `events` with the file
+  // version. Grouped by turn id and appended in file order: these are the
+  // newest events, so appending keeps the timeline sorted.
+  function topUpApply(events) {
+    var groups = [];
+    var index = {};
+    events.forEach(function (event) {
+      var turnId = typeof event.turn_id === "string" ? event.turn_id : "";
+      if (turnId === "") {
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(index, turnId)) {
+        index[turnId] = groups.length;
+        groups.push({ id: turnId, events: [] });
+      }
+      groups[index[turnId]].events.push(event);
+    });
+    groups.forEach(function (group) {
+      model.removeTurn(group.id);
+      applyEvents(group.events);
+    });
+  }
+
+  // `?after=<anchor>` — everything the file holds past what we replayed. Runs
+  // after a turn boundary, because that is when the turn's batch lands on disk
+  // (the batch is written at turn end, not per event).
+  function topUp() {
+    var sessionId = sessions.currentId();
+    if (sessionId === null || replayAnchor === null) {
+      return;
+    }
+    sessions
+      .window(sessionId, { after: replayAnchor, limit: 500 })
+      .then(function (body) {
+        var events = Array.isArray(body.events) ? body.events : [];
+        if (events.length > 0) {
+          topUpApply(events);
+        }
+        if (typeof body.last_seq === "number") {
+          replayAnchor = body.last_seq;
+        }
+        flush();
+        if (body.has_more_after === true) {
+          // More than one page landed while we were away: keep going, bounded
+          // by the same page size (each response advances the anchor).
+          topUp();
+        }
+      })
+      .catch(function () {
+        // A failed top-up leaves the live-rendered blocks in place; the next
+        // replay (reconnect or reload) rebuilds from the file anyway.
+      });
   }
 
   function connect() {
@@ -747,6 +947,14 @@
       setState("connected", true);
       reconnectDelayMs = 1000;
       renderSendButton();
+      // Order matters: the list first (so the sidebar and `currentId` exist),
+      // then the replay. Live frames arriving during the fetch are applied on
+      // top and the replay's `reset()` would drop them, so the replay is
+      // issued before any frame is processed — `replayInFlight` makes the
+      // frame path wait for it instead of racing it.
+      sessions.load().then(function () {
+        return replay(sessions.currentId());
+      });
     };
 
     ws.onmessage = function (frame) {
@@ -761,6 +969,15 @@
       // re-renders a pending ask the connection missed.
       if (event.type === "session_state") {
         handleSessionState(event);
+        return;
+      }
+      if (replayInFlight) {
+        // A frame arriving while the timeline is being rebuilt would be wiped
+        // by the replay's `reset()` (or drawn twice). Buffer it and drain in
+        // arrival order when the replay lands: the whole design rests on
+        // "history first, then live", and a timer would not guarantee it (a
+        // timer can fire before a pending fetch resolves).
+        pendingFrames.push(event);
         return;
       }
       handleEvent(event);
@@ -911,6 +1128,9 @@
   // only used for the handshake and never stored on disk.
   loadProfileMarker();
   renderApproval();
+  // The sidebar does not need the socket: render it as soon as the page opens
+  // so a stalled handshake still shows where you are.
+  sessions.load();
   // Initial button state: not connected yet (connect() opens the socket and
   // onopen flips it back).
   renderSendButton();

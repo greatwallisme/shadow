@@ -226,3 +226,65 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     - 会话状态恢复控件与积压：控件按状态恢复（该停的停、该发的发），队列积压被呈现出来
     - 索引的可访问性标签与实时区：交互控件带标签，时间线区域标注为实时区
     - 样式表层：主题变量与工具卡片的样式面在场（UI 契约的一部分）
+
+### Rule: session-sidebar — 会话侧栏（Phase 3）
+
+侧栏是「这个项目有哪些会话」的唯一入口。它读的是服务端两个只读面（`/api/sessions` 与
+`/api/sessions/{id}/events`），**不自己推导会话集合**。
+
+会话内容本身就是敏感面（提示原文、工具参数里的文件体），所以侧栏与回放走的每个请求都
+必须带同一个 token；会话行只以文本节点渲染文件名/标题，不用 `innerHTML`。
+
+场景: 侧栏骨架与单一代请求入口 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_index_html_declares_the_session_sidebar
+    过滤: test_sessions_js_has_no_inner_html_and_one_http_helper
+    层级: 单元
+  假设 内嵌索引文档，以及侧栏脚本的面
+  当 检查骨架与脚本的调用形态
+  那么 以下各条同时成立：
+    - 侧栏骨架在场：索引里有 `#sidebar` 与 `#session-list`，且列表容器带可访问名（它是一个区域，不是一坨 div）
+    - 单一取数入口且无 innerHTML：侧栏脚本只有一个 HTTP 取值函数（token 只在一个地方拼），
+      且不出现 `innerHTML`——会话标题来自磁盘，任何 HTML 解释都是一个注入面
+
+场景: 会话行与当前驱动会话
+  测试:
+    过滤: test_sessions_js_marks_the_current_session_row
+    层级: 单元
+  假设 一份列表响应，其中 `current_session_id` 指向某一行
+  当 渲染侧栏
+  那么 那一行带选中态标记，且行文本回落顺序为 标题 → 首条提示 → id（与 CLI picker 同序）；
+    降级的行（oversized/corrupt/too-new）显示其降级原因而不是静默消失
+
+### Rule: history-replay — 刷新与重连按文件窗口重建时间线（Phase 3）
+
+刷新页面会丢掉连接，而时间线此前只存在于内存里，所以「刷新 = 白纸」是本 UI 最严重的一条。
+回放走的是**会话文件里的 `seq`**（稠密行号），不是传输层经 `renumber` 重编的 wire seq——
+两者是不同的序列，混用会请求一个不存在的窗口。
+
+回放不是「把所有事件当噪音行画出来」：未知事件在回放里**跳过**，只在实时流里作为可诊断行
+出现（旧形态把 38 种未消费事件画成 `[seq] type`，一次回放就是满屏噪音）。
+
+场景: 首屏按窗口重建且未知事件不产噪音 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_app_js_replays_history_before_live_frames
+    过滤: test_model_supports_reset_and_turn_replacement
+    过滤: test_app_js_replay_skips_unknown_events
+    层级: 单元
+  假设 一个已存在的会话文件窗口；以及一次回放里出现的时间线未消费的事件类型
+  当 打开页面 / 重连成功；回放该窗口
+  那么 以下各条同时成立：
+    - 回放先于实时帧：连接建立时先按窗口重建时间线，再让实时帧追加（顺序反了会把同一段内容画两次）
+    - 模型可重置且可按回合替换：模型提供 `reset()` 与按 `turnId` 替换，回放与补齐不需要重建整个渲染器
+    - 回放跳过未知事件：未消费的事件类型在回放路径上不产生任何行
+
+场景: 回合结束后按锚点补齐
+  测试:
+    过滤: test_app_js_tops_up_from_the_replay_anchor
+    层级: 单元
+  假设 一次重连发生在回合中途（该回合前半段尚未落盘），以及回放窗口的 `last_seq`
+  当 那个回合的 `turn_completed` 到达
+  那么 用 `after=<锚点>` 拉回该回合的文件版本，按 `turn_id` 替换此前由实时帧渲染的块，
+    并把锚点推进到响应的 `last_seq`——否则重连期间的半段会永久缺失或重复

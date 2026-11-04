@@ -504,3 +504,21 @@ Chromium），所以见证测试在本 crate 的集成测试里；`shadow-webui`
     - 控制台零报错：没有任何异常、`console.error` 或资源 404（`/favicon.ico` 也必须有应答）
     - 截图与基线逐像素一致：差异像素数为零，并在失败时点名第一个差异坐标
     - 资产缓存姿态不变：索引为 `no-cache`，内容寻址子资源为同一份 immutable 常量，且索引内含空态
+
+### Rule: webui-history-replay — 会话面驱动真实浏览器回放（Phase 3）
+
+侧栏与回放不是「接口通了」就算完成：会话行必须从 store 真的被读出来，刷新之后时间线必须
+真的重建。这两条只能在真实浏览器里判定。
+
+场景: 侧栏列出 store 的会话并回放历史 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_session_sidebar_lists_rows_from_the_store
+    过滤: test_webui_reload_replays_the_session_history
+    层级: 集成
+  假设 侧栏列出 store 的会话并回放历史：一个已含提示与助手文本的会话文件，serve 挂上同一个 store；刷新后回放同一段历史：同一页面重新加载
+  当 侧栏列出 store 的会话并回放历史：打开页面；刷新后回放同一段历史：整页刷新
+  那么 以下各条同时成立：
+    - 侧栏列出会话：`#session-list` 出现该会话的行，且该行标为当前驱动会话
+    - 首屏回放历史：时间线里出现文件中的助手文本（打开即有内容，不是白纸）
+    - 刷新后仍能回放：刷新后同一段文本再次出现，且控制台零报错——这条直接钉住「刷新 = 白纸」

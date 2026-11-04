@@ -1,0 +1,272 @@
+// shadow Web UI — session sidebar and history transport.
+//
+// Two jobs, both about the session the browser is looking at:
+//
+// 1. The sidebar: one row per session in this store, read from
+//    `GET /api/sessions` (the list face). Rows are text nodes only — a title
+//    came from a file on disk, so it is never interpreted as HTML.
+// 2. The history transport: `GET /api/sessions/{id}/events` windows. The
+//    cursor is the FILE's dense `seq`, never the transport's re-numbered
+//    wire seq; the two are different sequences and mixing them requests a
+//    window that does not exist.
+//
+// Every request carries the same token as `/ws` (the history face carries
+// conversation content — prompts and tool arguments can hold file bodies), so
+// there is exactly ONE place that builds a URL, and it always adds the token.
+(function (global) {
+  "use strict";
+
+  var DEFAULT_PAGE = 200;
+
+  function create(options) {
+    var opts = options || {};
+    var token = typeof opts.token === "string" ? opts.token : "";
+    var list = document.getElementById("session-list");
+    var search = document.getElementById("session-search");
+    var state = {
+      rows: [],
+      currentId: null,
+      filter: ""
+    };
+
+    // The one URL builder (and therefore the one token site). A path that
+    // already carries a query keeps it, so paging params compose.
+    function url(path, params) {
+      var query = [];
+      if (params) {
+        Object.keys(params).forEach(function (key) {
+          var value = params[key];
+          if (value === undefined || value === null) {
+            return;
+          }
+          query.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(value)));
+        });
+      }
+      if (token !== "") {
+        query.push("token=" + encodeURIComponent(token));
+      }
+      return query.length === 0 ? path : path + "?" + query.join("&");
+    }
+
+    function request(method, path, params) {
+      return fetch(url(path, params), {
+        method: method,
+        headers: { Accept: "application/json" },
+        // Same-origin and token-in-URL: never send cookies to this face.
+        credentials: "omit"
+      }).then(function (response) {
+        return response
+          .json()
+          .catch(function () {
+            return {};
+          })
+          .then(function (body) {
+            if (!response.ok) {
+              var code = typeof body.error === "string" ? body.error : "http_" + response.status;
+              var error = new Error(code);
+              error.status = response.status;
+              error.code = code;
+              throw error;
+            }
+            return body;
+          });
+      });
+    }
+
+    // Title fallback chain, same order as the CLI picker: the resolved title,
+    // then the first prompt, then the id. A row always renders SOMETHING.
+    function rowTitle(row) {
+      if (typeof row.title === "string" && row.title !== "") {
+        return row.title;
+      }
+      if (typeof row.first_prompt === "string" && row.first_prompt !== "") {
+        return row.first_prompt;
+      }
+      return row.id;
+    }
+
+    // The meta line: relative time plus the store's own turn count. A degraded
+    // row says why instead — it is still listed (dropping it would look like
+    // the session vanished).
+    function rowMeta(row) {
+      if (typeof row.degraded === "string" && row.degraded !== "") {
+        return row.degraded;
+      }
+      var parts = [];
+      var when = relativeTime(row.modified);
+      if (when !== "") {
+        parts.push(when);
+      }
+      if (typeof row.event_count === "number" && row.event_count > 0) {
+        parts.push(row.event_count + (row.event_count === 1 ? " event" : " events"));
+      }
+      return parts.join(" · ");
+    }
+
+    function relativeTime(value) {
+      if (typeof value !== "string" || value === "") {
+        return "";
+      }
+      var then = Date.parse(value);
+      if (isNaN(then)) {
+        return "";
+      }
+      var seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
+      if (seconds < 60) {
+        return "just now";
+      }
+      var minutes = Math.round(seconds / 60);
+      if (minutes < 60) {
+        return minutes + "m ago";
+      }
+      var hours = Math.round(minutes / 60);
+      if (hours < 48) {
+        return hours + "h ago";
+      }
+      return Math.round(hours / 24) + "d ago";
+    }
+
+    function matches(row) {
+      if (state.filter === "") {
+        return true;
+      }
+      var haystack = (rowTitle(row) + " " + (row.first_prompt || "")).toLowerCase();
+      return haystack.indexOf(state.filter) >= 0;
+    }
+
+    function renderRow(row) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "session-row";
+      if (row.id === state.currentId) {
+        button.className += " current";
+        button.setAttribute("aria-current", "true");
+      }
+      button.setAttribute("data-session-id", row.id);
+      var title = document.createElement("span");
+      title.className = "session-row-title";
+      title.textContent = rowTitle(row);
+      var meta = document.createElement("span");
+      meta.className = "session-row-meta";
+      meta.textContent = rowMeta(row);
+      if (typeof row.degraded === "string" && row.degraded !== "") {
+        meta.className += " degraded";
+      }
+      button.appendChild(title);
+      button.appendChild(meta);
+      button.addEventListener("click", function () {
+        open(row.id);
+      });
+      return button;
+    }
+
+    function render() {
+      if (list === null) {
+        return;
+      }
+      list.textContent = "";
+      var shown = 0;
+      state.rows.forEach(function (row) {
+        if (!matches(row)) {
+          return;
+        }
+        list.appendChild(renderRow(row));
+        shown += 1;
+      });
+      if (shown === 0) {
+        var empty = document.createElement("p");
+        empty.className = "sidebar-empty";
+        empty.textContent = state.rows.length === 0 ? "no sessions yet" : "no matches";
+        list.appendChild(empty);
+      }
+    }
+
+    // `GET /api/sessions` — the list face. `current_session_id` is the session
+    // this serve process is driving; the client needs it to tell "the session
+    // I am in" from "a session I am looking at".
+    function load() {
+      return request("GET", "/api/sessions")
+        .then(function (body) {
+          state.rows = Array.isArray(body.sessions) ? body.sessions : [];
+          state.currentId = typeof body.current_session_id === "string" ? body.current_session_id : null;
+          render();
+          return body;
+        })
+        .catch(function (error) {
+          state.rows = [];
+          render();
+          if (typeof opts.onError === "function") {
+            opts.onError(error);
+          }
+          return null;
+        });
+    }
+
+    // `GET /api/sessions/{id}/events` — one window. Paging params are the
+    // FILE seqs the previous window reported.
+    function window_(sessionId, params) {
+      var page = { limit: DEFAULT_PAGE };
+      if (params) {
+        Object.keys(params).forEach(function (key) {
+          page[key] = params[key];
+        });
+      }
+      return request("GET", "/api/sessions/" + encodeURIComponent(sessionId) + "/events", page);
+    }
+
+    // Switches the session this serve process drives, then hands the caller
+    // the history it should replay. The switch is a write (the next turn
+    // appends to the target), so a refusal is surfaced instead of hidden.
+    function activate(sessionId) {
+      return request("POST", "/api/sessions/" + encodeURIComponent(sessionId) + "/activate").then(
+        function (body) {
+          if (typeof body.current_session_id === "string") {
+            state.currentId = body.current_session_id;
+          }
+          return body;
+        }
+      );
+    }
+
+    function open(sessionId) {
+      var switching = sessionId === state.currentId ? Promise.resolve(null) : activate(sessionId);
+      return switching
+        .then(function () {
+          render();
+          if (typeof opts.onOpen === "function") {
+            return opts.onOpen(sessionId);
+          }
+          return null;
+        })
+        .catch(function (error) {
+          if (typeof opts.onError === "function") {
+            opts.onError(error);
+          }
+          return null;
+        });
+    }
+
+    if (search !== null) {
+      search.addEventListener("input", function () {
+        state.filter = search.value.trim().toLowerCase();
+        render();
+      });
+    }
+
+    return {
+      load: load,
+      render: render,
+      window: window_,
+      activate: activate,
+      open: open,
+      currentId: function () {
+        return state.currentId;
+      },
+      rows: function () {
+        return state.rows;
+      }
+    };
+  }
+
+  global.ShadowSessions = { create: create };
+})(window);

@@ -159,6 +159,43 @@
       return { from: hidden, turns: all.slice(hidden), hidden: hidden };
     }
 
+    // Drops every turn. History replay calls this before rebuilding from the
+    // file window: patching on top of live-rendered blocks would double every
+    // turn the file also carries.
+    function reset() {
+      timeline.turns = [];
+      timeline.current = null;
+      nextId = 1;
+    }
+
+    // Removes one turn by id; returns whether it was there. The top-up path
+    // uses it to drop the half-rendered live version of a turn before the
+    // file version is replayed (a reconnect mid-turn leaves only the frames
+    // that were broadcast, which is a subset of what the file holds).
+    function removeTurn(turnId) {
+      for (var i = 0; i < timeline.turns.length; i += 1) {
+        if (timeline.turns[i].id === turnId) {
+          var removed = timeline.turns[i];
+          timeline.turns.splice(i, 1);
+          if (timeline.current === removed) {
+            timeline.current = null;
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // The turn with this id, or null.
+    function findTurn(turnId) {
+      for (var i = 0; i < timeline.turns.length; i += 1) {
+        if (timeline.turns[i].id === turnId) {
+          return timeline.turns[i];
+        }
+      }
+      return null;
+    }
+
     return {
       timeline: timeline,
       ensureCurrent: ensureCurrent,
@@ -168,6 +205,9 @@
       appendText: appendText,
       closeStreaming: closeStreaming,
       findToolBlock: findToolBlock,
+      reset: reset,
+      removeTurn: removeTurn,
+      findTurn: findTurn,
       windowed: windowed
     };
   }

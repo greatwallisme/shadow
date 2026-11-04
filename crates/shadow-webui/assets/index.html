@@ -8,12 +8,57 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <h1>shadow</h1>
-    <span id="profile-marker" class="profile minimal" hidden>minimal</span>
-    <span id="conn-state" class="state disconnected" role="status">disconnected</span>
-    <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel">Debug</button>
-  </header>
+  <!-- Two columns in Phase 3 (sidebar + main). The right rail arrives in
+       Phase 5; this flex skeleton already allows it (design spec §1). -->
+  <div class="app">
+    <aside id="sidebar" class="sidebar" aria-label="sessions">
+      <div class="sidebar-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">shadow</span>
+      </div>
+      <label class="sidebar-search">
+        <span class="visually-hidden">搜索会话</span>
+        <input id="session-search" type="search" placeholder="搜索会话" autocomplete="off">
+      </label>
+      <div id="session-list" class="session-list" aria-label="会话列表" aria-live="polite"></div>
+      <div class="sidebar-footer">
+        <span id="conn-state" class="state disconnected" role="status">disconnected</span>
+        <span id="profile-marker" class="profile minimal" hidden>minimal</span>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <h1>shadow</h1>
+        <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel">Debug</button>
+      </header>
+      <!-- A reconnect mid-turn can only show the frames that were broadcast;
+           the rest of that turn is completed from the file when it ends. -->
+      <p id="history-notice" class="history-notice" role="status" hidden></p>
+      <section id="transcript" class="transcript" aria-live="polite">
+        <!-- Phase 0 minimal empty state (design spec §5): the transcript is
+             empty until the first event arrives, and a bare empty box reads
+             as a broken page. The full empty state (quick-start cards,
+             recent sessions) replaces this in Phase 4. -->
+        <div id="empty-state">
+          <p class="empty-title">尚未开始会话</p>
+          <p class="empty-hint">在下面输入第一条消息；会话内容会显示在这里。</p>
+        </div>
+      </section>
+      <!-- The approval card lives OUTSIDE the scrollable transcript: a parked
+           ask must survive any turn-window trim (design review P0-2 — the old
+           shape stored the card node in the control state, so trimming the
+           node made the ask invisible while its flag still blocked new asks).
+           Phase 5 moves this slot above the composer's visual card. -->
+      <div id="approval-slot" aria-live="polite"></div>
+      <form id="composer">
+        <div id="attachments" aria-label="pending image attachments"></div>
+        <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus aria-label="Message">
+        <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+        <button type="button" id="attach">Attach</button>
+        <button type="submit">Send</button>
+      </form>
+    </main>
+  </div>
   <aside id="debug-panel" hidden aria-label="debug events">
     <div id="debug-head">
       <strong>debug</strong>
@@ -21,34 +66,11 @@
     </div>
     <ul id="debug-rows" aria-live="polite"></ul>
   </aside>
-  <main>
-    <section id="transcript" aria-live="polite">
-      <!-- Phase 0 minimal empty state (design spec §5): the transcript is
-           empty until the first event arrives, and a bare empty box reads
-           as a broken page. The full empty state (quick-start cards,
-           recent sessions) replaces this in Phase 4. -->
-      <div id="empty-state">
-        <p class="empty-title">尚未开始会话</p>
-        <p class="empty-hint">在下面输入第一条消息；会话内容会显示在这里。</p>
-      </div>
-    </section>
-    <!-- The approval card lives OUTSIDE the scrollable transcript: a parked
-         ask must survive any turn-window trim (design review P0-2 — the old
-         shape stored the card node in the control state, so trimming the
-         node made the ask invisible while its flag still blocked new asks).
-         Phase 5 moves this slot above the composer's visual card. -->
-    <div id="approval-slot" aria-live="polite"></div>
-    <form id="composer">
-      <div id="attachments" aria-label="pending image attachments"></div>
-      <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus aria-label="Message">
-      <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-      <button type="button" id="attach">Attach</button>
-      <button type="submit">Send</button>
-    </form>
-  </main>
-  <!-- Load order is the dependency order: model (pure data) → render
-       (model → DOM) → app (WS wiring + control plane). -->
+  <!-- Load order is the dependency order: model (pure data) → sessions
+       (sidebar + history transport) → render (model → DOM) → app (WS wiring
+       and control plane). -->
   <script src="/model.js"></script>
+  <script src="/sessions.js"></script>
   <script src="/render.js"></script>
   <script src="/app.js"></script>
 </body>

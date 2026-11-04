@@ -214,6 +214,10 @@ pub fn router(state: ServeState) -> Router {
         // spelled-out URL 404s (SER-7, 批4c1).
         .route("/index.html", get(index_handler))
         .route("/model.js", get(asset_handler))
+        // The router lists asset paths explicitly (a missing one 404s even
+        // though the asset table serves it), so a new asset is two edits: the
+        // table in `shadow-webui` and this list.
+        .route("/sessions.js", get(asset_handler))
         .route("/render.js", get(asset_handler))
         .route("/app.js", get(asset_handler))
         .route("/style.css", get(asset_handler))
