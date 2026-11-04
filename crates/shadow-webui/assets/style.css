@@ -1,38 +1,183 @@
+/* shadow Web UI — design tokens and components.
+   Zero build: this file is the source AND the artifact (contract 029).
+
+   Token rules (design spec §2):
+   - every semantic/text/border token is declared ONCE per theme, in a pair;
+   - semantic colours mirror the TUI Palette (shadow-tui render/mod.rs) so the
+     terminal and the browser never disagree about what "warn" looks like;
+   - the dark block is a plain `html[data-theme="dark"]` override, not
+     `prefers-color-scheme`, so the theme is an explicit, testable choice. */
 :root {
   color-scheme: light dark;
-  font-family: system-ui, sans-serif;
-  /* Surface variables (webui WU-7). Legacy default first: engines
-     without light-dark() (Baseline 2024) cannot compute the function, a
-     var() fallback cannot rescue invalid-at-computed-value-time, and an
-     unsupported value would leave the dialog background transparent —
-     so the dark basement is the base and @supports upgrades it to the
-     scheme-tracking pair where the function computes. */
-  --bg: #1e1e2e;
-  /* Card palette shared by the approval card and the tool card — one
-     transcript system: a retouch lands once and both cards move. */
-  --card-border: rgba(127, 127, 127, 0.35);
-  --card-bg: rgba(127, 127, 127, 0.06);
-  --card-pending-border: rgba(210, 153, 34, 0.6);
-  --card-pending-bg: rgba(210, 153, 34, 0.08);
-  --status-ok: rgba(46, 160, 67, 0.9);
-  --status-failed: rgba(241, 76, 76, 0.9);
+  /* --- canvas and layering --- */
+  --bg-canvas: #ffffff;
+  --bg-surface: #f7f8fa;
+  --bg-card: #ffffff;
+  --bg-card-sunken: #f4f6f8;
+  --bg-hover: #eef1f5;
+  --bg-active: #e7ecf3;
+  --bg-bubble: #f0f3f7;
+
+  /* --- text --- */
+  --fg-primary: #16181d;      /* 17.76:1 on canvas */
+  --fg-secondary: #4a4f57;    /* 8.24:1 */
+  --fg-tertiary: #6b7280;     /* 4.83:1 */
+  --fg-caption: #7d848e;      /* decorative only, never information */
+
+  /* --- strokes --- */
+  --border-subtle: #e8ebef;
+  --border-default: #d8dce2;
+  --border-strong: #7d848e;   /* 3.77:1 — the >=3:1 UI-edge floor */
+
+  /* --- semantic (TUI Palette) --- */
+  --accent: #0b6b75;          /* 6.22:1 */
+  --accent-soft: #e6f4f5;
+  --ok: #1a7f37;              /* 5.08:1 */
+  --warn: #8a5a00;            /* 5.93:1 */
+  --warn-soft: #fdf3e2;
+  --error: #b42318;           /* 6.57:1 */
+  --error-soft: #fdecea;
+  --tool-bash: #8a5a00;
+  --tool-read: #2f5aa8;
+  --tool-edit: #a63a60;
+
+  /* --- diff --- */
+  --diff-add-bg: #e6f4ea;
+  --diff-del-bg: #fdecea;
+  --diff-add-fg: #1a7f37;
+  --diff-del-fg: #b42318;
+
+  /* --- type scale --- */
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-15: 15px;
+  --fs-16: 16px;
+  --fs-20: 20px;
+  --lh-content: 24px;
+  --lh-tight: 20px;
+  --lh-caption: 18px;
+
+  /* --- spacing (4px base) --- */
+  --sp-1: 2px;
+  --sp-2: 4px;
+  --sp-3: 6px;
+  --sp-4: 8px;
+  --sp-5: 12px;
+  --sp-6: 16px;
+  --sp-7: 20px;
+  --sp-8: 24px;
+  --sp-9: 32px;
+  --sp-10: 40px;
+  --sp-11: 48px;
+
+  /* --- radii --- */
+  --r-chip: 4px;
+  --r-card: 8px;
+  --r-panel: 12px;
+  --r-composer: 16px;
+  --r-bubble: 20px;
+  --r-pill: 999px;
+
+  /* --- shadows --- */
+  --shadow-lv1: 0 1px 2px rgba(15, 17, 21, 0.06);
+  --shadow-lv2: 0 2px 8px rgba(15, 17, 21, 0.08);
+  --shadow-lv3: 0 8px 28px rgba(15, 17, 21, 0.14);
+
+  /* --- layout --- */
+  --w-sidebar: 280px;
+  --w-column: 640px;           /* bilingual: 45 CJK chars / 82 latin per line */
+  --w-composer: calc(var(--w-column) + 32px);
+  --w-rail: 360px;
+
+  /* The embedded subsets, then the system fallbacks: a glyph outside the two
+     subsets falls through to a system face rather than becoming a box. */
+  --font-text: "Shadow UI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
+               "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Helvetica,
+               Arial, sans-serif;
+  /* The mono stack MUST carry CJK: a Chinese path in a code font with no CJK
+     fallback renders as tofu boxes (measured). */
+  --font-code: "SF Mono", "JetBrains Mono", "Fira Code", Consolas,
+               "Liberation Mono", Menlo, "Shadow UI Sans", "PingFang SC",
+               "Hiragino Sans GB", "Microsoft YaHei", monospace;
 }
 
-@supports (color: light-dark(#ffffff, #1e1e2e)) {
-  :root {
-    --bg: light-dark(#ffffff, #1e1e2e);
-  }
+html[data-theme="dark"] {
+  --bg-canvas: #121417;
+  --bg-surface: #181b1f;
+  --bg-card: #1f2328;
+  --bg-card-sunken: #171a1e;
+  --bg-hover: #23272d;
+  --bg-active: #2a2f36;
+  --bg-bubble: #2b2f38;       /* identical to the TUI user_bg */
+
+  --fg-primary: #e8eaed;      /* 15.31:1 */
+  --fg-secondary: #a8aeb8;    /* 8.27:1 */
+  --fg-tertiary: #868d97;     /* 5.51:1 */
+  --fg-caption: #78808b;
+
+  --border-subtle: #262b31;
+  --border-default: #343a42;
+  --border-strong: #78808b;   /* 4.62:1 */
+
+  --accent: #4fd1db;
+  --accent-soft: #153036;
+  --ok: #57d17c;
+  --warn: #e5a33b;
+  --warn-soft: #33280f;
+  --error: #f8766d;
+  --error-soft: #3a1d1d;
+  --tool-bash: #e5a33b;
+  --tool-read: #7fa8f0;
+  --tool-edit: #e88aae;
+
+  --diff-add-bg: #16301f;
+  --diff-del-bg: #3a1d1d;
+  --diff-add-fg: #57d17c;
+  --diff-del-fg: #f8766d;
+
+  --shadow-lv1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-lv2: 0 2px 10px rgba(0, 0, 0, 0.45);
+  --shadow-lv3: 0 10px 32px rgba(0, 0, 0, 0.55);
 }
+
+/* The embedded subsets. `unicode-range` is what keeps a Latin-only page from
+   downloading the 1.7 MiB CJK segment at all. */
+@font-face {
+  font-family: "Shadow UI Sans";
+  src: url("/font-core.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F, U+20A0-20CF, U+2190-21FF,
+                 U+2200-22FF, U+2500-25FF, U+2600-26FF, U+3000-303F,
+                 U+FE10-FE1F, U+FF00-FFEF;
+}
+@font-face {
+  font-family: "Shadow UI Sans";
+  src: url("/font-cjk.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF;
+}
+
+* { box-sizing: border-box; }
+
+html, body { height: 100%; }
 
 body {
   margin: 0;
-  height: 100vh;
+  background: var(--bg-canvas);
+  color: var(--fg-primary);
+  font-family: var(--font-text);
+  font-size: var(--fs-14);
+  line-height: var(--lh-content);
+  /* Commands and code must stay copy-exact: with ligatures on, `===` renders
+     as `≡` and the reader cannot copy what they see (measured). */
+  font-variant-ligatures: none;
 }
 
-/* The two-column skeleton (design spec §1). Phase 5 adds the 360px right
-   rail; the geometry is already flex, so that is one more child, not a
-   rewrite. `min-width:0` on each column is what stops a long unbroken string
-   from widening the whole layout. */
+/* ===== layout: sidebar + main ===== */
 .app {
   display: flex;
   height: 100%;
@@ -42,81 +187,87 @@ body {
 .sidebar {
   display: flex;
   flex-direction: column;
-  width: 280px;
+  width: var(--w-sidebar);
   flex: none;
   min-height: 0;
-  border-right: 1px solid rgba(127, 127, 127, 0.3);
-  padding: 0.5rem;
-  gap: 0.5rem;
-  box-sizing: border-box;
+  padding: var(--sp-4);
+  gap: var(--sp-4);
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
 }
 
 .sidebar-brand {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.15rem 0.25rem;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
 }
 
 .brand-dot {
   width: 8px;
   height: 8px;
+  flex: none;
   border-radius: 50%;
-  background: currentColor;
-  opacity: 0.55;
+  background: var(--accent);
 }
 
 .brand-name {
-  font-size: 0.95rem;
+  font-size: var(--fs-15);
   font-weight: 600;
 }
 
 .sidebar-search input {
   width: 100%;
-  box-sizing: border-box;
   height: 32px;
-  font-size: 0.8rem;
-  padding: 0 0.5rem;
+  padding: 0 var(--sp-4);
+  font: inherit;
+  font-size: var(--fs-13);
+  color: var(--fg-primary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
 }
 
-/* The list scrolls; the brand and the footer stay put. Without
-   `min-height:0` a long list would push the footer out of the viewport. */
+.sidebar-search input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
 .session-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--sp-1);
 }
 
 .session-row {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 1px;
-  padding: 6px 8px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
+  gap: var(--sp-1);
   min-width: 0;
+  padding: var(--sp-3) var(--sp-4);
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-card);
+  cursor: pointer;
 }
 
-.session-row:hover {
-  background: rgba(127, 127, 127, 0.12);
-}
+.session-row:hover { background: var(--bg-hover); }
 
 .session-row.current {
-  background: rgba(127, 127, 127, 0.2);
-  border-color: rgba(127, 127, 127, 0.35);
+  background: var(--bg-active);
+  border-color: var(--border-default);
 }
 
 .session-row-title {
-  font-size: 0.82rem;
+  font-size: var(--fs-13);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -124,29 +275,27 @@ body {
 }
 
 .session-row-meta {
-  font-size: 0.7rem;
-  opacity: 0.7;
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.session-row-meta.degraded {
-  color: rgba(241, 76, 76, 0.95);
-  opacity: 1;
-}
+.session-row-meta.degraded { color: var(--error); }
 
 .sidebar-empty {
-  margin: 0.5rem 0.25rem;
-  font-size: 0.75rem;
-  opacity: 0.65;
+  margin: var(--sp-4) var(--sp-3);
+  font-size: var(--fs-12);
+  color: var(--fg-secondary);
 }
 
 .sidebar-footer {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.15rem 0.25rem;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .visually-hidden {
@@ -169,245 +318,599 @@ body {
 .topbar {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  padding: 0.5rem 1rem;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.3);
+  gap: var(--sp-5);
+  height: 44px;
   flex: none;
+  padding: 0 var(--sp-6);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .topbar h1 {
-  font-size: 1rem;
   margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
 }
+
+#debug-toggle { margin-left: auto; }
+
+.state {
+  font-size: var(--fs-11);
+  padding: var(--sp-1) var(--sp-4);
+  border-radius: var(--r-pill);
+  color: var(--fg-secondary);
+  background: var(--bg-card-sunken);
+}
+
+.state.connected { color: var(--ok); background: var(--diff-add-bg); }
+.state.disconnected { color: var(--error); background: var(--error-soft); }
+
+.profile {
+  font-size: var(--fs-11);
+  padding: var(--sp-1) var(--sp-4);
+  border-radius: var(--r-pill);
+}
+
+.profile.minimal { color: var(--warn); background: var(--warn-soft); }
 
 /* The half-turn notice: only visible while a reconnect is looking at a turn
    whose batch has not landed yet. */
 .history-notice {
   margin: 0;
-  padding: 0.35rem 1rem;
-  font-size: 0.75rem;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.3);
-  background: rgba(210, 153, 34, 0.15);
+  padding: var(--sp-3) var(--sp-6);
   flex: none;
+  font-size: var(--fs-12);
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .history-notice[hidden] { display: none; }
 
-.state {
-  font-size: 0.75rem;
-  padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-}
-
-.state.connected {
-  background: rgba(46, 160, 67, 0.2);
-}
-
-.state.disconnected {
-  background: rgba(241, 76, 76, 0.2);
-}
-
-/* The minimal startup-profile chip (same pill shape). */
-.profile {
-  font-size: 0.75rem;
-  padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-}
-
-.profile.minimal {
-  background: rgba(210, 153, 34, 0.25);
-}
-
-
+/* ===== transcript ===== */
 #transcript {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 1rem;
+  /* A stable gutter keeps the column from shifting sideways the moment the
+     scrollbar appears. */
+  scrollbar-gutter: stable;
+  padding: var(--sp-6) var(--sp-6) var(--sp-4);
 }
 
-#transcript .event {
-  margin-bottom: 0.25rem;
+/* The reading column. 640px is measured: 45 CJK chars or 82 latin chars per
+   line at 14px, both inside the readable band (design spec §1.2.1). */
+#transcript > .turn,
+#transcript > .folded-head,
+#transcript > #empty-state {
+  width: min(100%, var(--w-column));
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.event {
   white-space: pre-wrap;
+  /* A 300-character URL used to widen the whole transcript (scrollWidth 3446
+     against 1280): wrapping is what contains it. */
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
-#transcript .event.user {
+.event.info {
+  font-size: var(--fs-12);
+  color: var(--fg-secondary);
+}
+
+.event.notice,
+.event.error {
+  font-size: var(--fs-12);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-chip);
+}
+
+.event.error { color: var(--error); background: var(--error-soft); }
+
+/* User message: right-aligned bubble, 82% cap so the reader can tell whose
+   turn it is at a glance. */
+.event.user {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: var(--sp-3) var(--sp-5);
+  background: var(--bg-bubble);
+  border-radius: var(--r-bubble);
+}
+
+/* Assistant text is markdown; the container is a column so block gaps are one
+   flex gap instead of margin arithmetic. */
+.event.assistant.markdown {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+  white-space: normal;
+}
+
+/* ===== turn sections ===== */
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+  margin-bottom: var(--sp-6);
+}
+
+.turn-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+
+.folded-head {
+  margin-bottom: var(--sp-4);
+  font-size: var(--fs-11);
+  color: var(--fg-caption);
+  text-align: center;
+}
+
+/* ===== markdown ===== */
+.markdown > * { margin: 0; }
+.markdown p { white-space: pre-wrap; }
+.markdown h1 { font-size: var(--fs-20); font-weight: 600; line-height: 28px; }
+.markdown h2 { font-size: var(--fs-16); font-weight: 600; line-height: 24px; }
+.markdown h3 { font-size: var(--fs-15); font-weight: 600; line-height: 24px; }
+.markdown h4,
+.markdown h5,
+.markdown h6 { font-size: var(--fs-14); font-weight: 600; line-height: var(--lh-content); }
+
+.markdown ul,
+.markdown ol {
+  padding-left: var(--sp-7);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.markdown li { white-space: pre-wrap; }
+
+.markdown blockquote {
+  margin: 0;
+  padding-left: var(--sp-5);
+  border-left: 2px solid var(--border-default);
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.markdown hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.markdown code {
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  padding: 1px var(--sp-2);
+  background: var(--bg-card-sunken);
+  border-radius: var(--r-chip);
+}
+
+.markdown a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 2px;
+}
+
+.markdown strong { font-weight: 600; }
+
+/* Code block: the header row carries the language tag, the body scrolls
+   sideways rather than wrapping (a wrapped command is not copyable). */
+.code-block {
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
+  overflow: hidden;
+  background: var(--bg-card-sunken);
+}
+
+.code-block-head {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 var(--sp-5);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.code-lang {
+  font-family: var(--font-code);
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+}
+
+.code-block pre {
+  margin: 0;
+  padding: var(--sp-4) var(--sp-5);
+  overflow-x: auto;
+}
+
+.code-block code {
+  padding: 0;
+  background: none;
+  font-size: var(--fs-12);
+  line-height: var(--lh-tight);
+  white-space: pre;
+}
+
+/* A table scrolls instead of squeezing: below the breakpoint the cells would
+   otherwise wrap to one word per line. */
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
+}
+
+.table-wrap table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+
+.table-wrap th,
+.table-wrap td {
+  padding: var(--sp-3) var(--sp-5);
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.table-wrap th {
+  font-weight: 600;
+  background: var(--bg-card-sunken);
+}
+
+.table-wrap tr:last-child td { border-bottom: 0; }
+
+/* ===== reasoning ===== */
+.reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-left: var(--sp-3);
+  border-left: 2px solid var(--border-default);
+}
+
+.reasoning-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-13);
+  color: var(--fg-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+/* The chevron is drawn, not typed: the source font has no U+25B8 glyph
+   (measured), and a missing glyph is a tofu box. */
+.reasoning-head .chev {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+.reasoning[data-open="true"] .reasoning-head .chev { transform: rotate(45deg); }
+
+.reasoning-head .who { font-weight: 500; }
+
+.reasoning-head .sum {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-caption);
+}
+
+.reasoning-body {
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+  color: var(--fg-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.reasoning[data-open="false"] .reasoning-body { display: none; }
+
+/* ===== tool cards ===== */
+.tool-card {
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.tool-card.running {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.tool-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-5);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tool-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 2.5rem;
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-chip);
+  font-family: var(--font-code);
+  font-size: var(--fs-11);
   font-weight: 600;
 }
 
-/* Small screens: the sidebar is a navigation aid, not the content. Below
-   the design spec's 820px breakpoint it folds away so the transcript keeps
-   the full width (a 280px rail on a 390px phone leaves 110px of content). */
-@media (max-width: 820px) {
-  .sidebar {
-    display: none;
-  }
+.tool-badge.bash { color: var(--tool-bash); background: var(--warn-soft); }
+.tool-badge.read { color: var(--tool-read); background: var(--accent-soft); }
+.tool-badge.edit { color: var(--tool-edit); background: var(--error-soft); }
+.tool-badge.other { color: var(--fg-secondary); background: var(--bg-card-sunken); }
+
+.tool-card-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  color: var(--fg-secondary);
 }
 
-/* Phase 0 minimal empty state (design spec §5): a centered, low-emphasis
-   block so an empty transcript never reads as a broken page. Removed from
-   the DOM by app.js as soon as the first content node lands. */
+.tool-card-status {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--fg-caption);
+}
+
+.tool-card-status.ok { color: var(--ok); }
+.tool-card-status.fail { color: var(--error); }
+.tool-card-status.interrupted { color: var(--warn); }
+
+/* The expandable tool body: the wrapper hides/shows the pre + fold button
+   together, so a collapsed card contributes nothing but its head row. */
+.tool-card-body[hidden] { display: none; }
+
+/* Tool output: preformatted, sideways-scrollable, capped height. */
+.tool-card-result {
+  display: block;
+  margin: 0;
+  padding: var(--sp-4) var(--sp-5);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-card-sunken);
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  line-height: var(--lh-tight);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.tool-card-more {
+  display: block;
+  width: 100%;
+  padding: var(--sp-2) var(--sp-5);
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-11);
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ===== approval slot ===== */
+#approval-slot:not(:empty) {
+  flex: none;
+  padding: var(--sp-4) var(--sp-6) 0;
+}
+
+#approval-slot .approval-card {
+  width: min(100%, var(--w-composer));
+  margin: 0 auto;
+}
+
+.approval-card {
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-panel);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-lv1);
+  overflow: hidden;
+}
+
+.approval-card.pending { border-color: var(--warn); }
+
+.approval-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-5);
+  font-size: var(--fs-12);
+}
+
+.approval-card.pending .approval-head {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.approval-tool { font-family: var(--font-code); font-weight: 600; }
+.approval-kind { color: var(--fg-secondary); }
+.approval-status { margin-left: auto; }
+.approval-status.allowed { color: var(--ok); }
+.approval-status.denied { color: var(--error); }
+
+.approval-text {
+  /* A long command must not push the buttons out of the viewport. */
+  margin: 0;
+  max-height: 96px;
+  overflow: auto;
+  padding: var(--sp-4) var(--sp-5);
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  line-height: var(--lh-tight);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-actions {
+  display: flex;
+  gap: var(--sp-3);
+  justify-content: flex-end;
+  padding: 0 var(--sp-5) var(--sp-4);
+}
+
+/* ===== composer ===== */
+#composer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  flex: none;
+  padding: var(--sp-4) var(--sp-6) var(--sp-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+#message {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 var(--sp-5);
+  font: inherit;
+  color: var(--fg-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-composer);
+}
+
+#message:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+#composer button {
+  height: 40px;
+  padding: 0 var(--sp-6);
+  font: inherit;
+  font-size: var(--fs-13);
+  font-weight: 500;
+  color: var(--fg-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-card);
+  cursor: pointer;
+}
+
+#composer button[type="submit"] {
+  color: #ffffff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+#composer button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+#attachments {
+  display: flex;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+#attachments:not(:empty) {
+  flex-basis: 100%;
+  margin-bottom: var(--sp-2);
+}
+
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-12);
+  background: var(--bg-card-sunken);
+  border-radius: var(--r-chip);
+}
+
+.attachment button {
+  height: auto;
+  padding: 0 var(--sp-1);
+  font-size: var(--fs-12);
+  background: none;
+  border: 0;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+/* ===== AskUserQuestion dialog ===== */
+.qdialog {
+  position: fixed;
+  left: 50%;
+  bottom: var(--sp-11);
+  transform: translateX(-50%);
+  width: min(calc(100% - var(--sp-8)), 42rem);
+  z-index: 50;
+  padding: var(--sp-5);
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-panel);
+  box-shadow: var(--shadow-lv3);
+}
+
+.qquestion { margin-bottom: var(--sp-5); }
+.qtitle { margin-bottom: var(--sp-3); font-size: var(--fs-15); font-weight: 600; }
+.qoption { display: flex; align-items: center; gap: var(--sp-3); margin: var(--sp-2) 0; }
+.qother-text { flex: 1; min-width: 0; }
+.qactions { display: flex; align-items: baseline; justify-content: flex-end; gap: var(--sp-3); }
+.qbacklog { margin-right: auto; font-size: var(--fs-11); color: var(--fg-caption); }
+
+/* ===== empty state ===== */
 #empty-state {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 0.5rem;
-  /* `box-sizing: border-box` + `min-height: 100%` is what keeps the block
-     inside the scroller: a content-box height plus padding overflowed the
-     viewport (measured: bottom 910 on a 900px window) and the centering then
-     landed off-axis. */
-  box-sizing: border-box;
+  gap: var(--sp-3);
+  /* border-box + min-height is what keeps the block inside the scroller: a
+     content-box height plus padding overflowed the viewport (measured: bottom
+     910 on a 900px window) and the centering landed off-axis. */
   min-height: 100%;
-  padding: 2rem 1rem;
+  padding: var(--sp-9) var(--sp-6);
   text-align: center;
 }
 
 #empty-state .empty-title {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--fs-20);
   font-weight: 600;
+  line-height: 28px;
 }
 
 #empty-state .empty-hint {
   margin: 0;
-  max-width: 42ch;
-  font-size: 0.875rem;
-  opacity: 0.75;
+  max-width: 46ch;
+  font-size: var(--fs-14);
+  color: var(--fg-secondary);
 }
 
-#composer {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  padding: 0.5rem 1rem;
-  border-top: 1px solid rgba(127, 127, 127, 0.3);
-}
-
-#message {
-  flex: 1;
-}
-
-/* Image attachment chips. A non-empty tray takes its own full row
-   (webui WU-7) instead of squeezing the input inline; an empty one
-   contributes no row and no gap. */
-#attachments {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-#attachments:not(:empty) {
-  flex-basis: 100%;
-  margin-bottom: 6px;
-}
-.attachment {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: rgba(127, 127, 127, 0.2);
-  border-radius: 4px;
-  padding: 2px 6px;
-  font-size: 12px;
-}
-.attachment button {
-  border: none;
-  background: none;
-  cursor: pointer;
-  padding: 0 2px;
-}
-
-/* AskUserQuestion dialog: rendered from the streamed
-   tool_call frame, answered with a question_answer frame. */
-.qdialog {
-  position: fixed;
-  left: 50%;
-  bottom: 8rem;
-  transform: translateX(-50%);
-  max-width: 42rem;
-  width: calc(100% - 2rem);
-  background: var(--bg);
-  border: 1px solid #888;
-  border-radius: 8px;
-  padding: 1rem;
-  z-index: 50;
-}
-.qquestion { margin-bottom: 0.75rem; }
-.qtitle { font-weight: 600; margin-bottom: 0.35rem; }
-.qoption { display: flex; gap: 0.5rem; align-items: center; margin: 0.2rem 0; }
-.qother-text { flex: 1; }
-.qactions { display: flex; gap: 0.5rem; justify-content: flex-end; align-items: baseline; }
-.qbacklog { margin-right: auto; font-size: 0.85em; opacity: 0.7; }
-
-/* Approval card: the inline card for a parked permission
-   ask — No / Yes buttons while pending, the decision line stays after.
-   The `pending` class carries the undecided highlight; the settle sink
-   drops it so a decided card reads as plain transcript history (webui
-   NU-6 revision). */
-.approval-card {
-  border: 1px solid var(--card-border);
-  border-radius: 8px;
-  padding: 0.5rem 0.75rem;
-  margin: 0.35rem 0;
-  background: var(--card-bg);
-}
-.approval-card.pending {
-  border-color: var(--card-pending-border);
-  background: var(--card-pending-bg);
-}
-.approval-head { display: flex; gap: 0.5rem; align-items: baseline; }
-.approval-tool { font-family: ui-monospace, monospace; font-weight: 600; }
-.approval-kind { opacity: 0.7; font-size: 0.85em; }
-.approval-status { margin-left: auto; font-size: 0.85em; }
-.approval-status.allowed { color: var(--status-ok); }
-.approval-status.denied { color: var(--status-failed); }
-.approval-text {
-  max-height: 8rem;
-  overflow: auto;
-  margin: 0.4rem 0;
-  font-size: 0.9em;
-  white-space: pre-wrap;
-}
-.approval-actions { display: flex; gap: 0.5rem; justify-content: flex-end; }
-.approval-actions button { min-height: 40px; min-width: 64px; }
-
-/* Tool cards (webui WU-1): one card per tool invocation, opened by the
-   tool_call frame and settled in place by the matching tool_result.
-   Palette mirrors the approval card so the transcript reads as one
-   system. */
-.tool-card {
-  border: 1px solid var(--card-border);
-  border-radius: 8px;
-  padding: 0.5rem 0.75rem;
-  margin: 0.35rem 0;
-  background: var(--card-bg);
-}
-.tool-card.running {
-  border-color: var(--card-pending-border);
-  background: var(--card-pending-bg);
-}
-.tool-card-head { display: flex; gap: 0.5rem; align-items: baseline; }
-.tool-card-name { font-family: ui-monospace, monospace; font-weight: 600; }
-.tool-card-status { margin-left: auto; font-size: 0.85em; }
-.tool-card-status.ok { color: var(--status-ok); }
-.tool-card-status.failed { color: var(--status-failed); }
-.tool-card-args,
-.tool-card-output {
-  margin: 0.4rem 0 0;
-  font-size: 0.9em;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 8rem;
-  overflow: auto;
-}
-.tool-card-result details { margin-top: 0.25rem; }
-.tool-card-result summary { cursor: pointer; font-size: 0.85em; opacity: 0.8; }
-.tool-card-line { margin-top: 0.4rem; font-size: 0.9em; opacity: 0.85; }
-
-.tool-card-status.interrupted { opacity: 0.7; }
-
-/* Debug panel (REQ-SHADOW-DEBUG): the third switch carrier besides the config
-   file and the TUI's /debug. Hidden until the operator asks for it, and the
-   row list is bounded in app.js — a debug stream must never grow the DOM. */
-#debug-toggle { margin-left: auto; }
+/* ===== debug panel ===== */
 #debug-panel {
   position: fixed;
   top: 0;
@@ -416,144 +919,44 @@ body {
   width: min(36rem, 45vw);
   display: flex;
   flex-direction: column;
-  background: var(--panel-bg, #14161a);
-  border-left: 1px solid var(--border, #2a2d33);
-  font-family: ui-monospace, monospace;
-  font-size: 0.8rem;
+  background: var(--bg-card);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-lv3);
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
   z-index: 20;
 }
+
 #debug-panel[hidden] { display: none; }
+
 #debug-head {
   display: flex;
-  gap: 0.5rem;
   align-items: center;
-  padding: 0.4rem 0.6rem;
-  border-bottom: 1px solid var(--border, #2a2d33);
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border-subtle);
 }
+
 #debug-head .state { margin-left: auto; }
+
 #debug-rows {
+  flex: 1;
   margin: 0;
-  padding: 0.4rem 0.6rem;
+  padding: var(--sp-3) var(--sp-4);
   list-style: none;
   overflow-y: auto;
-  flex: 1;
   white-space: pre-wrap;
-  word-break: break-word;
-}
-#debug-rows li { padding: 0.1rem 0; }
-#debug-rows li.gap { opacity: 0.7; font-style: italic; }
-
-/* ===== Phase 2: turn sections and model-driven blocks =====
-   The renderer walks the model and reconciles by key, so a turn is one
-   <section data-turn-id> and each block carries data-block-id. Fold state is a
-   container attribute, which keeps mode switches free of re-render work. */
-.turn {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
 }
 
-.turn-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
+#debug-rows li { padding: var(--sp-1) 0; }
+#debug-rows li.gap { color: var(--warn); font-style: italic; }
 
-/* The explicit "earlier turns folded" row: a trim must never be silent. */
-.folded-head {
-  opacity: 0.7;
-  font-style: italic;
-  margin-bottom: 0.5rem;
-}
-
-/* Reasoning collapses to one summary line (design spec §3.8). */
-.reasoning {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  border-left: 2px solid rgba(127, 127, 127, 0.35);
-  padding-left: 0.6rem;
-}
-
-.reasoning-head {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  font-size: 0.875rem;
-  cursor: pointer;
-  user-select: none;
-}
-
-.reasoning-head .chev {
-  opacity: 0.7;
-  font-size: 0.7rem;
-}
-
-.reasoning-head .who {
-  font-weight: 500;
-}
-
-.reasoning-head .sum {
-  opacity: 0.65;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.reasoning-body {
-  font-size: 0.8125rem;
-  line-height: 1.45;
-  opacity: 0.85;
-  white-space: pre-wrap;
-}
-
-.reasoning[data-open="false"] .reasoning-body {
-  display: none;
-}
-
-/* A tool family badge; unknown tools keep their own name. */
-.tool-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 2.5rem;
-  padding: 0 0.35rem;
-  border-radius: 4px;
-  font-family: ui-monospace, monospace;
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-
-.tool-badge.bash { background: rgba(215, 135, 0, 0.14); color: #b06f00; }
-.tool-badge.read { background: rgba(95, 135, 215, 0.14); color: #2f5aa8; }
-.tool-badge.edit { background: rgba(215, 95, 135, 0.14); color: #a63a60; }
-.tool-badge.other { background: rgba(127, 127, 127, 0.16); color: inherit; }
-
-.tool-card-head {
-  cursor: pointer;
-  user-select: none;
-}
-
-.tool-card-summary {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: ui-monospace, monospace;
-  font-size: 0.8125rem;
-}
-
-.tool-card-status.run { opacity: 0.75; }
-.tool-card-status.interrupted { opacity: 0.6; }
-
-/* The approval slot sits between the transcript and the composer, outside the
-   scroll region — a parked ask cannot be scrolled or trimmed away. */
-#approval-slot:not(:empty) {
-  padding: 0.5rem 1rem 0;
-}
-
-#approval-slot .approval-card {
-  margin: 0;
+/* ===== responsive (design spec §1.3) ===== */
+@media (max-width: 820px) {
+  /* The sidebar is navigation, not content: on a 390px phone a 280px rail
+     leaves 110px of transcript. */
+  .sidebar { display: none; }
+  #transcript { padding: var(--sp-5) var(--sp-4) var(--sp-3); }
+  #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
 }

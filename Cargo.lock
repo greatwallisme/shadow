@@ -4175,8 +4175,21 @@ dependencies = [
 name = "shadow-webui"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "futures",
+ "reqwest",
+ "serde_json",
+ "shadow-core",
  "shadow-protocol",
+ "shadow-provider",
+ "shadow-rollout",
+ "shadow-sdk",
+ "shadow-server",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

@@ -309,7 +309,8 @@ fn test_webui_phase0_assets_keep_their_cache_posture() {
         assets
             .get("/")
             .expect("index")
-            .body
+            .text()
+            .expect("index is text")
             .contains("id=\"empty-state\""),
         "the empty state must ship inside the embedded index"
     );

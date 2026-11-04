@@ -452,14 +452,11 @@ impl ServeHarness {
     }
 
     fn current_session_id(&self) -> String {
-        // A poisoned lock means a previous holder panicked mid-read; the id
-        // itself is a plain String whose bytes are never partially written,
-        // so recovering the guard is the correct move — refusing to name the
-        // session would be strictly worse than reading the last value.
-        match self.session.read() {
-            Ok(id) => id.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        // The poison policy lives in `shadow_protocol::lock` (structural guard):
+        // recovery is the default, because the id is a String whose bytes are
+        // never partially written — reading the last value beats refusing to
+        // name the session.
+        shadow_protocol::lock::read(self.session.as_ref()).clone()
     }
 
     /// Installs the injected resume semantics (contract 192 on the remote
@@ -491,13 +488,7 @@ impl ServeHarness {
         // left must not answer the next turn.
         guard.context().set_session_id(Some(target.to_owned()));
         drop(guard);
-        match self.session.write() {
-            Ok(mut id) => target.clone_into(&mut id),
-            Err(poisoned) => {
-                let mut id = poisoned.into_inner();
-                target.clone_into(&mut id);
-            }
-        }
+        target.clone_into(&mut shadow_protocol::lock::write(self.session.as_ref()));
         Ok(target.to_owned())
     }
 

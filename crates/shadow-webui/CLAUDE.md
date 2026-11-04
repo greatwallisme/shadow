@@ -4,14 +4,21 @@
 
 ## 结构
 
-- `assets/` 下的文件**源文件即产物**；`lib.rs` 编译期 `include_str!` 内嵌进 `shadow` 二进制，
-  由 `shadow-server` 消费。加载顺序 = 依赖顺序（见 `index.html`）：
+- `assets/` 下的文件**源文件即产物**；`lib.rs` 编译期内嵌进 `shadow` 二进制，由
+  `shadow-server` 消费。加载顺序 = 依赖顺序（见 `index.html`）：
   - `model.js` — 时间线模型（`turns → blocks`，**纯数据，零 DOM**）
+  - `markdown.js` — markdown → DOM（GFM 子集，**安全边界：禁 `innerHTML`、链接协议白名单**）
+  - `sessions.js` — 会话侧栏 + 历史取数（**唯一 fetch 位点，因此唯一 token 位点**）
   - `render.js` — 模型 → DOM 的**键控对账**（`data-turn-id` / `data-block-id`），滚动跟随意图
-  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批）
-  - `style.css` — 令牌与组件样式（Phase 4 引入完整令牌表）
+  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐）
+  - `style.css` — 令牌与组件样式（`lib.rs` 在加载时把字体 URL 换成带内容哈希的形式）
   - `index.html` — 骨架；空态与 `#approval-slot` 在文档里而不是脚本里
   - `favicon.svg` — 内嵌图标（`/favicon.ico` 与 `/favicon.svg` 双路由，避免每次加载一条 404）
+  - `font-core.woff2` / `font-cjk.woff2` — 内嵌 CJK 子集（二进制，`include_bytes!`），由
+    `scripts/font-subset.sh` 生成；附 `OFL.txt` 与 `NOTICE`
+- **资产类型是字节**（`Asset::body: Cow<'static, [u8]>`），文本面走 `Asset::text()`；字体是二进制，
+  一条资产表同时容纳两者。新增资产要改**两处**：资产表与 `shadow-server` 的 `/router` 显式路径表
+  （漏了会 404，实测过一次）
 - 调试面板（REQ-SHADOW-DEBUG）：页头 `Debug` 按钮 + 固定右侧面板，连 `/ws/debug`，
   行数上限 `MAX_DEBUG_ROWS` 并裁剪；`debug_gap`（带 drop 计数）与 `debug_unavailable`
   两种控制帧都渲染。它是调试的三个开关载体之一（config 文件 + TUI `/debug` + 本面板）
@@ -39,8 +46,9 @@
 ## 验证
 
 ```bash
-cargo test -p shadow-webui
+cargo test -p shadow-webui                                    # 含真浏览器 markdown/投影见证
 cargo clippy -p shadow-webui --all-targets
+bash scripts/font-subset.sh                                   # 重新生成字体子集（需 uv fonttools+brotli）
 # 改本 crate 任何行为前：先在 specs/generated/shadow-webui.spec.md 补场景，再改代码。
 # 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-webui.spec.md   # 跨 crate 一律 --code .

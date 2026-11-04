@@ -1605,9 +1605,9 @@ fn test_webui_question_dialog_assets() {
     let app = assets
         .get("/app.js")
         .expect("app.js embedded")
-        .body
-        .clone()
-        .into_owned();
+        .text()
+        .expect("app.js is text")
+        .to_owned();
     assert!(
         app.contains("AskUserQuestion"),
         "the tool name is recognized: {app}"

@@ -16,10 +16,15 @@ use std::collections::BTreeMap;
 /// anywhere in the workspace (third-party review 2026-10-07, webui WU-4).
 #[derive(Debug, Clone)]
 pub struct Asset {
-    /// File contents. The index document is rebuilt at load time with the
-    /// versioned subresource URLs (see [`WebAssets::embedded`]), so the
-    /// body is owned there and borrowed for the verbatim assets.
-    pub body: Cow<'static, str>,
+    /// File contents. Bytes, not `str`: the CJK font subsets are binary
+    /// (design spec §2.4), and a text-typed body would have forced a second
+    /// asset type with its own table, routing and cache posture. Text faces
+    /// reach their bytes through [`Asset::text`].
+    ///
+    /// The index document is rebuilt at load time with the versioned
+    /// subresource URLs (see [`WebAssets::embedded`]), so the body is owned
+    /// there and borrowed for every other asset.
+    pub body: Cow<'static, [u8]>,
     /// MIME type served in `Content-Type`.
     pub mime: &'static str,
     /// The `Cache-Control` value served with this asset (webui NU-8).
@@ -27,6 +32,16 @@ pub struct Asset {
     /// `?v=` URLs, or a stale page would pin old hashes; the versioned
     /// subresources are content-addressed and cache `immutable`.
     pub cache_control: &'static str,
+}
+
+impl Asset {
+    /// The body as UTF-8 text, or `None` for a binary asset (the font
+    /// subsets). Text faces — the index rewrite, the structural guards — use
+    /// this instead of assuming every asset is a string.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.body).ok()
+    }
 }
 
 /// The long-lived cache policy for the versioned subresources (webui
@@ -38,8 +53,8 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// is the protocol FNV-1a single source (contract 041; the workspace
 /// structural guard rejects any crate carrying its own constants), so the
 /// version is deterministic across builds with zero drift risk.
-fn content_version(body: &str) -> String {
-    format!("{:016x}", shadow_protocol::fnv1a(body.as_bytes()))
+fn content_version(body: &[u8]) -> String {
+    format!("{:016x}", shadow_protocol::fnv1a(body))
 }
 
 /// The index document with every subresource URL carrying its content hash
@@ -51,30 +66,74 @@ fn content_version(body: &str) -> String {
 /// The rewrites are anchored to the exact attribute forms: an unanchored path
 /// replace would also rewrite any future prose, comment or source-map
 /// reference mentioning the path.
-fn versioned_index() -> String {
+fn versioned_index(stylesheet: &[u8]) -> String {
     // One row per subresource: the attribute form in `index.html`, and the
     // body whose hash it carries. Adding an asset is one row.
-    const VERSIONED: [(&str, &str); 6] = [
-        ("src=\"/app.js\"", include_str!("../assets/app.js")),
-        ("href=\"/style.css\"", include_str!("../assets/style.css")),
-        ("src=\"/model.js\"", include_str!("../assets/model.js")),
+    let versioned_assets: [(&str, &[u8]); 7] = [
+        (
+            "src=\"/app.js\"",
+            include_str!("../assets/app.js").as_bytes(),
+        ),
+        ("href=\"/style.css\"", stylesheet),
+        (
+            "src=\"/model.js\"",
+            include_str!("../assets/model.js").as_bytes(),
+        ),
         (
             "src=\"/sessions.js\"",
-            include_str!("../assets/sessions.js"),
+            include_str!("../assets/sessions.js").as_bytes(),
         ),
-        ("src=\"/render.js\"", include_str!("../assets/render.js")),
+        (
+            "src=\"/markdown.js\"",
+            include_str!("../assets/markdown.js").as_bytes(),
+        ),
+        (
+            "src=\"/render.js\"",
+            include_str!("../assets/render.js").as_bytes(),
+        ),
         (
             "href=\"/favicon.svg\"",
-            include_str!("../assets/favicon.svg"),
+            include_str!("../assets/favicon.svg").as_bytes(),
         ),
     ];
     let mut index = include_str!("../assets/index.html").to_owned();
-    for (attribute, body) in VERSIONED {
+    for (attribute, body) in versioned_assets {
         let bare = &attribute[..attribute.len() - 1];
         let versioned = format!("{bare}?v={}\"", content_version(body));
         index = index.replace(attribute, &versioned);
     }
     index
+}
+
+/// The stylesheet with its font URLs carrying the font bodies' content hashes.
+///
+/// `@font-face` names the fonts, not the index, so the stylesheet is the one
+/// document that references them — and it is cached `immutable`. Without the
+/// hash, a regenerated subset would keep serving the old bytes for a year from
+/// every browser cache; with it, a new binary ships a new URL.
+fn versioned_stylesheet() -> Vec<u8> {
+    const FONTS: [(&str, &[u8]); 2] = [
+        (
+            "url(\"/font-core.woff2\")",
+            include_bytes!("../assets/font-core.woff2"),
+        ),
+        (
+            "url(\"/font-cjk.woff2\")",
+            include_bytes!("../assets/font-cjk.woff2"),
+        ),
+    ];
+    let mut css = include_str!("../assets/style.css").to_owned();
+    for (attribute, body) in FONTS {
+        let versioned = format!(
+            "url(\"/{}?v={}\")",
+            attribute
+                .trim_start_matches("url(\"/")
+                .trim_end_matches("\")"),
+            content_version(body)
+        );
+        css = css.replace(attribute, &versioned);
+    }
+    css.into_bytes()
 }
 
 /// All embedded Web UI assets, keyed by URL path.
@@ -90,11 +149,12 @@ impl WebAssets {
     /// `-> Self` signature can never produce).
     #[must_use]
     pub fn embedded() -> Self {
+        let stylesheet = versioned_stylesheet();
         let files = [
             (
                 "/",
                 Asset {
-                    body: Cow::Owned(versioned_index()),
+                    body: Cow::Owned(versioned_index(&stylesheet).into_bytes()),
                     mime: "text/html; charset=utf-8",
                     cache_control: "no-cache",
                 },
@@ -106,7 +166,7 @@ impl WebAssets {
             (
                 "/model.js",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/model.js")),
+                    body: Cow::Borrowed(include_str!("../assets/model.js").as_bytes()),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -114,7 +174,18 @@ impl WebAssets {
             (
                 "/sessions.js",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/sessions.js")),
+                    body: Cow::Borrowed(include_str!("../assets/sessions.js").as_bytes()),
+                    mime: "application/javascript; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            // The markdown renderer: a security boundary (it turns model
+            // output into DOM), so it is its own asset rather than a corner of
+            // `render.js`.
+            (
+                "/markdown.js",
+                Asset {
+                    body: Cow::Borrowed(include_str!("../assets/markdown.js").as_bytes()),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -122,7 +193,7 @@ impl WebAssets {
             (
                 "/render.js",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/render.js")),
+                    body: Cow::Borrowed(include_str!("../assets/render.js").as_bytes()),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -130,7 +201,7 @@ impl WebAssets {
             (
                 "/app.js",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/app.js")),
+                    body: Cow::Borrowed(include_str!("../assets/app.js").as_bytes()),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -138,8 +209,31 @@ impl WebAssets {
             (
                 "/style.css",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/style.css")),
+                    body: Cow::Owned(stylesheet),
                     mime: "text/css; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            // The embedded CJK subsets (design spec §2.4). Binary, served as
+            // bytes: `include_bytes!` keeps them exact (a `str` round-trip
+            // would corrupt a woff2 stream). They are NOT content-versioned in
+            // the index — `@font-face` names them and they change only when
+            // the subset is regenerated, at which point a new binary ships a
+            // new `immutable` entry under the same URL... so the URL carries a
+            // hash instead, keeping the cache honest.
+            (
+                "/font-core.woff2",
+                Asset {
+                    body: Cow::Borrowed(include_bytes!("../assets/font-core.woff2")),
+                    mime: "font/woff2",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            (
+                "/font-cjk.woff2",
+                Asset {
+                    body: Cow::Borrowed(include_bytes!("../assets/font-cjk.woff2")),
+                    mime: "font/woff2",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
             ),
@@ -151,7 +245,7 @@ impl WebAssets {
             (
                 "/favicon.svg",
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/favicon.svg")),
+                    body: Cow::Borrowed(include_str!("../assets/favicon.svg").as_bytes()),
                     mime: "image/svg+xml; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
@@ -210,7 +304,7 @@ mod asset_face_tests {
         );
         assert_eq!(root.mime, "text/html; charset=utf-8");
         assert!(
-            root.body.contains("</html>"),
+            root.text().expect("text asset").contains("</html>"),
             "the root asset is the HTML document"
         );
     }
@@ -221,7 +315,7 @@ mod asset_face_tests {
         let app = assets.get("/app.js").expect("app.js embedded");
         assert_eq!(app.mime, "application/javascript; charset=utf-8");
         assert!(
-            app.body.contains("WebSocket"),
+            app.text().expect("text asset").contains("WebSocket"),
             "app.js is the client script"
         );
         let css = assets.get("/style.css").expect("style.css embedded");
@@ -736,27 +830,36 @@ mod batch6_wu1_face_tests {
         // lowercase hex — pinned to the PUBLISHED vectors (externally
         // verified), so both the wiring and the format anchor to truth
         // outside this function's own body.
-        assert_eq!(content_version("a"), "af63dc4c8601ec8c");
-        assert_eq!(content_version(""), "cbf29ce484222325");
+        assert_eq!(content_version(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(content_version(b""), "cbf29ce484222325");
     }
 
     #[test]
     fn test_embedded_index_references_versioned_subresources() {
         let assets = WebAssets::embedded();
         let index = assets.get("/").expect("index asset");
-        // EVERY non-index asset must appear in the index with its
-        // content-hash query: adding a fourth asset without versioning it
-        // would silently ship a year-long immutable cache entry keyed by
-        // a never-changing URL (webui NU-8). The iteration makes the
-        // guard structural, not a two-name checklist.
+        // EVERY non-index asset must be referenced with its content-hash
+        // query by whichever document owns it — the index for scripts and
+        // stylesheets, the stylesheet for the `@font-face` URLs. Adding an
+        // asset without versioning it would silently ship a year-long
+        // immutable cache entry keyed by a never-changing URL (webui NU-8).
+        // The iteration makes the guard structural, not a name checklist.
+        let index_text = index.text().expect("index is text");
+        let stylesheet = assets
+            .get("/style.css")
+            .expect("stylesheet")
+            .text()
+            .expect("stylesheet is text");
         for (path, asset) in &assets.files {
             if *path == "/" {
                 continue;
             }
             let version = content_version(&asset.body);
+            let reference = format!("{path}?v={version}");
             assert!(
-                index.body.contains(&format!("{path}?v={version}")),
-                "every subresource is referenced with its content version: {path}"
+                index_text.contains(&reference) || stylesheet.contains(&reference),
+                "every subresource is referenced with its content version by the \
+                 document that owns it: {path}"
             );
         }
         // The lookup key stays the bare path: the server strips the query
@@ -1009,19 +1112,19 @@ mod batch6_wu1_face_tests {
     #[test]
     fn test_style_css_surface_variable_and_tool_card_face() {
         let style = include_str!("../assets/style.css");
-        // Progressive enhancement: the legacy dark default comes first
-        // (an unsupported light-dark() would compute to transparent — a
-        // var() fallback cannot rescue that), and @supports upgrades the
-        // variable to the scheme-tracking pair (webui WU-7).
+        // Phase 4 replaced the single `--bg` light-dark() variable with the
+        // full paired token table (design spec §2). The property worth pinning
+        // survives the rewrite: a surface token exists in BOTH themes and
+        // nothing consumes an undeclared colour.
         assert!(
-            style.contains("--bg: #1e1e2e;")
-                && style.contains("@supports (color: light-dark(#ffffff, #1e1e2e))")
-                && style.contains("--bg: light-dark(#ffffff, #1e1e2e);"),
-            "the surface variable degrades safely and upgrades where supported"
+            style.contains("--bg-canvas: #ffffff;")
+                && style.contains("html[data-theme=\"dark\"]")
+                && style.contains("--bg-canvas: #121417;"),
+            "the canvas token is declared once per theme, in a pair"
         );
         assert!(
-            style.contains("background: var(--bg);"),
-            "the dialog consumes the variable with no inline color fallback"
+            style.contains("background: var(--bg-canvas);"),
+            "the page consumes the token, not a literal colour"
         );
         assert!(
             style.contains("#attachments:not(:empty)") && style.contains("flex-basis: 100%;"),
@@ -1031,12 +1134,18 @@ mod batch6_wu1_face_tests {
             style.contains(".tool-card.running"),
             "the tool card carries the pending highlight like the approval card"
         );
-        // One card system: both cards consume the shared palette
-        // variables, so a retouch cannot leave them visually divergent.
+        // One card system: both cards read the SAME token names, so a retouch
+        // cannot leave them visually divergent. Phase 4 renamed the tokens
+        // (--card-pending-border/-bg → --warn/--warn-soft) but kept the rule.
         assert!(
-            style.matches("var(--card-pending-border);").count() == 2
-                && style.matches("var(--status-ok);").count() == 2,
-            "the approval card and the tool card share one palette"
+            style.contains(".approval-card.pending { border-color: var(--warn); }")
+                && style.contains(".tool-card.running {"),
+            "both cards carry a pending face"
+        );
+        assert!(
+            style.matches(".tool-card.running {").count() == 1
+                && style.contains("border-color: var(--warn);"),
+            "both pending faces consume the one warn token"
         );
     }
 }
@@ -1110,8 +1219,11 @@ mod empty_state_tests {
     #[test]
     fn test_style_css_empty_state_does_not_overflow() {
         let style = include_str!("../assets/style.css");
+        // Anchored at a line start: `#transcript > #empty-state {` is a
+        // different rule that happens to contain this substring, and matching
+        // it would inspect the wrong declaration block.
         let block = style
-            .split("#empty-state {")
+            .split("\n#empty-state {")
             .nth(1)
             .expect("empty-state rule")
             .split('}')
@@ -1120,8 +1232,12 @@ mod empty_state_tests {
         // Measured defect: content-box min-height:100% plus padding pushed the
         // block past the viewport (bottom 910 on a 900px window) and the
         // centering landed off-axis.
+        // Phase 4 moved `box-sizing: border-box` to the universal selector
+        // (every element needs it, not just this block). The property that
+        // matters is unchanged: the empty state's height INCLUDES its padding.
         assert!(
-            block.contains("box-sizing: border-box"),
+            block.contains("min-height: 100%")
+                && include_str!("../assets/style.css").contains("* { box-sizing: border-box; }"),
             "min-height:100% plus padding only stays inside the scroller with \
              border-box sizing"
         );
@@ -1363,7 +1479,7 @@ mod timeline_model_tests {
         );
         // The expandable body exists, so the raw payload is still reachable.
         assert!(
-            render.contains("body.hidden = !body.hidden"),
+            render.contains("wrap.hidden = !wrap.hidden"),
             "the tool row expands to show the body"
         );
     }

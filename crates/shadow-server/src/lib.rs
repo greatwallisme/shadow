@@ -218,7 +218,10 @@ pub fn router(state: ServeState) -> Router {
         // though the asset table serves it), so a new asset is two edits: the
         // table in `shadow-webui` and this list.
         .route("/sessions.js", get(asset_handler))
+        .route("/markdown.js", get(asset_handler))
         .route("/render.js", get(asset_handler))
+        .route("/font-core.woff2", get(asset_handler))
+        .route("/font-cjk.woff2", get(asset_handler))
         .route("/app.js", get(asset_handler))
         .route("/style.css", get(asset_handler))
         // Browsers request `/favicon.ico` by default even when the document
@@ -468,10 +471,11 @@ fn no_session_store() -> axum::response::Response {
 /// session from a merely-listed one.
 fn current_session_id(state: &ServeState) -> Option<String> {
     let face = state.sessions.as_ref()?;
-    Some(match face.session.read() {
-        Ok(id) => id.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    })
+    // The poison policy has ONE home (`shadow_protocol::lock`, structural
+    // guard): recovery is the default because a String id's bytes are never
+    // partially written, so reading the last value beats refusing to name the
+    // session.
+    Some(shadow_protocol::lock::read(face.session.as_ref()).clone())
 }
 
 /// `GET /api/sessions` — every session in this store, newest activity first

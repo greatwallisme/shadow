@@ -288,3 +288,106 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
   当 那个回合的 `turn_completed` 到达
   那么 用 `after=<锚点>` 拉回该回合的文件版本，按 `turn_id` 替换此前由实时帧渲染的块，
     并把锚点推进到响应的 `last_seq`——否则重连期间的半段会永久缺失或重复
+
+### Rule: design-tokens — 设计令牌单源（Phase 4）
+
+界面此前没有字号阶梯、没有间距体系、没有语义色：`h1` 与正文同为 16px，两态卡片底色
+对比度实测 1.00:1。令牌表是这些缺陷的共同解。
+
+令牌只定义一次，明暗两套成对出现；语义色必须与 TUI `Palette`（`shadow-tui/src/render/mod.rs`
+的 `accent`/`warn`/`error`/`add`/`remove`/`ok`/`user_bg`/`tool_*`）同源，否则两端会各说各话。
+
+场景: 令牌表成对且语义色同源 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_style_css_surface_variable_and_tool_card_face
+    过滤: test_cache_control_policy_is_single_sourced_per_asset
+    层级: 单元
+  假设 内嵌样式表
+  当 检查令牌声明
+  那么 以下各条同时成立：
+    - 明暗成对：每个语义/文字/描边令牌在浅色 `:root` 与深色块各出现一次，且两值不同
+      （一侧缺失会让该主题回落到继承色，实测过的 1.18:1 对比度就是这样来的）
+    - 语义色同源：`--accent` / `--warn` / `--error` / `--ok` / `--tool-*` 的浅色值与 TUI
+      `Palette` 的浅底可读化值一致（本仓两端只有一份真相）
+    - 字号阶梯与间距单源：`--fs-11/12/13/14/15/16/20` 与 `--sp-1..11` 各只声明一次；
+      正文 14px 与 TUI 及参考实现的默认一致
+    - 卡片同一套令牌：审批卡与工具卡的等待面都消费 `--warn`，不允许两张卡各有一份色
+
+### Rule: markdown-render — 助手正文按 GFM 子集渲染（Phase 4）
+
+助手文本是 markdown。此前它按纯文本显示：表格是竖线、代码块是裸三反引号、行内 code 是
+反引号本身。渲染器必须是零依赖手写（本 crate 禁构建工具），且必须是**安全的**——它输出的
+每个来自模型的字符串都走文本节点，绝不拼 HTML。
+
+场景: 块级与行内语法 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_markdown_renders_headings_lists_and_code_fences
+    过滤: test_markdown_renders_tables
+    过滤: test_markdown_renders_inline_code_and_emphasis
+    过滤: test_markdown_leaves_unterminated_fence_literal
+    层级: 集成
+  假设 一份含标题/有序与无序列表/围栏代码块的文档；一份 GFM 表格；一份含行内 code、粗体、链接的行；一份流式中尚未闭合的围栏
+  当 渲染
+  那么 以下各条同时成立：
+    - 块级语法：标题产出对应级别元素，列表产出列表元素，围栏代码块产出 `pre > code` 且带语言标记
+    - 表格：产出 `table`，首行是 `th`，其余是 `td`（GFM 的 `|---|` 分隔行不产出单元格）
+    - 行内语法：行内 code 产出 `code`（内容原样，不再解析其中的 markdown）；粗体产出 `strong`；链接产出 `a` 且 `href` 只接受安全协议
+    - 未闭合围栏：流式中的半截代码块按纯文本段渲染，不产出半个 `pre`（否则每个 delta 都在重建节点树）
+
+场景: 渲染器绝不解释 HTML 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_markdown_never_interprets_html
+    过滤: test_markdown_rejects_unsafe_link_protocols
+    层级: 集成
+  假设 模型输出里含 `<script>`、`<img onerror=...>` 与 `javascript:` 链接
+  当 渲染
+  那么 以下各条同时成立：
+    - 标签按字面文本显示：不产出 script/img 元素，尖括号内容作为文本出现在输出里
+    - 危险协议链接不可点击：`javascript:` / `data:` 的 `href` 被拒绝（降级为纯文本或空 href），
+      只允许 `http(s)` / `mailto` / 站内相对路径
+
+### Rule: tool-projection — 工具结果按类型投影（Phase 4）
+
+原始 JSON 参数与结果此前一律铺开：`write` 的 arguments 是一整份文件体，与结果视觉同级。
+投影把每种工具压成「一行的摘要 + 按需展开的体」。
+
+场景: 五类工具的投影 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_render_projects_each_tool_family
+    过滤: test_render_collapses_long_tool_output
+    过滤: test_render_strips_ansi_from_tool_output
+    过滤: test_embedded_cjk_font_actually_renders
+    层级: 集成
+  假设 bash / read / edit / grep / 未知工具各一条调用与结果；一条超过折叠阈值的输出；一条含 ANSI 转义序列的输出
+  当 渲染工具行
+  那么 以下各条同时成立：
+    - 每类有专属摘要：bash 显示命令、read/edit 显示路径、grep 显示模式、未知工具回落到自己的名字
+      （回落意味着新工具无需改渲染器就可显示）
+    - 超长输出折叠：默认显示末 15 行，其余给「展开全部（N 行）」；行数写在按钮上
+    - ANSI 剥除：输出里不残留 `\\u001b[` 序列（终端颜色码在浏览器里是乱码）
+
+### Rule: embedded-font — 内嵌 CJK 子集（Phase 4，裁决 3）
+
+不依赖系统字体：两份 woff2 随二进制内嵌，靠 `unicode-range` 分流，纯英文界面永不下载 CJK 段。
+代价是二进制 +1.8 MB（实测 29.7 MB → 结构上多 1.83 MB 的 `.rodata`）。
+
+子集必须覆盖 **GB2312 全集**而不是只取一级：「渲」「阈」在二级区，而「渲染」「阈值」是本仓的
+核心词。源字体本身缺 `▸ ✕ ✓` 等字形（实测），所以这些符号一律用 CSS 画或用 SVG，不依赖字符。
+
+场景: 字体真的被浏览器加载 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_embedded_cjk_font_actually_renders
+    过滤: test_content_version_hashes_through_the_protocol_single_source
+    层级: 集成
+  假设 一个已打开的页面，以及一次对 `14px "Shadow UI Sans"` 的显式加载（字串含「渲」「阈」这两个二级区汉字）
+  当 等 `document.fonts.ready`，再枚举 `document.fonts`
+  那么 以下各条同时成立：
+    - 内嵌面全部 `loaded`：任一子集 404 或解析失败都会让该面停在 `unloaded`——那时页面会静默回落到
+      系统字体，在恰好有中文字体的机器上看不出问题，这条断言把那种退化变成红
+    - 家族名是 `Shadow UI Sans`：OFL 保留字体名，修改版不得沿用 Noto/Source
+    - 字形可度量：`渲` 的宽度非零（缺字形会画成豆腐块，仍有宽度——那一层由截图基线兜）

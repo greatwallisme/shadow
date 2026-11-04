@@ -367,10 +367,8 @@ fn spawn_retention_janitor(
 /// is the correct move — refusing to name the session would be strictly
 /// worse than reading the last value.
 fn read_session(session: &shadow_server::driver::SessionPointer) -> String {
-    match session.read() {
-        Ok(id) => id.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+    // The poison policy is `shadow_protocol::lock`'s (structural guard).
+    shadow_protocol::lock::read(session.as_ref()).clone()
 }
 
 /// The shutdown signal sources, registered at ENTRY (contract 162 revision,

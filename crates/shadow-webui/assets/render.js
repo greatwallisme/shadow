@@ -154,11 +154,32 @@
       return node;
     }
 
+    // Assistant text is markdown. The renderer is a separate asset so its
+    // security rules (no HTML interpretation, protocol allow-list) live in one
+    // auditable place; this function only mounts its output.
     function buildAssistant(block) {
-      var node = document.createElement("div");
-      node.className = "event assistant";
-      node.textContent = block.data.text || "";
-      return node;
+      var holder = document.createElement("div");
+      holder.className = "event assistant markdown";
+      mountMarkdown(holder, block.data.text);
+      return holder;
+    }
+
+    // Mounts the rendered markdown, remembering the source that produced it so
+    // an unchanged streaming frame does not re-parse the whole document.
+    function mountMarkdown(holder, text) {
+      var source = text || "";
+      holder.setAttribute("data-md-source", source);
+      holder.textContent = "";
+      if (global.ShadowMarkdown === undefined) {
+        // The markdown asset always ships with the page; this arm exists so a
+        // missing asset degrades to readable text instead of a blank block.
+        holder.textContent = source;
+        return;
+      }
+      var rendered = global.ShadowMarkdown.render(source);
+      while (rendered.firstChild) {
+        holder.appendChild(rendered.firstChild);
+      }
     }
 
     // Reasoning collapses to one summary line; the body is reachable but not
@@ -171,9 +192,11 @@
       head.className = "reasoning-head";
       head.setAttribute("role", "button");
       head.setAttribute("tabindex", "0");
+      // The chevron is an empty span the stylesheet draws. The source font has
+      // no U+25B8 glyph (measured), so a typed glyph would be a tofu box.
       var chev = document.createElement("span");
       chev.className = "chev";
-      chev.textContent = "▸";
+      chev.setAttribute("aria-hidden", "true");
       var who = document.createElement("span");
       who.className = "who";
       who.textContent = "思考";
@@ -201,6 +224,10 @@
 
     // A tool row is one line plus an expandable body; the arguments are shown
     // only when expanded (design spec §3.9).
+    //
+    // The body is TWO nodes: a `<pre>` holding text, and a sibling button. A
+    // button inside a `pre` would sit in the middle of the text run and, being
+    // an element child, would be replaced by the next `textContent` write.
     function buildTool(block) {
       var family = toolFamily(block.data.toolName);
       var root = document.createElement("div");
@@ -217,14 +244,17 @@
       head.appendChild(badge);
       head.appendChild(summary);
       head.appendChild(status);
-      var body = document.createElement("div");
+      var wrap = document.createElement("div");
+      wrap.className = "tool-card-body";
+      wrap.hidden = true;
+      var body = document.createElement("pre");
       body.className = "tool-card-result";
-      body.hidden = true;
+      wrap.appendChild(body);
       head.addEventListener("click", function () {
-        body.hidden = !body.hidden;
+        wrap.hidden = !wrap.hidden;
       });
       root.appendChild(head);
-      root.appendChild(body);
+      root.appendChild(wrap);
       return root;
     }
 
@@ -235,16 +265,66 @@
       return node;
     }
 
+    /// Lines a tool result shows before folding (design spec §3.9).
+    var TOOL_OUTPUT_LINES = 15;
+
+    // Terminal colour codes are noise in a browser (and can even inject
+    // cursor-control sequences into a text node's rendering).
+    function stripAnsi(text) {
+      // eslint-disable-next-line no-control-regex
+      return String(text || "").replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+    }
+
+    /// Fills a tool body wrapper: the `<pre>` gets the last
+    /// `TOOL_OUTPUT_LINES` lines, and a sibling button names the full count.
+    function fillToolBody(wrapper, text) {
+      var pre = wrapper.querySelector(".tool-card-result");
+      var existing = wrapper.querySelector(".tool-card-more");
+      if (existing) {
+        existing.remove();
+      }
+      pre.textContent = "";
+      if (text === "") {
+        return;
+      }
+      var lines = text.split("\n");
+      var truncated = lines.length > TOOL_OUTPUT_LINES;
+      pre.textContent = truncated
+        ? lines.slice(lines.length - TOOL_OUTPUT_LINES).join("\n")
+        : text;
+      if (!truncated) {
+        return;
+      }
+      var more = document.createElement("button");
+      more.type = "button";
+      more.className = "tool-card-more";
+      more.textContent = "展开全部（" + lines.length + " 行）";
+      more.addEventListener("click", function () {
+        pre.textContent = text;
+        more.remove();
+      });
+      wrapper.appendChild(more);
+    }
+
     // Patches one block's node from its data. Only the fields this block kind
     // uses are touched, so a text-only frame never rewrites a tool card.
     function patch(node, block) {
       switch (block.kind) {
         case "user":
-        case "assistant":
           if (node.textContent !== block.data.text) {
             node.textContent = block.data.text || "";
           }
           return;
+        case "assistant": {
+          // Compare against the SOURCE, not `textContent`: the DOM text of a
+          // rendered document does not equal its markdown, so a textContent
+          // compare would re-parse on every frame.
+          var next = block.data.text || "";
+          if (node.getAttribute("data-md-source") !== next) {
+            mountMarkdown(node, next);
+          }
+          return;
+        }
         case "notice":
         case "error":
           if (node.textContent !== block.data.text) {
@@ -285,12 +365,15 @@
           if (node.className !== rootCls) {
             node.className = rootCls;
           }
-          var bodyNode = node.querySelector(".tool-card-result");
-          if (bodyNode) {
+          var wrapper = node.querySelector(".tool-card-body");
+          if (wrapper) {
+            // Re-fill only when the result changed: a re-render would collapse
+            // an expanded body back to 15 lines while the reader is reading it.
             var rows = block.data.resultRows;
-            var wanted = Array.isArray(rows) ? rows.join("\n") : "";
-            if (bodyNode.textContent !== wanted) {
-              bodyNode.textContent = wanted;
+            var wanted = stripAnsi(Array.isArray(rows) ? rows.join("\n") : "");
+            if (wrapper.getAttribute("data-full-text") !== wanted) {
+              wrapper.setAttribute("data-full-text", wanted);
+              fillToolBody(wrapper, wanted);
             }
           }
           return;

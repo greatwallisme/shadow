@@ -66,10 +66,12 @@
     </div>
     <ul id="debug-rows" aria-live="polite"></ul>
   </aside>
-  <!-- Load order is the dependency order: model (pure data) → sessions
-       (sidebar + history transport) → render (model → DOM) → app (WS wiring
-       and control plane). -->
+  <!-- Load order is the dependency order: model (pure data) → markdown
+       (text → DOM, a security boundary of its own) → sessions (sidebar +
+       history transport) → render (model → DOM) → app (WS wiring and control
+       plane). -->
   <script src="/model.js"></script>
+  <script src="/markdown.js"></script>
   <script src="/sessions.js"></script>
   <script src="/render.js"></script>
   <script src="/app.js"></script>

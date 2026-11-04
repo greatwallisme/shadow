@@ -18,3 +18,27 @@ thiserror = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The markdown renderer's behaviour (and its security properties) can only be
+# witnessed by EXECUTING it: a source-text assertion cannot show that a table
+# becomes a <table> or that <script> stays literal. These drive the real
+# `shadow-server` router in a real Chromium through the same CDP harness the
+# server e2e suite uses (design spec Phase 4 decision).
+shadow-server = { path = "../shadow-server" }
+shadow-core = { path = "../shadow-core" }
+shadow-provider = { path = "../shadow-provider" }
+shadow-sdk = { path = "../shadow-sdk" }
+shadow-rollout = { path = "../shadow-rollout" }
+shadow-protocol = { path = "../shadow-protocol" }
+tokio = { workspace = true }
+tokio-tungstenite = "0.30.0"
+futures = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+# The shared CDP harness (reached through #[path]) browses /json/version and
+# base64-encodes screenshots; taking it as-is is the point — one harness, not
+# a second copy that drifts.
+axum = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["json"] }
