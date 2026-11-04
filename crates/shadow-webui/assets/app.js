@@ -55,6 +55,37 @@
     return key;
   }
 
+  // The server's error CLASS is a code (design spec §3.18.3). The table keys
+  // are camelCase because the wire words are snake_case (`ws_transport`,
+  // `context_overflow`); an unknown class falls back to the generic label,
+  // never to an untranslated English word.
+  var ERROR_KIND_KEYS = {
+    provider: "error.kind.provider",
+    timeout: "error.kind.timeout",
+    interrupted: "error.kind.interrupted",
+    empty: "error.kind.empty",
+    context_overflow: "error.kind.contextOverflow",
+    compaction_failed: "error.kind.compactionFailed",
+    compaction_breaker_open: "error.kind.compactionBreakerOpen",
+    stream_lagged: "error.kind.streamLagged",
+    busy: "error.kind.busy",
+    invalid_prompt: "error.kind.invalidPrompt",
+    subagent: "error.kind.subagent",
+    ssh_host_key: "error.kind.sshHostKey",
+    probe: "error.kind.probe",
+    question: "error.kind.question",
+    approval: "error.kind.approval",
+    ws_transport: "error.kind.wsTransport",
+    ws_protocol: "error.kind.wsProtocol"
+  };
+
+  function errorKindKey(code) {
+    if (typeof code === "string" && Object.prototype.hasOwnProperty.call(ERROR_KIND_KEYS, code)) {
+      return ERROR_KIND_KEYS[code];
+    }
+    return "error.kind.unknown";
+  }
+
   var marker = document.getElementById("profile-marker");
   var approvalSlot = document.getElementById("approval-slot");
   var form = document.getElementById("composer");
@@ -81,7 +112,11 @@
   var pendingApproval = null;
 
   var model = ShadowModel.create();
-  var renderer = ShadowRender.create();
+  var renderer = ShadowRender.create({
+    onLoadEarlier: function () {
+      loadEarlier();
+    }
+  });
   // The presentation tier: one container attribute, CSS does the folding.
   var density = ShadowDensity.create({
     onChange: function (mode) {
@@ -168,6 +203,17 @@
   function pushNotice(text, level) {
     model.push("notice", { text: text, level: level || "info" });
     flush();
+  }
+
+  // The ONE live region (design spec §7): state changes are announced, the
+  // streaming text never is. Announcing per-token makes the session unusable
+  // with a screen reader, which is why the transcript carries no `aria-live`.
+  function announce(key, params) {
+    var node = document.getElementById("live-status");
+    if (node === null) {
+      return;
+    }
+    node.textContent = t(key, params);
   }
 
   // The send/stop button is ONE element with four states —
@@ -257,6 +303,14 @@
     status.textContent = entry.settled
       ? t("approval." + entry.outcome)
       : t("approval.pending");
+    if (!entry.settled) {
+      // The strip says WHY the card is here, not just that it is pending:
+      // "等待" alone reads as a status pill, not an instruction.
+      approvalSlot.setAttribute("data-pending", "true");
+      head.setAttribute("aria-label", t("approval.needsYou"));
+    } else {
+      approvalSlot.removeAttribute("data-pending");
+    }
     head.appendChild(name);
     head.appendChild(kindLabel);
     head.appendChild(status);
@@ -362,7 +416,7 @@
     // The payload rides an untrusted tool_call frame: a non-array `questions`
     // must not throw mid-render and leave a dead body without a dialog.
     if (!Array.isArray(questions)) {
-      pushNotice("malformed question payload (questions is not an array)", "notice");
+      pushNotice(t("notice.malformedQuestion"), "notice");
       return;
     }
     var dialog = document.createElement("div");
@@ -371,13 +425,13 @@
     // Tab cycles inside, Escape is Decline (the same frame the button sends).
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-label", "Assistant question");
+    dialog.setAttribute("aria-label", t("question.label"));
     questions.forEach(function (q, qIndex) {
       // The inner options list is model-produced raw JSON validated only when
       // the tool runs, so a non-array here must degrade to a notice like the
       // outer guard.
       if (!Array.isArray(q.options)) {
-        pushNotice("malformed question payload (options is not an array)", "notice");
+        pushNotice(t("notice.malformedQuestion"), "notice");
         return;
       }
       var block = document.createElement("div");
@@ -409,7 +463,7 @@
       var otherText = document.createElement("input");
       otherText.type = "text";
       otherText.className = "qother-text";
-      otherText.placeholder = "Other: type something";
+      otherText.placeholder = t("question.otherPlaceholder");
       other.appendChild(otherText);
       block.appendChild(other);
       dialog.appendChild(block);
@@ -426,15 +480,15 @@
     });
     var backlog = document.createElement("div");
     backlog.className = "qbacklog";
-    backlog.textContent = "question 1/" + pendingTotal;
+    backlog.textContent = t("question.backlog", { total: pendingTotal });
     actions.appendChild(backlog);
     var submit = document.createElement("button");
     submit.type = "button";
-    submit.textContent = "Submit";
+    submit.textContent = t("question.submit");
     var decline = document.createElement("button");
     decline.type = "button";
     decline.className = "qdecline";
-    decline.textContent = "Decline";
+    decline.textContent = t("question.decline");
     actions.appendChild(submit);
     actions.appendChild(decline);
     dialog.appendChild(actions);
@@ -479,7 +533,7 @@
     // of vanishing into a closed socket.
     function sendQuestionAnswer(frame) {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        pushNotice("not connected — answer not sent", "notice");
+        pushNotice(t("notice.notConnected"), "notice");
         return false;
       }
       ws.send(JSON.stringify(frame));
@@ -820,6 +874,9 @@
   // ---- wire frames → model ----
 
   function handleSessionState(event) {
+    if (event.context && typeof event.context === "object") {
+      renderContextRing(event.context.used, event.context.window);
+    }
     turnRunning = event.turn_in_flight === true;
     stopPending = false;
     renderSendButton();
@@ -839,19 +896,13 @@
       );
     }
     if (typeof event.pending_approval_count === "number" && event.pending_approval_count > 1) {
-      pushNotice(
-        event.pending_approval_count +
-          " approvals waiting — answering the front does not drain the queue"
-      );
+      pushNotice(t("notice.queueBacklog", { count: event.pending_approval_count }));
     }
     if (event.pending_question && event.pending_question.questions) {
       openQuestionDialog(event.pending_question.call_id, event.pending_question.questions);
     }
     if (typeof event.pending_question_count === "number" && event.pending_question_count > 1) {
-      pushNotice(
-        event.pending_question_count +
-          " questions waiting — answering the front does not drain the queue"
-      );
+      pushNotice(t("notice.questionBacklog", { count: event.pending_question_count }));
     }
   }
 
@@ -865,13 +916,57 @@
   //   - an event this client has no face for is SKIPPED, not reported — a
   //     replayed window carries the whole vocabulary, and the old
   //     `[seq] type` fallback turned one replay into a wall of noise.
+
+  // A child-origin payload frame: count it on the subagent row and render
+  // nothing. `read` is the one tool the design names ("files read"); every
+  // other call contributes to the tool-call count. These counters are live
+  // facts only (child payload never persists), which is why the row marks
+  // them as counted instead of showing a default 0 after a reload.
+  function noteSubagentActivity(subagentId, event, kind) {
+    if (event.type !== "tool_call") {
+      return;
+    }
+    var block = model.findSubagentBlock(subagentId);
+    if (block === null) {
+      return;
+    }
+    var data = block.data;
+    data.counted = true;
+    data.toolCalls = (data.toolCalls || 0) + 1;
+    if (kind.tool_name === "read") {
+      data.filesRead = (data.filesRead || 0) + 1;
+    }
+    flush();
+  }
+
   function handleEvent(event, replay) {
     var kind = event.kind || {};
     var turnId = typeof event.turn_id === "string" ? event.turn_id : "";
+    // Child attribution (contract 187): a subagent's payload — text, tool
+    // calls, errors — is live-only and never reaches the session file. It
+    // belongs to the subagent ROW (counts), not to the parent timeline;
+    // rendering it inline would interleave two conversations and, worse, the
+    // same history would look different after a reload. Lifecycle and usage
+    // frames are the exception: they persist and they build the row.
+    var origin = event.origin !== null && typeof event.origin === "object" ? event.origin : null;
+    var childOriginId =
+      origin !== null && typeof origin.subagent_id === "string" ? origin.subagent_id : "";
+    if (
+      childOriginId !== "" &&
+      event.type !== "subagent_start" &&
+      event.type !== "subagent_stop" &&
+      event.type !== "subagent_usage"
+    ) {
+      noteSubagentActivity(childOriginId, event, kind);
+      return;
+    }
     if (event.type === "turn_started") {
       turnRunning = true;
       stopPending = false;
       renderSendButton();
+      if (!replay) {
+        announce("status.turnStarted");
+      }
       model.startTurn(turnId, event.seq);
     } else if (event.type === "turn_completed") {
       turnRunning = false;
@@ -884,6 +979,9 @@
         renderQueue();
       }
       renderSendButton();
+      if (!replay) {
+        announce("status.turnEnded");
+      }
       historyNotice("");
       expireApprovalCards();
       if (!replay) {
@@ -903,6 +1001,7 @@
       if (!pendingApproval || pendingApproval.settled) {
         pushNotice(t("notice.waitingApproval", { tool: kind.tool || "?" }));
       }
+      announce("status.waitingApproval", { tool: kind.tool || "?" });
       openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
     } else if (event.type === "permission_granted" && !replay) {
       resolveApprovalCard(kind.tool || "?", true);
@@ -910,6 +1009,7 @@
       resolveApprovalCard(kind.tool || "?", false);
     } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion" && !replay) {
       openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
+      announce("status.waitingQuestion");
       pushNotice(t("notice.askingQuestion"));
     } else if (event.type === "tool_call") {
       openToolCard(kind.call_id || "", kind.tool_name || "tool", kind.arguments);
@@ -1008,7 +1108,72 @@
         closeQuestionDialog();
       }
       model.closeStreaming();
-      model.push("error", { text: (kind.kind || "error") + ": " + (kind.message || "") }, turnId);
+      // The CLASS is a code (design spec §3.18.3) and gets translated; the
+      // message is the provider's own words and stays exactly as received —
+      // translating an error body would hide the string an operator greps
+      // for in the provider's docs.
+      var errorLabel = t(errorKindKey(kind.kind));
+      model.push(
+        "error",
+        {
+          text: errorLabel + ": " + (kind.message || ""),
+          // Without the raw code the reader cannot tell an upstream failure
+          // from a client-side one once the label is translated.
+          code: typeof kind.kind === "string" ? kind.kind : ""
+        },
+        turnId
+      );
+    } else if (event.type === "subagent_start") {
+      var startedId = kind.subagent_id || childOriginId;
+      if (startedId !== "" && model.findSubagentBlock(startedId) === null) {
+        model.push(
+          "subagent",
+          {
+            agentName: kind.agent_name || "?",
+            subagentId: startedId,
+            depth: typeof kind.depth === "number" ? kind.depth : 0,
+            status: "running",
+            usage: null,
+            counted: false,
+            filesRead: 0,
+            toolCalls: 0
+          },
+          turnId
+        );
+      }
+    } else if (event.type === "subagent_usage") {
+      // Usage carries no id of its own: it rides the child's origin and is
+      // emitted right before the stop. A detached child's start may be
+      // missing from this client's window, so the row is opened here if
+      // needed rather than dropping the rollup.
+      var usageId = childOriginId;
+      var usageBlock = usageId === "" ? null : model.findSubagentBlock(usageId);
+      if (usageBlock === null) {
+        usageBlock = model.push(
+          "subagent",
+          {
+            agentName: (origin && origin.agent_name) || "?",
+            subagentId: usageId,
+            depth: (origin && origin.depth) || 0,
+            status: "running",
+            usage: null,
+            counted: false,
+            filesRead: 0,
+            toolCalls: 0
+          },
+          turnId
+        );
+      }
+      usageBlock.data.usage = {
+        rounds: typeof kind.rounds === "number" ? kind.rounds : 0,
+        durationMs: typeof kind.duration_ms === "number" ? kind.duration_ms : 0
+      };
+    } else if (event.type === "subagent_stop") {
+      var stopId = kind.subagent_id || childOriginId;
+      var stopBlock = stopId === "" ? null : model.findSubagentBlock(stopId);
+      if (stopBlock !== null) {
+        stopBlock.data.status = kind.ok === false ? "failed" : "ok";
+      }
     } else if (event.seq !== undefined && !replay) {
       // Not yet consumed by a dedicated face (Phase 4 owns the remaining
       // event vocabulary). Reported as a line rather than dropped silently —
@@ -1037,6 +1202,15 @@
   var replayInFlight = false;
   // Frames that arrived while a replay was rebuilding the timeline.
   var pendingFrames = [];
+
+  // The loaded history window, oldest first. Paging prepends a page to it and
+  // rebuilds from the whole list: the model has no "insert turns at the
+  // front" face, and a rebuild is the only way to keep block order honest.
+  var historyEvents = [];
+  var historyFirstSeq = null;
+  var historyHasMoreBefore = false;
+  var EARLIER_STEP = 30;
+  var earlierInFlight = false;
 
   function historyNotice(text) {
     var node = document.getElementById("history-notice");
@@ -1080,7 +1254,12 @@
       .then(function (body) {
         model.reset();
         expireApprovalCards();
-        applyEvents(Array.isArray(body.events) ? body.events : []);
+        historyEvents = Array.isArray(body.events) ? body.events : [];
+        applyEvents(historyEvents);
+        replayAnchor = typeof body.last_seq === "number" ? body.last_seq : null;
+        historyFirstSeq = typeof body.first_seq === "number" ? body.first_seq : null;
+        historyHasMoreBefore = body.has_more_before === true;
+        renderer.setEarlierAvailable(historyHasMoreBefore);
         replayAnchor = typeof body.last_seq === "number" ? body.last_seq : null;
         // The rebuilt timeline may end mid-turn (a crash, or a reconnect into
         // a running turn): keep the streaming affordances honest.
@@ -1095,8 +1274,8 @@
         flush();
         historyNotice(
           error && error.code === "no_session_store"
-            ? "this serve instance has no session store — history is unavailable"
-            : "history could not be loaded (" + ((error && error.code) || "error") + ")"
+            ? t("history.unavailable")
+            : t("history.loadFailed", { reason: (error && error.code) || "error" })
         );
         return null;
       })
@@ -1104,10 +1283,103 @@
         replayInFlight = false;
         // Drain in arrival order. The reset already ran, so these land on top
         // of the rebuilt timeline exactly as they would have live.
-        while (pendingFrames.length > 0) {
-          handleEvent(pendingFrames.shift());
-        }
+        drainPending();
         return body;
+      });
+  }
+
+  // Applies the frames buffered while a rebuild was in flight, in arrival
+  // order. A timer cannot guarantee that order; this can.
+  function drainPending() {
+    while (pendingFrames.length > 0) {
+      handleEvent(pendingFrames.shift());
+    }
+  }
+
+  // The "earlier turns" action's NETWORK stage (design spec §5, P1-4):
+  // revealing turns already in memory is the renderer's own job, so reaching
+  // here means the window is fully open and the store still has more.
+  function loadEarlier() {
+    if (!historyHasMoreBefore || historyFirstSeq === null || earlierInFlight) {
+      return;
+    }
+    loadOlderPage();
+  }
+
+  // Prepends one page of older events. The cursor is the file's `first_seq`
+  // (never a wire seq), and the model is rebuilt from the whole loaded list:
+  // blocks must stay in file order, and the model has no front-insertion face.
+  function loadOlderPage() {
+    var sessionId = sessions.currentId();
+    if (sessionId === null) {
+      return;
+    }
+    earlierInFlight = true;
+    replayInFlight = true;
+    var running = model.timeline.current;
+    var carried = model.timeline.turns.slice();
+    var before = historyFirstSeq;
+    sessions
+      .window(sessionId, { before: before, limit: 200 })
+      .then(function (body) {
+        var older = Array.isArray(body.events) ? body.events : [];
+        if (older.length === 0) {
+          historyHasMoreBefore = false;
+          renderer.setEarlierAvailable(false);
+          return;
+        }
+        var known = {};
+        historyEvents.forEach(function (event) {
+          if (event && typeof event.turn_id === "string") {
+            known[event.turn_id] = true;
+          }
+        });
+        var added = 0;
+        older.forEach(function (event) {
+          if (event && typeof event.turn_id === "string" && known[event.turn_id] !== true) {
+            known[event.turn_id] = true;
+            added += 1;
+          }
+        });
+        historyEvents = older.concat(historyEvents);
+        if (typeof body.first_seq === "number") {
+          historyFirstSeq = body.first_seq;
+        }
+        historyHasMoreBefore = body.has_more_before === true;
+        model.reset();
+        applyEvents(historyEvents);
+        // A turn rendered live but not yet on disk (the running one, or a turn
+        // written after the replay anchor) is not in the file page; dropping
+        // it would erase what the reader is watching.
+        var rebuilt = {};
+        historyEvents.forEach(function (event) {
+          if (event && typeof event.turn_id === "string" && event.turn_id !== "") {
+            rebuilt[event.turn_id] = true;
+          }
+        });
+        carried.forEach(function (turn) {
+          if (rebuilt[turn.id] !== true) {
+            model.timeline.turns.push(turn);
+          }
+        });
+        if (running !== null && model.findTurn(running.id) === running) {
+          // It was carried (not on disk) and it is still the newest turn: the
+          // streaming affordances keep pointing at it.
+          model.timeline.current = running;
+        }
+        // The turns just loaded must be VISIBLE: growing the window by the
+        // number of new turns keeps everything already on screen on screen.
+        model.expandWindow(added > 0 ? added : EARLIER_STEP);
+        renderer.setEarlierAvailable(historyHasMoreBefore);
+        flush();
+      })
+      .catch(function (error) {
+        historyNotice(t("history.loadFailed", { reason: (error && error.code) || "error" }));
+      })
+      .then(function () {
+        earlierInFlight = false;
+        replayInFlight = false;
+        drainPending();
       });
   }
 
@@ -1263,7 +1535,7 @@
       var remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = "x";
-      remove.setAttribute("aria-label", "remove " + img.name);
+      remove.setAttribute("aria-label", t("composer.removeImage", { name: img.name }));
       remove.addEventListener("click", function () {
         pendingImages.splice(index, 1);
         renderAttachments();
@@ -1443,6 +1715,61 @@
     flush();
     input.value = "";
   });
+
+  // The context ring (design spec §3.15). `window === 0` is "not published
+  // yet" — drawing 0% would claim a fresh context the agent never reported.
+  // The thresholds are the TUI's (`ctx_warn` > 70%, `ctx_error` > 90%), so
+  // the two faces cannot disagree about when a session is getting full.
+  function compactTokens(value) {
+    if (value >= 1000000) {
+      return Math.round(value / 100000) / 10 + "M";
+    }
+    if (value >= 1000) {
+      return Math.round(value / 1000) + "k";
+    }
+    return String(value);
+  }
+
+  function renderContextRing(used, window) {
+    var ring = document.getElementById("context-ring");
+    var text = document.getElementById("context-text");
+    if (ring === null || text === null) {
+      return;
+    }
+    if (typeof window !== "number" || window <= 0) {
+      ring.hidden = true;
+      return;
+    }
+    var ratio = Math.min(1, Math.max(0, (typeof used === "number" ? used : 0) / window));
+    ring.hidden = false;
+    ring.style.setProperty("--ctx-ratio", String(ratio));
+    ring.setAttribute(
+      "data-level",
+      ratio > 0.9 ? "error" : ratio > 0.7 ? "warn" : "ok"
+    );
+    text.textContent = t("composer.contextUsage", {
+      percent: Math.round(ratio * 100) + "%",
+      used: compactTokens(used),
+      window: compactTokens(window)
+    });
+  }
+
+  // Quick-start cards (design spec §5): a card that only LOOKS clickable is
+  // worse than no card, so each one fills the composer and focuses it — the
+  // operator still edits the prompt before sending.
+  Array.prototype.forEach.call(
+    document.querySelectorAll(".empty-card"),
+    function (card) {
+      card.addEventListener("click", function () {
+        var key = card.getAttribute("data-prompt-key");
+        if (key !== null && key !== "") {
+          input.value = t(key);
+        }
+        input.focus();
+        autoGrow();
+      });
+    }
+  );
 
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.

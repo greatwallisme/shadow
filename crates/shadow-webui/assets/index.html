@@ -40,16 +40,44 @@
       <!-- A reconnect mid-turn can only show the frames that were broadcast;
            the rest of that turn is completed from the file when it ends. -->
       <p id="history-notice" class="history-notice" role="status" hidden></p>
-      <section id="transcript" class="transcript" aria-live="polite">
-        <!-- Phase 0 minimal empty state (design spec §5): the transcript is
-             empty until the first event arrives, and a bare empty box reads
-             as a broken page. The full empty state (quick-start cards,
-             recent sessions) replaces this in Phase 4. -->
-        <div id="empty-state">
-          <p class="empty-title" data-i18n="empty.title">尚未开始会话</p>
-          <p class="empty-hint" data-i18n="empty.hint">在下面输入第一条消息；会话内容会显示在这里。</p>
-        </div>
-      </section>
+      <!-- The status live region (design spec §7): ONLY state changes are
+           announced — turn start, turn end, a pending confirmation. The
+           transcript itself must never be a live region: per-token
+           announcements make the session unusable with a screen reader. -->
+      <p id="live-status" class="visually-hidden" role="status" aria-live="polite"></p>
+      <div class="timeline">
+        <section id="transcript" class="transcript" aria-label="会话内容" data-i18n-attr="aria-label:transcript.label">
+          <!-- Empty state (design spec §5): opening a page with no content
+               must still answer "what can I do here" — a bare empty box reads
+               as a broken page. -->
+          <div id="empty-state">
+            <h2 class="empty-title" data-i18n="empty.title">今天想让 shadow 做什么？</h2>
+            <p class="empty-hint" data-i18n="empty.hint">把任务描述清楚；它会读文件、跑命令、改代码。</p>
+            <div class="empty-cards">
+              <button type="button" class="empty-card" data-prompt-key="empty.card.bug">
+                <span class="empty-card-title" data-i18n="empty.card.bug.title">修一个 bug</span>
+                <span class="empty-card-desc" data-i18n="empty.card.bug.desc">复现、定位、修好并验证</span>
+              </button>
+              <button type="button" class="empty-card" data-prompt-key="empty.card.test">
+                <span class="empty-card-title" data-i18n="empty.card.test.title">写测试</span>
+                <span class="empty-card-desc" data-i18n="empty.card.test.desc">覆盖新行为与边界</span>
+              </button>
+              <button type="button" class="empty-card" data-prompt-key="empty.card.explain">
+                <span class="empty-card-title" data-i18n="empty.card.explain.title">解释这段代码</span>
+                <span class="empty-card-desc" data-i18n="empty.card.explain.desc">讲清数据流与不变量</span>
+              </button>
+              <button type="button" class="empty-card" data-prompt-key="empty.card.refactor">
+                <span class="empty-card-title" data-i18n="empty.card.refactor.title">重构</span>
+                <span class="empty-card-desc" data-i18n="empty.card.refactor.desc">行为不变，结构变好</span>
+              </button>
+            </div>
+          </div>
+        </section>
+        <!-- The turn rail (design spec §3.3): one tick per turn, the turn
+             being read highlighted, failures marked. It sits outside the
+             scroller so it never scrolls away from the pointer. -->
+        <nav id="turn-rail" class="turn-rail" aria-label="回合导航" data-i18n-attr="aria-label:turn.navigation"></nav>
+      </div>
       <!-- The approval card lives OUTSIDE the scrollable transcript: a parked
            ask must survive any turn-window trim (design review P0-2 — the old
            shape stored the card node in the control state, so trimming the
@@ -68,6 +96,13 @@
         <textarea id="message" rows="1" placeholder="给远程会话发一条消息" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
         <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <button type="button" id="attach" data-i18n="composer.attach">附件</button>
+        <!-- The context ring (design spec §3.15): the same live pair the TUI
+             footer reads. A zero window means "not published yet", and the
+             ring says so rather than drawing 0% used. -->
+        <div id="context-ring" class="context-ring" role="img" hidden aria-label="" data-i18n-attr="aria-label:composer.context">
+          <span class="ring" aria-hidden="true"></span>
+          <span id="context-text" class="context-text"></span>
+        </div>
         <button type="submit" data-i18n="composer.send">发送</button>
       </form>
     </main>

@@ -159,9 +159,17 @@
     }
   }
 
-  function create() {
+  function create(options) {
+    var opts = options || {};
     var transcript = document.getElementById("transcript");
+    var railEl = document.getElementById("turn-rail");
     var emptyStateId = "empty-state";
+
+    // Whether the STORE has pages older than what this client loaded. The
+    // renderer cannot know (it never talks to the server); the app sets it.
+    var earlierAvailable = false;
+    // How many turns one click on the folded head reveals.
+    var EARLIER_STEP = 30;
 
     // Scroll intent: true while the reader is at the bottom. Set false the
     // moment the reader scrolls up, so growth stops following.
@@ -170,6 +178,9 @@
 
     var scheduled = false;
     var pendingModel = null;
+    // The model last drawn; the scroll handler (which has no other handle on
+    // the timeline) uses it to map viewport position back to a turn.
+    var drawnModel = null;
 
     function isAtBottom() {
       var distance = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
@@ -184,11 +195,20 @@
       }
     }
 
+    // A user message is a bubble plus a meta line under it (design spec §3.4:
+    // `HH:MM · 你`). The meta is a SIBLING, so the bubble keeps its own text
+    // write on every patch and the meta never pollutes the copyable prompt.
     function buildUser(block) {
-      var node = document.createElement("div");
-      node.className = "event user";
-      node.textContent = block.data.text || "";
-      return node;
+      var row = document.createElement("div");
+      row.className = "user-row";
+      var bubble = document.createElement("div");
+      bubble.className = "event user";
+      bubble.textContent = block.data.text || "";
+      var meta = document.createElement("div");
+      meta.className = "user-meta";
+      row.appendChild(bubble);
+      row.appendChild(meta);
+      return row;
     }
 
     // Assistant text is markdown. The renderer is a separate asset so its
@@ -302,6 +322,52 @@
       return node;
     }
 
+    // A subagent is one dashed row (design spec §3.11). Its payload is
+    // live-only, so the row's durable facts are the lifecycle and the usage
+    // rollup; the live counters ride along when the child's own frames were
+    // seen (they are gone after a reload — showing a stale 0 would lie).
+    function subagentMeta(data) {
+      var parts = [t("subagent.who")];
+      var usage = data.usage;
+      if (usage && typeof usage.rounds === "number") {
+        parts.push(t("subagent.rounds", { count: usage.rounds }));
+      }
+      if (usage && typeof usage.durationMs === "number" && usage.durationMs > 0) {
+        parts.push(t("subagent.duration", { duration: formatDuration(usage.durationMs) }));
+      }
+      if (data.counted === true) {
+        parts.push(t("subagent.files", { count: data.filesRead || 0 }));
+        parts.push(t("subagent.toolCalls", { count: data.toolCalls || 0 }));
+      }
+      return parts.join(" · ");
+    }
+
+    function subagentStatus(data) {
+      switch (data.status) {
+        case "ok":
+          return { cls: "ok", text: t("tool.ok") };
+        case "failed":
+          return { cls: "fail", text: t("tool.failed") };
+        default:
+          return { cls: "run", text: t("tool.running") };
+      }
+    }
+
+    function buildSubagent(block) {
+      var root = document.createElement("div");
+      root.className = "subagent";
+      var name = document.createElement("span");
+      name.className = "subagent-name";
+      var meta = document.createElement("span");
+      meta.className = "subagent-meta";
+      var status = document.createElement("span");
+      status.className = "subagent-status";
+      root.appendChild(name);
+      root.appendChild(meta);
+      root.appendChild(status);
+      return root;
+    }
+
     /// Lines a tool result shows before folding (design spec §3.9).
     var TOOL_OUTPUT_LINES = 15;
 
@@ -347,11 +413,18 @@
     // uses are touched, so a text-only frame never rewrites a tool card.
     function patch(node, block) {
       switch (block.kind) {
-        case "user":
-          if (node.textContent !== block.data.text) {
-            node.textContent = block.data.text || "";
+        case "user": {
+          var bubble = node.querySelector(".event.user");
+          if (bubble && bubble.textContent !== block.data.text) {
+            bubble.textContent = block.data.text || "";
+          }
+          var metaNode = node.querySelector(".user-meta");
+          var metaText = t("turn.you");
+          if (metaNode && metaNode.textContent !== metaText) {
+            metaNode.textContent = metaText;
           }
           return;
+        }
         case "assistant": {
           // Compare against the SOURCE, not `textContent`: the DOM text of a
           // rendered document does not equal its markdown, so a textContent
@@ -369,6 +442,13 @@
           }
           return;
         case "reasoning": {
+          // `open` is the streaming flag the model sets on the growing block;
+          // it is mirrored as an attribute because the shimmer is CSS, and a
+          // class/attribute switch is what lets it stop without a re-render.
+          var streaming = block.data.open === true ? "true" : "false";
+          if (node.getAttribute("data-streaming") !== streaming) {
+            node.setAttribute("data-streaming", streaming);
+          }
           var sum = node.querySelector(".sum");
           var next = summarize(block.data.text);
           if (sum && sum.textContent !== next) {
@@ -415,6 +495,32 @@
           }
           return;
         }
+        case "subagent": {
+          var sname = node.querySelector(".subagent-name");
+          if (sname && sname.textContent !== (block.data.agentName || "")) {
+            sname.textContent = block.data.agentName || "";
+          }
+          var smeta = node.querySelector(".subagent-meta");
+          var metaText = subagentMeta(block.data);
+          if (smeta && smeta.textContent !== metaText) {
+            smeta.textContent = metaText;
+          }
+          var status = subagentStatus(block.data);
+          var snode = node.querySelector(".subagent-status");
+          if (snode) {
+            if (snode.textContent !== status.text) {
+              snode.textContent = status.text;
+            }
+            var scls = "subagent-status " + status.cls;
+            if (snode.className !== scls) {
+              snode.className = scls;
+            }
+          }
+          if (node.getAttribute("data-status") !== block.data.status) {
+            node.setAttribute("data-status", block.data.status || "running");
+          }
+          return;
+        }
         default:
           return;
       }
@@ -430,6 +536,8 @@
           return buildReasoning;
         case "tool":
           return buildTool;
+        case "subagent":
+          return buildSubagent;
         default:
           return buildNotice;
       }
@@ -558,7 +666,7 @@
         var head = section.querySelector(".turn-head");
         if (head !== null) {
           var label = head.querySelector(".turn-label");
-          var wantedLabel = "回合 " + ordinal;
+          var wantedLabel = t("turn.label", { n: ordinal });
           if (label !== null && label.textContent !== wantedLabel) {
             label.textContent = wantedLabel;
           }
@@ -588,25 +696,167 @@
 
     // The explicit "earlier turns" affordance: a trim must never be silent
     // (the old node-count trim dropped history with no trace).
-    function reconcileFoldedHead(hidden) {
+    // The "earlier turns" affordance (design spec §5, P1-4). Two reasons the
+    // head can be shown:
+    //   - the local window hides turns (`hidden > 0`);
+    //   - the window shows everything loaded but the STORE has more pages.
+    // It is a button because both cases need an action; a label looks the
+    // same and silently truncates, which is the defect this replaces.
+    function reconcileFoldedHead(hidden, earlierAvailable) {
       var existing = document.getElementById("folded-head");
-      if (hidden <= 0) {
+      if (hidden <= 0 && !earlierAvailable) {
         if (existing !== null) {
           transcript.removeChild(existing);
         }
         return;
       }
       if (existing === null) {
-        var row = document.createElement("div");
+        var row = document.createElement("button");
+        row.type = "button";
         row.id = "folded-head";
         row.className = "event info folded-head";
+        row.addEventListener("click", function () {
+          // Revealing turns already in memory is the renderer's own job: it
+          // owns the window, so it can do that without the app's transport.
+          // Only a window that is already fully open needs the store.
+          if (drawnModel !== null) {
+            var hiddenNow = Math.max(
+              0,
+              drawnModel.timeline.turns.length - drawnModel.timeline.windowTurns
+            );
+            if (hiddenNow > 0) {
+              drawnModel.expandWindow(Math.min(EARLIER_STEP, hiddenNow));
+              schedule(drawnModel);
+              return;
+            }
+          }
+          if (typeof opts.onLoadEarlier === "function") {
+            opts.onLoadEarlier();
+          }
+        });
         transcript.insertBefore(row, transcript.firstChild);
         existing = row;
       }
-      var text = t("turn.folded", { count: hidden });
+      var text = hidden > 0 ? t("turn.folded", { count: hidden }) : t("turn.loadEarlier");
       if (existing.textContent !== text) {
         existing.textContent = text;
       }
+    }
+
+    // ---- turn rail (design spec §3.3) ---------------------------------
+    //
+    // One tick per turn. The tick marked `on` is the turn at the top of the
+    // viewport — that is "where the reader is", which is what a locator has
+    // to answer. `err` rides a failed turn's tick so a failure is visible
+    // without scrolling through the transcript.
+
+    function turnFailed(turn) {
+      for (var i = 0; i < turn.blocks.length; i += 1) {
+        if (turn.blocks[i].kind === "error") {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function currentTurnId(model) {
+      var turns = model.timeline.turns;
+      if (turns.length === 0) {
+        return null;
+      }
+      // At the bottom the reader is following the newest turn, even when that
+      // turn is shorter than the viewport (its top never crosses the edge).
+      if (isAtBottom()) {
+        return turns[turns.length - 1].id;
+      }
+      var box = transcript.getBoundingClientRect();
+      var current = null;
+      for (var i = 0; i < turns.length; i += 1) {
+        var id = turns[i].id;
+        var section = transcript.querySelector('[data-turn-id="' + id + '"]');
+        if (section === null) {
+          continue;
+        }
+        if (section.getBoundingClientRect().top - box.top <= 8) {
+          current = id;
+        }
+      }
+      if (current === null) {
+        current = turns[0].id;
+      }
+      return current;
+    }
+
+    function updateRailCurrent(model) {
+      if (railEl === null || model === null) {
+        return;
+      }
+      var current = currentTurnId(model);
+      var ticks = railEl.querySelectorAll(".turn-tick");
+      for (var i = 0; i < ticks.length; i += 1) {
+        var id = ticks[i].getAttribute("data-turn-id");
+        var tokens = id === current ? "on" : "off";
+        var turn = model.findTurn(id);
+        if (turn !== null && turnFailed(turn)) {
+          tokens += " err";
+        }
+        if (ticks[i].getAttribute("data-state") !== tokens) {
+          ticks[i].setAttribute("data-state", tokens);
+        }
+      }
+    }
+
+    function scrollToTurn(turnId) {
+      var section = transcript.querySelector('[data-turn-id="' + turnId + '"]');
+      if (section === null) {
+        return;
+      }
+      transcript.scrollTop = section.offsetTop - transcript.offsetTop;
+      if (drawnModel !== null) {
+        updateRailCurrent(drawnModel);
+      }
+    }
+
+    function reconcileRail(model) {
+      if (railEl === null) {
+        return;
+      }
+      var turns = model.timeline.turns;
+      var cursor = railEl.firstChild;
+      for (var i = 0; i < turns.length; i += 1) {
+        var turn = turns[i];
+        var tick = railEl.querySelector('[data-turn-id="' + turn.id + '"]');
+        if (tick === null) {
+          tick = document.createElement("button");
+          tick.type = "button";
+          tick.className = "turn-tick";
+          tick.setAttribute("data-turn-id", turn.id);
+          tick.addEventListener(
+            "click",
+            (function (id) {
+              return function () {
+                scrollToTurn(id);
+              };
+            })(turn.id)
+          );
+          railEl.insertBefore(tick, cursor);
+        } else if (tick !== cursor) {
+          railEl.insertBefore(tick, cursor);
+        }
+        var label = t("turn.label", { n: i + 1 });
+        if (tick.getAttribute("aria-label") !== label) {
+          tick.setAttribute("aria-label", label);
+        }
+        cursor = tick.nextSibling;
+      }
+      while (cursor !== null) {
+        var next = cursor.nextSibling;
+        if (cursor.nodeType === 1 && cursor.hasAttribute("data-turn-id")) {
+          railEl.removeChild(cursor);
+        }
+        cursor = next;
+      }
+      updateRailCurrent(model);
     }
 
     function draw() {
@@ -620,11 +870,14 @@
         return;
       }
       clearEmpty();
-      reconcileFoldedHead(windowed.hidden);
+      reconcileFoldedHead(windowed.hidden, earlierAvailable);
       reconcileTurns(windowed);
+      reconcileRail(model);
       if (follow) {
         transcript.scrollTop = transcript.scrollHeight;
+        updateRailCurrent(model);
       }
+      drawnModel = model;
     }
 
     // Batching face: every model mutation during one frame collapses into a
@@ -648,12 +901,16 @@
     // bottom, which re-arms the flag harmlessly).
     transcript.addEventListener("scroll", function () {
       follow = isAtBottom();
+      updateRailCurrent(drawnModel);
     });
 
     return {
       schedule: schedule,
       draw: draw,
       isAtBottom: isAtBottom,
+      setEarlierAvailable: function (flag) {
+        earlierAvailable = flag === true;
+      },
       summarize: summarize
     };
   }

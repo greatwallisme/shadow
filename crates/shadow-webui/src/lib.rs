@@ -726,7 +726,7 @@ mod control_face_tests {
         // subagent share the gate); the dialog names the advertised front so
         // the operator knows answering will not drain the queue.
         assert!(
-            app_js.contains("\"question 1/\" + pendingTotal"),
+            app_js.contains("question.backlog"),
             "the dialog shows which question of how many is being answered"
         );
     }
@@ -742,10 +742,20 @@ mod control_face_tests {
                 && app_js.contains("event.pending_question_count"),
             "session_state consumes both queue-backlog counts"
         );
-        for needle in ["approvals waiting", "questions waiting"] {
+        // The wording lives in the language table (§3.18): the guard asserts
+        // the CODES the client looks up, not an English sentence typed into
+        // the script — a Chinese page must not show "approvals waiting".
+        for needle in ["notice.queueBacklog", "notice.questionBacklog"] {
             assert!(
                 app_js.contains(needle),
-                "the backlog notice is surfaced for `{needle}`"
+                "the backlog notice is surfaced through `{needle}`"
+            );
+        }
+        let tables = include_str!("../assets/i18n-tables.js");
+        for needle in ["notice.queueBacklog", "notice.questionBacklog"] {
+            assert!(
+                tables.contains(needle),
+                "`{needle}` has wording in both language tables"
             );
         }
     }
@@ -1643,18 +1653,26 @@ mod history_replay_tests {
             src.contains("pendingFrames.push(event)"),
             "frames arriving during a replay are buffered"
         );
-        // The declaration `var replayInFlight = false;` is the first match, so
-        // the drain is the segment after the SECOND one.
+        // The buffer drains in arrival order once a rebuild lands. The drain
+        // is ONE function both rebuild paths call (the replay and the older-
+        // page load), so the guard names it rather than counting
+        // `replayInFlight = false;` occurrences — that count broke the moment
+        // a second rebuild path existed, without the property changing.
         let drain = src
-            .split("replayInFlight = false;")
-            .nth(2)
-            .expect("drain arm")
-            .split("return body;")
+            .split("function drainPending()")
+            .nth(1)
+            .expect("drain function")
+            .split("\n  }")
             .next()
             .expect("drain body");
         assert!(
             drain.contains("pendingFrames.shift()"),
             "the buffer drains in arrival order once the replay lands"
+        );
+        assert_eq!(
+            src.matches("drainPending();").count(),
+            2,
+            "both rebuild paths (initial replay, older page) drain through it"
         );
     }
 

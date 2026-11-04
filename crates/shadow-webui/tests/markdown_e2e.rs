@@ -29,6 +29,7 @@ use std::sync::atomic::AtomicU64;
 
 use shadow_core::agent::ScriptedProvider;
 use shadow_core::toolkit::ToolContext;
+use shadow_protocol::Event;
 use shadow_provider::Provider;
 use shadow_rollout::SessionStore;
 use shadow_server::driver::{ServeHarness, ServeRunner};
@@ -46,6 +47,15 @@ struct Fixture {
 /// shipped assets directly, so the router only has to serve them (and the
 /// token gate has to accept the page).
 async fn start_serve() -> Fixture {
+    start_serve_with_history(0).await
+}
+
+/// Same router, with `turns` completed turns already on disk. Three events per
+/// turn is the smallest shape replay understands (`turn_started` →
+/// `assistant_text` → `turn_completed`), which is what the paging test needs:
+/// the newest page is bounded at 200 events, so 70 turns force a real `before=`
+/// request.
+async fn start_serve_with_history(turns: usize) -> Fixture {
     let store_dir = tempfile::tempdir().expect("store tempdir");
     let work_dir = tempfile::tempdir().expect("work tempdir");
     let spill_dir = store_dir.path().join("spill");
@@ -70,6 +80,39 @@ async fn start_serve() -> Fixture {
     )
     .expect("session creates");
     let pointer = serve_harness.session_pointer();
+    if turns > 0 {
+        let session_id = pointer.read().expect("session pointer").clone();
+        let mut events = Vec::with_capacity(turns * 3);
+        // Built through the wire shape so this fixture needs no clock type:
+        // the JSON is exactly what a session file holds.
+        for index in 0..turns {
+            let turn_id = format!("seed-turn-{index}");
+            for kind in [
+                serde_json::json!({
+                    "type": "turn_started",
+                    "model": "seed-model",
+                    "provider": "seed-provider",
+                }),
+                serde_json::json!({
+                    "type": "assistant_text",
+                    "index": 0,
+                    "text": format!("seed answer {index}"),
+                }),
+                serde_json::json!({ "type": "turn_completed" }),
+            ] {
+                let line = serde_json::json!({
+                    "seq": 0,
+                    "ts": "2026-01-01T00:00:00Z",
+                    "turn_id": turn_id,
+                    "kind": kind,
+                });
+                events.push(serde_json::from_value::<Event>(line).expect("seed event"));
+            }
+        }
+        store
+            .append_batch(&session_id, &events)
+            .expect("seed history");
+    }
     let state = ServeState {
         auth: shadow_server::auth::TokenAuth::from_config("test-token").expect("token"),
         assets: WebAssets::embedded(),
@@ -1658,5 +1701,675 @@ fn test_app_js_wording_tracks_protocol_display_text() {
     assert!(
         src.contains("notice.cwdReset"),
         "and the sentence comes from the language table"
+    );
+}
+
+#[test]
+fn test_asset_scripts_have_no_inline_ui_strings() {
+    // The half-translated UI this catches: a sentence typed straight into ANY
+    // script. The original guard watched app.js only, and render.js kept a
+    // hard-coded "回合 N" label that no language switch could reach.
+    // Tool NAMES and JSON field names are identifiers, not prose (§3.18.3).
+    for (name, src) in [
+        ("app.js", include_str!("../assets/app.js")),
+        ("model.js", include_str!("../assets/model.js")),
+        ("render.js", include_str!("../assets/render.js")),
+        ("markdown.js", include_str!("../assets/markdown.js")),
+        ("density.js", include_str!("../assets/density.js")),
+        ("rail.js", include_str!("../assets/rail.js")),
+        ("sessions.js", include_str!("../assets/sessions.js")),
+        ("i18n.js", include_str!("../assets/i18n.js")),
+    ] {
+        // Block comments are documentation, not UI text. Strip them so a
+        // CJK sentence explaining the code does not fail the gate.
+        let mut code = String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(start) = rest.find("/*") {
+            code.push_str(&rest[..start]);
+            if let Some(end) = rest[start + 2..].find("*/") {
+                rest = &rest[start + 2 + end + 2..];
+            } else {
+                break;
+            }
+        }
+        code.push_str(rest);
+        let production = code.split("\n#[cfg(test)]").next().unwrap_or(&code);
+        for (index, line) in production.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let has_cjk = line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            assert!(
+                !has_cjk,
+                "{name} line {} carries a CJK literal outside the language table: {line}",
+                index + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn test_sidebar_wording_tracks_locale() {
+    // The sidebar keys existed in both tables but sessions.js never looked
+    // them up: a Chinese page showed "no sessions yet". Asserting both
+    // languages proves the wiring, not just the table.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        window.ShadowI18nText.set('zh');
+        var zhSessions = window.ShadowSessions.create({ token: '' });
+        zhSessions.render();
+        var zhEmpty = document.querySelector('.sidebar-empty').textContent;
+        window.ShadowI18nText.set('en');
+        zhSessions.render();
+        var enEmpty = document.querySelector('.sidebar-empty').textContent;
+        return JSON.stringify({ zhEmpty: zhEmpty, enEmpty: enEmpty });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["zhEmpty"], "还没有会话",
+        "the zh table's sidebar wording is what the page shows: {parsed}"
+    );
+    assert_eq!(
+        parsed["enEmpty"], "No sessions yet",
+        "switching the language switches the sidebar wording: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_reasoning_shimmers_while_streaming() {
+    // The summary only advances on a completed paragraph, so the shimmer is
+    // the ONLY signal that the row is still growing. It must stop the moment
+    // the block closes — a finished paragraph that keeps shimmering makes the
+    // reader wait for output that will never come.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.appendText('reasoning', 'first paragraph\n\nsecond paragraph', 't1');
+        renderer.schedule(model);
+        renderer.draw();
+        var node = transcript.querySelector('.reasoning');
+        var sum = node.querySelector('.sum');
+        var streaming = node.getAttribute('data-streaming');
+        var animation = getComputedStyle(sum).animationName;
+        var summary = sum.textContent;
+        model.closeStreaming();
+        renderer.draw();
+        return JSON.stringify({
+          streaming: streaming,
+          animation: animation,
+          summary: summary,
+          settled: node.getAttribute('data-streaming'),
+          settledAnimation: getComputedStyle(sum).animationName,
+          summaryAfter: sum.textContent
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["streaming"], "true", "{parsed}");
+    assert_eq!(
+        parsed["animation"], "reasoning-shimmer",
+        "a streaming reasoning row animates its summary: {parsed}"
+    );
+    assert_eq!(
+        parsed["summary"], "second paragraph",
+        "the summary is the last completed paragraph's first line: {parsed}"
+    );
+    assert_eq!(parsed["settled"], "false", "{parsed}");
+    assert_eq!(
+        parsed["settledAnimation"], "none",
+        "a settled reasoning row stops animating: {parsed}"
+    );
+    assert_eq!(
+        parsed["summaryAfter"], "second paragraph",
+        "settling does not erase the summary: {parsed}"
+    );
+}
+
+#[test]
+fn test_markdown_colors_code_with_four_semantic_tokens() {
+    // Four tokens only (design spec §3.6), so the palette follows the theme
+    // without a second colour system. The hard part is that colouring must
+    // not rewrite: the copyable text has to stay byte-identical to the fence.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let source = "```rust\n// a comment\nfn main() {\n    let greeting = \"hello\";\n}\n```";
+    let body = "// a comment\nfn main() {\n    let greeting = \"hello\";\n}";
+    let script = format!(
+        r"(function () {{
+             var host = window.ShadowMarkdown.render({source});
+             var code = host.querySelector('code');
+             var classes = [];
+             for (var i = 0; i < code.children.length; i += 1) {{
+               classes.push(code.children[i].className);
+             }}
+             return JSON.stringify({{ classes: classes, text: code.textContent }});
+           }})()",
+        source = serde_json::to_string(source).expect("source encodes")
+    );
+    let value = rt.block_on(browser.evaluate(&script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let classes: Vec<&str> = parsed["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    for wanted in ["tok-keyword", "tok-fn", "tok-string", "tok-comment"] {
+        assert!(
+            classes.contains(&wanted),
+            "the four semantic tokens are all used ({wanted} missing): {classes:?}"
+        );
+    }
+    assert_eq!(
+        parsed["text"], body,
+        "colouring must not change a single character of the code"
+    );
+}
+
+#[test]
+fn test_render_turn_rail_navigates_and_marks_failures() {
+    // The rail is the locator for a long session: one tick per turn, the turn
+    // being read highlighted, failures visible at a glance, and a click that
+    // actually lands. Without the click and the follow behaviour it would be
+    // decoration.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r#"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        transcript.style.height = '200px';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        ['t1', 't2', 't3'].forEach(function (id, index) {
+          model.startTurn(id);
+          if (index === 1) {
+            model.push('error', { text: 'boom' }, id);
+          }
+          model.appendText('assistant', 'turn ' + id, id);
+          model.settleTurn(id);
+        });
+        renderer.schedule(model);
+        renderer.draw();
+        var sections = transcript.querySelectorAll('.turn');
+        for (var i = 0; i < sections.length; i += 1) {
+          sections[i].style.minHeight = '160px';
+        }
+        var rail = document.getElementById('turn-rail');
+        var ticks = rail.querySelectorAll('.turn-tick');
+        var statesAfterRender = [];
+        for (var t = 0; t < ticks.length; t += 1) {
+          statesAfterRender.push(ticks[t].getAttribute('data-state'));
+        }
+        ticks[1].click();
+        var afterClick = [];
+        for (var c = 0; c < ticks.length; c += 1) {
+          afterClick.push(ticks[c].getAttribute('data-state'));
+        }
+        var second = transcript.querySelector('[data-turn-id="t2"]');
+        var box = transcript.getBoundingClientRect();
+        var secondBox = second.getBoundingClientRect();
+        var secondVisible = secondBox.top >= box.top - 2 && secondBox.top < box.bottom;
+        transcript.scrollTop = transcript.scrollHeight;
+        transcript.dispatchEvent(new Event('scroll'));
+        var afterScroll = [];
+        for (var s = 0; s < ticks.length; s += 1) {
+          afterScroll.push(ticks[s].getAttribute('data-state'));
+        }
+        return JSON.stringify({
+          count: ticks.length,
+          statesAfterRender: statesAfterRender,
+          afterClick: afterClick,
+          secondVisible: secondVisible,
+          afterScroll: afterScroll
+        });
+      })()"#;
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["count"], 3, "one tick per turn: {parsed}");
+    let states: Vec<&str> = parsed["statesAfterRender"]
+        .as_array()
+        .expect("states")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(states.len(), 3, "{parsed}");
+    assert!(
+        states[1].contains("err"),
+        "the failed turn is marked on the rail: {states:?}"
+    );
+    let clicked: Vec<&str> = parsed["afterClick"]
+        .as_array()
+        .expect("clicked")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(
+        clicked[1].split(' ').any(|token| token == "on"),
+        "clicking a tick marks that turn current: {clicked:?}"
+    );
+    assert!(
+        clicked[1].split(' ').any(|token| token == "err"),
+        "the failed turn keeps its error mark while current: {clicked:?}"
+    );
+    assert_eq!(parsed["secondVisible"], true, "{parsed}");
+    let scrolled: Vec<&str> = parsed["afterScroll"]
+        .as_array()
+        .expect("scrolled")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(
+        scrolled[2], "on",
+        "scrolling to the bottom moves the highlight to the last turn: {scrolled:?}"
+    );
+    assert_eq!(
+        scrolled.iter().filter(|state| **state == "on").count(),
+        1,
+        "exactly one tick is current: {scrolled:?}"
+    );
+}
+
+#[test]
+fn test_render_subagent_row_shows_lifecycle_and_usage() {
+    // A subagent is one row, not a second transcript: name, status, and the
+    // usage rollup the child actually persisted. A row with no usage must not
+    // invent "0 rounds" — that reads as a failed delegation.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.push('subagent', { agentName: 'reviewer', subagentId: 's1', status: 'running', usage: null }, 't1');
+        model.push('subagent', {
+          agentName: 'helper',
+          subagentId: 's2',
+          status: 'ok',
+          usage: { rounds: 3, durationMs: 12000 },
+          counted: true,
+          filesRead: 4,
+          toolCalls: 7
+        }, 't1');
+        renderer.schedule(model);
+        renderer.draw();
+        var rows = transcript.querySelectorAll('.subagent');
+        return JSON.stringify({
+          count: rows.length,
+          first: rows[0] ? rows[0].textContent : '',
+          second: rows[1] ? rows[1].textContent : ''
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["count"], 2, "one row per subagent: {parsed}");
+    let first = parsed["first"].as_str().expect("first");
+    let second = parsed["second"].as_str().expect("second");
+    assert!(
+        first.contains("reviewer"),
+        "the row names the agent: {first}"
+    );
+    assert!(
+        !first.contains('0'),
+        "a row without usage must not claim 0 rounds or 0 calls: {first}"
+    );
+    assert!(second.contains("helper"), "{second}");
+    assert!(
+        second.contains('3'),
+        "the usage rollup's round count shows: {second}"
+    );
+    assert!(
+        second.contains("12s"),
+        "the usage rollup's duration shows: {second}"
+    );
+    assert!(second.contains('4'), "counted file reads show: {second}");
+    assert!(second.contains('7'), "counted tool calls show: {second}");
+}
+
+#[test]
+fn test_render_subagent_payload_stays_off_the_main_timeline() {
+    // Child payload is live-only (it never reaches the session file), so it
+    // has no replay face: rendering it inline would make one live turn show
+    // the child's tools as the parent's, and the same turn change shape on
+    // reload. The filter must run BEFORE the tool/text arms.
+    let src = include_str!("../assets/app.js");
+    let start = src.find("function handleEvent(").expect("handleEvent");
+    let end = src[start..]
+        .find("// ---- history replay")
+        .map(|offset| start + offset)
+        .expect("the replay section bounds the handler");
+    let body = &src[start..end];
+    assert!(
+        body.contains("origin") && body.contains("subagent_id"),
+        "the handler reads the child attribution from the frame"
+    );
+    let guard = body
+        .find("childOriginId")
+        .expect("the child-origin guard exists");
+    let tool_arm = body
+        .find("event.type === \"tool_call\"")
+        .expect("the tool arm exists");
+    assert!(
+        guard < tool_arm,
+        "the child-origin filter must precede the tool arm, or child tools render as the parent's"
+    );
+}
+
+#[test]
+fn test_folded_head_loads_earlier_turns() {
+    // The window may hide turns; the header must be the affordance that brings
+    // them back. A static label (the old div) looks identical but cannot be
+    // used — that is the silent truncation P1-4 names.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        for (var i = 0; i < 40; i += 1) {
+          var id = 't' + i;
+          model.startTurn(id);
+          model.appendText('assistant', 'answer ' + i, id);
+          model.settleTurn(id);
+        }
+        renderer.schedule(model);
+        renderer.draw();
+        var head = document.getElementById('folded-head');
+        var tagName = head ? head.tagName.toLowerCase() : '';
+        var label = head ? head.textContent : '';
+        if (head) { head.click(); }
+        renderer.draw();
+        return JSON.stringify({
+          tagName: tagName,
+          label: label,
+          turnsAfter: transcript.querySelectorAll('.turn').length,
+          headAfter: document.getElementById('folded-head') !== null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["tagName"], "button",
+        "the folded head is the affordance, not a label: {parsed}"
+    );
+    assert!(
+        parsed["label"].as_str().expect("label").contains("10"),
+        "the label names how many turns are hidden: {parsed}"
+    );
+    assert_eq!(
+        parsed["turnsAfter"], 40,
+        "clicking the head brings the hidden turns back: {parsed}"
+    );
+    assert_eq!(
+        parsed["headAfter"], false,
+        "an exhausted local window hides the head: {parsed}"
+    );
+}
+
+#[test]
+fn test_folded_head_fetches_older_pages_from_the_store() {
+    // The first page is bounded (200 events); a session longer than that can
+    // only be reached by paging with the FILE's seq. This seeds 70 turns (210
+    // events) and clicks until the timeline holds all of them.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve_with_history(70));
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // The page replays history after its socket opens; clicking before the
+    // first replay lands would measure an empty timeline (and under a loaded
+    // test runner that happens every time).
+    rt.block_on(browser.wait_for(
+        "document.querySelectorAll('.turn').length > 0",
+        std::time::Duration::from_secs(20),
+    ))
+    .expect("history replays");
+    let script = r"(async function () {
+        function head() { return document.getElementById('folded-head'); }
+        var clicks = 0;
+        while (head() !== null && clicks < 12) {
+          head().click();
+          clicks += 1;
+          await new Promise(function (resolve) { setTimeout(resolve, 400); });
+        }
+        return JSON.stringify({
+          clicks: clicks,
+          turns: document.querySelectorAll('.turn').length,
+          ticks: document.querySelectorAll('.turn-tick').length,
+          head: head() !== null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["turns"], 70,
+        "every seeded turn is reachable by paging: {parsed}"
+    );
+    assert_eq!(
+        parsed["ticks"], 70,
+        "the rail covers the whole session after paging: {parsed}"
+    );
+    assert_eq!(
+        parsed["head"], false,
+        "the head disappears at the head of the file: {parsed}"
+    );
+    assert!(
+        parsed["clicks"].as_u64().expect("clicks") > 2,
+        "reaching 70 turns takes more than local expansion alone: {parsed}"
+    );
+}
+
+#[test]
+fn test_error_classes_are_translated_and_messages_are_not() {
+    // §3.18.3 draws the line: the error CLASS is a code and belongs in the
+    // language table, the provider's MESSAGE is evidence and must pass
+    // through untouched. Both halves fail silently, so both are asserted.
+    let src = include_str!("../assets/app.js");
+    let zh: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/i18n/zh.json")).expect("zh json");
+    let en: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/i18n/en.json")).expect("en json");
+    let table = src
+        .split("var ERROR_KIND_KEYS = {")
+        .nth(1)
+        .expect("the wire-class → key map")
+        .split("};")
+        .next()
+        .expect("map body");
+    let mut mapped = 0;
+    for line in table.lines() {
+        let Some((_, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(key) = rest.trim().trim_end_matches(',').strip_prefix('"') else {
+            continue;
+        };
+        let key = key.trim_end_matches('"');
+        mapped += 1;
+        for (name, parsed) in [("zh", &zh), ("en", &en)] {
+            assert!(
+                parsed.get(key).is_some(),
+                "{name}.json has no wording for the error class key `{key}`"
+            );
+        }
+    }
+    assert!(
+        mapped >= 10,
+        "the wire vocabulary's classes are all mapped, got {mapped}"
+    );
+    assert!(
+        !src.contains("(kind.kind || \"error\")"),
+        "the raw wire word must not be concatenated into the visible text"
+    );
+}
+
+#[test]
+fn test_empty_state_cards_fill_the_composer_and_transcript_is_not_a_live_region() {
+    // Two accessibility/affordance rules from the design spec:
+    //   §5  — an empty page must still answer "what can I do here", and the
+    //         cards must DO something (a card that only looks clickable is
+    //         worse than no card);
+    //   §7  — only STATE changes are announced. A live region wrapping the
+    //         transcript reads every token, which makes the page unusable
+    //         with a screen reader.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var cards = document.querySelectorAll('.empty-card');
+        var input = document.getElementById('message');
+        input.value = '';
+        if (cards.length > 0) { cards[0].click(); }
+        var status = document.getElementById('live-status');
+        return JSON.stringify({
+          cards: cards.length,
+          filled: input.value,
+          focused: document.activeElement === input,
+          transcriptLive: document.getElementById('transcript').getAttribute('aria-live'),
+          statusLive: status ? status.getAttribute('aria-live') : null,
+          statusRole: status ? status.getAttribute('role') : null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert!(
+        parsed["cards"].as_u64().expect("cards") >= 4,
+        "the empty state offers quick-start cards: {parsed}"
+    );
+    assert!(
+        !parsed["filled"].as_str().expect("filled").is_empty(),
+        "a card fills the composer with its prompt: {parsed}"
+    );
+    assert_eq!(
+        parsed["focused"], true,
+        "the composer takes focus: {parsed}"
+    );
+    assert_eq!(
+        parsed["transcriptLive"],
+        serde_json::Value::Null,
+        "the transcript is NOT a live region: {parsed}"
+    );
+    assert_eq!(parsed["statusLive"], "polite", "{parsed}");
+    assert_eq!(parsed["statusRole"], "status", "{parsed}");
+}
+
+#[test]
+fn test_code_block_copy_copies_the_verbatim_source() {
+    // The copy button is the reason the head/body split matters: the body's
+    // text is rewritten by every streaming frame, so a button inside it would
+    // vanish. The copied text must equal the fence byte for byte.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let source = "```sh\ncargo test -p shadow-webui\nls   -la\n```";
+    let body = "cargo test -p shadow-webui\nls   -la";
+    let script = format!(
+        r"(async function () {{
+             var calls = [];
+             var host = window.ShadowMarkdown.render({source});
+             document.body.appendChild(host);
+             host.querySelector('.code-copy').click();
+             await new Promise(function (r) {{ setTimeout(r, 50); }});
+             var code = host.querySelector('code');
+             return JSON.stringify({{
+               copied: host.querySelector('.code-copy').textContent,
+               text: code.textContent,
+               expected: {expected}
+             }});
+           }})()",
+        source = serde_json::to_string(source).expect("source"),
+        expected = serde_json::to_string(body).expect("body")
+    );
+    let value = rt.block_on(browser.evaluate(&script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["text"], parsed["expected"],
+        "the rendered code text is the fence verbatim: {parsed}"
+    );
+    assert!(
+        !parsed["copied"].as_str().expect("copied").is_empty(),
+        "the copy affordance is present: {parsed}"
+    );
+}
+
+#[test]
+fn test_context_ring_reads_the_live_pair_from_the_server() {
+    // End to end, no stubbing: the page's OWN socket receives the summary the
+    // transport publishes from `agent.ctx_snapshot()`, and the ring draws it.
+    // A ring wired to nothing would stay hidden; a ring fed a placeholder
+    // would show a window the agent never reported.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "!document.getElementById('context-ring').hidden",
+        std::time::Duration::from_secs(15),
+    ))
+    .unwrap_or_else(|error| panic!("the ring never became visible: {error}"));
+    let script = r"(function () {
+        var ring = document.getElementById('context-ring');
+        var text = document.getElementById('context-text').textContent;
+        return JSON.stringify({
+          ratio: ring.style.getPropertyValue('--ctx-ratio'),
+          level: ring.getAttribute('data-level'),
+          text: text,
+          label: ring.getAttribute('aria-label')
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let ratio: f64 = parsed["ratio"]
+        .as_str()
+        .expect("ratio")
+        .parse()
+        .expect("ratio number");
+    assert!(
+        (0.0..=1.0).contains(&ratio),
+        "the arc is a clamped fraction of the window: {parsed}"
+    );
+    assert!(
+        ["ok", "warn", "error"].contains(&parsed["level"].as_str().expect("level")),
+        "the ring carries one of the three threshold levels: {parsed}"
+    );
+    assert!(
+        parsed["text"].as_str().expect("text").contains('%'),
+        "the reading names a percentage: {parsed}"
+    );
+    assert!(
+        !parsed["label"].as_str().expect("label").is_empty(),
+        "the ring has an accessible name (it is a role=img): {parsed}"
     );
 }

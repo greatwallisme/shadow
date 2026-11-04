@@ -394,6 +394,14 @@ body {
 }
 
 /* ===== transcript ===== */
+/* The scroller plus its rail. The rail is a sibling, not an overlay: it must
+   not scroll with the content (a locator that scrolls away is not a locator). */
+.timeline {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
 #transcript {
   flex: 1;
   min-height: 0;
@@ -402,6 +410,67 @@ body {
      scrollbar appears. */
   scrollbar-gutter: stable;
   padding: var(--sp-6) var(--sp-6) var(--sp-4);
+}
+
+/* The turn rail (design spec §3.3): a fixed 28px gutter of ticks. The tick is
+   drawn on a pseudo-element so the hit target can stay finger-sized while the
+   visible mark stays 2×6px. */
+.turn-rail {
+  width: 28px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: var(--sp-6) 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--border-subtle);
+}
+
+/* An empty rail is a stray vertical line beside an empty transcript: it
+   appears with the first turn, which is the first moment it can locate
+   anything. */
+.turn-rail:empty { display: none; }
+
+.turn-tick {
+  position: relative;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.turn-tick::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 2px;
+  width: 2px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  opacity: 0.45;
+}
+
+.turn-tick[data-state~="on"]::before {
+  top: 0;
+  height: 10px;
+  background: var(--accent);
+  opacity: 1;
+}
+
+.turn-tick[data-state~="err"]::before {
+  background: var(--error);
+  opacity: 1;
+}
+
+.turn-tick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 /* The reading column. 640px is measured: 45 CJK chars or 82 latin chars per
@@ -437,13 +506,25 @@ body {
 .event.error { color: var(--error); background: var(--error-soft); }
 
 /* User message: right-aligned bubble, 82% cap so the reader can tell whose
-   turn it is at a glance. */
+   turn it is at a glance. The ROW aligns and the bubble is the shape, so the
+   meta line sits under it without inheriting the bubble's width. */
+.user-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--sp-1);
+}
+
 .event.user {
-  align-self: flex-end;
   max-width: 82%;
   padding: var(--sp-3) var(--sp-5);
   background: var(--bg-bubble);
   border-radius: var(--r-bubble);
+}
+
+.user-meta {
+  font-size: var(--fs-11);
+  color: var(--fg-caption);
 }
 
 /* Assistant text is markdown; the container is a column so block gaps are one
@@ -628,6 +709,27 @@ body {
   color: var(--fg-secondary);
 }
 
+/* Copy is pushed to the right of the head; it stays out of the <pre> so a
+   streaming rewrite of the code text cannot erase it. */
+.code-copy {
+  margin-left: auto;
+  padding: 2px var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+  background: transparent;
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-chip);
+  cursor: pointer;
+}
+
+.code-copy:hover { color: var(--fg-primary); border-color: var(--border-strong); }
+
+.code-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .code-block pre {
   margin: 0;
   padding: var(--sp-4) var(--sp-5);
@@ -641,6 +743,13 @@ body {
   line-height: var(--lh-tight);
   white-space: pre;
 }
+
+/* Four semantic tokens, not a theme (design spec §3.6): the colours are the
+   existing palette's roles, so light/dark switch for free. */
+.code-block .tok-keyword { color: var(--tool-edit); }
+.code-block .tok-fn { color: var(--tool-read); }
+.code-block .tok-string { color: var(--ok); }
+.code-block .tok-comment { color: var(--fg-caption); }
 
 /* A table scrolls instead of squeezing: below the breakpoint the cells would
    otherwise wrap to one word per line. */
@@ -714,6 +823,35 @@ body {
   color: var(--fg-caption);
 }
 
+/* Streaming signal (design spec §3.8): the summary text itself carries the
+   shimmer. The text stays a text node — the gradient is painted through
+   `background-clip`, so copy, search and screen readers still see the words. */
+.reasoning[data-streaming="true"] .sum {
+  background-image: linear-gradient(
+    90deg,
+    var(--fg-caption) 0%,
+    var(--fg-primary) 50%,
+    var(--fg-caption) 100%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: reasoning-shimmer 1.6s linear infinite;
+}
+
+@keyframes reasoning-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+
+/* Motion is decoration here (design spec §7): the streaming row still shows
+   its summary with motion turned off, it just does not move. */
+@media (prefers-reduced-motion: reduce) {
+  .reasoning[data-streaming="true"] .sum { animation: none; }
+  .reasoning-head .chev { transition: none; }
+}
+
 .reasoning-body {
   font-size: var(--fs-13);
   line-height: var(--lh-tight);
@@ -723,6 +861,37 @@ body {
 }
 
 .reasoning[data-open="false"] .reasoning-body { display: none; }
+
+/* ===== subagent row (design spec §3.11) ===== */
+.subagent {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-card);
+  background: var(--bg-card-sunken);
+  font-size: var(--fs-12);
+}
+
+.subagent-name {
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+
+.subagent-meta {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+}
+
+.subagent-status { flex: none; font-size: var(--fs-11); }
+.subagent-status.run { color: var(--warn); }
+.subagent-status.ok { color: var(--ok); }
+.subagent-status.fail { color: var(--error); }
 
 /* ===== tool cards ===== */
 .tool-card {
@@ -966,6 +1135,39 @@ body {
   border-color: var(--accent);
 }
 
+/* The context ring (design spec §3.15): an 18px conic-gradient arc plus the
+   `46% · 460k / 1M` reading. The colour thresholds mirror the TUI's
+   `ctx_warn` / `ctx_error` (>70% / >90%) so the two faces agree. */
+.context-ring {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+}
+
+.context-ring .ring {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  /* The arc is drawn by the gradient; the centre is punched out with a
+     matching background so no second colour is needed. */
+  background: conic-gradient(var(--accent) calc(var(--ctx-ratio, 0) * 1turn), var(--bg-card-sunken) 0);
+  mask: radial-gradient(circle, transparent 5px, #000 5.5px);
+  -webkit-mask: radial-gradient(circle, transparent 5px, #000 5.5px);
+}
+
+.context-ring[data-level="warn"] .ring {
+  background: conic-gradient(var(--warn) calc(var(--ctx-ratio, 0) * 1turn), var(--bg-card-sunken) 0);
+}
+
+.context-ring[data-level="error"] .ring {
+  background: conic-gradient(var(--error) calc(var(--ctx-ratio, 0) * 1turn), var(--bg-card-sunken) 0);
+}
+
+.context-ring[data-level="warn"] .context-text { color: var(--warn); }
+.context-ring[data-level="error"] .context-text { color: var(--error); }
+
 #composer button:disabled {
   cursor: default;
   opacity: 0.5;
@@ -1050,6 +1252,49 @@ body {
   margin: 0;
   max-width: 46ch;
   font-size: var(--fs-14);
+  color: var(--fg-secondary);
+}
+
+/* Quick-start cards (design spec §5): 220px wide, 12px radius, border darkens
+   on hover. They FILL the composer — a card that only looks clickable is
+   worse than no card. */
+#empty-state .empty-cards {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-5);
+}
+
+.empty-card {
+  width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-4);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-panel);
+  cursor: pointer;
+}
+
+.empty-card:hover { border-color: var(--border-strong); }
+
+.empty-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.empty-card-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.empty-card-desc {
+  font-size: var(--fs-12);
   color: var(--fg-secondary);
 }
 
@@ -1302,6 +1547,9 @@ body {
   /* The sidebar is navigation, not content: on a 390px phone a 280px rail
      leaves 110px of transcript. */
   .sidebar { display: none; }
+  /* The rail is a locator for a long session; on a phone it costs more width
+     than it saves (design spec §1.3). */
+  .turn-rail { display: none; }
   #transcript { padding: var(--sp-5) var(--sp-4) var(--sp-3); }
   #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
 }

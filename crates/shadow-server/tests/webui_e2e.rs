@@ -478,3 +478,46 @@ fn test_webui_reload_replays_the_session_history() {
     let errors = browser.console_errors();
     assert!(errors.is_empty(), "reload is not error-free: {errors:#?}");
 }
+
+#[tokio::test]
+async fn test_session_state_carries_the_live_context_pair() {
+    // The composer's context ring (design spec §3.15) needs the SAME live pair
+    // the TUI footer reads (`agent.ctx_snapshot()`). The event vocabulary has
+    // no such number, and deriving one from `turn_usage` would be a guess — so
+    // the transport publishes it on the control frame.
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let fixture = Arc::new(start_serve().await);
+    let url = format!(
+        "ws://{}/ws?token=test-token",
+        fixture.origin.replace("http://", "")
+    );
+    let (mut socket, _response) = tokio_tungstenite::connect_async(
+        url.clone()
+            .into_client_request()
+            .expect("handshake request builds"),
+    )
+    .await
+    .expect("ws connect");
+    // The summary is the FIRST frame on every connection (it restores the
+    // button state and the pending ask), so one read is enough.
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+        .await
+        .expect("the summary arrives")
+        .expect("a frame")
+        .expect("a text frame");
+    let text = summary.into_text().expect("text");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(parsed["type"], "session_state", "first frame: {parsed}");
+    let context = parsed.get("context").expect("the summary carries context");
+    assert!(
+        context["used"].as_u64().is_some(),
+        "`used` is a JSON number (a client formats it directly): {parsed}"
+    );
+    // A live session reports its effective window, so 0 is never a legitimate
+    // answer on a connected socket — the client reads 0 as "not published".
+    assert!(
+        context["window"].as_u64().expect("window number") > 0,
+        "a live session reports its effective window: {parsed}"
+    );
+}

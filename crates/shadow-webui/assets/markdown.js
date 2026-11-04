@@ -26,6 +26,16 @@
 
   var SAFE_PROTOCOLS = ["http:", "https:", "mailto:"];
 
+  // UI wording goes through the language table (design spec §3.18). The
+  // fallback (key shown) matches every other module's behaviour, so this file
+  // stays usable in isolation (a unit probe that loads only it).
+  function t(key, params) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.t === "function") {
+      return global.ShadowI18nText.t(key, params);
+    }
+    return key;
+  }
+
   // ---- inline ------------------------------------------------------------
 
   // Splits text into text / code / emphasis / link nodes, then builds them.
@@ -153,27 +163,190 @@
     return node;
   }
 
+  // ---- code colouring (design spec §3.6) -------------------------------
+  //
+  // Four semantic tokens only. This is a colouring pass, not a parser: it
+  // never changes the text, so copy/paste stays byte-identical to the fence.
+  // Languages differ in their line-comment marker, which is the one thing a
+  // language-agnostic scan cannot guess; everything else is a shared,
+  // conservative heuristic (a regex literal in JS will read as code, not as a
+  // string — a colour miss is cheaper than a wrong-coloured string).
+  var KEYWORDS = {};
+  (
+    "fn let mut const static struct enum impl trait pub use mod crate self super match " +
+    "if else for while loop return break continue async await move ref where type dyn unsafe " +
+    "extern function var new class extends import export default from this typeof instanceof " +
+    "in of try catch finally throw switch case do void null true false undefined def elif " +
+    "except raise with as pass lambda None True False and or not is global nonlocal yield " +
+    "assert del package func go defer chan select map range interface nil echo then fi done local"
+  )
+    .split(" ")
+    .forEach(function (word) {
+      KEYWORDS[word] = true;
+    });
+
+  function lineCommentMarkers(language) {
+    var lang = String(language || "").toLowerCase();
+    if (
+      lang === "python" ||
+      lang === "py" ||
+      lang === "sh" ||
+      lang === "bash" ||
+      lang === "shell" ||
+      lang === "yaml" ||
+      lang === "yml" ||
+      lang === "ruby" ||
+      lang === "rb" ||
+      lang === "toml"
+    ) {
+      return ["#"];
+    }
+    if (lang === "sql" || lang === "lua" || lang === "haskell") {
+      return ["--"];
+    }
+    return ["//"];
+  }
+
+  function highlightInto(code, text, language) {
+    var markers = lineCommentMarkers(language);
+    var i = 0;
+    var buffer = "";
+
+    function flush() {
+      if (buffer !== "") {
+        code.appendChild(document.createTextNode(buffer));
+        buffer = "";
+      }
+    }
+
+    function span(cls, value) {
+      flush();
+      var node = document.createElement("span");
+      node.className = cls;
+      node.textContent = value;
+      code.appendChild(node);
+    }
+
+    while (i < text.length) {
+      var ch = text.charAt(i);
+      var marker = "";
+      for (var m = 0; m < markers.length; m += 1) {
+        if (text.substr(i, markers[m].length) === markers[m]) {
+          marker = markers[m];
+          break;
+        }
+      }
+      if (marker !== "") {
+        var lineEnd = text.indexOf("\n", i);
+        if (lineEnd < 0) {
+          lineEnd = text.length;
+        }
+        span("tok-comment", text.slice(i, lineEnd));
+        i = lineEnd;
+        continue;
+      }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        var close = text.indexOf("*/", i + 2);
+        close = close < 0 ? text.length : close + 2;
+        span("tok-comment", text.slice(i, close));
+        i = close;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        var j = i + 1;
+        while (j < text.length) {
+          if (text.charAt(j) === "\\") {
+            j += 2;
+            continue;
+          }
+          if (text.charAt(j) === ch) {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+        span("tok-string", text.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        var k = i + 1;
+        while (k < text.length && /[A-Za-z0-9_$]/.test(text.charAt(k))) {
+          k += 1;
+        }
+        var word = text.slice(i, k);
+        if (KEYWORDS[word] === true) {
+          span("tok-keyword", word);
+        } else if (text.charAt(k) === "(") {
+          span("tok-fn", word);
+        } else {
+          buffer += word;
+        }
+        i = k;
+        continue;
+      }
+      buffer += ch;
+      i += 1;
+    }
+    flush();
+  }
+
   function makeCodeBlock(language, lines) {
     var wrapper = document.createElement("div");
     wrapper.className = "code-block";
+    var body = document.createElement("pre");
+    var code = document.createElement("code");
+    // Verbatim: no inline parsing inside a fence. Colouring wraps ranges in
+    // spans without touching the characters between them.
+    highlightInto(code, lines.join("\n"), language);
+    if (language !== "") {
+      code.className = "language-" + language;
+    }
+    body.appendChild(code);
+
     var head = document.createElement("div");
     head.className = "code-block-head";
     var tag = document.createElement("span");
     tag.className = "code-lang";
     tag.textContent = language === "" ? "text" : language;
     head.appendChild(tag);
-    var body = document.createElement("pre");
-    var code = document.createElement("code");
-    // Verbatim: no inline parsing inside a fence.
-    code.textContent = lines.join("\n");
-    if (language !== "") {
-      code.className = "language-" + language;
-    }
-    body.appendChild(code);
+    // Copy lives in the HEAD, not inside the <pre>: the body's text is
+    // rewritten on every streaming frame, and an element child of it would be
+    // wiped by that write.
+    var copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "code-copy";
+    copy.textContent = t("code.copy");
+    copy.addEventListener("click", function () {
+      var text = body.textContent;
+      var done = function () {
+        copy.textContent = t("code.copied");
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(done, function () {});
+        return;
+      }
+      // A page served outside a secure context has no async clipboard; the
+      // textarea trick is the only face left. Failing over is not worth it.
+      var scratch = document.createElement("textarea");
+      scratch.value = text;
+      document.body.appendChild(scratch);
+      scratch.select();
+      try {
+        document.execCommand("copy");
+        done();
+      } catch (err) {
+        // Silent: the reader still has the visible text to select.
+      }
+      document.body.removeChild(scratch);
+    });
+    head.appendChild(copy);
+
     wrapper.appendChild(head);
     wrapper.appendChild(body);
     return wrapper;
   }
+
 
   function makeParagraph(lines) {
     var node = document.createElement("p");

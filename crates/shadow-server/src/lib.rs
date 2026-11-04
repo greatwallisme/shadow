@@ -1260,6 +1260,9 @@ async fn emit_error_shared(
 /// The session-state summary frame body (extracted from the connect face
 /// so the fan-out task's turn-boundary replay builds the same shape).
 fn session_state_summary(state: &ServeState) -> serde_json::Value {
+    // One read of the pair: two calls could straddle a publication and report
+    // a used count against a window it never belonged to.
+    let (context_used, context_window) = state.driver.context_usage();
     serde_json::json!({
         "type": "session_state",
         // Which session this process currently drives (contract 192 on the
@@ -1268,6 +1271,14 @@ fn session_state_summary(state: &ServeState) -> serde_json::Value {
         // its next submission to a session its operator is not looking at.
         "current_session_id": current_session_id(state),
         "turn_in_flight": state.driver.is_in_flight(),
+        // The composer's context ring (design spec §3.15): the SAME live pair
+        // the TUI footer reads (`agent.ctx_snapshot()`), never a re-estimate.
+        // `window` is 0 only before the first publication; a client treats a
+        // zero window as "unknown" rather than 0% used.
+        "context": {
+            "used": context_used,
+            "window": context_window,
+        },
         "pending_approval": state.approvals.pending().map(|ask| {
             serde_json::json!({
                 "permission_kind": ask.permission_kind,
@@ -1810,6 +1821,14 @@ async fn forward_stream_and_answers(
                             from: face.connection_id,
                             event: frame_event.clone(),
                         });
+                    // A usage round is exactly when the context grew: push a
+                    // fresh summary so every connection's context ring moves
+                    // DURING the turn, not only at its boundary (design spec
+                    // §3.15). Measured cost: one extra control frame per
+                    // provider request round.
+                    if matches!(frame_event.kind, shadow_protocol::EventKind::TurnUsage { .. }) {
+                        let _unused = state.refresh.send(());
+                    }
                     // The refresh itself rides the stream-end arm below:
                     // the summary reads `is_in_flight`, which only drops
                     // when the driver task (turn + persistence) ends.

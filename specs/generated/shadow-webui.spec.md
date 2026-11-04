@@ -133,14 +133,18 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
 空态是首屏占位，不是时间线的一部分。它必须在内第一份真实内容落地时离开 DOM：留在上面会挤在
 对话之前，而且会被时间线当成一个内容块。
 
-场景: 首条内容到达即撤下空态 等 1 项见证
+场景: 首条内容到达即撤下空态 等 2 项见证
   测试:
     过滤: test_app_js_empty_state_cleared_on_first_content
+    过滤: test_empty_state_cards_fill_the_composer_and_transcript_is_not_a_live_region
     层级: 单元
-  假设 首条内容到达即撤下空态：页面已加载且空态在 DOM 中（render.js 源面）
-  当 首条内容到达即撤下空态：时间线第一次对账出非空的回合窗口
+  假设 首条内容到达即撤下空态：页面已加载且空态在 DOM 中（render.js 源面）；空态上的快捷卡
+  当 首条内容到达即撤下空态：时间线第一次对账出非空的回合窗口；点击一张快捷卡
   那么 以下各条同时成立：
     - 首条内容到达即撤下空态：对账路径唯一的 clearEmpty 调用先摘下空态，且只摘 parentNode 属于 transcript 的那一份（新增块种类无法遗忘）
+    - 快捷卡真的能用：点击后输入框被填入该卡的提示词并获得焦点——只长得像按钮的卡片比没有卡片更糟
+    - 播报面只有一个：`#transcript` 不再带 `aria-live`（逐 token 朗读会让屏幕阅读器无法使用），
+      状态变化只走 `#live-status`（`role=status` + `aria-live=polite`）
 
 ### Rule: timeline-model — 时间线是数据，DOM 按键对账（Phase 2）
 
@@ -550,15 +554,138 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     `<html lang>` 跟着变（`zh` → `zh-CN`、`en` → `en`）——AT 与浏览器特性读这个属性，
     过期的值会误报文档语言
 
-场景: UI 字符串不再内联在脚本里 等 2 项见证
+场景: UI 字符串不再内联在脚本里 等 5 项见证
   标签: critical
   测试:
     过滤: test_app_js_has_no_inline_ui_strings
+    过滤: test_asset_scripts_have_no_inline_ui_strings
     过滤: test_app_js_wording_tracks_protocol_display_text
+    过滤: test_sidebar_wording_tracks_locale
+    过滤: test_error_classes_are_translated_and_messages_are_not
     层级: 集成
-  假设 UI 字符串不再内联在脚本里：`app.js` 的源面；协议侧的显示文本投影
-  当 检查脚本里是否有中文字面量或成句英文
+  假设 UI 字符串不再内联在脚本里：`assets/` 下每个脚本的源面；协议侧的显示文本投影；侧栏空态；
+    错误事件的 `kind` 码与 `message` 原文
+  当 检查脚本里是否有中文字面量或成句英文；切语言后重绘侧栏；渲染一条错误事件
   那么 以下各条同时成立：
-    - 无内联文案：UI 句子只能来自 `t(key)`；工具标识名与 JSON 字段名不在检查范围内（它们不翻译）
+    - 无内联文案：UI 句子只能来自 `t(key)`，且守卫覆盖**全部**脚本（只守 app.js 会漏掉
+      render.js 里的回合标签）；工具标识名与 JSON 字段名不在检查范围内（它们不翻译）
     - 文案不再钉死协议句子：`cwd_reset` 一类提示改用结构化字段（`notice.kind` + `notice.dir`）
       查表，而不是把协议的英文句子当 UI 文案——否则双语界面里会混进一句英文
+    - 表里的键确实被消费：侧栏空态在 `zh` 与 `en` 下分别显示各自语言的句子（只建键不接线
+      等于发布半句外文）
+    - 错误分类翻译、错误原文不翻译：每个 wire 错误码都映射到两张表里都有的键，
+      而 `message` 逐字透传（翻译错误正文会让 operator 搜不到 provider 文档里的原句）
+
+### Rule: reasoning-streaming — 推理行的流式指示（§3.8）
+
+推理行折叠成一行后，读者需要知道它仍在增长：流式中的摘要文字走 `shimmer` 渐变；块完成后
+动画撤下，摘要与竖线保留（痕迹可查）。摘要前移只在**段落完成**时发生，所以 shimmer 是
+「还在写」的唯一信号，不能被逐字抖动代替。
+
+场景: 流式推理显示 shimmer 且完成即停
+  标签: critical
+  测试:
+    过滤: test_render_reasoning_shimmers_while_streaming
+    层级: 集成
+  假设 一个正在流式的推理块（`open` 为 true）
+  当 渲染，随后该块收到完成态（`open` 为 false）
+  那么 流式中摘要元素带 `data-streaming="true"` 且计算样式上跑 shimmer 动画；完成后该属性撤下、
+    计算样式的动画为 `none`，摘要文字与竖线仍在
+
+### Rule: code-syntax-colors — 代码块四语义令牌着色（§3.6）
+
+着色只允许四个语义令牌，配色天然跟随主题：关键字 `--tool-edit`、函数 `--tool-read`、
+字符串 `--ok`、注释 `--fg-caption`。**着色不是改写**：拼起来的文本必须与源码逐字相等，
+否则复制出来的命令就是错的。
+
+场景: 代码块按四类语义令牌着色且文本逐字不变 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_markdown_colors_code_with_four_semantic_tokens
+    过滤: test_code_block_copy_copies_the_verbatim_source
+    层级: 集成
+  假设 一段同时含关键字、函数调用、字符串与注释的围栏代码
+  当 渲染；点击复制按钮
+  那么 以下各条同时成立：
+    - 四类令牌：生成 `tok-keyword` / `tok-fn` / `tok-string` / `tok-comment` 四类 span
+    - 文本逐字不变：代码块的文本拼接与源码逐字相等（不丢字符、不吞空白）——复制的就是这段文本
+    - 复制按钮在头部：它是 `<pre>` 的兄弟而不是子节点，否则下一次流式重写正文会把按钮写掉
+
+### Rule: subagent-row — 子代理行（§3.11）
+
+子代理自己的载荷（文本、工具调用）是 live-only，不进会话文件；生命周期与用量（
+`subagent_start` / `subagent_stop` / `subagent_usage`）才落盘。所以：
+1. 子代理行由三帧驱动，名称取 `agent_name`，状态取 `ok`；
+2. 用量显示轮次与耗时（`subagent_usage` 的 `rounds` / `duration_ms`），没有用量时不编造 0；
+3. **child origin 的载荷不得混进主时间线**——否则实时视图里子代理的工具卡与父回合交错，
+   而回放时它们又整体消失，同一段历史两种样子。
+
+场景: 子代理生命周期与用量投影成一行 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_render_subagent_row_shows_lifecycle_and_usage
+    过滤: test_render_subagent_payload_stays_off_the_main_timeline
+    层级: 集成
+  假设 子代理生命周期与用量投影成一行：`subagent_start` → `subagent_usage` → `subagent_stop` 三帧；
+    子代理载荷不进主时间线：携带 `origin.subagent_id` 的工具调用帧
+  当 渲染
+  那么 以下各条同时成立：
+    - 一行：时间线上恰一行子代理行，带名称与终态（`ok` / 失败）
+    - 用量：显示轮次与耗时；没有 `subagent_usage` 的行不显示「0 轮」
+    - 不污染：child origin 的工具调用与文本不生成主时间线的工具卡/正文块
+
+### Rule: turn-rail — 回合导轨（§3.3）
+
+导轨是长会话的定位器：每回合一个刻度，当前阅读位置高亮，失败回合标红。刻度点击把该回合
+滚进视口；滚动时刻度高亮跟随，而不是只标「最后一个回合」。
+
+场景: 导轨刻度导航与失败标记
+  标签: critical
+  测试:
+    过滤: test_render_turn_rail_navigates_and_marks_failures
+    层级: 集成
+  假设 三个回合，其中第二个带错误块（失败）
+  当 渲染、点击第二个刻度、再滚动会话
+  那么 以下各条同时成立：
+    - 刻度：刻度数等于回合数，失败回合的刻度带 `err`
+    - 导航：点击第二个刻度后该回合进入视口，且它的刻度带 `on`
+    - 跟随：滚动到第三个回合后 `on` 移到第三个刻度（同时只有一个 `on`）
+
+### Rule: context-ring — 输入条的上下文占用环（§3.15）
+
+占用率不是一个可以估的量：它必须来自 agent 自己发布的 `(used, window)` 对（TUI 页脚读的
+同一份）。`window` 为 0 表示「尚未发布」，此时环隐藏——画 0% 会把一次未报告的会话说成全新。
+
+场景: 上下文环显示实时占用 等 1 项见证
+  标签: critical
+  测试:
+    过滤: test_context_ring_reads_the_live_pair_from_the_server
+    层级: 集成
+  假设 一条已连接的会话，服务端已发布上下文对数
+  当 收到 session_state 控制帧
+  那么 环可见且 `--ctx-ratio` 是 0..1 的分位数（不是百分数、不做除法之外的推算）；
+    档位取 `ok`/`warn`/`error` 之一（阈值与 TUI 的 70%/90% 同源）；读数带 `%`；
+    环作为 `role="img"` 带可访问名
+
+### Rule: history-paging — 「更早」是显式按钮，不是静默截断（§5 / P1-4）
+
+回合窗口只能遮住视线，不能丢掉数据。折叠头因此是可点的按钮：先展开本地已加载的隐藏回合；
+本地也耗尽而服务端仍报 `has_more_before` 时，按 `before=<first_seq>` 取更早一页并重建时间线。
+游标是**会话文件的 seq**，不是传输层序号。
+
+场景: 折叠头是按钮并展开本地窗口
+  标签: critical
+  测试:
+    过滤: test_folded_head_loads_earlier_turns
+    层级: 集成
+  假设 模型里有 40 个回合，渲染窗口为 30
+  当 渲染并点击折叠头
+  那么 折叠头是 `button` 且文案带隐藏数量；点击后 40 个回合都在 DOM 里，折叠头撤下
+
+场景: 本地窗口耗尽时向服务端取更早页
+  测试:
+    过滤: test_folded_head_fetches_older_pages_from_the_store
+    层级: 集成
+  假设 会话文件里的事件多于首屏一页，首屏回放的回合少于文件里的回合
+  当 连续点击折叠头直到没有更早的回合
+  那么 请求带 `before=<首屏 first_seq>`，更早的回合进入时间线，最终折叠头消失

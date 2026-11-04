@@ -16,6 +16,16 @@
 (function (global) {
   "use strict";
 
+  // UI wording goes through the language table (design spec §3.18): the
+  // sidebar's meta line is UI text even though its numbers come from the
+  // store. The fallback (key shown) matches every other module's behaviour.
+  function t(key, params) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.t === "function") {
+      return global.ShadowI18nText.t(key, params);
+    }
+    return key;
+  }
+
   var DEFAULT_PAGE = 200;
 
   function create(options) {
@@ -98,7 +108,13 @@
         parts.push(when);
       }
       if (typeof row.event_count === "number" && row.event_count > 0) {
-        parts.push(row.event_count + (row.event_count === 1 ? " event" : " events"));
+        // Plural forms are their own keys: "1 events" is the kind of defect
+        // that makes a whole panel read as machine-generated.
+        parts.push(
+          row.event_count === 1
+            ? t("session.events.one", { count: 1 })
+            : t("session.events", { count: row.event_count })
+        );
       }
       return parts.join(" · ");
     }
@@ -113,17 +129,17 @@
       }
       var seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
       if (seconds < 60) {
-        return "just now";
+        return t("session.justNow");
       }
       var minutes = Math.round(seconds / 60);
       if (minutes < 60) {
-        return minutes + "m ago";
+        return t("session.minutesAgo", { count: minutes });
       }
       var hours = Math.round(minutes / 60);
       if (hours < 48) {
-        return hours + "h ago";
+        return t("session.hoursAgo", { count: hours });
       }
-      return Math.round(hours / 24) + "d ago";
+      return t("session.daysAgo", { count: Math.round(hours / 24) });
     }
 
     function matches(row) {
@@ -176,7 +192,7 @@
       if (shown === 0) {
         var empty = document.createElement("p");
         empty.className = "sidebar-empty";
-        empty.textContent = state.rows.length === 0 ? "no sessions yet" : "no matches";
+        empty.textContent = state.rows.length === 0 ? t("sidebar.empty.none") : t("sidebar.empty.match");
         list.appendChild(empty);
       }
     }

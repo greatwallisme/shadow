@@ -152,6 +152,21 @@
       return null;
     }
 
+    // The subagent row for one subagent id. Like tool state, the lifecycle
+    // facts live on the block, so start/usage/stop find each other without
+    // the renderer remembering nodes.
+    function findSubagentBlock(subagentId) {
+      for (var i = timeline.turns.length - 1; i >= 0; i -= 1) {
+        var blocks = timeline.turns[i].blocks;
+        for (var j = blocks.length - 1; j >= 0; j -= 1) {
+          if (blocks[j].kind === "subagent" && blocks[j].data.subagentId === subagentId) {
+            return blocks[j];
+          }
+        }
+      }
+      return null;
+    }
+
     // The turns the renderer walks: the tail of the model, plus whatever is
     // still running (a long-running turn must never be folded out from under
     // the operator).
@@ -163,6 +178,15 @@
       var hidden = Math.max(0, all.length - timeline.windowTurns);
       timeline.foldedCount = hidden;
       return { from: hidden, turns: all.slice(hidden), hidden: hidden };
+    }
+
+    // Grows the rendered window by `count` turns (the "earlier" affordance).
+    // The window NEVER shrinks on its own: a reader who asked to see more must
+    // not have it taken away by the next frame.
+    function expandWindow(count) {
+      var step = typeof count === "number" && count > 0 ? count : 1;
+      timeline.windowTurns += step;
+      return timeline.windowTurns;
     }
 
     // Records the turn's usage report. The cache-hit rate is computed HERE
@@ -237,11 +261,13 @@
       appendText: appendText,
       closeStreaming: closeStreaming,
       findToolBlock: findToolBlock,
+      findSubagentBlock: findSubagentBlock,
       setUsage: setUsage,
       reset: reset,
       removeTurn: removeTurn,
       findTurn: findTurn,
-      windowed: windowed
+      windowed: windowed,
+      expandWindow: expandWindow
     };
   }
 

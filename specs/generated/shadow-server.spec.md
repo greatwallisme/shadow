@@ -242,6 +242,26 @@ satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE]
     - 摘要帧携带挂起提问载荷：首帧 session_state 的 pending_question 携 call_id 与 questions 数组（F-10）
     - 回合死亡释放幽灵挂起：审批按 Deny、提问按 Declined 清空槽位且摘要帧不再携带幽灵载荷（F-4）
 
+### Rule: context-ring-face — 状态摘要携带实时上下文占用（Web UI §3.15）
+
+Web UI 的输入条要画上下文环（`46% · 460k / 1M`，>70% 警告、>90% 危险）。事件词汇表里没有
+这个数，而 `turn_usage` 只有缓存命中与输出 token，推不出占用率——所以它走控制帧，取自
+`agent.ctx_snapshot()`（TUI 页脚读的同一对数字）。
+
+句柄在构造时预取，读取不碰任何互斥量：在飞的回合整段持有 harness 锁，读锁会等到回合结束，
+而那正是这个数字失去意义的时刻。
+
+场景: 摘要帧携带实时上下文对数
+  标签: critical
+  测试:
+    过滤: test_session_state_carries_the_live_context_pair
+    层级: 集成
+  假设 一条新建立的、已装配好 provider 能力的 serve 连接
+  当 读取首帧 session_state
+  那么 `context` 是 `{used, window}` 两个 JSON 数字，且 `window` 是本次会话的有效窗口
+    （活的会话上不会是 0——客户端把 0 读作「尚未发布」）。渲染侧的见证是
+    shadow-webui 合约的 `context-ring` 场景，不在此处重复认领
+
 ### Rule: metrics-endpoint — /metrics 端点
 
 场景: 无 token 拒绝 等 3 项见证

@@ -220,6 +220,9 @@ pub struct ServeRunner {
     /// (contract 231): cancel is a synchronous flag flip, never a wait on
     /// the driver mutex or the harness mutex the turn holds.
     cancel: shadow_core::agent::CancelHandle,
+    /// The context-usage handle, prefetched for the same reason (design spec
+    /// §3.15): the summary frame reads it without touching the driver mutex.
+    ctx: shadow_core::agent::CtxSnapshot,
 }
 
 impl ServeRunner {
@@ -229,8 +232,17 @@ impl ServeRunner {
         Self {
             guard: Arc::new(TurnGuard::default()),
             cancel: driver.cancel_handle(),
+            ctx: driver.ctx_snapshot(),
             driver: tokio::sync::Mutex::new(driver),
         }
+    }
+
+    /// The live `(used_tokens, window_tokens)` pair (design spec §3.15).
+    /// A plain read of shared atomics: it never contends for the driver or
+    /// harness mutex, so the context ring keeps moving during a turn.
+    #[must_use]
+    pub fn context_usage(&self) -> (u64, u64) {
+        self.ctx.get()
     }
 
     /// Requests cancellation of the in-flight turn (contract 231): the
@@ -342,6 +354,11 @@ pub struct ServeHarness {
     /// construction — before the harness ever enters its mutex — so the
     /// cancel faces never contend for the lock the turn holds.
     cancel_handle: shadow_core::agent::CancelHandle,
+    /// The live context-usage pair, prefetched the same way (design spec
+    /// §3.15): the composer's context ring must read a MID-TURN value, and
+    /// the turn holds the harness mutex across its whole body. Cloning shares
+    /// the atomics, so the prefetched handle keeps publishing.
+    ctx_snapshot: shadow_core::agent::CtxSnapshot,
     /// The parked-approval gate (2026-10-03 F-4), shared with the
     /// transport's ServeState when the assembly installs it: the turn
     /// task's tail releases whatever a dead turn left parked there.
@@ -420,6 +437,7 @@ impl ServeHarness {
         });
         Ok(Self {
             cancel_handle: harness.agent_ref().cancel_handle(),
+            ctx_snapshot: harness.agent_ref().ctx_snapshot(),
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
             session: Self::pointer_to(session_id),
@@ -588,6 +606,10 @@ fn warn_audit_failure(session_id: &str, error: &str, batch_index: usize) {
 impl ServeDriver for ServeHarness {
     fn cancel_handle(&self) -> shadow_core::agent::CancelHandle {
         self.cancel_handle.clone()
+    }
+
+    fn ctx_snapshot(&self) -> shadow_core::agent::CtxSnapshot {
+        self.ctx_snapshot.clone()
     }
 
     fn activate<'a>(
@@ -1201,6 +1223,14 @@ pub trait ServeDriver: Send + std::fmt::Debug {
     /// discipline, mirrored here). Idempotent: no in-flight turn makes it a
     /// harmless no-op.
     fn cancel_handle(&self) -> shadow_core::agent::CancelHandle;
+
+    /// The live `(used_tokens, window_tokens)` pair for the composer's
+    /// context ring (design spec §3.15). Like [`Self::cancel_handle`] the
+    /// handle is prefetched at construction: the in-flight turn holds the
+    /// harness mutex, so a reader that tried to acquire it mid-turn would
+    /// block until the turn ended — which is exactly when the number stops
+    /// being interesting.
+    fn ctx_snapshot(&self) -> shadow_core::agent::CtxSnapshot;
 
     /// Switches the session this driver appends to (contract 192 on the
     /// remote surface). The caller has already claimed the single-flight

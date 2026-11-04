@@ -10,7 +10,11 @@
   - `markdown.js` — markdown → DOM（GFM 子集，**安全边界：禁 `innerHTML`、链接协议白名单**）
   - `sessions.js` — 会话侧栏 + 历史取数（**唯一 fetch 位点，因此唯一 token 位点**）
   - `render.js` — 模型 → DOM 的**键控对账**（`data-turn-id` / `data-block-id`），滚动跟随意图
-  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐）
+  - `density.js` — 四档细节（`#transcript[data-mode]` 一个属性 + CSS；切档位保滚动锚点）
+  - `rail.js` — 右栏三面板（改动 = 前端从工具参数算 diff；文件 = `/api/workspace/tree`；输出 = 只读）
+  - `i18n.js` + `i18n-tables.js` — 文案查表（后者由 `scripts/i18n-tables.py` 从
+    `i18n/{zh,en}.json` 生成，**不要手改**；守卫是双向的）
+  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐、上下文环）
   - `style.css` — 令牌与组件样式（`lib.rs` 在加载时把字体 URL 换成带内容哈希的形式）
   - `index.html` — 骨架；空态与 `#approval-slot` 在文档里而不是脚本里
   - `favicon.svg` — 内嵌图标（`/favicon.ico` 与 `/favicon.svg` 双路由，避免每次加载一条 404）
@@ -28,6 +32,12 @@
 - 禁止引入任何构建工具链 / npm 依赖 / 前端框架——改 UI 直接改 `assets/` 下的文件，
   新增资产必须同步 `lib.rs` 的资产表（`include_str!` + MIME + 缓存姿态）与 `index.html`
   的引用（带 `?v=` 内容哈希，`test_embedded_index_references_versioned_subresources` 会强制）
+- **子代理的载荷不进主时间线**：child origin（`origin.subagent_id`）的文本/工具调用是
+  live-only、从不落盘，所以在 `handleEvent` 的**第一段**就过滤掉，只在子代理行上计数；
+  渲染它们会让同一段历史在实时与回放里是两种样子
+- **文案只从语言表来**：任何脚本里出现 UI 句子（中文或成句英文）都是缺陷，
+  `test_asset_scripts_have_no_inline_ui_strings` 会扫全部脚本；工具标识名与 JSON 字段名例外。
+  错误**分类**翻译，错误**原文**透传
 - **控制面状态不得持有 DOM 节点句柄**：挂起审批/提问/工具卡的存活由数据判定，节点被裁掉
   不等于状态消失（旧形态曾让长回合静默吞掉下一次审批）
 - 客户端消费 WS 事件流并承载**控制面行为**（合约 231，视觉形态以用户批准的
