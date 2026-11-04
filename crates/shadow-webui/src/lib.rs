@@ -69,7 +69,7 @@ fn content_version(body: &[u8]) -> String {
 fn versioned_index(stylesheet: &[u8]) -> String {
     // One row per subresource: the attribute form in `index.html`, and the
     // body whose hash it carries. Adding an asset is one row.
-    let versioned_assets: [(&str, &[u8]); 7] = [
+    let versioned_assets: [(&str, &[u8]); 11] = [
         (
             "src=\"/app.js\"",
             include_str!("../assets/app.js").as_bytes(),
@@ -86,6 +86,22 @@ fn versioned_index(stylesheet: &[u8]) -> String {
         (
             "src=\"/markdown.js\"",
             include_str!("../assets/markdown.js").as_bytes(),
+        ),
+        (
+            "src=\"/i18n-tables.js\"",
+            include_str!("../assets/i18n-tables.js").as_bytes(),
+        ),
+        (
+            "src=\"/i18n.js\"",
+            include_str!("../assets/i18n.js").as_bytes(),
+        ),
+        (
+            "src=\"/density.js\"",
+            include_str!("../assets/density.js").as_bytes(),
+        ),
+        (
+            "src=\"/rail.js\"",
+            include_str!("../assets/rail.js").as_bytes(),
         ),
         (
             "src=\"/render.js\"",
@@ -142,6 +158,36 @@ pub struct WebAssets {
     files: BTreeMap<&'static str, Asset>,
 }
 
+/// Every JavaScript asset, one row each. Load order is the dependency order
+/// declared in `index.html`; this table only decides what is SERVED, and the
+/// two are cross-checked by the versioned-index guard.
+const SCRIPTS: [(&str, &str); 9] = [
+    ("/i18n-tables.js", include_str!("../assets/i18n-tables.js")),
+    ("/i18n.js", include_str!("../assets/i18n.js")),
+    ("/model.js", include_str!("../assets/model.js")),
+    ("/markdown.js", include_str!("../assets/markdown.js")),
+    ("/density.js", include_str!("../assets/density.js")),
+    ("/rail.js", include_str!("../assets/rail.js")),
+    ("/sessions.js", include_str!("../assets/sessions.js")),
+    ("/render.js", include_str!("../assets/render.js")),
+    ("/app.js", include_str!("../assets/app.js")),
+];
+
+/// The embedded CJK subsets (design spec §2.4). Binary, served as bytes:
+/// `include_bytes!` keeps them exact (a `str` round-trip would corrupt a woff2
+/// stream). Their URLs carry a content hash inside the stylesheet, so a
+/// regenerated subset cannot be served from a stale year-long cache entry.
+const FONT_ASSETS: [(&str, &[u8]); 2] = [
+    (
+        "/font-core.woff2",
+        include_bytes!("../assets/font-core.woff2"),
+    ),
+    (
+        "/font-cjk.woff2",
+        include_bytes!("../assets/font-cjk.woff2"),
+    ),
+];
+
 impl WebAssets {
     /// Loads the embedded asset set. Infallible: the table is a
     /// compile-time `include_str!` set (review WU-3, batch 4b — the old
@@ -150,107 +196,55 @@ impl WebAssets {
     #[must_use]
     pub fn embedded() -> Self {
         let stylesheet = versioned_stylesheet();
-        let files = [
-            (
-                "/",
+        let mut files: Vec<(&'static str, Asset)> = Vec::new();
+        files.push((
+            "/",
+            Asset {
+                body: Cow::Owned(versioned_index(&stylesheet).into_bytes()),
+                mime: "text/html; charset=utf-8",
+                cache_control: "no-cache",
+            },
+        ));
+        for (path, body) in SCRIPTS {
+            files.push((
+                path,
                 Asset {
-                    body: Cow::Owned(versioned_index(&stylesheet).into_bytes()),
-                    mime: "text/html; charset=utf-8",
-                    cache_control: "no-cache",
-                },
-            ),
-            // The timeline model (pure data), the session transport (sidebar
-            // and history windows) and the renderer (model → DOM) are separate
-            // assets so each stays navigable; load order is the dependency
-            // order declared in index.html.
-            (
-                "/model.js",
-                Asset {
-                    body: Cow::Borrowed(include_str!("../assets/model.js").as_bytes()),
+                    body: Cow::Borrowed(body.as_bytes()),
                     mime: "application/javascript; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
-            ),
-            (
-                "/sessions.js",
+            ));
+        }
+        files.push((
+            "/style.css",
+            Asset {
+                body: Cow::Owned(stylesheet),
+                mime: "text/css; charset=utf-8",
+                cache_control: IMMUTABLE_CACHE_CONTROL,
+            },
+        ));
+        for (path, body) in FONT_ASSETS {
+            files.push((
+                path,
                 Asset {
-                    body: Cow::Borrowed(include_str!("../assets/sessions.js").as_bytes()),
-                    mime: "application/javascript; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            // The markdown renderer: a security boundary (it turns model
-            // output into DOM), so it is its own asset rather than a corner of
-            // `render.js`.
-            (
-                "/markdown.js",
-                Asset {
-                    body: Cow::Borrowed(include_str!("../assets/markdown.js").as_bytes()),
-                    mime: "application/javascript; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            (
-                "/render.js",
-                Asset {
-                    body: Cow::Borrowed(include_str!("../assets/render.js").as_bytes()),
-                    mime: "application/javascript; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            (
-                "/app.js",
-                Asset {
-                    body: Cow::Borrowed(include_str!("../assets/app.js").as_bytes()),
-                    mime: "application/javascript; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            (
-                "/style.css",
-                Asset {
-                    body: Cow::Owned(stylesheet),
-                    mime: "text/css; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            // The embedded CJK subsets (design spec §2.4). Binary, served as
-            // bytes: `include_bytes!` keeps them exact (a `str` round-trip
-            // would corrupt a woff2 stream). They are NOT content-versioned in
-            // the index — `@font-face` names them and they change only when
-            // the subset is regenerated, at which point a new binary ships a
-            // new `immutable` entry under the same URL... so the URL carries a
-            // hash instead, keeping the cache honest.
-            (
-                "/font-core.woff2",
-                Asset {
-                    body: Cow::Borrowed(include_bytes!("../assets/font-core.woff2")),
+                    body: Cow::Borrowed(body),
                     mime: "font/woff2",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
-            ),
-            (
-                "/font-cjk.woff2",
-                Asset {
-                    body: Cow::Borrowed(include_bytes!("../assets/font-cjk.woff2")),
-                    mime: "font/woff2",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-            // The browser asks for `/favicon.ico` on every page load it has
-            // no icon for; without an answer that is a 404 in the console on
-            // every navigation (design review P2-14). An SVG document is a
-            // text asset, so it rides the same `include_str!` table as the
-            // other two instead of opening a binary-asset path.
-            (
-                "/favicon.svg",
-                Asset {
-                    body: Cow::Borrowed(include_str!("../assets/favicon.svg").as_bytes()),
-                    mime: "image/svg+xml; charset=utf-8",
-                    cache_control: IMMUTABLE_CACHE_CONTROL,
-                },
-            ),
-        ];
+            ));
+        }
+        // The browser asks for `/favicon.ico` on every page load it has no
+        // icon for; without an answer that is a 404 in the console on every
+        // navigation (design review P2-14). An SVG document is a text asset,
+        // so it rides the same table instead of opening a binary path.
+        files.push((
+            "/favicon.svg",
+            Asset {
+                body: Cow::Borrowed(include_str!("../assets/favicon.svg").as_bytes()),
+                mime: "image/svg+xml; charset=utf-8",
+                cache_control: IMMUTABLE_CACHE_CONTROL,
+            },
+        ));
         Self {
             files: files.into_iter().collect(),
         }
@@ -344,40 +338,46 @@ mod tool_result_notice_tests {
     #[test]
     fn test_app_js_tool_result_notice_row() {
         let app_js = include_str!("../assets/app.js");
-        // The head line renders the tool name and the ok state.
+        // The head line keys its severity on the ok state (unchanged).
         assert!(
             app_js.contains("kind.ok === false ? \"error\" : \"info\""),
             "the tool_result head line keys its severity on the ok state"
         );
-        // The notice row renders only inside the cwd_reset guard, from the
-        // structured field — never from sniffing the reference text.
+        // Phase 5: the row is still built from the STRUCTURED field, and its
+        // wording now comes from the language table. The protocol's English
+        // sentence is a MODEL-facing summary and must not be the UI's text.
         assert!(
             app_js.contains("if (kind.notice && kind.notice.kind === \"cwd_reset\")"),
             "the notice row is guarded on the structured cwd_reset kind"
         );
         assert!(
-            app_js.contains("\"Shell cwd was reset to \" + (kind.notice.dir || \"\")"),
-            "the row text matches the harness notice wording with the reset dir"
+            app_js.contains("t(\"notice.cwdReset\", { dir: kind.notice.dir || \"\" })"),
+            "the row text comes from the language table, parameterised by the dir"
+        );
+        assert!(
+            !app_js.contains("Shell cwd was reset to"),
+            "the protocol sentence is not pinned into the UI"
         );
     }
 
     #[test]
     fn test_app_js_tool_result_without_notice_stays_silent() {
         let app_js = include_str!("../assets/app.js");
-        // No unconditional row construction: every "Shell cwd was reset"
-        // occurrence sits inside the notice guard (the guard line precedes
-        // the only row build; there is exactly one, so a notice-less result
-        // renders no row).
+        // No unconditional row construction: the only cwd_reset row sits
+        // inside its guard, so a notice-less result renders no row.
         let guards = app_js
             .matches("if (kind.notice && kind.notice.kind === \"cwd_reset\")")
             .count();
         assert_eq!(guards, 1, "exactly one notice guard in the arm");
-        let row_builds = app_js.matches("Shell cwd was reset to").count();
-        assert_eq!(row_builds, 1, "the row is built only inside the guard");
+        let row_builds = app_js.matches("notice.cwdReset").count();
+        assert_eq!(
+            row_builds, 1,
+            "the row is built only inside the guard (one table lookup)"
+        );
         let guard_at = app_js
             .find("if (kind.notice && kind.notice.kind === \"cwd_reset\")")
             .expect("guard present");
-        let row_at = app_js.find("Shell cwd was reset to").expect("row present");
+        let row_at = app_js.find("notice.cwdReset").expect("row present");
         assert!(
             guard_at < row_at,
             "the row build sits after the guard — no notice, no row"
@@ -386,22 +386,29 @@ mod tool_result_notice_tests {
 
     #[test]
     fn test_app_js_wording_tracks_protocol_display_text() {
-        // Review fix (wording single-source): the JS row builds
-        // "<prefix><dir>" and the protocol's display_text renders the same
-        // sentence — this pin keeps the JS literal and the protocol helper
-        // from drifting apart (the JS side cannot call the helper directly).
+        // Phase 5 rewrote this pin (design spec §3.18.4, item 1). The
+        // protocol's `display_text()` is the MODEL-facing summary — it is
+        // appended to a bash result, so it must stay stable and is NOT
+        // translated. The UI now branches on the structured `notice.kind` and
+        // looks the sentence up, which is what keeps a Chinese UI from showing
+        // an English sentence.
         let notice = shadow_protocol::ToolResultNotice::CwdReset {
             dir: "/tmp/proj".to_owned(),
         };
         assert_eq!(
             notice.display_text(),
             "Shell cwd was reset to /tmp/proj",
-            "the protocol wording pins the sentence the JS row builds"
+            "the protocol's model-facing summary is unchanged"
         );
         let app_js = include_str!("../assets/app.js");
+        let table = include_str!("../assets/i18n/zh.json");
         assert!(
-            app_js.contains("\"Shell cwd was reset to \""),
-            "the JS row prefix matches the protocol wording's leading text"
+            app_js.contains("notice.cwdReset") && table.contains("\"notice.cwdReset\""),
+            "the UI sentence comes from the table, keyed by the structured kind"
+        );
+        assert!(
+            !app_js.contains("Shell cwd was reset to"),
+            "the model-facing sentence is NOT reused as UI wording"
         );
     }
 }
@@ -530,10 +537,11 @@ mod control_face_tests {
             "the button state rides the turn lifecycle events"
         );
         assert!(
-            app_js.contains("sendButton.textContent = \"Stop\"")
-                && app_js.contains("sendButton.textContent = \"Stop…\"")
-                && app_js.contains("sendButton.textContent = \"Send\""),
-            "the button is one element with the Send/Stop/Stopping labels"
+            app_js.contains("sendButton.textContent = t(\"composer.stop\")")
+                && app_js.contains("sendButton.textContent = t(\"composer.stopping\")")
+                && app_js.contains("sendButton.textContent = t(\"composer.send\")"),
+            "the button is one element with the Send/Stop/Stopping labels, \
+             each from the language table"
         );
         assert!(
             app_js.contains("sendButton.disabled = true"),
@@ -560,9 +568,9 @@ mod control_face_tests {
         );
         assert!(
             app_js.contains("openApprovalCard(")
-                && app_js.contains("deny.textContent = \"No\"")
-                && app_js.contains("allow.textContent = \"Yes\""),
-            "the card renders No / Yes buttons (CC option syntax)"
+                && app_js.contains("deny.textContent = t(\"approval.deny\")")
+                && app_js.contains("allow.textContent = t(\"approval.allow\")"),
+            "the card renders Deny / Allow buttons (labels from the language table)"
         );
         assert!(
             app_js
@@ -798,6 +806,14 @@ mod control_face_tests {
             ),
             "the settled card is projected without the pending class (NU-6)"
         );
+        // Phase 5: the card's status word is translated, but the pending flag
+        // is still a DATA projection (`entry.settled`), never a class mutated
+        // on a stored node.
+        assert!(
+            app_js.contains("t(\"approval.\" + entry.outcome)")
+                && app_js.contains("t(\"approval.pending\")"),
+            "the status word comes from the language table, keyed by the outcome"
+        );
         assert!(
             !app_js.contains("if (!pendingApproval || pendingApproval.settled) {")
                 || app_js
@@ -807,7 +823,7 @@ mod control_face_tests {
                     .split('}')
                     .next()
                     .expect("body")
-                    .contains("pushNotice(\"waiting for your approval"),
+                    .contains("pushNotice(t(\"notice.waitingApproval\""),
             "the re-sent request frame's notice is gated on a free slot (NU-6)"
         );
     }
@@ -973,15 +989,15 @@ mod batch6_wu1_face_tests {
             "a trailing newline is not counted as an extra fold line"
         );
         assert!(
-            app_js.contains("\" more lines\""),
-            "the overflow folds into a details block"
+            app_js.contains("t(\"tool.result.moreLines\""),
+            "the overflow folds into a labelled row (label from the table)"
         );
         assert!(
             app_js.contains("reference.type === \"image\""),
             "an image result renders its media-type line"
         );
         assert!(
-            app_js.contains("result spilled to "),
+            app_js.contains("t(\"tool.result.spilled\""),
             "a spilled result renders its file path line"
         );
         // Argument payloads carry the same flood discipline as results, and
@@ -1046,8 +1062,7 @@ mod batch6_wu1_face_tests {
             .nth(1)
             .expect("onclose body");
         assert!(
-            onclose.contains("closeQuestionDialog()")
-                && onclose.contains("question dialog closed (connection lost)"),
+            onclose.contains("closeQuestionDialog()") && onclose.contains("notice.questionClosed"),
             "a disconnect closes the dialog: its answer needs a live socket"
         );
     }
@@ -1055,9 +1070,18 @@ mod batch6_wu1_face_tests {
     #[test]
     fn test_index_html_labels_and_live_region() {
         let index = include_str!("../assets/index.html");
+        // The accessible name now comes from the language table (data-i18n-attr),
+        // with the inline Chinese value as the no-script fallback. The property
+        // that matters is unchanged: the field HAS an accessible name.
         assert!(
-            index.contains("aria-label=\"Message\""),
-            "the message input carries an accessible name (webui NU-7)"
+            index.contains(
+                "data-i18n-attr=\"placeholder:composer.placeholder;aria-label:composer.message\""
+            ),
+            "the message input carries an accessible name (webui NU-7), localized"
+        );
+        assert!(
+            index.contains("data-i18n-attr=\"placeholder:composer.placeholder"),
+            "the placeholder is localized through the same table"
         );
         let conn_line = index
             .split("id=\"conn-state\"")
@@ -1360,8 +1384,8 @@ mod timeline_model_tests {
             "a folded head row exists"
         );
         assert!(
-            render.contains("\"更早的 \" + hidden + \" 个回合已折叠\""),
-            "the row names how many turns were folded away"
+            render.contains("t(\"turn.folded\", { count: hidden })"),
+            "the row names how many turns were folded away (through the table)"
         );
         assert!(
             !render.contains("MAX_NODES"),

@@ -831,6 +831,17 @@ mod alert_report_tests {
 mod capture_switch_tests {
     use super::*;
 
+    /// Serializes the tests that mutate `CAPTURE_STACKS`.
+    ///
+    /// The flag is PROCESS-GLOBAL, and the cases here assert opposite values:
+    /// run in parallel they overwrite each other's setting, so the "off" case
+    /// saw `true` whenever a neighbour had just spawned with the default. The
+    /// same shape as `shadow-rollout`'s `RCHAR_PROBE_LOCK` — a process-wide
+    /// slot needs one owner at a time, or the witness measures its neighbour.
+    ///
+    /// `incident` module tests spawn too, so the lock is crate-visible.
+    pub(crate) static CAPTURE_SWITCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The flag `debug.capture_stacks` lands on, as the tests read it.
     fn capture_armed() -> bool {
         CAPTURE_STACKS.load(Ordering::Relaxed)
@@ -864,6 +875,7 @@ mod capture_switch_tests {
 
     #[tokio::test]
     async fn test_spawn_publishes_the_capture_switch() {
+        let _serial = shadow_protocol::lock::lock(&CAPTURE_SWITCH_LOCK);
         // `debug.capture_stacks = false` is the operator refusing a
         // process-level side effect. Two layers must follow: the flag the
         // detector reads, and the handler install. This pins the flag half in

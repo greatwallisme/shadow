@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>shadow — remote session</title>
+  <title data-i18n="app.title">shadow — 远程会话</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -11,25 +11,31 @@
   <!-- Two columns in Phase 3 (sidebar + main). The right rail arrives in
        Phase 5; this flex skeleton already allows it (design spec §1). -->
   <div class="app">
-    <aside id="sidebar" class="sidebar" aria-label="sessions">
+    <aside id="sidebar" class="sidebar" aria-label="sessions" data-i18n-attr="aria-label:sidebar.label">
       <div class="sidebar-brand">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-name">shadow</span>
+        <span class="brand-name" data-i18n="app.brand">shadow</span>
       </div>
       <label class="sidebar-search">
-        <span class="visually-hidden">搜索会话</span>
-        <input id="session-search" type="search" placeholder="搜索会话" autocomplete="off">
+        <span class="visually-hidden" data-i18n="sidebar.search">搜索会话</span>
+        <input id="session-search" type="search" placeholder="搜索会话" data-i18n-attr="placeholder:sidebar.search" autocomplete="off">
       </label>
-      <div id="session-list" class="session-list" aria-label="会话列表" aria-live="polite"></div>
+      <div id="session-list" class="session-list" aria-label="会话列表" data-i18n-attr="aria-label:sidebar.list" aria-live="polite"></div>
       <div class="sidebar-footer">
-        <span id="conn-state" class="state disconnected" role="status">disconnected</span>
-        <span id="profile-marker" class="profile minimal" hidden>minimal</span>
+        <span id="conn-state" class="state disconnected" role="status">未连接</span>
+        <span id="profile-marker" class="profile minimal" data-i18n="profile.minimal" hidden>精简</span>
       </div>
     </aside>
     <main class="main">
       <header class="topbar">
         <h1>shadow</h1>
-        <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel">Debug</button>
+        <div id="density-switch" class="density-switch" role="group" aria-label="细节档位" data-i18n-attr="aria-label:density.label">
+          <button type="button" data-mode="compact" data-i18n="density.compact">精简</button>
+          <button type="button" data-mode="standard" data-i18n="density.standard">标准</button>
+          <button type="button" data-mode="detailed" data-i18n="density.detailed">详细</button>
+          <button type="button" data-mode="verbose" data-i18n="density.verbose">全部</button>
+        </div>
+        <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel" data-i18n="topbar.debug">调试</button>
       </header>
       <!-- A reconnect mid-turn can only show the frames that were broadcast;
            the rest of that turn is completed from the file when it ends. -->
@@ -40,8 +46,8 @@
              as a broken page. The full empty state (quick-start cards,
              recent sessions) replaces this in Phase 4. -->
         <div id="empty-state">
-          <p class="empty-title">尚未开始会话</p>
-          <p class="empty-hint">在下面输入第一条消息；会话内容会显示在这里。</p>
+          <p class="empty-title" data-i18n="empty.title">尚未开始会话</p>
+          <p class="empty-hint" data-i18n="empty.hint">在下面输入第一条消息；会话内容会显示在这里。</p>
         </div>
       </section>
       <!-- The approval card lives OUTSIDE the scrollable transcript: a parked
@@ -50,19 +56,37 @@
            node made the ask invisible while its flag still blocked new asks).
            Phase 5 moves this slot above the composer's visual card. -->
       <div id="approval-slot" aria-live="polite"></div>
+      <!-- Steer visibility (design spec §3.14): a message typed during a turn
+           is queued, not sent, and this strip is how the reader knows it
+           landed instead of silently vanishing. -->
+      <div id="queue" class="queue" aria-live="polite" hidden></div>
       <form id="composer">
-        <div id="attachments" aria-label="pending image attachments"></div>
-        <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus aria-label="Message">
+        <div id="attachments" aria-label="待发送的图片" data-i18n-attr="aria-label:composer.attachments"></div>
+        <!-- A textarea, not an input: Shift+Enter has to insert a newline, and
+             an <input> cannot hold one. Height grows with the content up to a
+             cap (design spec §3.15). -->
+        <textarea id="message" rows="1" placeholder="给远程会话发一条消息" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
         <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-        <button type="button" id="attach">Attach</button>
-        <button type="submit">Send</button>
+        <button type="button" id="attach" data-i18n="composer.attach">附件</button>
+        <button type="submit" data-i18n="composer.send">发送</button>
       </form>
     </main>
+    <!-- The right rail: changes / files / output (design spec §3.16). Its
+         content is built by rail.js from data the page already has (tool
+         arguments) plus the one new read face for the file tree. -->
+    <aside id="rail" class="rail" aria-label="本会话" data-i18n-attr="aria-label:rail.label">
+      <div class="rail-tabs" role="tablist" aria-label="右栏面板" data-i18n-attr="aria-label:rail.tabs">
+        <button type="button" role="tab" aria-selected="true" data-panel="rail-changes" data-i18n="rail.changes">改动</button>
+        <button type="button" role="tab" aria-selected="false" data-panel="rail-files" data-i18n="rail.files">文件</button>
+        <button type="button" role="tab" aria-selected="false" data-panel="rail-output" data-i18n="rail.output">输出</button>
+      </div>
+      <div id="rail-body" class="rail-body"></div>
+    </aside>
   </div>
-  <aside id="debug-panel" hidden aria-label="debug events">
+  <aside id="debug-panel" hidden aria-label="调试事件" data-i18n-attr="aria-label:debug.panel">
     <div id="debug-head">
       <strong>debug</strong>
-      <span id="debug-state" class="state disconnected" role="status">closed</span>
+      <span id="debug-state" class="state disconnected" role="status">已关闭</span>
     </div>
     <ul id="debug-rows" aria-live="polite"></ul>
   </aside>
@@ -70,8 +94,12 @@
        (text → DOM, a security boundary of its own) → sessions (sidebar +
        history transport) → render (model → DOM) → app (WS wiring and control
        plane). -->
+  <script src="/i18n-tables.js"></script>
+  <script src="/i18n.js"></script>
   <script src="/model.js"></script>
   <script src="/markdown.js"></script>
+  <script src="/density.js"></script>
+  <script src="/rail.js"></script>
   <script src="/sessions.js"></script>
   <script src="/render.js"></script>
   <script src="/app.js"></script>

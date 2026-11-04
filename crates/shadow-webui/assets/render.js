@@ -17,6 +17,16 @@
 (function (global) {
   "use strict";
 
+  // UI wording goes through the language table. The fallback keeps the module
+  // usable in isolation (a unit probe that loads only this file): the key is
+  // shown, which is exactly what a missing translation does.
+  function t(key, params) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.t === "function") {
+      return global.ShadowI18nText.t(key, params);
+    }
+    return key;
+  }
+
   // Index of the last turn that carries at least one block worth showing.
   function lastNonEmpty(turns) {
     for (var i = turns.length - 1; i >= 0; i -= 1) {
@@ -45,6 +55,30 @@
       }
     }
     return "";
+  }
+
+  // Time/number/percent go through the language table when it is loaded, so a
+  // English page reads "2:14:07 PM" and a Chinese one "14:07:07" rather than
+  // one hand-built `MM:SS` string for both.
+  function fmtNumber(value) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.formatNumber === "function") {
+      return global.ShadowI18nText.formatNumber(value);
+    }
+    return String(value);
+  }
+
+  function fmtPercent(ratio) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.formatPercent === "function") {
+      return global.ShadowI18nText.formatPercent(ratio);
+    }
+    return Math.round(ratio * 100) + "%";
+  }
+
+  function formatClock(millis) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.formatTime === "function") {
+      return global.ShadowI18nText.formatTime(millis);
+    }
+    return new Date(millis).toTimeString().slice(0, 8);
   }
 
   function formatDuration(ms) {
@@ -112,13 +146,16 @@
     var data = block.data;
     switch (data.status) {
       case "ok":
-        return { cls: "ok", text: "ok" + (data.durationMs ? " · " + formatDuration(data.durationMs) : "") };
+        return {
+          cls: "ok",
+          text: t("tool.ok") + (data.durationMs ? " · " + formatDuration(data.durationMs) : "")
+        };
       case "failed":
-        return { cls: "fail", text: "failed" };
+        return { cls: "fail", text: t("tool.failed") };
       case "interrupted":
-        return { cls: "interrupted", text: "interrupted" };
+        return { cls: "interrupted", text: t("tool.interrupted") };
       default:
-        return { cls: "run", text: "running" };
+        return { cls: "run", text: t("tool.running") };
     }
   }
 
@@ -199,7 +236,7 @@
       chev.setAttribute("aria-hidden", "true");
       var who = document.createElement("span");
       who.className = "who";
-      who.textContent = "思考";
+      who.textContent = t("reasoning.who");
       var sum = document.createElement("span");
       sum.className = "sum";
       head.appendChild(chev);
@@ -298,7 +335,7 @@
       var more = document.createElement("button");
       more.type = "button";
       more.className = "tool-card-more";
-      more.textContent = "展开全部（" + lines.length + " 行）";
+      more.textContent = t("tool.moreLines", { count: lines.length });
       more.addEventListener("click", function () {
         pre.textContent = text;
         more.remove();
@@ -431,6 +468,56 @@
     }
 
     // Ensures the transcript holds one section per visible turn, in order.
+    // The turn head: `回合 N · HH:MM:SS` (design spec §3.3). Numbering is
+    // positional within the rendered window, which is what the reader counts.
+    function buildTurnHead(turn, ordinal) {
+      var head = document.createElement("header");
+      head.className = "turn-head";
+      var label = document.createElement("span");
+      label.className = "turn-label";
+      label.textContent = t("turn.label", { n: ordinal });
+      var time = document.createElement("span");
+      time.className = "turn-time";
+      time.textContent = formatClock(turn.startedAt);
+      head.appendChild(label);
+      head.appendChild(time);
+      return head;
+    }
+
+    // The turn tail: the usage pills. Returns null when the turn reported no
+    // usage — an empty stats row ("0 tokens") is more misleading than none.
+    function buildTurnTail(turn, ordinal) {
+      if (turn.usage === null || typeof turn.usage !== "object") {
+        return null;
+      }
+      var usage = turn.usage;
+      var tail = document.createElement("div");
+      tail.className = "turn-tail";
+      var pills = [];
+      pills.push(t("turn.label", { n: ordinal }));
+      if (usage.completion > 0 || usage.prompt > 0) {
+        pills.push(
+          t("turn.input", { count: fmtNumber(usage.prompt) }) +
+            " · " +
+            t("turn.output", { count: fmtNumber(usage.completion) })
+        );
+      }
+      if (usage.cacheHitRate !== null) {
+        var pct = Math.round(usage.cacheHitRate * 100);
+        pills.push(t("turn.cacheHit", { percent: fmtPercent(usage.cacheHitRate) }));
+        // The rate is this repository's headline invariant (steady state
+        // >= 99%), so a healthy value is highlighted and a broken one is not.
+        tail.setAttribute("data-cache", pct >= 99 ? "good" : "low");
+      }
+      for (var i = 0; i < pills.length; i += 1) {
+        var pill = document.createElement("span");
+        pill.className = "turn-tail-pill";
+        pill.textContent = pills[i];
+        tail.appendChild(pill);
+      }
+      return tail;
+    }
+
     function reconcileTurns(windowed) {
       var wanted = {};
       var cursor = transcript.firstChild;
@@ -440,6 +527,7 @@
       }
       for (var i = 0; i < windowed.turns.length; i += 1) {
         var turn = windowed.turns[i];
+        var ordinal = windowed.from + i + 1;
         wanted[turn.id] = true;
         var section = transcript.querySelector('[data-turn-id="' + turn.id + '"]');
         if (section === null) {
@@ -447,6 +535,7 @@
           section.className = "turn";
           section.setAttribute("data-turn-id", turn.id);
           section.setAttribute("data-state", turn.state);
+          section.appendChild(buildTurnHead(turn, ordinal));
           var body = document.createElement("div");
           body.className = "turn-body";
           section.appendChild(body);
@@ -458,7 +547,34 @@
         if (section.getAttribute("data-state") !== state) {
           section.setAttribute("data-state", state);
         }
+        // Independent of the state write above: a section CREATED already
+        // settled (a replayed turn, or any turn drawn after its boundary) has
+        // no state transition to hang the fold flag on, and a missing
+        // `data-fold` means the tier CSS cannot fold it at all.
+        var fold = state === "settled" ? "true" : "false";
+        if (section.getAttribute("data-fold") !== fold) {
+          section.setAttribute("data-fold", fold);
+        }
+        var head = section.querySelector(".turn-head");
+        if (head !== null) {
+          var label = head.querySelector(".turn-label");
+          var wantedLabel = "回合 " + ordinal;
+          if (label !== null && label.textContent !== wantedLabel) {
+            label.textContent = wantedLabel;
+          }
+        }
         reconcileBlocks(section.querySelector(".turn-body"), turn.blocks);
+        // The tail is rebuilt rather than patched: it holds at most a few
+        // pills, and replacing it cannot disturb the reader's expansion
+        // state the way a keyed patch could.
+        var tail = section.querySelector(".turn-tail");
+        var wantedTail = buildTurnTail(turn, ordinal);
+        if (tail !== null) {
+          section.removeChild(tail);
+        }
+        if (wantedTail !== null) {
+          section.appendChild(wantedTail);
+        }
         cursor = section.nextSibling;
       }
       while (cursor !== null) {
@@ -487,7 +603,7 @@
         transcript.insertBefore(row, transcript.firstChild);
         existing = row;
       }
-      var text = "更早的 " + hidden + " 个回合已折叠";
+      var text = t("turn.folded", { count: hidden });
       if (existing.textContent !== text) {
         existing.textContent = text;
       }

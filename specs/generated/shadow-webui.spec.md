@@ -251,7 +251,7 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
 场景: 会话行与当前驱动会话
   测试:
     过滤: test_sessions_js_marks_the_current_session_row
-    层级: 单元
+    层级: 集成
   假设 一份列表响应，其中 `current_session_id` 指向某一行
   当 渲染侧栏
   那么 那一行带选中态标记，且行文本回落顺序为 标题 → 首条提示 → id（与 CLI picker 同序）；
@@ -272,7 +272,7 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     过滤: test_app_js_replays_history_before_live_frames
     过滤: test_model_supports_reset_and_turn_replacement
     过滤: test_app_js_replay_skips_unknown_events
-    层级: 单元
+    层级: 集成
   假设 一个已存在的会话文件窗口；以及一次回放里出现的时间线未消费的事件类型
   当 打开页面 / 重连成功；回放该窗口
   那么 以下各条同时成立：
@@ -283,7 +283,7 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
 场景: 回合结束后按锚点补齐
   测试:
     过滤: test_app_js_tops_up_from_the_replay_anchor
-    层级: 单元
+    层级: 集成
   假设 一次重连发生在回合中途（该回合前半段尚未落盘），以及回放窗口的 `last_seq`
   当 那个回合的 `turn_completed` 到达
   那么 用 `after=<锚点>` 拉回该回合的文件版本，按 `turn_id` 替换此前由实时帧渲染的块，
@@ -391,3 +391,174 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
       系统字体，在恰好有中文字体的机器上看不出问题，这条断言把那种退化变成红
     - 家族名是 `Shadow UI Sans`：OFL 保留字体名，修改版不得沿用 Noto/Source
     - 字形可度量：`渲` 的宽度非零（缺字形会画成豆腐块，仍有宽度——那一层由截图基线兜）
+
+### Rule: right-rail — 右栏三面板（裁决 1，Phase 5）
+
+右栏固定 360px，`≤1080px` 隐藏。三个面板各自的数据来源都已裁决过：
+
+- **改动**：前端从工具参数自算 diff（`edit` 的 `old_string`/`new_string`、`write` 的 `content`、
+  `apply_patch` 的 `patch`），行数取 `tool_result` 文本里的 `(+N -M)`。**零新增接口**。
+- **文件**：读 `/api/workspace/tree`（新的只读面，见 server 合约）。
+- **输出**：`tool_call{bash}` + `tool_result`。**不是终端**，不引入 PTY。
+
+三者都用同一条空态规则：没有内容时给文案，不是空白面板。
+
+场景: 三个面板都有空态且不发明数据 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_render_rail_panels_have_empty_states
+    过滤: test_render_output_panel_is_bash_only
+    过滤: test_index_html_declares_the_rail
+    层级: 集成
+  假设 三个面板都有空态且不发明数据：一个没有任何工具调用的会话；输出面板：一个会话里有 bash 与非 bash 工具各一条；索引文档
+  当 渲染右栏
+  那么 以下各条同时成立：
+    - 空态：三个面板各显示自己的文案，面板不是空白
+    - 输出面板只收 bash：非 bash 工具不出现在输出面板里（它是「模型执行的命令」，不是全部工具）
+    - 骨架在场：索引里有 `#rail` 与三个面板容器，且带可访问名
+
+场景: 改动面板的 diff 与服务端行数一致
+  标签: critical
+  测试:
+    过滤: test_render_diff_counts_match_server_counts
+    层级: 集成
+  假设 一条 `edit` 调用：`old_string` 与 `new_string` 各改 3 行，结果文本带 `(+3 -3)`
+  当 渲染改动面板
+  那么 面板显示的 `+N −M` 与服务端报的完全相等；`write` 只显示 `+N`（文件原本是否存在未知，
+    所以不显示 `−M`）；卡上标注「仅显示改动区域」——参数里没有文件其余内容，5 行 diff 不代表
+    文件只有 5 行
+
+场景: diff 折叠阈值与统一行渲染 等 2 项见证
+  测试:
+    过滤: test_render_diff_collapses_beyond_the_threshold
+    过滤: test_render_diff_marks_added_and_removed_lines
+    层级: 集成
+  假设 diff 折叠阈值与统一行渲染：一次改动产生 40 行 diff，以及一次含增删与上下文行的改动
+  当 渲染
+  那么 折叠阈值是 9 行（参考实现 `CHAT_DIFF_MAX_LINES = 9`），超出给「展开完整 diff（N 行）」；
+    增行带 add 类、删行带 del 类、上下文行不带类
+
+### Rule: density-tiers — 四档细节（裁决 2，Phase 5）
+
+四档是**四组独立的折叠开关**，不是字号微调。实现形态是容器属性 + CSS：切档位换
+`#transcript[data-mode]`，折叠全由选择器驱动，**零重渲染**。
+
+三条硬约束：
+1. **运行中的回合永不折叠**（哪一档都一样）——否则看不到它正在做什么；
+2. 档位存 `localStorage`（`shadow.webui.mode`），不写服务端：呈现偏好属于客户端；
+3. **切档位后保住滚动锚点**，否则用户切一下就被弹回顶部。
+
+场景: 切档位不重建时间线且运行中回合恒展开 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_render_density_switch_changes_container_attribute_only
+    过滤: test_render_density_persists_to_local_storage
+    层级: 集成
+  假设 切档位不重建时间线且运行中回合恒展开：一条已完成的回合与一条运行中的回合；一次档位切换
+  当 切到 `compact` 再切到 `verbose`
+  那么 以下各条同时成立：
+    - 只改属性：`#transcript` 的 `data-mode` 变了，而 `.turn` 节点身份未变（不是重建）
+    - 运行中恒展开：四档下 `[data-state="running"]` 的回合体都可见（这条与上一条由同一个见证覆盖：
+      它先切到 `compact` 断言运行中的回合体仍可见，再切到 `verbose` 断言已完成回合体重新可见）
+    - 偏好持久：写入 `shadow.webui.mode`，刷新后仍是该档
+
+场景: 档位改变信息密度而不是删内容
+  测试:
+    过滤: test_render_density_keeps_every_block_in_the_model
+    层级: 集成
+  假设 一条含推理、工具与助手文本的已完成回合
+  当 切到最精简的一档
+  那么 模型里的块一个不少（折叠是 CSS 的可见性，不是丢数据）；`compact` 档的组标题不显示实时细节，
+    而 `standard` 显示
+
+### Rule: turn-tail — 回合尾统计（Phase 5）
+
+`turn_usage` 事件此前完全不渲染，于是**缓存命中率在界面上不可见**——而本仓的硬红线是稳态
+命中率 ≥ 99%。这个指标必须在界面上能看到。
+
+场景: 回合尾显示用量与缓存命中率 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_render_turn_tail_shows_usage_and_cache_hit
+    过滤: test_render_turn_tail_omits_absent_usage
+    层级: 集成
+  假设 回合尾显示用量与缓存命中率：一条带 `prompt_cache_hit_tokens` 与 `completion_tokens` 的 `turn_usage`；一条没有 usage 的回合
+  当 渲染回合尾
+  那么 命中率按 `hit / (hit + miss)` 算出并带 `%`，输入输出与缓存并列；没有 usage 的回合不显示
+    空的统计行（「0 tokens」比没有更误导）
+
+### Rule: composer-input — 输入项（Phase 5，解 P2-1/P2-2/P2-3）
+
+输入此前是单行 `<input type=text>`：Shift+Enter 直接提交，粘贴多行被压成一行，粘贴贴图不可用。
+
+场景: 多行输入与 IME 组合 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_index_html_uses_a_textarea
+    过滤: test_app_js_sends_on_enter_and_breaks_on_shift_enter
+    过滤: test_app_js_ignores_enter_during_ime_composition
+    层级: 集成
+  假设 多行输入与 IME 组合：输入卡；一次 Shift+Enter；一次 IME 组合中的 Enter
+  当 键入
+  那么 以下各条同时成立：
+    - 多行：输入卡是 `textarea`（`<input>` 承载不了换行），且声明 `resize: none` 与自适应高度
+    - Enter 发送、Shift+Enter 换行：两者分开处理，Shift+Enter 不提交
+    - IME 组合期不发送：`compositionstart` 到 `compositionend` 之间的 Enter 是「确认候选词」，
+      不是提交——中文输入法用户会在这里被迫发出半句话
+
+场景: 粘贴贴图与排队可见性
+  测试:
+    过滤: test_app_js_pastes_images_from_the_clipboard
+    过滤: test_app_js_renders_the_steer_queue
+    层级: 集成
+  假设 粘贴贴图与排队可见性：一次剪贴板粘贴（含图片）；一条 `steer` 事件
+  当 处理
+  那么 粘贴的图片进入附件托盘（与选择文件同一条路径）；插话渲染成「已排队 · 下一请求生效」的一条，
+    而不是与普通消息同形——否则用户无法判断插话是否落地
+
+### Rule: i18n — 中英双语（裁决 4，Phase 5）
+
+文案**永不由服务端下发翻译好的句子**：服务端只发结构化的码，前端查表。这条是双语的根，也是
+为什么协议几乎不用改——事件的 `kind` 早就是码了。
+
+翻译的**边界**（最容易做错的一处）：UI 文案与工具**动作词**翻译；工具**标识名**
+（`bash`/`read`/`grep`）、JSON 字段名、命令原文、文件内容、用户输入、模型输出、会话标题、
+错误**原文**一律不翻译。时间与数字走 `Intl`，不手写 `MM:SS` 拼接。
+
+场景: 两个语言的 key 集完全相等
+  标签: critical
+  测试:
+    过滤: test_i18n_en_covers_zh_keys
+    过滤: test_i18n_lookup_falls_back_to_the_key_itself
+    过滤: test_i18n_tables_match_the_json_sources
+    层级: 集成
+  假设 两份语言表与一次缺失 key 的查找
+  当 比对 key 集 / 查一个不存在的 key
+  那么 以下各条同时成立：
+    - key 集完全相等：缺也红、多也红（缺 key 静默回落等于发布半句外文）
+    - 查不到时显示 key 本身：不是空白——失踪的文案必须可定位
+
+场景: 语言解析与 html lang 同步
+  标签: critical
+  测试:
+    过滤: test_i18n_resolves_query_then_storage_then_navigator
+    过滤: test_html_lang_tracks_locale
+    层级: 集成
+  假设 语言解析与 html lang 同步：`?lang=en`、`localStorage['shadow.webui.lang']`、`navigator.languages`、以及都没有
+  当 打开页面 / 切语言
+  那么 解析顺序是 `?lang=` → localStorage → navigator（先精确 `zh-CN` 再主语言 `zh`）→ `zh`；
+    `<html lang>` 跟着变（`zh` → `zh-CN`、`en` → `en`）——AT 与浏览器特性读这个属性，
+    过期的值会误报文档语言
+
+场景: UI 字符串不再内联在脚本里 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_app_js_has_no_inline_ui_strings
+    过滤: test_app_js_wording_tracks_protocol_display_text
+    层级: 集成
+  假设 UI 字符串不再内联在脚本里：`app.js` 的源面；协议侧的显示文本投影
+  当 检查脚本里是否有中文字面量或成句英文
+  那么 以下各条同时成立：
+    - 无内联文案：UI 句子只能来自 `t(key)`；工具标识名与 JSON 字段名不在检查范围内（它们不翻译）
+    - 文案不再钉死协议句子：`cwd_reset` 一类提示改用结构化字段（`notice.kind` + `notice.dir`）
+      查表，而不是把协议的英文句子当 UI 文案——否则双语界面里会混进一句英文

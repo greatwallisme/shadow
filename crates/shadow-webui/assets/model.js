@@ -23,12 +23,18 @@
 
   // A turn is one prompt→completion arc. `state` flips to "settled" on the
   // turn boundary; a running turn is never folded away by the window.
+  //
+  // `usage` is the turn's `turn_usage` report (cache hit/miss + completion).
+  // It lives on the TURN, not as a block: it describes the whole arc, and a
+  // block would be folded away with the rest of the body — the cache-hit rate
+  // is the one number the operator must always be able to see.
   function makeTurn(id) {
     return {
       id: id,
       state: "running",
       blocks: [],
       seq: null,
+      usage: null,
       startedAt: Date.now()
     };
   }
@@ -159,6 +165,32 @@
       return { from: hidden, turns: all.slice(hidden), hidden: hidden };
     }
 
+    // Records the turn's usage report. The cache-hit rate is computed HERE
+    // (one place) so the renderer and any future panel agree: a ratio derived
+    // twice is a ratio that eventually disagrees.
+    function setUsage(usage, turnId) {
+      var turn = ensureCurrent(turnId);
+      if (usage === null || typeof usage !== "object") {
+        return turn;
+      }
+      var hit = typeof usage.prompt_cache_hit_tokens === "number" ? usage.prompt_cache_hit_tokens : 0;
+      var miss = typeof usage.prompt_cache_miss_tokens === "number" ? usage.prompt_cache_miss_tokens : 0;
+      var completion =
+        typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+      var prompt = hit + miss;
+      turn.usage = {
+        hit: hit,
+        miss: miss,
+        prompt: prompt,
+        completion: completion,
+        // `null` when the provider reported no prompt tokens at all: 0/0 is
+        // not "0% hit", it is "unknown", and showing 0% would look like a
+        // cache failure that never happened.
+        cacheHitRate: prompt === 0 ? null : hit / prompt
+      };
+      return turn;
+    }
+
     // Drops every turn. History replay calls this before rebuilding from the
     // file window: patching on top of live-rendered blocks would double every
     // turn the file also carries.
@@ -205,6 +237,7 @@
       appendText: appendText,
       closeStreaming: closeStreaming,
       findToolBlock: findToolBlock,
+      setUsage: setUsage,
       reset: reset,
       removeTurn: removeTurn,
       findTurn: findTurn,

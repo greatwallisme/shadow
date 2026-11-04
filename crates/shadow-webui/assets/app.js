@@ -11,6 +11,50 @@
 (function () {
   "use strict";
 
+  // ---- language (design spec §3.18) ----
+  //
+  // Created before anything renders: the static text in `index.html` is filled
+  // from `data-i18n` keys, and every later string goes through `t()`.
+  var i18n = globalThis.ShadowI18n.create({
+    tables: globalThis.ShadowI18nTables,
+    query: new URLSearchParams(location.search).get("lang") || ""
+  });
+  // The rest of the page reaches the lookup through this one global, so a
+  // module loaded earlier still resolves through the same table.
+  globalThis.ShadowI18nText = i18n;
+
+  // Fills the document's own text and attributes from their keys. Anything
+  // without a key is left alone: a page whose scripts failed keeps the inline
+  // fallback text that is already in the HTML.
+  function localizeDocument() {
+    var nodes = document.querySelectorAll("[data-i18n]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      nodes[i].textContent = i18n.t(nodes[i].getAttribute("data-i18n"));
+    }
+    var attributed = document.querySelectorAll("[data-i18n-attr]");
+    for (var j = 0; j < attributed.length; j += 1) {
+      var spec = attributed[j].getAttribute("data-i18n-attr");
+      spec.split(";").forEach(function (pair) {
+        var parts = pair.split(":");
+        if (parts.length === 2) {
+          attributed[j].setAttribute(parts[0], i18n.t(parts[1]));
+        }
+      });
+    }
+    document.title = i18n.t("app.title");
+  }
+
+  // UI wording goes through the language table. The server sends CODES (event
+  // kinds, decision words, notice kinds); this is where a code becomes a
+  // sentence, and it is the only place that does so. The fallback (key shown)
+  // is the same behaviour a missing translation gets.
+  function t(key, params) {
+    if (globalThis.ShadowI18nText && typeof globalThis.ShadowI18nText.t === "function") {
+      return globalThis.ShadowI18nText.t(key, params);
+    }
+    return key;
+  }
+
   var marker = document.getElementById("profile-marker");
   var approvalSlot = document.getElementById("approval-slot");
   var form = document.getElementById("composer");
@@ -38,17 +82,81 @@
 
   var model = ShadowModel.create();
   var renderer = ShadowRender.create();
+  // The presentation tier: one container attribute, CSS does the folding.
+  var density = ShadowDensity.create({
+    onChange: function (mode) {
+      syncDensityButtons(mode);
+    }
+  });
+
+  // The switcher is a segmented control: `aria-pressed` on the active tier is
+  // both the visual state and the accessible one.
+  function syncDensityButtons(mode) {
+    var buttons = document.querySelectorAll("#density-switch button");
+    for (var i = 0; i < buttons.length; i += 1) {
+      buttons[i].setAttribute("aria-pressed", buttons[i].getAttribute("data-mode") === mode ? "true" : "false");
+    }
+  }
+
+  Array.prototype.forEach.call(
+    document.querySelectorAll("#density-switch button"),
+    function (button) {
+      button.addEventListener("click", function () {
+        density.apply(button.getAttribute("data-mode"));
+      });
+    }
+  );
+  syncDensityButtons(density.mode());
   // The token rides the URL query (?token=...), the same one the WS handshake
   // uses. Every history request goes through the sessions module, so there is
   // one place that builds a URL — and therefore one place that adds the token.
   var serveToken = new URLSearchParams(location.search).get("token") || "";
+  // The right rail: changes/files/output. It is fed from the SAME frame path
+  // as the transcript (tool_call / tool_result), so the two can never disagree
+  // about what a turn did.
+  var rail = ShadowRail.create();
+
+  function renderRail() {
+    var mount = document.getElementById("rail-body");
+    if (mount !== null) {
+      rail.render(mount);
+      applyRailTab();
+    }
+  }
+
+  // The tab strip selects a panel by putting `data-active` on it. Panels are
+  // all built once (so each keeps its own scroll), only one is displayed.
+  var activeRailPanel = "rail-changes";
+  function applyRailTab() {
+    var panels = document.querySelectorAll("#rail-body > .rail-panel");
+    for (var i = 0; i < panels.length; i += 1) {
+      panels[i].setAttribute("data-active", panels[i].id === activeRailPanel ? "true" : "false");
+    }
+  }
+
+  Array.prototype.forEach.call(
+    document.querySelectorAll("#rail .rail-tabs button"),
+    function (button) {
+      button.addEventListener("click", function () {
+        activeRailPanel = button.getAttribute("data-panel");
+        Array.prototype.forEach.call(
+          document.querySelectorAll("#rail .rail-tabs button"),
+          function (other) {
+            other.setAttribute("aria-selected", other === button ? "true" : "false");
+          }
+        );
+        applyRailTab();
+      });
+    }
+  );
+
   var sessions = ShadowSessions.create({
     token: serveToken,
     onOpen: function (sessionId) {
       return replay(sessionId);
     },
     onError: function (error) {
-      pushNotice("session list: " + ((error && error.code) || "unavailable"), "notice");
+      pushNotice(t("notice.sessionListFailed", { reason: (error && error.code) || "unavailable" }), "notice");
     }
   });
 
@@ -66,29 +174,59 @@
   // idle (Send), running (Stop), stopping (Stop… disabled), disconnected
   // (Send disabled). The state rides the event stream and the connection;
   // the input stays editable in every state (an in-turn submit is a steer).
+  // The steer strip: one queued interjection at a time (the server's own slot
+  // semantics), visible until the next provider request consumes it.
+  var queuedSteer = null;
+
+  function renderQueue() {
+    var queue = document.getElementById("queue");
+    if (queue === null) {
+      return;
+    }
+    if (queuedSteer === null) {
+      queue.textContent = "";
+      queue.hidden = true;
+      return;
+    }
+    queue.hidden = false;
+    queue.textContent = "";
+    var label = document.createElement("span");
+    label.className = "queue-label";
+    label.textContent = t("queue.label");
+    var text = document.createElement("span");
+    text.className = "queue-text";
+    text.textContent = queuedSteer;
+    var note = document.createElement("span");
+    note.className = "queue-note";
+    note.textContent = t("queue.note");
+    queue.appendChild(label);
+    queue.appendChild(text);
+    queue.appendChild(note);
+  }
+
   function renderSendButton() {
     var connected = ws && ws.readyState === WebSocket.OPEN;
     if (!connected) {
-      sendButton.textContent = "Send";
+      sendButton.textContent = t("composer.send");
       sendButton.disabled = true;
-      sendButton.setAttribute("aria-label", "Send message");
+      sendButton.setAttribute("aria-label", t("composer.sendAria"));
       return;
     }
     if (stopPending) {
-      sendButton.textContent = "Stop…";
+      sendButton.textContent = t("composer.stopping");
       sendButton.disabled = true;
-      sendButton.setAttribute("aria-label", "Stopping");
+      sendButton.setAttribute("aria-label", t("composer.stoppingAria"));
       return;
     }
     if (turnRunning) {
-      sendButton.textContent = "Stop";
+      sendButton.textContent = t("composer.stop");
       sendButton.disabled = false;
-      sendButton.setAttribute("aria-label", "Stop generating");
+      sendButton.setAttribute("aria-label", t("composer.stopAria"));
       return;
     }
-    sendButton.textContent = "Send";
+    sendButton.textContent = t("composer.send");
     sendButton.disabled = false;
-    sendButton.setAttribute("aria-label", "Send message");
+    sendButton.setAttribute("aria-label", t("composer.sendAria"));
   }
 
   // ---- approval card (control plane, rendered outside the transcript) ----
@@ -116,7 +254,9 @@
     kindLabel.textContent = entry.permissionKind;
     var status = document.createElement("span");
     status.className = entry.settled ? "approval-status " + entry.outcome : "approval-status";
-    status.textContent = entry.settled ? entry.outcome : "pending";
+    status.textContent = entry.settled
+      ? t("approval." + entry.outcome)
+      : t("approval.pending");
     head.appendChild(name);
     head.appendChild(kindLabel);
     head.appendChild(status);
@@ -131,10 +271,10 @@
       var deny = document.createElement("button");
       deny.type = "button";
       deny.className = "approval-deny";
-      deny.textContent = "No";
+      deny.textContent = t("approval.deny");
       var allow = document.createElement("button");
       allow.type = "button";
-      allow.textContent = "Yes";
+      allow.textContent = t("approval.allow");
       deny.addEventListener("click", function () {
         sendApprovalDecision(false);
       });
@@ -357,7 +497,7 @@
       ) {
         return;
       }
-      model.push("user", { text: "answered the questions" });
+      model.push("user", { text: t("notice.questionAnswered") });
       flush();
       closeQuestionDialog();
     });
@@ -371,7 +511,7 @@
       ) {
         return;
       }
-      model.push("user", { text: "declined the questions" });
+      model.push("user", { text: t("notice.questionDeclined") });
       flush();
       closeQuestionDialog();
     });
@@ -431,6 +571,25 @@
 
   // Settles the block one call_id maps to. False means "no block": the frame's
   // caller falls back to a plain notice line.
+  // The raw result text for a face that shows the whole body (the rail's
+  // output panel). Unlike the transcript's preview rows this is NOT truncated:
+  // the panel does its own fold, and a truncated body there would be a lie.
+  function toolResultText(kind) {
+    var reference = kind.reference;
+    if (typeof reference === "string") {
+      return reference;
+    }
+    if (reference && typeof reference === "object") {
+      if (typeof reference.path === "string") {
+        return reference.path;
+      }
+      if (typeof reference.media_type === "string") {
+        return "[" + reference.media_type + "]";
+      }
+    }
+    return "";
+  }
+
   function settleToolCard(callId, kind) {
     var block = callId ? model.findToolBlock(callId) : null;
     if (block === null) {
@@ -459,15 +618,15 @@
         var rest = lines.length - TOOL_RESULT_PREVIEW_LINES;
         return lines
           .slice(0, TOOL_RESULT_PREVIEW_LINES)
-          .concat(["... " + rest + " more lines"]);
+          .concat([t("tool.result.moreLines", { count: rest })]);
       }
       return lines;
     }
     if (reference && reference.type === "image") {
-      return ["[image " + (reference.media_type || "image") + "]"];
+      return [t("tool.result.image", { mediaType: reference.media_type || "image" })];
     }
     if (reference && reference.path) {
-      return ["result spilled to " + reference.path];
+      return [t("tool.result.spilled", { path: reference.path })];
     }
     return [];
   }
@@ -515,6 +674,44 @@
     state.className = "state " + (connected ? "connected" : "disconnected");
   }
 
+  // A connection failure has THREE causes, and the old UI showed one word for
+  // all of them ("disconnected"): a bad token, a serve that is not running,
+  // and a transient drop. The first two need an operator action, so they get
+  // their own notice instead of an endless retry loop that looks like a hang.
+  //
+  // The distinction comes from the HTTP surface, not the socket: an
+  // unauthenticated `/api/sessions` answers 401 while an absent server refuses
+  // the connection outright.
+  var authProbeDone = false;
+
+  function showNotice(kind, text) {
+    var node = document.getElementById("history-notice");
+    if (node === null) {
+      return;
+    }
+    node.textContent = text;
+    node.hidden = false;
+    node.setAttribute("data-kind", kind);
+  }
+
+  function probeFailure() {
+    if (authProbeDone) {
+      return Promise.resolve(null);
+    }
+    authProbeDone = true;
+    return fetch("/api/sessions", { credentials: "omit" })
+      .then(function (response) {
+        if (response.status === 401) {
+          showNotice("auth", t("conn.authFailed"));
+        }
+        return null;
+      })
+      .catch(function () {
+        showNotice("unreachable", t("conn.unreachable"));
+        return null;
+      });
+  }
+
   // ---- debug panel ----
 
   var debugToggle = document.getElementById("debug-toggle");
@@ -555,7 +752,7 @@
       debugWs.close();
       debugWs = null;
     }
-    setDebugState("closed", false);
+    setDebugState(t("debug.closed"), false);
   }
 
   function openDebugSocket() {
@@ -565,10 +762,10 @@
     if (token) {
       url += "?token=" + encodeURIComponent(token);
     }
-    setDebugState("connecting", false);
+    setDebugState(t("debug.connecting"), false);
     debugWs = new WebSocket(url);
     debugWs.onopen = function () {
-      setDebugState("connected", true);
+      setDebugState(t("debug.connected"), true);
     };
     debugWs.onmessage = function (frame) {
       var row;
@@ -578,11 +775,11 @@
         return;
       }
       if (row.type === "debug_gap") {
-        appendDebugRow("… " + row.dropped + " rows dropped (the socket fell behind)", true);
+        appendDebugRow(t("debug.gap", { count: row.dropped }), true);
         return;
       }
       if (row.type === "debug_unavailable") {
-        appendDebugRow(row.reason || "debug is off for this session", true);
+        appendDebugRow(row.reason || t("debug.unavailable"), true);
         return;
       }
       if (row.type !== "debug") {
@@ -603,7 +800,7 @@
     debugWs.onclose = function () {
       // A silent session closes right after its explanation; say so instead
       // of flipping to "closed" the way a real failure would.
-      setDebugState("closed", false);
+      setDebugState(t("debug.closed"), false);
     };
   }
 
@@ -630,7 +827,7 @@
       // Reconnecting into a running turn: its first half is broadcast-only
       // until the batch lands at turn end, so say so instead of showing a
       // silently truncated turn.
-      historyNotice("a turn is running — its earlier output is completed when it ends");
+      historyNotice(t("history.runningTurn"));
     } else {
       historyNotice("");
     }
@@ -679,6 +876,13 @@
     } else if (event.type === "turn_completed") {
       turnRunning = false;
       stopPending = false;
+      // The boundary means any queued interjection has been consumed (or the
+      // turn ended without one); leaving the strip up would claim a pending
+      // message that no longer exists.
+      if (queuedSteer !== null) {
+        queuedSteer = null;
+        renderQueue();
+      }
       renderSendButton();
       historyNotice("");
       expireApprovalCards();
@@ -697,7 +901,7 @@
         // A replayed ask is history, not a live question: opening the slot for
         // it would show a pending-looking card for a decision already made.
       if (!pendingApproval || pendingApproval.settled) {
-        pushNotice("waiting for your approval: " + (kind.tool || "?"));
+        pushNotice(t("notice.waitingApproval", { tool: kind.tool || "?" }));
       }
       openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
     } else if (event.type === "permission_granted" && !replay) {
@@ -706,9 +910,16 @@
       resolveApprovalCard(kind.tool || "?", false);
     } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion" && !replay) {
       openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
-      pushNotice("the assistant is asking you a question");
+      pushNotice(t("notice.askingQuestion"));
     } else if (event.type === "tool_call") {
       openToolCard(kind.call_id || "", kind.tool_name || "tool", kind.arguments);
+      if (!replay) {
+        // A replayed tool call is already represented by its (persisted)
+        // result rows; re-deriving the rail from history would duplicate every
+        // card. The rail follows LIVE calls only, plus the replay's file list.
+        rail.noteToolCall(kind.tool_name || "", kind.call_id || "", kind.arguments);
+        renderRail();
+      }
     } else if (event.type === "tool_call_started") {
       // A live card already shows the running state, so the frame is
       // consumed by it; with no card it reports the frame.
@@ -725,6 +936,8 @@
       // answered): close so a stale dialog can never re-submit.
       closeQuestionDialog();
     } else if (event.type === "tool_result") {
+      rail.noteToolResult(kind.call_id, kind.ok, toolResultText(kind));
+      renderRail();
       if (!settleToolCard(kind.call_id, kind)) {
         pushNotice(
           "[" + event.seq + "] " + (kind.tool_name || "tool") + (kind.ok === false ? " failed" : " ok"),
@@ -732,7 +945,7 @@
         );
       }
       if (kind.notice && kind.notice.kind === "cwd_reset") {
-        pushNotice("Shell cwd was reset to " + (kind.notice.dir || ""));
+        pushNotice(t("notice.cwdReset", { dir: kind.notice.dir || "" }));
       }
     } else if (event.type === "reasoning_delta") {
       // Reasoning is a first-class block (design spec §3.8): every delta
@@ -743,6 +956,24 @@
       // The whole-block form a replay or a provider that reports reasoning
       // once delivers; same face, same row.
       model.push("reasoning", { text: kind.text || "", open: false }, turnId);
+    } else if (event.type === "steer") {
+      // The server accepted the interjection. Show WHICH text landed: a
+      // message typed mid-turn otherwise looks identical to a sent one, and
+      // the reader cannot tell whether it took effect.
+      queuedSteer = kind.instruction || "";
+      renderQueue();
+    } else if (event.type === "turn_usage") {
+      // Cache-hit rate is this repository's headline invariant, so the usage
+      // report becomes turn metadata (a tail pill), never a transcript block:
+      // a block would fold away with the body.
+      model.setUsage(
+        {
+          prompt_cache_hit_tokens: kind.prompt_cache_hit_tokens,
+          prompt_cache_miss_tokens: kind.prompt_cache_miss_tokens,
+          completion_tokens: kind.completion_tokens
+        },
+        turnId
+      );
     } else if (event.type === "text_delta") {
       model.appendText("assistant", kind.text || "", turnId);
     } else if (event.type === "assistant_text") {
@@ -944,8 +1175,16 @@
     ws = new WebSocket(url);
 
     ws.onopen = function () {
-      setState("connected", true);
+      setState(t("conn.connected"), true);
       reconnectDelayMs = 1000;
+      // A successful handshake clears a stale failure notice (the operator may
+      // have restarted serve, or fixed the token).
+      var notice = document.getElementById("history-notice");
+      if (notice !== null && notice.getAttribute("data-kind") !== null) {
+        notice.hidden = true;
+        notice.textContent = "";
+        notice.removeAttribute("data-kind");
+      }
       renderSendButton();
       // Order matters: the list first (so the sidebar and `currentId` exist),
       // then the replay. Live frames arriving during the fetch are applied on
@@ -984,7 +1223,11 @@
     };
 
     ws.onclose = function () {
-      setState("disconnected", false);
+      setState(t("conn.disconnected"), false);
+      // A queued steer lives on the dead connection's turn: the strip must not
+      // outlive it and pretend the message is still on its way.
+      queuedSteer = null;
+      renderQueue();
       // An unsettled approval card closes with the connection: the server's
       // disconnect fallback denied the parked ask.
       expireApprovalCards();
@@ -993,9 +1236,13 @@
       // reconnect's session_state.
       if (questionDialog) {
         closeQuestionDialog();
-        pushNotice("question dialog closed (connection lost)", "notice");
+        pushNotice(t("notice.questionClosed"), "notice");
       }
       renderSendButton();
+      // Probe once per page: a wrong token or a dead server will not fix
+      // itself, and retrying in silence is exactly the "hang" the old UI
+      // showed.
+      probeFailure();
       setTimeout(connect, reconnectDelayMs);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
     };
@@ -1029,7 +1276,7 @@
   function addFiles(files) {
     Array.prototype.forEach.call(files, function (file) {
       if (pendingImages.length >= MAX_IMAGES) {
-        pushNotice("at most " + MAX_IMAGES + " images per message", "notice");
+        pushNotice(t("notice.images.max", { count: MAX_IMAGES }), "notice");
         return;
       }
       // The client gate mirrors the server's UPLOAD_MEDIA_TYPES whitelist:
@@ -1037,11 +1284,11 @@
       // through to a full read before the server rejected them. The byte
       // pre-check mirrors UPLOAD_MAX_BYTES (3.75 MB raw).
       if (["image/png", "image/jpeg", "image/gif", "image/webp"].indexOf(file.type) < 0) {
-        pushNotice(file.name + ": unsupported type (allowed: png, jpeg, gif, webp)", "notice");
+        pushNotice(t("notice.image.unsupported", { name: file.name }), "notice");
         return;
       }
       if (file.size > 3750000) {
-        pushNotice(file.name + ": exceeds the 3.75 MB size limit", "notice");
+        pushNotice(t("notice.image.tooLarge", { name: file.name }), "notice");
         return;
       }
       var reader = new FileReader();
@@ -1050,7 +1297,7 @@
       // asynchronous reads past a 4-slot limit without this second gate.
       reader.onload = function () {
         if (pendingImages.length >= MAX_IMAGES) {
-          pushNotice("at most " + MAX_IMAGES + " images per message", "notice");
+          pushNotice(t("notice.images.max", { count: MAX_IMAGES }), "notice");
           return;
         }
         var dataUrl = String(reader.result || "");
@@ -1061,11 +1308,84 @@
       // A failed read must be observable: the old shape silently dropped the
       // file and left the tray short of what the user dragged in.
       reader.onerror = function () {
-        pushNotice(file.name + ": could not be read", "notice");
+        pushNotice(t("notice.image.unreadable", { name: file.name }), "notice");
       };
       reader.readAsDataURL(file);
     });
   }
+
+  // ---- composer input (design spec §3.15) ----
+  //
+  // Three behaviours, each of which the old single-line <input> made
+  // impossible:
+  //   - Enter sends, Shift+Enter inserts a newline;
+  //   - an Enter DURING IME composition confirms a candidate, never submits
+  //     (a Chinese-input user would otherwise send half a sentence);
+  //   - the field grows with its content up to the CSS cap.
+
+  var imeComposing = false;
+  input.addEventListener("compositionstart", function () {
+    imeComposing = true;
+  });
+  input.addEventListener("compositionend", function () {
+    imeComposing = false;
+  });
+
+  function autoGrow() {
+    // Reset first: `scrollHeight` only reflects content when the box is not
+    // already stretched beyond it.
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+  }
+
+  input.addEventListener("input", autoGrow);
+
+  // Enter submits, Shift+Enter breaks. The form's own submit handler (below)
+  // does the actual send, so this only decides whether to send at all.
+  input.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Enter") {
+      return;
+    }
+    if (imeComposing || ev.isComposing) {
+      // Confirming an IME candidate: the keystroke belongs to the input method.
+      return;
+    }
+    if (ev.shiftKey) {
+      // Default behaviour inserts the newline; let it, then re-measure.
+      global.setTimeout(autoGrow, 0);
+      return;
+    }
+    ev.preventDefault();
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+    } else {
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
+  // Pasting an image attaches it, exactly like picking the file. This is the
+  // most common way a screenshot gets into a message, and the old composer
+  // dropped it silently.
+  input.addEventListener("paste", function (ev) {
+    var items = ev.clipboardData ? ev.clipboardData.items : null;
+    if (!items) {
+      return;
+    }
+    var files = [];
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i].kind === "file") {
+        var file = items[i].getAsFile();
+        if (file !== null) {
+          files.push(file);
+        }
+      }
+    }
+    if (files.length === 0) {
+      return;
+    }
+    ev.preventDefault();
+    addFiles(files);
+  });
 
   document.getElementById("attach").addEventListener("click", function () {
     document.getElementById("image-input").click();
@@ -1126,11 +1446,24 @@
 
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
+  localizeDocument();
   loadProfileMarker();
   renderApproval();
   // The sidebar does not need the socket: render it as soon as the page opens
   // so a stalled handshake still shows where you are.
   sessions.load();
+  // The file panel reads the workspace tree once at startup; a failure leaves
+  // the panel's empty state in place rather than blanking the rail.
+  sessions
+    .tree(".")
+    .then(function (body) {
+      if (body !== null) {
+        rail.setFiles(Array.isArray(body.entries) ? body.entries : []);
+        renderRail();
+      }
+      return null;
+    });
+  renderRail();
   // Initial button state: not connected yet (connect() opens the socket and
   // onopen flips it back).
   renderSendButton();

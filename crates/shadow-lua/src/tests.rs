@@ -4120,6 +4120,19 @@ fn test_planning_inventory_is_byte_stable_across_turns() {
         "2026-10-20-older-done",
         "# Task Plan: older\n\n## Phases\n\n### Phase 1: A\n\n- **Status:** complete\n",
     );
+    // Pin the SELECTION too, not just the content. Without a pointer the
+    // plugin selects `newest` by mtime — and touching the files in the next
+    // step would then change WHICH plan is injected, which is a real content
+    // change (the block names the plan), not a time-derived fingerprint. That
+    // made this test pass alone and fail under load, where the two rewrites
+    // land in different mtime ticks. With `.active_plan` set, selection is
+    // mtime-independent and the assertion measures what it claims.
+    std::fs::create_dir_all(project.join(".planning")).expect("planning dir");
+    std::fs::write(
+        project.join(".planning").join(".active_plan"),
+        "2026-10-24-probe",
+    )
+    .expect("active plan writes");
     let binding = hook_for(&load, "user_prompt_submit");
     let ctx = json!({
         "event": "user_prompt_submit",
@@ -4129,6 +4142,10 @@ fn test_planning_inventory_is_byte_stable_across_turns() {
     .to_string();
     let first = call_hook(binding, &ctx);
     assert!(first.contains("plans under"), "the inventory is present");
+    assert!(
+        first.contains("selected_by=active_plan"),
+        "the fixture pins the selection so mtime cannot move it: {first}"
+    );
     // Touch both plan files (mtime moves, content does not) — the view must
     // still be suppressed, which proves no time value reached the fingerprint.
     for slug in ["2026-10-24-probe", "2026-10-20-older-done"] {

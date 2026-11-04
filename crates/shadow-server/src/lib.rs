@@ -21,6 +21,7 @@ pub mod driver;
 use std::net::SocketAddr;
 
 use base64::Engine as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +66,12 @@ pub struct SessionFace {
     pub store: Arc<shadow_rollout::SessionStore>,
     /// The shared current-session cell (see [`SessionPointer`]).
     pub session: SessionPointer,
+    /// The workspace root the file-tree face is allowed to read under.
+    ///
+    /// Resolved once at assembly (`serve` has no `/cd`), canonicalized so the
+    /// escape check compares two resolved paths. Every tree request is judged
+    /// against THIS directory and nothing above it.
+    pub workspace_root: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for SessionFace {
@@ -219,6 +226,10 @@ pub fn router(state: ServeState) -> Router {
         // table in `shadow-webui` and this list.
         .route("/sessions.js", get(asset_handler))
         .route("/markdown.js", get(asset_handler))
+        .route("/i18n-tables.js", get(asset_handler))
+        .route("/i18n.js", get(asset_handler))
+        .route("/density.js", get(asset_handler))
+        .route("/rail.js", get(asset_handler))
         .route("/render.js", get(asset_handler))
         .route("/font-core.woff2", get(asset_handler))
         .route("/font-cjk.woff2", get(asset_handler))
@@ -258,6 +269,17 @@ pub fn router(state: ServeState) -> Router {
         // tool arguments (which can hold file bodies), model names — so they
         // sit behind the SAME token gate as `/ws`. Never a second, weaker
         // check: the history face is the live face's content, replayed.
+        // The file tree is a path-READING face: it takes a user-controlled
+        // path, so it sits behind the same token gate as `/ws` and every
+        // request is resolved against the workspace root before anything is
+        // opened.
+        .route(
+            "/api/workspace/tree",
+            get(workspace_tree_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
         .route(
             "/api/sessions",
             get(sessions_handler).layer(axum::middleware::from_fn_with_state(
@@ -636,6 +658,211 @@ async fn activate_handler(
         )
             .into_response(),
         Err(ActivateError::Unavailable) => no_session_store(),
+    }
+}
+
+/// Depth ceiling for one tree request. A panel renders a few hundred rows;
+/// deeper is a mistake or an attack, never a feature.
+const TREE_MAX_DEPTH: usize = 4;
+
+/// Entry ceiling for one tree request, across all levels.
+const TREE_MAX_ENTRIES: usize = 500;
+
+/// Name-length ceiling. A 255-byte name is the filesystem's own limit; past
+/// this the name is not something a person reads.
+const TREE_MAX_NAME_BYTES: usize = 255;
+
+/// One row of the tree face. Name and kind only — **never content**: the
+/// panel shows structure, and a content field would turn this into a file
+/// reader with a different name.
+#[derive(serde::Serialize)]
+struct TreeEntry {
+    name: String,
+    /// `file`, `dir`, or `link` (a link is reported as itself, never
+    /// followed: following is how one escapes a root).
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<TreeEntry>,
+}
+
+/// The `/api/workspace/tree` query. `path` is relative to the workspace root;
+/// `.` (or absent) is the root itself.
+#[derive(serde::Deserialize)]
+struct TreeQuery {
+    path: Option<String>,
+    depth: Option<usize>,
+}
+
+/// Resolves a request path against the workspace root, refusing anything that
+/// could leave it.
+///
+/// This is the whole security surface of the face, so it is one function with
+/// one rule: **the canonicalized target must still be under the canonicalized
+/// root**. Three shapes are refused before that check even runs, because they
+/// are cheap to reject and expensive to reason about after the fact:
+///
+/// - an absolute path (`/etc` would be joined onto nothing and escape);
+/// - a `..` component (rejecting it outright is simpler than proving every
+///   join stays inside, and no legitimate client needs it);
+/// - a non-UTF-8 or over-long component.
+///
+/// A symlink that points outside the root passes the string checks and fails
+/// the canonicalized check — which is exactly why the canonicalized check is
+/// the judge and the string checks are only early-outs.
+fn resolve_tree_path(root: &Path, requested: &str) -> Result<PathBuf, &'static str> {
+    if requested.is_empty() {
+        return Err("invalid_path");
+    }
+    let candidate = Path::new(requested);
+    if candidate.is_absolute() {
+        return Err("invalid_path");
+    }
+    for component in candidate.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => {
+                if name.to_string_lossy().len() > TREE_MAX_NAME_BYTES {
+                    return Err("invalid_path");
+                }
+            }
+            // `..`, a root prefix, or a Windows disk prefix: all refused.
+            _ => return Err("invalid_path"),
+        }
+    }
+    let joined = root.join(candidate);
+    // The judge. A path that does not resolve cannot be served either — and
+    // the OS error must not reach the caller (it names absolute paths), so it
+    // is logged here and the wire word stays stable.
+    let resolved = joined.canonicalize().map_err(|error| {
+        tracing::debug!(
+            name: "serve.tree.resolve_failed",
+            error_message = %error,
+            "tree path does not resolve"
+        );
+        "invalid_path"
+    })?;
+    if !resolved.starts_with(root) {
+        return Err("invalid_path");
+    }
+    Ok(resolved)
+}
+
+/// Walks one directory into rows, bounded by depth and total entries.
+///
+/// `budget` is shared across the whole walk (not per level): a wide tree at
+/// depth 1 and a deep one at depth 4 must both stay bounded.
+fn read_tree(
+    dir: &Path,
+    depth_left: usize,
+    budget: &mut usize,
+) -> Result<Vec<TreeEntry>, &'static str> {
+    let mut rows = Vec::new();
+    let reader = std::fs::read_dir(dir).map_err(|error| {
+        tracing::warn!(
+            name: "serve.tree.read_dir_failed",
+            error_message = %error,
+            "tree directory cannot be read"
+        );
+        "io"
+    })?;
+    let mut entries: Vec<std::fs::DirEntry> = reader.filter_map(Result::ok).collect();
+    // Stable order: a panel that reshuffles on every load is unreadable.
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        if *budget == 0 {
+            return Err("too_many_entries");
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() > TREE_MAX_NAME_BYTES {
+            return Err("name_too_long");
+        }
+        // `file_type` does NOT follow symlinks, which is what we want: a link
+        // is reported as a link and never descended into.
+        let file_type = entry.file_type().map_err(|error| {
+            tracing::warn!(
+                name: "serve.tree.entry_type_failed",
+                error_message = %error,
+                "tree entry type cannot be read"
+            );
+            "io"
+        })?;
+        let kind = if file_type.is_symlink() {
+            "link"
+        } else if file_type.is_dir() {
+            "dir"
+        } else {
+            "file"
+        };
+        let children = if kind == "dir" && depth_left > 1 {
+            read_tree(&entry.path(), depth_left - 1, budget)?
+        } else {
+            Vec::new()
+        };
+        rows.push(TreeEntry {
+            name,
+            kind,
+            children,
+        });
+    }
+    Ok(rows)
+}
+
+/// `GET /api/workspace/tree` — the right rail's file panel.
+async fn workspace_tree_handler(
+    State(state): State<ServeState>,
+    Query(query): Query<TreeQuery>,
+) -> axum::response::Response {
+    let Some(face) = state.sessions.as_ref() else {
+        return no_session_store();
+    };
+    let depth = query.depth.unwrap_or(TREE_MAX_DEPTH);
+    if depth == 0 || depth > TREE_MAX_DEPTH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_query" })),
+        )
+            .into_response();
+    }
+    let requested = query.path.unwrap_or_else(|| ".".to_owned());
+    let root = face.workspace_root.clone();
+    let resolved = match resolve_tree_path(&root, &requested) {
+        Ok(path) => path,
+        Err(kind) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": kind })),
+            )
+                .into_response();
+        }
+    };
+    // A directory walk blocks; keep it off the runtime worker so a slow mount
+    // cannot stall a running turn's WS fan-out.
+    let walk = tokio::task::spawn_blocking(move || {
+        let mut budget = TREE_MAX_ENTRIES;
+        read_tree(&resolved, depth, &mut budget)
+    })
+    .await;
+    match walk {
+        Ok(Ok(entries)) => Json(serde_json::json!({
+            "path": requested,
+            "entries": entries,
+        }))
+        .into_response(),
+        Ok(Err(kind)) => (
+            if kind == "io" {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            Json(serde_json::json!({ "error": kind })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "io" })),
+        )
+            .into_response(),
     }
 }
 

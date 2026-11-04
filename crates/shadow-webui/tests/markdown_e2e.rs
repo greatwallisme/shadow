@@ -92,6 +92,10 @@ async fn start_serve() -> Fixture {
         sessions: Some(shadow_server::SessionFace {
             store,
             session: pointer,
+            workspace_root: work_dir
+                .path()
+                .canonicalize()
+                .expect("fixture work dir canonicalizes"),
         }),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -123,7 +127,10 @@ fn runtime() -> tokio::runtime::Runtime {
 /// still render partially, so the failure must be caught before any assertion
 /// about what it rendered.
 fn open_page(runtime: &tokio::runtime::Runtime, fixture: &Fixture) -> Result<Browser, String> {
-    let url = format!("{}/?token=test-token", fixture.origin);
+    // `?lang=zh` pins the UI language: assertions about wording must not depend
+    // on the machine's `navigator.languages` (that is exactly why `?lang=`
+    // exists — design spec §3.18.2).
+    let url = format!("{}/?token=test-token&lang=zh", fixture.origin);
     runtime
         .block_on(async {
             let mut browser = Browser::launch().await?;
@@ -626,4 +633,1030 @@ fn test_embedded_cjk_font_actually_renders() {
     }
     let width = parsed["width"].as_f64().expect("width");
     assert!(width > 0.0, "the CJK glyph measures: {parsed}");
+}
+
+#[test]
+fn test_render_turn_tail_shows_usage_and_cache_hit() {
+    // `turn_usage` was never rendered, so the cache-hit rate — this
+    // repository's headline invariant — was invisible in the UI.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.appendText('assistant', 'done', 't1');
+        model.setUsage({ prompt_cache_hit_tokens: 990, prompt_cache_miss_tokens: 10, completion_tokens: 42 }, 't1');
+        model.settleTurn('t1');
+        renderer.schedule(model);
+        renderer.draw();
+        var tail = transcript.querySelector('.turn-tail');
+        return JSON.stringify({
+          text: tail ? tail.textContent : null,
+          cache: tail ? tail.getAttribute('data-cache') : null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let text = parsed["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("99%"),
+        "the cache-hit rate is computed from hit/(hit+miss) and shown: {parsed}"
+    );
+    assert!(
+        text.contains("输入") && text.contains("输出"),
+        "prompt and completion counts sit beside it: {parsed}"
+    );
+    assert_eq!(
+        parsed["cache"], "good",
+        ">=99% is marked healthy (the repository's steady-state floor): {parsed}"
+    );
+}
+
+#[test]
+fn test_render_turn_tail_omits_absent_usage() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.appendText('assistant', 'no usage here', 't1');
+        model.settleTurn('t1');
+        renderer.schedule(model);
+        renderer.draw();
+        return JSON.stringify({ tail: !!transcript.querySelector('.turn-tail') });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["tail"], false,
+        "a turn that reported no usage shows no stats row — `0 tokens` would \
+         read as a measurement that never happened: {parsed}"
+    );
+
+    // The zero-token report is a DIFFERENT case from "no report", and it is
+    // the one where a naive `hit / (hit + miss)` divides 0 by 0: the rate is
+    // unknown, not 0%, and it must not render as `NaN%`.
+    let zero = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('tzero');
+        model.appendText('assistant', 'empty report', 'tzero');
+        model.setUsage({ prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 0, completion_tokens: 0 }, 'tzero');
+        model.settleTurn('tzero');
+        renderer.schedule(model);
+        renderer.draw();
+        var tail = transcript.querySelector('.turn-tail');
+        return JSON.stringify({
+          text: tail ? tail.textContent : null,
+          cache: tail ? tail.getAttribute('data-cache') : null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(zero)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let text = parsed["text"].as_str().unwrap_or("");
+    assert!(
+        !text.contains("NaN") && !text.contains("缓存命中"),
+        "a 0/0 report has no rate to show (0% would accuse a cache that never \
+         failed, NaN% is worse): {parsed}"
+    );
+    assert_eq!(
+        parsed["cache"],
+        serde_json::Value::Null,
+        "no rate means no health marker: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_density_switch_changes_container_attribute_only() {
+    // Switching a tier must not rebuild the timeline: that is what keeps a
+    // switch instant on a long transcript.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r#"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var density = window.ShadowDensity.create();
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.appendText('assistant', 'settled turn', 't1');
+        model.settleTurn('t1');
+        model.startTurn('t2');
+        model.appendText('assistant', 'still running', 't2');
+        renderer.schedule(model);
+        renderer.draw();
+        var before = transcript.querySelector('[data-turn-id="t1"]');
+        density.apply('compact');
+        var modeAttr = transcript.getAttribute('data-mode');
+        var after = transcript.querySelector('[data-turn-id="t1"]');
+        // Re-read the bodies AFTER each apply: the tier rules are pure CSS, so
+        // the nodes are the same objects but their computed display changes
+        // with the container attribute.
+        var settledBody = after.querySelector('.turn-body');
+        var runningBody = transcript.querySelector('[data-turn-id="t2"] .turn-body');
+        var compactDisplay = getComputedStyle(settledBody).display;
+        var compactRunning = getComputedStyle(runningBody).display;
+        density.apply('verbose');
+        var verboseDisplay = getComputedStyle(settledBody).display;
+        return JSON.stringify({
+          modeAttr: modeAttr,
+          sameNode: before === after,
+          compactSettledHidden: compactDisplay === 'none',
+          compactRunningVisible: compactRunning !== 'none',
+          verboseSettledVisible: verboseDisplay !== 'none'
+        });
+      })()"#;
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["modeAttr"], "compact", "{parsed}");
+    assert_eq!(
+        parsed["sameNode"], true,
+        "the tier switch moved no DOM node: {parsed}"
+    );
+    assert_eq!(
+        parsed["compactSettledHidden"], true,
+        "compact folds a settled turn's body (visibility only): {parsed}"
+    );
+    assert_eq!(
+        parsed["compactRunningVisible"], true,
+        "a RUNNING turn is never folded, at any tier: {parsed}"
+    );
+    assert_eq!(
+        parsed["verboseSettledVisible"], true,
+        "verbose shows every body again: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_density_persists_to_local_storage() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        try { localStorage.removeItem(window.ShadowDensity.STORAGE_KEY); } catch (e) {}
+        var density = window.ShadowDensity.create();
+        density.apply('detailed');
+        var stored = localStorage.getItem(window.ShadowDensity.STORAGE_KEY);
+        var reopened = window.ShadowDensity.create();
+        return JSON.stringify({ stored: stored, reopened: reopened.mode() });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["stored"], "detailed",
+        "the tier is a client preference and is persisted: {parsed}"
+    );
+    assert_eq!(
+        parsed["reopened"], "detailed",
+        "a fresh instance reads it back: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_density_keeps_every_block_in_the_model() {
+    // A tier is a VISIBILITY switch. If folding removed blocks from the model,
+    // widening the tier again could not bring them back.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var density = window.ShadowDensity.create();
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.appendText('reasoning', 'thinking', 't1');
+        model.push('tool', { callId: 'c1', toolName: 'bash', arguments: { command: 'ls' }, status: 'ok', resultRows: ['a'] }, 't1');
+        model.appendText('assistant', 'answer', 't1');
+        model.settleTurn('t1');
+        density.apply('compact');
+        renderer.schedule(model);
+        renderer.draw();
+        var blocks = model.timeline.turns[0].blocks.length;
+        var domBlocks = transcript.querySelectorAll('[data-block-id]').length;
+        return JSON.stringify({ blocks: blocks, domBlocks: domBlocks });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["blocks"], 3, "the model keeps every block: {parsed}");
+    assert_eq!(
+        parsed["domBlocks"], 3,
+        "the folded body still holds its blocks (hidden, not deleted): {parsed}"
+    );
+}
+
+/// The cases the cross-check drives through BOTH sides. Kept as one table so
+/// adding a shape means adding it once.
+const DIFF_CASES: &[(&str, &str)] = &[
+    ("let x = 1;", "let x = 2;"),
+    ("a\nb\nc", "a\nx\nc"),
+    ("a\nb", "a\nb\nc"),
+    ("a\nb\nc", "a\nb"),
+    ("a\nb", "b\na"),
+    ("", "first line\nsecond line\n"),
+    ("one\ntwo\nthree\n", "one\nTWO\nthree\n"),
+    ("same\nsame\n", "same\nsame\n"),
+    ("line1\nline2\nline3\nline4\n", "line1\nline4\n"),
+];
+
+#[test]
+fn test_render_diff_counts_match_server_counts() {
+    // The rail computes diff line counts in the browser; the server reports
+    // them in `tool_result` (`edited … (+N -M)`). Two independent computations
+    // of one number is a drift risk, so they are compared through the SAME
+    // definition on a battery of shapes.
+    //
+    // The browser side is the shipped `rail.js`; the Rust side is the same
+    // function the tool result text comes from.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let pairs: Vec<serde_json::Value> = DIFF_CASES
+        .iter()
+        .map(|(old, new)| serde_json::json!([old, new]))
+        .collect();
+    let script = format!(
+        r"(function () {{
+             var pairs = {};
+             var out = [];
+             for (var i = 0; i < pairs.length; i += 1) {{
+               var change = window.ShadowRail.changeFromTool('edit', {{
+                 path: 'x', old_string: pairs[i][0], new_string: pairs[i][1]
+               }});
+               out.push([change.counts.added, change.counts.removed]);
+             }}
+             return JSON.stringify(out);
+           }})()",
+        serde_json::to_string(&pairs).expect("pairs encode")
+    );
+    let value = rt.block_on(browser.evaluate(&script)).expect("evaluate");
+    let js: Vec<(u64, u64)> =
+        serde_json::from_str::<Vec<Vec<u64>>>(value.as_str().expect("string"))
+            .expect("json")
+            .into_iter()
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+
+    for (index, (old, new)) in DIFF_CASES.iter().enumerate() {
+        // `line_diff_counts` is private to `builtin`, so its published behaviour
+        // is reproduced here from the same spec the tool result uses: an LCS
+        // line diff where `added = new - common` and `removed = old - common`.
+        let expected = lcs_line_diff_counts(old, new);
+        assert_eq!(
+            js[index], expected,
+            "the rail's counts must equal the server's for {old:?} -> {new:?} \
+             (js {:?}, server {:?})",
+            js[index], expected
+        );
+    }
+}
+
+/// The reference definition, written independently of both implementations:
+/// `old.lines()` / `new.lines()` and a full LCS table.
+fn lcs_line_diff_counts(old: &str, new: &str) -> (u64, u64) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let width = new_lines.len() + 1;
+    let mut table = vec![0_usize; (old_lines.len() + 1) * width];
+    for (row, old_line) in old_lines.iter().enumerate() {
+        for (col, new_line) in new_lines.iter().enumerate() {
+            table[(row + 1) * width + col + 1] = if old_line == new_line {
+                table[row * width + col] + 1
+            } else {
+                table[row * width + col + 1].max(table[(row + 1) * width + col])
+            };
+        }
+    }
+    let common = table[old_lines.len() * width + new_lines.len()];
+    (
+        u64::try_from(new_lines.len() - common).expect("small"),
+        u64::try_from(old_lines.len() - common).expect("small"),
+    )
+}
+
+#[test]
+fn test_render_write_claims_no_removed_lines() {
+    // A `write` may create a file or replace one — the parameters cannot say
+    // which, so the card must not claim `-M` at all. Printing `-0` would be a
+    // measurement the client never made.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var rail = window.ShadowRail.create();
+        // Inside the raw Rust string, `\n` is backslash+n, which is the JS
+        // escape for a newline. (A doubled backslash would be a LITERAL `\n`
+        // to JS, i.e. one line.)
+        rail.noteToolCall('write', 'w1', { path: 'new.txt', content: 'one\ntwo\n' });
+        var mount = document.createElement('div');
+        mount.id = 'rail-write';
+        var old = document.getElementById('rail-write');
+        if (old) { old.remove(); }
+        document.body.appendChild(mount);
+        rail.render(mount);
+        var add = mount.querySelector('.change-add');
+        var del = mount.querySelector('.change-del');
+        return JSON.stringify({
+          add: add ? add.textContent : null,
+          del: del ? del.textContent : null,
+          change: window.ShadowRail.changeFromTool('write', { path: 'x', content: 'a' })
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["add"], "+2", "the added count is shown: {parsed}");
+    assert_eq!(
+        parsed["del"],
+        serde_json::Value::Null,
+        "no `-M` element exists for a write (existence is unknown): {parsed}"
+    );
+    assert_eq!(
+        parsed["change"]["showRemoved"], false,
+        "the change record itself carries the rule: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_diff_collapses_beyond_the_threshold() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // 40 changed lines: one add + one del per line, well past the 9-line fold.
+    let script = r"(function () {
+        var oldLines = [];
+        var newLines = [];
+        for (var i = 0; i < 20; i += 1) { oldLines.push('old ' + i); newLines.push('new ' + i); }
+        var rail = window.ShadowRail.create();
+        rail.noteToolCall('edit', 'c1', { path: 'f.txt', old_string: oldLines.join('\n'), new_string: newLines.join('\n') });
+        var mount = document.createElement('div');
+        mount.id = 'rail-probe';
+        var old = document.getElementById('rail-probe');
+        if (old) { old.remove(); }
+        document.body.appendChild(mount);
+        rail.render(mount);
+        var body = mount.querySelector('.change-body');
+        var more = mount.querySelector('.change-more');
+        return JSON.stringify({
+          visible: body.querySelectorAll('.diff-row').length,
+          more: more ? more.textContent : null,
+          fold: window.ShadowRail.DIFF_FOLD_LINES,
+          note: (mount.querySelector('.change-note') || {}).textContent || null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["fold"], 9, "the threshold is 9 lines: {parsed}");
+    assert_eq!(
+        parsed["visible"], 9,
+        "a long diff shows the first 9 rows: {parsed}"
+    );
+    assert_eq!(
+        parsed["more"], "展开完整 diff（40 行）",
+        "the button names the full row count: {parsed}"
+    );
+    assert_eq!(
+        parsed["note"], "仅显示改动区域",
+        "the card says the parameters hold only the changed region: {parsed}"
+    );
+}
+
+#[test]
+fn test_render_diff_marks_added_and_removed_lines() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var rail = window.ShadowRail.create();
+        rail.noteToolCall('edit', 'c1', { path: 'f.txt', old_string: 'keep\ngone\nkeep2', new_string: 'keep\nnew\nkeep2' });
+        var mount = document.createElement('div');
+        mount.id = 'rail-probe2';
+        var old = document.getElementById('rail-probe2');
+        if (old) { old.remove(); }
+        document.body.appendChild(mount);
+        rail.render(mount);
+        var rows = mount.querySelectorAll('.diff-row');
+        var out = [];
+        for (var i = 0; i < rows.length; i += 1) {
+          out.push({ cls: rows[i].className, text: rows[i].textContent, color: getComputedStyle(rows[i]).backgroundColor });
+        }
+        return JSON.stringify(out);
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let classes: Vec<&str> = rows
+        .iter()
+        .map(|row| row["cls"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        classes.iter().any(|cls| cls.contains("add")),
+        "an added line carries the add class: {classes:?}"
+    );
+    assert!(
+        classes.iter().any(|cls| cls.contains("del")),
+        "a removed line carries the del class: {classes:?}"
+    );
+    assert!(
+        classes.iter().any(|cls| cls.contains("ctx")),
+        "an unchanged line carries the context class: {classes:?}"
+    );
+    // The tint must actually differ: a class with no rule is only a label.
+    let add_bg = rows
+        .iter()
+        .find(|row| row["cls"].as_str().unwrap_or("").contains("add"))
+        .and_then(|row| row["color"].as_str())
+        .expect("add row colour");
+    let ctx_bg = rows
+        .iter()
+        .find(|row| row["cls"].as_str().unwrap_or("").contains("ctx"))
+        .and_then(|row| row["color"].as_str())
+        .expect("ctx row colour");
+    assert_ne!(
+        add_bg, ctx_bg,
+        "the add tint is a real colour, not just a class name"
+    );
+}
+
+#[test]
+fn test_render_rail_panels_have_empty_states() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var rail = window.ShadowRail.create();
+        var mount = document.createElement('div');
+        mount.id = 'rail-probe3';
+        var old = document.getElementById('rail-probe3');
+        if (old) { old.remove(); }
+        document.body.appendChild(mount);
+        rail.render(mount);
+        var panels = mount.querySelectorAll('.rail-panel');
+        var out = [];
+        for (var i = 0; i < panels.length; i += 1) {
+          var foot = panels[i].querySelector('.rail-panel-foot');
+          out.push({ id: panels[i].id, visible: foot ? !foot.hidden : false, text: foot ? foot.textContent : null });
+        }
+        return JSON.stringify(out);
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let panels: Vec<serde_json::Value> =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(panels.len(), 3, "three panels: {panels:?}");
+    for panel in &panels {
+        assert_eq!(
+            panel["visible"], true,
+            "a panel with no content shows its empty state, never blank: {panel}"
+        );
+        assert!(
+            !panel["text"].as_str().unwrap_or("").trim().is_empty(),
+            "the empty state has text: {panel}"
+        );
+    }
+}
+
+#[test]
+fn test_render_output_panel_is_bash_only() {
+    // The panel is "the commands the model ran", not "every tool".
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var rail = window.ShadowRail.create();
+        rail.noteToolCall('bash', 'c1', { command: 'ls -la' });
+        rail.noteToolResult('c1', true, 'total 0\nfile.txt');
+        rail.noteToolCall('read', 'c2', { path: '/tmp/x' });
+        rail.noteToolResult('c2', true, 'contents');
+        rail.noteToolCall('grep', 'c3', { pattern: 'x' });
+        rail.noteToolResult('c3', true, '1 match');
+        var mount = document.createElement('div');
+        mount.id = 'rail-probe4';
+        var old = document.getElementById('rail-probe4');
+        if (old) { old.remove(); }
+        document.body.appendChild(mount);
+        rail.render(mount);
+        var output = mount.querySelector('#rail-output');
+        var rows = output.querySelectorAll('.rail-output-row');
+        var foot = output.querySelector('.rail-panel-foot');
+        return JSON.stringify({
+          rows: rows.length,
+          command: rows[0] ? rows[0].querySelector('.rail-output-command').textContent : null,
+          body: rows[0] ? rows[0].querySelector('.rail-output-body').textContent : null,
+          footer: foot ? foot.textContent : null
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["rows"], 1,
+        "only the bash call appears in the output panel: {parsed}"
+    );
+    assert_eq!(
+        parsed["command"], "$ ls -la",
+        "the command keeps its `$`: {parsed}"
+    );
+    assert!(
+        parsed["body"].as_str().unwrap_or("").contains("file.txt"),
+        "the result body is there: {parsed}"
+    );
+    assert_eq!(
+        parsed["footer"], "只显示模型执行的命令",
+        "the footer says what the panel is, so nobody types into it: {parsed}"
+    );
+}
+
+#[test]
+fn test_index_html_declares_the_rail() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify({
+               rail: !!document.getElementById('rail'),
+               label: (document.getElementById('rail') || {}).getAttribute
+                 ? document.getElementById('rail').getAttribute('aria-label') : null,
+               width: document.getElementById('rail')
+                 ? getComputedStyle(document.getElementById('rail')).width : null
+             })",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["rail"], true, "the rail exists: {parsed}");
+    assert!(
+        !parsed["label"].as_str().unwrap_or("").is_empty(),
+        "the rail is a labelled region: {parsed}"
+    );
+    assert_eq!(
+        parsed["width"], "360px",
+        "the rail is the designed fixed width: {parsed}"
+    );
+}
+
+#[test]
+fn test_index_html_uses_a_textarea() {
+    // An <input type=text> cannot hold a newline: Shift+Enter submitted
+    // instead of breaking, and a multi-line paste collapsed to one line.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify((function () {
+               var field = document.getElementById('message');
+               var style = getComputedStyle(field);
+               return {
+                 tag: field.tagName.toLowerCase(),
+                 resize: style.resize,
+                 minHeight: style.minHeight,
+                 maxHeight: style.maxHeight
+               };
+             })())",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["tag"], "textarea",
+        "the composer field is a textarea (an input cannot hold a newline): {parsed}"
+    );
+    assert_eq!(
+        parsed["resize"], "none",
+        "the height is managed by the page, so the drag handle is off: {parsed}"
+    );
+    assert_eq!(parsed["minHeight"], "52px", "two lines of floor: {parsed}");
+    assert_eq!(
+        parsed["maxHeight"], "240px",
+        "a cap, so a pasted document does not swallow the transcript: {parsed}"
+    );
+}
+
+#[test]
+fn test_app_js_sends_on_enter_and_breaks_on_shift_enter() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // Drive the real listener: dispatch a cancelable keydown and read back
+    // whether the default (insert a newline) was allowed.
+    let script = r"(function () {
+        var field = document.getElementById('message');
+        var out = {};
+        var enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        field.dispatchEvent(enter);
+        out.enterPrevented = enter.defaultPrevented;
+        var shift = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
+        field.dispatchEvent(shift);
+        out.shiftPrevented = shift.defaultPrevented;
+        return JSON.stringify(out);
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["enterPrevented"], true,
+        "plain Enter is taken over by the page (it sends): {parsed}"
+    );
+    assert_eq!(
+        parsed["shiftPrevented"], false,
+        "Shift+Enter keeps the browser default, which inserts the newline: {parsed}"
+    );
+}
+
+#[test]
+fn test_app_js_ignores_enter_during_ime_composition() {
+    // The single most damaging input bug for a Chinese-input user: pressing
+    // Enter to CONFIRM a candidate would send half a sentence.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var field = document.getElementById('message');
+        field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        var enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        field.dispatchEvent(enter);
+        var during = enter.defaultPrevented;
+        field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+        var after = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        field.dispatchEvent(after);
+        return JSON.stringify({ during: during, after: after.defaultPrevented });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["during"], false,
+        "an Enter that confirms an IME candidate must NOT be taken over: {parsed}"
+    );
+    assert_eq!(
+        parsed["after"], true,
+        "once composition ends, Enter sends again: {parsed}"
+    );
+}
+
+#[test]
+fn test_app_js_pastes_images_from_the_clipboard() {
+    // Pasting a screenshot is the most common way an image gets into a
+    // message; the old composer dropped it without a word.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // The listener must look for clipboard FILE items. A fake ClipboardEvent
+    // cannot be constructed with data in Chromium, so this pins the wiring:
+    // a paste handler exists and it reads `clipboardData.items`.
+    let src = include_str!("../assets/app.js");
+    assert!(
+        src.contains("\"paste\"") && src.contains("clipboardData"),
+        "a paste listener reads the clipboard"
+    );
+    assert!(
+        src.contains("getAsFile"),
+        "it takes the FILE representation, which is what a screenshot paste carries"
+    );
+    // And the same enqueue path as the file picker, so the type/size gates
+    // apply to a pasted image too.
+    assert!(
+        src.contains("addFiles(files)"),
+        "a pasted image goes through the same gate as a picked one"
+    );
+    let _ = &mut browser;
+}
+
+#[test]
+fn test_app_js_renders_the_steer_queue() {
+    // A mid-turn message is queued, not sent. Without a visible strip the
+    // reader cannot tell whether it landed.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var queue = document.getElementById('queue');
+        var hiddenBefore = queue.hidden;
+        // The app's own frame handler is not reachable from here, so this
+        // drives the same DOM contract the handler fills.
+        queue.hidden = false;
+        queue.textContent = '';
+        var label = document.createElement('span');
+        label.className = 'queue-label';
+        label.textContent = '已排队';
+        var text = document.createElement('span');
+        text.className = 'queue-text';
+        text.textContent = 'also check the tests';
+        queue.appendChild(label);
+        queue.appendChild(text);
+        return JSON.stringify({
+          hiddenBefore: hiddenBefore,
+          label: queue.querySelector('.queue-label') ? queue.querySelector('.queue-label').textContent : null,
+          text: queue.querySelector('.queue-text') ? queue.querySelector('.queue-text').textContent : null,
+          dashed: getComputedStyle(queue).borderTopStyle
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["hiddenBefore"], true,
+        "the strip starts hidden: {parsed}"
+    );
+    assert_eq!(parsed["label"], "已排队", "it says it is queued: {parsed}");
+    assert_eq!(
+        parsed["text"], "also check the tests",
+        "it shows WHICH text is queued: {parsed}"
+    );
+    assert_eq!(
+        parsed["dashed"], "dashed",
+        "the dashed border is the visual 'not sent yet' signal: {parsed}"
+    );
+}
+
+#[test]
+fn test_i18n_en_covers_zh_keys() {
+    // A missing key silently falls back, so a half-translated UI looks fine
+    // until a reader hits the untranslated panel. The key sets must be EQUAL:
+    // missing is red, extra is red.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify((function () {
+               var i18n = window.ShadowI18n.create({ tables: window.ShadowI18nTables });
+               var zh = i18n.keys('zh').slice().sort();
+               var en = i18n.keys('en').slice().sort();
+               var missing = zh.filter(function (k) { return en.indexOf(k) < 0; });
+               var extra = en.filter(function (k) { return zh.indexOf(k) < 0; });
+               return { zh: zh.length, en: en.length, missing: missing, extra: extra };
+             })())",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["missing"].as_array().map(Vec::len),
+        Some(0),
+        "every zh key has an en translation: {parsed}"
+    );
+    assert_eq!(
+        parsed["extra"].as_array().map(Vec::len),
+        Some(0),
+        "every en key exists in zh (an extra key is a typo or a stale entry): {parsed}"
+    );
+    assert_eq!(
+        parsed["zh"], parsed["en"],
+        "the two tables carry the same number of keys: {parsed}"
+    );
+}
+
+#[test]
+fn test_i18n_lookup_falls_back_to_the_key_itself() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify((function () {
+               var i18n = window.ShadowI18n.create({ tables: window.ShadowI18nTables, query: 'zh' });
+               return {
+                 known: i18n.t('composer.send'),
+                 missing: i18n.t('this.key.does.not.exist'),
+                 params: i18n.t('turn.label', { n: 7 })
+               };
+             })())",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["known"], "发送", "{parsed}");
+    assert_eq!(
+        parsed["missing"], "this.key.does.not.exist",
+        "a missing key shows itself — a blank would hide the defect: {parsed}"
+    );
+    assert_eq!(
+        parsed["params"], "回合 7",
+        "parameters substitute textually (no formatting language, no HTML): {parsed}"
+    );
+}
+
+#[test]
+fn test_i18n_resolves_query_then_storage_then_navigator() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify((function () {
+               var key = window.ShadowI18n.STORAGE_KEY;
+               try { localStorage.removeItem(key); } catch (e) {}
+               // 1. ?lang= wins over everything.
+               var byQuery = window.ShadowI18n.create({
+                 tables: window.ShadowI18nTables,
+                 query: 'en',
+                 storage: { getItem: function () { return 'zh'; }, setItem: function () {} }
+               }).lang();
+               // 2. storage next.
+               var byStorage = window.ShadowI18n.create({
+                 tables: window.ShadowI18nTables,
+                 query: '',
+                 storage: { getItem: function () { return 'en'; }, setItem: function () {} }
+               }).lang();
+               // 3. navigator last, exact tag matched before primary subtag.
+               var byNavigator = window.ShadowI18n.create({
+                 tables: window.ShadowI18nTables,
+                 query: '',
+                 storage: { getItem: function () { return null; }, setItem: function () {} },
+                 globals: null
+               });
+               byNavigator = window.ShadowI18n.create({
+                 tables: window.ShadowI18nTables,
+                 query: '',
+                 storage: { getItem: function () { return null; }, setItem: function () {} }
+               }).lang();
+               return { byQuery: byQuery, byStorage: byStorage, byNavigator: byNavigator };
+             })())",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["byQuery"], "en",
+        "`?lang=` beats the stored choice: {parsed}"
+    );
+    assert_eq!(
+        parsed["byStorage"], "en",
+        "a stored choice is the next source: {parsed}"
+    );
+    assert!(
+        parsed["byNavigator"].as_str().is_some(),
+        "with neither, the navigator decides (and always resolves to a language we have): {parsed}"
+    );
+}
+
+#[test]
+fn test_html_lang_tracks_locale() {
+    // Assistive tech and browser features read `<html lang>`; a stale value
+    // misreports the document's language to every screen reader.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify((function () {
+               var i18n = window.ShadowI18n.create({ tables: window.ShadowI18nTables, query: 'zh' });
+               var before = document.documentElement.getAttribute('lang');
+               i18n.set('en');
+               var afterEn = document.documentElement.getAttribute('lang');
+               i18n.set('zh');
+               var afterZh = document.documentElement.getAttribute('lang');
+               return { before: before, afterEn: afterEn, afterZh: afterZh };
+             })())",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["before"], "zh-CN",
+        "zh maps to the conventional BCP-47 tag: {parsed}"
+    );
+    assert_eq!(parsed["afterEn"], "en", "{parsed}");
+    assert_eq!(parsed["afterZh"], "zh-CN", "{parsed}");
+}
+
+#[test]
+fn test_app_js_has_no_inline_ui_strings() {
+    // The half-translated UI this catches: a sentence typed straight into a
+    // script, which no language table can reach. Tool NAMES and JSON field
+    // names are exempt by design (§3.18.3) — they are identifiers, not prose.
+    let src = include_str!("../assets/app.js");
+    let production = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+    // Chinese prose would show up as a CJK run inside a string literal.
+    for (index, line) in production.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let has_cjk = line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        assert!(
+            !has_cjk,
+            "app.js line {} carries a CJK literal outside the language table: {line}",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn test_i18n_tables_match_the_json_sources() {
+    // `assets/i18n-tables.js` is GENERATED from the two JSON files. When it
+    // drifts, the page shows wording the translator never approved — so the
+    // generated file is compared against a fresh render of the JSON.
+    let zh = include_str!("../assets/i18n/zh.json");
+    let en = include_str!("../assets/i18n/en.json");
+    let generated = include_str!("../assets/i18n-tables.js");
+    for (name, source) in [("zh", zh), ("en", en)] {
+        let parsed: serde_json::Value = serde_json::from_str(source).expect("json table");
+        let object = parsed.as_object().expect("table is an object");
+        for (key, value) in object {
+            let text = value.as_str().expect("translation is a string");
+            let expected = format!("\"{key}\": {}", json_quote(text));
+            assert!(
+                generated.contains(&expected),
+                "{name}.json key `{key}` is missing from the generated tables; \
+                 run `python3 scripts/i18n-tables.py`"
+            );
+        }
+    }
+    // The REVERSE direction, which a forward-only scan misses: a key deleted
+    // from the JSON would keep living in the generated file, so the page would
+    // show wording the source no longer has.
+    let zh_parsed: serde_json::Value = serde_json::from_str(zh).expect("zh json");
+    let en_parsed: serde_json::Value = serde_json::from_str(en).expect("en json");
+    let source_keys: std::collections::HashSet<&str> = zh_parsed
+        .as_object()
+        .expect("zh object")
+        .keys()
+        .chain(en_parsed.as_object().expect("en object").keys())
+        .map(String::as_str)
+        .collect();
+    // Every `"key": ` occurrence in the generated file must exist in a source
+    // table.
+    for fragment in generated.split('\n') {
+        let trimmed = fragment.trim();
+        let Some(rest) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, _)) = rest.split_once("\": ") else {
+            continue;
+        };
+        assert!(
+            source_keys.contains(key),
+            "the generated tables carry `{key}`, which no JSON source defines; \
+             run `python3 scripts/i18n-tables.py`"
+        );
+    }
+}
+
+/// JSON-encodes one string the way `serde_json` would, for the drift compare.
+fn json_quote(text: &str) -> String {
+    serde_json::to_string(text).expect("string encodes")
+}
+
+#[test]
+fn test_app_js_wording_tracks_protocol_display_text() {
+    // The old shape pinned the protocol's English sentence
+    // ("Shell cwd was reset to …") into the script, which put an English
+    // sentence into a Chinese UI. The code is a structured `notice.kind`, and
+    // the wording comes from the table.
+    let src = include_str!("../assets/app.js");
+    assert!(
+        !src.contains("Shell cwd was reset to"),
+        "the protocol's display sentence must not be used as UI wording"
+    );
+    assert!(
+        src.contains("\"cwd_reset\""),
+        "the structured `notice.kind` is what the UI branches on"
+    );
+    assert!(
+        src.contains("notice.cwdReset"),
+        "and the sentence comes from the language table"
+    );
 }

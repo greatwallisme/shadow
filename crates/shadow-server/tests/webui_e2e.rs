@@ -120,6 +120,10 @@ async fn start_serve() -> ServeFixture {
         sessions: Some(shadow_server::SessionFace {
             store: Arc::clone(&store),
             session: session_pointer,
+            workspace_root: work_dir
+                .path()
+                .canonicalize()
+                .expect("fixture work dir canonicalizes"),
         }),
     };
 
@@ -156,7 +160,10 @@ fn runtime() -> tokio::runtime::Runtime {
 /// call would drop the server the moment the helper returned (the page then
 /// lands on `chrome-error://chromewebdata/`).
 fn open_page(runtime: &tokio::runtime::Runtime, fixture: &ServeFixture) -> Result<Browser, String> {
-    let url = format!("{}/?token=test-token", fixture.origin);
+    // `?lang=en` pins the UI language so the screenshot baseline is a function
+    // of the layout, not of the machine's `navigator.languages` (design spec
+    // §3.18.2 — `?lang=` exists exactly for this).
+    let url = format!("{}/?token=test-token&lang=en", fixture.origin);
     runtime.block_on(async {
         let mut browser = Browser::launch().await?;
         browser.set_viewport(1280, 900).await?;

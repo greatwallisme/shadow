@@ -465,6 +465,16 @@ impl Fixture {
             sessions: Some(shadow_server::SessionFace {
                 store: Arc::clone(&self.store),
                 session: Arc::clone(&self.session_pointer),
+                // The fixture's work dir is the root its tool context uses, so
+                // the tree face reads the same directory the tools wrote into.
+                // Every constructor sets it; the `PathBuf::from(".")` fallback
+                // exists only for the legacy bare fixtures.
+                workspace_root: self
+                    .work_dir
+                    .clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .canonicalize()
+                    .expect("fixture workspace root canonicalizes"),
             }),
         };
         tokio::spawn(async move {
@@ -4732,4 +4742,256 @@ async fn test_activate_refuses_unknown_and_busy() {
     );
     let body: serde_json::Value = response.json().await.expect("json");
     assert_eq!(body["error"], "busy");
+}
+
+// --- The workspace tree face: the repository's first path-reading HTTP face ---
+//
+// Its whole risk lives in one question: can a client make it read outside the
+// workspace root? These witnesses answer that by trying, and each one is
+// written so that removing its guard turns it red.
+
+/// Reads the tree and returns the parsed body.
+async fn tree(addr: std::net::SocketAddr, query: &str) -> (reqwest::StatusCode, serde_json::Value) {
+    let response = http()
+        .get(format!("http://{addr}/api/workspace/tree?token=t&{query}"))
+        .send()
+        .await
+        .expect("answered");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// A fixture whose workspace root holds a small, known tree.
+fn tree_fixture() -> (Fixture, Arc<TempDir>) {
+    let fixture = Fixture::single_reply();
+    let root = Arc::new(TempDir::new().expect("tree root"));
+    std::fs::write(root.path().join("alpha.txt"), "MARKER-ALPHA-BODY").expect("writes alpha");
+    std::fs::write(root.path().join("beta.txt"), "MARKER-BETA-BODY").expect("writes beta");
+    let sub = root.path().join("nested");
+    std::fs::create_dir_all(&sub).expect("nested dir");
+    std::fs::write(sub.join("gamma.txt"), "MARKER-GAMMA-BODY").expect("writes gamma");
+    (fixture, root)
+}
+
+/// Points a fixture's tree face at `root` and serves it. The fixture's own
+/// work dir is replaced because these scenarios need a tree they control.
+async fn serve_tree(fixture: &Fixture, root: &std::path::Path) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = ServeState {
+        auth: TokenAuth::from_config("t").expect("token"),
+        assets: WebAssets::embedded(),
+        questions: Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
+            |_payload, _call_id| {},
+        ))),
+        approvals: Arc::new(shadow_core::toolkit::ParkApprovalGate::new()),
+        steer: shadow_core::toolkit::QueuedPrompts::default(),
+        connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        startup_profile: shadow_protocol::StartupProfile::Full,
+        event_seq: Arc::new(AtomicU64::new(0)),
+        driver: Arc::clone(&fixture.runner),
+        events: tokio::sync::broadcast::channel(256).0,
+        refresh: tokio::sync::broadcast::channel(16).0,
+        current_submitter: Arc::new(AtomicU64::new(0)),
+        next_connection: Arc::new(AtomicU64::new(0)),
+        metrics: None,
+        debug: None,
+        // Only the tree face is under test here, so the store face is left
+        // off: a store-less instance is a shape the router already answers.
+        sessions: Some(shadow_server::SessionFace {
+            store: Arc::clone(&fixture.store),
+            session: Arc::clone(&fixture.session_pointer),
+            workspace_root: root.canonicalize().expect("root canonicalizes"),
+        }),
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn test_workspace_tree_lists_entries_without_content() {
+    let (fixture, root) = tree_fixture();
+    let addr = serve_tree(&fixture, root.path()).await;
+    let (status, body) = tree(addr, "path=.").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries = body["entries"].as_array().expect("entries");
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["alpha.txt", "beta.txt", "nested"],
+        "the root's entries list in a stable order: {body}"
+    );
+    let kinds: Vec<&str> = entries
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, vec!["file", "file", "dir"], "{body}");
+    // The subdirectory carries its own entries.
+    let nested = entries
+        .iter()
+        .find(|row| row["name"] == "nested")
+        .expect("nested present");
+    let children = nested["children"].as_array().expect("children");
+    assert_eq!(children.len(), 1, "gamma lives under nested: {body}");
+    assert_eq!(children[0]["name"], "gamma.txt");
+    // And no file body crossed the wire.
+    let raw = body.to_string();
+    for marker in ["MARKER-ALPHA-BODY", "MARKER-BETA-BODY", "MARKER-GAMMA-BODY"] {
+        assert!(
+            !raw.contains(marker),
+            "the tree must not carry file content (`{marker}` leaked): {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_workspace_tree_respects_limits() {
+    let (fixture, root) = tree_fixture();
+    // A depth beyond the ceiling, and a name past the byte ceiling.
+    let deep = root.path().join("d1");
+    std::fs::create_dir_all(deep.join("d2").join("d3").join("d4").join("d5")).expect("deep dir");
+    let long_name = format!("{}.txt", "n".repeat(300));
+    // A 300-byte name is refused by the filesystem on most platforms, so the
+    // name ceiling is exercised through the request path instead (below).
+    let _ = std::fs::write(root.path().join("short.txt"), "x");
+    let addr = serve_tree(&fixture, root.path()).await;
+
+    let (status, body) = tree(addr, "path=.&depth=99").await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a depth past the ceiling is refused, not clamped: {body}"
+    );
+    assert_eq!(body["error"], "invalid_query", "{body}");
+
+    let (status, body) = tree(addr, "path=.&depth=0").await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "zero depth is meaningless: {body}"
+    );
+
+    // The name ceiling: a component longer than 255 bytes is refused at the
+    // REQUEST, before any filesystem call.
+    let (status, body) = tree(addr, &format!("path={}", urlencode(&long_name))).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an over-long name is refused: {body}"
+    );
+    assert_eq!(body["error"], "invalid_path", "{body}");
+}
+
+/// Percent-encodes everything outside unreserved characters, so a test path
+/// reaches the router intact (a raw `/` would become a route separator).
+fn urlencode(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_workspace_tree_refuses_traversal() {
+    let (fixture, root) = tree_fixture();
+    let addr = serve_tree(&fixture, root.path()).await;
+    for probe in ["..", "../..", "..%2F..%2Fetc", "nested%2F..%2F..%2Fetc"] {
+        let (status, body) = tree(addr, &format!("path={probe}")).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "`{probe}` must be refused: {body}"
+        );
+        assert_eq!(body["error"], "invalid_path", "{probe}: {body}");
+        // The refusal must not echo the root back at the caller.
+        let raw = body.to_string();
+        assert!(
+            !raw.contains(&root.path().to_string_lossy().to_string()),
+            "the refusal leaks the root path: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_workspace_tree_refuses_absolute_paths() {
+    let (fixture, root) = tree_fixture();
+    let addr = serve_tree(&fixture, root.path()).await;
+    for probe in ["%2Fetc", "%2Fetc%2Fpasswd", "nested%2F%2Fetc"] {
+        let (status, body) = tree(addr, &format!("path={probe}")).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "`{probe}` is not relative to the root: {body}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_workspace_tree_refuses_symlink_escape() {
+    // The case the string checks cannot catch: the request path is a clean
+    // relative name, and the ESCAPE happens when the filesystem resolves it.
+    // Only a canonicalized containment check refuses this.
+    let (fixture, root) = tree_fixture();
+    let outside = TempDir::new().expect("outside dir");
+    std::fs::write(outside.path().join("secret.txt"), "MARKER-SECRET").expect("writes secret");
+    std::os::unix::fs::symlink(outside.path(), root.path().join("escape"))
+        .expect("symlink creates");
+    let addr = serve_tree(&fixture, root.path()).await;
+    let (status, body) = tree(addr, "path=escape").await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a symlink pointing outside the root is refused: {body}"
+    );
+    assert_eq!(body["error"], "invalid_path", "{body}");
+    assert!(
+        !body.to_string().contains("MARKER-SECRET"),
+        "nothing from outside the root is read: {body}"
+    );
+    // And the link is reported as a LINK (never followed) when the root itself
+    // is listed: descending into it is what the check above forbids.
+    let (status, body) = tree(addr, "path=.").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|row| row["name"] == "escape")
+        .expect("the link is listed");
+    assert_eq!(
+        link["kind"], "link",
+        "a symlink is reported as itself: {body}"
+    );
+    assert!(
+        link["children"].as_array().is_none_or(Vec::is_empty),
+        "the link is not descended into: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_workspace_tree_requires_the_token() {
+    let (fixture, root) = tree_fixture();
+    let addr = serve_tree(&fixture, root.path()).await;
+    let response = http()
+        .get(format!("http://{addr}/api/workspace/tree?path=."))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the tree face sits behind the same token gate as /ws"
+    );
 }

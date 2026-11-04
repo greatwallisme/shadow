@@ -535,6 +535,11 @@ mod tests {
 
     #[test]
     fn test_incident_meta_redacted() {
+        // This spawn publishes `CAPTURE_STACKS` (process-global) like every
+        // other spawn: take the shared lock so it cannot flip the value the
+        // capture-switch witness is asserting.
+        let _serial =
+            shadow_protocol::lock::lock(&crate::capture_switch_tests::CAPTURE_SWITCH_LOCK);
         // The full path: a snapshot carrying credential leaves is bound
         // through the diag face, a bundle is written, and meta.json carries
         // the redaction marker — never the secret.

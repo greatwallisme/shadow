@@ -214,6 +214,17 @@
       return request("GET", "/api/sessions/" + encodeURIComponent(sessionId) + "/events", page);
     }
 
+    // `GET /api/workspace/tree` — the right rail's file panel. Same token, same
+    // single URL builder: the tree face is not a second gate.
+    function tree(path) {
+      return request("GET", "/api/workspace/tree", { path: path || "." }).catch(function (error) {
+        if (typeof opts.onError === "function") {
+          opts.onError(error);
+        }
+        return null;
+      });
+    }
+
     // Switches the session this serve process drives, then hands the caller
     // the history it should replay. The switch is a write (the next turn
     // appends to the target), so a refusal is surfaced instead of hidden.
@@ -257,6 +268,7 @@
       load: load,
       render: render,
       window: window_,
+      tree: tree,
       activate: activate,
       open: open,
       currentId: function () {

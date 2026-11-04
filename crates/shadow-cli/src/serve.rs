@@ -188,6 +188,17 @@ pub async fn run(
         session_end_runner,
         diag_inputs,
     } = assembled;
+    // The file-tree face reads only under this root, so it is resolved ONCE
+    // here (canonicalized: the escape check compares two resolved paths).
+    // `serve` has no `/cd`, so the root does not move.
+    // The tree face's root, resolved once (see `resolve_workspace_root`).
+    let Ok(workspace_root) = resolve_workspace_root(&serve_cwd) else {
+        err_out(format!(
+            "shadow: workspace root {} is not readable",
+            serve_cwd.display()
+        ));
+        return ExitCode::from(2);
+    };
     // REQ-SHADOW-047-CLI: diagnostics bound to the serving session; the
     // guard lives to the end of `run`.
     let (_diag_guard, metrics) =
@@ -236,10 +247,11 @@ pub async fn run(
         // Contract 192 on the remote surface: the history head and the
         // switch face over the SAME store and the SAME current-session cell
         // persistence uses.
-        sessions: Some(shadow_server::SessionFace {
-            store: Arc::clone(&serve_store),
-            session: Arc::clone(&serve_session),
-        }),
+        sessions: Some(build_session_face(
+            &serve_store,
+            &serve_session,
+            &workspace_root,
+        )),
     };
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
@@ -259,16 +271,7 @@ pub async fn run(
         // never accepted a connection.
         result = async {
             let listener = shadow_server::bind(addr).await?;
-            // The token is the only credential for the WS surface: surface
-            // it once at startup (generated tokens are never printed again).
-            out(format!("shadow: serving on http://{addr}"));
-            match state.auth.source() {
-                TokenSource::Configured => out(format!("shadow: token from {TOKEN_ENV}")),
-                TokenSource::Generated => out(format!(
-                    "shadow: token {} (generated; pass it as ?token=...)",
-                    state.auth.display_token()
-                )),
-            }
+            print_startup_banner(addr, &state.auth);
             shadow_server::serve_on(listener, state).await
         } => {
             // Contract 229 review fix: the server-future exit arms fire the
@@ -358,6 +361,45 @@ fn spawn_retention_janitor(
             .await;
         }
     });
+}
+
+/// The startup lines: the address, plus the token ONCE (a generated token is
+/// never printed again, and a configured one is named but not echoed).
+fn print_startup_banner(addr: SocketAddr, auth: &TokenAuth) {
+    out(format!("shadow: serving on http://{addr}"));
+    match auth.source() {
+        TokenSource::Configured => out(format!("shadow: token from {TOKEN_ENV}")),
+        TokenSource::Generated => out(format!(
+            "shadow: token {} (generated; pass it as ?token=...)",
+            auth.display_token()
+        )),
+    }
+}
+
+/// The session face the transport reads: history, the switch cell, and the
+/// root the file tree may read under. Extracted so the assembly site stays a
+/// list of what it passes rather than three clones per field.
+fn build_session_face(
+    store: &Arc<shadow_rollout::SessionStore>,
+    session: &shadow_server::driver::SessionPointer,
+    workspace_root: &std::path::Path,
+) -> shadow_server::SessionFace {
+    shadow_server::SessionFace {
+        store: Arc::clone(store),
+        session: Arc::clone(session),
+        workspace_root: workspace_root.to_path_buf(),
+    }
+}
+
+/// Resolves the root the file-tree face may read under.
+///
+/// Canonicalized because the face's escape check compares two RESOLVED paths:
+/// a root left as given (`./proj`) would make `starts_with` fail for every
+/// legitimate request, and would also let a symlinked root resolve differently
+/// per request.
+fn resolve_workspace_root(cwd: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    cwd.canonicalize()
+        .map_err(|error| format!("workspace root {} is not readable: {error}", cwd.display()))
 }
 
 /// Reads the current session id from the shared pointer cell.

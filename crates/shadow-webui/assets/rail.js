@@ -1,0 +1,409 @@
+// shadow Web UI — the right rail: changes / files / output (design spec §3.16).
+//
+// Three panels, three data sources, all already on the wire:
+//
+//   changes  computed HERE from tool arguments — `edit` carries
+//            old_string/new_string, `write` carries content, `apply_patch`
+//            carries a unified diff. ZERO new endpoints.
+//   files    read from `GET /api/workspace/tree` (the one new read face).
+//   output   `tool_call{bash}` plus its `tool_result`. This is NOT a terminal:
+//            there is no PTY, no prompt, no cursor. The label says 输出 and the
+//            footer says 只显示模型执行的命令, because a panel that looks like
+//            a terminal and does not accept input is a trap.
+//
+// The diff line counts must equal the server's `(+N -M)` (which come from
+// `line_diff_counts` on the Rust side). Two independent computations of the
+// same number is a drift risk, so the front end uses the SAME definition: a
+// unified-diff LCS over lines.
+(function (global) {
+  "use strict";
+
+  // UI wording comes from the language table (see i18n.js); showing the key
+  // when the table is absent is the same behaviour a missing translation gets.
+  function t(key, params) {
+    if (global.ShadowI18nText && typeof global.ShadowI18nText.t === "function") {
+      return global.ShadowI18nText.t(key, params);
+    }
+    return key;
+  }
+
+  // Lines shown before folding (design spec §3.10; the reference implementation
+  // uses CHAT_DIFF_MAX_LINES = 9: one + and one - plus three context lines each
+  // side).
+  var DIFF_FOLD_LINES = 9;
+
+  // Terminal colour codes are noise in a browser.
+  function stripAnsi(text) {
+    // eslint-disable-next-line no-control-regex
+    return String(text || "").replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+  }
+
+  // Longest common subsequence over two line arrays, returning the edit script
+  // as rows of { kind: "ctx" | "add" | "del", text }.
+  //
+  // This is the classic O(n*m) table. Diff sizes here are a tool edit's hunks
+  // (p99 of a `tool_call` payload is 6 KiB), not whole repositories, so the
+  // table stays small; the guard below refuses a pathological pair rather than
+  // freezing the page.
+  var LCS_CELL_LIMIT = 4000000;
+
+  function lineDiff(before, after) {
+    var a = before;
+    var b = after;
+    if (a.length * b.length > LCS_CELL_LIMIT) {
+      // Too large to diff honestly: report the whole pair as replaced rather
+      // than spend seconds on a table nobody asked for.
+      var coarse = [];
+      for (var i = 0; i < a.length; i += 1) {
+        coarse.push({ kind: "del", text: a[i] });
+      }
+      for (var j = 0; j < b.length; j += 1) {
+        coarse.push({ kind: "add", text: b[j] });
+      }
+      return coarse;
+    }
+    var table = [];
+    for (var r = 0; r <= a.length; r += 1) {
+      table.push(new Array(b.length + 1).fill(0));
+    }
+    for (var x = a.length - 1; x >= 0; x -= 1) {
+      for (var y = b.length - 1; y >= 0; y -= 1) {
+        table[x][y] =
+          a[x] === b[y] ? table[x + 1][y + 1] + 1 : Math.max(table[x + 1][y], table[x][y + 1]);
+      }
+    }
+    var rows = [];
+    var p = 0;
+    var q = 0;
+    while (p < a.length && q < b.length) {
+      if (a[p] === b[q]) {
+        rows.push({ kind: "ctx", text: a[p] });
+        p += 1;
+        q += 1;
+      } else if (table[p + 1][q] >= table[p][q + 1]) {
+        rows.push({ kind: "del", text: a[p] });
+        p += 1;
+      } else {
+        rows.push({ kind: "add", text: b[q] });
+        q += 1;
+      }
+    }
+    while (p < a.length) {
+      rows.push({ kind: "del", text: a[p] });
+      p += 1;
+    }
+    while (q < b.length) {
+      rows.push({ kind: "add", text: b[q] });
+      q += 1;
+    }
+    return rows;
+  }
+
+  function countRows(rows) {
+    var added = 0;
+    var removed = 0;
+    for (var i = 0; i < rows.length; i += 1) {
+      if (rows[i].kind === "add") {
+        added += 1;
+      } else if (rows[i].kind === "del") {
+        removed += 1;
+      }
+    }
+    return { added: added, removed: removed };
+  }
+
+  // Splits `text` into lines the way the Rust side's `line_diff_counts` does:
+  // a trailing newline does not create an extra empty line.
+  function splitLines(text) {
+    var value = String(text === undefined || text === null ? "" : text);
+    if (value === "") {
+      return [];
+    }
+    var lines = value.split("\n");
+    if (lines.length > 0 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    return lines;
+  }
+
+  // Parses a unified diff (an `apply_patch` argument) into rows. The patch is
+  // already a diff, so nothing is computed — only the markers are read.
+  function parsePatch(patch) {
+    var rows = [];
+    var lines = splitLines(patch);
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = lines[i];
+      if (/^(\+\+\+|---|diff |index |@@)/.test(line)) {
+        // Hunk headers and file markers are structure, not content.
+        continue;
+      }
+      if (line.charAt(0) === "+") {
+        rows.push({ kind: "add", text: line.slice(1) });
+      } else if (line.charAt(0) === "-") {
+        rows.push({ kind: "del", text: line.slice(1) });
+      } else {
+        rows.push({ kind: "ctx", text: line.charAt(0) === " " ? line.slice(1) : line });
+      }
+    }
+    return rows;
+  }
+
+  // One change entry per tool call that touched a file. The shape is what the
+  // panel renders; `counts` is what the cross-check compares.
+  function changeFromTool(toolName, args) {
+    var arguments_ = args || {};
+    var path = typeof arguments_.path === "string" ? arguments_.path : null;
+    if (toolName === "edit") {
+      var before = splitLines(arguments_.old_string);
+      var after = splitLines(arguments_.new_string);
+      var rows = lineDiff(before, after);
+      var counts = countRows(rows);
+      return {
+        tool: toolName,
+        path: path || "(unnamed)",
+        rows: rows,
+        counts: counts,
+        // The parameters hold ONLY the changed region: the rest of the file is
+        // not on the wire, so the card must say so.
+        partial: true,
+        showRemoved: true
+      };
+    }
+    if (toolName === "write") {
+      var content = splitLines(arguments_.content);
+      var body = content.map(function (text) {
+        return { kind: "add", text: text };
+      });
+      return {
+        tool: toolName,
+        path: path || "(unnamed)",
+        rows: body,
+        counts: { added: body.length, removed: 0 },
+        partial: true,
+        // Whether the file existed before is unknown, so no `-M` is claimed.
+        showRemoved: false
+      };
+    }
+    if (toolName === "apply_patch") {
+      var parsed = parsePatch(arguments_.patch);
+      return {
+        tool: toolName,
+        path: path || "(patch)",
+        rows: parsed,
+        counts: countRows(parsed),
+        partial: true,
+        showRemoved: true
+      };
+    }
+    return null;
+  }
+
+  /// Renders one change card. `rows` beyond `DIFF_FOLD_LINES` fold behind a
+  /// button that names the full count (the reference implementation's shape).
+  function buildChangeCard(change) {
+    var card = document.createElement("div");
+    card.className = "change-card";
+    var head = document.createElement("div");
+    head.className = "change-head";
+    var badge = document.createElement("span");
+    badge.className = "tool-badge edit";
+    badge.textContent = change.tool;
+    var path = document.createElement("span");
+    path.className = "change-path";
+    path.textContent = change.path;
+    head.appendChild(badge);
+    head.appendChild(path);
+    var add = document.createElement("span");
+    add.className = "change-add";
+    add.textContent = "+" + change.counts.added;
+    head.appendChild(add);
+    if (change.showRemoved) {
+      var del = document.createElement("span");
+      del.className = "change-del";
+      del.textContent = "-" + change.counts.removed;
+      head.appendChild(del);
+    }
+    card.appendChild(head);
+
+    var body = document.createElement("div");
+    body.className = "change-body";
+    card.appendChild(body);
+
+    var folded = change.rows.length > DIFF_FOLD_LINES;
+    renderRows(body, folded ? change.rows.slice(0, DIFF_FOLD_LINES) : change.rows);
+    if (folded) {
+      var more = document.createElement("button");
+      more.type = "button";
+      more.className = "change-more";
+      more.textContent = t("rail.diff.expand", { count: change.rows.length });
+      more.addEventListener("click", function () {
+        body.textContent = "";
+        renderRows(body, change.rows);
+        more.remove();
+      });
+      card.appendChild(more);
+    }
+    if (change.partial) {
+      var note = document.createElement("p");
+      note.className = "change-note";
+      note.textContent = t("rail.diff.partial");
+      card.appendChild(note);
+    }
+    return card;
+  }
+
+  function renderRows(container, rows) {
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = document.createElement("div");
+      row.className = "diff-row " + rows[i].kind;
+      var marker = rows[i].kind === "add" ? "+" : rows[i].kind === "del" ? "-" : " ";
+      row.textContent = marker + " " + rows[i].text;
+      container.appendChild(row);
+    }
+  }
+
+  // The panel shell: a titled region with a body that either holds rows or an
+  // empty-state line. An empty panel is a bug, not a state.
+  function createPanel(id, title, emptyText) {
+    var panel = document.createElement("section");
+    panel.className = "rail-panel";
+    panel.id = id;
+    panel.setAttribute("aria-label", title);
+    var head = document.createElement("h2");
+    head.className = "rail-panel-title";
+    head.textContent = title;
+    panel.appendChild(head);
+    var body = document.createElement("div");
+    body.className = "rail-panel-body";
+    panel.appendChild(body);
+    var footer = document.createElement("p");
+    footer.className = "rail-panel-foot";
+    footer.textContent = emptyText;
+    panel.appendChild(footer);
+    return { panel: panel, body: body, footer: footer };
+  }
+
+  function create() {
+    var state = { changes: [], output: [], files: null };
+
+    function renderInto(target, items, build) {
+      target.body.textContent = "";
+      if (items.length === 0) {
+        target.footer.hidden = false;
+        return;
+      }
+      target.footer.hidden = true;
+      for (var i = 0; i < items.length; i += 1) {
+        target.body.appendChild(build(items[i]));
+      }
+    }
+
+    // One bash command + its result, in the rail's own shape.
+    function buildOutputRow(entry) {
+      var row = document.createElement("div");
+      row.className = "rail-output-row";
+      var command = document.createElement("div");
+      command.className = "rail-output-command";
+      command.textContent = "$ " + entry.command;
+      row.appendChild(command);
+      var body = document.createElement("pre");
+      body.className = "rail-output-body";
+      var text = stripAnsi(entry.output);
+      var lines = text === "" ? [] : text.split("\n");
+      var folded = lines.length > 15;
+      body.textContent = folded ? lines.slice(lines.length - 15).join("\n") : text;
+      row.appendChild(body);
+      if (folded) {
+        var more = document.createElement("button");
+        more.type = "button";
+        more.className = "rail-output-more";
+        more.textContent = t("rail.output.expand", { count: lines.length });
+        more.addEventListener("click", function () {
+          body.textContent = text;
+          more.remove();
+        });
+        row.appendChild(more);
+      }
+      var status = document.createElement("span");
+      status.className = "rail-output-status " + (entry.ok === false ? "fail" : "ok");
+      status.textContent = entry.ok === false ? t("rail.output.failed") : t("tool.ok");
+      row.appendChild(status);
+      return row;
+    }
+
+    function buildFileRow(entry) {
+      var row = document.createElement("div");
+      row.className = "rail-file-row";
+      row.setAttribute("data-kind", entry.kind);
+      var name = document.createElement("span");
+      name.className = "rail-file-name";
+      name.textContent = entry.kind === "dir" ? entry.name + "/" : entry.name;
+      row.appendChild(name);
+      return row;
+    }
+
+    return {
+      state: state,
+      // One place that decides what enters the rail: a tool call becomes a
+      // change card (edit/write/apply_patch) and/or an output row (bash), and
+      // nothing else does.
+      noteToolCall: function (toolName, callId, args) {
+        var change = changeFromTool(toolName, args);
+        if (change !== null) {
+          change.callId = callId;
+          state.changes.push(change);
+        }
+        if (toolName === "bash" && args && typeof args.command === "string") {
+          state.output.push({ callId: callId, command: args.command, output: "", ok: true });
+        }
+      },
+      noteToolResult: function (callId, ok, text) {
+        for (var i = state.output.length - 1; i >= 0; i -= 1) {
+          if (state.output[i].callId === callId) {
+            state.output[i].output = String(text || "");
+            state.output[i].ok = ok !== false;
+            return;
+          }
+        }
+      },
+      setFiles: function (entries) {
+        state.files = entries;
+      },
+      render: function (mount) {
+        mount.textContent = "";
+        var changes = createPanel(
+          "rail-changes",
+          t("rail.changes"),
+          t("rail.changes.empty")
+        );
+        renderInto(changes, state.changes, buildChangeCard);
+        var files = createPanel("rail-files", t("rail.files"), t("rail.files.empty"));
+        renderInto(files, state.files === null ? [] : state.files, buildFileRow);
+        var output = createPanel(
+          "rail-output",
+          t("rail.output"),
+          t("rail.output.empty")
+        );
+        renderInto(output, state.output, buildOutputRow);
+        // The footer of the output panel carries the one sentence that stops
+        // the reader from typing into it.
+        output.footer.textContent = t("rail.output.footer");
+        output.footer.hidden = false;
+        mount.appendChild(changes.panel);
+        mount.appendChild(files.panel);
+        mount.appendChild(output.panel);
+      }
+    };
+  }
+
+  global.ShadowRail = {
+    create: create,
+    lineDiff: lineDiff,
+    countRows: countRows,
+    splitLines: splitLines,
+    parsePatch: parsePatch,
+    changeFromTool: changeFromTool,
+    stripAnsi: stripAnsi,
+    DIFF_FOLD_LINES: DIFF_FOLD_LINES
+  };
+})(window);
