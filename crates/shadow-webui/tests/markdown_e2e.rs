@@ -247,6 +247,56 @@ fn render_to_json(
     serde_json::from_str(text).expect("json tree")
 }
 
+/// Renders ONE fence and returns its colouring spans as `(class, text)` pairs,
+/// plus the code element's text.
+///
+/// The `code` element is queried directly: the surrounding `.code-block` also
+/// carries the language label and the copy button, which are not source text.
+/// A text node without a class appears as `("", text)` so the caller can see
+/// the gaps between spans without losing the document order.
+fn code_spans(
+    runtime: &tokio::runtime::Runtime,
+    browser: &mut Browser,
+    source: &str,
+) -> (Vec<(String, String)>, String) {
+    let script = format!(
+        r"(function () {{
+             var host = window.ShadowMarkdown.render({source});
+             var code = host.querySelector('code');
+             var spans = [];
+             for (var i = 0; i < code.childNodes.length; i += 1) {{
+               var node = code.childNodes[i];
+               if (node.nodeType === 1) {{
+                 spans.push([node.className, node.textContent]);
+               }} else if (node.nodeType === 3 && node.nodeValue !== '') {{
+                 spans.push(['', node.nodeValue]);
+               }}
+             }}
+             return JSON.stringify({{ spans: spans, text: code.textContent }});
+           }})()",
+        source = serde_json::to_string(source).expect("source encodes")
+    );
+    let value = runtime
+        .block_on(browser.evaluate(&script))
+        .expect("evaluate colouring");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string payload")).expect("json");
+    let spans = parsed["spans"]
+        .as_array()
+        .expect("spans")
+        .iter()
+        .map(|pair| {
+            let pair = pair.as_array().expect("pair");
+            (
+                pair[0].as_str().expect("class").to_owned(),
+                pair[1].as_str().expect("text").to_owned(),
+            )
+        })
+        .collect();
+    let text = parsed["text"].as_str().expect("text").to_owned();
+    (spans, text)
+}
+
 /// All node tag names in the tree, in document order.
 fn tags(tree: &serde_json::Value) -> Vec<String> {
     fn walk(node: &serde_json::Value, out: &mut Vec<String>) {
@@ -2331,6 +2381,168 @@ fn test_code_block_copy_copies_the_verbatim_source() {
     assert!(
         !parsed["copied"].as_str().expect("copied").is_empty(),
         "the copy affordance is present: {parsed}"
+    );
+}
+
+#[test]
+fn test_code_coloring_keeps_rust_lifetimes_out_of_strings() {
+    // A lifetime (`&'a str`) is not a string and a char literal (`'x'`) is.
+    // The old language-agnostic scan paired apostrophes blindly, so a lifetime
+    // opened a "string" that ran to the next apostrophe — a whole function
+    // coloured green. The keyword table is also per language: `and` is a
+    // Python word, not a Rust one.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let source = "```rust\nfn pick<'a>(left: &'a str, right: &'a str) -> &'a str {\n    // longer wins\n    let and = 'x';\n    if left.len() > right.len() { left } else { right }\n}\n```";
+    let body = "fn pick<'a>(left: &'a str, right: &'a str) -> &'a str {\n    // longer wins\n    let and = 'x';\n    if left.len() > right.len() { left } else { right }\n}";
+    let (spans, text) = code_spans(&rt, &mut browser, source);
+    assert_eq!(text, body, "colouring must not change one character");
+    let strings: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-string")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        strings,
+        vec!["'x'"],
+        "only the char literal is a string; a lifetime is not: {spans:?}"
+    );
+    let keywords: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-keyword")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert!(
+        keywords.contains(&"fn") && keywords.contains(&"if"),
+        "structural words are keywords: {keywords:?}"
+    );
+    assert!(
+        !keywords.contains(&"and"),
+        "`and` belongs to Python, not Rust: {keywords:?}"
+    );
+}
+
+#[test]
+fn test_code_coloring_follows_language_comment_markers() {
+    // Over-wrapping is the failure that matters here: the old scan treated
+    // `//` as a comment in every language, so a CSS `url(//host)` swallowed
+    // the rest of the line. Python's triple-quoted string must also stay ONE
+    // string across a newline instead of splitting at the first pair of
+    // quotes.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let css_source = "```css\n/* keep */\n.a { background: url(//example.com/x.png); }\n```";
+    let (spans, text) = code_spans(&rt, &mut browser, css_source);
+    assert_eq!(
+        text, "/* keep */\n.a { background: url(//example.com/x.png); }",
+        "CSS text stays verbatim"
+    );
+    let comments: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-comment")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert!(
+        comments.contains(&"/* keep */"),
+        "a CSS block comment is a comment: {spans:?}"
+    );
+    assert!(
+        !comments.iter().any(|value| value.contains("example.com")),
+        "`//` is not a CSS comment, so the URL is not swallowed: {spans:?}"
+    );
+
+    let py_source = "```python\n# note\nmessage = \"\"\"a\nb\"\"\"\n```";
+    let (spans, text) = code_spans(&rt, &mut browser, py_source);
+    assert_eq!(
+        text, "# note\nmessage = \"\"\"a\nb\"\"\"",
+        "Python text stays verbatim"
+    );
+    let comments: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-comment")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert!(
+        comments.contains(&"# note"),
+        "`#` is a Python comment: {spans:?}"
+    );
+    let strings: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-string")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert!(
+        strings.iter().any(|value| value.starts_with("\"\"\"")
+            && value.contains('\n')
+            && value.ends_with("\"\"\"")),
+        "a triple-quoted string is one span across the newline: {spans:?}"
+    );
+}
+
+#[test]
+fn test_code_coloring_is_verbatim_in_every_language_family() {
+    // The colouring pass wraps ranges in spans; it must never take, add or
+    // move a character. That is a property, not one example, so it is checked
+    // across every family the fence labels select — a block-comment scanner
+    // that forgets to re-emit its opening marker would pass the sample tests
+    // above while corrupting every other language.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let samples: Vec<(&str, &str)> = vec![
+        ("rust", "fn main() { let s = '\\''; } // c\n/* b */"),
+        ("js", "const a = {b: 1}; // c\n/* b */ <div>"),
+        ("ts", "interface A { b: string }"),
+        ("python", "x = '''a\nb'''  # c"),
+        ("go", "func main() { fmt.Println(\"x\") }"),
+        ("c", "int main(void) { return 0; } /* c */"),
+        ("java", "public class A { }"),
+        ("sh", "ls -la # c\necho \"x\""),
+        ("sql", "SELECT a FROM t -- c\n/* b */"),
+        ("lua", "--[[ block\ncomment ]] local x = 1 -- c"),
+        ("ruby", "def x; end # c"),
+        ("haskell", "{- b -} main = do { x }"),
+        ("elixir", "defmodule A do end # c"),
+        ("yaml", "a: 1 # c"),
+        ("json", "{\"a\": true}"),
+        ("css", "/* c */ .a { b: url(//h/x); }"),
+        ("html", "<!-- c --> <p>x</p>"),
+        ("text", "plain output // not a comment"),
+        ("console", "# root prompt\n$ ls -la"),
+        ("unknown-language", "some { code } // c"),
+    ];
+    for (language, body) in samples {
+        let source = format!("```{language}\n{body}\n```");
+        let (spans, text) = code_spans(&rt, &mut browser, &source);
+        assert_eq!(
+            text, body,
+            "colouring {language} changed the text (spans: {spans:?})"
+        );
+        let joined: String = spans.into_iter().map(|(_, value)| value).collect();
+        assert_eq!(
+            joined, body,
+            "the spans concatenate back to the source for {language}"
+        );
+    }
+
+    // The escaped-quote literal is the case where the escape pair must be
+    // consumed before looking for the closing apostrophe.
+    let (spans, _) = code_spans(&rt, &mut browser, "```rust\nlet q = '\\'';\n```");
+    let strings: Vec<&str> = spans
+        .iter()
+        .filter(|(class, _)| class == "tok-string")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        strings,
+        vec!["'\\''"],
+        "an escaped quote is one char literal, not a lifetime: {spans:?}"
     );
 }
 

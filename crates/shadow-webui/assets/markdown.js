@@ -167,48 +167,239 @@
   //
   // Four semantic tokens only. This is a colouring pass, not a parser: it
   // never changes the text, so copy/paste stays byte-identical to the fence.
-  // Languages differ in their line-comment marker, which is the one thing a
-  // language-agnostic scan cannot guess; everything else is a shared,
-  // conservative heuristic (a regex literal in JS will read as code, not as a
-  // string — a colour miss is cheaper than a wrong-coloured string).
-  var KEYWORDS = {};
-  (
-    "fn let mut const static struct enum impl trait pub use mod crate self super match " +
-    "if else for while loop return break continue async await move ref where type dyn unsafe " +
-    "extern function var new class extends import export default from this typeof instanceof " +
-    "in of try catch finally throw switch case do void null true false undefined def elif " +
-    "except raise with as pass lambda None True False and or not is global nonlocal yield " +
-    "assert del package func go defer chan select map range interface nil echo then fi done local"
-  )
-    .split(" ")
-    .forEach(function (word) {
-      KEYWORDS[word] = true;
+  //
+  // The scan is language-aware on exactly three axes, because one shared table
+  // gets each of them visibly wrong:
+  //
+  //   - the keyword set (a Rust block must not colour `and`, a Python word);
+  //   - the comment markers (`//` is not a CSS comment, so the URL in
+  //     `url(//host)` must not swallow the rest of the line);
+  //   - Rust apostrophes: `'a` is a lifetime, `'x'` is a char literal.
+  //
+  // Everything else stays a conservative heuristic. A missed colour (a regex
+  // literal reads as code) is cheaper than a wrong-coloured stretch; either
+  // way not one character is rewritten.
+  function keywordSet(words) {
+    var set = {};
+    words.split(" ").forEach(function (word) {
+      if (word !== "") {
+        set[word] = true;
+      }
     });
+    return set;
+  }
 
-  function lineCommentMarkers(language) {
-    var lang = String(language || "").toLowerCase();
-    if (
-      lang === "python" ||
-      lang === "py" ||
-      lang === "sh" ||
-      lang === "bash" ||
-      lang === "shell" ||
-      lang === "yaml" ||
-      lang === "yml" ||
-      lang === "ruby" ||
-      lang === "rb" ||
-      lang === "toml"
-    ) {
-      return ["#"];
+  var KEYWORDS = {
+    rust: keywordSet(
+      "fn let mut const static struct enum impl trait pub use mod crate self super match " +
+        "if else for while loop return break continue async await move ref where type dyn unsafe extern as in"
+    ),
+    js: keywordSet(
+      "function var let const new class extends import export default from this typeof " +
+        "instanceof in of try catch finally throw switch case do void null true false undefined " +
+        "async await yield delete return if else for while break continue"
+    ),
+    ts: keywordSet(
+      "function var let const new class extends implements interface import export default from " +
+        "this typeof instanceof in of try catch finally throw switch case do void null true false " +
+        "undefined async await yield delete return if else for while break continue enum type " +
+        "namespace declare abstract readonly public private protected"
+    ),
+    python: keywordSet(
+      "def class import from as pass lambda None True False and or not is global nonlocal yield " +
+        "assert del elif except raise with try finally for while if else return break continue in " +
+        "async await self"
+    ),
+    go: keywordSet(
+      "package func var const type struct interface map chan range go defer select case switch " +
+        "default if else for return break continue import nil true false"
+    ),
+    clike: keywordSet(
+      "class interface enum struct public private protected static final void int long double " +
+        "float char bool boolean byte short unsigned signed const new delete this super extends " +
+        "implements import package return if else for while do switch case default break continue " +
+        "try catch finally throw throws true false null nullptr namespace template typename using " +
+        "virtual override abstract synchronized volatile transient native instanceof async await"
+    ),
+    shell: keywordSet(
+      "if then fi else elif done do while until for in case esac function local export readonly " +
+        "return exit echo select time"
+    ),
+    sql: keywordSet(
+      "select from where join on group by order having insert into values update set delete " +
+        "create table alter drop index and or not null true false as limit offset union distinct " +
+        "inner left right outer cross exists between like is in"
+    ),
+    lua: keywordSet(
+      "function local then end if else elseif for while do repeat until return nil true false " +
+        "and or not break in"
+    ),
+    ruby: keywordSet(
+      "def end if else elsif unless while until for in do return yield class module require " +
+        "include attr_accessor self nil true false and or not begin rescue ensure raise"
+    ),
+    haskell: keywordSet(
+      "module where import qualified as hiding let in data type newtype class instance deriving " +
+        "do case of if then else default foreign"
+    ),
+    elixir: keywordSet(
+      "def defp defmodule do end if else unless case cond fn when and or not in moduledoc doc " +
+        "use import require alias true false nil"
+    ),
+    config: keywordSet("true false null yes no on off"),
+    json: keywordSet("true false null"),
+    generic: keywordSet(
+      "function var let const new class extends import export default from this typeof " +
+        "instanceof in of try catch finally throw switch case do void null true false undefined " +
+        "async await yield delete return if else for while break continue"
+    ),
+    css: keywordSet(""),
+    html: keywordSet(""),
+    plain: keywordSet("")
+  };
+
+  // Block markers are tested before line markers (Lua's `--[[` must win over
+  // `--`). A family with no entry here gets NO comment colouring: guessing a
+  // marker is exactly how `//` used to swallow a CSS URL.
+  var COMMENTS = {
+    rust: { block: [["/*", "*/"]], line: ["//"] },
+    js: { block: [["/*", "*/"]], line: ["//"] },
+    ts: { block: [["/*", "*/"]], line: ["//"] },
+    clike: { block: [["/*", "*/"]], line: ["//"] },
+    go: { block: [["/*", "*/"]], line: ["//"] },
+    python: { block: [], line: ["#"] },
+    shell: { block: [], line: ["#"] },
+    ruby: { block: [], line: ["#"] },
+    config: { block: [], line: ["#"] },
+    sql: { block: [["/*", "*/"]], line: ["--"] },
+    lua: { block: [["--[[", "]]"]], line: ["--"] },
+    haskell: { block: [["{-", "-}"]], line: ["--"] },
+    elixir: { block: [], line: ["#"] },
+    css: { block: [["/*", "*/"]], line: [] },
+    html: { block: [["<!--", "-->"]], line: [] },
+    json: { block: [], line: [] },
+    generic: { block: [], line: [] },
+    plain: { block: [], line: [] }
+  };
+
+  // Fence labels people actually write. Unknown labels use the generic
+  // keyword set and no comment markers.
+  var LANGUAGE_ALIASES = {
+    rust: "rust",
+    rs: "rust",
+    javascript: "js",
+    js: "js",
+    jsx: "js",
+    mjs: "js",
+    cjs: "js",
+    typescript: "ts",
+    ts: "ts",
+    tsx: "ts",
+    python: "python",
+    py: "python",
+    go: "go",
+    golang: "go",
+    c: "clike",
+    h: "clike",
+    cpp: "clike",
+    "c++": "clike",
+    cc: "clike",
+    cxx: "clike",
+    hpp: "clike",
+    csharp: "clike",
+    cs: "clike",
+    java: "clike",
+    kotlin: "clike",
+    kt: "clike",
+    swift: "clike",
+    scala: "clike",
+    sh: "shell",
+    bash: "shell",
+    zsh: "shell",
+    shell: "shell",
+    sql: "sql",
+    lua: "lua",
+    ruby: "ruby",
+    rb: "ruby",
+    haskell: "haskell",
+    hs: "haskell",
+    elixir: "elixir",
+    ex: "elixir",
+    exs: "elixir",
+    yaml: "config",
+    yml: "config",
+    toml: "config",
+    ini: "config",
+    json: "json",
+    css: "css",
+    scss: "css",
+    less: "css",
+    html: "html",
+    xml: "html",
+    svg: "html",
+    htm: "html",
+    text: "plain",
+    plaintext: "plain",
+    plain: "plain",
+    txt: "plain",
+    // A console transcript interleaves commands and their output, and a leading
+    // `#` there is usually a root prompt, not a comment. Colouring it would be
+    // guesswork in the one place it is most visible.
+    console: "plain",
+    output: "plain",
+    log: "plain"
+  };
+
+  function languageFamily(language) {
+    // `rust,no_run` and `rust ignore` both mean rust.
+    var label = String(language || "")
+      .toLowerCase()
+      .split(/[\s,]/)[0];
+    if (Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, label)) {
+      return LANGUAGE_ALIASES[label];
     }
-    if (lang === "sql" || lang === "lua" || lang === "haskell") {
-      return ["--"];
+    return label === "" ? "plain" : "generic";
+  }
+
+  // Returns the index just past a Rust char literal at `start`, or -1 when the
+  // apostrophe opens a lifetime instead. A lifetime is followed by an
+  // identifier and has no closing apostrophe right after it.
+  function rustCharLiteralEnd(text, start) {
+    if (text.charAt(start + 1) === "\\") {
+      // The escape pair (`\n`, `\'`, `\"`) is consumed whole BEFORE the
+      // closing quote is looked for: in `'\''` the apostrophe at start+2 is
+      // the escaped character, not the end of the literal.
+      var j = start + 3;
+      while (j < text.length) {
+        if (text.charAt(j) === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text.charAt(j) === "'") {
+          return j + 1;
+        }
+        j += 1;
+      }
+      return -1;
     }
-    return ["//"];
+    // A raw char is one code point; `'😀'` is two UTF-16 units.
+    var point = text.codePointAt(start + 1);
+    if (point === undefined || point === 0x27 || point === 0x0a) {
+      return -1;
+    }
+    var width = point > 0xffff ? 2 : 1;
+    return text.charAt(start + 1 + width) === "'" ? start + 2 + width : -1;
   }
 
   function highlightInto(code, text, language) {
-    var markers = lineCommentMarkers(language);
+    var family = languageFamily(language);
+    if (family === "plain") {
+      // Nothing to colour: an untagged fence is command output, not code.
+      code.textContent = text;
+      return;
+    }
+    var keywords = KEYWORDS[family] || KEYWORDS.generic;
+    var comments = COMMENTS[family] || COMMENTS.generic;
     var i = 0;
     var buffer = "";
 
@@ -229,14 +420,28 @@
 
     while (i < text.length) {
       var ch = text.charAt(i);
-      var marker = "";
-      for (var m = 0; m < markers.length; m += 1) {
-        if (text.substr(i, markers[m].length) === markers[m]) {
-          marker = markers[m];
+      var opening = null;
+      for (var b = 0; b < comments.block.length; b += 1) {
+        if (text.substr(i, comments.block[b][0].length) === comments.block[b][0]) {
+          opening = comments.block[b];
           break;
         }
       }
-      if (marker !== "") {
+      if (opening !== null) {
+        var closeAt = text.indexOf(opening[1], i + opening[0].length);
+        closeAt = closeAt < 0 ? text.length : closeAt + opening[1].length;
+        span("tok-comment", text.slice(i, closeAt));
+        i = closeAt;
+        continue;
+      }
+      var lineMarker = "";
+      for (var m = 0; m < comments.line.length; m += 1) {
+        if (text.substr(i, comments.line[m].length) === comments.line[m]) {
+          lineMarker = comments.line[m];
+          break;
+        }
+      }
+      if (lineMarker !== "") {
         var lineEnd = text.indexOf("\n", i);
         if (lineEnd < 0) {
           lineEnd = text.length;
@@ -245,14 +450,29 @@
         i = lineEnd;
         continue;
       }
-      if (ch === "/" && text.charAt(i + 1) === "*") {
-        var close = text.indexOf("*/", i + 2);
-        close = close < 0 ? text.length : close + 2;
-        span("tok-comment", text.slice(i, close));
-        i = close;
+      if (ch === "'" && family === "rust") {
+        var charEnd = rustCharLiteralEnd(text, i);
+        if (charEnd > i) {
+          span("tok-string", text.slice(i, charEnd));
+          i = charEnd;
+          continue;
+        }
+        // Lifetime (`'a`): the apostrophe is ordinary code, and letting the
+        // word branch below consume the name keeps the output unchanged.
+        buffer += ch;
+        i += 1;
         continue;
       }
       if (ch === '"' || ch === "'" || ch === "`") {
+        // Python's triple-quoted form is one string across newlines; the
+        // single-quote scan below would split it at the first pair.
+        if (family === "python" && text.substr(i, 3) === ch + ch + ch) {
+          var tripleEnd = text.indexOf(ch + ch + ch, i + 3);
+          tripleEnd = tripleEnd < 0 ? text.length : tripleEnd + 3;
+          span("tok-string", text.slice(i, tripleEnd));
+          i = tripleEnd;
+          continue;
+        }
         var j = i + 1;
         while (j < text.length) {
           if (text.charAt(j) === "\\") {
@@ -275,7 +495,7 @@
           k += 1;
         }
         var word = text.slice(i, k);
-        if (KEYWORDS[word] === true) {
+        if (keywords[word] === true) {
           span("tok-keyword", word);
         } else if (text.charAt(k) === "(") {
           span("tok-fn", word);

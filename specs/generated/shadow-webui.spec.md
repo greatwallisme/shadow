@@ -639,6 +639,32 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     - 文本逐字不变：代码块的文本拼接与源码逐字相等（不丢字符、不吞空白）——复制的就是这段文本
     - 复制按钮在头部：它是 `<pre>` 的兄弟而不是子节点，否则下一次流式重写正文会把按钮写掉
 
+场景: 着色按语言取词表与注释标记 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_code_coloring_keeps_rust_lifetimes_out_of_strings
+    过滤: test_code_coloring_follows_language_comment_markers
+    层级: 集成
+  假设 着色按语言取词表与注释标记：一段含生命周期与 char 字面量的 Rust、一段含 `url(//host)` 的 CSS、一段含三引号字符串与 `#` 注释的 Python
+  当 渲染
+  那么 以下各条同时成立：
+    - 生命周期不是字符串：Rust 的 `'a` 不产生 `tok-string`，char 字面量（`'x'`）仍着色为字符串
+    - 词表按语言：Rust 里出现的 `and` 不是关键字（它是 Python 的词）
+    - 注释标记按语言：CSS 的 `//` 不是注释（`url(//host)` 不被吞掉），Python 的 `#` 是注释
+    - 三引号是一个字符串：Python 的 `"""…"""` 是一个 `tok-string`，跨行也不被拆开
+    - 文本逐字不变：三段的文本拼接与源码逐字相等
+
+场景: 着色在每个语言族都逐字不变
+  标签: critical
+  测试:
+    过滤: test_code_coloring_is_verbatim_in_every_language_family
+    层级: 集成
+  假设 一份围栏样本表，覆盖全部语言族标签（rust/js/ts/python/go/c/clike/sh/sql/lua/haskell/elixir/yaml/json/css/html/纯文本/console 转录/未知标签），每份都含该族的注释形状，Rust 那份含一个转义撇号字面量 `'\''`
+  当 渲染
+  那么 以下各条同时成立：
+    - 逐字不变（逐族）：每一族的 `<code>` 文本与源码逐字相等，且 span 拼接回去也相等——块注释扫描漏回标记会在这里红
+    - 转义撇号是一个字符串：`'\''` 是一个 `tok-string`，不被当成生命周期也不会提前闭合
+
 ### Rule: subagent-row — 子代理行（§3.11）
 
 子代理自己的载荷（文本、工具调用）是 live-only，不进会话文件；生命周期与用量（
