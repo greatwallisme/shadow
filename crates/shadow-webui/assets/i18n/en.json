@@ -147,5 +147,10 @@
   "code.copy": "Copy",
   "code.copied": "Copied",
   "composer.context": "context usage",
-  "composer.contextUsage": "{percent} · {used} / {window}"
+  "composer.contextUsage": "{percent} · {used} / {window}",
+  "turn.copy": "Copy",
+  "turn.retry": "Retry",
+  "composer.model": "model {model}",
+  "composer.effort": "effort {level}",
+  "notice.retryUnavailable": "retry needs an idle turn and a live connection"
 }

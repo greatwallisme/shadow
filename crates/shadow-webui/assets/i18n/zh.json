@@ -147,5 +147,10 @@
   "code.copy": "复制",
   "code.copied": "已复制",
   "composer.context": "上下文占用",
-  "composer.contextUsage": "{percent} · {used} / {window}"
+  "composer.contextUsage": "{percent} · {used} / {window}",
+  "turn.copy": "复制",
+  "turn.retry": "重试",
+  "composer.model": "模型 {model}",
+  "composer.effort": "effort {level}",
+  "notice.retryUnavailable": "重试需要在空闲且已连接时进行"
 }

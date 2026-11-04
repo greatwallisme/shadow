@@ -732,6 +732,45 @@ mod control_face_tests {
     }
 
     #[test]
+    fn test_app_js_approval_card_keyboard_enter_escape_tab() {
+        // Design spec §3.13: Enter allows, Esc denies, Tab cycles between the
+        // card's own two buttons. A second send path would eventually diverge
+        // from the clicks, so all three keys must call the SAME
+        // `sendApprovalDecision` the buttons do.
+        let app_js = include_str!("../assets/app.js");
+        let card = app_js
+            .split("card.addEventListener(\"keydown\"")
+            .nth(1)
+            .expect("the approval card's keyboard arm")
+            .split("// Focus the deny button first")
+            .next()
+            .expect("keyboard body");
+        for key in ["\"Enter\"", "\"Escape\"", "\"Tab\""] {
+            assert!(
+                card.contains(key),
+                "the keyboard face handles {key}: {card}"
+            );
+        }
+        assert_eq!(
+            card.matches("sendApprovalDecision(").count(),
+            2,
+            "Enter and Escape ride the buttons' send path (allow + deny), \
+             not a second one: {card}"
+        );
+        assert!(
+            card.contains("ev.preventDefault()"),
+            "Tab must be trapped inside the card, or focus escapes and the \
+             parked turn waits forever: {card}"
+        );
+        // Settled cards must not keep answering: the card is an audit trace
+        // once decided, and re-sending would rewrite that trace.
+        assert!(
+            card.contains("pendingApproval.settled"),
+            "a settled card ignores the keys: {card}"
+        );
+    }
+
+    #[test]
     fn test_app_js_session_state_surfaces_queue_backlog() {
         let app_js = include_str!("../assets/app.js");
         // The reconnect summary advertises how many asks are parked, front
@@ -1052,7 +1091,17 @@ mod batch6_wu1_face_tests {
                 && app_js.contains("dialog.setAttribute(\"aria-modal\", \"true\")"),
             "the dialog announces itself as modal (webui NU-2/NU-7)"
         );
-        let escape = app_js
+        // The DIALOG's arm, anchored on its own listener: the approval card
+        // has an Escape arm too, and a positional split picked whichever came
+        // first in the file.
+        let dialog = app_js
+            .split("dialog.addEventListener(\"keydown\"")
+            .nth(1)
+            .expect("the question dialog's keyboard arm")
+            .split("function closeQuestionDialog")
+            .next()
+            .expect("keyboard body");
+        let escape = dialog
             .split("ev.key === \"Escape\"")
             .nth(1)
             .expect("escape arm")
@@ -1064,7 +1113,7 @@ mod batch6_wu1_face_tests {
             "Escape is Decline — the same frame the button sends"
         );
         assert!(
-            app_js.contains("ev.key === \"Tab\"") && app_js.contains("focusables[0].focus()"),
+            dialog.contains("ev.key === \"Tab\"") && app_js.contains("focusables[0].focus()"),
             "focus enters the dialog and Tab cycles inside it"
         );
         let onclose = app_js

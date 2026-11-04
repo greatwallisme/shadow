@@ -43,6 +43,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Full,
+        effort: None,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
         events: tokio::sync::broadcast::channel(256).0,
@@ -439,6 +440,7 @@ impl Fixture {
         let state = ServeState {
             auth: configured(token),
             assets: WebAssets::embedded(),
+            effort: None,
             questions: match &self.questions {
                 Some(gate) => Arc::clone(gate),
                 None => Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
@@ -2991,6 +2993,7 @@ async fn test_minimal_webui_shows_marker() {
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Minimal,
+        effort: None,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
         events: tokio::sync::broadcast::channel(256).0,
@@ -4782,6 +4785,7 @@ async fn serve_tree(fixture: &Fixture, root: &std::path::Path) -> std::net::Sock
     let state = ServeState {
         auth: TokenAuth::from_config("t").expect("token"),
         assets: WebAssets::embedded(),
+        effort: None,
         questions: Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),

@@ -102,9 +102,15 @@
       return turn;
     }
 
+    // `at` stamps a user prompt's arrival. A REPLAYED prompt must carry the
+    // event's own timestamp (the caller passes it), because stamping "now"
+    // would relabel an old conversation as this morning's.
     function push(kind, data, turnId) {
       var turn = ensureCurrent(turnId);
       var block = makeBlock(newBlockId(), kind, data);
+      if (kind === "user" && typeof block.data.at !== "number") {
+        block.data.at = Date.now();
+      }
       turn.blocks.push(block);
       return block;
     }

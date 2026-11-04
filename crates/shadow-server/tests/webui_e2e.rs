@@ -64,6 +64,12 @@ struct ServeFixture {
 /// drives a turn — the scripted provider is empty on purpose, so a turn would
 /// fail loudly rather than silently stream nothing.
 async fn start_serve() -> ServeFixture {
+    start_serve_with_effort(None).await
+}
+
+/// The same router with a configured reasoning-effort level: the summary
+/// carries it so the composer can display it read-only.
+async fn start_serve_with_effort(effort: Option<String>) -> ServeFixture {
     let store_dir = TempDir::new().expect("store tempdir");
     let work_dir = TempDir::new().expect("work tempdir");
     let spill_dir = store_dir.path().join("spill");
@@ -109,6 +115,7 @@ async fn start_serve() -> ServeFixture {
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Full,
+        effort,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
         events: tokio::sync::broadcast::channel(256).0,
@@ -519,5 +526,48 @@ async fn test_session_state_carries_the_live_context_pair() {
     assert!(
         context["window"].as_u64().expect("window number") > 0,
         "a live session reports its effective window: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn test_session_state_carries_the_configured_effort() {
+    // The composer displays the reasoning-effort level read-only (design spec
+    // §3.15). It must come from the assembly's resolved `[effort] default` —
+    // the same value the session-end hook receives — not from a second lookup
+    // that could disagree, and `null` when unconfigured so the client can hide
+    // the chip instead of drawing an empty one.
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    async fn summary_with(effort: Option<String>) -> serde_json::Value {
+        let fixture = Arc::new(start_serve_with_effort(effort).await);
+        let url = format!(
+            "ws://{}/ws?token=test-token",
+            fixture.origin.replace("http://", "")
+        );
+        let (mut socket, _response) = tokio_tungstenite::connect_async(
+            url.into_client_request().expect("handshake request builds"),
+        )
+        .await
+        .expect("ws connect");
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("the summary arrives")
+            .expect("a frame")
+            .expect("a text frame");
+        serde_json::from_str(&frame.into_text().expect("text")).expect("json")
+    }
+
+    let configured = summary_with(Some("high".to_owned())).await;
+    assert_eq!(
+        configured["effort"], "high",
+        "the configured level rides the summary: {configured}"
+    );
+    let absent = summary_with(None).await;
+    assert_eq!(
+        absent["effort"],
+        serde_json::Value::Null,
+        "an unconfigured effort is JSON null (not an empty string, which would \
+         render as an empty chip): {absent}"
     );
 }

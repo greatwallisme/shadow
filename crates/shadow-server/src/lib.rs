@@ -117,6 +117,14 @@ pub struct ServeState {
     /// session this instance creates records it in its header, and the
     /// `/meta` face renders it for the WebUI marker.
     pub startup_profile: shadow_protocol::StartupProfile,
+    /// The session's reasoning-effort level, resolved at assembly from the
+    /// config (`[effort] default`) — `None` when the config declares none.
+    ///
+    /// Read-only on the remote surface: the composer displays it next to the
+    /// model, and there is deliberately no switch frame. Changing the effort
+    /// mid-session changes the request prefix, which is the one thing this
+    /// repository must never do silently (the cache-hit invariant).
+    pub effort: Option<String>,
     /// Session-wide monotonic event counter backing every WS frame's `seq`
     /// (HLD §2.2 append order). Shared across connections so a reconnect
     /// continues the session order instead of restarting at zero (contract
@@ -176,6 +184,7 @@ impl Clone for ServeState {
             connections: Arc::clone(&self.connections),
             shutting_down: Arc::clone(&self.shutting_down),
             startup_profile: self.startup_profile,
+            effort: self.effort.clone(),
             event_seq: Arc::clone(&self.event_seq),
             driver: Arc::clone(&self.driver),
             events: self.events.clone(),
@@ -1279,6 +1288,10 @@ fn session_state_summary(state: &ServeState) -> serde_json::Value {
             "used": context_used,
             "window": context_window,
         },
+        // The configured effort level, displayed beside the model in the
+        // composer. `null` (not "") when unset: an empty string would render
+        // as an empty chip, and the client hides the chip on null.
+        "effort": state.effort,
         "pending_approval": state.approvals.pending().map(|ask| {
             serde_json::json!({
                 "permission_kind": ask.permission_kind,

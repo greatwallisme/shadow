@@ -230,6 +230,11 @@ pub async fn run(
         // Contract 205: the profile every session this process creates
         // records — the WebUI meta face renders it.
         startup_profile,
+        // The resolved `[effort] default`, displayed read-only beside the
+        // model in the WebUI composer (design spec §3.15). Read from the same
+        // resolution the session-end identity export uses, so the two faces
+        // cannot disagree about which level this process runs at.
+        effort: serve_effort.clone(),
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(runner),
         // SER-3 (2026-10-05 批3c修订): the session-wide event bus the
@@ -261,6 +266,13 @@ pub async fn run(
     // configured budgets, and the process exits with a complete session
     // file (the drain's close-out pairs an abandoned DreamStarted, the H-3
     // revision).
+    // Both exit arms fire the same funnel; the inputs are read once.
+    let exit_session_end = (
+        &session_end_runner,
+        &serve_cwd,
+        &serve_session,
+        serve_effort.as_deref(),
+    );
     let exit_code = tokio::select! {
         // SER-5 (批4c1): the startup lines print INSIDE the server future,
         // after the listener has actually bound — a bind failure (port
@@ -278,13 +290,8 @@ pub async fn run(
             // SAME session_end funnel as the signal arm — the session exists
             // (the assembly created it) even when the listener dies (bind /
             // accept failure), and the pre-fix shape exited without the fire.
-            fire_serve_session_end(
-                &session_end_runner,
-                &serve_cwd,
-                &read_session(&serve_session),
-                serve_effort.as_deref(),
-            )
-            .await;
+            let (runner, cwd, session, effort) = exit_session_end;
+            fire_exit_session_end(runner, cwd, session, effort).await;
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -301,13 +308,8 @@ pub async fn run(
             // reload, so boot config IS the live hooks; the agent handle
             // is gone with the server future). A failure is a warning
             // line, never a blocked exit.
-            fire_serve_session_end(
-                &session_end_runner,
-                &serve_cwd,
-                &read_session(&serve_session),
-                serve_effort.as_deref(),
-            )
-            .await;
+            let (runner, cwd, session, effort) = exit_session_end;
+            fire_exit_session_end(runner, cwd, session, effort).await;
             ExitCode::SUCCESS
         }
     };
@@ -400,6 +402,19 @@ fn build_session_face(
 fn resolve_workspace_root(cwd: &std::path::Path) -> Result<std::path::PathBuf, String> {
     cwd.canonicalize()
         .map_err(|error| format!("workspace root {} is not readable: {error}", cwd.display()))
+}
+
+/// The exit funnel both `run` arms use (contract 229): the server future and
+/// the shutdown signal must fire the SAME session_end hook with the SAME
+/// inputs, so the two calls live here instead of being written twice and
+/// drifting.
+async fn fire_exit_session_end(
+    runner: &std::sync::Arc<shadow_hooks::HookRunner>,
+    cwd: &std::path::Path,
+    session: &shadow_server::driver::SessionPointer,
+    effort: Option<&str>,
+) {
+    fire_serve_session_end(runner, cwd, &read_session(session), effort).await;
 }
 
 /// Reads the current session id from the shared pointer cell.

@@ -211,6 +211,17 @@
       return row;
     }
 
+    // `HH:MM · 你`. The clock is the block's own timestamp when it has one (a
+    // replayed prompt carries the event's `ts`); a live prompt without one
+    // shows only the speaker rather than a fabricated time.
+    function userMetaText(block) {
+      var who = t("turn.you");
+      if (typeof block.data.at === "number") {
+        return formatClock(block.data.at) + " · " + who;
+      }
+      return who;
+    }
+
     // Assistant text is markdown. The renderer is a separate asset so its
     // security rules (no HTML interpretation, protocol allow-list) live in one
     // auditable place; this function only mounts its output.
@@ -419,7 +430,7 @@
             bubble.textContent = block.data.text || "";
           }
           var metaNode = node.querySelector(".user-meta");
-          var metaText = t("turn.you");
+          var metaText = userMetaText(block);
           if (metaNode && metaNode.textContent !== metaText) {
             metaNode.textContent = metaText;
           }
@@ -592,8 +603,29 @@
       return head;
     }
 
-    // The turn tail: the usage pills. Returns null when the turn reported no
-    // usage — an empty stats row ("0 tokens") is more misleading than none.
+    // Copies the turn's assistant prose (never the usage pills: the reader
+    // wants the answer, not the statistics).
+    function copyTurnText(turn) {
+      var parts = [];
+      for (var i = 0; i < turn.blocks.length; i += 1) {
+        var block = turn.blocks[i];
+        if (block.kind === "assistant" && typeof block.data.text === "string") {
+          parts.push(block.data.text);
+        }
+      }
+      var text = parts.join("\n\n");
+      var done = function () {};
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(done, function () {});
+      }
+      if (typeof opts.onCopyTurn === "function") {
+        opts.onCopyTurn(turn);
+      }
+    }
+
+    // The turn tail: usage pills plus the two actions that have a real
+    // destination. Returns null when the turn reported no usage AND has no
+    // actions — an empty stats row ("0 tokens") is more misleading than none.
     function buildTurnTail(turn, ordinal) {
       if (turn.usage === null || typeof turn.usage !== "object") {
         return null;
@@ -623,6 +655,32 @@
         pill.textContent = pills[i];
         tail.appendChild(pill);
       }
+      // The action row. Copy is local; retry hands the turn back to the app
+      // (the renderer owns no socket, and a retry with nowhere to go is a
+      // submission that silently vanishes).
+      var actions = document.createElement("span");
+      actions.className = "turn-actions";
+      var copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "turn-action";
+      copy.setAttribute("data-action", "copy");
+      copy.textContent = t("turn.copy");
+      copy.addEventListener("click", function () {
+        copyTurnText(turn);
+      });
+      var retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "turn-action";
+      retry.setAttribute("data-action", "retry");
+      retry.textContent = t("turn.retry");
+      retry.addEventListener("click", function () {
+        if (typeof opts.onRetryTurn === "function") {
+          opts.onRetryTurn(turn);
+        }
+      });
+      actions.appendChild(copy);
+      actions.appendChild(retry);
+      tail.appendChild(actions);
       return tail;
     }
 

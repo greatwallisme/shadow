@@ -213,22 +213,27 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     - 文案跟随协议显示文本：跟随同一份显示文本，不自建一套措辞
     - 停止态发取消帧：发出 cancel 帧（而不是再发一次提交）
 
-场景: 审批卡发审批帧且结算摘掉 pending 等 5 项见证
+场景: 审批卡发审批帧且结算摘掉 pending 等 6 项见证
   测试:
     过滤: test_app_js_permission_dialog_sends_approval_frame
     过滤: test_app_js_approval_card_settle_flips_pending_class
+    过滤: test_app_js_approval_card_keyboard_enter_escape_tab
     过滤: test_app_js_question_dialog_guards_and_ready_state
     过滤: test_app_js_question_options_guard_and_backlog_badge
     过滤: test_app_js_session_state_restores_controls
     过滤: test_app_js_session_state_surfaces_queue_backlog
     层级: 单元
-  假设 审批卡发审批帧且结算摘掉 pending：一个待审批的权限请求卡；提问对话框的守卫与就绪态：非数组 `questions`、缺失选项、以及有待答积压；会话状态恢复控件与积压：一次重连后的会话状态帧；索引的可访问性标签与实时区：内嵌索引文档；样式表层：内嵌样式表
-  当 审批卡发审批帧且结算摘掉 pending：用户作出决定并结算；提问对话框的守卫与就绪态：渲染对话框；会话状态恢复控件与积压：应用；索引的可访问性标签与实时区：检查可访问性标记；样式表层：检查变量与工具卡片面
+  假设 审批卡发审批帧且结算摘掉 pending：一个待审批的权限请求卡；键盘面：一张未结算的审批卡；提问对话框的守卫与就绪态：非数组 `questions`、缺失选项、以及有待答积压；会话状态恢复控件与积压：一次重连后的会话状态帧；索引的可访问性标签与实时区：内嵌索引文档；样式表层：内嵌样式表
+  当 审批卡发审批帧且结算摘掉 pending：用户作出决定并结算；键盘面：按 Enter / Escape / Tab；提问对话框的守卫与就绪态：渲染对话框；会话状态恢复控件与积压：应用；索引的可访问性标签与实时区：检查可访问性标记；样式表层：检查变量与工具卡片面
   那么 以下各条同时成立：
     - 审批卡发审批帧且结算摘掉 pending：发出审批帧，且结算后摘除 pending class（否则一张已决的卡看起来仍在等待）
+    - 键盘面：Enter 走「允许」、Escape 走「拒绝」（与点按钮同一条发送路径，不是第二套逻辑）；
+      Tab 只在自己这张卡的两个按钮之间循环，不把焦点放走进而让持卡人按到别处；
+      已结算的卡不再响应这三个键（否则审计痕迹会被再编辑一次）
     - 提问对话框的守卫与就绪态：不抛 TypeError，选项渲染有守卫，积压显示徽标
     - 会话状态恢复控件与积压：控件按状态恢复（该停的停、该发的发），队列积压被呈现出来
-    - 索引的可访问性标签与实时区：交互控件带标签，时间线区域标注为实时区
+    - 索引的可访问性标签与实时区：交互控件带标签，时间线区域标注为文本区（**不是** live region：
+      逐 token 播报会让屏幕阅读器无法使用；状态变化有独立的 `#live-status`）
     - 样式表层：主题变量与工具卡片的样式面在场（UI 契约的一部分）
 
 ### Rule: session-sidebar — 会话侧栏（Phase 3）
@@ -480,16 +485,22 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
 `turn_usage` 事件此前完全不渲染，于是**缓存命中率在界面上不可见**——而本仓的硬红线是稳态
 命中率 ≥ 99%。这个指标必须在界面上能看到。
 
-场景: 回合尾显示用量与缓存命中率 等 2 项见证
+场景: 回合尾显示用量与缓存命中率 等 3 项见证
   标签: critical
   测试:
     过滤: test_render_turn_tail_shows_usage_and_cache_hit
     过滤: test_render_turn_tail_omits_absent_usage
+    过滤: test_render_turn_tail_copies_and_retries
     层级: 集成
-  假设 回合尾显示用量与缓存命中率：一条带 `prompt_cache_hit_tokens` 与 `completion_tokens` 的 `turn_usage`；一条没有 usage 的回合
-  当 渲染回合尾
-  那么 命中率按 `hit / (hit + miss)` 算出并带 `%`，输入输出与缓存并列；没有 usage 的回合不显示
-    空的统计行（「0 tokens」比没有更误导）
+  假设 回合尾显示用量与缓存命中率：一条带 `prompt_cache_hit_tokens` 与 `completion_tokens` 的 `turn_usage`；一条没有 usage 的回合；一个已完成的回合带动作行
+  当 渲染回合尾；点击复制；点击重试
+  那么 以下各条同时成立：
+    - 统计：命中率按 `hit / (hit + miss)` 算出并带 `%`，输入输出与缓存并列；没有 usage 的回合
+      不显示空的统计行（「0 tokens」比没有更误导）
+    - 复制：复制该回合的助手正文（不含统计药丸）
+    - 重试：用该回合的用户提示词重新提交一条 `user_input`——这是零 wire 变更的重发，
+      所以断线与回合在飞时都必须禁用（否则按一下就是一次没有去处的提交）
+    - 规格里的第三个动作「反馈」全仓没有落点，本实现**不造空按钮**，作为已知缺口记录
 
 ### Rule: composer-input — 输入项（Phase 5，解 P2-1/P2-2/P2-3）
 
@@ -519,6 +530,23 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
   当 处理
   那么 粘贴的图片进入附件托盘（与选择文件同一条路径）；插话渲染成「已排队 · 下一请求生效」的一条，
     而不是与普通消息同形——否则用户无法判断插话是否落地
+
+场景: 工具条只读显示模型与 effort 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_composer_shows_the_model_and_effort_read_only
+    过滤: test_composer_focus_ring_uses_the_accent_token
+    层级: 集成
+  假设 工具条只读显示模型与 effort：当前会话行的 `model` 与摘要帧的 `effort`；输入卡获得焦点
+  当 渲染工具条；聚焦输入框
+  那么 以下各条同时成立：
+    - 只读：模型与 effort 以文本显示，控件是 `span` 而不是 `select`/`button`——切换模型或 effort
+      需要新的 wire 面与会话中途换模型的能力（缓存前缀会整段失效），本轮不做。
+      模型取自会话列表行的 `model`（存储自己解析的名字），effort 取自摘要帧（服务端契约
+      `effort-face` 钉住它来自装配时的同一次解析）
+    - effort 缺席不显示空壳：未配置 effort 时该行不出现，而不是显示一个空标签
+    - 焦点光环：`:focus-within` 时边框走 `--accent` 并叠 3px `--accent-soft` 光环（只在焦点时出现，
+      不是常驻的强调）
 
 ### Rule: i18n — 中英双语（裁决 4，Phase 5）
 

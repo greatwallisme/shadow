@@ -262,6 +262,24 @@ Web UI 的输入条要画上下文环（`46% · 460k / 1M`，>70% 警告、>90% 
     （活的会话上不会是 0——客户端把 0 读作「尚未发布」）。渲染侧的见证是
     shadow-webui 合约的 `context-ring` 场景，不在此处重复认领
 
+### Rule: effort-face — 状态摘要携带只读的 effort（Web UI §3.15）
+
+输入条把推理档位显示在模型旁边，且**只读**：改档位要新的 wire 面，而会话中途换档会改请求前缀
+（缓存前缀稳定是第一法则）。
+
+值必须来自装配时解析的 `[effort] default`——与 session_end 钩子拿到的是同一次解析，
+两个面才不会对「这个进程跑在哪一档」各说各话。未配置时是 JSON `null` 而不是空串：
+客户端据此隐藏 chip，空串会渲染成一个空标签。
+
+场景: 摘要帧携带配置的 effort
+  标签: critical
+  测试:
+    过滤: test_session_state_carries_the_configured_effort
+    层级: 集成
+  假设 一个配置了 `[effort] default = "high"` 的 serve 进程，以及一个未配置的进程
+  当 各自读取首帧 session_state
+  那么 配置时 `effort` 等于该值；未配置时是 JSON `null`（不是空串）
+
 ### Rule: metrics-endpoint — /metrics 端点
 
 场景: 无 token 拒绝 等 3 项见证

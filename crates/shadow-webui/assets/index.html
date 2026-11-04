@@ -88,22 +88,36 @@
            is queued, not sent, and this strip is how the reader knows it
            landed instead of silently vanishing. -->
       <div id="queue" class="queue" aria-live="polite" hidden></div>
+      <!-- The composer card: the visual frame that owns the focus ring
+           (design spec §3.15). The form inside it is the layout; the card is
+           what `:focus-within` styles, because the ring has to wrap the
+           toolbar and the field together. -->
       <form id="composer">
+      <div class="composer-card">
         <div id="attachments" aria-label="待发送的图片" data-i18n-attr="aria-label:composer.attachments"></div>
         <!-- A textarea, not an input: Shift+Enter has to insert a newline, and
              an <input> cannot hold one. Height grows with the content up to a
              cap (design spec §3.15). -->
         <textarea id="message" rows="1" placeholder="给远程会话发一条消息" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
         <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-        <button type="button" id="attach" data-i18n="composer.attach">附件</button>
-        <!-- The context ring (design spec §3.15): the same live pair the TUI
-             footer reads. A zero window means "not published yet", and the
-             ring says so rather than drawing 0% used. -->
-        <div id="context-ring" class="context-ring" role="img" hidden aria-label="" data-i18n-attr="aria-label:composer.context">
-          <span class="ring" aria-hidden="true"></span>
-          <span id="context-text" class="context-text"></span>
+        <!-- The toolbar: read-only facts on the left (design spec §3.15),
+             live readings and actions on the right. Model and effort are
+             spans on purpose — switching either needs a wire face and a
+             mid-session model swap, which would invalidate the cache prefix. -->
+        <div class="composer-toolbar">
+          <span id="composer-model" class="composer-chip"></span>
+          <span id="composer-effort" class="composer-chip" hidden></span>
+          <button type="button" id="attach" data-i18n="composer.attach">附件</button>
+          <!-- The context ring: the same live pair the TUI footer reads. A
+               zero window means "not published yet", and the ring says so
+               rather than drawing 0% used. -->
+          <div id="context-ring" class="context-ring" role="img" hidden aria-label="" data-i18n-attr="aria-label:composer.context">
+            <span class="ring" aria-hidden="true"></span>
+            <span id="context-text" class="context-text"></span>
+          </div>
+          <button type="submit" class="composer-send" data-i18n="composer.send">发送</button>
         </div>
-        <button type="submit" data-i18n="composer.send">发送</button>
+      </div>
       </form>
     </main>
     <!-- The right rail: changes / files / output (design spec §3.16). Its

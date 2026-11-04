@@ -598,6 +598,36 @@ body {
   background: var(--diff-add-bg);
 }
 
+/* The tail's actions (design spec §3.12). Quiet until hovered: they are a
+   convenience, and a row of bordered buttons would compete with the pills the
+   reader actually came for. */
+.turn-actions {
+  display: inline-flex;
+  gap: var(--sp-2);
+  margin-left: var(--sp-2);
+}
+
+.turn-action {
+  padding: 1px var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+}
+
+.turn-action:hover {
+  color: var(--fg-primary);
+  border-color: var(--border-default);
+}
+
+.turn-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* ===== density tiers (design spec §3.2.1 / §3.17) =====
    The tier is ONE attribute on #transcript and everything below is CSS
    selectors: switching a tier moves no DOM node. Three rules, in this order —
@@ -1050,13 +1080,51 @@ body {
 
 /* ===== composer ===== */
 #composer {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-3);
   flex: none;
   padding: var(--sp-4) var(--sp-6) var(--sp-5);
   border-top: 1px solid var(--border-subtle);
 }
+
+/* The composer card (design spec §3.15): 16px radius, strong border, level-2
+   shadow. The focus ring lives HERE, not on the textarea: it has to wrap the
+   toolbar and the field as one surface, and it must appear only while the
+   operator is typing — a permanently tinted border reads as a warning. */
+.composer-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4) var(--sp-3);
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-composer);
+  box-shadow: var(--shadow-lv2);
+  /* No transition on the ring: the focus state must be visible the instant
+     the operator is in the field, and an animated value is also what the
+     screenshot gate measures (it caught a half-faded ring). */
+}
+
+.composer-card:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-lv2);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+/* A read-only fact, not a control: no border, no hover, no caret. */
+.composer-chip {
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-chip[hidden] { display: none; }
 
 /* The composer field: a textarea whose height follows its content between a
    two-line floor and a 240px cap (design spec §3.15). `resize: none` because
@@ -1070,9 +1138,10 @@ body {
   font: inherit;
   line-height: var(--lh-content);
   color: var(--fg-primary);
-  background: var(--bg-card);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-composer);
+  /* Inside the card: no second frame around the field. */
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-card);
   resize: none;
   overflow-y: auto;
 }
@@ -1110,10 +1179,12 @@ body {
 
 .queue-note { font-size: var(--fs-11); color: var(--fg-caption); }
 
+/* The card owns the ring now: a second ring on the field would draw two
+   concentric glows around the same focus. */
 #message:focus-visible {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--border-default);
+  box-shadow: none;
 }
 
 #composer button {
@@ -1134,6 +1205,27 @@ body {
   background: var(--accent);
   border-color: var(--accent);
 }
+
+/* The send key: 32px and never shrunk (design spec §3.15). A flex-shrinkable
+   button on a 390px phone collapsed to a sliver, which is why the rule is
+   explicit rather than inherited. */
+#composer button.composer-send {
+  height: 32px;
+  margin-left: 0;
+  flex: none;
+  white-space: nowrap;
+}
+
+/* The toolbar's own buttons are 32px too: a 40px "Attach" beside a 32px
+   "Send" reads as two different control weights on one row. */
+#composer .composer-toolbar button {
+  height: 32px;
+  padding: 0 var(--sp-4);
+  font-size: var(--fs-12);
+}
+
+/* The reading sits at the far right of the row, the actions before it. */
+#composer .context-ring { margin-left: auto; }
 
 /* The context ring (design spec §3.15): an 18px conic-gradient arc plus the
    `46% · 460k / 1M` reading. The colour thresholds mirror the TUI's
@@ -1550,6 +1642,18 @@ body {
   /* The rail is a locator for a long session; on a phone it costs more width
      than it saves (design spec §1.3). */
   .turn-rail { display: none; }
+  /* The density switcher is four words that wrap to a vertical column below
+     this width (design spec §1.3 names it with the rail). */
+  .density-switch { display: none; }
+  #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
   #transcript { padding: var(--sp-5) var(--sp-4) var(--sp-3); }
   #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
+}
+
+/* Below 520px the approval card keeps only the core facts (design spec §1.3):
+   the permission kind is context, the tool name and the command are the
+   decision. */
+@media (max-width: 520px) {
+  .approval-kind { display: none; }
+  .approval-text { max-height: 64px; }
 }

@@ -115,6 +115,9 @@
   var renderer = ShadowRender.create({
     onLoadEarlier: function () {
       loadEarlier();
+    },
+    onRetryTurn: function (turn) {
+      retryTurn(turn);
     }
   });
   // The presentation tier: one container attribute, CSS does the folding.
@@ -338,6 +341,29 @@
       actions.appendChild(deny);
       actions.appendChild(allow);
       card.appendChild(actions);
+      // Keyboard face (design spec §3.13): Enter allows, Esc denies, Tab
+      // cycles BETWEEN these two buttons. It rides the same send path as the
+      // clicks — a second, parallel path would eventually diverge. Tab is
+      // trapped because a card that hands focus back to the page makes
+      // "answer this" optional, and the parked turn waits forever.
+      card.addEventListener("keydown", function (ev) {
+        if (pendingApproval === null || pendingApproval.settled) {
+          return;
+        }
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          sendApprovalDecision(true);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          sendApprovalDecision(false);
+        } else if (ev.key === "Tab") {
+          ev.preventDefault();
+          var next = document.activeElement === deny ? allow : deny;
+          next.focus();
+        }
+      });
+      // Focus the deny button first: the safe default is the focused one.
+      deny.focus();
     }
     approvalSlot.appendChild(card);
   }
@@ -877,6 +903,7 @@
     if (event.context && typeof event.context === "object") {
       renderContextRing(event.context.used, event.context.window);
     }
+    renderComposerEffort(event.effort);
     turnRunning = event.turn_in_flight === true;
     stopPending = false;
     renderSendButton();
@@ -1092,7 +1119,14 @@
         var shown = typeof kind.display_text === "string" && kind.display_text !== ""
           ? kind.display_text
           : kind.text || "";
-        model.push("user", { text: shown }, turnId);
+        // The clock the bubble shows is the PROMPT's own time, not the
+        // replay's: an old conversation must not read as this morning's.
+        var promptedAt = typeof event.ts === "string" ? Date.parse(event.ts) : NaN;
+        model.push(
+          "user",
+          isNaN(promptedAt) ? { text: shown } : { text: shown, at: promptedAt },
+          turnId
+        );
       }
       model.closeStreaming();
     } else if (event.type === "error") {
@@ -1464,6 +1498,10 @@
       // issued before any frame is processed — `replayInFlight` makes the
       // frame path wait for it instead of racing it.
       sessions.load().then(function () {
+        var current = sessions.current();
+        if (current !== null) {
+          renderComposerModel(current.model);
+        }
         return replay(sessions.currentId());
       });
     };
@@ -1771,6 +1809,62 @@
     }
   );
 
+  // The read-only composer facts (design spec §3.15). The model comes from the
+  // session list row (the store's own resolution), the effort from the
+  // summary frame. Neither is a control: switching them needs a wire face and
+  // a mid-session model swap, which would invalidate the cache prefix.
+  function renderComposerModel(modelName) {
+    var chip = document.getElementById("composer-model");
+    if (chip === null) {
+      return;
+    }
+    if (typeof modelName !== "string" || modelName === "") {
+      chip.hidden = true;
+      return;
+    }
+    chip.hidden = false;
+    chip.textContent = t("composer.model", { model: modelName });
+  }
+
+  function renderComposerEffort(level) {
+    var chip = document.getElementById("composer-effort");
+    if (chip === null) {
+      return;
+    }
+    if (typeof level !== "string" || level === "") {
+      // An unconfigured effort renders no empty shell.
+      chip.hidden = true;
+      chip.textContent = "";
+      return;
+    }
+    chip.hidden = false;
+    chip.textContent = t("composer.effort", { level: level });
+  }
+
+  // Re-submits a settled turn's own prompt. Zero wire change: it is the same
+  // `user_input` the composer sends. Refused while disconnected or with a
+  // turn in flight — a retry with nowhere to go must not look like it worked.
+  function retryTurn(turn) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || turnRunning) {
+      pushNotice(t("notice.retryUnavailable"), "notice");
+      return;
+    }
+    var prompt = null;
+    for (var i = 0; i < turn.blocks.length; i += 1) {
+      if (turn.blocks[i].kind === "user") {
+        prompt = turn.blocks[i].data.text;
+        break;
+      }
+    }
+    if (typeof prompt !== "string" || prompt === "") {
+      pushNotice(t("notice.retryUnavailable"), "notice");
+      return;
+    }
+    ws.send(JSON.stringify({ type: "user_input", text: prompt }));
+    model.push("user", { text: prompt });
+    flush();
+  }
+
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
   localizeDocument();
@@ -1778,7 +1872,12 @@
   renderApproval();
   // The sidebar does not need the socket: render it as soon as the page opens
   // so a stalled handshake still shows where you are.
-  sessions.load();
+  sessions.load().then(function () {
+    var current = sessions.current();
+    if (current !== null) {
+      renderComposerModel(current.model);
+    }
+  });
   // The file panel reads the workspace tree once at startup; a failure leaves
   // the panel's empty state in place rather than blanking the rail.
   sessions

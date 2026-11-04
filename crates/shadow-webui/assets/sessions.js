@@ -290,6 +290,16 @@
       currentId: function () {
         return state.currentId;
       },
+      // The row this process is driving. The composer displays its model
+      // read-only: the store resolved that name, so the page never guesses.
+      current: function () {
+        for (var i = 0; i < state.rows.length; i += 1) {
+          if (state.rows[i].id === state.currentId) {
+            return state.rows[i];
+          }
+        }
+        return null;
+      },
       rows: function () {
         return state.rows;
       }

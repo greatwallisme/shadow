@@ -56,6 +56,16 @@ async fn start_serve() -> Fixture {
 /// the newest page is bounded at 200 events, so 70 turns force a real `before=`
 /// request.
 async fn start_serve_with_history(turns: usize) -> Fixture {
+    start_serve_full(turns, None).await
+}
+
+/// The router with a configured reasoning-effort level (design spec §3.15):
+/// the composer displays it read-only, so the summary must carry it.
+async fn start_serve_with_effort(effort: Option<&str>) -> Fixture {
+    start_serve_full(0, effort.map(str::to_owned)).await
+}
+
+async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
     let store_dir = tempfile::tempdir().expect("store tempdir");
     let work_dir = tempfile::tempdir().expect("work tempdir");
     let spill_dir = store_dir.path().join("spill");
@@ -124,6 +134,7 @@ async fn start_serve_with_history(turns: usize) -> Fixture {
         connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Full,
+        effort,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
         events: tokio::sync::broadcast::channel(256).0,
@@ -2371,5 +2382,240 @@ fn test_context_ring_reads_the_live_pair_from_the_server() {
     assert!(
         !parsed["label"].as_str().expect("label").is_empty(),
         "the ring has an accessible name (it is a role=img): {parsed}"
+    );
+}
+
+#[test]
+fn test_render_turn_tail_copies_and_retries() {
+    // Two actions on a settled turn. Both are zero-wire: copy is the
+    // clipboard, retry re-submits the turn's own prompt. The retry seam is a
+    // callback because the renderer must not own the socket — and because a
+    // retry that fires while disconnected is a submission with nowhere to go.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r#"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var copied = [];
+        var retried = [];
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create({
+          onCopyTurn: function (turn) { copied.push(turn.id); },
+          onRetryTurn: function (turn) { retried.push(turn.id); }
+        });
+        model.startTurn('t1');
+        model.push('user', { text: 'please fix the parser' }, 't1');
+        model.appendText('assistant', 'done', 't1');
+        model.setUsage({ prompt_cache_hit_tokens: 90, prompt_cache_miss_tokens: 10, completion_tokens: 5 }, 't1');
+        model.settleTurn('t1');
+        renderer.schedule(model);
+        renderer.draw();
+        var tail = transcript.querySelector('[data-turn-id="t1"] .turn-tail');
+        var buttons = tail ? tail.querySelectorAll('.turn-action') : [];
+        var labels = [];
+        for (var i = 0; i < buttons.length; i += 1) { labels.push(buttons[i].getAttribute('data-action')); }
+        for (var j = 0; j < buttons.length; j += 1) { buttons[j].click(); }
+        return JSON.stringify({
+          labels: labels,
+          copied: copied,
+          retried: retried,
+          pills: tail ? tail.querySelectorAll('.turn-tail-pill').length : 0
+        });
+      })()"#;
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let labels: Vec<&str> = parsed["labels"]
+        .as_array()
+        .expect("labels")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["copy", "retry"],
+        "the tail carries exactly the two actions that have a real destination: {parsed}"
+    );
+    assert_eq!(
+        parsed["copied"],
+        serde_json::json!(["t1"]),
+        "copy names the turn it copied: {parsed}"
+    );
+    assert_eq!(
+        parsed["retried"],
+        serde_json::json!(["t1"]),
+        "retry names the turn it re-submits: {parsed}"
+    );
+    assert!(
+        parsed["pills"].as_u64().expect("pills") >= 1,
+        "the actions share the tail with the usage pills, they do not replace them: {parsed}"
+    );
+}
+
+#[test]
+fn test_composer_shows_the_model_and_effort_read_only() {
+    // Read-only on purpose: switching either needs a wire face and a
+    // mid-session model swap (which would invalidate the whole cache prefix).
+    // A `select` here would promise a control that does not exist.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let with_effort = rt.block_on(start_serve_with_effort(Some("high")));
+    let mut browser = open_page(&rt, &with_effort).expect("open page");
+    rt.block_on(browser.wait_for(
+        "document.getElementById('composer-model').textContent !== ''",
+        std::time::Duration::from_secs(15),
+    ))
+    .unwrap_or_else(|error| panic!("the model chip never filled: {error}"));
+    let script = r"(function () {
+        var model = document.getElementById('composer-model');
+        var effort = document.getElementById('composer-effort');
+        return JSON.stringify({
+          modelTag: model.tagName.toLowerCase(),
+          model: model.textContent,
+          effortTag: effort.tagName.toLowerCase(),
+          effort: effort.textContent,
+          effortHidden: effort.hidden,
+          selects: document.querySelectorAll('#composer select, #composer button[data-switch]').length
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["modelTag"], "span",
+        "the model is a label, not a control: {parsed}"
+    );
+    assert!(
+        !parsed["model"].as_str().expect("model").is_empty(),
+        "the model name is shown: {parsed}"
+    );
+    assert_eq!(
+        parsed["effortTag"], "span",
+        "effort is a label too: {parsed}"
+    );
+    assert!(
+        parsed["effort"].as_str().expect("effort").contains("high"),
+        "the configured effort shows: {parsed}"
+    );
+    assert_eq!(parsed["effortHidden"], false, "{parsed}");
+    assert_eq!(parsed["selects"], 0, "no switcher is advertised: {parsed}");
+
+    // The absent half: an unconfigured effort renders no empty shell.
+    let no_effort = rt.block_on(start_serve_with_effort(None));
+    let mut other = open_page(&rt, &no_effort).expect("open page");
+    rt.block_on(other.wait_for(
+        "document.getElementById('composer-model').textContent !== ''",
+        std::time::Duration::from_secs(15),
+    ))
+    .expect("model chip fills");
+    let probe = rt
+        .block_on(other.evaluate(
+            "JSON.stringify({ hidden: document.getElementById('composer-effort').hidden })",
+        ))
+        .expect("evaluate");
+    let absent: serde_json::Value =
+        serde_json::from_str(probe.as_str().expect("string")).expect("json");
+    assert_eq!(
+        absent["hidden"], true,
+        "an unconfigured effort leaves no empty chip: {absent}"
+    );
+}
+
+#[test]
+fn test_composer_focus_ring_uses_the_accent_token() {
+    // The focus ring is the only affordance that says "you are typing here";
+    // it must be the accent token (a literal colour would not follow the
+    // theme) and it must appear on focus, not sit there permanently.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // Async: the ring has a 120ms transition, so an immediate read catches a
+    // half-faded value and would pass or fail by timing. Focus moves to a
+    // control OUTSIDE the card for the "unfocused" reading — blurring in place
+    // leaves `:focus-within` matching when the document has no other target.
+    let script = r"(async function () {
+        var card = document.querySelector('.composer-card');
+        var input = document.getElementById('message');
+        document.getElementById('debug-toggle').focus();
+        await new Promise(function (r) { setTimeout(r, 250); });
+        var before = getComputedStyle(card).borderColor;
+        input.focus();
+        await new Promise(function (r) { setTimeout(r, 250); });
+        var after = getComputedStyle(card).borderColor;
+        var ring = getComputedStyle(card).boxShadow;
+        var accent = getComputedStyle(document.documentElement).getPropertyValue('--accent-soft').trim();
+        return JSON.stringify({
+          before: before,
+          after: after,
+          ring: ring,
+          changed: before !== after,
+          accentDeclared: accent !== ''
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["accentDeclared"], true,
+        "the accent-soft token exists for the ring: {parsed}"
+    );
+    assert_eq!(
+        parsed["changed"], true,
+        "focusing the field changes the card's border to the accent token: {parsed}"
+    );
+    assert_ne!(
+        parsed["ring"], "none",
+        "the focus ring is a real shadow, not just a colour swap: {parsed}"
+    );
+}
+
+#[test]
+fn test_user_row_shows_time_and_who() {
+    // §3.4: the bubble carries `HH:MM · 你` underneath. The meta is a sibling
+    // of the bubble, so it never becomes part of the copied prompt.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('t1');
+        model.push('user', { text: 'hello there' }, 't1');
+        model.settleTurn('t1');
+        renderer.schedule(model);
+        renderer.draw();
+        var row = transcript.querySelector('.user-row');
+        var bubble = row.querySelector('.event.user');
+        var meta = row.querySelector('.user-meta');
+        return JSON.stringify({
+          hasRow: row !== null,
+          bubble: bubble.textContent,
+          meta: meta.textContent,
+          metaHasClock: /\d{1,2}:\d{2}/.test(meta.textContent),
+          metaSeparate: bubble.textContent.indexOf(meta.textContent) < 0
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["hasRow"], true, "{parsed}");
+    assert_eq!(parsed["bubble"], "hello there", "{parsed}");
+    assert_eq!(
+        parsed["metaHasClock"], true,
+        "the meta line carries the send time: {parsed}"
+    );
+    assert!(
+        parsed["meta"].as_str().expect("meta").contains('你'),
+        "the meta line says who spoke: {parsed}"
+    );
+    assert_eq!(
+        parsed["metaSeparate"], true,
+        "the meta never leaks into the bubble's text (copy/paste stays clean): {parsed}"
     );
 }
