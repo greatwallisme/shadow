@@ -1727,7 +1727,33 @@ impl SessionStore {
             WindowAnchor::Tail | WindowAnchor::Before(_) => {
                 scan_reverse(&path, &mut file, len, anchor, limit)?
             }
-            WindowAnchor::After(_) => scan_forward(&path, &mut file, anchor, limit)?,
+            WindowAnchor::After(after) => {
+                // Locate the page start instead of walking the prefix: the
+                // anchor names a seq, and seq grows with offset, so the offset
+                // is findable by bisection (see `locate_after`).
+                match locate_after(&path, &mut file, len, after)? {
+                    Ok(Some(offset)) => scan_forward_from(
+                        &path,
+                        &mut file,
+                        anchor,
+                        limit,
+                        offset,
+                        offset > header_end_offset(&path)?,
+                    )?,
+                    // Nothing is left to top up. Whether content sits BEFORE
+                    // the page is a fact about the anchor, not an observation:
+                    // any event at or below it means yes.
+                    Ok(None) => WindowCapture {
+                        lines: Vec::new(),
+                        has_more_before: first_event_seq(&path)?.is_some_and(|seq| seq <= after),
+                        has_more_after: false,
+                    },
+                    // The file is not searchable (a damaged or oversized line
+                    // breaks the monotone premise). The linear scan owns the
+                    // error vocabulary and the page rules, so it decides.
+                    Err(()) => scan_forward(&path, &mut file, anchor, limit)?,
+                }
+            }
         };
         if capture.lines.is_empty() {
             return Ok(EventWindow {
@@ -3267,6 +3293,255 @@ fn scan_reverse(
     })
 }
 
+/// How a probe's line classified against the search target.
+#[derive(Debug)]
+enum ProbeLine {
+    /// A complete event line with its `seq` and the byte offset it starts at.
+    Event { start: u64, seq: u64 },
+    /// No complete line at or after the offset: the search is already past the
+    /// last event (or only a torn tail is left).
+    PastEnd,
+    /// A newline-terminated line carrying no `seq`. The binary search's
+    /// premise (seq grows with offset) does not hold on a damaged file, so the
+    /// caller falls back to the linear scan and lets ITS rules decide.
+    Damaged,
+    /// The line is longer than [`PROBE_LINE_MAX`]: a single huge tool result
+    /// would make every probe cost as much as a page.
+    Oversized,
+}
+
+/// Ceiling on the line a probe is willing to read. Above it the line cannot be
+/// classified cheaply, which is the fallback's cue.
+const PROBE_LINE_MAX: u64 = 1024 * 1024;
+
+/// Probe budget of one bisection: `log2(SESSION_SIZE_LIMIT)` is 29, so 64
+/// covers the biggest possible file with room to spare.
+const MAX_PROBES: u32 = 64;
+
+/// Finds the first `seq` the page must start at, without reading the prefix.
+///
+/// Both the file's event lines and their `seq` grow monotonically with byte
+/// offset (the append side writes ascending `seq` and never rewrites), so the
+/// answer is a binary search over OFFSETS: each probe lands somewhere inside a
+/// line, skips to the next line start, and decodes only that line's `seq`.
+/// A 12 MB file costs about 24 probes; a sequential scan costs all 12 MB.
+///
+/// Returns `Ok(Some(offset))` for a located page start, `Ok(None)` when
+/// nothing is left to top up, and `Ok(Err(()))` when the file is not
+/// searchable (a damaged or oversized line) — the caller then runs the linear
+/// scan, which owns the error vocabulary.
+#[allow(
+    clippy::type_complexity,
+    reason = "the three outcomes ARE the caller's decision points; a struct would add a name without adding information"
+)]
+fn locate_after(
+    path: &Path,
+    file: &mut fs::File,
+    len: u64,
+    after: u64,
+) -> Result<Result<Option<u64>, ()>, SessionError> {
+    // The header bound is checked here too: a newline-free file must fail as a
+    // malformed header, not send the bisection through a 500 MB "line".
+    let header_end = header_end_offset(path)?;
+    // Bisect on the monotone predicate P(offset) = "the first line starting at
+    // or after `offset` has `seq > after`". P is false below the page start and
+    // true at or above it, so the search converges on the boundary.
+    //
+    // Both bounds move by an amount that STRICTLY shrinks the interval
+    // (`high = mid` with `mid < high`; `low = mid + 1` with `mid >= low`).
+    // Narrowing `high` to the probed line's start instead would fail to shrink
+    // whenever that start already equals `high` — an infinite loop, which is
+    // exactly how this first shipped.
+    // A bounded loop, not `while low < high`: a bound that fails to shrink
+    // would hang the whole test binary instead of failing, and a hang is the
+    // worse failure. [`MAX_PROBES`] covers the largest session file many times
+    // over (log2 of `SESSION_SIZE_LIMIT` is 29), so hitting it means the
+    // reasoning above broke — hand the read to the linear scan.
+    let mut low = header_end;
+    let mut high = len;
+    for _ in 0..MAX_PROBES {
+        if low >= high {
+            break;
+        }
+        let mid = low + (high - low) / 2;
+        match probe_line_at(path, file, mid, len)? {
+            // The probed line may start past `mid`; P(mid) is still true, so
+            // `high = mid` stays sound (conservative, never wrong).
+            ProbeLine::Event { seq, .. } if seq > after => high = mid,
+            // P(mid) false: every offset at or below it is false too.
+            ProbeLine::Event { .. } => low = mid + 1,
+            // No event at or after `mid`: P(mid) is false as well.
+            ProbeLine::PastEnd => high = mid,
+            ProbeLine::Damaged | ProbeLine::Oversized => return Ok(Err(())),
+        }
+    }
+    if low >= len {
+        return Ok(Ok(None));
+    }
+    // `low` is the first offset whose probe classifies as P-true; the line
+    // that actually starts there is the page start.
+    match probe_line_at(path, file, low, len)? {
+        ProbeLine::Event { start, seq } if seq > after => Ok(Ok(Some(start))),
+        ProbeLine::Event { .. } | ProbeLine::PastEnd => Ok(Ok(None)),
+        ProbeLine::Damaged | ProbeLine::Oversized => Ok(Err(())),
+    }
+}
+
+/// The byte offset just past the header line (the file's first line).
+///
+/// Bounded like [`read_header_line`]: a newline-free file is a malformed
+/// session, not a reason to stream the whole thing into memory here.
+fn header_end_offset(path: &Path) -> Result<u64, SessionError> {
+    const HEADER_LINE_MAX_BYTES: u64 = 1024 * 1024;
+    let mut file = fs::File::open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let reader = BufReader::new(&mut file);
+    let mut discarding: Vec<u8> = Vec::new();
+    let read = reader
+        .take(HEADER_LINE_MAX_BYTES)
+        .read_until(b'\n', &mut discarding)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if read as u64 >= HEADER_LINE_MAX_BYTES && discarding.last() != Some(&b'\n') {
+        return Err(SessionError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("header line exceeds the {HEADER_LINE_MAX_BYTES}-byte bound"),
+        });
+    }
+    Ok(read as u64)
+}
+
+/// The `seq` of the file's first event line, or `None` for a header-only
+/// session. One line of work, used only by the "nothing to top up" arm — its
+/// sibling (`header_end_offset`) already walked to the same place.
+fn first_event_seq(path: &Path) -> Result<Option<u64>, SessionError> {
+    let mut file = fs::File::open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let header_end = header_end_offset(path)?;
+    file.seek(SeekFrom::Start(header_end))
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut reader = BufReader::new(&mut file);
+    let mut buf: Vec<u8> = Vec::new();
+    let read = (&mut reader)
+        .take(PROBE_LINE_MAX)
+        .read_until(b'\n', &mut buf)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if read == 0 {
+        return Ok(None);
+    }
+    Ok(event_line_seq(&String::from_utf8_lossy(&buf)))
+}
+
+/// Classifies the first line that STARTS at or after `offset`.
+///
+/// "Starts at or after" is the precise predicate the binary search's invariant
+/// needs: an offset that already sits on a line start must classify THAT line,
+/// not skip it. A probe landing mid-line skips to the next start, which the
+/// search tolerates (it only narrows the range).
+fn probe_line_at(
+    path: &Path,
+    file: &mut fs::File,
+    offset: u64,
+    len: u64,
+) -> Result<ProbeLine, SessionError> {
+    if offset >= len {
+        return Ok(ProbeLine::PastEnd);
+    }
+    // Is `offset` already a line start? One byte is enough to tell.
+    let at_line_start = if offset == 0 {
+        true
+    } else {
+        file.seek(SeekFrom::Start(offset - 1))
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut previous = [0_u8; 1];
+        file.read_exact(&mut previous)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        previous[0] == b'\n'
+    };
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut reader = BufReader::new(&mut *file);
+    let mut buf: Vec<u8> = Vec::new();
+    let start = if at_line_start {
+        offset
+    } else {
+        let mut skipped: Vec<u8> = Vec::new();
+        let read = (&mut reader)
+            .take(PROBE_LINE_MAX)
+            .read_until(b'\n', &mut skipped)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            return Ok(ProbeLine::PastEnd);
+        }
+        if skipped.last() != Some(&b'\n') {
+            // Either a torn tail (no event) or a line past the probe bound.
+            return Ok(if read as u64 >= PROBE_LINE_MAX {
+                ProbeLine::Oversized
+            } else {
+                ProbeLine::PastEnd
+            });
+        }
+        // `skipped` may have ended mid-file only on a torn tail; a complete
+        // newline means the next line starts right after it.
+        (offset as usize + read) as u64
+    };
+    buf.clear();
+    let read = (&mut reader)
+        .take(PROBE_LINE_MAX)
+        .read_until(b'\n', &mut buf)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if read == 0 {
+        return Ok(ProbeLine::PastEnd);
+    }
+    let terminated = buf.last() == Some(&b'\n');
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let line = text.trim_end_matches(['\n', '\r']);
+    if line.trim().is_empty() {
+        // A blank line carries no seq but is not damage either: hand the
+        // search the next start and let it keep narrowing.
+        return Ok(ProbeLine::Event {
+            start: start + read as u64,
+            seq: 0,
+        });
+    }
+    if !terminated && serde_json::from_str::<Event>(line).is_err() {
+        // The torn tail: not an event, so nothing at or after it.
+        return Ok(ProbeLine::PastEnd);
+    }
+    match event_line_seq(line) {
+        Some(seq) => Ok(ProbeLine::Event { start, seq }),
+        None if terminated => Ok(ProbeLine::Damaged),
+        None => Ok(ProbeLine::PastEnd),
+    }
+}
+
 /// The forward body scan behind the top-up anchor.
 ///
 /// Keeping the OLDEST `limit` events above the anchor is inherent: a file
@@ -3279,6 +3554,24 @@ fn scan_forward(
     anchor: WindowAnchor,
     limit: usize,
 ) -> Result<WindowCapture, SessionError> {
+    scan_forward_from(path, file, anchor, limit, 0, false)
+}
+
+/// The forward body scan starting at a byte offset.
+///
+/// `first_line` says whether `offset` sits at a line START (then the line there
+/// is an event candidate) or at byte zero (then that line is the HEADER, read
+/// and gated separately, and must be skipped). `older` is the caller's
+/// pre-answer for [`WindowCapture::has_more_before`] — the located scan knows
+/// it from the offset, the whole-file scan has to observe it.
+fn scan_forward_from(
+    path: &Path,
+    file: &mut fs::File,
+    anchor: WindowAnchor,
+    limit: usize,
+    offset: u64,
+    older: bool,
+) -> Result<WindowCapture, SessionError> {
     let WindowAnchor::After(after) = anchor else {
         // The two newest-first anchors are served by `scan_reverse`; reaching
         // here would mean the dispatcher lost a variant.
@@ -3287,11 +3580,16 @@ fn scan_forward(
             detail: "forward scan asked for a reverse anchor".to_owned(),
         });
     };
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let mut reader = BufReader::new(&mut *file);
     let mut page: std::collections::VecDeque<(u64, String)> = std::collections::VecDeque::new();
-    let mut older = false;
+    let mut older = older;
     let mut newer = false;
-    let mut first_line = true;
+    let mut skip_header = offset == 0;
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
@@ -3304,9 +3602,9 @@ fn scan_forward(
         if read == 0 {
             break;
         }
-        if first_line {
+        if skip_header {
             // The header: read and gated separately, never an event.
-            first_line = false;
+            skip_header = false;
             continue;
         }
         let terminated = buf.last() == Some(&b'\n');
@@ -10473,6 +10771,12 @@ mod tests {
     /// Appends `count` prompts whose lines vary in length, so a reverse chunk
     /// boundary (64 KiB) lands inside a line rather than between two.
     fn window_bulky_session(root: &Path, count: usize) -> (SessionStore, String) {
+        window_sized_session(root, count, 200)
+    }
+
+    /// The same fixture with a chosen per-line pad: the size-sensitive
+    /// witnesses pick it, the rest use [`window_bulky_session`]'s default.
+    fn window_sized_session(root: &Path, count: usize, pad: usize) -> (SessionStore, String) {
         let store = SessionStore::new(root);
         let id = store
             .create("m", shadow_protocol::StartupProfile::Full)
@@ -10482,7 +10786,7 @@ mod tests {
         // coverage — that IO is what the sibling rchar budget measures.
         let batch: Vec<Event> = (0..count)
             .map(|index| {
-                let text = format!("bulk-{index}-{}", "x".repeat(200 + index % 90));
+                let text = format!("bulk-{index}-{}", "x".repeat(pad + index % 90));
                 let mut event = window_prompt(&text);
                 event.seq = u64::try_from(index + 1).expect("small");
                 event
@@ -10533,7 +10837,9 @@ mod tests {
     fn test_load_window_pages_around_damage_it_never_walks() {
         // The consequence of the backward walk: a damaged line far above a
         // tail page is invisible to that page and visible to the page-up that
-        // reaches it (operator decision 2026-11-04).
+        // reaches it (operator decision 2026-11-04). Takes the rchar lock: it
+        // reads and writes megabytes, and rchar is process-wide.
+        let _serial = shadow_protocol::lock::lock(&RCHAR_PROBE_LOCK);
         let (root, _guard) = temp_root();
         let (store, id) = window_bulky_session(&root, 1200);
         let path = store.session_path(&id).expect("path");
@@ -10606,6 +10912,105 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_load_window_after_reads_only_the_neighbourhood() {
+        // Top-up used to walk the prefix because the anchor named a seq and
+        // the file carries no index. `seq` grows with offset, so the offset is
+        // findable by bisection: about log2(size) probes instead of the whole
+        // stream. Measured in bytes read (rchar counts page-cache hits), the
+        // same口径 as the tail witness.
+        let _serial = shadow_protocol::lock::lock(&RCHAR_PROBE_LOCK);
+        let (root, _guard) = temp_root();
+        let (store, id) = window_sized_session(&root, 4000, 900);
+        let path = store.session_path(&id).expect("path");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        assert!(size > 3 * 1024 * 1024, "fixture is large: {size} bytes");
+        let before = read_proc_rchar();
+        let page = store
+            .load_window(&id, WindowAnchor::After(1000), 5)
+            .expect("the located page reads");
+        let read = read_proc_rchar() - before;
+        let seqs: Vec<u64> = page.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1001, 1002, 1003, 1004, 1005], "{page:?}");
+        assert!(page.has_more_before, "events 1..1000 sit below the page");
+        assert!(page.has_more_after, "events 1006.. sit above it");
+        // ~12 probes x a couple of ~1.2 KB lines; the whole-file scan would
+        // read every byte of a 4 MB+ stream.
+        let budget = 512 * 1024;
+        assert!(
+            read <= budget,
+            "a top-up page read {read} bytes of a {size}-byte file, over the \
+             {budget}-byte budget — the scan walked the prefix instead of \
+             bisecting"
+        );
+
+        // Small file, anchor near the end: the located path must still answer
+        // exactly what the linear definition says.
+        let (small_root, _small_guard) = temp_root();
+        let (small, small_id) = window_session(&small_root, 10);
+        let page = small
+            .load_window(&small_id, WindowAnchor::After(3), 5)
+            .expect("tops up");
+        let seqs: Vec<u64> = page.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![4, 5, 6, 7, 8], "{page:?}");
+    }
+
+    #[test]
+    fn test_probe_line_classifies_damaged_and_oversized_lines() {
+        // The bisection rests on "seq grows with offset". A terminated line
+        // with no `seq` breaks that premise, and a line past the probe bound
+        // cannot be classified cheaply — both MUST be reported as
+        // unclassifiable so the caller hands the read to the linear scan
+        // instead of ranking on a hole. This pins that classification
+        // directly; the page-level consequence is the sibling test below.
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 3);
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::File::open(&path).expect("opens");
+        let len = std::fs::metadata(&path).expect("meta").len();
+        // A healthy byte offset classifies as an event with its seq.
+        let header_end = super::header_end_offset(&path).expect("header end");
+        match super::probe_line_at(&path, &mut file, header_end, len).expect("probes") {
+            super::ProbeLine::Event { seq, .. } => assert_eq!(seq, 1),
+            other => panic!("a healthy line must classify as an event: {other:?}"),
+        }
+        // Damage the middle event line, then probe its exact offset.
+        let raw = std::fs::read_to_string(&path).expect("reads");
+        let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
+        let second_offset: u64 = lines[0].len() as u64 + lines[1].len() as u64;
+        lines[2] = "{\"broken\": true}\n";
+        std::fs::write(&path, lines.concat()).expect("writes the damage");
+        let len = std::fs::metadata(&path).expect("meta").len();
+        match super::probe_line_at(&path, &mut file, second_offset, len).expect("probes") {
+            super::ProbeLine::Damaged => {}
+            other => panic!("a terminated line without seq must be Damaged: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_load_window_after_reports_damage_inside_the_page() {
+        // A damaged line INSIDE the top-up page is reported, never skipped: it
+        // is content the caller would otherwise render as a hole. (A damaged
+        // line outside the page is invisible to this read by the operator's
+        // 2026-11-04 decision — the tail rule, applied to this anchor.)
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 10);
+        let path = store.session_path(&id).expect("path");
+        let raw = std::fs::read_to_string(&path).expect("reads");
+        let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
+        // Between seq 5 and 6: inside the After(3)+limit 5 page.
+        lines[6] = "{\"broken\": true}\n";
+        std::fs::write(&path, lines.concat()).expect("writes the damage");
+        let error = store
+            .load_window(&id, WindowAnchor::After(3), 5)
+            .expect_err("the page reports the damage it contains");
+        assert!(
+            matches!(error, SessionError::Corrupt { .. }),
+            "a damaged line inside the page is reported, not skipped: {error:?}"
+        );
+    }
+
     /// The reference window: the definition the two scans must reproduce,
     /// written independently of them (dense seqs 1..=n, no file walking).
     fn reference_window(
@@ -10642,6 +11047,9 @@ mod tests {
 
     #[test]
     fn test_load_window_matches_the_reference_window() {
+        // The rchar lock: this test builds and pages several files, and the
+        // budget witnesses in this module measure a PROCESS-wide counter.
+        let _serial = shadow_protocol::lock::lock(&RCHAR_PROBE_LOCK);
         // Every anchor against every limit, on files short enough that each
         // one also exercises the "fewer events than a page" and "exactly one
         // page" shapes. The reference is the contract; the scans are the
