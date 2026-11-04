@@ -36,7 +36,8 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
 
 - 本能力契约的变更面：它自己的 crate 与其既有跨层接触点（见下方细化范围）、以及本契约文件本身
 
-细化范围（说明性，不参与边界匹配）：crates/shadow-webui/**：src/lib.rs 与 assets/{index.html,app.js,model.js,render.js,style.css,favicon.svg}
+细化范围（说明性，不参与边界匹配）：crates/shadow-webui/**：src/lib.rs 与 assets/ 下的
+索引、脚本、样式、文案表与字体（含 `assets/i18n/*.json`）
 
 能力契约不列路径 glob：guard 把同一份变更集套给目录内全部契约，per-crate 的 glob 会让任一单 crate
 提交把其余契约判 not covered；对显式 change set 的机械执法属 task 层契约（agent-spec 项目规则）。
@@ -407,10 +408,18 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
 
 - **改动**：前端从工具参数自算 diff（`edit` 的 `old_string`/`new_string`、`write` 的 `content`、
   `apply_patch` 的 `patch`），行数取 `tool_result` 文本里的 `(+N -M)`。**零新增接口**。
-- **文件**：读 `/api/workspace/tree`（新的只读面，见 server 合约）。
+- **文件**：读 `/api/workspace/tree`（新的只读面，见 server 合约），并把本会话的改动**叠加**在
+  目录树上（2026-11-04 裁决）：目录行只负责展开/折叠；被本会话改过的文件行显示累计 `+N −M`，
+  点击定位到该文件最近一次改动的工具卡。**不读文件内容**——那是 tech-assessment §8.3 明确推迟的
+  另一条面。
 - **输出**：`tool_call{bash}` + `tool_result`。**不是终端**，不引入 PTY。
 
 三者都用同一条空态规则：没有内容时给文案，不是空白面板。
+
+改动卡的头行同时是**定位入口**（设计规格 §3.16.3）：点击后中间列滚到对应工具卡。身份必须是
+**call_id**——同一文件被同一回合改两次时，点哪张卡就落到哪次调用；按路径找会落到错误的那张。
+文件行没有单一 call_id（它按文件聚合），所以取**最近一次**改动；匹配按 `/` 边界，绝不按
+basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
 
 场景: 三个面板都有空态且不发明数据 等 3 项见证
   标签: critical
@@ -446,6 +455,39 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
   当 渲染
   那么 折叠阈值是 9 行（参考实现 `CHAT_DIFF_MAX_LINES = 9`），超出给「展开完整 diff（N 行）」；
     增行带 add 类、删行带 del 类、上下文行不带类
+
+场景: 点击改动卡定位到对应工具卡
+  测试:
+    过滤: test_render_rail_change_card_locates_its_tool_card
+    层级: 集成
+  假设 两个 `edit` 调用指向同一路径但 call_id 不同（`c1` / `c2`）；目标回合落在渲染窗口之外；
+    另有一张 call_id 不在模型里的改动卡
+  当 点击改动卡的头行
+  那么 以下各条同时成立：
+    - 按 call_id 定位：点 `c1` 后中间列滚到 `c1` 的工具卡，视口顶部偏差 ≤ 8px，
+      而不是同路径的 `c2`（身份是 call_id，不是路径）
+    - 窗口自动展开：目标回合原本在窗口之外，点击后先渲染再滚动，不出现「点了没反应」
+    - 落点可见：被定位的卡带 `data-located`，同路径的另一张不带
+    - 找不到就不动：call_id 不在模型里时滚动位置不变，绝不落到错误卡片
+
+场景: 文件行叠加本会话改动并可定位
+  测试:
+    过滤: test_render_rail_file_rows_carry_session_counts_and_locate
+    层级: 集成
+  假设 一棵工作区树（`src/lib.rs`、`src/other.rs`、`vendor/lib.rs`、`README.md`），以及三次改动：
+    `src/lib.rs` 先被 `edit`（+1 −1）、后被 `write`（+2）改，其中 `write` 的参数是带工作区根
+    前缀的绝对路径；`README.md` 被 `edit` 一次
+  当 渲染文件面板，然后点击 `src/lib.rs` 行，再点击 `src/` 目录行
+  那么 以下各条同时成立：
+    - 计数按文件累计：`src/lib.rs` 显示 `+3 −1`；`README.md` 显示自己的 `+N −M`
+    - 路径按 `/` 边界对齐：绝对路径与树里的相对路径算同一个文件；`vendor/lib.rs` 不带任何计数
+      （不许按 basename 匹配）
+    - 定位取最近一次：点击落到 `src/lib.rs` 最近一次改动的 call_id，聚合行没有单一身份
+    - 无改动的行不是按钮：`src/other.rs` 保持 `div`，不制造死按钮
+    - 叶子行标签是条目名：`src/lib.rs` 行显示 `lib.rs`，完整路径在 `data-path` 上——
+      父目录行已经把路径拼出来了，叶子再写全路径会把树读成列表
+    - 目录行只负责展开：目录行不带计数；有改动的文件所在目录默认展开，点击后就折叠，且
+      后续渲染不再强行展开（读者的选择优先）
 
 ### Rule: density-tiers — 四档细节（裁决 2，Phase 5）
 

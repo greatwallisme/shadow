@@ -1023,6 +1023,40 @@ mod batch6_wu1_face_tests {
     }
 
     #[test]
+    fn test_app_js_wires_the_change_card_locator() {
+        // The e2e witness drives the rail's reported `call_id` through the
+        // renderer, but it wires that path itself. This guard pins the SHIPPED
+        // wiring: app.js hands the rail a locate callback, the rail reports the
+        // change's call id (never its path), and the renderer exposes the jump.
+        let app_js = include_str!("../assets/app.js");
+        let rail_js = include_str!("../assets/rail.js");
+        let render_js = include_str!("../assets/render.js");
+        assert!(
+            app_js.contains("onLocateChange: function (callId) {")
+                && app_js.contains("renderer.locate(model, block.id)"),
+            "the shipped page resolves the call id through the model and jumps"
+        );
+        assert!(
+            rail_js.contains("onLocateChange(change.callId)"),
+            "the rail reports the call id, not the path: two edits of one file \
+             are two different cards"
+        );
+        assert!(
+            rail_js.contains("typeof change.callId === \"string\""),
+            "a card without a call id stays inert instead of becoming a dead button"
+        );
+        assert!(
+            render_js.contains("locate: locate")
+                && render_js.contains("function locate(model, blockId)"),
+            "the renderer exposes the jump used above"
+        );
+        assert!(
+            render_js.contains("turn.id !== expandedTurnId"),
+            "the tier must not fold the located turn back on the next frame"
+        );
+    }
+
+    #[test]
     fn test_app_js_tool_card_renders_all_three_reference_forms() {
         let app_js = include_str!("../assets/app.js");
         assert!(

@@ -151,8 +151,16 @@
   var serveToken = new URLSearchParams(location.search).get("token") || "";
   // The right rail: changes/files/output. It is fed from the SAME frame path
   // as the transcript (tool_call / tool_result), so the two can never disagree
-  // about what a turn did.
-  var rail = ShadowRail.create();
+  // about what a turn did. A change card's head locates its tool card
+  // (design spec §3.16.3): the model owns the call id → block mapping.
+  var rail = ShadowRail.create({
+    onLocateChange: function (callId) {
+      var block = model.findToolBlock(callId);
+      if (block !== null) {
+        renderer.locate(model, block.id);
+      }
+    }
+  });
 
   function renderRail() {
     var mount = document.getElementById("rail-body");

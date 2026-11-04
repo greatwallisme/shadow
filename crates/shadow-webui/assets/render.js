@@ -181,6 +181,10 @@
     // The model last drawn; the scroll handler (which has no other handle on
     // the timeline) uses it to map viewport position back to a turn.
     var drawnModel = null;
+    // A turn the reader located: the tier would fold it (it is settled), but
+    // folding it back would hide the very card the locate scrolled to, so the
+    // override survives reconciliation until another locate.
+    var expandedTurnId = null;
 
     function isAtBottom() {
       var distance = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
@@ -717,7 +721,7 @@
         // settled (a replayed turn, or any turn drawn after its boundary) has
         // no state transition to hang the fold flag on, and a missing
         // `data-fold` means the tier CSS cannot fold it at all.
-        var fold = state === "settled" ? "true" : "false";
+        var fold = state === "settled" && turn.id !== expandedTurnId ? "true" : "false";
         if (section.getAttribute("data-fold") !== fold) {
           section.setAttribute("data-fold", fold);
         }
@@ -875,6 +879,76 @@
       }
     }
 
+    // The change card's locate affordance (design spec §3.16.3): scroll to
+    // one block by id. A block can sit in a turn the window folded away, so
+    // the turn is revealed first — otherwise the click would silently do
+    // nothing. Returns whether the block was found; an id the model does not
+    // hold must leave the viewport exactly where it was.
+    var LOCATE_OFFSET_PX = 8;
+    var LOCATE_MARK_MS = 1600;
+    var locatedNode = null;
+    var locateTimer = null;
+
+    function markLocated(node) {
+      if (locatedNode !== null && locatedNode !== node) {
+        locatedNode.removeAttribute("data-located");
+      }
+      if (locateTimer !== null) {
+        global.clearTimeout(locateTimer);
+      }
+      locatedNode = node;
+      node.setAttribute("data-located", "true");
+      locateTimer = global.setTimeout(function () {
+        locateTimer = null;
+        if (locatedNode !== null) {
+          locatedNode.removeAttribute("data-located");
+        }
+        locatedNode = null;
+      }, LOCATE_MARK_MS);
+    }
+
+    function locate(model, blockId) {
+      if (model === null || typeof blockId !== "string" || blockId === "") {
+        return false;
+      }
+      var turns = model.timeline.turns;
+      var index = -1;
+      for (var i = turns.length - 1; i >= 0 && index < 0; i -= 1) {
+        var blocks = turns[i].blocks;
+        for (var j = 0; j < blocks.length; j += 1) {
+          if (blocks[j].id === blockId) {
+            index = i;
+            break;
+          }
+        }
+      }
+      if (index < 0) {
+        return false;
+      }
+      var needed = turns.length - index;
+      if (needed > model.timeline.windowTurns) {
+        model.expandWindow(needed - model.timeline.windowTurns);
+      }
+      // The tier folds settled turns; the card we are about to scroll to lives
+      // inside one. Record the override BEFORE drawing so reconciliation emits
+      // `data-fold="false"` for this turn.
+      expandedTurnId = turns[index].id;
+      // A programmatic jump is not "following": the reader asked to be taken
+      // somewhere, so growing content must not pull them back to the bottom.
+      follow = false;
+      pendingModel = model;
+      draw();
+      var node = transcript.querySelector('[data-block-id="' + blockId + '"]');
+      if (node === null) {
+        return false;
+      }
+      var host = transcript.getBoundingClientRect();
+      var box = node.getBoundingClientRect();
+      transcript.scrollTop += box.top - host.top - LOCATE_OFFSET_PX;
+      markLocated(node);
+      return true;
+    }
+
     function reconcileRail(model) {
       if (railEl === null) {
         return;
@@ -966,6 +1040,7 @@
       schedule: schedule,
       draw: draw,
       isAtBottom: isAtBottom,
+      locate: locate,
       setEarlierAvailable: function (flag) {
         earlierAvailable = flag === true;
       },

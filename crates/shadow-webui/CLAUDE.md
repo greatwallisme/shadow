@@ -11,7 +11,8 @@
   - `sessions.js` — 会话侧栏 + 历史取数（**唯一 fetch 位点，因此唯一 token 位点**）
   - `render.js` — 模型 → DOM 的**键控对账**（`data-turn-id` / `data-block-id`），滚动跟随意图
   - `density.js` — 四档细节（`#transcript[data-mode]` 一个属性 + CSS；切档位保滚动锚点）
-  - `rail.js` — 右栏三面板（改动 = 前端从工具参数算 diff；文件 = `/api/workspace/tree`；输出 = 只读）
+  - `rail.js` — 右栏三面板（改动 = 前端从工具参数算 diff；文件 = `/api/workspace/tree`
+    目录树 + 本会话改动叠加：有改动的文件累计 `+N −M` 且可定位，目录行只负责展开；输出 = 只读）
   - `i18n.js` + `i18n-tables.js` — 文案查表（后者由 `scripts/i18n-tables.py` 从
     `i18n/{zh,en}.json` 生成，**不要手改**；守卫是双向的）
   - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐、上下文环）

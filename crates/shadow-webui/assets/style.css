@@ -1512,7 +1512,27 @@ body {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
+  width: 100%;
   padding: var(--sp-2) var(--sp-3);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+/* The head is a locator when the entry has a call id (design spec §3.16.3). */
+button.change-head {
+  cursor: pointer;
+}
+
+button.change-head:hover { background: var(--bg-hover); }
+
+/* The jump target wears this briefly, so "locate" is visible rather than a
+   silent scroll the reader has to search for. */
+.tool-card[data-located="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .change-path {
@@ -1583,12 +1603,46 @@ body {
 .rail-file-row:hover { background: var(--bg-hover); }
 .rail-file-row[data-kind="dir"] .rail-file-name { color: var(--accent); }
 
+/* A row that locates a tool card is a real button; a row with nothing to do
+   stays a div (a dead button is worse than a plain row). */
+button.rail-file-row {
+  width: 100%;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The twisty is reserved on every directory row so names line up whether the
+   directory can be expanded or not; only an expandable one shows a glyph. */
+.rail-file-row[data-kind="dir"]::before {
+  content: "";
+  flex: none;
+  width: 10px;
+  color: var(--fg-caption);
+}
+
+button.rail-file-row[data-kind="dir"]::before { content: "▸"; }
+
+button.rail-file-row[data-kind="dir"][data-open="true"]::before { content: "▾"; }
+
+.rail-file-group {
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border-default);
+  margin-left: var(--sp-2);
+}
+
 .rail-file-name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.rail-file-add { flex: none; color: var(--diff-add-fg); font-size: var(--fs-11); }
+.rail-file-del { flex: none; color: var(--diff-del-fg); font-size: var(--fs-11); }
 
 .rail-output-row {
   border: 1px solid var(--border-default);

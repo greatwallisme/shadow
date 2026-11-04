@@ -5,7 +5,11 @@
 //   changes  computed HERE from tool arguments — `edit` carries
 //            old_string/new_string, `write` carries content, `apply_patch`
 //            carries a unified diff. ZERO new endpoints.
-//   files    read from `GET /api/workspace/tree` (the one new read face).
+//   files    read from `GET /api/workspace/tree` (the one new read face) and
+//            overlaid with THIS session's changes: a file the session touched
+//            carries its cumulative `+N −M` and locates its latest tool card.
+//            Never reads file content — that face is deferred (tech-assessment
+//            §8.3), and the tree returns names and kinds only.
 //   output   `tool_call{bash}` plus its `tool_result`. This is NOT a terminal:
 //            there is no PTY, no prompt, no cursor. The label says 输出 and the
 //            footer says 只显示模型执行的命令, because a panel that looks like
@@ -198,13 +202,88 @@
     return null;
   }
 
+  // --- file panel: workspace tree + this session's changes ------------------
+
+  function normalizePath(value) {
+    var path = String(value || "").replace(/\\/g, "/");
+    while (path.indexOf("./") === 0) {
+      path = path.slice(2);
+    }
+    return path;
+  }
+
+  // Two paths name the same file when one is the other plus a `/` boundary.
+  // Never compare bare basenames: `src/lib.rs` and `vendor/lib.rs` are two
+  // files, and a tool argument may be absolute while the tree row is rooted at
+  // the workspace.
+  function samePath(a, b) {
+    if (a === b) {
+      return true;
+    }
+    if (a.length > b.length) {
+      return a.slice(a.length - b.length - 1) === "/" + b;
+    }
+    return b.slice(b.length - a.length - 1) === "/" + a;
+  }
+
+  // One aggregate per file: cumulative counts, and the LATEST call id. A file
+  // row has no single identity, so the most recent change is the one whose tool
+  // card describes the file as it stands now.
+  function changeIndex(changes) {
+    var index = [];
+    for (var i = 0; i < changes.length; i += 1) {
+      var change = changes[i];
+      var path = normalizePath(change.path);
+      var row = null;
+      for (var j = 0; j < index.length; j += 1) {
+        if (samePath(index[j].path, path)) {
+          row = index[j];
+          break;
+        }
+      }
+      if (row === null) {
+        row = { path: path, added: 0, removed: 0, showRemoved: false, callId: null };
+        index.push(row);
+      }
+      row.added += change.counts.added;
+      if (change.showRemoved) {
+        row.removed += change.counts.removed;
+        row.showRemoved = true;
+      }
+      row.callId = change.callId;
+    }
+    return index;
+  }
+
+  function matchChange(index, path) {
+    for (var i = 0; i < index.length; i += 1) {
+      if (samePath(index[i].path, path)) {
+        return index[i];
+      }
+    }
+    return null;
+  }
+
   /// Renders one change card. `rows` beyond `DIFF_FOLD_LINES` fold behind a
   /// button that names the full count (the reference implementation's shape).
-  function buildChangeCard(change) {
+  /// The head is a locator (design spec §3.16.3): a click asks the app to
+  /// reveal the tool card of THIS call id. It stays a `div` when the entry has
+  /// no call id, so a card without a target is not a dead button.
+  function buildChangeCard(change, onLocateChange) {
     var card = document.createElement("div");
     card.className = "change-card";
-    var head = document.createElement("div");
+    var locatable =
+      typeof onLocateChange === "function" &&
+      typeof change.callId === "string" &&
+      change.callId !== "";
+    var head = document.createElement(locatable ? "button" : "div");
     head.className = "change-head";
+    if (locatable) {
+      head.type = "button";
+      head.addEventListener("click", function () {
+        onLocateChange(change.callId);
+      });
+    }
     var badge = document.createElement("span");
     badge.className = "tool-badge edit";
     badge.textContent = change.tool;
@@ -283,7 +362,8 @@
     return { panel: panel, body: body, footer: footer };
   }
 
-  function create() {
+  function create(options) {
+    var opts = options || {};
     var state = { changes: [], output: [], files: null };
 
     function renderInto(target, items, build) {
@@ -296,6 +376,70 @@
       for (var i = 0; i < items.length; i += 1) {
         target.body.appendChild(build(items[i]));
       }
+    }
+
+    // A directory is open when the reader opened it, or — by default — when it
+    // holds a file this session changed. Only explicit toggles are stored, so a
+    // change arriving later opens its ancestors but never re-opens a directory
+    // the reader deliberately collapsed.
+    var toggled = {};
+
+    function subtreeHasChange(entries, prefix, index) {
+      for (var i = 0; i < entries.length; i += 1) {
+        var child = entries[i];
+        var path = prefix === "" ? child.name : prefix + "/" + child.name;
+        if (child.kind === "dir") {
+          var nested = Array.isArray(child.children) ? child.children : [];
+          if (subtreeHasChange(nested, path, index)) {
+            return true;
+          }
+        } else if (matchChange(index, path) !== null) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function openState(path, children, index) {
+      if (Object.prototype.hasOwnProperty.call(toggled, path)) {
+        return toggled[path] === true;
+      }
+      return subtreeHasChange(children, path, index);
+    }
+
+    function renderFileLevel(container, entries, prefix, index, panel) {
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        var path = prefix === "" ? entry.name : prefix + "/" + entry.name;
+        if (entry.kind === "dir") {
+          var children = Array.isArray(entry.children) ? entry.children : [];
+          var open = openState(path, children, index);
+          container.appendChild(buildDirRow(entry, path, open, children.length > 0, panel));
+          if (open && children.length > 0) {
+            var group = document.createElement("div");
+            group.className = "rail-file-group";
+            group.setAttribute("data-parent", path);
+            renderFileLevel(group, children, path, index, panel);
+            container.appendChild(group);
+          }
+        } else {
+          container.appendChild(buildFileEntryRow(entry, path, index));
+        }
+      }
+    }
+
+    function renderFiles(panel, entries) {
+      var index = changeIndex(state.changes);
+      panel.body.textContent = "";
+      if (entries.length === 0) {
+        panel.footer.hidden = false;
+        return;
+      }
+      panel.footer.hidden = true;
+      var tree = document.createElement("div");
+      tree.className = "rail-file-tree";
+      panel.body.appendChild(tree);
+      renderFileLevel(tree, entries, "", index, panel);
     }
 
     // One bash command + its result, in the rail's own shape.
@@ -331,14 +475,66 @@
       return row;
     }
 
-    function buildFileRow(entry) {
-      var row = document.createElement("div");
+    function buildDirRow(entry, path, open, expandable, panel) {
+      var row;
+      if (expandable) {
+        row = document.createElement("button");
+        row.type = "button";
+        row.setAttribute("aria-expanded", open ? "true" : "false");
+        row.addEventListener("click", function () {
+          toggled[path] = !open;
+          renderFiles(panel, state.files === null ? [] : state.files);
+        });
+      } else {
+        row = document.createElement("div");
+      }
       row.className = "rail-file-row";
-      row.setAttribute("data-kind", entry.kind);
+      row.setAttribute("data-kind", "dir");
+      row.setAttribute("data-path", path);
+      row.setAttribute("data-open", open ? "true" : "false");
       var name = document.createElement("span");
       name.className = "rail-file-name";
-      name.textContent = entry.kind === "dir" ? entry.name + "/" : entry.name;
+      name.textContent = entry.name + "/";
       row.appendChild(name);
+      return row;
+    }
+
+    function buildFileEntryRow(entry, path, index) {
+      var hit = matchChange(index, path);
+      var locate =
+        hit !== null &&
+        typeof opts.onLocateChange === "function" &&
+        typeof hit.callId === "string" &&
+        hit.callId !== "";
+      var row = document.createElement(locate ? "button" : "div");
+      row.className = "rail-file-row";
+      row.setAttribute("data-kind", entry.kind || "file");
+      row.setAttribute("data-path", path);
+      if (locate) {
+        row.type = "button";
+        row.addEventListener("click", function () {
+          opts.onLocateChange(hit.callId);
+        });
+      }
+      var name = document.createElement("span");
+      name.className = "rail-file-name";
+      // The row identity is the full path (`data-path`), but the label is the
+      // entry's own name: the parent directory rows above already spell the
+      // path, so repeating it as a leaf label turns a tree into a list.
+      name.textContent = entry.name;
+      row.appendChild(name);
+      if (hit !== null) {
+        var add = document.createElement("span");
+        add.className = "rail-file-add";
+        add.textContent = "+" + hit.added;
+        row.appendChild(add);
+        if (hit.showRemoved) {
+          var del = document.createElement("span");
+          del.className = "rail-file-del";
+          del.textContent = "-" + hit.removed;
+          row.appendChild(del);
+        }
+      }
       return row;
     }
 
@@ -376,9 +572,11 @@
           t("rail.changes"),
           t("rail.changes.empty")
         );
-        renderInto(changes, state.changes, buildChangeCard);
+        renderInto(changes, state.changes, function (change) {
+          return buildChangeCard(change, opts.onLocateChange);
+        });
         var files = createPanel("rail-files", t("rail.files"), t("rail.files.empty"));
-        renderInto(files, state.files === null ? [] : state.files, buildFileRow);
+        renderFiles(files, state.files === null ? [] : state.files);
         var output = createPanel(
           "rail-output",
           t("rail.output"),

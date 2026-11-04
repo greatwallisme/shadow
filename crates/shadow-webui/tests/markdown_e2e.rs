@@ -1301,6 +1301,316 @@ fn test_render_output_panel_is_bash_only() {
     );
 }
 
+/// The browser probe for the change-card locator. It is data, not assertion
+/// logic: keeping it out of the test body keeps `too_many_lines` measuring the
+/// assertions that follow.
+fn change_card_locate_script() -> &'static str {
+    r#"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        transcript.style.height = '200px';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+
+        // Two edits of the SAME path with different call ids: locating by
+        // path would land on the wrong one.
+        model.startTurn('t1');
+        model.push('tool', { callId: 'c1', toolName: 'edit', arguments: { path: 'same.txt' }, status: 'ok', resultRows: ['edited'] }, 't1');
+        model.push('tool', { callId: 'c2', toolName: 'edit', arguments: { path: 'same.txt' }, status: 'ok', resultRows: ['edited'] }, 't1');
+        model.settleTurn('t1');
+        model.startTurn('t2');
+        model.appendText('assistant', 'spacer two');
+        model.settleTurn('t2');
+        model.startTurn('t3');
+        model.appendText('assistant', 'spacer three');
+        model.settleTurn('t3');
+
+        // Only the newest turn is rendered: the target must be revealed by the
+        // click, not assumed to be in the window.
+        model.timeline.windowTurns = 1;
+        renderer.schedule(model);
+        renderer.draw();
+        var sections = transcript.querySelectorAll('.turn');
+        for (var i = 0; i < sections.length; i += 1) {
+          sections[i].style.minHeight = '300px';
+        }
+        transcript.scrollTop = transcript.scrollHeight;
+
+        var rail = window.ShadowRail.create({
+          onLocateChange: function (callId) {
+            var block = model.findToolBlock(callId);
+            if (block !== null) { renderer.locate(model, block.id); }
+          }
+        });
+        var mount = document.createElement('div');
+        var old = document.getElementById('rail-locate');
+        if (old) { old.remove(); }
+        mount.id = 'rail-locate';
+        document.body.appendChild(mount);
+
+        rail.noteToolCall('edit', 'c1', { path: 'same.txt', old_string: 'a', new_string: 'b' });
+        rail.noteToolCall('edit', 'ghost', { path: 'same.txt', old_string: 'a', new_string: 'b' });
+        rail.render(mount);
+
+        var heads = mount.querySelectorAll('.change-head');
+        var cardsBefore = transcript.querySelectorAll('.tool-card').length;
+        heads[0].click();
+
+        var c1 = transcript.querySelector('[data-block-id="' + model.findToolBlock('c1').id + '"]');
+        var c2 = transcript.querySelector('[data-block-id="' + model.findToolBlock('c2').id + '"]');
+        var host = transcript.getBoundingClientRect();
+        var topAfterLocate = c1 === null ? null : c1.getBoundingClientRect().top - host.top;
+        var locatedC1 = c1 === null ? null : c1.getAttribute('data-located');
+        var locatedC2 = c2 === null ? null : c2.getAttribute('data-located');
+        var scrollAfterLocate = transcript.scrollTop;
+        var cardsAfter = transcript.querySelectorAll('.tool-card').length;
+
+        // A later frame must not fold the located turn back: that would hide
+        // the card mid-read.
+        renderer.schedule(model);
+        renderer.draw();
+        var stillVisible = c1 === null ? null : c1.offsetParent !== null;
+        var topAfterRedraw =
+          c1 === null ? null : c1.getBoundingClientRect().top - host.top;
+
+        // A call id the model does not hold must leave the viewport alone.
+        heads[1].click();
+        var scrollAfterGhost = transcript.scrollTop;
+
+        return JSON.stringify({
+          heads: heads.length,
+          cardsBefore: cardsBefore,
+          cardsAfter: cardsAfter,
+          topAfterLocate: topAfterLocate,
+          locatedC1: locatedC1,
+          locatedC2: locatedC2,
+          stillVisible: stillVisible,
+          topAfterRedraw: topAfterRedraw,
+          scrollAfterLocate: scrollAfterLocate,
+          scrollAfterGhost: scrollAfterGhost
+        });
+      })()"#
+}
+
+#[test]
+fn test_render_rail_change_card_locates_its_tool_card() {
+    // The change card is a locator, not decoration (design spec §3.16.3): a
+    // click must land on the tool card of THAT call id — two edits of the same
+    // path are two different calls — and a turn outside the rendered window
+    // must be revealed rather than silently swallowing the click.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = change_card_locate_script();
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["heads"], 2,
+        "one clickable head per change: {parsed}"
+    );
+    assert_eq!(
+        parsed["cardsBefore"], 0,
+        "the target turn starts outside the rendered window: {parsed}"
+    );
+    assert_eq!(
+        parsed["cardsAfter"], 2,
+        "locating reveals the turn instead of swallowing the click: {parsed}"
+    );
+    let top = parsed["topAfterLocate"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the target card is rendered: {parsed}"));
+    assert!(
+        (-2.0..=10.0).contains(&top),
+        "the located card sits at the viewport top: {parsed}"
+    );
+    assert_eq!(
+        parsed["locatedC1"], "true",
+        "the located card is marked: {parsed}"
+    );
+    assert_eq!(
+        parsed["locatedC2"],
+        serde_json::Value::Null,
+        "the same-path sibling is NOT marked (identity is the call id): {parsed}"
+    );
+    assert_eq!(
+        parsed["stillVisible"], true,
+        "a later frame must not fold the located turn back: {parsed}"
+    );
+    let redrawn = parsed["topAfterRedraw"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the target card survives a redraw: {parsed}"));
+    assert!(
+        (-2.0..=10.0).contains(&redrawn),
+        "the redraw keeps the located card in place: {parsed}"
+    );
+    assert_eq!(
+        parsed["scrollAfterGhost"], parsed["scrollAfterLocate"],
+        "an unknown call id must not move the viewport: {parsed}"
+    );
+}
+
+/// The browser probe for the file panel. Data only, same reason as the change
+/// card probe: the assertions stay in the test body.
+fn file_row_overlay_script() -> &'static str {
+    r#"(function () {
+        var located = null;
+        var rail = window.ShadowRail.create({
+          onLocateChange: function (callId) { located = callId; }
+        });
+        var mount = document.createElement('div');
+        var old = document.getElementById('rail-files-probe');
+        if (old) { old.remove(); }
+        mount.id = 'rail-files-probe';
+        document.body.appendChild(mount);
+
+        // Two changes to one file: the second names it with the workspace-root
+        // prefix, which must still land on the same row. A third file sits in
+        // `vendor/` with the same basename and must NOT borrow the counts.
+        rail.noteToolCall('edit', 'c1', { path: 'src/lib.rs', old_string: 'a', new_string: 'b' });
+        rail.noteToolCall('write', 'c2', { path: '/work/root/src/lib.rs', content: 'x\ny' });
+        rail.noteToolCall('edit', 'c3', { path: 'README.md', old_string: 'old', new_string: 'new' });
+        rail.setFiles([
+          { name: 'src', kind: 'dir', children: [
+              { name: 'lib.rs', kind: 'file' },
+              { name: 'other.rs', kind: 'file' }
+          ] },
+          { name: 'vendor', kind: 'dir', children: [
+              { name: 'lib.rs', kind: 'file' }
+          ] },
+          { name: 'README.md', kind: 'file' }
+        ]);
+
+        function row(path) { return mount.querySelector('[data-path="' + path + '"]'); }
+        function counts(el) {
+          if (el === null) { return null; }
+          var add = el.querySelector('.rail-file-add');
+          var del = el.querySelector('.rail-file-del');
+          if (add === null && del === null) { return null; }
+          return { add: add === null ? null : add.textContent,
+                   del: del === null ? null : del.textContent };
+        }
+
+        rail.render(mount);
+
+        var srcDir = row('src');
+        var lib = row('src/lib.rs');
+        var other = row('src/other.rs');
+        var vendorLib = row('vendor/lib.rs');
+        var readme = row('README.md');
+        var before = {
+          srcOpen: srcDir === null ? null : srcDir.getAttribute('aria-expanded'),
+          srcCounts: counts(srcDir),
+          libCounts: counts(lib),
+          libLabel: lib === null ? null : lib.querySelector('.rail-file-name').textContent,
+          libTag: lib === null ? null : lib.tagName.toLowerCase(),
+          otherTag: other === null ? null : other.tagName.toLowerCase(),
+          otherCounts: counts(other),
+          vendorCounts: counts(vendorLib),
+          readmeCounts: counts(readme),
+          readmeTag: readme === null ? null : readme.tagName.toLowerCase()
+        };
+
+        if (lib !== null) { lib.click(); }
+        var clicked = located;
+
+        // Collapsing a directory is the reader's choice: a change arriving
+        // afterwards must not force it back open.
+        if (srcDir !== null) { srcDir.click(); }
+        var afterCollapse = {
+          srcOpen: row('src') === null ? null : row('src').getAttribute('aria-expanded'),
+          libPresent: row('src/lib.rs') !== null
+        };
+        rail.noteToolCall('edit', 'c4', { path: 'src/other.rs', old_string: 'q', new_string: 'r' });
+        rail.render(mount);
+        var afterNewChange = {
+          srcOpen: row('src') === null ? null : row('src').getAttribute('aria-expanded'),
+          libPresent: row('src/lib.rs') !== null
+        };
+
+        return JSON.stringify({
+          before: before,
+          clicked: clicked,
+          afterCollapse: afterCollapse,
+          afterNewChange: afterNewChange
+        });
+      })()"#
+}
+
+#[test]
+fn test_render_rail_file_rows_carry_session_counts_and_locate() {
+    // The file panel is the workspace tree with this session's changes laid
+    // over it (2026-11-04 decision). The tree supplies what the reader can
+    // browse; the changes supply the counts and the call id to locate. Paths
+    // are matched at a "/" boundary only — a bare basename would give one
+    // `lib.rs` the other's diff.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(file_row_overlay_script()))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    let before = &parsed["before"];
+    assert_eq!(
+        before["srcOpen"], "true",
+        "a directory holding a changed file opens by default: {parsed}"
+    );
+    assert_eq!(
+        before["libCounts"]["add"], "+3",
+        "counts accumulate per file across calls: {parsed}"
+    );
+    assert_eq!(
+        before["libCounts"]["del"], "-1",
+        "the write contributes no deletions, the edit contributes one: {parsed}"
+    );
+    assert_eq!(
+        before["readmeCounts"]["add"], "+1",
+        "each file carries its own counts: {parsed}"
+    );
+    assert_eq!(
+        before["vendorCounts"],
+        serde_json::Value::Null,
+        "a same-basename file in another directory keeps its own row (no basename match): {parsed}"
+    );
+    assert_eq!(
+        before["libLabel"], "lib.rs",
+        "a leaf row is labelled with its own name (the parent rows spell the path): {parsed}"
+    );
+    assert_eq!(
+        before["libTag"], "button",
+        "a changed file row is a locator: {parsed}"
+    );
+    assert_eq!(
+        before["otherTag"], "div",
+        "an untouched file row is not a dead button: {parsed}"
+    );
+    assert_eq!(
+        before["srcCounts"],
+        serde_json::Value::Null,
+        "a directory row expands; it does not claim counts: {parsed}"
+    );
+    assert_eq!(
+        parsed["clicked"], "c2",
+        "the row locates the LATEST change of that file: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterCollapse"]["srcOpen"], "false",
+        "clicking the directory collapses it: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterCollapse"]["libPresent"], false,
+        "collapsed children are not rendered: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterNewChange"]["srcOpen"], "false",
+        "a later change must not reopen a directory the reader collapsed: {parsed}"
+    );
+}
+
 #[test]
 fn test_index_html_declares_the_rail() {
     webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
