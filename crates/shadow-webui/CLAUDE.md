@@ -4,14 +4,25 @@
 
 ## 结构
 
-- `assets/index.html` / `assets/app.js` / `assets/style.css` — 源文件即产物；`lib.rs` 编译期 `include_str!` 内嵌进 `shadow` 二进制，由 `shadow-server` 消费
+- `assets/` 下的文件**源文件即产物**；`lib.rs` 编译期 `include_str!` 内嵌进 `shadow` 二进制，
+  由 `shadow-server` 消费。加载顺序 = 依赖顺序（见 `index.html`）：
+  - `model.js` — 时间线模型（`turns → blocks`，**纯数据，零 DOM**）
+  - `render.js` — 模型 → DOM 的**键控对账**（`data-turn-id` / `data-block-id`），滚动跟随意图
+  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批）
+  - `style.css` — 令牌与组件样式（Phase 4 引入完整令牌表）
+  - `index.html` — 骨架；空态与 `#approval-slot` 在文档里而不是脚本里
+  - `favicon.svg` — 内嵌图标（`/favicon.ico` 与 `/favicon.svg` 双路由，避免每次加载一条 404）
 - 调试面板（REQ-SHADOW-DEBUG）：页头 `Debug` 按钮 + 固定右侧面板，连 `/ws/debug`，
   行数上限 `MAX_DEBUG_ROWS` 并裁剪；`debug_gap`（带 drop 计数）与 `debug_unavailable`
   两种控制帧都渲染。它是调试的三个开关载体之一（config 文件 + TUI `/debug` + 本面板）
 
 ## 边界
 
-- 禁止引入任何构建工具链 / npm 依赖 / 前端框架——改 UI 直接改 `assets/` 三个文件
+- 禁止引入任何构建工具链 / npm 依赖 / 前端框架——改 UI 直接改 `assets/` 下的文件，
+  新增资产必须同步 `lib.rs` 的资产表（`include_str!` + MIME + 缓存姿态）与 `index.html`
+  的引用（带 `?v=` 内容哈希，`test_embedded_index_references_versioned_subresources` 会强制）
+- **控制面状态不得持有 DOM 节点句柄**：挂起审批/提问/工具卡的存活由数据判定，节点被裁掉
+  不等于状态消失（旧形态曾让长回合静默吞掉下一次审批）
 - 客户端消费 WS 事件流并承载**控制面行为**（合约 231，视觉形态以用户批准的
   `.planning/2026-10-02-serve-ws-control-face/ui-design.md` 为准）：
   - 发送按钮四态：idle=`Send`（提交）/ running=`Stop`（发 `cancel` 帧，输入框仍可

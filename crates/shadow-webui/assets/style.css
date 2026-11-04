@@ -91,6 +91,38 @@ main {
   font-weight: 600;
 }
 
+/* Phase 0 minimal empty state (design spec §5): a centered, low-emphasis
+   block so an empty transcript never reads as a broken page. Removed from
+   the DOM by app.js as soon as the first content node lands. */
+#empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  /* `box-sizing: border-box` + `min-height: 100%` is what keeps the block
+     inside the scroller: a content-box height plus padding overflowed the
+     viewport (measured: bottom 910 on a 900px window) and the centering then
+     landed off-axis. */
+  box-sizing: border-box;
+  min-height: 100%;
+  padding: 2rem 1rem;
+  text-align: center;
+}
+
+#empty-state .empty-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+#empty-state .empty-hint {
+  margin: 0;
+  max-width: 42ch;
+  font-size: 0.875rem;
+  opacity: 0.75;
+}
+
 #composer {
   display: flex;
   flex-wrap: wrap;
@@ -258,3 +290,118 @@ main {
 }
 #debug-rows li { padding: 0.1rem 0; }
 #debug-rows li.gap { opacity: 0.7; font-style: italic; }
+
+/* ===== Phase 2: turn sections and model-driven blocks =====
+   The renderer walks the model and reconciles by key, so a turn is one
+   <section data-turn-id> and each block carries data-block-id. Fold state is a
+   container attribute, which keeps mode switches free of re-render work. */
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.turn-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+/* The explicit "earlier turns folded" row: a trim must never be silent. */
+.folded-head {
+  opacity: 0.7;
+  font-style: italic;
+  margin-bottom: 0.5rem;
+}
+
+/* Reasoning collapses to one summary line (design spec §3.8). */
+.reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  border-left: 2px solid rgba(127, 127, 127, 0.35);
+  padding-left: 0.6rem;
+}
+
+.reasoning-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.875rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.reasoning-head .chev {
+  opacity: 0.7;
+  font-size: 0.7rem;
+}
+
+.reasoning-head .who {
+  font-weight: 500;
+}
+
+.reasoning-head .sum {
+  opacity: 0.65;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reasoning-body {
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  opacity: 0.85;
+  white-space: pre-wrap;
+}
+
+.reasoning[data-open="false"] .reasoning-body {
+  display: none;
+}
+
+/* A tool family badge; unknown tools keep their own name. */
+.tool-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.5rem;
+  padding: 0 0.35rem;
+  border-radius: 4px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.tool-badge.bash { background: rgba(215, 135, 0, 0.14); color: #b06f00; }
+.tool-badge.read { background: rgba(95, 135, 215, 0.14); color: #2f5aa8; }
+.tool-badge.edit { background: rgba(215, 95, 135, 0.14); color: #a63a60; }
+.tool-badge.other { background: rgba(127, 127, 127, 0.16); color: inherit; }
+
+.tool-card-head {
+  cursor: pointer;
+  user-select: none;
+}
+
+.tool-card-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8125rem;
+}
+
+.tool-card-status.run { opacity: 0.75; }
+.tool-card-status.interrupted { opacity: 0.6; }
+
+/* The approval slot sits between the transcript and the composer, outside the
+   scroll region — a parked ask cannot be scrolled or trimmed away. */
+#approval-slot:not(:empty) {
+  padding: 0.5rem 1rem 0;
+}
+
+#approval-slot .approval-card {
+  margin: 0;
+}

@@ -187,8 +187,15 @@ pub fn router(state: ServeState) -> Router {
         // without this route the normalized lookup never runs and the
         // spelled-out URL 404s (SER-7, 批4c1).
         .route("/index.html", get(index_handler))
+        .route("/model.js", get(asset_handler))
+        .route("/render.js", get(asset_handler))
         .route("/app.js", get(asset_handler))
         .route("/style.css", get(asset_handler))
+        // Browsers request `/favicon.ico` by default even when the document
+        // declares an SVG icon; answering the bare path keeps that probe out
+        // of the console instead of a 404 on every page load.
+        .route("/favicon.ico", get(favicon_handler))
+        .route("/favicon.svg", get(asset_handler))
         .route("/healthz", get(health_handler))
         // Contract 205: the session-meta face the WebUI reads for the
         // minimal marker. Unauthenticated like `/healthz` — it carries the
@@ -295,6 +302,14 @@ async fn meta_handler(State(state): State<ServeState>) -> impl IntoResponse {
 
 async fn index_handler(State(state): State<ServeState>) -> impl IntoResponse {
     asset_response(&state.assets, "/")
+}
+
+/// Answers the browser's unconditional `/favicon.ico` probe with the same
+/// SVG document the page declares. Serving it as `image/svg+xml` is valid for
+/// the `.ico` path: browsers honour the declared type, and this avoids
+/// carrying a second (binary) asset just for the default probe.
+async fn favicon_handler(State(state): State<ServeState>) -> impl IntoResponse {
+    asset_response(&state.assets, "/favicon.svg")
 }
 
 async fn asset_handler(State(state): State<ServeState>, uri: axum::http::Uri) -> impl IntoResponse {

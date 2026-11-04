@@ -1,12 +1,18 @@
 // shadow remote Web UI. Vanilla JS, zero build.
-// Connects to the serve WebSocket on the same origin, sends user messages
-// and renders the streamed session events (text_delta et al.).
+//
+// Wiring only: this file owns the WebSocket, the control plane (send/stop,
+// question dialog, approval) and the mapping from wire frames to MODEL
+// mutations. It does not build transcript DOM — `render.js` reconciles the
+// DOM against the model, and `model.js` holds the data.
+//
+// The split is what fixes the old defect where control-plane state stored DOM
+// nodes: "the card was trimmed away" was indistinguishable from "the ask is
+// gone", so a long turn silently swallowed the next approval.
 (function () {
   "use strict";
 
-  var state = document.getElementById("conn-state");
   var marker = document.getElementById("profile-marker");
-  var transcript = document.getElementById("transcript");
+  var approvalSlot = document.getElementById("approval-slot");
   var form = document.getElementById("composer");
   var input = document.getElementById("message");
   var sendButton = document.querySelector("#composer button[type=submit]");
@@ -14,29 +20,34 @@
   var pendingImages = [];
   var MAX_IMAGES = 4;
   var reconnectDelayMs = 1000;
-  // Streaming text_delta frames append into the CURRENT assistant block
-  // (one DOM node per turn instead of one per delta) and the transcript is
-  // capped so long sessions cannot grow the DOM unbounded.
-  var MAX_NODES = 500;
-  var currentAssistant = null;
-  // The open AskUserQuestion dialog: rendered from the
-  // streamed tool_call frame, answered with a question_answer frame.
-  var questionDialog = null;
-  // Control-plane state: the turn-in-flight flag rides
-  // turn_started / turn_completed, the stopping flag debounces a double
-  // Stop click, and the pending approval card is the single open ask.
+
+  // Turn-in-flight and stop debounce ride turn_started / turn_completed.
   var turnRunning = false;
   var stopPending = false;
+
+  // The open AskUserQuestion dialog: rendered from the streamed tool_call
+  // frame, answered with a question_answer frame. It lives on <body>, outside
+  // the transcript, so the turn window never affects it.
+  var questionDialog = null;
+
+  // CONTROL PLANE — pure data. The approval card is rendered into
+  // #approval-slot (outside the scrollable transcript), so the turn window
+  // cannot take it away; `sent` / `settled` are the F-1 split (an answer
+  // frame going out is not the authoritative decision).
   var pendingApproval = null;
-  // Running tool cards keyed by call_id (webui WU-1, HLD §5): the
-  // tool_call frame opens a card, the matching tool_result frame settles
-  // it in place. Entries whose card node already left the transcript (the
-  // MAX_NODES trim) are dropped at the next settle attempt through the
-  // isConnected guard — the map never outlives the visible history it
-  // points into. The call_id comes from an untrusted wire frame (the
-  // WU-5 discipline), so the map is prototype-free: a "__proto__" key
-  // must never reach the prototype chain.
-  var toolCards = Object.create(null);
+
+  var model = ShadowModel.create();
+  var renderer = ShadowRender.create();
+
+  // Every mutation lands in the model, then one batched reconciliation runs.
+  function flush() {
+    renderer.schedule(model);
+  }
+
+  function pushNotice(text, level) {
+    model.push("notice", { text: text, level: level || "info" });
+    flush();
+  }
 
   // The send/stop button is ONE element with four states —
   // idle (Send), running (Stop), stopping (Stop… disabled), disconnected
@@ -67,53 +78,169 @@
     sendButton.setAttribute("aria-label", "Send message");
   }
 
-  // Renders the question dialog from the tool_call frame's arguments. Each
-  // question lists its options (radio for single-select, checkbox for
-  // multiSelect) plus a free-text "Other" row; Submit sends the answered
-  // outcome, Decline sends the declined one (wire shape).
+  // ---- approval card (control plane, rendered outside the transcript) ----
+
+  // Draws #approval-slot from `pendingApproval`. Pure projection: the data is
+  // the only state, so a re-render (reconnect, settle) cannot lose it.
+  function renderApproval() {
+    if (approvalSlot === null) {
+      return;
+    }
+    approvalSlot.textContent = "";
+    if (pendingApproval === null) {
+      return;
+    }
+    var entry = pendingApproval;
+    var card = document.createElement("div");
+    card.className = entry.settled ? "approval-card" : "approval-card pending";
+    var head = document.createElement("div");
+    head.className = "approval-head";
+    var name = document.createElement("span");
+    name.className = "approval-tool";
+    name.textContent = entry.tool;
+    var kindLabel = document.createElement("span");
+    kindLabel.className = "approval-kind";
+    kindLabel.textContent = entry.permissionKind;
+    var status = document.createElement("span");
+    status.className = entry.settled ? "approval-status " + entry.outcome : "approval-status";
+    status.textContent = entry.settled ? entry.outcome : "pending";
+    head.appendChild(name);
+    head.appendChild(kindLabel);
+    head.appendChild(status);
+    card.appendChild(head);
+    var body = document.createElement("pre");
+    body.className = "approval-text";
+    body.textContent = entry.text;
+    card.appendChild(body);
+    if (!entry.settled) {
+      var actions = document.createElement("div");
+      actions.className = "approval-actions";
+      var deny = document.createElement("button");
+      deny.type = "button";
+      deny.className = "approval-deny";
+      deny.textContent = "No";
+      var allow = document.createElement("button");
+      allow.type = "button";
+      allow.textContent = "Yes";
+      deny.addEventListener("click", function () {
+        sendApprovalDecision(false);
+      });
+      allow.addEventListener("click", function () {
+        sendApprovalDecision(true);
+      });
+      actions.appendChild(deny);
+      actions.appendChild(allow);
+      card.appendChild(actions);
+    }
+    approvalSlot.appendChild(card);
+  }
+
+  // The answer frame goes out once; the buttons lock until the authoritative
+  // decision frame settles the card (another tab may have answered first).
+  function sendApprovalDecision(allowDecision) {
+    if (
+      pendingApproval === null ||
+      pendingApproval.sent ||
+      pendingApproval.settled ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+    pendingApproval.sent = true;
+    renderApproval();
+    ws.send(JSON.stringify({ type: "approval", allow: allowDecision }));
+  }
+
+  // The single settle sink for the decision frame and both fallback arms.
+  function settleApprovalCard(outcome) {
+    if (pendingApproval === null) {
+      return;
+    }
+    pendingApproval.settled = true;
+    pendingApproval.outcome = outcome;
+    renderApproval();
+    pendingApproval = null;
+  }
+
+  // Opens the single open ask. A SETTLED stale entry no longer blocks a live
+  // ask's card (the F-3 revision).
+  function openApprovalCard(tool, permissionKind, text) {
+    if (pendingApproval && !pendingApproval.settled) {
+      // Single flight means at most one open ask; a second request frame
+      // must never render a second undecided card.
+      return;
+    }
+    pendingApproval = {
+      tool: tool,
+      permissionKind: permissionKind,
+      text: text,
+      sent: false,
+      settled: false,
+      outcome: ""
+    };
+    renderApproval();
+  }
+
+  // The decision frame settles the card — this tab's own answer included.
+  function resolveApprovalCard(tool, allowed) {
+    var entry = pendingApproval;
+    if (!entry || entry.settled || entry.tool !== tool) {
+      return;
+    }
+    settleApprovalCard(allowed ? "allowed" : "denied");
+  }
+
+  // The turn ended (or the connection dropped) with an unsettled card: the
+  // server already denied the parked ask, so the card settles to the same
+  // state the server took.
+  function expireApprovalCards() {
+    var entry = pendingApproval;
+    if (!entry || entry.settled) {
+      return;
+    }
+    settleApprovalCard("denied");
+  }
+
+  // ---- question dialog (body-level modal, outside the transcript) ----
+
   function openQuestionDialog(callId, questions) {
     closeQuestionDialog();
-    // The payload rides an untrusted tool_call frame: a
-    // non-array `questions` must not throw mid-render and leave a dead
-    // body without a dialog (webui WU-5 revision). The guard answers with
-    // a visible notice and keeps the session usable.
+    // The payload rides an untrusted tool_call frame: a non-array `questions`
+    // must not throw mid-render and leave a dead body without a dialog.
     if (!Array.isArray(questions)) {
-      appendEvent("notice", "malformed question payload (questions is not an array)");
+      pushNotice("malformed question payload (questions is not an array)", "notice");
       return;
     }
     var dialog = document.createElement("div");
     dialog.className = "qdialog";
-    // Dialog semantics (webui NU-2/NU-7): announced as a modal dialog,
-    // focus enters the first option on open and Tab cycles inside it,
-    // and Escape is Decline — the same frame the Decline button sends,
-    // so the parked question resolves immediately instead of hovering
-    // until the turn ends.
+    // Dialog semantics: announced as a modal, focus enters the first option,
+    // Tab cycles inside, Escape is Decline (the same frame the button sends).
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-label", "Assistant question");
     questions.forEach(function (q, qIndex) {
       // The inner options list is model-produced raw JSON validated only when
       // the tool runs, so a non-array here must degrade to a notice like the
-      // outer guard — otherwise forEach throws, the whole onmessage callback
-      // dies, and the page stops rendering every later frame.
+      // outer guard.
       if (!Array.isArray(q.options)) {
-        appendEvent("notice", "malformed question payload (options is not an array)");
+        pushNotice("malformed question payload (options is not an array)", "notice");
         return;
       }
       var block = document.createElement("div");
       block.className = "qquestion";
       var title = document.createElement("div");
       title.className = "qtitle";
-      title.textContent = (qIndex + 1) + ". " + q.question;
+      title.textContent = qIndex + 1 + ". " + q.question;
       block.appendChild(title);
       q.options.forEach(function (opt) {
         var row = document.createElement("label");
         row.className = "qoption";
-        var input = document.createElement("input");
-        input.type = q.multiSelect ? "checkbox" : "radio";
-        input.name = "q" + qIndex;
-        input.value = opt.label;
-        row.appendChild(input);
+        var radio = document.createElement("input");
+        radio.type = q.multiSelect ? "checkbox" : "radio";
+        radio.name = "q" + qIndex;
+        radio.value = opt.label;
+        row.appendChild(radio);
         var text = document.createElement("span");
         text.textContent = opt.label + " — " + opt.description;
         row.appendChild(text);
@@ -136,9 +263,8 @@
     });
     var actions = document.createElement("div");
     actions.className = "qactions";
-    // The advertised front plus how many more are parked behind it: a parent
-    // turn can park an ask while a subagent parks its own on the shared gate,
-    // so answering the front does not always drain the queue.
+    // The queue can hold more than one parked ask (a parent turn and a
+    // subagent share the gate); the badge names the advertised front.
     var pendingTotal = 0;
     questions.forEach(function (q) {
       if (Array.isArray(q.options)) {
@@ -162,22 +288,25 @@
     document.body.appendChild(dialog);
     questionDialog = { callId: callId, questions: questions, root: dialog };
 
-    // Raw per-question input (revision): checked labels plus
-    // the Other box state — the SERVER assembles the outcome through the
-    // core single-source builder, so this face never re-implements the
-    // answer-contract text.
+    // Raw per-question input: the SERVER assembles the outcome through the
+    // core single-source builder, so this face never re-implements the text.
     function collectAnswers() {
       var answers = [];
       questions.forEach(function (q, qIndex) {
+        if (!Array.isArray(q.options)) {
+          return;
+        }
         var picked = []
           .slice.call(dialog.querySelectorAll('input[name="q' + qIndex + '"]:checked'))
-          .map(function (input) { return input.value; });
+          .map(function (node) {
+            return node.value;
+          });
         var selected = picked.filter(function (value) {
           return value !== "__other__";
         });
         var otherSelected = picked.indexOf("__other__") >= 0;
         var otherText = dialog.querySelector(
-          '.qquestion:nth-of-type(' + (qIndex + 1) + ') .qother-text'
+          ".qquestion:nth-of-type(" + (qIndex + 1) + ") .qother-text"
         );
         var otherValue = otherText ? otherText.value : "";
         if (selected.length || otherSelected || otherValue.trim()) {
@@ -192,13 +321,12 @@
       return answers;
     }
 
-    // One shared send face for both buttons (webui WU-6 revision): the
-    // composer and the approval card both guard ws.readyState before
-    // sending — a disconnected answer must fail LOUDLY here, not vanish
-    // into a closed socket while the dialog closes over it.
+    // One shared send face for both buttons: the dialog and the approval card
+    // both guard ws.readyState, so a disconnected answer fails LOUDLY instead
+    // of vanishing into a closed socket.
     function sendQuestionAnswer(frame) {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        appendEvent("notice", "not connected — answer not sent");
+        pushNotice("not connected — answer not sent", "notice");
         return false;
       }
       ws.send(JSON.stringify(frame));
@@ -207,32 +335,36 @@
 
     submit.addEventListener("click", function () {
       var answers = collectAnswers();
-      if (!sendQuestionAnswer({
-        type: "question_answer",
-        call_id: questionDialog.callId,
-        answers: answers
-      })) {
+      if (
+        !sendQuestionAnswer({
+          type: "question_answer",
+          call_id: questionDialog.callId,
+          answers: answers
+        })
+      ) {
         return;
       }
-      appendEvent("user", "answered the questions");
+      model.push("user", { text: "answered the questions" });
+      flush();
       closeQuestionDialog();
     });
     decline.addEventListener("click", function () {
-      if (!sendQuestionAnswer({
-        type: "question_answer",
-        call_id: questionDialog.callId,
-        decline: true
-      })) {
+      if (
+        !sendQuestionAnswer({
+          type: "question_answer",
+          call_id: questionDialog.callId,
+          decline: true
+        })
+      ) {
         return;
       }
-      appendEvent("user", "declined the questions");
+      model.push("user", { text: "declined the questions" });
+      flush();
       closeQuestionDialog();
     });
 
-    // Focus management and the keyboard faces (webui NU-2): the dialog
-    // opens with focus on its first option, Tab / Shift+Tab cycle inside
-    // it, and Escape routes to the Decline button — one code path, so the
-    // disconnected-notice behavior matches the click exactly.
+    // Focus enters the first option; Tab cycles; Escape routes to Decline —
+    // one code path, so the disconnected notice matches the click exactly.
     var focusables = dialog.querySelectorAll("input, button");
     if (focusables.length) {
       focusables[0].focus();
@@ -264,356 +396,114 @@
     }
   }
 
-  // The inline approval card — inserted at the transcript end
-  // (the request frame's arrival position), No / Yes buttons, and the
-  // decision frame or the turn end flips it to its final state. The card
-  // STAYS after the decision: the transcript keeps what was decided.
-  function openApprovalCard(tool, permissionKind, text) {
-    if (pendingApproval && !pendingApproval.settled) {
-      // Single flight means at most one open ask; a second request frame
-      // must never render a second undecided card. A SETTLED stale entry
-      // (the F-3 revision) no longer blocks: after a disconnect settle the
-      // slot is empty and a live pending ask re-renders a fresh card.
+  // ---- tool blocks (model-backed; no node handles in the control plane) ----
+
+  function openToolCard(callId, toolName, toolArguments) {
+    // One card per call_id: a duplicate tool_call frame must not orphan the
+    // first card as an eternal "running" badge.
+    if (callId && model.findToolBlock(callId) !== null) {
       return;
     }
-    var card = document.createElement("div");
-    card.className = "approval-card pending";
-    // `root` rides the entry so the settle sink can flip the card's class
-    // without re-resolving the DOM node (webui NU-6 revision).
-    var root = card;
-    var head = document.createElement("div");
-    head.className = "approval-head";
-    var name = document.createElement("span");
-    name.className = "approval-tool";
-    name.textContent = tool;
-    var kindLabel = document.createElement("span");
-    kindLabel.className = "approval-kind";
-    kindLabel.textContent = permissionKind;
-    var status = document.createElement("span");
-    status.className = "approval-status";
-    status.textContent = "pending";
-    head.appendChild(name);
-    head.appendChild(kindLabel);
-    head.appendChild(status);
-    var body = document.createElement("pre");
-    body.className = "approval-text";
-    body.textContent = text;
-    var actions = document.createElement("div");
-    actions.className = "approval-actions";
-    var deny = document.createElement("button");
-    deny.type = "button";
-    deny.className = "approval-deny";
-    deny.textContent = "No";
-    var allow = document.createElement("button");
-    allow.type = "button";
-    allow.textContent = "Yes";
-    actions.appendChild(deny);
-    actions.appendChild(allow);
-    card.appendChild(head);
-    card.appendChild(body);
-    card.appendChild(actions);
-    transcript.appendChild(card);
-    trimTranscript();
-    transcript.scrollTop = transcript.scrollHeight;
-    var entry = {
-      tool: tool,
-      root: root,
-      status: status,
-      actions: actions,
-      // The 2026-10-03 F-1 revision: `sent` marks the answer frame going
-      // out (buttons lock), `settled` marks the authoritative terminal
-      // state. The decision frame settles a sent card too — with one
-      // `decided` flag a self-answered card stayed "pending" forever.
-      sent: false,
-      settled: false
-    };
-    pendingApproval = entry;
-    deny.addEventListener("click", function () {
-      sendApprovalDecision(false);
+    model.closeStreaming();
+    model.push("tool", {
+      callId: callId || "",
+      toolName: toolName,
+      arguments: toolArguments,
+      status: "running",
+      durationMs: null,
+      resultRows: []
     });
-    allow.addEventListener("click", function () {
-      sendApprovalDecision(true);
-    });
+    flush();
+  }
 
-    // The answer frame goes out once; the buttons lock until the
-    // authoritative decision frame (another tab may have answered first)
-    // settles the card to its final state.
-    function sendApprovalDecision(allowDecision) {
-      if (entry.sent || entry.settled || !ws || ws.readyState !== WebSocket.OPEN) {
-        return;
+  // Settles the block one call_id maps to. False means "no block": the frame's
+  // caller falls back to a plain notice line.
+  function settleToolCard(callId, kind) {
+    var block = callId ? model.findToolBlock(callId) : null;
+    if (block === null) {
+      return false;
+    }
+    var ok = kind.ok !== false;
+    block.data.status = ok ? "ok" : "failed";
+    block.data.durationMs = typeof kind.duration_ms === "number" ? kind.duration_ms : null;
+    block.data.resultRows = toolResultRows(kind.reference);
+    return true;
+  }
+
+  // The result body's three wire forms: an inline string previews head-only,
+  // a spilled object names its file path, an image object names its media
+  // type. No reference: no rows.
+  var TOOL_RESULT_PREVIEW_LINES = 10;
+  function toolResultRows(reference) {
+    if (typeof reference === "string") {
+      var lines = reference.split("\n");
+      // A trailing newline is the common shape of command output, not an
+      // extra line.
+      if (lines.length > 1 && lines[lines.length - 1] === "") {
+        lines.pop();
       }
-      entry.sent = true;
-      Array.prototype.forEach.call(actions.querySelectorAll("button"), function (button) {
-        button.disabled = true;
-      });
-      ws.send(JSON.stringify({ type: "approval", allow: allowDecision }));
+      if (lines.length > TOOL_RESULT_PREVIEW_LINES) {
+        var rest = lines.length - TOOL_RESULT_PREVIEW_LINES;
+        return lines
+          .slice(0, TOOL_RESULT_PREVIEW_LINES)
+          .concat(["... " + rest + " more lines"]);
+      }
+      return lines;
     }
+    if (reference && reference.type === "image") {
+      return ["[image " + (reference.media_type || "image") + "]"];
+    }
+    if (reference && reference.path) {
+      return ["result spilled to " + reference.path];
+    }
+    return [];
   }
 
-  // Settles one card to its terminal state (single sink for the decision
-  // frame and the fallback arms — the F-1 revision).
-  function settleApprovalCard(entry, outcome) {
-    entry.settled = true;
-    entry.status.textContent = outcome;
-    entry.status.className = "approval-status " + outcome;
-    // The card keeps its transcript slot after the decision, but it is no
-    // longer undecided: drop the `pending` class so the styling matches
-    // the settled state (third-party review 2026-10-07, webui NU-6).
-    entry.root.className = "approval-card";
-    entry.actions.remove();
-    pendingApproval = null;
-  }
-
-  // The decision frame settles the card — this tab's own answer included
-  // (the F-1 revision; the frame is authoritative regardless of who sent
-  // the approval frame first).
-  function resolveApprovalCard(tool, allowed) {
-    var entry = pendingApproval;
-    if (!entry || entry.settled || entry.tool !== tool) {
+  // The turn-end sweep: a card still running at the boundary missed its
+  // result frame — settle it to the honest interrupted state instead of an
+  // eternal badge. Deliberately NOT fired on disconnect: the turn may still be
+  // live server-side.
+  function sweepRunningToolCards(turn) {
+    if (turn === null) {
       return;
     }
-    settleApprovalCard(entry, allowed ? "allowed" : "denied");
+    turn.blocks.forEach(function (block) {
+      if (block.kind === "tool" && block.data.status === "running") {
+        block.data.status = "interrupted";
+      }
+    });
   }
 
-  // The turn ended (or the connection dropped) with an unsettled card: the
-  // server already denied the parked ask (the cancel / disconnect fallback
-  // arm), so the card settles to the same state the server took. The
-  // disconnect arm is the contract's "对话框关闭" face (the F-3 revision).
-  function expireApprovalCards() {
-    var entry = pendingApproval;
-    if (!entry || entry.settled) {
-      return;
-    }
-    settleApprovalCard(entry, "denied");
-  }
+  // ---- session meta / connection state ----
 
-  // The session-meta face — show the minimal marker only
-  // when the serve process runs the Minimal startup profile.
+  // The session-meta face — show the minimal marker only when the serve
+  // process runs the Minimal startup profile.
   function loadProfileMarker() {
     fetch("/meta")
-      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (r) {
+        return r.ok ? r.json() : null;
+      })
       .then(function (meta) {
         if (meta && meta.startup_profile === "minimal") {
           marker.hidden = false;
         }
       })
-      .catch(function () { /* the marker is cosmetic; offline stays hidden */ });
+      .catch(function () {
+        /* the marker is cosmetic; offline stays hidden */
+      });
   }
 
   function setState(label, connected) {
+    var state = document.getElementById("conn-state");
+    if (state === null) {
+      return;
+    }
     state.textContent = label;
     state.className = "state " + (connected ? "connected" : "disconnected");
   }
 
-  function trimTranscript() {
-    while (transcript.children.length > MAX_NODES) {
-      transcript.removeChild(transcript.firstChild);
-    }
-  }
+  // ---- debug panel ----
 
-  function appendEvent(kind, text) {
-    var node = document.createElement("div");
-    node.className = "event " + kind;
-    node.textContent = text;
-    transcript.appendChild(node);
-    trimTranscript();
-    transcript.scrollTop = transcript.scrollHeight;
-  }
-
-  // Consecutive deltas merge into one node: appending a text node does not
-  // re-parse siblings and keeps one assistant block per turn.
-  function appendDelta(text) {
-    if (!currentAssistant) {
-      currentAssistant = document.createElement("div");
-      currentAssistant.className = "event assistant";
-      transcript.appendChild(currentAssistant);
-      trimTranscript();
-    }
-    currentAssistant.appendChild(document.createTextNode(text));
-    transcript.scrollTop = transcript.scrollHeight;
-  }
-
-  // Ends the current assistant block; the next delta opens a fresh one.
-  function closeAssistantBlock() {
-    currentAssistant = null;
-  }
-
-  // Inline result text shows this many lines; the rest folds into a
-  // details block so a long tool output cannot flood the transcript.
-  var TOOL_RESULT_PREVIEW_LINES = 10;
-  // Argument payloads get the same flood discipline as results — capped
-  // in the DATA, not just CSS: a Write-style call can carry a whole file
-  // body, and only the first chunk is worth DOM bytes.
-  var TOOL_ARGS_PREVIEW_CHARS = 2000;
-
-  // The tool card face (webui WU-1, HLD §5): one card per tool
-  // invocation. tool_call opens it — tool name, the arguments summary,
-  // a running badge — and the matching tool_result settles it in place:
-  // the ok / failed badge with the execution duration when the wire
-  // carried one, plus the result body (inline text previewed with the
-  // overflow folded, a spilled result as its file:// path, an image
-  // result as its media-type line). AskUserQuestion keeps the dedicated
-  // dialog arm; the dialog IS that tool's card.
-  function openToolCard(callId, toolName, toolArguments) {
-    // One card per call_id: a duplicate tool_call frame (a protocol
-    // violation, but a wire-observable one) must not orphan the first
-    // card as an eternal "running" badge — the live card stays the
-    // settle target.
-    if (hasLiveToolCard(callId)) {
-      return;
-    }
-    closeAssistantBlock();
-    var card = document.createElement("div");
-    card.className = "tool-card running";
-    var head = document.createElement("div");
-    head.className = "tool-card-head";
-    var name = document.createElement("span");
-    name.className = "tool-card-name";
-    name.textContent = toolName;
-    var status = document.createElement("span");
-    status.className = "tool-card-status";
-    status.textContent = "running";
-    head.appendChild(name);
-    head.appendChild(status);
-    card.appendChild(head);
-    if (toolArguments !== undefined && toolArguments !== null) {
-      var argsText = JSON.stringify(toolArguments, null, 2);
-      if (argsText.length > TOOL_ARGS_PREVIEW_CHARS) {
-        argsText = argsText.slice(0, TOOL_ARGS_PREVIEW_CHARS) +
-          "\n... (arguments truncated)";
-      }
-      var pre = document.createElement("pre");
-      pre.className = "tool-card-args";
-      pre.textContent = argsText;
-      card.appendChild(pre);
-    }
-    var result = document.createElement("div");
-    result.className = "tool-card-result";
-    card.appendChild(result);
-    transcript.appendChild(card);
-    trimTranscript();
-    transcript.scrollTop = transcript.scrollHeight;
-    if (callId) {
-      toolCards[callId] = { root: card, status: status, result: result };
-    }
-    // A card without a call_id can never be settled by one: it stays
-    // honestly "running" until the turn-end sweep — a protocol violation
-    // made visible, never a silently dropped frame.
-  }
-
-  // True when callId maps to a card still sitting in the transcript —
-  // the one liveness notion shared by the result arm, the started arm
-  // and the duplicate-frame guard.
-  function hasLiveToolCard(callId) {
-    var entry = callId ? toolCards[callId] : null;
-    return Boolean(entry && entry.root.isConnected);
-  }
-
-  // The turn-end sweep: every card still "running" settles to
-  // "interrupted" — the outcome is unknown (its result frame never
-  // arrived and history is not replayed on reconnect), but the badge
-  // must not outlive the turn it belonged to. Deliberately NOT fired on
-  // disconnect: the turn may still be live server-side, and a reconnect
-  // keeps receiving the real result frames into the surviving cards.
-  function sweepRunningToolCards() {
-    Object.keys(toolCards).forEach(function (callId) {
-      var entry = toolCards[callId];
-      delete toolCards[callId];
-      if (entry.root.isConnected) {
-        entry.status.textContent = "interrupted";
-        entry.status.className = "tool-card-status interrupted";
-        entry.root.className = "tool-card";
-      }
-    });
-  }
-
-  // The ok / failed badge text with the wall-clock duration (wire
-  // contract 219). 850 → "850ms"; 1200 → "1.2s" (one decimal at most).
-  function formatToolDuration(ms) {
-    if (ms < 1000) {
-      return ms + "ms";
-    }
-    return (Math.round(ms / 100) / 10) + "s";
-  }
-
-  function appendToolResultLine(holder, text) {
-    var line = document.createElement("div");
-    line.className = "tool-card-line";
-    line.textContent = text;
-    holder.appendChild(line);
-  }
-
-  // The result body's three wire forms (EventKind::ToolResult.reference):
-  // an inline string previews head-only with the overflow folded, the
-  // spilled object shows its file:// path (the bytes live on the server
-  // host — the browser cannot read them), and the image object shows its
-  // media type. No reference: no rows.
-  function renderToolResult(holder, reference) {
-    if (typeof reference === "string") {
-      var lines = reference.split("\n");
-      // A trailing newline is the common shape of command output, not an
-      // extra line: drop one trailing empty before counting, or the fold
-      // would advertise a line that does not exist.
-      if (lines.length > 1 && lines[lines.length - 1] === "") {
-        lines.pop();
-      }
-      var pre = document.createElement("pre");
-      pre.className = "tool-card-output";
-      pre.textContent = lines.slice(0, TOOL_RESULT_PREVIEW_LINES).join("\n");
-      holder.appendChild(pre);
-      if (lines.length > TOOL_RESULT_PREVIEW_LINES) {
-        var more = document.createElement("details");
-        var summary = document.createElement("summary");
-        summary.textContent = "... " + (lines.length - TOOL_RESULT_PREVIEW_LINES) + " more lines";
-        var rest = document.createElement("pre");
-        rest.className = "tool-card-output";
-        rest.textContent = lines.slice(TOOL_RESULT_PREVIEW_LINES).join("\n");
-        more.appendChild(summary);
-        more.appendChild(rest);
-        holder.appendChild(more);
-      }
-    } else if (reference && reference.type === "image") {
-      appendToolResultLine(holder, "[image " + (reference.media_type || "image") + "]");
-    } else if (reference && reference.path) {
-      appendToolResultLine(holder, "result spilled to " + reference.path);
-    }
-  }
-
-  // Settles the card one call_id maps to. False means "no live card":
-  // the frame's caller falls back to the plain transcript line — either
-  // the call never opened a card (reconnect into a running turn replays
-  // no history) or the card was already trimmed away with the transcript
-  // cap, in which case the stale map entry dies here too.
-  function settleToolCard(callId, kind) {
-    if (!hasLiveToolCard(callId)) {
-      // A stale entry (trimmed card) still dies here — the map must not
-      // outlive the transcript it points into.
-      if (callId) {
-        delete toolCards[callId];
-      }
-      return false;
-    }
-    var entry = toolCards[callId];
-    delete toolCards[callId];
-    var ok = kind.ok !== false;
-    var duration = typeof kind.duration_ms === "number"
-      ? " · " + formatToolDuration(kind.duration_ms)
-      : "";
-    entry.status.textContent = (ok ? "ok" : "failed") + duration;
-    entry.status.className = "tool-card-status " + (ok ? "ok" : "failed");
-    entry.root.className = "tool-card";
-    renderToolResult(entry.result, kind.reference);
-    return true;
-  }
-
-  // ---- debug panel (REQ-SHADOW-DEBUG) ----
-  //
-  // A second socket on /ws/debug streams the session's debug rows. It is the
-  // third switch carrier the operator asked for (config file + TUI /debug +
-  // webui); the panel opens on demand so the row stream never renders unless
-  // somebody is looking. Rows are capped: an unarmed session emits none, and
-  // an armed one can emit per tool call, so an unbounded list is a memory
-  // leak dressed as a feature.
   var debugToggle = document.getElementById("debug-toggle");
   var debugPanel = document.getElementById("debug-panel");
   var debugState = document.getElementById("debug-state");
@@ -675,10 +565,7 @@
         return;
       }
       if (row.type === "debug_gap") {
-        appendDebugRow(
-          "… " + row.dropped + " rows dropped (the socket fell behind)",
-          true
-        );
+        appendDebugRow("… " + row.dropped + " rows dropped (the socket fell behind)", true);
         return;
       }
       if (row.type === "debug_unavailable") {
@@ -690,9 +577,13 @@
       }
       var fields = "";
       if (row.fields && row.fields.length) {
-        fields = " " + row.fields
-          .map(function (f) { return f.key + "=" + f.value; })
-          .join(" ");
+        fields =
+          " " +
+          row.fields
+            .map(function (f) {
+              return f.key + "=" + f.value;
+            })
+            .join(" ");
       }
       appendDebugRow(row.channel + " " + row.message + fields, false);
     };
@@ -716,9 +607,132 @@
     });
   }
 
-  // Token comes from the URL query (?token=...) set by the operator; it is
-  // only used for the handshake and never stored on disk.
-  loadProfileMarker();
+  // ---- wire frames → model ----
+
+  function handleSessionState(event) {
+    turnRunning = event.turn_in_flight === true;
+    stopPending = false;
+    renderSendButton();
+    if (event.pending_approval) {
+      openApprovalCard(
+        event.pending_approval.tool,
+        event.pending_approval.permission_kind,
+        event.pending_approval.text
+      );
+    }
+    if (typeof event.pending_approval_count === "number" && event.pending_approval_count > 1) {
+      pushNotice(
+        event.pending_approval_count +
+          " approvals waiting — answering the front does not drain the queue"
+      );
+    }
+    if (event.pending_question && event.pending_question.questions) {
+      openQuestionDialog(event.pending_question.call_id, event.pending_question.questions);
+    }
+    if (typeof event.pending_question_count === "number" && event.pending_question_count > 1) {
+      pushNotice(
+        event.pending_question_count +
+          " questions waiting — answering the front does not drain the queue"
+      );
+    }
+  }
+
+  // One wire frame → model mutations. The chain keeps the wire vocabulary in
+  // one place; every arm ends in `flush()` so a frame never leaves the DOM
+  // behind the model.
+  function handleEvent(event) {
+    var kind = event.kind || {};
+    var turnId = typeof event.turn_id === "string" ? event.turn_id : "";
+    if (event.type === "turn_started") {
+      turnRunning = true;
+      stopPending = false;
+      renderSendButton();
+      model.startTurn(turnId, event.seq);
+    } else if (event.type === "turn_completed") {
+      turnRunning = false;
+      stopPending = false;
+      renderSendButton();
+      expireApprovalCards();
+      var settled = model.settleTurn(turnId, event.seq);
+      // The turn boundary sweeps unresolved tool cards to "interrupted" and
+      // closes the streaming block so the next turn opens a fresh one.
+      sweepRunningToolCards(settled);
+      model.closeStreaming();
+    } else if (event.type === "permission_request" && kind.decision === "ask") {
+      if (!pendingApproval || pendingApproval.settled) {
+        pushNotice("waiting for your approval: " + (kind.tool || "?"));
+      }
+      openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
+    } else if (event.type === "permission_granted") {
+      resolveApprovalCard(kind.tool || "?", true);
+    } else if (event.type === "permission_denied") {
+      resolveApprovalCard(kind.tool || "?", false);
+    } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
+      openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
+      pushNotice("the assistant is asking you a question");
+    } else if (event.type === "tool_call") {
+      openToolCard(kind.call_id || "", kind.tool_name || "tool", kind.arguments);
+    } else if (event.type === "tool_call_started") {
+      // A live card already shows the running state, so the frame is
+      // consumed by it; with no card it reports the frame.
+      if (!kind.call_id || model.findToolBlock(kind.call_id) === null) {
+        pushNotice("[" + event.seq + "] " + event.type);
+        model.closeStreaming();
+      }
+    } else if (
+      event.type === "tool_result" &&
+      questionDialog &&
+      kind.call_id === questionDialog.callId
+    ) {
+      // The question this dialog serves has its result (another tab may have
+      // answered): close so a stale dialog can never re-submit.
+      closeQuestionDialog();
+    } else if (event.type === "tool_result") {
+      if (!settleToolCard(kind.call_id, kind)) {
+        pushNotice(
+          "[" + event.seq + "] " + (kind.tool_name || "tool") + (kind.ok === false ? " failed" : " ok"),
+          kind.ok === false ? "error" : "info"
+        );
+      }
+      if (kind.notice && kind.notice.kind === "cwd_reset") {
+        pushNotice("Shell cwd was reset to " + (kind.notice.dir || ""));
+      }
+    } else if (event.type === "reasoning_delta") {
+      // Reasoning is a first-class block (design spec §3.8): every delta
+      // grows one collapsible row instead of becoming its own transcript
+      // line, which is what flooded the timeline before.
+      model.appendText("reasoning", kind.text || "", turnId);
+    } else if (event.type === "reasoning_text") {
+      // The whole-block form a replay or a provider that reports reasoning
+      // once delivers; same face, same row.
+      model.push("reasoning", { text: kind.text || "", open: false }, turnId);
+    } else if (event.type === "text_delta") {
+      model.appendText("assistant", kind.text || "", turnId);
+    } else if (event.type === "user_prompt") {
+      // The server echoes the prompt; the composer already rendered it.
+      model.closeStreaming();
+    } else if (event.type === "error") {
+      // The answer error frame closes the dialog it serves; the server's
+      // rejection texts name call_ids in backticks, so the guard closes the
+      // open dialog when the message mentions its id.
+      if (
+        questionDialog &&
+        kind.kind === "question" &&
+        kind.message &&
+        kind.message.indexOf("`" + questionDialog.callId + "`") >= 0
+      ) {
+        closeQuestionDialog();
+      }
+      model.closeStreaming();
+      model.push("error", { text: (kind.kind || "error") + ": " + (kind.message || "") }, turnId);
+    } else if (event.seq !== undefined) {
+      // Not yet consumed by a dedicated face (Phase 4 owns the remaining
+      // event vocabulary). Reported as a line rather than dropped silently.
+      pushNotice("[" + event.seq + "] " + event.type);
+      model.closeStreaming();
+    }
+    flush();
+  }
 
   function connect() {
     var proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -742,159 +756,27 @@
       } catch (err) {
         return;
       }
-      // The session-state summary frame — a control frame
-      // (no seq, not an Event) sent once per connection. It restores the
-      // button state and re-renders a pending ask the connection missed.
+      // The session-state summary frame — a control frame (no seq, not an
+      // Event) sent once per connection. It restores the button state and
+      // re-renders a pending ask the connection missed.
       if (event.type === "session_state") {
-        turnRunning = event.turn_in_flight === true;
-        stopPending = false;
-        renderSendButton();
-        if (event.pending_approval) {
-          openApprovalCard(
-            event.pending_approval.tool,
-            event.pending_approval.permission_kind,
-            event.pending_approval.text
-          );
-        }
-        if (typeof event.pending_approval_count === "number" && event.pending_approval_count > 1) {
-          appendEvent(
-            "notice",
-            event.pending_approval_count + " approvals waiting — answering the front does not drain the queue"
-          );
-        }
-        if (event.pending_question && event.pending_question.questions) {
-          openQuestionDialog(event.pending_question.call_id, event.pending_question.questions);
-        }
-        if (typeof event.pending_question_count === "number" && event.pending_question_count > 1) {
-          appendEvent(
-            "notice",
-            event.pending_question_count + " questions waiting — answering the front does not drain the queue"
-          );
-        }
+        handleSessionState(event);
         return;
       }
-      // Frames carry the discriminator at the top level (`type`) and the
-      // payload nested under `kind` (the protocol Event shape).
-      var kind = event.kind || {};
-      if (event.type === "turn_started") {
-        // The running button state. The raw event line the
-        // unlisted-type fallback used to render stays — only the CONTROL
-        // face is new, the stream display is unchanged.
-        turnRunning = true;
-        stopPending = false;
-        renderSendButton();
-        appendEvent("info", "[" + event.seq + "] " + event.type);
-      } else if (event.type === "turn_completed") {
-        turnRunning = false;
-        stopPending = false;
-        renderSendButton();
-        expireApprovalCards();
-        // The tool-card counterpart of the approval sweep: a card still
-        // "running" at the turn boundary missed its result frame — settle
-        // it to the honest interrupted state instead of an eternal badge.
-        sweepRunningToolCards();
-        // The turn boundary closes the current assistant block: the next
-        // turn's text_delta opens a fresh node instead of merging into this
-        // turn's text (third-party review 2026-10-07, webui NU-1 —
-        // user_prompt / error / fallback arms already close it).
-        closeAssistantBlock();
-        appendEvent("info", "[" + event.seq + "] " + event.type);
-      } else if (event.type === "permission_request" && kind.decision === "ask") {
-        // The ask renders as an inline approval card. When
-        // the card is already pending the re-sent frame re-renders nothing
-        // and gets no second transcript line — one ask, one notice (webui
-        // NU-6 revision).
-        if (!pendingApproval || pendingApproval.settled) {
-          appendEvent("info", "waiting for your approval: " + (kind.tool || "?"));
-        }
-        openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
-      } else if (event.type === "permission_granted") {
-        resolveApprovalCard(kind.tool || "?", true);
-      } else if (event.type === "permission_denied") {
-        resolveApprovalCard(kind.tool || "?", false);
-      } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
-        // The question dialog renders from the ordinary tool_call frame —
-        // zero dedicated downstream frames.
-        openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
-        appendEvent("info", "the assistant is asking you a question");
-      } else if (event.type === "tool_call") {
-        // Every other tool opens its card (webui WU-1): name, arguments
-        // summary, running badge — the result frame settles it in place.
-        openToolCard(kind.call_id || "", kind.tool_name || "tool", kind.arguments);
-      } else if (event.type === "tool_call_started") {
-        // The execution-start face (wire contract 219). A live card
-        // already shows the running state, so the frame is consumed by
-        // it; without a card (a reconnect into a running turn replays no
-        // history) it keeps the unlisted-type fallback line.
-        if (!hasLiveToolCard(kind.call_id)) {
-          appendEvent("info", "[" + event.seq + "] " + event.type);
-          closeAssistantBlock();
-        }
-      } else if (event.type === "tool_result" && questionDialog &&
-                 kind.call_id === questionDialog.callId) {
-        // The question this dialog serves has its result (another tab may
-        // have answered): close so a stale dialog can never re-submit
-        // (revision, 2026-09-11 review fix).
-        closeQuestionDialog();
-      } else if (event.type === "tool_result") {
-        // The tool result face. A live card for the call_id settles in
-        // place (webui WU-1); with no card the frame reports as before —
-        // one line for the tool and its ok state. A structured notice
-        // (the bash cwd-reset face, wire v29) renders as its own line
-        // INSIDE the notice guard — no notice, no row, never a silent
-        // raw-frame fallback.
-        if (!settleToolCard(kind.call_id, kind)) {
-          appendEvent(kind.ok === false ? "error" : "info",
-                      "[" + event.seq + "] " + (kind.tool_name || "tool") +
-                      (kind.ok === false ? " failed" : " ok"));
-        }
-        if (kind.notice && kind.notice.kind === "cwd_reset") {
-          appendEvent("info", "Shell cwd was reset to " + (kind.notice.dir || ""));
-        }
-      } else if (event.type === "text_delta") {
-        appendDelta(kind.text || "");
-      } else if (event.type === "user_prompt") {
-        // The server echoes the prompt; the composer already rendered it.
-        closeAssistantBlock();
-      } else if (event.type === "error") {
-        // The answer error frame closes the dialog it serves
-        // (the tool_call's result arm closes it too; this is the error
-        // path of the same rule). The question error vocabulary is
-        // `kind.kind === "question"` and the server's rejection texts name
-        // call_ids in backticks (the ParkQuestionGate resolve arms), so
-        // the guard closes the open dialog when the message mentions its
-        // id — a REFERRAL-by-text match, not an exact correlation: the
-        // mismatch arm's message carries both ids and the stale-replace
-        // arm resolves silently as Declined without any error frame (the
-        // result-frame arm covers that face). Other error frames leave
-        // the dialog open.
-        if (questionDialog && kind.kind === "question" &&
-            kind.message && kind.message.indexOf("`" + questionDialog.callId + "`") >= 0) {
-          closeQuestionDialog();
-        }
-        appendEvent("error", (kind.kind || "error") + ": " + (kind.message || ""));
-      } else if (event.seq !== undefined) {
-        appendEvent("info", "[" + event.seq + "] " + event.type);
-        closeAssistantBlock();
-      }
+      handleEvent(event);
     };
 
     ws.onclose = function () {
       setState("disconnected", false);
-      // An unsettled approval card closes with the
-      // connection (the 2026-10-03 F-3 revision) — the server's
-      // disconnect fallback denied the parked ask, and a stale entry must
-      // never block a live ask's card after the reconnect.
+      // An unsettled approval card closes with the connection: the server's
+      // disconnect fallback denied the parked ask.
       expireApprovalCards();
-      // The question dialog rides the same face (webui NU-2): its answer
-      // needs a live socket, so a dialog left open across a disconnect
-      // can only submit into a dead one. The authoritative pending state
-      // re-renders from the reconnect's session_state — a still-parked
-      // ask re-opens; one the turn-death fallback already declined does
-      // not.
+      // The question dialog rides the same face: its answer needs a live
+      // socket. The authoritative pending state re-renders from the
+      // reconnect's session_state.
       if (questionDialog) {
         closeQuestionDialog();
-        appendEvent("notice", "question dialog closed (connection lost)");
+        pushNotice("question dialog closed (connection lost)", "notice");
       }
       renderSendButton();
       setTimeout(connect, reconnectDelayMs);
@@ -902,16 +784,18 @@
     };
   }
 
-  // Image attachments: picked through the file input or
-  // dropped onto the composer; each file base64-encodes locally and rides
-  // one user_input_image frame at submit. Four images per message max.
+  // ---- composer ----
+
+  // Image attachments: picked through the file input or dropped onto the
+  // composer; each file base64-encodes locally and rides one
+  // user_input_image frame at submit. Four images per message max.
   function renderAttachments() {
     var holder = document.getElementById("attachments");
     holder.textContent = "";
     pendingImages.forEach(function (img, index) {
       var chip = document.createElement("span");
       chip.className = "attachment";
-      chip.textContent = img.name + " (" + Math.round(img.bytes.length * 0.75 / 1024) + " KB)";
+      chip.textContent = img.name + " (" + Math.round((img.bytes.length * 0.75) / 1024) + " KB)";
       var remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = "x";
@@ -928,32 +812,28 @@
   function addFiles(files) {
     Array.prototype.forEach.call(files, function (file) {
       if (pendingImages.length >= MAX_IMAGES) {
-        appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
+        pushNotice("at most " + MAX_IMAGES + " images per message", "notice");
         return;
       }
-      // The client gate mirrors the server's UPLOAD_MEDIA_TYPES whitelist
-      // (webui NU-3 revision): the retired broad image-type prefix test
-      // let heic/webm-style types through to a full read before the server
-      // rejected them, and the server is the only place the four
-      // provider-accepted types are named. The byte pre-check mirrors
-      // UPLOAD_MAX_BYTES (3.75 MB raw).
+      // The client gate mirrors the server's UPLOAD_MEDIA_TYPES whitelist:
+      // the retired broad image-type prefix test let heic/webm-style types
+      // through to a full read before the server rejected them. The byte
+      // pre-check mirrors UPLOAD_MAX_BYTES (3.75 MB raw).
       if (["image/png", "image/jpeg", "image/gif", "image/webp"].indexOf(file.type) < 0) {
-        appendEvent("notice", file.name + ": unsupported type (allowed: png, jpeg, gif, webp)");
+        pushNotice(file.name + ": unsupported type (allowed: png, jpeg, gif, webp)", "notice");
         return;
       }
       if (file.size > 3750000) {
-        appendEvent("notice", file.name + ": exceeds the 3.75 MB size limit");
+        pushNotice(file.name + ": exceeds the 3.75 MB size limit", "notice");
         return;
       }
       var reader = new FileReader();
-      // The enqueue-point cap (webui WU-2 revision): the check above runs
-      // synchronously for every file in a batch BEFORE any onload fires,
-      // so a 10-file drop sailed 10 asynchronous reads past a 4-slot
-      // limit and enqueued them all. The authoritative gate sits where
-      // the push happens.
+      // The enqueue-point cap: the check above runs synchronously for every
+      // file in a batch BEFORE any onload fires, so a 10-file drop would sail
+      // asynchronous reads past a 4-slot limit without this second gate.
       reader.onload = function () {
         if (pendingImages.length >= MAX_IMAGES) {
-          appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
+          pushNotice("at most " + MAX_IMAGES + " images per message", "notice");
           return;
         }
         var dataUrl = String(reader.result || "");
@@ -961,11 +841,10 @@
         pendingImages.push({ name: file.name, mediaType: file.type, bytes: base64 });
         renderAttachments();
       };
-      // A failed read must be observable (webui NU-5 revision): the old
-      // shape silently dropped the file and left the attachment tray
-      // silently short of what the user dragged in.
+      // A failed read must be observable: the old shape silently dropped the
+      // file and left the tray short of what the user dragged in.
       reader.onerror = function () {
-        appendEvent("notice", file.name + ": could not be read");
+        pushNotice(file.name + ": could not be read", "notice");
       };
       reader.readAsDataURL(file);
     });
@@ -988,10 +867,10 @@
     }
   });
 
-  // The running button is Stop — its click sends the cancel
-  // frame INSTEAD of submitting (the input keeps steering through the form
-  // path). The transient stopping state debounces a double click; the
-  // server side is idempotent anyway (the rpc agent.cancel discipline).
+  // The running button is Stop — its click sends the cancel frame INSTEAD of
+  // submitting (the input keeps steering through the form path). The
+  // transient stopping state debounces a double click; the server side is
+  // idempotent anyway.
   sendButton.addEventListener("click", function (ev) {
     if (ws && ws.readyState === WebSocket.OPEN && turnRunning && !stopPending) {
       ev.preventDefault();
@@ -1008,25 +887,32 @@
       return;
     }
     if (pendingImages.length) {
-      ws.send(JSON.stringify({
-        type: "user_input_image",
-        text: text,
-        images: pendingImages.map(function (img) {
-          return { media_type: img.mediaType, data_base64: img.bytes };
+      ws.send(
+        JSON.stringify({
+          type: "user_input_image",
+          text: text,
+          images: pendingImages.map(function (img) {
+            return { media_type: img.mediaType, data_base64: img.bytes };
+          })
         })
-      }));
-      appendEvent("user", text + " [" + pendingImages.length + " image(s) attached]");
+      );
+      model.push("user", { text: text + " [" + pendingImages.length + " image(s) attached]" });
       pendingImages = [];
       renderAttachments();
     } else {
       ws.send(JSON.stringify({ type: "user_input", text: text }));
-      appendEvent("user", text);
+      model.push("user", { text: text });
     }
+    flush();
     input.value = "";
   });
 
-  // Initial button state: not connected yet (connect() opens the socket
-  // and onopen flips it back).
+  // Token comes from the URL query (?token=...) set by the operator; it is
+  // only used for the handshake and never stored on disk.
+  loadProfileMarker();
+  renderApproval();
+  // Initial button state: not connected yet (connect() opens the socket and
+  // onopen flips it back).
   renderSendButton();
   connect();
 })();

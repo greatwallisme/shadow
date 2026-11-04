@@ -48,6 +48,10 @@ futures = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 tempfile = "3"
 tokio-tungstenite = "0.30.0"
+# The Web UI end-to-end gates compare a captured PNG against a committed
+# baseline; the workspace already carries `image` (the tool-result path uses
+# it), so this is a dev-only reference into an existing dependency graph.
+image = { workspace = true }
 # Contract 162 integration scenarios drive REAL turns: the scripted
 # provider lives in core, the chunk types in provider, and the serve
 # permission shape rides the execpolicy model.

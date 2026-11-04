@@ -78,6 +78,27 @@ impl WebAssets {
                     "href=\"/style.css?v={}\"",
                     content_version(include_str!("../assets/style.css"))
                 ),
+            )
+            .replace(
+                "src=\"/model.js\"",
+                &format!(
+                    "src=\"/model.js?v={}\"",
+                    content_version(include_str!("../assets/model.js"))
+                ),
+            )
+            .replace(
+                "src=\"/render.js\"",
+                &format!(
+                    "src=\"/render.js?v={}\"",
+                    content_version(include_str!("../assets/render.js"))
+                ),
+            )
+            .replace(
+                "href=\"/favicon.svg\"",
+                &format!(
+                    "href=\"/favicon.svg?v={}\"",
+                    content_version(include_str!("../assets/favicon.svg"))
+                ),
             );
         let files = [
             (
@@ -86,6 +107,25 @@ impl WebAssets {
                     body: Cow::Owned(index),
                     mime: "text/html; charset=utf-8",
                     cache_control: "no-cache",
+                },
+            ),
+            // The timeline model (pure data) and the renderer (model → DOM)
+            // are separate assets so each stays navigable; load order is the
+            // dependency order declared in index.html.
+            (
+                "/model.js",
+                Asset {
+                    body: Cow::Borrowed(include_str!("../assets/model.js")),
+                    mime: "application/javascript; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            (
+                "/render.js",
+                Asset {
+                    body: Cow::Borrowed(include_str!("../assets/render.js")),
+                    mime: "application/javascript; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
             ),
             (
@@ -101,6 +141,19 @@ impl WebAssets {
                 Asset {
                     body: Cow::Borrowed(include_str!("../assets/style.css")),
                     mime: "text/css; charset=utf-8",
+                    cache_control: IMMUTABLE_CACHE_CONTROL,
+                },
+            ),
+            // The browser asks for `/favicon.ico` on every page load it has
+            // no icon for; without an answer that is a 404 in the console on
+            // every navigation (design review P2-14). An SVG document is a
+            // text asset, so it rides the same `include_str!` table as the
+            // other two instead of opening a binary-asset path.
+            (
+                "/favicon.svg",
+                Asset {
+                    body: Cow::Borrowed(include_str!("../assets/favicon.svg")),
+                    mime: "image/svg+xml; charset=utf-8",
                     cache_control: IMMUTABLE_CACHE_CONTROL,
                 },
             ),
@@ -200,7 +253,7 @@ mod tool_result_notice_tests {
         let app_js = include_str!("../assets/app.js");
         // The head line renders the tool name and the ok state.
         assert!(
-            app_js.contains("(kind.ok === false ? \"error\" : \"info\","),
+            app_js.contains("kind.ok === false ? \"error\" : \"info\""),
             "the tool_result head line keys its severity on the ok state"
         );
         // The notice row renders only inside the cwd_reset guard, from the
@@ -433,7 +486,8 @@ mod control_face_tests {
         // the single settle sink, and BOTH fallback arms (turn end AND
         // connection close) settling an unsettled card.
         assert!(
-            app_js.contains("entry.sent = true") && app_js.contains("entry.settled = true"),
+            app_js.contains("pendingApproval.sent = true")
+                && app_js.contains("pendingApproval.settled = true"),
             "the card carries the sent/settled split (F-1)"
         );
         assert!(
@@ -441,7 +495,9 @@ mod control_face_tests {
             "one settle sink for the decision frame and the fallback arms (F-1)"
         );
         assert!(
-            app_js.contains("entry.sent || entry.settled || !ws"),
+            app_js.contains("pendingApproval.sent")
+                && app_js.contains("pendingApproval.settled")
+                && app_js.contains("ws.readyState !== WebSocket.OPEN"),
             "the answer frame goes out exactly once under the split (F-1)"
         );
         assert!(
@@ -506,8 +562,8 @@ mod control_face_tests {
             .next()
             .expect("arm scope until the next branch");
         assert!(
-            arm.contains("closeAssistantBlock()"),
-            "the turn_completed arm closes the assistant block (NU-1)"
+            arm.contains("model.closeStreaming()"),
+            "the turn_completed arm closes the streaming block (NU-1)"
         );
     }
 
@@ -640,9 +696,14 @@ mod control_face_tests {
         let app_js = include_str!("../assets/app.js");
         // NU-6: the settle sink drops the `pending` class, and a re-sent
         // request frame while a card is pending adds no second notice.
+        // The card is re-projected from data on every change, so "pending" is
+        // a function of `settled` rather than a class mutated on a stored node
+        // (the old shape held the node, which is exactly what P0-2 broke on).
         assert!(
-            app_js.contains("entry.root.className = \"approval-card\""),
-            "the settle sink removes the pending class (NU-6)"
+            app_js.contains(
+                "card.className = entry.settled ? \"approval-card\" : \"approval-card pending\""
+            ),
+            "the settled card is projected without the pending class (NU-6)"
         );
         assert!(
             !app_js.contains("if (!pendingApproval || pendingApproval.settled) {")
@@ -653,7 +714,7 @@ mod control_face_tests {
                     .split('}')
                     .next()
                     .expect("body")
-                    .contains("appendEvent(\"info\""),
+                    .contains("pushNotice(\"waiting for your approval"),
             "the re-sent request frame's notice is gated on a free slot (NU-6)"
         );
     }
@@ -731,10 +792,27 @@ mod batch6_wu1_face_tests {
     #[test]
     fn test_app_js_tool_card_opens_and_settles_by_call_id() {
         let app_js = include_str!("../assets/app.js");
+        // The call_id lookup moved from an object map to a scan over the
+        // model's block list. The security property is the same — an
+        // untrusted call_id is only ever compared, never used as a key — and
+        // the shape that guarantees it is now `findToolBlock`.
         assert!(
-            app_js.contains("var toolCards = Object.create(null);"),
-            "the call_id-keyed card map is prototype-free — an untrusted \
-             call_id must never reach the prototype chain"
+            app_js.contains("model.findToolBlock(callId)"),
+            "the tool lookup goes through the model's block scan"
+        );
+        let model_js = include_str!("../assets/model.js");
+        let finder = model_js
+            .split("function findToolBlock(callId)")
+            .nth(1)
+            .expect("finder body");
+        assert!(
+            finder.contains("data.callId === callId"),
+            "the call_id is only compared against block data, never used as a \
+             prototype-chain key"
+        );
+        assert!(
+            !model_js.contains("Object.create(null)") && !model_js.contains("toolCards["),
+            "no object map keyed by an untrusted call_id survives in the model"
         );
         assert!(
             app_js.contains("} else if (event.type === \"tool_call\") {"),
@@ -747,7 +825,7 @@ mod batch6_wu1_face_tests {
             "the card opens from the wire payload with the tool fallback"
         );
         assert!(
-            app_js.contains("if (hasLiveToolCard(callId)) {"),
+            app_js.contains("if (callId && model.findToolBlock(callId) !== null) {"),
             "a duplicate tool_call frame cannot orphan the live card"
         );
         assert!(
@@ -755,7 +833,7 @@ mod batch6_wu1_face_tests {
             "the tool_result arm settles by call_id, with the line fallback"
         );
         assert!(
-            app_js.contains("(kind.ok === false ? \"error\" : \"info\","),
+            app_js.contains("kind.ok === false ? \"error\" : \"info\""),
             "the fallback line keys its severity on the ok state"
         );
         // The turn-end sweep: a card whose result frame never arrived
@@ -768,11 +846,11 @@ mod batch6_wu1_face_tests {
             .next()
             .expect("arm scope");
         assert!(
-            completed.contains("sweepRunningToolCards()"),
+            completed.contains("sweepRunningToolCards(settled)"),
             "the turn boundary sweeps unresolved cards to interrupted"
         );
         assert!(
-            app_js.contains("entry.status.textContent = \"interrupted\""),
+            app_js.contains("block.data.status = \"interrupted\""),
             "the sweep settles to the honest interrupted state"
         );
     }
@@ -804,12 +882,13 @@ mod batch6_wu1_face_tests {
             app_js.contains("result spilled to "),
             "a spilled result renders its file path line"
         );
-        // Argument payloads carry the same flood discipline as results:
-        // capped in the data, not just visually.
+        // Argument payloads carry the same flood discipline as results, and
+        // now they are capped twice: the collapsed row only ever shows a
+        // one-line summary (design spec §3.9 forbids raw JSON there).
+        let render_js = include_str!("../assets/render.js");
         assert!(
-            app_js.contains("TOOL_ARGS_PREVIEW_CHARS = 2000")
-                && app_js.contains("\"\\n... (arguments truncated)\""),
-            "oversized arguments are truncated with a visible marker"
+            render_js.contains("json.length > 120 ? json.slice(0, 120)"),
+            "the collapsed row truncates an argument summary with a visible marker"
         );
     }
 
@@ -828,11 +907,11 @@ mod batch6_wu1_face_tests {
             .next()
             .expect("arm scope");
         assert!(
-            started.contains("hasLiveToolCard(kind.call_id)"),
+            started.contains("model.findToolBlock(kind.call_id)"),
             "a live card consumes the started frame (it already shows running)"
         );
         assert!(
-            started.contains("appendEvent(\"info\", \"[\" + event.seq + \"] \" + event.type)"),
+            started.contains("pushNotice(\"[\" + event.seq + \"] \" + event.type)"),
             "without a card the frame keeps the unlisted-type fallback line"
         );
     }
@@ -959,6 +1038,334 @@ mod batch6_wu1_face_tests {
             style.matches("var(--card-pending-border);").count() == 2
                 && style.matches("var(--status-ok);").count() == 2,
             "the approval card and the tool card share one palette"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_state_tests {
+    //! Phase 0 empty state (design spec §5): the transcript is empty until the
+    //! first event, and a bare empty box reads as a broken page. The state is
+    //! a first-paint affordance, not a timeline row — it must leave the DOM the
+    //! moment real content lands, or it would sit above the conversation and be
+    //! counted as one of the `MAX_NODES` rows.
+
+    #[test]
+    fn test_index_html_carries_the_empty_state() {
+        let index = include_str!("../assets/index.html");
+        assert!(
+            index.contains("id=\"empty-state\""),
+            "the served document must carry the empty state"
+        );
+        // The text lives in the document, not in app.js: a script-less paint
+        // (or a slow script) must still show something.
+        let start = index.find("id=\"empty-state\"").expect("empty state");
+        let tail = &index[start..];
+        assert!(
+            tail.contains("empty-title") && tail.contains("empty-hint"),
+            "the empty state carries a title and a hint"
+        );
+    }
+
+    #[test]
+    fn test_app_js_empty_state_cleared_on_first_content() {
+        // The removal moved into the renderer (one place that writes the
+        // transcript), so a new block kind cannot forget it: `draw()` calls
+        // `clearEmpty()` before reconciling any non-empty window.
+        let render_js = include_str!("../assets/render.js");
+        assert!(
+            render_js.contains("function clearEmpty()"),
+            "the empty state needs a single removal face"
+        );
+        assert_eq!(
+            render_js.matches("clearEmpty();").count(),
+            1,
+            "exactly one call site — the draw path that reconciles content"
+        );
+        let draw = render_js
+            .split("function draw()")
+            .nth(1)
+            .expect("draw body")
+            .split("\n    }")
+            .next()
+            .expect("draw scope");
+        assert!(
+            draw.contains("clearEmpty();"),
+            "the draw path clears the hint before reconciling turns"
+        );
+        // The removal must be scoped to the transcript: an id lookup alone
+        // would also match a copy living outside it.
+        let remover = render_js
+            .split("function clearEmpty()")
+            .nth(1)
+            .expect("remover body")
+            .split("\n    }")
+            .next()
+            .expect("remover scope");
+        assert!(
+            remover.contains("parentNode === transcript"),
+            "the remover only detaches a hint that belongs to the transcript"
+        );
+    }
+
+    #[test]
+    fn test_style_css_empty_state_does_not_overflow() {
+        let style = include_str!("../assets/style.css");
+        let block = style
+            .split("#empty-state {")
+            .nth(1)
+            .expect("empty-state rule")
+            .split('}')
+            .next()
+            .expect("rule body");
+        // Measured defect: content-box min-height:100% plus padding pushed the
+        // block past the viewport (bottom 910 on a 900px window) and the
+        // centering landed off-axis.
+        assert!(
+            block.contains("box-sizing: border-box"),
+            "min-height:100% plus padding only stays inside the scroller with \
+             border-box sizing"
+        );
+        assert!(
+            block.contains("min-height: 100%"),
+            "the hint centers within the full transcript height"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timeline_model_tests {
+    //! Phase 2 timeline model: the transcript is data (turns → blocks) and the
+    //! DOM is reconciled against it by key. The properties pinned here are the
+    //! ones the old node-count design broke: control state survives a trim,
+    //! reasoning is a first-class block, and a trim is never silent.
+
+    fn model_js() -> &'static str {
+        include_str!("../assets/model.js")
+    }
+
+    fn render_js() -> &'static str {
+        include_str!("../assets/render.js")
+    }
+
+    #[test]
+    fn test_model_holds_turns_and_blocks_not_dom_nodes() {
+        let src = model_js();
+        // The model is pure data: no document access at all, which is what
+        // lets control-plane state outlive any DOM trim.
+        for forbidden in ["document.", "createElement", "appendChild", "textContent"] {
+            assert!(
+                !src.contains(forbidden),
+                "the model must not touch the DOM (`{forbidden}` found)"
+            );
+        }
+        assert!(
+            src.contains("function makeTurn(") && src.contains("function makeBlock("),
+            "turns and blocks are the two model units"
+        );
+        assert!(
+            src.contains("windowTurns: 30"),
+            "the rendered window is a turn count, not a DOM node count"
+        );
+    }
+
+    #[test]
+    fn test_control_plane_state_carries_no_node_handles() {
+        let app_js = include_str!("../assets/app.js");
+        // P0-2's mechanism: the approval entry used to hold `root`, `status`
+        // and `actions` nodes, so a trimmed node left `settled === false`
+        // blocking every later ask. The entry is now pure data.
+        let entry = app_js
+            .split("pendingApproval = {")
+            .nth(1)
+            .expect("approval entry literal")
+            .split("};")
+            .next()
+            .expect("entry scope");
+        for forbidden in ["root:", "status:", "actions:"] {
+            assert!(
+                !entry.contains(forbidden),
+                "the approval entry must not hold a `{forbidden}` node handle"
+            );
+        }
+        assert!(
+            entry.contains("tool:") && entry.contains("sent:") && entry.contains("settled:"),
+            "the entry carries data only: tool, sent, settled"
+        );
+        // The card is projected into a slot OUTSIDE the scrollable transcript.
+        let index = include_str!("../assets/index.html");
+        assert!(
+            index.contains("id=\"approval-slot\""),
+            "the approval slot exists"
+        );
+        let slot_at = index.find("id=\"approval-slot\"").expect("slot");
+        let transcript_end = index.find("</section>").expect("transcript end");
+        assert!(
+            slot_at > transcript_end,
+            "the slot sits after the transcript, so a window trim cannot take it"
+        );
+    }
+
+    #[test]
+    fn test_reasoning_is_a_first_class_block() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"reasoning_delta\"")
+                && app_js.contains("model.appendText(\"reasoning\""),
+            "reasoning deltas grow ONE reasoning block instead of one row each"
+        );
+        assert!(
+            app_js.contains("event.type === \"reasoning_text\""),
+            "the whole-block reasoning form has its own arm"
+        );
+        let render = render_js();
+        assert!(
+            render.contains("function summarize(") && render.contains("function buildReasoning("),
+            "the renderer folds reasoning to a summary line"
+        );
+        // The summary advances per completed paragraph, not per character.
+        let summarizer = render
+            .split("function summarize(")
+            .nth(1)
+            .expect("summarizer")
+            .split("\n  }")
+            .next()
+            .expect("scope");
+        assert!(
+            summarizer.contains("split(/\\r?\\n(?:[\\t ]*\\r?\\n)+/)"),
+            "the summary is taken from the last completed paragraph"
+        );
+    }
+
+    #[test]
+    fn test_trim_is_a_turn_window_and_is_visible() {
+        let render = render_js();
+        assert!(
+            render.contains("function reconcileFoldedHead("),
+            "a folded head row exists"
+        );
+        assert!(
+            render.contains("\"更早的 \" + hidden + \" 个回合已折叠\""),
+            "the row names how many turns were folded away"
+        );
+        assert!(
+            !render.contains("MAX_NODES"),
+            "no node-count trim survives in the renderer"
+        );
+        let model = model_js();
+        assert!(
+            model.contains("function windowed()"),
+            "the window is computed by the model"
+        );
+    }
+
+    #[test]
+    fn test_scroll_follows_only_while_at_bottom() {
+        let render = render_js();
+        assert!(
+            render.contains("var FOLLOW_SLACK_PX = 40") && render.contains("function isAtBottom()"),
+            "follow intent is derived from the distance to the bottom"
+        );
+        // The scroll listener is the ONLY place the flag changes, and growth
+        // only scrolls when the flag holds.
+        assert!(
+            render.contains("transcript.addEventListener(\"scroll\""),
+            "reader movement updates the follow intent"
+        );
+        let draw = render
+            .split("function draw()")
+            .nth(1)
+            .expect("draw body")
+            .split("\n    }")
+            .next()
+            .expect("draw scope");
+        assert!(
+            draw.contains("if (follow) {"),
+            "growth scrolls to the bottom only while following"
+        );
+    }
+
+    #[test]
+    fn test_streaming_is_batched_per_frame() {
+        let render = render_js();
+        assert!(
+            render.contains("requestAnimationFrame(draw)"),
+            "reconciliation is batched into one animation frame"
+        );
+        // The old renderer read scrollHeight after every append, forcing a
+        // synchronous layout per token. Now it appears exactly twice in code:
+        // the bottom check and the follow-scroll itself — never inside a
+        // per-block patch.
+        let scroll_reads = render
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains("scrollHeight"))
+            .count();
+        assert_eq!(
+            scroll_reads, 2,
+            "scrollHeight is read for the bottom check and the follow scroll \
+             only, never per append"
+        );
+        let patch = render
+            .split("function patch(node, block)")
+            .nth(1)
+            .expect("patch body")
+            .split("\n    }")
+            .next()
+            .expect("patch scope");
+        assert!(
+            !patch.contains("scrollHeight"),
+            "patching a block never measures the scrollport"
+        );
+        let schedule = render
+            .split("function schedule(model)")
+            .nth(1)
+            .expect("schedule body");
+        assert!(
+            schedule.contains("if (scheduled) {") && schedule.contains("return;"),
+            "a second mutation in the same frame coalesces instead of drawing"
+        );
+    }
+
+    #[test]
+    fn test_reconciliation_keys_patch_instead_of_rebuild() {
+        let render = render_js();
+        assert!(
+            render.contains("data-block-id") && render.contains("data-turn-id"),
+            "blocks and turns carry stable keys"
+        );
+        let reconcile = render
+            .split("function reconcileBlocks(container, blocks)")
+            .nth(1)
+            .expect("reconcile body");
+        assert!(
+            reconcile.contains("querySelector('[data-block-id=\"' + block.id + '\"]')"),
+            "an existing node is looked up by key"
+        );
+        assert!(
+            reconcile.contains("patch(node, block)"),
+            "an existing node is patched, not rebuilt"
+        );
+    }
+
+    #[test]
+    fn test_tool_row_keeps_raw_json_out_of_the_collapsed_state() {
+        let render = render_js();
+        let summary = render
+            .split("function toolSummary(block)")
+            .nth(1)
+            .expect("summary body")
+            .split("\n  }")
+            .next()
+            .expect("scope");
+        assert!(
+            summary.contains("json.length > 120 ? json.slice(0, 120)"),
+            "the collapsed row only ever shows a truncated one-line summary"
+        );
+        // The expandable body exists, so the raw payload is still reachable.
+        assert!(
+            render.contains("body.hidden = !body.hidden"),
+            "the tool row expands to show the body"
         );
     }
 }

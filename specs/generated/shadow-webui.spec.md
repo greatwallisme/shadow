@@ -22,6 +22,11 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
    调用形式（正则字面量直接当函数调用是运行时 TypeError，会把整条上传路径打死，而且只在用户拖文件
    时才暴露）、上传门要与服务端上限对齐、提问对话框要对非数组输入设防、断线作答不得静默蒸发。
 
+4. **页面在真实浏览器里可用，而不是只在源码里「看起来对」。** 资产源面的字符串断言挡不住
+   「打开是白屏」「控制台报 404」「布局塌了」——这三类缺陷只有真浏览器能看见，因此本 crate
+   的门禁分两层：`shadow-server/tests/webui_e2e.rs`（进程内路由，每次提交都跑）与
+   `shadow-cli/tests/webui_smoke.rs`（真二进制，覆盖 CLI 装配）。
+
 一条边界必须写清：**远程驱动与资产加载失败这两条端到端场景不在这里**——它们的绑定测试在
 `shadow-server/tests/serve.rs`（本 crate 只有资产层）。本合约只钉本 crate 真正拥有的东西。
 
@@ -31,7 +36,7 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
 
 - 本能力契约的变更面：它自己的 crate 与其既有跨层接触点（见下方细化范围）、以及本契约文件本身
 
-细化范围（说明性，不参与边界匹配）：crates/shadow-webui/**：src/lib.rs 与 assets/{index.html,app.js,style.css}
+细化范围（说明性，不参与边界匹配）：crates/shadow-webui/**：src/lib.rs 与 assets/{index.html,app.js,model.js,render.js,style.css,favicon.svg}
 
 能力契约不列路径 glob：guard 把同一份变更集套给目录内全部契约，per-crate 的 glob 会让任一单 crate
 提交把其余契约判 not covered；对显式 change set 的机械执法属 task 层契约（agent-spec 项目规则）。
@@ -48,6 +53,10 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
 - 禁让提问对话框对非数组 `questions` 抛 TypeError；禁在断线时静默丢作答
 - 禁让 `FileReader` 的 `onerror` 静默丢弃（读失败必须可观测）
 - 禁在本 crate 承载 serve 面与远程驱动——那是 shadow-server 的职责
+- 禁让浏览器默认探测的图标路径返回 404——`/favicon.ico` 与 `/favicon.svg` 都要有应答（否则每次加载都在控制台留一条 404）
+- 禁把截图门禁放宽成百分比容差——实测 2.5 倍字号变化只改 0.39% 像素，容差会让明显不同的页面通过
+- 禁让控制面状态持有 DOM 节点句柄——挂起审批/提问/工具卡的存活不能由「节点还在不在」判定（裁剪会把它变成永久挂起）
+- 禁按 DOM 节点数裁剪时间线——裁剪以回合为单位，且必须在顶部留下显式的「更早 N 个回合已折叠」行
 
 ## 完成条件
 
@@ -118,6 +127,70 @@ Web UI 的内嵌资产层（合约 029/036）。零构建的 Vanilla JS：`asset
     - 索引引用带版本的子资源：两者都带 `?v=<摘要>` 查询（否则内容寻址缓存无法生效）
     - 缓存姿态按资产分开：索引为 `no-cache`，两个子资源为同一份 immutable 常量（不得分叉成两种姿态）
     - 内容摘要走协议单源：经 `shadow-protocol` 的哈希单源得出（本 crate 不自建摘要）
+
+### Rule: webui-browser-gates — 真浏览器门禁（Phase 0）
+
+资产源面的字符串断言看不见白屏、控制台错误与布局塌陷。这三类缺陷必须在真实浏览器里判定，
+且判定必须能变红——一个不会红的门禁不是门禁。
+
+场景: 空时间线不呈现白屏 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_phase0_page_is_not_blank
+    过滤: test_webui_phase0_no_console_errors
+    过滤: test_webui_phase0_screenshot_matches_baseline
+    过滤: test_webui_phase0_assets_keep_their_cache_posture
+    过滤: test_real_serve_binary_serves_a_usable_webui
+    层级: 集成
+  假设 空时间线不呈现白屏：serve 起在临时端口，浏览器首次打开首页且尚无任何事件；控制台零报错：同一次加载；截图与基线逐像素一致：同一页在 1280×900 视口；资产缓存姿态不变：内嵌资产表；真二进制可用：`shadow` 二进制以 `serve` 启动
+  当 空时间线不呈现白屏：页面加载完成；控制台零报错：页面加载并等待迟到的资源错误；截图与基线逐像素一致：截取视口；资产缓存姿态不变：读取索引与子资源的 Cache-Control；真二进制可用：打开其首页
+  那么 以下各条同时成立：
+    - 空时间线不呈现白屏：`#empty-state` 存在且其文本非空（空时间线不得是一张白纸）
+    - 控制台零报错：没有任何异常、`console.error` 或资源 404（`/favicon.ico` 也必须有应答）
+    - 截图与基线逐像素一致：差异像素数为零，并在失败时点名第一个差异坐标
+    - 资产缓存姿态不变：索引为 `no-cache`，内容寻址子资源为同一份 immutable 常量，且索引内含空态
+    - 真二进制可用：真二进制供出的首页带空态且控制台干净（覆盖 CLI 装配）
+
+### Rule: empty-state-dismissal — 首条内容到达即撤下空态
+
+空态是首屏占位，不是时间线的一部分。它必须在内第一份真实内容落地时离开 DOM：留在上面会挤在
+对话之前，而且会被时间线当成一个内容块。
+
+场景: 首条内容到达即撤下空态 等 1 项见证
+  测试:
+    过滤: test_app_js_empty_state_cleared_on_first_content
+    层级: 单元
+  假设 首条内容到达即撤下空态：页面已加载且空态在 DOM 中（render.js 源面）
+  当 首条内容到达即撤下空态：时间线第一次对账出非空的回合窗口
+  那么 以下各条同时成立：
+    - 首条内容到达即撤下空态：对账路径唯一的 clearEmpty 调用先摘下空态，且只摘 parentNode 属于 transcript 的那一份（新增块种类无法遗忘）
+
+### Rule: timeline-model — 时间线是数据，DOM 按键对账（Phase 2）
+
+时间线曾经是一棵直接 append 的 DOM 树，控制面状态里还存着节点句柄，于是「节点被裁掉」
+与「状态不存在」无法区分：长回合会静默吞掉下一次审批。Phase 2 把时间线改成
+`turns → blocks` 的纯数据模型，DOM 由渲染层按键对账。
+
+场景: 控制面状态不持节点 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_model_holds_turns_and_blocks_not_dom_nodes
+    过滤: test_control_plane_state_carries_no_node_handles
+    过滤: test_reasoning_is_a_first_class_block
+    过滤: test_trim_is_a_turn_window_and_is_visible
+    过滤: test_scroll_follows_only_while_at_bottom
+    过滤: test_streaming_is_batched_per_frame
+    过滤: test_reconciliation_keys_patch_instead_of_rebuild
+    过滤: test_tool_row_keeps_raw_json_out_of_the_collapsed_state
+    层级: 单元
+  假设 控制面状态不持节点：审批/提问/工具卡三处控制面状态；推理是一等块：一串 reasoning_delta 帧；裁剪以回合为单位：超过窗口的长会话；滚动只在底部跟随：读者上滚后内容继续增长；渲染按帧合并：一个回合内的连续增量
+  当 控制面状态不持节点：检查状态结构与挂载位置；推理是一等块：增量连续到达；裁剪以回合为单位：回合数超过窗口；滚动只在底部跟随：读者上滚；渲染按帧合并：同一帧内多次增量
+  那么 以下各条同时成立：
+    - 控制面状态不持节点：审批条目只含 tool/sent/settled 等数据字段，卡片渲染进 transcript 之外的 slot
+    - 推理是一等块：所有 reasoning 增量长成**一个**折叠行，摘要取最后一个已完成段落的第一个非空行
+    - 裁剪以回合为单位：窗口按回合计数，且顶部有一行点名「更早的 N 个回合已折叠」
+    - 滚动只在底部跟随：只有 scrollHeight 的底部判定与跟随滚动两处测量，补丁路径不测布局
+    - 渲染按帧合并：一次 requestAnimationFrame 完成一轮对账，同帧后续变更合并不重绘
 
 ### Rule: webui-debug-panel — 调试面板
 

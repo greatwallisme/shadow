@@ -1,0 +1,282 @@
+//! Phase 0 quality gates for the Web UI, over an in-process serve router.
+//!
+//! Three gates, each of which must be able to fail (a gate that cannot go red
+//! is not a gate):
+//!
+//! 1. **not blank** — an empty transcript must carry the empty state, so a
+//!    first-time visitor never sees a bare page;
+//! 2. **no console errors** — a page that throws or fails a subresource is
+//!    not "working";
+//! 3. **screenshot baseline** — the rendered page must match the committed
+//!    PNG, which is how a layout collapse is caught.
+//!
+//! The router here is the real `shadow_server::router` over a scripted
+//! provider, so the assets, the token gate and the WS face are the production
+//! ones. The `shadow-cli` smoke test covers the CLI assembly on top.
+
+#[path = "webui_e2e/mod.rs"]
+mod webui_e2e;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use shadow_core::agent::ScriptedProvider;
+use shadow_core::toolkit::ToolContext;
+use shadow_provider::Provider;
+use shadow_rollout::SessionStore;
+use shadow_server::driver::{ServeHarness, ServeRunner};
+use shadow_server::{ServeState, router};
+use shadow_webui::{IMMUTABLE_CACHE_CONTROL, WebAssets};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+use webui_e2e::Browser;
+
+/// Committed screenshot baselines. They live beside the other test fixtures
+/// (`tests/fixtures/`) rather than in an out-of-tree scratch dir: the gate is
+/// worthless if a fresh clone has no baseline to compare against.
+fn baseline_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("webui-baseline")
+}
+
+/// One serve fixture: the router's origin plus the temp dirs that keep the
+/// session store and the tool sandbox alive for the test.
+struct ServeFixture {
+    origin: String,
+    _store_dir: TempDir,
+    _work_dir: TempDir,
+}
+
+/// Starts the real serve router on an ephemeral port.
+///
+/// The assembly mirrors the production shape for the faces this test guards:
+/// a real `AgentHarness`, the builtin registry, a permission gate on the tool
+/// context, and the same `ServeState` fields the CLI fills. Phase 0 never
+/// drives a turn — the scripted provider is empty on purpose, so a turn would
+/// fail loudly rather than silently stream nothing.
+async fn start_serve() -> ServeFixture {
+    let store_dir = TempDir::new().expect("store tempdir");
+    let work_dir = TempDir::new().expect("work tempdir");
+    let spill_dir = store_dir.path().join("spill");
+    std::fs::create_dir_all(&spill_dir).expect("spill dir");
+
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("phase0-model", Vec::new()));
+    let mut context = ToolContext::new(work_dir.path().to_path_buf(), spill_dir);
+    context.set_permission(Some(Arc::new(shadow_core::PolicyGate::new(
+        shadow_execpolicy::PermissionModel::default(),
+    ))));
+    let context = Arc::new(context);
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::builtin::builtin_registry()),
+        &context,
+    );
+
+    let store = Arc::new(SessionStore::new(store_dir.path().to_path_buf()));
+    let project_root = store_dir.path().join("proj");
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        false,
+        &project_root,
+        shadow_protocol::StartupProfile::Full,
+    )
+    .expect("rollout session creates");
+
+    let questions = Arc::new(shadow_core::toolkit::ParkQuestionGate::new(Box::new(
+        |_payload, _call_id| {},
+    )));
+    let approvals = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
+
+    let state = ServeState {
+        auth: shadow_server::auth::TokenAuth::from_config("test-token").expect("token"),
+        assets: WebAssets::embedded(),
+        questions,
+        approvals,
+        steer: shadow_core::toolkit::QueuedPrompts::default(),
+        connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        startup_profile: shadow_protocol::StartupProfile::Full,
+        event_seq: Arc::new(AtomicU64::new(0)),
+        driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+        events: tokio::sync::broadcast::channel(256).0,
+        refresh: tokio::sync::broadcast::channel(16).0,
+        current_submitter: Arc::new(AtomicU64::new(0)),
+        next_connection: Arc::new(AtomicU64::new(0)),
+        metrics: None,
+        debug: None,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    ServeFixture {
+        origin: format!("http://{addr}"),
+        _store_dir: store_dir,
+        _work_dir: work_dir,
+    }
+}
+
+/// A tokio runtime for the `#[test]` bodies that must drive the browser and
+/// the router without the `#[tokio::test]` macro (the browser lifetime is
+/// thread-scoped, and a multi-thread runtime keeps the router serving while
+/// the test thread blocks on CDP calls).
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// Opens the served page in a fresh browser, on the caller's runtime.
+///
+/// The runtime and the [`ServeFixture`] must outlive the browser: the router
+/// is a spawned task on that runtime, so building a second runtime per helper
+/// call would drop the server the moment the helper returned (the page then
+/// lands on `chrome-error://chromewebdata/`).
+fn open_page(runtime: &tokio::runtime::Runtime, fixture: &ServeFixture) -> Result<Browser, String> {
+    let url = format!("{}/?token=test-token", fixture.origin);
+    runtime.block_on(async {
+        let mut browser = Browser::launch().await?;
+        browser.set_viewport(1280, 900).await?;
+        browser.navigate(&url).await?;
+        Ok::<_, String>(browser)
+    })
+}
+
+#[test]
+fn test_webui_phase0_page_is_not_blank() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let probe = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify({\
+               emptyState: !!document.querySelector('#empty-state'),\
+               emptyText: (document.querySelector('#empty-state') || {}).textContent || ''\
+             })",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(probe.as_str().expect("string payload")).expect("json");
+    assert_eq!(
+        parsed["emptyState"], true,
+        "an empty transcript must carry the empty state, not a bare page: {parsed}"
+    );
+    assert!(
+        !parsed["emptyText"].as_str().unwrap_or("").trim().is_empty(),
+        "the empty state must have visible text: {parsed}"
+    );
+}
+
+#[test]
+fn test_webui_phase0_no_console_errors() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    // Give late-arriving resource errors (favicon, fonts) a moment to land.
+    rt.block_on(async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+    let errors = browser.console_errors();
+    assert!(
+        errors.is_empty(),
+        "a console error means the page is not working: {errors:#?}"
+    );
+}
+
+#[test]
+fn test_webui_phase0_screenshot_matches_baseline() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let png = rt.block_on(browser.screenshot_png()).expect("screenshot");
+
+    let dir = baseline_dir();
+    let path = dir.join("phase0-empty-1280x900.png");
+    if std::env::var_os("SHADOW_WEBUI_UPDATE_BASELINE").is_some() {
+        std::fs::create_dir_all(&dir).expect("baseline dir");
+        std::fs::write(&path, &png).expect("write baseline");
+        return;
+    }
+    let expected = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "missing baseline {} ({e}); run with SHADOW_WEBUI_UPDATE_BASELINE=1 to create it",
+            path.display()
+        )
+    });
+    let (actual_img, expected_img) = (
+        image::load_from_memory(&png).expect("decode actual"),
+        image::load_from_memory(&expected).expect("decode baseline"),
+    );
+    let (actual, expected) = (actual_img.to_rgb8(), expected_img.to_rgb8());
+    assert_eq!(
+        (actual.width(), actual.height()),
+        (expected.width(), expected.height()),
+        "viewport size drifted from the baseline"
+    );
+    // Zero tolerance, on purpose. A percentage threshold was measured to be
+    // useless here: scaling the empty-state title to 2.5× touched only 0.39%
+    // of the 1.15M pixels, so a 0.5% budget would have passed a visibly
+    // different page. Antialiasing is deterministic for the same font stack
+    // and viewport, which is what makes an exact comparison safe.
+    let mut diff = 0_usize;
+    let mut first: Option<(u32, u32)> = None;
+    for (index, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
+        if a != b {
+            diff += 1;
+            if first.is_none() {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "canvas width is far below u32::MAX"
+                )]
+                let (x, y) = (
+                    (index % usize::try_from(actual.width()).unwrap_or(1)) as u32,
+                    (index / usize::try_from(actual.width()).unwrap_or(1)) as u32,
+                );
+                first = Some((x, y));
+            }
+        }
+    }
+    assert_eq!(
+        diff, 0,
+        "{diff} pixels differ from the baseline (first at {first:?}); \
+         if this is intentional, rerun with SHADOW_WEBUI_UPDATE_BASELINE=1"
+    );
+}
+
+#[test]
+fn test_webui_phase0_assets_keep_their_cache_posture() {
+    // A phase-0 gate that needs no browser: adding the empty state must not
+    // disturb the asset table or the caching posture the Web UI depends on.
+    let assets = WebAssets::embedded();
+    assert_eq!(
+        assets.get("/").expect("index").cache_control,
+        "no-cache",
+        "the index must revalidate so every load carries current ?v= URLs"
+    );
+    assert_eq!(
+        assets.get("/app.js").expect("app.js").cache_control,
+        IMMUTABLE_CACHE_CONTROL
+    );
+    assert!(
+        assets
+            .get("/")
+            .expect("index")
+            .body
+            .contains("id=\"empty-state\""),
+        "the empty state must ship inside the embedded index"
+    );
+}
