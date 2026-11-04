@@ -1655,11 +1655,20 @@ impl SessionStore {
     /// One page of a session's event stream, addressed by the file's own
     /// dense `seq` (the append-side numbering; see [`WindowAnchor`]).
     ///
-    /// Single pass, `O(window)` memory: [`Self::load`] materializes the
-    /// whole file, which a paging face must not do because a session file
-    /// may be [`SESSION_SIZE_LIMIT`] while a page is a few hundred events.
-    /// Only the selected lines are migrated and parsed; the rest of the scan
-    /// reads and discards.
+    /// Never materializes the file: [`Self::load`] reads all of it, which a
+    /// paging face must not do because a session file may be
+    /// [`SESSION_SIZE_LIMIT`] while a page is a few hundred events. The two
+    /// newest-first anchors walk BACKWARD from the last byte, so a tail page
+    /// costs the page plus one 64 KiB chunk instead of the whole stream; the
+    /// top-up anchor walks forward and stops as soon as its answer is settled.
+    /// Only the page's lines are migrated and parsed.
+    ///
+    /// Validation reaches the page plus ONE boundary line — the line that
+    /// proves whether older content exists. A damaged line further away is not
+    /// this read's business (a client that pages to it meets it there), but a
+    /// damaged BOUNDARY line is reported: skipping it would make the damage
+    /// unreachable, since the next page-up lands on exactly that line
+    /// (operator decision 2026-11-04, the price of not reading the prefix).
     ///
     /// The window is a leaf-file window: a fork child pages its OWN lines,
     /// and its dense seqs already start past the inherited prefix, so a
@@ -1693,69 +1702,45 @@ impl SessionStore {
                 limit: SESSION_SIZE_LIMIT,
             });
         }
-        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
+        // The header is read — and gated — BEFORE any window byte: the
+        // version gate must run before migration (contract 046/190), and the
+        // backward scan deliberately never walks far enough to meet it. The
+        // bounded first-line reader is the same one the fork and version
+        // probes use, so a newline-free file cannot stream itself into memory
+        // here either.
+        let header_line = read_header_line(&path)?;
+        if header_line.trim().is_empty() {
+            return Err(SessionError::Corrupt {
+                path: path.clone(),
+                detail: "empty session file: no header line".to_owned(),
+            });
+        }
+        gate_version(&header_line, session_id)?;
+        // A zero limit is clamped to one: an empty window cannot express "the
+        // newest event", which is the only reason a caller asks for one.
+        let limit = limit.max(1);
+        let mut file = fs::File::open(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
-        let mut reader = BufReader::new(file);
-        let mut header_line: Option<String> = None;
-        let mut window = WindowScan::new(anchor, limit);
-        loop {
-            let mut raw = String::new();
-            let read = reader
-                .read_line(&mut raw)
-                .map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            if read == 0 {
-                break;
+        let capture = match anchor {
+            WindowAnchor::Tail | WindowAnchor::Before(_) => {
+                scan_reverse(&path, &mut file, len, anchor, limit)?
             }
-            let terminated = raw.ends_with('\n');
-            let line = raw.trim_end_matches(['\n', '\r']);
-            if header_line.is_none() {
-                header_line = Some(line.to_owned());
-                continue;
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The torn-tail rule (contract 052) rides the same predicate as
-            // `read_session`: an unterminated final line is trimmed only when
-            // it does not parse. A terminated invalid line is real corruption
-            // and is reported below.
-            if !terminated && serde_json::from_str::<Event>(line).is_err() {
-                break;
-            }
-            let seq = event_line_seq(line).ok_or_else(|| SessionError::Corrupt {
-                path: path.clone(),
-                detail: "invalid event line: missing seq".to_owned(),
-            })?;
-            window.push(seq, line);
-            if !terminated {
-                break;
-            }
-        }
-        let header_line = header_line.ok_or_else(|| SessionError::Corrupt {
-            path: path.clone(),
-            detail: "empty session file: no header line".to_owned(),
-        })?;
-        // Version gate BEFORE migration (contract 046 / 190): migration
-        // rewrites the version, so gating after it would be dead code, and a
-        // too-new file must surface as its own fact, not as `Corrupt`.
-        gate_version(&header_line, session_id)?;
-        if window.lines.is_empty() {
+            WindowAnchor::After(_) => scan_forward(&path, &mut file, anchor, limit)?,
+        };
+        if capture.lines.is_empty() {
             return Ok(EventWindow {
                 events: Vec::new(),
                 first_seq: None,
                 last_seq: None,
-                has_more_before: window.has_more_before(),
-                has_more_after: window.has_more_after(),
+                has_more_before: capture.has_more_before,
+                has_more_after: capture.has_more_after,
             });
         }
-        let mut lines: Vec<&str> = Vec::with_capacity(window.lines.len() + 1);
+        let mut lines: Vec<&str> = Vec::with_capacity(capture.lines.len() + 1);
         lines.push(header_line.as_str());
-        lines.extend(window.lines.iter().map(|(_, line)| line.as_str()));
+        lines.extend(capture.lines.iter().map(|(_, line)| line.as_str()));
         // The migrations apply per line (the header decides which steps are
         // in range; the event transforms carry no cross-line state), so a
         // window migrates exactly like the full stream would.
@@ -1764,7 +1749,7 @@ impl SessionStore {
                 path: path.clone(),
                 detail: e.to_string(),
             })?;
-        let mut events = Vec::with_capacity(window.lines.len());
+        let mut events = Vec::with_capacity(capture.lines.len());
         for line in migrated.lines.iter().skip(1) {
             let event: Event = serde_json::from_str(line).map_err(|e| SessionError::Corrupt {
                 path: path.clone(),
@@ -1778,8 +1763,8 @@ impl SessionStore {
             events,
             first_seq,
             last_seq,
-            has_more_before: window.has_more_before(),
-            has_more_after: window.has_more_after(),
+            has_more_before: capture.has_more_before,
+            has_more_after: capture.has_more_after,
         })
     }
 
@@ -3149,78 +3134,220 @@ fn event_line_seq(line: &str) -> Option<u64> {
         .map(|only| only.seq)
 }
 
-/// The streaming window accumulator behind [`SessionStore::load_window`].
-///
-/// Holds at most `limit` raw lines plus two booleans, so the scan's memory is
-/// `O(window)` regardless of the file size. A zero limit is clamped to one:
-/// an empty window cannot express "the newest event", which is the only
-/// reason a caller asks for a window at all.
-struct WindowScan {
-    anchor: WindowAnchor,
-    limit: usize,
-    lines: std::collections::VecDeque<(u64, String)>,
-    /// Older events fell outside the window.
-    older: bool,
-    /// Newer events fell outside the window.
-    newer: bool,
+/// One page captured by a body scan: the lines to return (oldest first) plus
+/// the two "more out there" signals the caller reports to the client.
+struct WindowCapture {
+    lines: Vec<(u64, String)>,
+    /// Content exists before the page ([`EventWindow::has_more_before`]).
+    has_more_before: bool,
+    /// Content exists after the page ([`EventWindow::has_more_after`]).
+    has_more_after: bool,
 }
 
-impl WindowScan {
-    fn new(anchor: WindowAnchor, limit: usize) -> Self {
-        Self {
-            anchor,
-            limit: limit.max(1),
-            lines: std::collections::VecDeque::new(),
-            older: false,
-            newer: false,
+/// Chunk size of the backward scan: one read per 64 KiB of file body.
+const REVERSE_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// The backward body scan behind the two newest-first anchors.
+///
+/// Both want a page at the END of the stream, so walking forward would read
+/// every byte of a file that may be [`SESSION_SIZE_LIMIT`] to find a page a
+/// few hundred events long. This reads [`REVERSE_CHUNK_BYTES`] at a time from
+/// the last byte, splits complete lines off the right, and stops as soon as
+/// the page is full and one more line proves older content exists.
+///
+/// The file's first line is the HEADER, never an event: the scan stops at byte
+/// zero and discards what is left (the header was read and gated separately).
+/// A damaged boundary line is an error, not a stop signal — see
+/// [`SessionStore::load_window`].
+///
+/// `has_more_after` for [`WindowAnchor::Before`] relies on the append-side
+/// invariant that a file's `seq` grows with position, so every line above the
+/// page has already been seen by the time the page is full.
+fn scan_reverse(
+    path: &Path,
+    file: &mut fs::File,
+    len: u64,
+    anchor: WindowAnchor,
+    limit: usize,
+) -> Result<WindowCapture, SessionError> {
+    let mut page: std::collections::VecDeque<(u64, String)> = std::collections::VecDeque::new();
+    let mut older = false;
+    let mut newer = false;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut read_pos = len;
+    // The first split lands on the file's final segment: it is unterminated
+    // exactly when the file does not end with a newline (otherwise that
+    // segment is empty and skipped). Every later split is a line the newline
+    // we just removed terminated.
+    let mut first_split = true;
+    'scan: loop {
+        while let Some(pos) = pending.iter().rposition(|byte| *byte == b'\n') {
+            let segment = pending.split_off(pos + 1);
+            pending.truncate(pos);
+            // Only the file's final segment can lack a terminating newline;
+            // a trailing newline leaves that segment empty (skipped below).
+            let unterminated = first_split && !segment.is_empty();
+            first_split = false;
+            if segment.is_empty() {
+                continue;
+            }
+            // Lossy on purpose: a torn tail can split a multi-byte character,
+            // and that must trim the line rather than fail the page with an
+            // `Io` error (contract 052 — the rule `read_session` already
+            // obeys; this face obeys it too).
+            let text = String::from_utf8_lossy(&segment).into_owned();
+            if text.trim().is_empty() {
+                continue;
+            }
+            if unterminated && serde_json::from_str::<Event>(&text).is_err() {
+                // The torn tail (contract 052): trimmed, never an error.
+                continue;
+            }
+            let Some(seq) = event_line_seq(&text) else {
+                // Damaged here means a newline-terminated line that carries no
+                // `seq` — real corruption, never the torn tail (that arm is
+                // above). It is reported even when it sits just BELOW a full
+                // page: passing over it would make the damage unreachable, and
+                // the whole point of stopping at the boundary is that the
+                // client's next page-up lands on exactly this line.
+                return Err(SessionError::Corrupt {
+                    path: path.to_path_buf(),
+                    detail: "invalid event line: missing seq".to_owned(),
+                });
+            };
+            if let WindowAnchor::Before(before) = anchor
+                && seq >= before
+            {
+                newer = true;
+                continue;
+            }
+            if page.len() < limit {
+                // Walking backward meets the newest event first; the page is
+                // kept oldest-first.
+                page.push_front((seq, text));
+            } else {
+                // The page is full and this line is older than all of it.
+                older = true;
+                break 'scan;
+            }
+        }
+        if read_pos == 0 {
+            break;
+        }
+        let chunk_start = read_pos.saturating_sub(REVERSE_CHUNK_BYTES);
+        file.seek(SeekFrom::Start(chunk_start))
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut chunk: Vec<u8> = Vec::new();
+        (&mut *file)
+            .take(read_pos - chunk_start)
+            .read_to_end(&mut chunk)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        // A short read means the file shrank under us; paging a file that is
+        // being rewritten would answer from a stream that no longer exists.
+        if u64::try_from(chunk.len()) != Ok(read_pos - chunk_start) {
+            return Err(SessionError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "session file shrank while paging".to_owned(),
+            });
+        }
+        chunk.extend_from_slice(&pending);
+        pending = chunk;
+        read_pos = chunk_start;
+    }
+    Ok(WindowCapture {
+        lines: page.into_iter().collect(),
+        has_more_before: older,
+        has_more_after: newer,
+    })
+}
+
+/// The forward body scan behind the top-up anchor.
+///
+/// Keeping the OLDEST `limit` events above the anchor is inherent: a file
+/// carries no index, so reaching the anchor costs the prefix. What this scan
+/// avoids is paying for the whole stream twice — it stops as soon as its
+/// answer cannot change any more (page full, both "more" flags settled).
+fn scan_forward(
+    path: &Path,
+    file: &mut fs::File,
+    anchor: WindowAnchor,
+    limit: usize,
+) -> Result<WindowCapture, SessionError> {
+    let WindowAnchor::After(after) = anchor else {
+        // The two newest-first anchors are served by `scan_reverse`; reaching
+        // here would mean the dispatcher lost a variant.
+        return Err(SessionError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "forward scan asked for a reverse anchor".to_owned(),
+        });
+    };
+    let mut reader = BufReader::new(&mut *file);
+    let mut page: std::collections::VecDeque<(u64, String)> = std::collections::VecDeque::new();
+    let mut older = false;
+    let mut newer = false;
+    let mut first_line = true;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        if first_line {
+            // The header: read and gated separately, never an event.
+            first_line = false;
+            continue;
+        }
+        let terminated = buf.last() == Some(&b'\n');
+        // Byte-level and lossy for the same reason as the backward scan: one
+        // torn multi-byte tail must not fail the page (contract 052).
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !terminated && serde_json::from_str::<Event>(line).is_err() {
+            // The torn tail (contract 052): trimmed, never an error.
+            break;
+        }
+        match event_line_seq(line) {
+            Some(seq) if seq > after => {
+                if page.len() < limit {
+                    page.push_back((seq, line.to_owned()));
+                } else {
+                    newer = true;
+                }
+            }
+            Some(_) => older = true,
+            None => {
+                // Same rule as the backward scan: a terminated line with no
+                // `seq` is corruption and is reported, never passed over.
+                return Err(SessionError::Corrupt {
+                    path: path.to_path_buf(),
+                    detail: "invalid event line: missing seq".to_owned(),
+                });
+            }
+        }
+        if older && newer {
+            break;
         }
     }
-
-    fn push(&mut self, seq: u64, line: &str) {
-        match self.anchor {
-            WindowAnchor::Tail => {
-                if self.lines.len() == self.limit {
-                    self.lines.pop_front();
-                    self.older = true;
-                }
-                self.lines.push_back((seq, line.to_owned()));
-            }
-            // Paging up keeps the NEWEST `limit` events below the anchor, so
-            // the rolling eviction is the same one the tail window uses.
-            WindowAnchor::Before(before) => {
-                if seq < before {
-                    if self.lines.len() == self.limit {
-                        self.lines.pop_front();
-                        self.older = true;
-                    }
-                    self.lines.push_back((seq, line.to_owned()));
-                } else {
-                    self.newer = true;
-                }
-            }
-            // Topping up keeps the OLDEST `limit` events above the anchor:
-            // once the window is full, every further match is newer than it.
-            WindowAnchor::After(after) => {
-                if seq > after {
-                    if self.lines.len() < self.limit {
-                        self.lines.push_back((seq, line.to_owned()));
-                    } else {
-                        self.newer = true;
-                    }
-                } else {
-                    self.older = true;
-                }
-            }
-        }
-    }
-
-    fn has_more_before(&self) -> bool {
-        self.older
-    }
-
-    fn has_more_after(&self) -> bool {
-        self.newer
-    }
+    Ok(WindowCapture {
+        lines: page.into_iter().collect(),
+        has_more_before: older,
+        has_more_after: newer,
+    })
 }
 
 /// Counts the number of already-written event lines in a session file.
@@ -6532,7 +6659,9 @@ mod tests {
 
     /// Serializes the /proc rchar-budget probes: rchar is a PROCESS-wide
     /// counter, so parallel instances of this test family would count each
-    /// other's IO and false-fail the tail-window budget.
+    /// other's IO and false-fail the tail-window budget. Any test whose own IO
+    /// could move the counter by megabytes (the bulk window fixtures) takes
+    /// the same lock — the probes measure a global, not their own reads.
     static RCHAR_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -10339,6 +10468,253 @@ mod tests {
             .load_window(id, WindowAnchor::Tail, 10)
             .expect_err("a newer schema is refused");
         assert!(matches!(err, SessionError::VersionTooNew { .. }), "{err:?}");
+    }
+
+    /// Appends `count` prompts whose lines vary in length, so a reverse chunk
+    /// boundary (64 KiB) lands inside a line rather than between two.
+    fn window_bulky_session(root: &Path, count: usize) -> (SessionStore, String) {
+        let store = SessionStore::new(root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        // One batch: this fixture is a file SHAPE, and a thousand individual
+        // appends would each read the 256 KiB tail window for no extra
+        // coverage — that IO is what the sibling rchar budget measures.
+        let batch: Vec<Event> = (0..count)
+            .map(|index| {
+                let text = format!("bulk-{index}-{}", "x".repeat(200 + index % 90));
+                let mut event = window_prompt(&text);
+                event.seq = u64::try_from(index + 1).expect("small");
+                event
+            })
+            .collect();
+        store.append_batch(&id, &batch).expect("bulk appends");
+        (store, id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_load_window_tail_reads_only_the_tail() {
+        // The optimization's OWN witness: a tail page must cost the page, not
+        // the file. Answering correctly is not the property — a whole-prefix
+        // read answers correctly too — so the measured quantity is the bytes
+        // read (rchar counts page-cache hits, so the answer cannot hide behind
+        // the cache). The lock serializes against the sibling rchar budget
+        // probes: rchar is process-wide.
+        let _serial = shadow_protocol::lock::lock(&RCHAR_PROBE_LOCK);
+        let (root, _guard) = temp_root();
+        let (store, id) = window_bulky_session(&root, 1200);
+        let path = store.session_path(&id).expect("path");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        assert!(
+            size > 4 * super::REVERSE_CHUNK_BYTES,
+            "the fixture must span several reverse chunks, got {size} bytes"
+        );
+        let before = read_proc_rchar();
+        let window = store
+            .load_window(&id, WindowAnchor::Tail, 5)
+            .expect("the tail page reads");
+        let read = read_proc_rchar() - before;
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1196, 1197, 1198, 1199, 1200], "{window:?}");
+        // Two chunks cover the five 200-300 byte lines plus the one boundary
+        // line that proves `has_more_before`; anything near `size` means the
+        // scan walked the prefix (the mutation this test exists to catch).
+        let budget = 2 * super::REVERSE_CHUNK_BYTES + super::REVERSE_CHUNK_BYTES / 2;
+        assert!(
+            read <= budget,
+            "a tail page read {read} bytes of a {size}-byte file, over the \
+             {budget}-byte budget — the scan walked the prefix instead of \
+             the tail"
+        );
+    }
+
+    #[test]
+    fn test_load_window_pages_around_damage_it_never_walks() {
+        // The consequence of the backward walk: a damaged line far above a
+        // tail page is invisible to that page and visible to the page-up that
+        // reaches it (operator decision 2026-11-04).
+        let (root, _guard) = temp_root();
+        let (store, id) = window_bulky_session(&root, 1200);
+        let path = store.session_path(&id).expect("path");
+        // Splice a damaged line between event 1000 and 1001 by byte offset:
+        // the store is not touched afterwards, so the seqs stay dense.
+        let bytes = std::fs::read(&path).expect("reads");
+        let mut insert_at = 0;
+        let mut newlines = 0;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                newlines += 1;
+                if newlines == 600 {
+                    insert_at = index + 1;
+                    break;
+                }
+            }
+        }
+        assert!(insert_at > 0, "the fixture has the line to splice at");
+        let mut spliced = Vec::with_capacity(bytes.len() + 20);
+        spliced.extend_from_slice(&bytes[..insert_at]);
+        spliced.extend_from_slice(b"{\"broken\": true}\n");
+        spliced.extend_from_slice(&bytes[insert_at..]);
+        std::fs::write(&path, &spliced).expect("writes the damaged line");
+
+        let window = store
+            .load_window(&id, WindowAnchor::Tail, 5)
+            .expect("the tail page never walks back to the damage");
+        let seqs: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1196, 1197, 1198, 1199, 1200], "{window:?}");
+        assert!(window.has_more_before);
+        assert!(window.has_more_before);
+        assert!(!window.has_more_after);
+
+        // A page far above the damage still reads correctly across chunk
+        // boundaries: forward and backward reads must agree on the contents.
+        let deep = store
+            .load_window(&id, WindowAnchor::Before(1100), 5)
+            .expect("a page above the damage reads");
+        let deep_seqs: Vec<u64> = deep.events.iter().map(|event| event.seq).collect();
+        assert_eq!(deep_seqs, vec![1095, 1096, 1097, 1098, 1099]);
+        let last = deep.events.last().expect("the page is not empty");
+        let shadow_protocol::EventKind::UserPrompt { text, .. } = &last.kind else {
+            panic!("the page hands out the prompt it read: {:?}", last.kind);
+        };
+        assert!(
+            text.starts_with("bulk-1098-"),
+            "the backward page reads the line its seq names: {text:?}"
+        );
+
+        // Paging up walks into the damage rather than around it: the page that
+        // spans it fails, the operator sees which page, and nothing is
+        // silently missing from the timeline. Pages of 200 keep the fixture's
+        // read volume small enough for the sibling read-budget witnesses.
+        let mut cursor = window.first_seq.expect("the page has a head");
+        let mut pages = 0_u32;
+        let error = loop {
+            pages += 1;
+            assert!(pages < 50, "paging reaches the damage");
+            match store.load_window(&id, WindowAnchor::Before(cursor), 200) {
+                Ok(page) => {
+                    cursor = page.first_seq.expect("a page above the damage has a head");
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(pages > 1, "the damage sits below the first page");
+        assert!(
+            matches!(error, SessionError::Corrupt { .. }),
+            "the page that meets the damaged line reports it: {error:?}"
+        );
+    }
+
+    /// The reference window: the definition the two scans must reproduce,
+    /// written independently of them (dense seqs 1..=n, no file walking).
+    fn reference_window(
+        seqs: &[u64],
+        anchor: WindowAnchor,
+        limit: usize,
+    ) -> (Vec<u64>, bool, bool) {
+        let limit = limit.max(1);
+        match anchor {
+            WindowAnchor::Tail => {
+                let start = seqs.len().saturating_sub(limit);
+                (seqs[start..].to_vec(), start > 0, false)
+            }
+            WindowAnchor::Before(before) => {
+                let below: Vec<u64> = seqs.iter().copied().filter(|seq| *seq < before).collect();
+                let start = below.len().saturating_sub(limit);
+                (
+                    below[start..].to_vec(),
+                    start > 0,
+                    seqs.iter().any(|seq| *seq >= before),
+                )
+            }
+            WindowAnchor::After(after) => {
+                let above: Vec<u64> = seqs.iter().copied().filter(|seq| *seq > after).collect();
+                let end = above.len().min(limit);
+                (
+                    above[..end].to_vec(),
+                    seqs.iter().any(|seq| *seq <= after),
+                    above.len() > limit,
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn test_load_window_matches_the_reference_window() {
+        // Every anchor against every limit, on files short enough that each
+        // one also exercises the "fewer events than a page" and "exactly one
+        // page" shapes. The reference is the contract; the scans are the
+        // implementation.
+        for count in 0..7_usize {
+            let (root, _guard) = temp_root();
+            let (store, id) = window_session(&root, count);
+            let seqs: Vec<u64> = (1..=u64::try_from(count).expect("small")).collect();
+            let mut anchors = vec![WindowAnchor::Tail];
+            for pivot in 0..=u64::try_from(count + 1).expect("small") {
+                anchors.push(WindowAnchor::Before(pivot));
+                anchors.push(WindowAnchor::After(pivot));
+            }
+            for anchor in anchors {
+                for limit in 1..=4_usize {
+                    let window = store
+                        .load_window(&id, anchor, limit)
+                        .unwrap_or_else(|error| {
+                            panic!("{count} events, {anchor:?}, {limit}: {error}")
+                        });
+                    let got: Vec<u64> = window.events.iter().map(|event| event.seq).collect();
+                    let (want, want_before, want_after) = reference_window(&seqs, anchor, limit);
+                    assert_eq!(
+                        got, want,
+                        "{count} events, {anchor:?}, limit {limit}: page mismatch"
+                    );
+                    assert_eq!(
+                        window.has_more_before, want_before,
+                        "{count} events, {anchor:?}, limit {limit}: has_more_before"
+                    );
+                    assert_eq!(
+                        window.has_more_after, want_after,
+                        "{count} events, {anchor:?}, limit {limit}: has_more_after"
+                    );
+                    assert_eq!(window.first_seq, got.first().copied());
+                    assert_eq!(window.last_seq, got.last().copied());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_load_window_tolerates_a_torn_multibyte_tail() {
+        // Contract 052's utf8 rule is the STORE's, so the window face obeys it
+        // too: a crash that splits a multi-byte character mid-append must
+        // trim the tail, not fail the page with an `Io` error (which is what
+        // a `String`-typed line read would do).
+        let (root, _guard) = temp_root();
+        let (store, id) = window_session(&root, 3);
+        let path = store.session_path(&id).expect("path");
+        let mut torn =
+            b"{\"seq\":4,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"type\":\"user_pro"
+                .to_vec();
+        // The first byte of "你" (E4 BD A0): the line ends inside the
+        // character, with no closing newline.
+        torn.push(0xE4);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        file.write_all(&torn).expect("writes the torn tail");
+        drop(file);
+
+        let tail = store
+            .load_window(&id, WindowAnchor::Tail, 2)
+            .expect("the torn tail is trimmed, not an Io error");
+        let seqs: Vec<u64> = tail.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+        let top_up = store
+            .load_window(&id, WindowAnchor::After(0), 10)
+            .expect("the forward scan trims it too");
+        let seqs: Vec<u64> = top_up.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
     }
 
     #[test]

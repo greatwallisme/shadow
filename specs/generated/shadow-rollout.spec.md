@@ -748,19 +748,45 @@ fork / 检查点 / 提交历史：fork 在零点即空前缀、seq 从 1 起、�
     - 从锚点补齐向上：返回 seq 3..5——锚点上方最早的三条，两向 `has_more` 都为 true；若此处改取最新窗口，调用方把锚点推进到 `last_seq` 后会永远重复同一页，永远到不了夹在中间的事件
     - 只有头部的会话：空事件、`first_seq` 与 `last_seq` 均为 None、两向 `has_more` 均为 false（空窗口不是错误）
 
-场景: 窗口与全量读取同口径 等 3 项见证
+场景: 窗口与全量读取同口径 等 5 项见证
   标签: critical
   测试:
     过滤: test_load_window_trims_a_torn_tail
+    过滤: test_load_window_tolerates_a_torn_multibyte_tail
     过滤: test_load_window_rejects_a_too_new_version
     过滤: test_load_window_rejects_unknown_and_invalid_ids
+    过滤: test_load_window_matches_the_reference_window
     层级: 单元
-  假设 窗口与全量读取同口径：三条事件后追加一行无换行的残 JSON；一个头部版本为 `CURRENT_SESSION_VERSION+1` 的文件；id 为 `../../etc/passwd` 与一个格式合法但不存在的 id
-  当 窗口与全量读取同口径：`load_window(Tail, 2)`；`load_window(Tail, 10)`；分别 `load_window(Tail, 10)`
+  假设 窗口与全量读取同口径：三条事件后追加一行无换行的残 JSON；同一位置追加一行在「你」的首字节处截断的残行；一个头部版本为 `CURRENT_SESSION_VERSION+1` 的文件；id 为 `../../etc/passwd` 与一个格式合法但不存在的 id；以及从 0 到 6 条事件的文件，逐个锚点（Tail、`Before(0..=n+1)`、`After(0..=n+1)`）配 limit 1..=4
+  当 窗口与全量读取同口径：`load_window(Tail, 2)`；两个方向各取一次；`load_window(Tail, 10)`；分别 `load_window(Tail, 10)`；逐组合取窗口并与参照实现比对
   那么 以下各条同时成立：
     - 撕裂尾被修剪：返回 seq 2..3 而不报 Corrupt（与 `read_session` 共用 contract 052 的同一谓词）；已终止但解析不出的行仍报 Corrupt（真损坏不许被当成撕裂尾吞掉）
-    - 太新的版本被拒：返回 `VersionTooNew` 而不是 `Corrupt`，也不是静默给出错读的事件——版本门在迁移之前，迁移会改写版本号，门放后面就是死代码
+    - 劈裂多字节的残尾同样被修剪：两个方向（倒读与顺读）都按字节切行、按有损转换取文本，都给出 seq 1..3 而不是 `Io` 错误——一个 `String` 类型的行读会让一行残尾把整页钉死
+    - 太新的版本被拒：返回 `VersionTooNew` 而不是 `Corrupt`，也不是静默给出错读的事件——版本门在迁移之前，迁移会改写版本号，门放后面就是死代码；倒读从不回走到头部，所以头部是单独读、单独过门的
     - 穿越形状与未知 id：前者返回 `SessionIdInvalid`（路径规则在 store，传入输层就不再有第二份），后者返回 `NotFound`
+    - 逐组合等于参照实现：事件序列、`has_more_before`、`has_more_after`、`first_seq`、`last_seq` 全部逐字段相等；参照实现是不走文件的定义（稠密 seq 上直接切片），所以两个扫描实现都不许有自己的一套语义
+
+场景: 尾部翻页只读尾部
+  标签: critical
+  测试:
+    过滤: test_load_window_tail_reads_only_the_tail
+    层级: 单元
+  假设 一个约 440KB / 1200 条事件的文件（跨四个以上的 64KiB 倒读块）
+  当 取 `load_window(Tail, 5)`
+  那么 返回 seq 1196..1200 且本次读取的字节数不超过两个块加半个块的预算——「答对」不是这条的性质（整文件读也答对），
+    被测量的是读取量；rchar 计入页缓存命中，所以答案藏不到缓存后面。整文件读会读到 448762 字节，实测预算 163840
+
+场景: 尾部页看不见它没走到的损坏
+  标签: critical
+  测试:
+    过滤: test_load_window_pages_around_damage_it_never_walks
+    层级: 单元
+  假设 同一 1200 条事件的文件，在第 600 行之后插入一行带换行的 `{"broken": true}`（算子裁决 2026-11-04：每页只校验自己返回的行）
+  当 先取尾部页 `Tail(5)`，再取 `Before(1100, 5)`，然后以 200 为页宽一路向上翻直到撞上那行
+  那么 以下各条同时成立：
+    - 尾部页正常返回：seq 1196..1200，`has_more_before`=true——它从文件尾倒读，从没走到第 600 行
+    - 远高于损坏的页照常读出正确内容：seq 1095..1099，且最后一条的提示文本以 `bulk-1098-` 开头（倒读跨块切行切在正确的位置）
+    - 翻到损坏的页报错：返回 `Corrupt` 而不是跳过它——跳过会让这处损坏永远翻不到，而客户端下一次上翻正好落在这一行上
 
 ### Rule: live-session-row — 当前会话的空行也列出
 
