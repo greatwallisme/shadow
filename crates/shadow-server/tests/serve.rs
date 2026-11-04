@@ -4662,6 +4662,24 @@ async fn test_activate_switches_the_driven_session() {
 async fn test_activate_refuses_unknown_and_busy() {
     let fixture = Arc::new(Fixture::single_reply());
     let addr = fixture.spawn("t").await;
+    // The charset rule runs BEFORE the driver sees the id: an escape-shaped
+    // id must cost a 400, never a store probe. This is the write face, so a
+    // traversal here would re-point the process's appends (and the resume
+    // read that precedes it) at a path outside the store.
+    let response = http()
+        .post(format!(
+            "http://{addr}/api/sessions/..%2F..%2Fetc%2Fpasswd/activate?token=t"
+        ))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "an escape-shaped id is refused by the charset rule"
+    );
+    let body = response.text().await.expect("body");
+    assert_no_path_leak(&body);
     let unknown = "0198c0de-0000-7000-8000-00000000beef";
     let response = http()
         .post(format!(

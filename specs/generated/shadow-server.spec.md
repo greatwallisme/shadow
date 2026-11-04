@@ -474,10 +474,12 @@ fan-out 也装到 provider / tool context / loop / store，否则通道只会有
     过滤: test_activate_refuses_unknown_and_busy
     过滤: test_session_events_reports_a_degraded_session_without_content
     层级: 集成
-  假设 切换驱动目标：同一 store 内有第二个（空）会话；未知 id 与回合一回合在飞；一个不存在但格式合法的 id
-  当 切换驱动目标：`POST /api/sessions/{target}/activate`，随后提交一回合；未知 id / 回合在飞时再切换；请求该不存在 id 的事件窗口
+  假设 切换驱动目标：同一 store 内有第二个（空）会话；一个 URL 编码的穿越形状 id、一个未知 id 与一回合在飞；一个不存在但格式合法的 id
+  当 切换驱动目标：`POST /api/sessions/{target}/activate`，随后提交一回合；分别对穿越形状 id / 未知 id / 回合在飞时再切换；请求该不存在 id 的事件窗口
   那么 以下各条同时成立：
     - 切换后下一回合落到目标：响应 `session_id` 与 `current_session_id` 都等于目标，列表面的 `current_session_id` 随之为目标；提交的回合**不**落进被离开的会话（其事件数不变）且目标事件数增长
+    - 穿越形状 id 答 400 且响应不带路径：字符集规则在驱动之前运行，绝不落到 store 探针之后；这是一条写面，
+      放过去就意味着进程后续的追加（以及它之前的那次 resume 读）被指向 store 之外的路径
     - 未知 id 答 404、回合在飞答 409/`busy`：单飞槽在整段激活期间被持有，会话不会从正在跑的回合脚下被换掉
     - 不可读的会话不从事件面泄内容：答 404/`not_found`，响应体不带文件系统路径（列表已经把它标成降级，事件面必须同口径）
 
