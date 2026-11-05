@@ -151,6 +151,15 @@ async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
                 .canonicalize()
                 .expect("fixture work dir canonicalizes"),
         }),
+        // The composer menu probe reads this through `session_state`; giving
+        // the fixture a real catalog is what makes the menu test meaningful,
+        // and the judge below makes the catalog HONEST (an advertised command
+        // has a dispatch path).
+        delegation_poll: None,
+        slash_catalog: vec![
+            ("compact".to_owned(), "Compact this conversation".to_owned()),
+            ("review".to_owned(), "Review the working tree".to_owned()),
+        ],
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -2985,11 +2994,16 @@ fn test_composer_shows_the_model_and_effort_read_only() {
     let rt = runtime();
     let with_effort = rt.block_on(start_serve_with_effort(Some("high")));
     let mut browser = open_page(&rt, &with_effort).expect("open page");
+    // BOTH chips, not just the model: the model name comes from the session
+    // list fetch while the effort comes from the first `session_state` frame,
+    // and those are independent paths — waiting on one and asserting the
+    // other is a race (it went red under a full-suite run).
     rt.block_on(browser.wait_for(
-        "document.getElementById('composer-model').textContent !== ''",
+        "document.getElementById('composer-model').textContent !== '' && \
+         document.getElementById('composer-effort').textContent !== ''",
         std::time::Duration::from_secs(15),
     ))
-    .unwrap_or_else(|error| panic!("the model chip never filled: {error}"));
+    .unwrap_or_else(|error| panic!("the composer chips never filled: {error}"));
     let script = r"(function () {
         var model = document.getElementById('composer-model');
         var effort = document.getElementById('composer-effort');
@@ -3027,11 +3041,16 @@ fn test_composer_shows_the_model_and_effort_read_only() {
     // The absent half: an unconfigured effort renders no empty shell.
     let no_effort = rt.block_on(start_serve_with_effort(None));
     let mut other = open_page(&rt, &no_effort).expect("open page");
+    // Wait for the FRAME, not for the model chip: the effort chip is already
+    // hidden in the markup, so asserting it while the summary is still in
+    // flight would pass without ever exercising the arm. The context ring is
+    // set by that same summary and is hidden until it lands.
     rt.block_on(other.wait_for(
-        "document.getElementById('composer-model').textContent !== ''",
+        "document.getElementById('composer-model').textContent !== '' && \
+         document.getElementById('context-ring').hidden === false",
         std::time::Duration::from_secs(15),
     ))
-    .expect("model chip fills");
+    .expect("the summary landed");
     let probe = rt
         .block_on(other.evaluate(
             "JSON.stringify({ hidden: document.getElementById('composer-effort').hidden })",
@@ -3139,5 +3158,907 @@ fn test_user_row_shows_time_and_who() {
     assert_eq!(
         parsed["metaSeparate"], true,
         "the meta never leaks into the bubble's text (copy/paste stays clean): {parsed}"
+    );
+}
+
+#[test]
+fn test_replay_keeps_prompt_and_answer_in_one_turn() {
+    // The sequence a session file produces on a reload: the prompt's
+    // `user_prompt` lands BEFORE the turn's `turn_started`, because that is
+    // the order the file holds. A turn is identified by its id, so the two
+    // frames must open ONE turn — two turns sharing `turn-1` makes the
+    // renderer patch the same section twice (it looks sections up by id) and
+    // the prompt block is never drawn at all.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.push('user', { text: 'question one', at: 1 }, 'turn-1');
+        model.startTurn('turn-1');
+        model.push('assistant', { text: 'answer one' }, 'turn-1');
+        model.settleTurn('turn-1');
+        renderer.schedule(model);
+        renderer.draw();
+        var sections = transcript.querySelectorAll('section[data-turn-id]');
+        var ids = [];
+        for (var i = 0; i < model.timeline.turns.length; i += 1) {
+          ids.push(model.timeline.turns[i].id);
+        }
+        var first = sections.length > 0 ? sections[0] : null;
+        return JSON.stringify({
+          modelTurnIds: ids,
+          sectionCount: sections.length,
+          sameSection: sections.length === 1 &&
+            first.querySelectorAll('.user-row').length === 1 &&
+            first.querySelectorAll('.event.assistant').length === 1,
+          prompt: transcript.querySelectorAll('.user-row').length,
+          promptText: first === null ? '' :
+            (first.querySelector('.event.user') || {}).textContent || ''
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["modelTurnIds"],
+        serde_json::json!(["turn-1"]),
+        "one id, one turn: {parsed}"
+    );
+    assert_eq!(
+        parsed["sectionCount"], 1,
+        "one turn renders one section: {parsed}"
+    );
+    assert_eq!(
+        parsed["prompt"], 1,
+        "the replayed prompt must be drawn, not orphaned in a duplicate turn: {parsed}"
+    );
+    assert_eq!(
+        parsed["promptText"], "question one",
+        "the bubble carries the prompt's own text: {parsed}"
+    );
+    assert_eq!(
+        parsed["sameSection"], true,
+        "the prompt and its answer share one section: {parsed}"
+    );
+}
+
+#[test]
+fn test_live_prompt_bubble_is_adopted_by_started_turn() {
+    // The composer paints the operator's bubble before the server says
+    // anything, so that turn has no server id yet. When `turn_started` names
+    // it, the model must adopt the open turn instead of appending a twin:
+    // otherwise the question and its answer render as two separate turns.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.push('user', { text: 'live question' });
+        model.startTurn('turn-2');
+        model.push('assistant', { text: 'live answer' }, 'turn-2');
+        model.settleTurn('turn-2');
+        renderer.schedule(model);
+        renderer.draw();
+        var sections = transcript.querySelectorAll('section[data-turn-id]');
+        var first = sections.length > 0 ? sections[0] : null;
+        return JSON.stringify({
+          turnCount: model.timeline.turns.length,
+          turnId: model.timeline.turns.length === 1 ? model.timeline.turns[0].id : null,
+          sectionCount: sections.length,
+          sectionId: first === null ? null : first.getAttribute('data-turn-id'),
+          promptFirst: first !== null && first.querySelector('.user-row') !== null &&
+            first.textContent.indexOf('live question') < first.textContent.indexOf('live answer')
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["turnCount"], 1,
+        "the composer's bubble belongs to the turn the server names: {parsed}"
+    );
+    assert_eq!(
+        parsed["turnId"], "turn-2",
+        "adoption renames the open turn, it does not keep a synthetic id: {parsed}"
+    );
+    assert_eq!(
+        parsed["sectionCount"], 1,
+        "one turn renders one section: {parsed}"
+    );
+    assert_eq!(
+        parsed["sectionId"], "turn-2",
+        "the section is keyed by the server id: {parsed}"
+    );
+    assert_eq!(
+        parsed["promptFirst"], true,
+        "the question sits above its answer: {parsed}"
+    );
+}
+
+#[test]
+fn test_file_panel_walks_one_directory_at_a_time() {
+    // An eager whole-tree fetch used to meet the server's entry ceiling on any
+    // real project (measured: this repo is ~1,100 entries at depth 4 against a
+    // 500 ceiling), so the panel came up empty. The panel now asks for one
+    // level per directory it opens — which is also what an expand/collapse row
+    // means — and dot-entries are not offered at all.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r#"(function () {
+        var asked = [];
+        var rail = window.ShadowRail.create({
+          onLoadDir: function (path) { asked.push(path); }
+        });
+        var mount = document.createElement('div');
+        var old = document.getElementById('rail-lazy-probe');
+        if (old) { old.remove(); }
+        mount.id = 'rail-lazy-probe';
+        document.body.appendChild(mount);
+
+        // Root level, as the server answers it: one level deep, with `.git`
+        // present (the server does not filter — the panel does).
+        rail.setFiles([
+          { name: '.git', kind: 'dir' },
+          { name: 'crates', kind: 'dir' },
+          { name: 'README.md', kind: 'file' }
+        ]);
+        rail.render(mount);
+
+        function row(path) { return mount.querySelector('[data-path="' + path + '"]'); }
+        var rootState = {
+          cratesPresent: row('crates') !== null,
+          dotPresent: row('.git') !== null,
+          cratesOpen: row('crates') === null ? null : row('crates').getAttribute('aria-expanded'),
+          cratesExpandable: row('crates') !== null && row('crates').tagName.toLowerCase() === 'button',
+          askedAfterRoot: asked.slice()
+        };
+
+        // The reader opens the directory: that asks for exactly that level, and
+        // expands when the answer lands.
+        if (row('crates') !== null) { row('crates').click(); }
+        var askedAfterClick = asked.slice();
+        rail.setLevel('crates', [
+          { name: 'shadow-core', kind: 'dir' },
+          { name: 'shadow-cli', kind: 'dir' }
+        ]);
+        rail.render(mount);
+        var afterLoad = {
+          nestedPresent: row('crates/shadow-core') !== null,
+          cratesOpen: row('crates') === null ? null : row('crates').getAttribute('aria-expanded')
+        };
+
+        // A directory that fails to list marks its own row and is not asked
+        // again on every render (that would be a request loop).
+        rail.failLevel('crates/shadow-cli');
+        rail.render(mount);
+        rail.render(mount);
+        var failedRow = row('crates/shadow-cli');
+        var afterFail = {
+          marked: failedRow !== null && failedRow.getAttribute('data-load-failed') === 'true',
+          stillExpandable: failedRow !== null && failedRow.tagName.toLowerCase() === 'button',
+          askedTotal: asked.slice()
+        };
+
+        return JSON.stringify({
+          root: rootState,
+          afterLoad: afterLoad,
+          afterFail: afterFail,
+          askedAfterClick: askedAfterClick
+        });
+      })()"#;
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+
+    assert_eq!(
+        parsed["root"]["cratesPresent"], true,
+        "an ordinary directory is offered: {parsed}"
+    );
+    assert_eq!(
+        parsed["root"]["dotPresent"], false,
+        "dot-entries are not offered (`.git` second level is thousands of rows): {parsed}"
+    );
+    assert_eq!(
+        parsed["root"]["cratesOpen"], "false",
+        "a directory with no change under it starts collapsed: {parsed}"
+    );
+    assert_eq!(
+        parsed["root"]["cratesExpandable"], true,
+        "an unloaded directory is still expandable (that is how its level is fetched): {parsed}"
+    );
+    assert_eq!(
+        parsed["root"]["askedAfterRoot"],
+        serde_json::json!([]),
+        "rendering the root asks for nothing more: {parsed}"
+    );
+    assert_eq!(
+        parsed["askedAfterClick"],
+        serde_json::json!(["crates"]),
+        "opening a directory asks for exactly that one level: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterLoad"]["cratesOpen"], "true",
+        "the answered level expands: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterLoad"]["nestedPresent"], true,
+        "the loaded children render under their directory: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterFail"]["marked"], true,
+        "a level that cannot be listed marks its own row: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterFail"]["stillExpandable"], false,
+        "a failed directory is not offered as a dead button: {parsed}"
+    );
+}
+
+#[test]
+fn test_completion_matches_commands_like_the_tui() {
+    // The composer's `/` and `@` menus mirror the TUI's two matching
+    // algorithms (crates/shadow-tui/src/complete.rs): commands by subsequence,
+    // files by a score table over path structure. Both are pure, so they are
+    // exercised in the real page without any network.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var c = window.ShadowComplete;
+        var catalog = [
+          { name: 'compact', description: 'Compact now' },
+          { name: 'review', description: 'Review the tree' },
+          { name: 'remember', description: 'Save a memory' }
+        ];
+        var commands = {
+          emptyOrders: c.matchCommands(catalog, '').map(function (r) { return r.name; }),
+          fuzzy: c.matchCommands(catalog, 'rev').map(function (r) { return r.name; }),
+          subsequence: c.matchCommands(catalog, 'cmp').map(function (r) { return r.name; }),
+          none: c.matchCommands(catalog, 'zzz').map(function (r) { return r.name; }),
+          label: c.matchCommands(catalog, 'comp')[0].label,
+          apply: c.matchCommands(catalog, 'comp')[0].apply
+        };
+        var contexts = {
+          slash: c.contextOf('/comp', 5),
+          plain: c.contextOf('hello world', 11),
+          afterSpace: c.contextOf('/compact now ', 13)
+        };
+        var applied = c.applyTo('/comp', c.contextOf('/comp', 5), '/compact');
+        return JSON.stringify({ commands: commands, contexts: contexts, applied: applied });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+
+    // An empty query lists the catalog in the server's own order.
+    assert_eq!(
+        parsed["commands"]["emptyOrders"],
+        serde_json::json!(["compact", "review", "remember"]),
+        "an empty query is the catalog itself: {parsed}"
+    );
+    assert_eq!(
+        parsed["commands"]["fuzzy"],
+        serde_json::json!(["review"]),
+        "a plain prefix filters to its command: {parsed}"
+    );
+    assert_eq!(
+        parsed["commands"]["subsequence"],
+        serde_json::json!(["compact"]),
+        "subsequence matching finds `/compact` from `cmp` (TUI parity): {parsed}"
+    );
+    assert_eq!(
+        parsed["commands"]["none"],
+        serde_json::json!([]),
+        "no match offers nothing rather than a bad guess: {parsed}"
+    );
+    assert_eq!(
+        parsed["commands"]["label"], "/compact",
+        "the row shows the command as it is typed: {parsed}"
+    );
+    // Command application must leave a trailing space: the next keystroke is
+    // usually the argument.
+    assert_eq!(
+        parsed["applied"]["text"], "/compact ",
+        "applying a command adds the space its argument follows: {parsed}"
+    );
+
+    assert_eq!(parsed["contexts"]["slash"]["kind"], "command", "{parsed}");
+    assert_eq!(parsed["contexts"]["slash"]["query"], "comp", "{parsed}");
+    assert_eq!(
+        parsed["contexts"]["plain"],
+        serde_json::Value::Null,
+        "ordinary prose opens no menu: {parsed}"
+    );
+    assert_eq!(
+        parsed["contexts"]["afterSpace"],
+        serde_json::Value::Null,
+        "a finished token closes the menu (the token under the caret is empty): {parsed}"
+    );
+}
+
+#[test]
+fn test_completion_matches_files_and_mentions_by_path() {
+    // File candidates are ranked by a score table over path STRUCTURE, the
+    // same way the TUI's `score_path` does: an exact name beats a prefix, a
+    // prefix beats a substring, and a directory applies with its slash so the
+    // menu keeps descending. Ranking by "contains" alone would let
+    // `vendor/lib.rs` answer for `src/lib.rs`.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var c = window.ShadowComplete;
+        var root = [
+          { name: 'src', kind: 'dir' },
+          { name: 'README.md', kind: 'file' },
+          { name: 'session.rs', kind: 'file' }
+        ];
+        var files = {
+          exact: c.matchFiles(root, '', 'README.md').map(function (r) { return r.path; }),
+          prefixBeatsSubstring: c.matchFiles(root, '', 'se').map(function (r) { return r.path; }),
+          dirAppliesWithSlash: c.matchFiles(root, '', 'src').map(function (r) { return r.apply; }),
+          nested: c.matchFiles([{ name: 'lib.rs', kind: 'file' }], 'src', 'lib')
+            .map(function (r) { return r.path; }),
+          none: c.matchFiles(root, '', 'zzz').length,
+          basenameTrap: c.matchFiles(
+            [{ name: 'lib.rs', kind: 'file' }], 'vendor', 'src/lib'
+          ).length
+        };
+        var mention = c.contextOf('look at @src/li', 15);
+        var midToken = c.contextOf('hey @REA', 8);
+        var appliedMention = c.applyTo('see @RE', c.contextOf('see @RE', 7), 'README.md');
+        return JSON.stringify({
+          files: files, mention: mention, midToken: midToken, appliedMention: appliedMention
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["files"]["exact"],
+        serde_json::json!(["README.md"]),
+        "an exact file name is the top candidate: {parsed}"
+    );
+    assert_eq!(
+        parsed["files"]["prefixBeatsSubstring"],
+        serde_json::json!(["session.rs"]),
+        "a name prefix outscores a substring elsewhere: {parsed}"
+    );
+    assert_eq!(
+        parsed["files"]["dirAppliesWithSlash"],
+        serde_json::json!(["src/"]),
+        "a directory applies WITH its slash so the menu keeps descending: {parsed}"
+    );
+    assert_eq!(
+        parsed["files"]["nested"],
+        serde_json::json!(["src/lib.rs"]),
+        "a nested query yields the full path: {parsed}"
+    );
+    assert_eq!(
+        parsed["files"]["none"], 0,
+        "a query with no candidate offers nothing: {parsed}"
+    );
+    assert_eq!(
+        parsed["files"]["basenameTrap"], 0,
+        "a `src/` prefix does not match a file under `vendor/` (path, not basename): {parsed}"
+    );
+    assert_eq!(parsed["mention"]["kind"], "file", "{parsed}");
+    assert_eq!(parsed["mention"]["query"], "src/li", "{parsed}");
+    assert_eq!(
+        parsed["midToken"]["query"], "REA",
+        "the mention query is everything after `@`, case preserved: {parsed}"
+    );
+    assert_eq!(
+        parsed["appliedMention"]["text"], "see README.md",
+        "applying a mention replaces the token in place: {parsed}"
+    );
+}
+
+#[test]
+fn test_composer_slash_menu_lists_the_servers_catalog_and_enter_applies() {
+    // The menu's candidate universe is the SERVER's catalog (session_state),
+    // never a client-side guess: an entry listed here is an entry the server
+    // can dispatch. Enter applies the highlighted row and a second Enter
+    // submits — the same two-step the TUI's menu has.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "document.querySelector('#conn-state') !== null && \
+         !document.querySelector('#conn-state').classList.contains('disconnected')",
+        std::time::Duration::from_secs(10),
+    ))
+    .unwrap_or_else(|error| panic!("the page never connected: {error}"));
+
+    let script = r"(function () {
+        var box = document.getElementById('message');
+        box.focus();
+        box.value = '/re';
+        box.setSelectionRange(3, 3);
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        var menu = document.getElementById('completion');
+        function rows() {
+          return Array.prototype.map.call(
+            menu.querySelectorAll('.completion-row'),
+            function (row) { return row.querySelector('.completion-label').textContent; }
+          );
+        }
+        var opened = { hidden: menu.hidden, rows: rows() };
+        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        var afterEnter = { value: box.value, hidden: menu.hidden };
+        // Escape closes without touching the text.
+        box.value = '/co';
+        box.setSelectionRange(3, 3);
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        var afterEscape = { value: box.value, hidden: menu.hidden };
+        return JSON.stringify({ opened: opened, afterEnter: afterEnter, afterEscape: afterEscape });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["opened"]["hidden"], false,
+        "typing `/re` opens the menu: {parsed}"
+    );
+    assert_eq!(
+        parsed["opened"]["rows"],
+        serde_json::json!(["/review"]),
+        "the menu lists the server's catalog entry that matches: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterEnter"]["value"], "/review ",
+        "Enter applies the highlighted row (with its trailing space): {parsed}"
+    );
+    assert_eq!(
+        parsed["afterEscape"]["value"], "/co",
+        "Escape closes the menu and leaves the text alone: {parsed}"
+    );
+    assert_eq!(
+        parsed["afterEscape"]["hidden"], true,
+        "Escape hides the menu: {parsed}"
+    );
+}
+
+#[test]
+fn test_composer_mention_menu_reads_one_tree_level() {
+    // `@` mentions reuse `GET /api/workspace/tree` — the SAME face the file
+    // panel reads, one directory at a time. Nothing new is exposed, and the
+    // mention cannot offer a path the panel would not show.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "document.querySelector('#conn-state') !== null && \
+         !document.querySelector('#conn-state').classList.contains('disconnected')",
+        std::time::Duration::from_secs(10),
+    ))
+    .unwrap_or_else(|error| panic!("the page never connected: {error}"));
+
+    let script = r#"(function () {
+        // The fixture's work dir is empty, so the root level must come back
+        // as "no candidates" rather than a fabricated list — the point is that
+        // the request happened and the menu reflects its answer.
+        var box = document.getElementById('message');
+        box.focus();
+        box.value = 'look at @';
+        box.setSelectionRange(9, 9);
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        var menu = document.getElementById('completion');
+        var openOnEmpty = { hidden: menu.hidden, rows: menu.querySelectorAll('.completion-row').length };
+
+        // A directory the tree HAS loaded offers its rows. Drive the panel's
+        // own cache so the test does not depend on the filesystem.
+        var rail = window.ShadowRail.create({});
+        rail.setLevel('', [
+          { name: 'src', kind: 'dir' },
+          { name: 'README.md', kind: 'file' }
+        ]);
+        var matched = window.ShadowComplete.matchFiles(rail.filesAt(''), '', 'REA');
+        return JSON.stringify({
+          openOnEmpty: openOnEmpty,
+          emptyLevelIsArray: Array.isArray(rail.filesAt('')),
+          unknownLevelIsNull: rail.filesAt('nowhere') === null,
+          matched: matched.map(function (r) { return r.path; })
+        });
+      })()"#;
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["openOnEmpty"]["hidden"], true,
+        "an empty directory offers no rows (the menu does not invent candidates): {parsed}"
+    );
+    assert_eq!(
+        parsed["emptyLevelIsArray"], true,
+        "a loaded empty level is an empty list, not \"unloaded\": {parsed}"
+    );
+    assert_eq!(
+        parsed["unknownLevelIsNull"], true,
+        "an unfetched level is null (which is what triggers the fetch): {parsed}"
+    );
+    assert_eq!(
+        parsed["matched"],
+        serde_json::json!(["README.md"]),
+        "the mention matches against the same level the panel holds: {parsed}"
+    );
+}
+
+#[test]
+fn test_task_card_names_the_agent_instead_of_dumping_arguments() {
+    // The TUI's `task` card has no expanded argument face on purpose: the
+    // prompt is instruction text the model wrote for its child, not operator
+    // content. The browser must not do what the terminal refuses to do.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('turn-task');
+        model.push('tool', {
+          callId: 'c1',
+          toolName: 'task',
+          status: 'running',
+          arguments: { description: 'find the defect', agent: 'finder', background: true, prompt: 'go find the defect in render.js' }
+        }, 'turn-task');
+        model.push('tool', {
+          callId: 'c2',
+          toolName: 'task',
+          status: 'ok',
+          durationMs: 1500,
+          arguments: { description: 'read the spec', agent: 'reviewer', prompt: 'read the spec' }
+        }, 'turn-task');
+        model.settleTurn('turn-task');
+        renderer.schedule(model);
+        renderer.draw();
+        var cards = transcript.querySelectorAll('.tool-card');
+        function face(index) {
+          var card = cards[index];
+          return {
+            badge: card.querySelector('.tool-badge').textContent,
+            summary: card.querySelector('.tool-card-summary').textContent,
+            status: card.querySelector('.tool-card-status').textContent,
+            body: card.querySelector('.tool-card-result').textContent
+          };
+        }
+        return JSON.stringify({
+          count: cards.length,
+          background: face(0),
+          foreground: face(1),
+          leaksPrompt: transcript.textContent.indexOf('go find the defect') >= 0
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(parsed["count"], 2, "both task calls get a card: {parsed}");
+    assert_eq!(
+        parsed["background"]["badge"], "task",
+        "the card is a task card: {parsed}"
+    );
+    assert!(
+        parsed["background"]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("find the defect"),
+        "the summary shows the delegation's display identity: {parsed}"
+    );
+    assert!(
+        parsed["background"]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("finder"),
+        "the summary names the agent it spawned: {parsed}"
+    );
+    assert!(
+        parsed["background"]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("background")
+            || parsed["background"]["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("后台"),
+        "a detached delegation says so on the card: {parsed}"
+    );
+    assert_eq!(
+        parsed["leaksPrompt"], false,
+        "the child's prompt is instruction text, not timeline content: {parsed}"
+    );
+    assert!(
+        parsed["foreground"]["status"]
+            .as_str()
+            .unwrap_or("")
+            .contains("1.5s"),
+        "a finished card shows its duration (TUI parity): {parsed}"
+    );
+}
+
+#[test]
+fn test_background_delegations_render_in_a_pinned_band() {
+    // A detached child's `subagent_start` never reaches a client (the live
+    // channel is re-armed per tool segment), so the server POLLS the runtime's
+    // stop table onto the session summary. This test drives the band's own
+    // renderer with that shape: one row per live delegation, the agent name,
+    // the elapsed time in the TUI's two faces, and the parent binding.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var band = window.ShadowDelegations;
+        var slot = document.createElement('div');
+        slot.id = 'delegations-probe';
+        document.body.appendChild(slot);
+
+        band.render(slot, []);
+        var empty = { hidden: slot.hidden, rows: slot.querySelectorAll('.delegation-row').length };
+
+        band.render(slot, [
+          { subagent_id: 'sub-1', agent_name: 'finder', parent_call_id: 'call-a', elapsed_ms: 1500 },
+          { subagent_id: 'sub-2', agent_name: 'reviewer', parent_call_id: null, elapsed_ms: 870 }
+        ]);
+        var rows = slot.querySelectorAll('.delegation-row');
+        var after = {
+          hidden: slot.hidden,
+          head: (slot.querySelector('.delegations-head') || {}).textContent || '',
+          count: rows.length,
+          first: {
+            id: rows[0].getAttribute('data-subagent-id'),
+            parent: rows[0].getAttribute('data-parent-call-id'),
+            name: rows[0].querySelector('.delegation-name').textContent,
+            meta: rows[0].querySelector('.delegation-meta').textContent
+          },
+          second: {
+            parent: rows[1].getAttribute('data-parent-call-id'),
+            meta: rows[1].querySelector('.delegation-meta').textContent
+          }
+        };
+        // The two faces of `format_duration_ms` (TUI parity).
+        var faces = { over: band.formatElapsed(1500), under: band.formatElapsed(870), zero: band.formatElapsed(0) };
+        return JSON.stringify({ empty: empty, after: after, faces: faces });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["empty"]["hidden"], true,
+        "an idle session shows no band (no empty framed box): {parsed}"
+    );
+    assert_eq!(
+        parsed["after"]["hidden"], false,
+        "live work shows it: {parsed}"
+    );
+    assert_eq!(
+        parsed["after"]["count"], 2,
+        "one row per delegation: {parsed}"
+    );
+    assert!(
+        parsed["after"]["head"].as_str().unwrap_or("").contains('2'),
+        "the head counts them: {parsed}"
+    );
+    assert_eq!(
+        parsed["after"]["first"]["name"], "finder",
+        "the row names the agent: {parsed}"
+    );
+    assert_eq!(
+        parsed["after"]["first"]["parent"], "call-a",
+        "the parent call id rides the row (the binding the task card uses): {parsed}"
+    );
+    assert_eq!(
+        parsed["after"]["second"]["parent"],
+        serde_json::Value::Null,
+        "a detached row with no binding carries no attribute: {parsed}"
+    );
+    assert_eq!(
+        parsed["faces"]["over"], "1.5s",
+        "at or over a second: one decimal second: {parsed}"
+    );
+    assert_eq!(
+        parsed["faces"]["under"], "870ms",
+        "under a second: whole milliseconds: {parsed}"
+    );
+    assert_eq!(
+        parsed["faces"]["zero"], "0ms",
+        "a just-admitted child reads 0ms, never empty: {parsed}"
+    );
+}
+
+#[test]
+fn test_subagent_frames_land_in_the_parent_turn() {
+    // Contract 187: a child event's `turn_id` IS the child's id. Using it as a
+    // turn key opens a turn named after the subagent that nothing ever
+    // settles — measured against a real model, the parent turn stayed
+    // `running` for the whole timeout. The rule lives in one function so the
+    // frame path and this test read the same code.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let script = r"(function () {
+        var model = window.ShadowModel;
+        var parent = { turn_id: 'turn-1', type: 'text_delta' };
+        var child = {
+          turn_id: 'sub-9',
+          type: 'text_delta',
+          origin: { subagent_id: 'sub-9', agent_name: 'finder', depth: 1 }
+        };
+        var childNoOrigin = { turn_id: 'turn-1', type: 'text_delta', origin: null };
+        return JSON.stringify({
+          parentTurn: model.frameTurnId(parent),
+          childTurn: model.frameTurnId(child),
+          childOrigin: model.childOriginId(child),
+          noOriginChild: model.frameTurnId(childNoOrigin),
+          plainOrigin: model.childOriginId({ turn_id: 'x', origin: null }),
+          badOrigin: model.childOriginId({ turn_id: 'x', origin: { subagent_id: 7 } })
+        });
+      })()";
+    let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["parentTurn"], "turn-1",
+        "a parent frame keeps its turn: {parsed}"
+    );
+    assert_eq!(
+        parsed["childOrigin"], "sub-9",
+        "a child frame is attributed to its subagent: {parsed}"
+    );
+    assert_eq!(
+        parsed["childTurn"], "",
+        "a child frame carries NO turn key (its `turn_id` is the child id): {parsed}"
+    );
+    assert_eq!(
+        parsed["noOriginChild"], "turn-1",
+        "a frame with no origin is a parent frame: {parsed}"
+    );
+    assert_eq!(
+        parsed["plainOrigin"], "",
+        "no origin means no child: {parsed}"
+    );
+    assert_eq!(
+        parsed["badOrigin"], "",
+        "a non-string subagent id is not an attribution: {parsed}"
+    );
+}
+
+/// The child-run probe: builds one subagent row with the four face kinds, then
+/// reads it back both collapsed and expanded, plus the activity cap. Data
+/// only — the assertions stay in the test body.
+fn child_run_probe() -> &'static str {
+    r"(function () {
+        var transcript = document.getElementById('transcript');
+        transcript.textContent = '';
+        var model = window.ShadowModel.create();
+        var renderer = window.ShadowRender.create();
+        model.startTurn('turn-sub');
+        model.push('subagent', {
+          agentName: 'finder',
+          subagentId: 'sub-1',
+          depth: 1,
+          status: 'running',
+          usage: null,
+          counted: true,
+          filesRead: 2,
+          toolCalls: 3,
+          activity: [
+            { face: 'reasoning', text: 'looking at the parser' },
+            { face: 'action', text: 'grep lint' },
+            { face: 'result', text: 'grep ok' },
+            { face: 'text', text: 'found it' }
+          ]
+        }, 'turn-sub');
+        model.settleTurn('turn-sub');
+        renderer.schedule(model);
+        renderer.draw();
+        var row = transcript.querySelector('.subagent');
+        var collapsed = row.querySelector('.subagent-body').hidden;
+        row.querySelector('.subagent-head').click();
+        var lines = Array.prototype.map.call(
+          row.querySelectorAll('.subagent-line'),
+          function (node) { return node.className + '|' + node.textContent; }
+        );
+        // A long child must not grow the model without bound.
+        var bounded = { activity: [] };
+        for (var i = 0; i < 200; i += 1) {
+          window.ShadowDelegations.pushActivity(bounded, { face: 'text', text: 'line ' + i });
+        }
+        return JSON.stringify({
+          collapsed: collapsed,
+          expanded: !row.querySelector('.subagent-body').hidden,
+          lines: lines,
+          capped: bounded.activity.length,
+          cap: window.ShadowDelegations.ACTIVITY_CAP,
+          firstKept: bounded.activity[0].text,
+          lastKept: bounded.activity[bounded.activity.length - 1].text,
+          emptyFaceIgnored: window.ShadowDelegations.pushActivity({ activity: [] }, null)
+            .activity.length
+        });
+      })()"
+}
+
+#[test]
+fn test_subagent_row_shows_the_childs_run_content() {
+    // TUI contract 213 parity: a subagent row can be opened to show the
+    // child's own messages, actions and results with the same glyphs the
+    // terminal uses. Without this the browser shows counters and silence.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let value = rt
+        .block_on(browser.evaluate(child_run_probe()))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(value.as_str().expect("string")).expect("json");
+    assert_eq!(
+        parsed["collapsed"], true,
+        "the child's run starts collapsed: {parsed}"
+    );
+    assert_eq!(
+        parsed["expanded"], true,
+        "clicking the head opens the run: {parsed}"
+    );
+    let lines = parsed["lines"].as_array().cloned().unwrap_or_default();
+    assert_eq!(lines.len(), 4, "every face is drawn: {parsed}");
+    let text = lines
+        .iter()
+        .filter_map(|line| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("\u{273b} looking at the parser"),
+        "a reasoning face carries the TUI's marker: {parsed}"
+    );
+    assert!(
+        text.contains("\u{25cf} grep lint"),
+        "an action face carries the TUI's marker: {parsed}"
+    );
+    assert!(
+        text.contains("\u{23bf} grep ok"),
+        "a result face carries the TUI's marker: {parsed}"
+    );
+    assert!(
+        text.contains("subagent-line text|found it"),
+        "assistant text is drawn as itself: {parsed}"
+    );
+    assert_eq!(
+        parsed["capped"], parsed["cap"],
+        "the activity tail is bounded by the cap: {parsed}"
+    );
+    assert_eq!(
+        parsed["cap"], 120,
+        "the cap is the declared constant, not an accident: {parsed}"
+    );
+    assert_eq!(
+        parsed["lastKept"], "line 199",
+        "the NEWEST faces survive (a live tail, not a head): {parsed}"
+    );
+    assert_eq!(
+        parsed["firstKept"], "line 80",
+        "the oldest are the ones dropped: {parsed}"
+    );
+    assert_eq!(
+        parsed["emptyFaceIgnored"], 0,
+        "a face with no text is not appended: {parsed}"
     );
 }

@@ -610,3 +610,47 @@ Chromium），所以见证测试在本 crate 的集成测试里；`shadow-webui`
     - 绝对路径：400 `invalid_path`（绝对路径直接落在根之外，不许被「加上根前缀」当成相对路径）
     - 符号链接逃逸：400 `invalid_path`——`canonicalize` 之后在根外，这才是判据；只比字符串前缀会放它过去
     - 无 token：401（与 `/ws` 同一个中间件，不是另一套检查）
+
+
+### Rule: serve-slash-channel — 斜杠命令在远程面有真实消费方
+
+WebUI 输入框的 `/` 菜单必须只列**拿得到执行**的命令。serve 此前把每一行都当提示词发给模型，
+所以 `/compact` 会被当成一句话问给模型——菜单里列它就是在骗人。这条规则建立远程面的命令通道：
+
+1. **目录随会话摘要下发**：`session_state` 首帧带 `slash`（名字与描述），客户端据此开菜单，
+   不从别处猜；
+2. **派发在 CLI 侧**：命令语义（技能展开、压缩）属于 CLI 装配，不进传输层；服务端只问一个
+   注入的判定函数「这一行是什么」，再按答案决定提交什么；
+3. **拒绝要出声**：认得出是命令但这里执行不了的行，回 `invalid_prompt` 错误帧，绝不静默当提示词
+   发出去（那会烧一轮 token，且模型会认真回答一条它并不理解的命令）。
+
+场景: 命令目录下发且斜杠行在服务端派发 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_serve_session_state_carries_the_slash_catalog
+    过滤: test_serve_slash_line_submits_the_expansion_not_the_raw_line
+    过滤: test_serve_unknown_slash_line_is_refused_not_submitted
+    层级: 集成
+  假设 命令目录下发且斜杠行在服务端派发：装配注入的命令目录与一个把 `/hello` 展开成「展开后的正文」的判定函数；未知名：一个目录里没有的 `/nope`
+  当 建立 WS 连接；提交 `/hello`；提交 `/nope`
+  那么 以下各条同时成立：
+    - 目录随首帧下发：`session_state.slash` 是数组，每项带 `name` 与 `description`
+    - 展开而不是原文：模型收到的是展开后的正文，会话文件里的 `user_prompt` 也是展开后的文本——
+      远程面的斜杠行不该以命令本身进入模型上下文
+    - 未知名被拒绝：回 `invalid_prompt` 错误帧，且**没有**开新回合（会话文件不增长）
+
+场景: 后台子代理经轮询可见并于完成后清场
+  标签: critical
+  测试:
+    过滤: test_session_state_publishes_live_delegations_and_ticks_them
+    层级: 集成
+  假设 一个 detached（`background: true`）委派正在运行；它结束后运行集合为空
+  当 建立 WS 连接并观察会话摘要帧
+  那么 以下各条同时成立：
+    - 摘要携活集合：`session_state.delegations` 每项带 `subagent_id` / `agent_name` /
+      `parent_call_id` / `elapsed_ms`，且 `elapsed_ms` 从**入册时刻**算起（不是 0）
+    - 活着就持续发：活集合非空期间，连接每秒收到一次摘要——后台子代理**不产生自己的帧**
+      （live 通道按 tool segment 重新武装，它的 `subagent_start` 到不了客户端），
+      没有这个心跳，带上的计时不动、完成也不会清场
+    - 完成后清场：集合变空后先补一帧空集合（否则带永远显示「运行中」），
+      此后空闲会话不再有周期性摘要（不付每秒一帧的代价）

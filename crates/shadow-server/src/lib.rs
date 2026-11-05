@@ -171,6 +171,15 @@ pub struct ServeState {
     /// endpoints then answer `503 no_session_store` — a different operator
     /// fact from "this session does not exist".
     pub sessions: Option<SessionFace>,
+    /// Overrides the delegation poll source. `None` in production (the poll
+    /// reads the driver's own runtime); the transport fixtures set it so the
+    /// background band can be exercised without a live subagent runtime.
+    pub delegation_poll: Option<std::sync::Arc<dyn shadow_core::toolkit::SubagentRunner>>,
+    /// The commands this face can actually run, as `(name, description)`.
+    /// Advertised on the session summary so the composer's `/` menu lists
+    /// exactly what `submit` can dispatch — a menu entry with no execution
+    /// path is a trap. Empty when the assembly installed no dispatch face.
+    pub slash_catalog: Vec<(String, String)>,
 }
 
 impl Clone for ServeState {
@@ -194,11 +203,23 @@ impl Clone for ServeState {
             metrics: self.metrics.clone(),
             debug: self.debug.clone(),
             sessions: self.sessions.clone(),
+            delegation_poll: self.delegation_poll.clone(),
+            slash_catalog: self.slash_catalog.clone(),
         }
     }
 }
 
 impl ServeState {
+    /// The live delegations this connection should publish: the override when
+    /// a fixture set one, else the driver's own runtime poll.
+    #[must_use]
+    pub fn running_delegations(&self) -> Vec<shadow_core::subagent::RunningDelegation> {
+        match self.delegation_poll.as_ref() {
+            Some(runner) => runner.running_delegations(),
+            None => self.driver.running_delegations(),
+        }
+    }
+
     /// Allocates the next session-wide `seq`.
     #[must_use]
     pub fn next_seq(&self) -> u64 {
@@ -240,6 +261,8 @@ pub fn router(state: ServeState) -> Router {
         .route("/density.js", get(asset_handler))
         .route("/rail.js", get(asset_handler))
         .route("/render.js", get(asset_handler))
+        .route("/complete.js", get(asset_handler))
+        .route("/delegations.js", get(asset_handler))
         .route("/font-core.woff2", get(asset_handler))
         .route("/font-cjk.woff2", get(asset_handler))
         .route("/app.js", get(asset_handler))
@@ -1313,6 +1336,39 @@ fn session_state_summary(state: &ServeState) -> serde_json::Value {
         // The question queue twin: a serve session can hold more than one
         // parked question once a `task` child parks alongside the parent.
         "pending_question_count": state.questions.pending_count(),
+        // The live delegations (detached children included). A detached
+        // child's `subagent_start` record never reaches a client — the live
+        // channel is re-armed per tool segment — so WITHOUT this poll a
+        // background delegation is invisible in the browser while the TUI
+        // shows it. Ages are reported in milliseconds from admission so the
+        // client does not need a shared clock.
+        "delegations": state
+            .running_delegations()
+            .into_iter()
+            .map(|delegation| {
+                let elapsed_ms = (chrono::Utc::now() - delegation.started_at)
+                    .num_milliseconds()
+                    .max(0);
+                serde_json::json!({
+                    "subagent_id": delegation.subagent_id,
+                    "agent_name": delegation.agent_name,
+                    "parent_call_id": delegation.parent_call_id,
+                    "elapsed_ms": u64::try_from(elapsed_ms).unwrap_or(0),
+                })
+            })
+            .collect::<Vec<_>>(),
+        // The composer's `/` menu (see `ServeState::slash_catalog`). Only
+        // commands this face can actually dispatch are listed: the menu and
+        // the submit path read the SAME catalog, so an entry the server would
+        // refuse never appears.
+        "slash": state
+            .slash_catalog
+            .iter()
+            .map(|(name, description)| serde_json::json!({
+                "name": name,
+                "description": description,
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -1331,6 +1387,17 @@ fn spawn_event_fanout(
 ) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
+        // The delegation liveness tick. A background child produces NO
+        // frames of its own (its start record never reaches a client — the
+        // live channel is re-armed per tool segment), so without a tick its
+        // row would appear on one refresh and then stay "running" forever
+        // after the child finished: measured, a 20 s child produced two
+        // frames with `n=1` and none with `n=0`. One second is the resolution
+        // a status band needs; the tick only EMITS while work is live, so an
+        // idle session pays a timer wake-up and no frame.
+        let mut band_published = false;
+        let mut delegation_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        delegation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Biased: the event ring drains before the boundary refresh is
             // processed — the replayed summary never overtakes the
@@ -1382,6 +1449,23 @@ fn spawn_event_fanout(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 _ = refresh.recv() => {
+                    let summary = session_state_summary(&state);
+                    if !send_ws(&sender, Message::Text(summary.to_string().into()))
+                        .await
+                    {
+                        break;
+                    }
+                },
+                _ = delegation_tick.tick() => {
+                    // Publish only while something is running, and once more
+                    // on the tick that follows the last child (so the band
+                    // clears). Tracked per connection because each connection
+                    // owns its own frame stream.
+                    let running = state.running_delegations().len();
+                    if running == 0 && !band_published {
+                        continue;
+                    }
+                    band_published = running > 0;
                     let summary = session_state_summary(&state);
                     if !send_ws(&sender, Message::Text(summary.to_string().into()))
                         .await

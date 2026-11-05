@@ -232,13 +232,23 @@
 
     // `GET /api/workspace/tree` — the right rail's file panel. Same token, same
     // single URL builder: the tree face is not a second gate.
-    function tree(path) {
-      return request("GET", "/api/workspace/tree", { path: path || "." }).catch(function (error) {
-        if (typeof opts.onError === "function") {
-          opts.onError(error);
+    //
+    // One level per request (`depth: 1`): the panel expands directories on
+    // demand, and an eager whole-tree fetch meets the server's entry ceiling on
+    // any real project (measured: this repo is ~1,100 entries at depth 4
+    // against a 500 ceiling, so the panel came up empty with
+    // `too_many_entries`). The failure sink is the CALLER's, not the session
+    // list's — a missing directory is not a broken session list.
+    function tree(path, options) {
+      var treeOpts = options || {};
+      return request("GET", "/api/workspace/tree", { path: path || ".", depth: 1 }).catch(
+        function (error) {
+          if (typeof treeOpts.onError === "function") {
+            treeOpts.onError(error);
+          }
+          return null;
         }
-        return null;
-      });
+      );
     }
 
     // Switches the session this serve process drives, then hands the caller

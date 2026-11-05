@@ -299,6 +299,23 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
   那么 用 `after=<锚点>` 拉回该回合的文件版本，按 `turn_id` 替换此前由实时帧渲染的块，
     并把锚点推进到响应的 `last_seq`——否则重连期间的半段会永久缺失或重复
 
+场景: 提问与回答落在同一个回合里
+  标签: critical
+  测试:
+    过滤: test_replay_keeps_prompt_and_answer_in_one_turn
+    过滤: test_live_prompt_bubble_is_adopted_by_started_turn
+    层级: 集成
+  假设 回放：会话文件里同一回合的 `user_prompt` 出现在 `turn_started` 之前（文件就是这个顺序）；
+    实时：输入卡在服务端命名该回合之前就画出了操作者的气泡
+  当 回放该窗口；提交一条提示
+  那么 以下各条同时成立：
+    - 一个 id 一个回合：同一 `turn_id` 的两帧落在同一个回合里，不追加同 id 的第二个回合——
+      渲染层按 `data-turn-id` 找 section，两个同 id 回合会被并进同一个 section，被挤掉的那个
+      回合的块**永远不画**（回放时提问整段消失就是这么来的）
+    - 实时气泡被采纳：无 id 的气泡开出一个 pending 回合，`turn_started` 到了就地改名复用，
+      不并排长出第二个回合——否则提问与回答渲染成两个回合
+    - 顺序与键：提问在回答之前，section 的键是服务端给的 `turn-1`，不是合成 id
+
 ### Rule: design-tokens — 设计令牌单源（Phase 4）
 
 界面此前没有字号阶梯、没有间距体系、没有语义色：`h1` 与正文同为 16px，两态卡片底色
@@ -489,6 +506,22 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
     - 目录行只负责展开：目录行不带计数；有改动的文件所在目录默认展开，点击后就折叠，且
       后续渲染不再强行展开（读者的选择优先）
 
+场景: 文件面板按目录逐层取，不一次拉整棵树
+  标签: critical
+  测试:
+    过滤: test_file_panel_walks_one_directory_at_a_time
+    层级: 集成
+  假设 一次启动时的工作区根（只有一层，含 `.git` 与 `crates/`），以及读者点开一个目录
+  当 渲染文件面板；点开目录；某个目录的列举失败
+  那么 以下各条同时成立：
+    - 一次一层：每个请求都是 `depth=1`，展开哪层就取哪层——一次拉整棵树会在任何真实工程上
+      撞条目上限（本仓深度 4 约 1,100 条对上限 500，旧形态据此整面板空白）
+    - 点目录才取：渲染根的时候不发起任何额外请求，点开才取那一层，取到后才展开
+    - 点条目不入面板：以 `.` 开头的条目不列出——`.git` 的第二层是数千个哈希目录，
+      列出来只会把面板变成噪音，没有任何一行是这里要的
+    - 失败只标记自己那一行：列举失败的目录在该行标 `data-load-failed`，不提供死按钮，
+      且不在后续每次渲染里重试（那是请求循环）
+
 ### Rule: density-tiers — 四档细节（裁决 2，Phase 5）
 
 四档是**四组独立的折叠开关**，不是字号微调。实现形态是容器属性 + CSS：切档位换
@@ -562,6 +595,53 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
     - Enter 发送、Shift+Enter 换行：两者分开处理，Shift+Enter 不提交
     - IME 组合期不发送：`compositionstart` 到 `compositionend` 之间的 Enter 是「确认候选词」，
       不是提交——中文输入法用户会在这里被迫发出半句话
+
+场景: 输入框的 `/` 与 `@` 补全
+  标签: critical
+  测试:
+    过滤: test_completion_matches_commands_like_the_tui
+    过滤: test_completion_matches_files_and_mentions_by_path
+    过滤: test_composer_slash_menu_lists_the_servers_catalog_and_enter_applies
+    过滤: test_composer_mention_menu_reads_one_tree_level
+    层级: 集成
+  假设 光标前是一个 `/` 开头的命令 token；光标前是一个 `@` 开头的路径 token；普通散文；
+    以及一个服务端已下发命令目录的页面
+  当 键入 `/re`；键入 `@src/li`；键入一句话；在菜单上按 Enter / Tab / Esc / 上下键
+  那么 以下各条同时成立：
+    - 命令候选来自服务端目录：菜单只列 `session_state.slash` 里的条目——目录与派发同源，
+      列出来的一定执行得了（列一条服务端会拒绝的命令就是骗人）
+    - 命令按子序列匹配、文件按路径打分：与 TUI `complete.rs` 同一套规则——命令名用子序列
+      （`/comp` 找到 `/compact`），文件用分数表（全名精确 > 名字前缀 > 名字子串 > 路径子串），
+      所以 `src/lib.rs` 与 `vendor/lib.rs` 不会互相冒充
+    - 文件候选来自同一棵已过评审的树：`@` 只读 `GET /api/workspace/tree` 已加载的那一层，
+      与「文件」面板看到的是同一棵；不新增任何 HTTP 面，未加载的层按需取
+    - 键面与 TUI 对齐：上下移动、Tab 应用、Enter 应用（下一次 Enter 才提交）、Esc 关闭且不改文本；
+      菜单消费的按键不得穿透到提交监听（同一元素上的第二个监听器会把应用当成提交）
+    - 只认光标下的 token：段落前面出现过的 `/` 或 `@` 不会让菜单一直开着，空白之后菜单关闭
+
+场景: 任务卡与子代理运行内容
+  标签: critical
+  测试:
+    过滤: test_task_card_names_the_agent_instead_of_dumping_arguments
+    过滤: test_subagent_row_shows_the_childs_run_content
+    过滤: test_subagent_frames_land_in_the_parent_turn
+    过滤: test_background_delegations_render_in_a_pinned_band
+    层级: 集成
+  假设 一次 `task` 工具调用（带 `description` / `agent` / `background`）；一个子代理行带着
+    它自己的推理、动作与结果；一个 detached 委派仍在运行；以及一条子代理事件（其 `turn_id`
+    是子代理自己的 id）
+  当 渲染工具卡、子代理行与后台带；把子代理事件投进帧分发
+  那么 以下各条同时成立：
+    - 任务卡不倾倒参数：折叠行显示 `description`（工具 schema 称它为「这次委派的展示身份」）
+      与 agent 名，`background: true` 额外标「后台」；提示词正文不进时间线——它是模型写给子代理的
+      指令文本，不是操作者内容（TUI 的 task 卡同样不给展开参数面）
+    - 子代理行可展开出运行内容：推理 / 动作 / 结果分别带 TUI 的 `✻` / `●` / `⎿` 标记，
+      助手文本原样显示；活动尾部有上限（120 条），超出丢最旧的、保留最新的
+    - 子代理事件归父回合：子代理事件的 `turn_id` 是子代理 id，拿它当回合键会开出一个永不
+      settle 的回合（实测：真模型下父回合整段超时都是 running）——这类事件不带回合键，
+      落到父回合当前回合里
+    - 后台带：detached 委派渲染在时间线之外（裁剪窗口碰不到它），一行一个，带 agent 名与
+      已运行时长（≥1s 一位小数秒 / 否则整毫秒）；集合为空时带整体隐藏，不留空框
 
 场景: 粘贴贴图与排队可见性
   测试:

@@ -105,6 +105,33 @@ pub const BUSY_MESSAGE: &str = "a turn is already in flight; try again after it 
 pub const INVALID_PROMPT_MESSAGE: &str =
     "the prompt text is empty; send a non-empty user_input text";
 
+/// What a slash line means on the serve face.
+///
+/// The decision belongs to the CLI assembly, not to the transport: command
+/// semantics (skill expansion, compaction) live with the commands. The
+/// transport only needs the answer, so it asks one injected judge and acts on
+/// it — a slash line must never reach the model as text the model cannot
+/// execute, which is what "the menu lists /compact" would otherwise mean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashOutcome {
+    /// Not a slash line: submit the text as typed.
+    Plain,
+    /// A command whose execution is "submit THIS text instead" (a skill
+    /// expands into its submission body).
+    Expanded(String),
+    /// The manual compaction round.
+    Compact,
+    /// Recognized as a command but not executable on this face: report it and
+    /// run nothing. Never a silent model turn.
+    Refused(String),
+}
+
+/// The injected judge for slash lines (see [`SlashOutcome`]).
+pub trait SlashDispatch: Send + Sync {
+    /// Classifies one submission line. Pure: no I/O, no state.
+    fn classify(&self, line: &str) -> SlashOutcome;
+}
+
 /// The session this serve process currently drives (contract 192's session
 /// switch, carried onto the remote surface).
 ///
@@ -223,6 +250,10 @@ pub struct ServeRunner {
     /// The context-usage handle, prefetched for the same reason (design spec
     /// §3.15): the summary frame reads it without touching the driver mutex.
     ctx: shadow_core::agent::CtxSnapshot,
+    /// The subagent runtime, prefetched for the same reason: a poll of the
+    /// live delegations must not wait on a turn holding the driver or the
+    /// harness mutex.
+    delegations: Option<Arc<dyn shadow_core::toolkit::SubagentRunner>>,
 }
 
 impl ServeRunner {
@@ -233,6 +264,7 @@ impl ServeRunner {
             guard: Arc::new(TurnGuard::default()),
             cancel: driver.cancel_handle(),
             ctx: driver.ctx_snapshot(),
+            delegations: driver.subagent_handle(),
             driver: tokio::sync::Mutex::new(driver),
         }
     }
@@ -305,6 +337,18 @@ impl ServeRunner {
         })
     }
 
+    /// The live delegations (detached children included), from the runtime's
+    /// own stop table. The transport publishes this on the session summary:
+    /// a detached child's `subagent_start` record never reaches a client, so
+    /// a poll is the only honest source for "still running".
+    #[must_use]
+    pub fn running_delegations(&self) -> Vec<shadow_core::subagent::RunningDelegation> {
+        let Some(runner) = self.delegations.as_ref() else {
+            return Vec::new();
+        };
+        runner.running_delegations()
+    }
+
     /// Whether a turn currently holds the single-flight slot (the test
     /// observation face for the serialization scenario; the lease lives
     /// inside the turn task, so this reads `true` for the whole turn +
@@ -366,6 +410,17 @@ pub struct ServeHarness {
     /// The parked-question gate (F-4), same discipline as the approval
     /// side. Unset gates simply have nothing to release.
     question_gate: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
+    /// The injected slash-line judge (see [`SlashDispatch`]). `None` on faces
+    /// that advertise no commands: every line is then a plain prompt, which is
+    /// exactly what a serve-built-without-commands instance means.
+    slash: Option<Arc<dyn SlashDispatch>>,
+    /// The subagent runtime, prefetched at construction like `cancel_handle`
+    /// and `ctx_snapshot`. A DETACHED delegation's `subagent_start` record
+    /// never reaches a client (the dispatch ack re-arms the live channel), so
+    /// the only honest source for "still running" is a poll of the runtime's
+    /// stop table — and a poll cannot take the harness mutex the running turn
+    /// holds.
+    subagent: Option<Arc<dyn shadow_core::toolkit::SubagentRunner>>,
 }
 
 /// Builds one serve session's audit file path (contract 165): the audit
@@ -435,9 +490,14 @@ impl ServeHarness {
             let path = audit_log_path(project_root, &session_id);
             AuditLog::with_header(path, &session_id, chrono::Utc::now())
         });
+        // Read the observers BEFORE the harness moves into the mutex: a
+        // detached delegation cannot be observed any other way (see the
+        // field's doc comment).
+        let subagent = harness.context().subagent().cloned();
         Ok(Self {
             cancel_handle: harness.agent_ref().cancel_handle(),
             ctx_snapshot: harness.agent_ref().ctx_snapshot(),
+            subagent,
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
             session: Self::pointer_to(session_id),
@@ -446,6 +506,7 @@ impl ServeHarness {
             audit,
             approval_gate: None,
             question_gate: None,
+            slash: None,
         })
     }
 
@@ -508,6 +569,15 @@ impl ServeHarness {
         drop(guard);
         target.clone_into(&mut shadow_protocol::lock::write(self.session.as_ref()));
         Ok(target.to_owned())
+    }
+
+    /// Installs the slash-line judge (see [`SlashDispatch`]): the face that
+    /// makes an advertised command actually run. Without it every submission
+    /// is a plain prompt.
+    #[must_use]
+    pub fn with_slash_dispatch(mut self, dispatch: Option<Arc<dyn SlashDispatch>>) -> Self {
+        self.slash = dispatch;
+        self
     }
 
     /// Shares the parked-ask gates with the driver (contract 231 revision,
@@ -612,6 +682,10 @@ impl ServeDriver for ServeHarness {
         self.ctx_snapshot.clone()
     }
 
+    fn subagent_handle(&self) -> Option<Arc<dyn shadow_core::toolkit::SubagentRunner>> {
+        self.subagent.clone()
+    }
+
     fn activate<'a>(
         &'a mut self,
         target: &'a str,
@@ -638,6 +712,63 @@ impl ServeDriver for ServeHarness {
         images: Vec<(String, String)>,
     ) -> DriverFuture<'a> {
         Box::pin(async move {
+            // Slash dispatch runs BEFORE anything is injected: a line the
+            // operator typed as a command must become what that command means
+            // (an expansion) or be refused — never reach the model as text
+            // (see `SlashOutcome`). Images never ride a command.
+            let classified = if images.is_empty() {
+                self.slash
+                    .as_ref()
+                    .map_or(SlashOutcome::Plain, |dispatch| dispatch.classify(text))
+            } else {
+                SlashOutcome::Plain
+            };
+            let compact = matches!(classified, SlashOutcome::Compact);
+            let submission = match classified {
+                SlashOutcome::Expanded(expanded) => expanded,
+                SlashOutcome::Refused(reason) => return Err(SubmitError::Invalid(reason)),
+                SlashOutcome::Plain | SlashOutcome::Compact => text.to_owned(),
+            };
+            let text: &str = submission.as_str();
+            // A compaction command does not run a turn: it runs the manual
+            // round (the SAME single source rpc's `agent.compact` and the
+            // interactive `/compact` use) and streams what that round
+            // produced on the turn stream the client already reads. Nothing
+            // is injected as a prompt — there is no prompt. The harness lock
+            // is taken INSIDE the task because the guard cannot outlive this
+            // borrow; the single-flight lease still serializes it against
+            // every other submit.
+            if compact {
+                let (tx, rx) = mpsc::channel::<Event>(TURN_STREAM_CAPACITY);
+                let harness = Arc::clone(&self.harness);
+                let owned_lease = lease
+                    .inner
+                    .take()
+                    .expect("the runner always passes a live lease into submit");
+                tokio::spawn(async move {
+                    let _lease = owned_lease;
+                    let mut guard = harness.lock().await;
+                    let events = match guard.compact().await {
+                        Ok(events) => events,
+                        Err(error) => vec![Event {
+                            seq: 0,
+                            ts: chrono::Utc::now(),
+                            turn_id: "compact".to_owned(),
+                            kind: shadow_protocol::EventKind::Error {
+                                kind: "compact_failed".to_owned(),
+                                message: error.to_string(),
+                            },
+                            origin: None,
+                        }],
+                    };
+                    for event in events {
+                        if tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                return Ok(TurnStream { rx });
+            }
             // Serialize harness access across submits: the prompt must be
             // injected before the turn task takes the harness over. The
             // single-flight lease already guarantees one submit at a time,
@@ -1231,6 +1362,13 @@ pub trait ServeDriver: Send + std::fmt::Debug {
     /// block until the turn ended — which is exactly when the number stops
     /// being interesting.
     fn ctx_snapshot(&self) -> shadow_core::agent::CtxSnapshot;
+
+    /// The subagent runtime this driver drives, for the transport's live
+    /// delegation poll. `None` on drivers without one (the scripted
+    /// fixtures), which then publish an empty set — absence, not a claim.
+    fn subagent_handle(&self) -> Option<Arc<dyn shadow_core::toolkit::SubagentRunner>> {
+        None
+    }
 
     /// Switches the session this driver appends to (contract 192 on the
     /// remote surface). The caller has already claimed the single-flight

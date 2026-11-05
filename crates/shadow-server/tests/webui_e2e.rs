@@ -132,6 +132,8 @@ async fn start_serve_with_effort(effort: Option<String>) -> ServeFixture {
                 .canonicalize()
                 .expect("fixture work dir canonicalizes"),
         }),
+        delegation_poll: None,
+        slash_catalog: Vec::new(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

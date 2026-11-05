@@ -962,6 +962,7 @@ body {
 .tool-badge.read { color: var(--tool-read); background: var(--accent-soft); }
 .tool-badge.edit { color: var(--tool-edit); background: var(--error-soft); }
 .tool-badge.other { color: var(--fg-secondary); background: var(--bg-card-sunken); }
+.tool-badge.task { color: var(--accent); background: var(--accent-soft); }
 
 .tool-card-summary {
   flex: 1;
@@ -1090,6 +1091,8 @@ body {
    toolbar and the field as one surface, and it must appear only while the
    operator is typing — a permanently tinted border reads as a warning. */
 .composer-card {
+  /* Anchors the completion popup (`.completion` positions against it). */
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
@@ -1711,3 +1714,131 @@ button.rail-file-row[data-kind="dir"][data-open="true"]::before { content: "▾"
   .approval-kind { display: none; }
   .approval-text { max-height: 64px; }
 }
+
+/* The composer completion popup (design spec §3.15 / TUI parity). It sits on
+   top of the composer card, anchored above the textarea so the caret stays
+   visible while choosing. One row per candidate; the selected row is the one
+   Enter and Tab accept. */
+.completion {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% - 8px);
+  z-index: 5;
+  max-height: 264px;
+  overflow-y: auto;
+  padding: var(--sp-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-card, 8px);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-lv2);
+}
+
+.completion[hidden] {
+  display: none;
+}
+
+.completion-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.completion-row.selected {
+  background: var(--bg-hover);
+}
+
+.completion-label {
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.completion-description {
+  font-size: var(--fs-12);
+  color: var(--fg-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The pinned background band (TUI parity): live delegations, outside the
+   transcript so the turn window can never trim them away. */
+.delegations {
+  margin: 0 var(--sp-4) var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-card);
+  background: var(--bg-card-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.delegations[hidden] {
+  display: none;
+}
+
+.delegations-head {
+  font-size: var(--fs-11);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.delegation-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  font-size: var(--fs-12);
+}
+
+.delegation-name {
+  font-family: var(--font-code);
+  color: var(--fg-primary);
+}
+
+.delegation-meta {
+  color: var(--fg-tertiary);
+}
+
+/* The subagent run body (TUI contract 213 parity): the child's own messages,
+   actions and results, collapsed to a tail. */
+.subagent {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.subagent-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  cursor: pointer;
+}
+
+.subagent-body {
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 2px solid var(--border-default);
+  margin-left: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-code);
+  font-size: var(--fs-12);
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.subagent-body[hidden] {
+  display: none;
+}
+
+.subagent-line.text { color: var(--fg-secondary); white-space: pre-wrap; }
+.subagent-line.reasoning { color: var(--fg-tertiary); white-space: pre-wrap; }
+.subagent-line.action { color: var(--tool-read); }
+.subagent-line.result { color: var(--fg-tertiary); }
+.subagent-line.failure { color: var(--error); }

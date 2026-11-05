@@ -53,6 +53,8 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         metrics: None,
         debug: None,
         sessions: None,
+        delegation_poll: None,
+        slash_catalog: Vec::new(),
     }
 }
 
@@ -89,6 +91,14 @@ struct Fixture {
     /// The debug fan-out the spawned state carries (REQ-SHADOW-DEBUG):
     /// `Some` for the `/ws/debug` scenarios.
     debug: Option<std::sync::Arc<shadow_debug::BroadcastSink>>,
+    /// The slash catalog (serve-slash-channel): the SAME list the CLI
+    /// assembly advertises, so the menu and the submit path are exercised
+    /// together.
+    slash_catalog: Vec<(String, String)>,
+    /// The delegation poll's runner (the background-band seam). `None` for
+    /// every fixture whose provider is scripted — the poll then answers
+    /// empty, which is the honest answer, not a claim.
+    delegation_runner: Option<Arc<dyn shadow_core::toolkit::SubagentRunner>>,
     _dir: TempDir,
     _spill: TempDir,
 }
@@ -158,6 +168,52 @@ impl Fixture {
         steer: Option<shadow_core::toolkit::QueuedPrompts>,
         delay: Option<std::time::Duration>,
     ) -> Self {
+        Self::build_full(
+            turns,
+            audit_enabled,
+            accepts_images,
+            questions,
+            approvals,
+            steer,
+            delay,
+            None,
+        )
+    }
+
+    /// Adds the slash face to the one constructor: the judge is installed on
+    /// the harness at construction (it cannot be retrofitted once the harness
+    /// is boxed into the runner) and the catalog rides the spawned state.
+    fn with_slash(
+        turns: Vec<Vec<ProviderChunk>>,
+        dispatch: Arc<dyn shadow_server::driver::SlashDispatch>,
+        catalog: Vec<(String, String)>,
+    ) -> Arc<Self> {
+        Arc::new(Self::build_full(
+            turns,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some((dispatch, catalog)),
+        ))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one constructor behind every fixture variant: each knob is a distinct scenario face, and the variants above exist only to name the common combinations"
+    )]
+    fn build_full(
+        turns: Vec<Vec<ProviderChunk>>,
+        audit_enabled: bool,
+        accepts_images: bool,
+        questions: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::toolkit::ParkApprovalGate>>,
+        steer: Option<shadow_core::toolkit::QueuedPrompts>,
+        delay: Option<std::time::Duration>,
+        slash: Option<SlashFace>,
+    ) -> Self {
         let scripted = ScriptedProvider::new("serve-fixture", turns);
         let scripted = match delay {
             Some(delay) => scripted.with_delay(delay),
@@ -218,6 +274,7 @@ impl Fixture {
         // Fixture exposes ride into the driver, so the turn task's tail
         // releases what a dead turn left parked.
         .with_park_gates(approvals.clone(), questions.clone())
+        .with_slash_dispatch(slash.as_ref().map(|(dispatch, _)| Arc::clone(dispatch)))
         // The activation face: the REAL resume semantics live in the CLI
         // assembly (message reconstruction, usage anchor, directory restore,
         // prompt rebuild) and are covered by the CLI's own resume tests. This
@@ -244,6 +301,8 @@ impl Fixture {
             project_root,
             work_dir,
             debug: None,
+            slash_catalog: slash.map_or_else(Vec::new, |(_, catalog)| catalog),
+            delegation_runner: None,
             _dir: dir,
             _spill: spill,
         }
@@ -478,6 +537,8 @@ impl Fixture {
                     .canonicalize()
                     .expect("fixture workspace root canonicalizes"),
             }),
+            delegation_poll: self.delegation_runner.clone(),
+            slash_catalog: self.slash_catalog.clone(),
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -3003,6 +3064,8 @@ async fn test_minimal_webui_shows_marker() {
         metrics: None,
         debug: None,
         sessions: None,
+        delegation_poll: None,
+        slash_catalog: Vec::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -4809,6 +4872,8 @@ async fn serve_tree(fixture: &Fixture, root: &std::path::Path) -> std::net::Sock
             session: Arc::clone(&fixture.session_pointer),
             workspace_root: root.canonicalize().expect("root canonicalizes"),
         }),
+        delegation_poll: None,
+        slash_catalog: Vec::new(),
     };
     tokio::spawn(async move {
         let _ = axum::serve(listener, router(state)).await;
@@ -4997,5 +5062,252 @@ async fn test_workspace_tree_requires_the_token() {
         response.status(),
         StatusCode::UNAUTHORIZED,
         "the tree face sits behind the same token gate as /ws"
+    );
+}
+
+/// The slash face a slash scenario installs: the judge the driver asks, plus
+/// the catalog the transport advertises (the two are always installed
+/// together, which is what keeps the menu honest).
+type SlashFace = (
+    Arc<dyn shadow_server::driver::SlashDispatch>,
+    Vec<(String, String)>,
+);
+
+/// The judge the slash scenarios install: `/hello` expands, `/compact` is the
+/// compaction round, anything else that looks like a command is refused.
+struct TestSlashDispatch;
+
+impl shadow_server::driver::SlashDispatch for TestSlashDispatch {
+    fn classify(&self, line: &str) -> shadow_server::driver::SlashOutcome {
+        use shadow_server::driver::SlashOutcome;
+        // `shadow-commands` is not a dependency of this crate: the one prefix
+        // rule the scenario needs is spelled here rather than pulling the
+        // production parser in for a fixture.
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return SlashOutcome::Plain;
+        };
+        let name = rest.split_whitespace().next().unwrap_or("");
+        match name {
+            "hello" => SlashOutcome::Expanded("EXPANDED: say hello".to_owned()),
+            "compact" => SlashOutcome::Compact,
+            other => SlashOutcome::Refused(format!("`/{other}` does not run here")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_serve_session_state_carries_the_slash_catalog() {
+    // The composer's `/` menu is built from this frame: a menu the server has
+    // no catalog for would have to guess, and a guessed entry is an entry the
+    // submit path refuses (serve-slash-channel).
+    let fixture = Fixture::with_slash(
+        vec![],
+        Arc::new(TestSlashDispatch),
+        vec![
+            ("hello".to_owned(), "Say hello".to_owned()),
+            ("compact".to_owned(), "Compact now".to_owned()),
+        ],
+    );
+    let addr = fixture.spawn("slash-catalog").await;
+    let mut ws = connect(addr, "slash-catalog").await;
+    let summary = next_any_json(&mut ws).await.expect("summary frame");
+    assert_eq!(summary["type"], "session_state", "{summary}");
+    let catalog = summary["slash"]
+        .as_array()
+        .expect("the summary carries `slash`");
+    assert_eq!(
+        catalog.len(),
+        2,
+        "both advertised commands ride it: {summary}"
+    );
+    assert_eq!(catalog[0]["name"], "hello", "{summary}");
+    assert_eq!(catalog[0]["description"], "Say hello", "{summary}");
+    assert_eq!(catalog[1]["name"], "compact", "{summary}");
+}
+
+#[tokio::test]
+async fn test_serve_slash_line_submits_the_expansion_not_the_raw_line() {
+    // The advertised command must actually RUN. Here running it means the
+    // expansion is what the model sees — never the command line itself, which
+    // the model cannot act on.
+    let fixture = Fixture::with_slash(
+        vec![vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]],
+        Arc::new(TestSlashDispatch),
+        vec![("hello".to_owned(), "Say hello".to_owned())],
+    );
+    let addr = fixture.spawn("slash-expand").await;
+    let mut ws = connect(addr, "slash-expand").await;
+    send_input(&mut ws, "/hello").await;
+    let frame = wait_for_frame(&mut ws, |frame| frame["type"] == "turn_completed").await;
+    assert_eq!(frame["type"], "turn_completed", "{frame}");
+
+    // The session file is the authority: the prompt stored for the turn is
+    // the expansion.
+    let events = fixture
+        .store
+        .load_window(&fixture.session_id, shadow_rollout::WindowAnchor::Tail, 200)
+        .expect("session file reads")
+        .events;
+    let prompt = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the turn persisted its prompt");
+    assert_eq!(
+        prompt, "EXPANDED: say hello",
+        "the expansion is what enters the model context, not `/hello`"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_unknown_slash_line_is_refused_not_submitted() {
+    // A line the face cannot run must not become a model turn: the model would
+    // answer a sentence it cannot execute, at the cost of a full request.
+    let fixture = Fixture::with_slash(
+        vec![vec![ProviderChunk::Text {
+            text: "should not run".to_owned(),
+        }]],
+        Arc::new(TestSlashDispatch),
+        vec![("hello".to_owned(), "Say hello".to_owned())],
+    );
+    let addr = fixture.spawn("slash-refuse").await;
+    let mut ws = connect(addr, "slash-refuse").await;
+    send_input(&mut ws, "/nope").await;
+    let frame = wait_for_frame(&mut ws, |frame| frame["type"] == "error").await;
+    assert_eq!(
+        frame["kind"]["kind"], "invalid_prompt",
+        "a command with no dispatch path is a protocol-class rejection: {frame}"
+    );
+    assert!(
+        frame["kind"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/nope"),
+        "the refusal names the command: {frame}"
+    );
+    // No turn ran: the session file holds no prompt for it.
+    let events = fixture
+        .store
+        .load_window(&fixture.session_id, shadow_rollout::WindowAnchor::Tail, 200)
+        .expect("session file reads")
+        .events;
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            shadow_protocol::EventKind::UserPrompt { text, .. } if text.contains("/nope")
+        )),
+        "a refused command must not be persisted as a prompt: {events:?}"
+    );
+}
+
+/// A subagent runner whose live set the test mutates: the transport's poll is
+/// the only thing under test, so the real runtime would add noise.
+#[derive(Debug)]
+struct ProbeDelegations(Arc<std::sync::Mutex<Vec<shadow_core::subagent::RunningDelegation>>>);
+
+impl shadow_core::toolkit::SubagentRunner for ProbeDelegations {
+    fn run(
+        &self,
+        _parent_call_id: Option<&str>,
+        _prompt: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<String, shadow_core::toolkit::ToolError>>
+                + Send,
+        >,
+    > {
+        Box::pin(async { Ok(String::new()) })
+    }
+
+    fn running_delegations(&self) -> Vec<shadow_core::subagent::RunningDelegation> {
+        self.0
+            .lock()
+            .map_or_else(|poison| poison.into_inner().clone(), |set| set.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_session_state_publishes_live_delegations_and_ticks_them() {
+    // A DETACHED delegation produces no frames of its own — the live channel
+    // is re-armed per tool segment, so its `subagent_start` never reaches a
+    // client. Measured against a real model: a 20 s background child produced
+    // two summaries with a row and then NOTHING, so a band fed only by the
+    // boundary refreshes would keep claiming "running" after the child had
+    // finished. The transport therefore polls and ticks while work is live,
+    // and stops ticking the moment it is not.
+    let live = Arc::new(std::sync::Mutex::new(vec![
+        shadow_core::subagent::RunningDelegation {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "finder".to_owned(),
+            parent_call_id: Some("call-1".to_owned()),
+            started_at: chrono::Utc::now() - chrono::Duration::milliseconds(1500),
+        },
+    ]));
+    let mut fixture = Fixture::with_turns_and_audit_accepting(vec![], false, false);
+    fixture.delegation_runner = Some(Arc::new(ProbeDelegations(Arc::clone(&live))));
+    let fixture = Arc::new(fixture);
+    let addr = fixture.spawn("delegations").await;
+
+    let mut ws = connect(addr, "delegations").await;
+    let summary = next_any_json(&mut ws).await.expect("summary frame");
+    let rows = summary["delegations"]
+        .as_array()
+        .expect("the summary carries `delegations`");
+    assert_eq!(rows.len(), 1, "the live set rides the summary: {summary}");
+    assert_eq!(rows[0]["subagent_id"], "sub-1", "{summary}");
+    assert_eq!(rows[0]["agent_name"], "finder", "{summary}");
+    assert_eq!(rows[0]["parent_call_id"], "call-1", "{summary}");
+    let elapsed = rows[0]["elapsed_ms"]
+        .as_u64()
+        .expect("elapsed_ms is a number");
+    assert!(
+        elapsed >= 1000,
+        "elapsed is measured from admission, not zeroed: {summary}"
+    );
+
+    // While work is live the connection keeps receiving summaries — that is
+    // what lets the band's timer move and lets it clear when the child ends.
+    let tick = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        next_any_json(&mut ws),
+    )
+    .await
+    .expect("a tick summary arrives while a delegation is live")
+    .expect("a frame");
+    assert_eq!(tick["type"], "session_state", "{tick}");
+    assert_eq!(
+        tick["delegations"].as_array().map(Vec::len),
+        Some(1),
+        "the tick carries the same live set: {tick}"
+    );
+
+    // Once the child is gone the band must be told (one clearing frame), and
+    // then an idle session stops paying timer traffic entirely.
+    live.lock().expect("live set").clear();
+    let cleared = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        next_any_json(&mut ws),
+    )
+    .await
+    .expect("a clearing summary arrives")
+    .expect("a frame");
+    assert_eq!(
+        cleared["delegations"].as_array().map(Vec::len),
+        Some(0),
+        "the clearing frame reports an empty set: {cleared}"
+    );
+    let idle = tokio::time::timeout(
+        std::time::Duration::from_millis(1600),
+        next_any_json(&mut ws),
+    )
+    .await;
+    assert!(
+        idle.is_err(),
+        "an idle session gets no periodic summaries: {idle:?}"
     );
 }

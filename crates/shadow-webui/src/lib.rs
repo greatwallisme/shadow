@@ -69,7 +69,7 @@ fn content_version(body: &[u8]) -> String {
 fn versioned_index(stylesheet: &[u8]) -> String {
     // One row per subresource: the attribute form in `index.html`, and the
     // body whose hash it carries. Adding an asset is one row.
-    let versioned_assets: [(&str, &[u8]); 11] = [
+    let versioned_assets: [(&str, &[u8]); 13] = [
         (
             "src=\"/app.js\"",
             include_str!("../assets/app.js").as_bytes(),
@@ -106,6 +106,14 @@ fn versioned_index(stylesheet: &[u8]) -> String {
         (
             "src=\"/render.js\"",
             include_str!("../assets/render.js").as_bytes(),
+        ),
+        (
+            "src=\"/complete.js\"",
+            include_str!("../assets/complete.js").as_bytes(),
+        ),
+        (
+            "src=\"/delegations.js\"",
+            include_str!("../assets/delegations.js").as_bytes(),
         ),
         (
             "href=\"/favicon.svg\"",
@@ -161,7 +169,7 @@ pub struct WebAssets {
 /// Every JavaScript asset, one row each. Load order is the dependency order
 /// declared in `index.html`; this table only decides what is SERVED, and the
 /// two are cross-checked by the versioned-index guard.
-const SCRIPTS: [(&str, &str); 9] = [
+const SCRIPTS: [(&str, &str); 11] = [
     ("/i18n-tables.js", include_str!("../assets/i18n-tables.js")),
     ("/i18n.js", include_str!("../assets/i18n.js")),
     ("/model.js", include_str!("../assets/model.js")),
@@ -170,6 +178,8 @@ const SCRIPTS: [(&str, &str); 9] = [
     ("/rail.js", include_str!("../assets/rail.js")),
     ("/sessions.js", include_str!("../assets/sessions.js")),
     ("/render.js", include_str!("../assets/render.js")),
+    ("/complete.js", include_str!("../assets/complete.js")),
+    ("/delegations.js", include_str!("../assets/delegations.js")),
     ("/app.js", include_str!("../assets/app.js")),
 ];
 

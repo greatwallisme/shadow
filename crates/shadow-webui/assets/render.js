@@ -94,9 +94,42 @@
   // One-line argument summary for a tool block. The raw JSON stays in the
   // expanded body (design spec §3.9 forbids it in the collapsed row): a
   // `write` call's arguments can carry a whole file.
+  // The `task` projection (TUI parity): the card names the agent and says
+  // whether the delegation is detached, never the JSON arguments. The prompt
+  // is instruction text the model wrote for its child — it is not operator
+  // content, and dumping it into the timeline is exactly the noise the TUI's
+  // `task` card deliberately avoids.
+  function taskSummary(args) {
+    if (args === null || typeof args !== "object") {
+      return "";
+    }
+    // The tool schema calls `description` "the delegation's display identity":
+    // that is what the card shows, exactly like the TUI's row label. The agent
+    // name follows (the same value is often the description's source), and a
+    // detached call says so — the one fact the reader must not miss, because a
+    // background child produces no other visible trace on the timeline.
+    var parts = [];
+    if (typeof args.description === "string" && args.description !== "") {
+      parts.push(args.description);
+    }
+    if (typeof args.agent === "string" && args.agent !== "") {
+      parts.push(args.agent);
+    }
+    if (parts.length === 0) {
+      parts.push("task");
+    }
+    if (args.background === true) {
+      parts.push(t("task.background"));
+    }
+    return parts.join(" · ");
+  }
+
   function toolSummary(block) {
     var data = block.data;
     var args = data.arguments;
+    if (data.toolName === "task") {
+      return taskSummary(args);
+    }
     if (data.toolName === "bash" && args && typeof args.command === "string") {
       return args.command;
     }
@@ -137,6 +170,8 @@
       case "write":
       case "apply_patch":
         return { cls: "edit", label: name };
+      case "task":
+        return { cls: "task", label: "task" };
       default:
         return { cls: "other", label: name || "tool" };
     }
@@ -337,10 +372,33 @@
       return node;
     }
 
-    // A subagent is one dashed row (design spec §3.11). Its payload is
-    // live-only, so the row's durable facts are the lifecycle and the usage
-    // rollup; the live counters ride along when the child's own frames were
-    // seen (they are gone after a reload — showing a stale 0 would lie).
+    // A subagent is one dashed row (design spec §3.11) plus, when its own
+    // frames were seen, a bounded activity tail. The payload is live-only, so
+    // the durable facts are the lifecycle and the usage rollup; the tail is
+    // gone after a reload and the row then simply has none (a stale 0 would
+    // lie). The markers mirror the TUI's `stream_face_lines` so a child reads
+    // the same in both faces.
+    function activityLines(data) {
+      var faces = Array.isArray(data.activity) ? data.activity : [];
+      var lines = [];
+      for (var i = 0; i < faces.length; i += 1) {
+        var face = faces[i] || {};
+        var text = String(face.text || "");
+        if (face.face === "text") {
+          lines.push({ cls: "text", text: text });
+        } else if (face.face === "reasoning") {
+          lines.push({ cls: "reasoning", text: "\u273b " + text });
+        } else if (face.face === "action") {
+          lines.push({ cls: "action", text: "\u25cf " + text });
+        } else if (face.face === "result") {
+          lines.push({ cls: "result", text: "\u23bf " + text });
+        } else if (face.face === "failure") {
+          lines.push({ cls: "failure", text: text });
+        }
+      }
+      return lines;
+    }
+
     function subagentMeta(data) {
       var parts = [t("subagent.who")];
       var usage = data.usage;
@@ -371,15 +429,28 @@
     function buildSubagent(block) {
       var root = document.createElement("div");
       root.className = "subagent";
+      var head = document.createElement("div");
+      head.className = "subagent-head";
       var name = document.createElement("span");
       name.className = "subagent-name";
       var meta = document.createElement("span");
       meta.className = "subagent-meta";
       var status = document.createElement("span");
       status.className = "subagent-status";
-      root.appendChild(name);
-      root.appendChild(meta);
-      root.appendChild(status);
+      head.appendChild(name);
+      head.appendChild(meta);
+      head.appendChild(status);
+      root.appendChild(head);
+      // The run's own content (TUI `contract 213` parity): the child's
+      // messages, actions and results. Collapsed to a tail so a long child
+      // cannot push the parent timeline apart.
+      var body = document.createElement("div");
+      body.className = "subagent-body";
+      body.hidden = true;
+      head.addEventListener("click", function () {
+        body.hidden = !body.hidden;
+      });
+      root.appendChild(body);
       return root;
     }
 
@@ -533,6 +604,26 @@
           }
           if (node.getAttribute("data-status") !== block.data.status) {
             node.setAttribute("data-status", block.data.status || "running");
+          }
+          var lines = activityLines(block.data);
+          var body = node.querySelector(".subagent-body");
+          if (body !== null) {
+            // Rebuilt only when the tail actually changed: this runs on every
+            // frame of a live child, and an unconditional rebuild would throw
+            // away the reader's scroll position inside the body.
+            var stamp = String(lines.length) + ":" + (lines.length === 0
+              ? ""
+              : lines[lines.length - 1].text + ":" + lines[lines.length - 1].cls);
+            if (body.getAttribute("data-stamp") !== stamp) {
+              body.setAttribute("data-stamp", stamp);
+              body.textContent = "";
+              for (var j = 0; j < lines.length; j += 1) {
+                var line = document.createElement("div");
+                line.className = "subagent-line " + lines[j].cls;
+                line.textContent = lines[j].text;
+                body.appendChild(line);
+              }
+            }
           }
           return;
         }

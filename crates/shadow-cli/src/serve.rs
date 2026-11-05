@@ -143,6 +143,9 @@ struct AssembledServe {
     /// REQ-SHADOW-047-CLI: the diagnostics settings resolved off the SAME
     /// prechecked config the assembly loaded (no second config read).
     diag_inputs: crate::diag::DiagInputs,
+    /// The commands the transport advertises on the session summary — the
+    /// SAME catalog the driver's judge resolves against.
+    slash_catalog: Vec<(String, String)>,
 }
 
 /// Runs the remote server until interrupted.
@@ -187,6 +190,7 @@ pub async fn run(
         cwd: serve_cwd,
         session_end_runner,
         diag_inputs,
+        slash_catalog,
     } = assembled;
     // The file-tree face reads only under this root, so it is resolved ONCE
     // here (canonicalized: the escape check compares two resolved paths).
@@ -245,6 +249,12 @@ pub async fn run(
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics,
+        // The `/` menu's catalog: exactly the commands `ServeSlashDispatch`
+        // can run, so the composer never offers something the server refuses.
+        slash_catalog,
+        // Production polls the driver's own runtime; the override is the
+        // transport fixtures' seam, never set here.
+        delegation_poll: None,
         // REQ-SHADOW-DEBUG: the SAME fan-out the tool layer and the loop
         // emit into, so `/ws/debug` streams exactly what the file holds.
         // `None` at `silent`/`off` — the channel then says why it is empty.
@@ -955,6 +965,15 @@ async fn assemble_driver(
         project_trusted,
         prompt_layers.clone(),
     );
+    // The command face (see `slash_catalog_for` / `ServeSlashDispatch`): the
+    // menu and the submit-time judge are built from ONE catalog, so an
+    // advertised command always has an execution path.
+    let (slash_catalog, slash_sources) = slash_catalog_for(startup_profile, project_trusted);
+    let slash_dispatch: Option<Arc<dyn shadow_server::driver::SlashDispatch>> =
+        Some(Arc::new(ServeSlashDispatch {
+            sources: slash_sources,
+            names: slash_catalog.iter().map(|(name, _)| name.clone()).collect(),
+        }));
     let serve_harness = ServeHarness::new(
         harness,
         Arc::clone(&store),
@@ -964,6 +983,7 @@ async fn assemble_driver(
         startup_profile,
     )?
     .with_park_gates(Some(Arc::clone(&approvals)), Some(Arc::clone(&questions)))
+    .with_slash_dispatch(slash_dispatch)
     .with_activate_seed(activate_seed);
     // The turn-end dream arm's gate inputs and lifecycle sink ride the one
     // serve session through the shared wiring point (97afaf5 review F6:
@@ -1016,7 +1036,77 @@ async fn assemble_driver(
         cwd,
         session_end_runner,
         diag_inputs,
+        slash_catalog,
     })
+}
+
+/// The slash catalog this serve process advertises AND can dispatch.
+///
+/// One source for both faces (`session_state.slash` and the submit-time judge):
+/// a menu entry the server would refuse never appears, and a listed entry
+/// always has a path. `/compact` is listed because `ServeHarness::submit`
+/// runs the real manual round; skills are listed because their expansion is
+/// the submission text.
+fn slash_catalog_for(
+    startup_profile: shadow_protocol::StartupProfile,
+    project_trusted: bool,
+) -> (Vec<(String, String)>, crate::completion::CompletionSources) {
+    let (skills, _errors) = crate::interactive::discover_skills(startup_profile, project_trusted);
+    let sources = crate::completion::build_sources(&[], &skills);
+    let mut catalog: Vec<(String, String)> = skills
+        .iter()
+        .filter(|skill| skill.user_invocable)
+        .map(|skill| (skill.name.clone(), skill.description.clone()))
+        .collect();
+    catalog.push((
+        "compact".to_owned(),
+        "Compact this conversation now".to_owned(),
+    ));
+    (catalog, sources)
+}
+
+/// The submit-time judge for slash lines on the remote face (see
+/// [`shadow_server::driver::SlashOutcome`]).
+///
+/// It resolves against the SAME catalog the menu shows, so "listed but
+/// refused" cannot happen. A name that is neither a skill nor `/compact` is
+/// REFUSED rather than submitted: the remote face has no command channel for
+/// the TUI-only commands, and sending `/clear` to the model as prose burns a
+/// turn on a sentence the model cannot act on.
+struct ServeSlashDispatch {
+    sources: crate::completion::CompletionSources,
+    names: Vec<String>,
+}
+
+impl shadow_server::driver::SlashDispatch for ServeSlashDispatch {
+    fn classify(&self, line: &str) -> shadow_server::driver::SlashOutcome {
+        use shadow_server::driver::SlashOutcome;
+        let Some((name, _args)) = shadow_commands::parse_command_line(line) else {
+            return SlashOutcome::Plain;
+        };
+        if name == "compact" {
+            return SlashOutcome::Compact;
+        }
+        if let Some(expanded) = crate::completion::expand_skill_line(line, &self.sources) {
+            return SlashOutcome::Expanded(expanded);
+        }
+        if self.names.iter().any(|known| known == name) {
+            // A catalog entry with no execution path cannot exist (the
+            // catalog is built from the same two sources checked above), so
+            // this arm means the two drifted apart.
+            return SlashOutcome::Refused(format!(
+                "`/{name}` is advertised but has no dispatch path; this is a shadow bug"
+            ));
+        }
+        SlashOutcome::Refused(format!(
+            "`/{name}` does not run on the remote surface; available: {}",
+            self.names
+                .iter()
+                .map(|known| format!("/{known}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
 }
 
 #[cfg(test)]

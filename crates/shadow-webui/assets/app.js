@@ -96,6 +96,16 @@
   var MAX_IMAGES = 4;
   var reconnectDelayMs = 1000;
 
+  // ---- composer completion (`/` commands, `@` file mentions) ----
+  //
+  // The candidate universes are the SERVER's: commands ride the session
+  // summary, files ride `GET /api/workspace/tree` (one directory at a time,
+  // the same face the file panel reads). Matching itself is pure and lives in
+  // `complete.js`, mirroring the TUI's `complete.rs` split.
+  var completionEl = document.getElementById("completion");
+  var slashCatalog = [];
+  var completion = { rows: [], selected: 0, context: null, entries: [], prefix: "" };
+
   // Turn-in-flight and stop debounce ride turn_started / turn_completed.
   var turnRunning = false;
   var stopPending = false;
@@ -159,6 +169,33 @@
       if (block !== null) {
         renderer.locate(model, block.id);
       }
+    },
+    // The file panel walks one directory at a time: expanding a row asks for
+    // exactly that level. A directory that cannot be listed (a permission
+    // error, or one level past the server's entry ceiling) marks ITS OWN row,
+    // so the rest of the tree stays usable.
+    onLoadDir: function (path, done) {
+      function settled() {
+        renderRail();
+        if (typeof done === "function") {
+          done();
+        }
+      }
+      sessions
+        .tree(path, {
+          onError: function () {
+            rail.failLevel(path);
+            settled();
+          }
+        })
+        .then(function (body) {
+          if (body === null) {
+            return null;
+          }
+          rail.setLevel(path, Array.isArray(body.entries) ? body.entries : []);
+          settled();
+          return null;
+        });
     }
   });
 
@@ -905,9 +942,27 @@
     });
   }
 
+  // The pinned background band (see `delegations.js`): a detached child's
+  // start record never reaches a client, so this is fed by the summary poll.
+  function renderDelegations(delegations) {
+    ShadowDelegations.render(document.getElementById("delegations"), delegations);
+  }
+
   // ---- wire frames → model ----
 
   function handleSessionState(event) {
+    if (Array.isArray(event.delegations)) {
+      // The pinned background band (TUI parity): a DETACHED delegation's own
+      // `subagent_start` record never reaches a client, so this poll is the
+      // only place a background child is visible. Rendered outside the
+      // transcript, so the turn window can never trim it away.
+      renderDelegations(event.delegations);
+    }
+    if (Array.isArray(event.slash)) {
+      // The server's own catalog: the `/` menu lists exactly what `submit`
+      // can dispatch, so an offered row can always run.
+      slashCatalog = event.slash;
+    }
     if (event.context && typeof event.context === "object") {
       renderContextRing(event.context.used, event.context.window);
     }
@@ -952,31 +1007,82 @@
   //     replayed window carries the whole vocabulary, and the old
   //     `[seq] type` fallback turned one replay into a wall of noise.
 
-  // A child-origin payload frame: count it on the subagent row and render
-  // nothing. `read` is the one tool the design names ("files read"); every
-  // other call contributes to the tool-call count. These counters are live
-  // facts only (child payload never persists), which is why the row marks
-  // them as counted instead of showing a default 0 after a reload.
-  function noteSubagentActivity(subagentId, event, kind) {
-    if (event.type !== "tool_call") {
-      return;
+  // A child-origin payload frame belongs to the subagent row, never to the
+  // parent timeline: rendering it inline would interleave two conversations,
+  // and the child's payload never persists, so a reload would silently
+  // disagree with the live view. The row keeps a bounded activity tail plus
+  // the two counters the design names (`read` = "files read"; any other call
+  // adds to the tool-call count).
+  //
+  // Projects one child event onto the TUI's semantic faces (contract 213's
+  // `stream_face_lines`): the markers are the same glyphs, so the two faces
+  // describe a child identically.
+  function subagentFace(event, kind) {
+    switch (event.type) {
+      case "text_delta":
+      case "assistant_text":
+        return kind.text ? { face: "text", text: String(kind.text) } : null;
+      case "reasoning_delta":
+      case "reasoning_text":
+        return kind.text ? { face: "reasoning", text: String(kind.text) } : null;
+      case "tool_call":
+        return {
+          face: "action",
+          text: String(kind.tool_name || "tool") + (toolArgumentHint(kind.arguments) || "")
+        };
+      case "tool_result":
+        return {
+          face: "result",
+          text: String(kind.tool_name || "tool") + " " + (kind.ok === false ? "failed" : "ok")
+        };
+      case "error":
+        return { face: "failure", text: String(kind.message || "error") };
+      default:
+        return null;
     }
+  }
+
+  // One short argument hint for an action face: the command for bash, the
+  // path for a file tool. Never the whole JSON — this is a one-line row.
+  function toolArgumentHint(args) {
+    if (args === null || typeof args !== "object") {
+      return "";
+    }
+    if (typeof args.command === "string") {
+      return " " + args.command.slice(0, 80);
+    }
+    if (typeof args.path === "string") {
+      return " " + args.path.slice(0, 80);
+    }
+    if (typeof args.pattern === "string") {
+      return " " + args.pattern.slice(0, 80);
+    }
+    return "";
+  }
+
+  function noteSubagentActivity(subagentId, event, kind) {
     var block = model.findSubagentBlock(subagentId);
     if (block === null) {
       return;
     }
     var data = block.data;
-    data.counted = true;
-    data.toolCalls = (data.toolCalls || 0) + 1;
-    if (kind.tool_name === "read") {
-      data.filesRead = (data.filesRead || 0) + 1;
+    if (event.type === "tool_call") {
+      data.counted = true;
+      data.toolCalls = (data.toolCalls || 0) + 1;
+      if (kind.tool_name === "read") {
+        data.filesRead = (data.filesRead || 0) + 1;
+      }
     }
+    ShadowDelegations.pushActivity(data, subagentFace(event, kind));
     flush();
   }
 
   function handleEvent(event, replay) {
     var kind = event.kind || {};
-    var turnId = typeof event.turn_id === "string" ? event.turn_id : "";
+    // The single source for "which turn is this frame in": a child frame's
+    // `turn_id` is the child's own id, so it must not open a turn (contract
+    // 187; see `ShadowModel::frameTurnId`).
+    var turnId = ShadowModel.frameTurnId(event);
     // Child attribution (contract 187): a subagent's payload — text, tool
     // calls, errors — is live-only and never reaches the session file. It
     // belongs to the subagent ROW (counts), not to the parent timeline;
@@ -984,8 +1090,7 @@
     // same history would look different after a reload. Lifecycle and usage
     // frames are the exception: they persist and they build the row.
     var origin = event.origin !== null && typeof event.origin === "object" ? event.origin : null;
-    var childOriginId =
-      origin !== null && typeof origin.subagent_id === "string" ? origin.subagent_id : "";
+    var childOriginId = ShadowModel.childOriginId(event);
     if (
       childOriginId !== "" &&
       event.type !== "subagent_start" &&
@@ -1178,7 +1283,8 @@
             usage: null,
             counted: false,
             filesRead: 0,
-            toolCalls: 0
+            toolCalls: 0,
+            activity: []
           },
           turnId
         );
@@ -1201,7 +1307,8 @@
             usage: null,
             counted: false,
             filesRead: 0,
-            toolCalls: 0
+            toolCalls: 0,
+            activity: []
           },
           turnId
         );
@@ -1656,7 +1763,166 @@
     input.style.height = input.scrollHeight + "px";
   }
 
-  input.addEventListener("input", autoGrow);
+  input.addEventListener("input", function () {
+    autoGrow();
+    refreshCompletion();
+  });
+
+  // ---- completion menu -------------------------------------------------
+  //
+  // One listbox over the composer. The caret's token decides everything:
+  // `/` opens the command catalog the server advertised, `@` opens one
+  // directory of the workspace tree. Navigation keys are claimed only while
+  // the menu is open, so ordinary typing is untouched.
+
+  function completionOpen() {
+    return completion.rows.length > 0 && completionEl !== null && completionEl.hidden === false;
+  }
+
+  function closeCompletion() {
+    completion.rows = [];
+    completion.selected = 0;
+    completion.context = null;
+    if (completionEl !== null) {
+      completionEl.hidden = true;
+      completionEl.textContent = "";
+    }
+  }
+
+  function renderCompletion() {
+    if (completionEl === null) {
+      return;
+    }
+    completionEl.textContent = "";
+    if (completion.rows.length === 0) {
+      completionEl.hidden = true;
+      return;
+    }
+    for (var i = 0; i < completion.rows.length; i += 1) {
+      var row = completion.rows[i];
+      var option = document.createElement("div");
+      option.className = "completion-row" + (i === completion.selected ? " selected" : "");
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", i === completion.selected ? "true" : "false");
+      var label = document.createElement("span");
+      label.className = "completion-label";
+      label.textContent = row.label;
+      option.appendChild(label);
+      if (row.description) {
+        var description = document.createElement("span");
+        description.className = "completion-description";
+        description.textContent = row.description;
+        option.appendChild(description);
+      }
+      (function (index) {
+        option.addEventListener("mousedown", function (ev) {
+          // `mousedown`, not `click`: the click would land after the
+          // textarea blurred, and the blur closes the menu.
+          ev.preventDefault();
+          completion.selected = index;
+          applyCompletion();
+        });
+      })(i);
+      completionEl.appendChild(option);
+    }
+    completionEl.hidden = false;
+  }
+
+  // Recomputes the candidate list from the caret. Called on every input and
+  // after each accepted row, so the menu never shows a stale prefix.
+  function refreshCompletion() {
+    var context = ShadowComplete.contextOf(input.value, input.selectionStart);
+    if (context === null) {
+      closeCompletion();
+      return;
+    }
+    if (context.kind === "command") {
+      completion.context = context;
+      completion.rows = ShadowComplete.matchCommands(slashCatalog, context.query);
+      completion.selected = 0;
+      renderCompletion();
+      return;
+    }
+    // `@`: the path typed so far may name directories; walk them through the
+    // already-loaded levels, asking for the next one only when it is missing.
+    var typed = context.query;
+    var slash = typed.lastIndexOf("/");
+    var dir = slash < 0 ? "" : typed.slice(0, slash);
+    var query = slash < 0 ? typed : typed.slice(slash + 1);
+    var entries = rail.filesAt(dir);
+    if (entries === null) {
+      // Not loaded yet: ask for it and let the answer re-run this refresh.
+      rail.loadDir(dir, function () {
+        refreshCompletion();
+      });
+      closeCompletion();
+      return;
+    }
+    completion.context = context;
+    completion.entries = entries;
+    completion.prefix = dir;
+    completion.rows = ShadowComplete.matchFiles(entries, dir, query);
+    completion.selected = 0;
+    renderCompletion();
+  }
+
+  function applyCompletion() {
+    if (completion.rows.length === 0) {
+      return;
+    }
+    var row = completion.rows[completion.selected];
+    var applied = ShadowComplete.applyTo(input.value, completion.context, row.apply);
+    input.value = applied.text;
+    input.setSelectionRange(applied.caret, applied.caret);
+    autoGrow();
+    // A directory mention keeps descending: refresh against the new caret so
+    // the next level's entries are offered without another keystroke.
+    refreshCompletion();
+  }
+
+  input.addEventListener("keydown", function (ev) {
+    if (!completionOpen()) {
+      return;
+    }
+    // Every key the menu consumes is stopped here: the submit listener below
+    // is a SECOND listener on the same element, and `preventDefault` alone
+    // does not keep it from firing — the menu applying a row would submit it
+    // in the same keystroke.
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      var count = completion.rows.length;
+      var step = ev.key === "ArrowDown" ? 1 : count - 1;
+      completion.selected = (completion.selected + step) % count;
+      renderCompletion();
+      return;
+    }
+    if (ev.key === "Tab") {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      applyCompletion();
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      closeCompletion();
+      return;
+    }
+    if (ev.key === "Enter" && !imeComposing && !ev.isComposing && !ev.shiftKey) {
+      // Enter takes the highlighted candidate; the NEXT Enter submits. Two
+      // steps, because a command usually takes an argument the operator
+      // wants to type first.
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      applyCompletion();
+      return;
+    }
+    if (ev.key === "Enter" && ev.shiftKey) {
+      // A newline ends the token the menu was filtering on.
+      closeCompletion();
+    }
+  });
 
   // Enter submits, Shift+Enter breaks. The form's own submit handler (below)
   // does the actual send, so this only decides whether to send at all.
@@ -1760,6 +2026,7 @@
     }
     flush();
     input.value = "";
+    closeCompletion();
   });
 
   // The context ring (design spec §3.15). `window === 0` is "not published
@@ -1887,9 +2154,18 @@
     }
   });
   // The file panel reads the workspace tree once at startup; a failure leaves
-  // the panel's empty state in place rather than blanking the rail.
+  // the panel's empty state in place rather than blanking the rail. Depth 1:
+  // expanding a directory asks for that level (see `onLoadDir`), so no single
+  // request can cross the server's entry ceiling on a real repository.
   sessions
-    .tree(".")
+    .tree(".", {
+      onError: function (error) {
+        pushNotice(
+          t("notice.filesLoadFailed", { reason: (error && error.code) || "unavailable" }),
+          "notice"
+        );
+      }
+    })
     .then(function (body) {
       if (body !== null) {
         rail.setFiles(Array.isArray(body.entries) ? body.entries : []);

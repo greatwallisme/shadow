@@ -83,6 +83,10 @@
            shape stored the card node in the control state, so trimming the
            node made the ask invisible while its flag still blocked new asks).
            Phase 5 moves this slot above the composer's visual card. -->
+      <!-- The pinned background band (TUI parity): one row per live
+           delegation. A detached child's start record never reaches a
+           client, so this is fed by the session_state poll. -->
+      <div id="delegations" class="delegations" role="status" aria-live="polite" hidden></div>
       <div id="approval-slot" aria-live="polite"></div>
       <!-- Steer visibility (design spec §3.14): a message typed during a turn
            is queued, not sent, and this strip is how the reader knows it
@@ -99,6 +103,11 @@
              an <input> cannot hold one. Height grows with the content up to a
              cap (design spec §3.15). -->
         <textarea id="message" rows="1" placeholder="给远程会话发一条消息" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
+        <!-- The completion popup: one listbox over the composer. It is
+             populated from the server's command catalog or one directory of
+             the workspace tree — never from a client guess (design spec
+             §3.15 / TUI parity with complete.rs). -->
+        <div id="completion" class="completion" role="listbox" aria-label="补全" data-i18n-attr="aria-label:composer.completion" hidden></div>
         <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <!-- The toolbar: read-only facts on the left (design spec §3.15),
              live readings and actions on the right. Model and effort are
@@ -151,6 +160,8 @@
   <script src="/rail.js"></script>
   <script src="/sessions.js"></script>
   <script src="/render.js"></script>
+  <script src="/complete.js"></script>
+  <script src="/delegations.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -28,6 +28,11 @@
   // It lives on the TURN, not as a block: it describes the whole arc, and a
   // block would be folded away with the rest of the body — the cache-hit rate
   // is the one number the operator must always be able to see.
+  // `pending` marks a turn the CLIENT opened before the server named it: the
+  // composer paints the operator's bubble the instant it is submitted, while
+  // `turn_started` (the frame that carries the id) has not arrived yet. Such a
+  // turn is adopted by the first `turn_started` rather than kept alongside it —
+  // a question and its answer must never be two turns.
   function makeTurn(id) {
     return {
       id: id,
@@ -35,8 +40,35 @@
       blocks: [],
       seq: null,
       usage: null,
+      pending: false,
       startedAt: Date.now()
     };
+  }
+
+  /// The subagent id a frame originated from (contract 187), or "".
+  ///
+  /// A child's events carry `origin.subagent_id`; they are live-only and never
+  /// persist, so they belong to the child's ROW, not to a parent turn block.
+  function childOriginId(event) {
+    var origin = event !== null && typeof event === "object" ? event.origin : null;
+    if (origin === null || typeof origin !== "object") {
+      return "";
+    }
+    return typeof origin.subagent_id === "string" ? origin.subagent_id : "";
+  }
+
+  /// The turn a frame belongs to.
+  ///
+  /// A CHILD frame's `turn_id` is the child's own id, NOT a parent turn
+  /// (contract 187). Using it as a turn key opens a turn named after the
+  /// subagent that nothing ever settles — measured against a real model, the
+  /// parent turn stayed `running` for a whole timeout. Such a frame therefore
+  /// carries NO turn key and lands wherever the parent is running.
+  function frameTurnId(event) {
+    if (childOriginId(event) !== "") {
+      return "";
+    }
+    return typeof event.turn_id === "string" ? event.turn_id : "";
   }
 
   function create() {
@@ -53,43 +85,106 @@
       foldedCount: 0
     };
 
+    // A turn id for a turn the server has not named yet (the composer's own
+    // bubble). Never collides with a server id: those are `turn-N`.
+    function syntheticId() {
+      return "t" + (timeline.turns.length + 1);
+    }
+
     function newBlockId() {
       var id = "b" + nextId;
       nextId += 1;
       return id;
     }
 
-    // Returns the running turn, opening one when the stream has none. A
-    // `turn_started` frame normally opens it; a tool/text frame arriving
-    // first (a reconnect into a live turn) must still land somewhere.
-    function ensureCurrent(turnId) {
-      if (timeline.current === null) {
-        var turn = makeTurn(turnId || "t" + (timeline.turns.length + 1));
-        timeline.turns.push(turn);
-        timeline.current = turn;
-      }
-      return timeline.current;
-    }
-
-    function startTurn(turnId, seq) {
-      // A new turn boundary always closes the previous one: two turns must
-      // never merge, which is the defect the old `closeAssistantBlock` papered
-      // over at the DOM level.
+    // Opens a turn and makes it the running one. Two turns never run at once,
+    // so an open previous turn is settled first.
+    function openTurn(id, pending) {
       if (timeline.current !== null && timeline.current.state === "running") {
         timeline.current.state = "settled";
       }
-      var turn = makeTurn(turnId || "t" + (timeline.turns.length + 1));
-      turn.seq = typeof seq === "number" ? seq : null;
+      var turn = makeTurn(id);
+      turn.pending = pending === true;
       timeline.turns.push(turn);
       timeline.current = turn;
       return turn;
     }
 
+    // Returns the turn a block belongs to.
+    //
+    // A frame that NAMES its turn always lands in that turn: a turn id is an
+    // identity, and the renderer keys sections by it (`data-turn-id`). Two
+    // turns sharing one id is not a rendering nuance — the second lookup finds
+    // the first section, reconciles it with the other turn's blocks, and the
+    // blocks of whichever turn lost are never drawn. That is exactly how a
+    // replayed `user_prompt` (it arrives before its `turn_started`) used to
+    // disappear from a reload.
+    //
+    // A frame with no id belongs to whatever is running; with nothing running
+    // it opens a PENDING turn the next `turn_started` adopts.
+    function ensureCurrent(turnId) {
+      var hasId = typeof turnId === "string" && turnId !== "";
+      if (hasId) {
+        var named = findTurn(turnId);
+        if (named !== null) {
+          // Only a running turn becomes current again: a settled one is
+          // history, and making it current would aim later id-less blocks
+          // (the composer's next bubble) at an old turn.
+          if (named.state === "running") {
+            timeline.current = named;
+          }
+          return named;
+        }
+        return openTurn(turnId, false);
+      }
+      if (timeline.current === null) {
+        return openTurn(syntheticId(), true);
+      }
+      return timeline.current;
+    }
+
+    function startTurn(turnId, seq) {
+      var hasId = typeof turnId === "string" && turnId !== "";
+      var turn = hasId ? findTurn(turnId) : null;
+      if (turn === null && timeline.current !== null && timeline.current.pending === true) {
+        // The composer opened this turn before the server named it (or the
+        // prompt's frame opened it first): adopt it in place, keeping its
+        // blocks and its position, instead of appending a twin.
+        turn = timeline.current;
+        turn.pending = false;
+        if (hasId) {
+          turn.id = turnId;
+        }
+      }
+      if (turn === null) {
+        turn = openTurn(hasId ? turnId : syntheticId(), false);
+      } else {
+        if (
+          timeline.current !== null &&
+          timeline.current !== turn &&
+          timeline.current.state === "running"
+        ) {
+          // A new turn boundary always closes the previous one: two turns must
+          // never run at once, which is the defect the old
+          // `closeAssistantBlock` papered over at the DOM level.
+          timeline.current.state = "settled";
+        }
+        timeline.current = turn;
+        turn.state = "running";
+      }
+      if (typeof seq === "number") {
+        turn.seq = seq;
+      }
+      return turn;
+    }
+
     function settleTurn(turnId, seq) {
-      var turn = timeline.current;
-      if (turn === null && typeof turnId === "string" && turnId !== "") {
-        // The boundary can arrive for a turn this client opened late.
-        turn = ensureCurrent(turnId);
+      // Addressed by id when the boundary names one: the turn to close is the
+      // one the frame means, not "whatever is current" (a boundary can arrive
+      // for a turn this client opened late).
+      var turn = typeof turnId === "string" && turnId !== "" ? findTurn(turnId) : null;
+      if (turn === null) {
+        turn = timeline.current;
       }
       if (turn === null) {
         return null;
@@ -277,5 +372,9 @@
     };
   }
 
-  global.ShadowModel = { create: create };
+  global.ShadowModel = {
+    create: create,
+    childOriginId: childOriginId,
+    frameTurnId: frameTurnId
+  };
 })(window);

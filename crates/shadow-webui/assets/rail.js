@@ -384,27 +384,70 @@
     // the reader deliberately collapsed.
     var toggled = {};
 
-    function subtreeHasChange(entries, prefix, index) {
+    // Loaded directory levels, keyed by path ("" is the root). The panel walks
+    // ONE level per request: an eager whole-repository fetch meets the server's
+    // entry ceiling on any real project — measured, this repo is ~1,100 entries
+    // at depth 4 against a 500 ceiling — so the panel rendered empty with a
+    // `too_many_entries` notice. One level per request stays far inside the
+    // ceiling and matches what the expand/collapse rows already imply.
+    var levels = {};
+    var requesting = {};
+    var failed = {};
+
+    function levelOf(path) {
+      return Object.prototype.hasOwnProperty.call(levels, path) ? levels[path] : null;
+    }
+
+    // Dot-entries are the file browser's noise: `.git` alone is a directory
+    // whose second level is thousands of hash-named subdirectories. Nothing in
+    // this panel addresses them, so they are not offered.
+    function visible(entries) {
+      var out = [];
       for (var i = 0; i < entries.length; i += 1) {
-        var child = entries[i];
-        var path = prefix === "" ? child.name : prefix + "/" + child.name;
-        if (child.kind === "dir") {
-          var nested = Array.isArray(child.children) ? child.children : [];
-          if (subtreeHasChange(nested, path, index)) {
-            return true;
-          }
-        } else if (matchChange(index, path) !== null) {
+        var name = String(entries[i].name || "");
+        if (name !== "" && name.charAt(0) !== ".") {
+          out.push(entries[i]);
+        }
+      }
+      return out;
+    }
+
+    // Whether any file this session changed lives under `path`. Asked of the
+    // CHANGE INDEX rather than of a loaded subtree: only one level is in hand,
+    // and a directory holding a change must still open by default.
+    function changeUnder(path, index) {
+      if (path === "") {
+        return index.length > 0;
+      }
+      for (var i = 0; i < index.length; i += 1) {
+        if (index[i].path === path || index[i].path.indexOf(path + "/") === 0) {
           return true;
         }
       }
       return false;
     }
 
-    function openState(path, children, index) {
+    function openState(path, index) {
       if (Object.prototype.hasOwnProperty.call(toggled, path)) {
         return toggled[path] === true;
       }
-      return subtreeHasChange(children, path, index);
+      return changeUnder(path, index);
+    }
+
+    // Asks for one level, at most once per directory. A failed level is not
+    // retried on every render: the row reports its own failure instead of the
+    // panel looping on a request that will fail again.
+    function requestLevel(path) {
+      if (
+        levelOf(path) !== null ||
+        requesting[path] === true ||
+        failed[path] === true ||
+        typeof opts.onLoadDir !== "function"
+      ) {
+        return;
+      }
+      requesting[path] = true;
+      opts.onLoadDir(path);
     }
 
     function renderFileLevel(container, entries, prefix, index, panel) {
@@ -412,15 +455,19 @@
         var entry = entries[i];
         var path = prefix === "" ? entry.name : prefix + "/" + entry.name;
         if (entry.kind === "dir") {
-          var children = Array.isArray(entry.children) ? entry.children : [];
-          var open = openState(path, children, index);
-          container.appendChild(buildDirRow(entry, path, open, children.length > 0, panel));
-          if (open && children.length > 0) {
-            var group = document.createElement("div");
-            group.className = "rail-file-group";
-            group.setAttribute("data-parent", path);
-            renderFileLevel(group, children, path, index, panel);
-            container.appendChild(group);
+          var open = openState(path, index);
+          var loaded = levelOf(path);
+          var expandable = failed[path] !== true;
+          container.appendChild(buildDirRow(entry, path, open, expandable, panel));
+          if (open) {
+            requestLevel(path);
+            if (loaded !== null) {
+              var group = document.createElement("div");
+              group.className = "rail-file-group";
+              group.setAttribute("data-parent", path);
+              renderFileLevel(group, loaded, path, index, panel);
+              container.appendChild(group);
+            }
           }
         } else {
           container.appendChild(buildFileEntryRow(entry, path, index));
@@ -428,10 +475,34 @@
       }
     }
 
+    // Seeds directory levels from a response that already carries children
+    // (the face still supports a deeper window), so an eager payload and the
+    // one-level-at-a-time path share the same renderer.
+    function seedLevels(entries, prefix) {
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        if (entry.kind !== "dir") {
+          continue;
+        }
+        var path = prefix === "" ? entry.name : prefix + "/" + entry.name;
+        if (!Array.isArray(entry.children) || entry.children.length === 0) {
+          continue;
+        }
+        var kids = visible(entry.children);
+        if (levelOf(path) === null) {
+          levels[path] = kids;
+        }
+        seedLevels(kids, path);
+      }
+    }
+
     function renderFiles(panel, entries) {
       var index = changeIndex(state.changes);
       panel.body.textContent = "";
-      if (entries.length === 0) {
+      var shown = visible(entries || []);
+      levels[""] = shown;
+      seedLevels(shown, "");
+      if (shown.length === 0) {
         panel.footer.hidden = false;
         return;
       }
@@ -439,7 +510,7 @@
       var tree = document.createElement("div");
       tree.className = "rail-file-tree";
       panel.body.appendChild(tree);
-      renderFileLevel(tree, entries, "", index, panel);
+      renderFileLevel(tree, shown, "", index, panel);
     }
 
     // One bash command + its result, in the rail's own shape.
@@ -487,6 +558,8 @@
         });
       } else {
         row = document.createElement("div");
+        row.setAttribute("data-load-failed", "true");
+        row.setAttribute("title", t("rail.files.dirFailed"));
       }
       row.className = "rail-file-row";
       row.setAttribute("data-kind", "dir");
@@ -564,6 +637,49 @@
       },
       setFiles: function (entries) {
         state.files = entries;
+      },
+      // One loaded directory level (`""` is the root). The panel's own
+      // expand/collapse drives when these arrive.
+      setLevel: function (path, entries) {
+        requesting[path] = false;
+        failed[path] = false;
+        levels[path] = Array.isArray(entries) ? entries : [];
+        if (path === "") {
+          state.files = levels[path];
+        }
+      },
+      // A level that could not be loaded. Keeping the failure per directory
+      // is what turns the old whole-panel `too_many_entries` into a row the
+      // reader can see and click around.
+      failLevel: function (path) {
+        requesting[path] = false;
+        failed[path] = true;
+      },
+      // The loaded rows of one directory (`null` when it has not been fetched
+      // yet). The composer's `@` menu reads the SAME levels the panel does, so
+      // a mention and a panel row always describe the same tree.
+      filesAt: function (path) {
+        return levelOf(path);
+      },
+      // Fetches one directory level on demand; `done` runs after the answer
+      // lands (or fails), so the caller can re-render against it.
+      loadDir: function (path, done) {
+        if (levelOf(path) !== null) {
+          if (typeof done === "function") {
+            done(levelOf(path));
+          }
+          return;
+        }
+        if (typeof opts.onLoadDir !== "function") {
+          return;
+        }
+        requesting[path] = true;
+        opts.onLoadDir(path, function () {
+          requesting[path] = false;
+          if (typeof done === "function") {
+            done(levelOf(path));
+          }
+        });
       },
       render: function (mount) {
         mount.textContent = "";
