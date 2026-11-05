@@ -180,9 +180,8 @@ impl OpenAIProvider {
             .read_timeout(config.request_timeout + config.stream_idle_timeout);
         // Client identity (REQ-SHADOW-050): the User-Agent is a property of
         // the client, so it rides the shared client instead of every request.
-        if let Some(user_agent) = config.user_agent.as_deref() {
-            builder = builder.user_agent(user_agent);
-        }
+        // The application point is shared with the other two adapters.
+        builder = crate::identity::apply_user_agent(builder, config.user_agent.as_deref());
         let client = crate::proxy::apply(builder, config.proxy.as_ref())
             .expect("the proxy URL passed the protocol parser")
             .build()
@@ -1876,14 +1875,29 @@ mod tests {
         statuses: Vec<&'static str>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("address");
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::with_capacity(statuses.len());
-            for status in statuses {
-                let (mut stream, _) = listener.accept().expect("accepts");
-                let request = read_request(&mut stream);
-                seen.push(String::from_utf8_lossy(&request).into_owned());
-                respond(&mut stream, status, OK_SSE_BODY);
+            let mut served = 0usize;
+            // The accept loop is bounded by this deadline so a change that
+            // reduces the dispatch count fails the COUNT assertion instead of
+            // blocking the join forever (the `serve_stoppable` discipline).
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while served < statuses.len() && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        let request = read_request(&mut stream);
+                        seen.push(String::from_utf8_lossy(&request).into_owned());
+                        respond(&mut stream, statuses[served], OK_SSE_BODY);
+                        served += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("accepts: {e}"),
+                }
             }
             seen
         });

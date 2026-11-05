@@ -644,7 +644,7 @@ impl AgentLoop {
             self.context_window(),
             self.resolved_max_output_tokens(),
             self.provider_handle(),
-            self.deps.context().request_session_id_snapshot(),
+            self.deps.context().request_session_identity(),
         )
     }
 

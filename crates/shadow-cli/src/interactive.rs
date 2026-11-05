@@ -11162,7 +11162,7 @@ mod tests {
                 128_000,
                 shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
                 std::sync::Arc::new(provider),
-                None,
+                shadow_core::toolkit::RequestSessionIdentity::default(),
             );
             let messages: Vec<shadow_provider::ChatMessage> = (0..8)
                 .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))

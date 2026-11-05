@@ -3005,6 +3005,41 @@ async fn test_summary_request_carries_session_id() {
 }
 
 #[tokio::test]
+async fn test_summary_request_reads_session_identity_after_construction() {
+    // REQ-SHADOW-050: the production compactor is built at LOOP-WIRE time,
+    // before the CLI resolves the session id (the documented
+    // `wire_runtime_capabilities_tuned` order). It must therefore hold the
+    // live identity cell, not a snapshot — a snapshot left every automatic
+    // (threshold / overflow) summary request reporting "no conversation"
+    // while the main and manual-compaction requests reported the id.
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text("summarized"));
+    let (cwd, _guard) = temp_dir("summary-live-identity");
+    let context = crate::toolkit::ToolContext::new(cwd.clone(), cwd);
+    let compactor = super::Compactor::with_provider(
+        128_000,
+        ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        context.request_session_identity(),
+    );
+    // The session id resolves only NOW, after the compactor exists.
+    context.set_session_id(Some("sess-late".to_owned()));
+    compactor
+        .compact(
+            &[ChatMessage::text("user", "hello")],
+            &FileState::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(
+        provider.requested_session_ids(),
+        vec![Some("sess-late".to_owned())],
+        "the identity resolved after construction still reaches the summary"
+    );
+}
+
+#[tokio::test]
 async fn test_summary_request_without_session_id_reports_none() {
     // The generator never invents an identity: an unwired session (tests,
     // embedders) sends no session header at all.

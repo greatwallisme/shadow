@@ -602,8 +602,10 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
     过滤: test_provider_identity_rejects_invalid_header_name
     过滤: test_provider_identity_rejects_header_value_control_chars
     过滤: test_provider_identity_rejects_non_string_keys
+    过滤: test_provider_identity_rejects_reserved_header_names
+    过滤: test_provider_identity_rejects_per_vendor_placement
   层级: 单元
-  假设 `[provider]` 分别缺席两个键、配置合法值、配置空白值、配置含空格的非法头名、配置含换行的 UA、配置非字符串值
+  假设 `[provider]` 分别缺席两个键、配置合法值、配置空白值、配置含空格的非法头名、配置含换行的 UA、配置非字符串值、配置 `content-length` / `Host` / `authorization` 这类 shadow 自己会设置的保留头名、把键写在 `[provider.deepseek]` 这样的厂商子表里
   当 解析 provider 身份配置
   那么 以下各条同时成立：
     - 两个键都缺席时返回 unset，不发明默认 UA 或默认头名
@@ -611,3 +613,5 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
     - 空白值按未配置处理（不发送空头）
     - 非法头名与含控制字符的 UA 返回点名 `provider.<key>` 的分类错误，不静默回落
     - 非字符串值返回点名键与合法类型的分类错误
+    - 保留头名（HTTP 栈或适配器自己会设置的头）在启动期被拒，不等到请求期才由上游报协议错误
+    - 写在厂商子表里的身份键在启动期报错并指出正确的顶层位置，不静默失效

@@ -1174,6 +1174,45 @@ pub struct SessionFace {
     pub queued_prompt_source: QueuedPromptSourceSlot,
 }
 
+/// The LIVE conversation identity a provider request reports (REQ-SHADOW-050).
+///
+/// A handle over the two shared cells of [`SessionFace`] — `request_session_id`
+/// when a delegated child pinned one, else the live `session_id` — instead of a
+/// `String` snapshot. The CLI learns the session id only AFTER it assembles the
+/// loop (the documented order in `wire_runtime_capabilities_tuned`), so anything
+/// that snapshotted at assembly time would report "no conversation" forever:
+/// the auto-compaction summary generator did exactly that and sent its requests
+/// without the configured session header.
+#[derive(Debug, Clone, Default)]
+pub struct RequestSessionIdentity {
+    /// The pinned identity (a delegated child's parent conversation).
+    request: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// The live session identity the pinned cell falls back to.
+    session: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+}
+
+impl RequestSessionIdentity {
+    /// A handle that always reports `value` — for tests and for embedders that
+    /// own one conversation with no session cell.
+    #[must_use]
+    pub fn fixed(value: Option<String>) -> Self {
+        Self {
+            request: std::sync::Arc::new(std::sync::RwLock::new(value)),
+            session: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// The identity to report right now: the pinned cell wins, else the live
+    /// session id. Poison-tolerant reads recover (the cells hold plain
+    /// strings), never propagate.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<String> {
+        shadow_protocol::lock::read(&self.request)
+            .clone()
+            .or_else(|| shadow_protocol::lock::read(&self.session).clone())
+    }
+}
+
 /// Which face handed a [`ToolContext`] its call (REQ-SHADOW-042-CORE).
 ///
 /// The two faces are mutually exclusive and exhaustive, so the marker the
@@ -1821,9 +1860,20 @@ impl ToolContext {
     /// (`/clear` / `/resume`) reflected in the very next request.
     #[must_use]
     pub fn request_session_id_snapshot(&self) -> Option<String> {
-        shadow_protocol::lock::read(&self.session.request_session_id)
-            .clone()
-            .or_else(|| self.session_id_snapshot())
+        self.request_session_identity().snapshot()
+    }
+
+    /// The LIVE handle on the conversation identity (REQ-SHADOW-050): callers
+    /// that construct a long-lived object BEFORE the session id exists (the
+    /// auto-compaction summary generator installed at wire time) hold this
+    /// instead of a snapshot, so the id resolved a moment later still reaches
+    /// their requests.
+    #[must_use]
+    pub fn request_session_identity(&self) -> RequestSessionIdentity {
+        RequestSessionIdentity {
+            request: Arc::clone(&self.session.request_session_id),
+            session: Arc::clone(&self.session.session_id),
+        }
     }
 
     /// Pins an explicit conversation identity for this context (REQ-SHADOW-050):

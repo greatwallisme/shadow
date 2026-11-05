@@ -420,17 +420,22 @@ impl Compactor {
     /// `AgentLoop::production_compactor`, which delegates to this);
     /// [`TruncatingGenerator`] stays a test double and the reserved
     /// no-provider fallback, constructed by nothing in production.
+    ///
+    /// `session_identity` is the LIVE conversation identity
+    /// ([`crate::toolkit::RequestSessionIdentity`]), not a snapshot: the
+    /// assembly face builds this compactor BEFORE the session id resolves.
     #[must_use]
     pub fn with_provider(
         context_window: u64,
         max_output_tokens: u64,
         provider: Arc<dyn shadow_provider::Provider>,
-        session_id: Option<String>,
+        session_identity: crate::toolkit::RequestSessionIdentity,
     ) -> Self {
         Self::new(
             ContextBudget::new(context_window, max_output_tokens),
             Arc::new(
-                LlmSummaryGenerator::new(provider, context_window).with_session_id(session_id),
+                LlmSummaryGenerator::new(provider, context_window)
+                    .with_session_identity(session_identity),
             ),
         )
     }

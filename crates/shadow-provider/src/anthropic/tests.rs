@@ -3020,11 +3020,24 @@ fn test_anthropic_body_matches_latched_effort_snapshot() {
 /// JSON is enough for the warm-up) and returns every raw request in order.
 fn serve_capturing_headers(connections: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    listener.set_nonblocking(true).expect("nonblocking");
     let addr = listener.local_addr().expect("address");
     let handle = std::thread::spawn(move || {
         let mut seen = Vec::with_capacity(connections);
-        for _ in 0..connections {
-            let (mut stream, _) = listener.accept().expect("accepts");
+        // Bounded accept loop: a warm-up that stops dispatching must fail the
+        // connection-count assertion, never block this thread's join forever
+        // (same discipline as `serve_stoppable`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while seen.len() < connections && std::time::Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(e) => panic!("accepts: {e}"),
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
             let mut buf = Vec::new();
             let mut chunk = [0_u8; 8192];
             loop {
@@ -3094,6 +3107,41 @@ async fn test_anthropic_sends_configured_identity_headers() {
             header_value(raw, "x-opencode-session").as_deref(),
             Some("ses_s1"),
             "request {index} carries the session header: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_anthropic_without_identity_config_sends_no_identity_headers() {
+    // REQ-SHADOW-050's negative half is per ADAPTER: an unconfigured
+    // Anthropic client must keep the pre-requirement wire shape on BOTH the
+    // warm-up and the real request.
+    let (base_url, thread) = serve_capturing_headers(2);
+    let provider = AnthropicProvider::with_credential(
+        AnthropicConfig {
+            base_url: format!("{base_url}/v1"),
+            ..AnthropicConfig::claude_sonnet()
+        },
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(ChatRequest {
+            session_id: Some("s1".to_owned()),
+            ..request(vec![ChatMessage::text("user", "hi")])
+        })
+        .await
+        .expect("dispatches");
+    while stream.next().await.is_some() {}
+    let seen = thread.join().expect("server thread joins");
+    assert_eq!(seen.len(), 2, "a warm-up plus the real request");
+    for (index, raw) in seen.iter().enumerate() {
+        assert!(
+            header_value(raw, "x-opencode-session").is_none(),
+            "request {index} sends no session header when unconfigured: {raw}"
+        );
+        assert!(
+            header_value(raw, "user-agent").is_none(),
+            "request {index} sends no User-Agent when unconfigured: {raw}"
         );
     }
 }

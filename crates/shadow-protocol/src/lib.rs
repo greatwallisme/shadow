@@ -510,3 +510,37 @@ pub fn is_provider_credential_key(key: &str) -> bool {
     key.starts_with("provider.")
         && PROVIDER_CREDENTIAL_LEAVES.contains(&key.rsplit('.').next().unwrap_or_default())
 }
+
+/// The request headers the model adapters (or the HTTP stack under them) set
+/// themselves, and which therefore must never carry a configured per-
+/// conversation identity (REQ-SHADOW-050).
+///
+/// `reqwest::RequestBuilder::header` APPENDS, so configuring one of these as
+/// the session header would send it twice — a second `content-length` (a
+/// body/header mismatch), a second `host` (an unroutable vhost) or a second
+/// `authorization` — and the upstream would answer with a protocol error that
+/// never mentions the config key. The array is the vocabulary; the predicate
+/// below is the only matcher.
+pub const RESERVED_REQUEST_HEADERS: [&str; 11] = [
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "authorization",
+    "user-agent",
+    "x-api-key",
+    "anthropic-version",
+    "accept",
+    "accept-encoding",
+];
+
+/// The canonical spelling of `name` when it is one of
+/// [`RESERVED_REQUEST_HEADERS`] (ASCII-case-insensitive), else `None`.
+#[must_use]
+pub fn reserved_request_header(name: &str) -> Option<&'static str> {
+    RESERVED_REQUEST_HEADERS
+        .iter()
+        .find(|reserved| reserved.eq_ignore_ascii_case(name))
+        .copied()
+}

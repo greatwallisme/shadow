@@ -2646,7 +2646,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   测试:
     过滤: test_pty_harness_arms_parent_death_signal
     层级: 集成
-  假设 一个 pty 树（script → sh → shadow）与由测试派生的子进程；测试二进制可能被 SIGKILL
+  假设 一个 pty 树（script → sh → shadow）与由测试派生的子进程；测试二进制被 SIGKILL
     （SIGPIPE、OOM、超时强杀），此时 Drop 守卫不会执行
   当 测试二进制的每一次 spawn 都经 `die_with_parent()` 在 exec 之前武装，随后测试进程死亡
   那么 以下各条同时成立：

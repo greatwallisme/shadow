@@ -1629,8 +1629,9 @@ impl SubagentRuntime {
         // consumes the handle.
         let summary_provider = Arc::clone(&provider);
         // The conversation identity the child's summary requests report
-        // (REQ-SHADOW-050) is read BEFORE `context` moves into the loop.
-        let request_session_id = context.request_session_id_snapshot();
+        // (REQ-SHADOW-050) is read BEFORE `context` moves into the loop. A
+        // LIVE handle: the child context's cell may still be re-pointed.
+        let request_session_identity = context.request_session_identity();
         let terminating: Vec<String> = registry
             .names()
             .into_iter()
@@ -1649,7 +1650,7 @@ impl SubagentRuntime {
                 window,
                 max_output,
                 summary_provider,
-                request_session_id,
+                request_session_identity,
             )),
             crate::compaction::FileState::default(),
             None,
@@ -3435,7 +3436,7 @@ pub fn wire_runtime_capabilities_tuned(
                 capability_window,
                 capability_max_output,
                 summary_provider,
-                wired.request_session_id_snapshot(),
+                wired.request_session_identity(),
             )),
             crate::compaction::FileState::default(),
             None,

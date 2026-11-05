@@ -311,9 +311,9 @@ impl AnthropicProvider {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
             .read_timeout(config.request_timeout + config.stream_idle_timeout);
-        if let Some(user_agent) = config.user_agent.as_deref() {
-            builder = builder.user_agent(user_agent);
-        }
+        // Client identity (REQ-SHADOW-050): one shared application point, so
+        // the three adapters cannot drift on what "configured" means.
+        builder = crate::identity::apply_user_agent(builder, config.user_agent.as_deref());
         let client = crate::proxy::apply(builder, config.proxy.as_ref())
             .expect("the proxy URL passed the protocol parser")
             .build()

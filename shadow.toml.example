@@ -45,6 +45,9 @@ default = "deepseek"
 # user_agent = "shadow/0.10.0"
 # 承载会话 ID 的头名，值自动为 ses_<本会话 id>。OpenCode Go 用
 # x-opencode-session；重试与标题/压缩摘要等内部请求都带同一个值。
+# 注意：本段是顶层 [provider]，写进 [provider.deepseek] 这类厂商段不生效
+# （启动会报错指路）；content-length / host / authorization 这类 shadow 自己
+# 会设置的头名也不允许，同样在启动期报错。
 # session_header = "x-opencode-session"
 
 [provider.deepseek]

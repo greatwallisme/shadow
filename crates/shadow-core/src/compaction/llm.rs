@@ -56,8 +56,11 @@ pub struct LlmSummaryGenerator {
     context_window: u64,
     /// The conversation identity the summary request reports
     /// (REQ-SHADOW-050): a compaction summary belongs to the conversation
-    /// it summarizes, so it rides that conversation's routing identity.
-    session_id: Option<String>,
+    /// it summarizes, so it rides that conversation's routing identity. A
+    /// LIVE handle, not a snapshot: the production construction runs at
+    /// loop-wire time, before the session id resolves, so a snapshot would
+    /// report "no conversation" for every automatic summary.
+    session_identity: crate::toolkit::RequestSessionIdentity,
 }
 
 impl LlmSummaryGenerator {
@@ -65,25 +68,38 @@ impl LlmSummaryGenerator {
     /// summary request's input budget the same way [`Compactor`](super::Compactor)
     /// bounds the live conversation (one resolution, both consumers).
     ///
-    /// No conversation identity: use [`Self::with_session_id`] when the
-    /// summary must report the conversation it belongs to on the wire
-    /// (REQ-SHADOW-050). The production construction
+    /// No conversation identity: use [`Self::with_session_id`] or
+    /// [`Self::with_session_identity`] when the summary must report the
+    /// conversation it belongs to on the wire (REQ-SHADOW-050). The production
+    /// construction
     /// ([`Compactor::with_provider`](super::Compactor::with_provider))
-    /// always does.
+    /// always does, through the live handle.
     #[must_use]
     pub fn new(provider: Arc<dyn Provider>, context_window: u64) -> Self {
         Self {
             provider,
             context_window,
-            session_id: None,
+            session_identity: crate::toolkit::RequestSessionIdentity::default(),
         }
     }
 
     /// Attaches the conversation identity the summary requests report
-    /// (REQ-SHADOW-050).
+    /// (REQ-SHADOW-050) as a fixed value (tests and one-conversation
+    /// embedders).
     #[must_use]
-    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
-        self.session_id = session_id;
+    pub fn with_session_id(self, session_id: Option<String>) -> Self {
+        self.with_session_identity(crate::toolkit::RequestSessionIdentity::fixed(session_id))
+    }
+
+    /// Attaches the LIVE conversation identity the summary requests report
+    /// (REQ-SHADOW-050): the production face, so a session id resolved after
+    /// this generator was built still reaches every summary request.
+    #[must_use]
+    pub fn with_session_identity(
+        mut self,
+        session_identity: crate::toolkit::RequestSessionIdentity,
+    ) -> Self {
+        self.session_identity = session_identity;
         self
     }
 
@@ -109,7 +125,7 @@ impl LlmSummaryGenerator {
             // anthropic adapter places no message marker for it, so this
             // one-shot request writes no cache tail (contracts 027/190).
             skip_cache_write: true,
-            session_id: self.session_id.clone(),
+            session_id: self.session_identity.snapshot(),
         };
         // Zero-config endpoint tolerance (2026-10-15): the summary generator
         // is a full dispatch site — the strict-gateway 400 family must
@@ -243,14 +259,14 @@ impl SummaryGenerator for LlmSummaryGenerator {
         // either.
         let provider = Arc::clone(&self.provider);
         let window = self.context_window;
-        let session_id = self.session_id.clone();
+        let session_identity = self.session_identity.clone();
         let owned = messages.to_vec();
         let extra = instructions.map(str::to_owned);
         Box::pin(async move {
             let generator = LlmSummaryGenerator {
                 provider,
                 context_window: window,
-                session_id,
+                session_identity,
             };
             generator
                 .generate_inner(owned, cap_tokens, COMPACT_SUMMARY_PROMPT, extra.as_deref())
@@ -269,7 +285,7 @@ impl SummaryGenerator for LlmSummaryGenerator {
     > {
         let provider = Arc::clone(&self.provider);
         let window = self.context_window;
-        let session_id = self.session_id.clone();
+        let session_identity = self.session_identity.clone();
         let owned = messages.to_vec();
         let head = prompt_head.to_owned();
         let extra = instructions.map(str::to_owned);
@@ -277,7 +293,7 @@ impl SummaryGenerator for LlmSummaryGenerator {
             let generator = LlmSummaryGenerator {
                 provider,
                 context_window: window,
-                session_id,
+                session_identity,
             };
             generator
                 .generate_inner(owned, cap_tokens, &head, extra.as_deref())

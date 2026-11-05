@@ -114,9 +114,9 @@ impl DeepSeekProvider {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
             .read_timeout(config.request_timeout + config.stream_idle_timeout);
-        if let Some(user_agent) = config.user_agent.as_deref() {
-            builder = builder.user_agent(user_agent);
-        }
+        // Client identity (REQ-SHADOW-050): one shared application point, so
+        // the three adapters cannot drift on what "configured" means.
+        builder = crate::identity::apply_user_agent(builder, config.user_agent.as_deref());
         let client = crate::proxy::apply(builder, config.proxy.as_ref())
             .expect("the proxy URL passed the protocol parser")
             .build()
@@ -1338,12 +1338,29 @@ mod client_identity_tests {
         let _ = stream.write_all(response.as_bytes());
     }
 
-    /// Serves ONE SSE 200 and returns the captured raw request.
+    /// Serves ONE SSE 200 and returns the captured raw request. The accept is
+    /// bounded by a deadline so a request that never arrives fails the caller
+    /// instead of blocking this thread's join forever.
     fn serve_capturing_headers() -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("address");
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accepts");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "no request arrived within the fixture deadline"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("accepts: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
             let request = read_request(&mut stream);
             // A usage-bearing frame: the adapter refuses a stream with no
             // usage chunk (missing-usage is a typed error), which would mask
@@ -1410,6 +1427,46 @@ mod client_identity_tests {
             header_value(&seen, "x-opencode-session").as_deref(),
             Some("ses_s1"),
             "the session header carries the ses_ shape: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_without_identity_config_sends_no_identity_headers() {
+        // REQ-SHADOW-050's negative half is per ADAPTER, not per OpenAI: an
+        // unconfigured DeepSeek client must keep the pre-requirement wire
+        // shape too, otherwise a future default here would silently identify
+        // every user.
+        let (base_url, thread) = serve_capturing_headers();
+        let provider = DeepSeekProvider::new(DeepSeekConfig {
+            base_url,
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        });
+        let mut stream = provider
+            .stream_chat(ChatRequest {
+                model: "deepseek-v4-flash".to_owned(),
+                messages: vec![crate::provider::ChatMessage::text("user", "hi")],
+                tools: None,
+                max_tokens: None,
+                stream: true,
+                skip_cache_write: false,
+                session_id: Some("s1".to_owned()),
+            })
+            .await
+            .expect("dispatches");
+        while let Some(item) = stream.next().await {
+            item.expect("chunk ok");
+        }
+        let seen = thread.join().expect("server thread joins");
+        assert!(
+            header_value(&seen, "x-opencode-session").is_none(),
+            "an unconfigured client sends no session header: {seen}"
+        );
+        // reqwest installs no default User-Agent of its own, so an
+        // unconfigured client sends none — the pre-requirement wire shape.
+        assert!(
+            header_value(&seen, "user-agent").is_none(),
+            "an unconfigured client sends no User-Agent: {seen}"
         );
     }
 }

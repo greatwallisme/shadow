@@ -4688,7 +4688,8 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_summary_request_carries_session_id
     过滤: test_collapse_request_carries_session_id
     过滤: test_clone_request_preserves_session_id
+    过滤: test_summary_request_reads_session_identity_after_construction
   层级: 单元
-  假设 一个已绑定 session id 的会话，以及标题、压缩摘要、折叠摘要三条一次性请求路径
+  假设 一个已绑定 session id 的会话，以及标题、压缩摘要、折叠摘要三条一次性请求路径；另一种情况是压缩器在会话 id 解析之前就已装配完成（CLI 装配顺序）
   当 构建 provider 请求
-  那么 每条请求都携带同一个 session id（重试复制也不丢）；没有会话身份时字段为 `None`，不发明 id
+  那么 每条请求都携带同一个 session id（重试复制也不丢）；压缩器持有的是活句柄而不是快照，晚到的会话 id 仍进入摘要请求；没有会话身份时字段为 `None`，不发明 id

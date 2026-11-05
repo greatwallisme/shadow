@@ -12190,7 +12190,7 @@ async fn test_threshold_round_lights_compaction_active_flag() {
             120_000,
             crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
             provider,
-            None,
+            crate::toolkit::RequestSessionIdentity::default(),
         )),
         crate::compaction::FileState::default(),
         None,

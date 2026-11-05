@@ -6,6 +6,7 @@ agent core 只依赖 `Provider` trait 与 `ProviderCapability`，**从不分支�
 
 - `provider.rs` / `capability.rs` — trait 与能力模型；适配器声明上游缓存方式（`automatic` DeepSeek/Anthropic vs `explicit` OpenAI），core 据此决定 cache-control 标记与 usage 命中计数读取
 - `deepseek/` `openai/` `anthropic/` — 三适配器；OpenAI **仅 `/chat/completions`，禁止 Responses API**（PRD §1.3）
+- `identity.rs` — 客户端身份头的两个注入点（UA 装在共享 client、会话头按请求装）；三家适配器只许调用这里，不得各写一份（REQ-SHADOW-050）
 - `sse_frame.rs` — SSE 流帧解析（三适配器共用）；`backoff.rs` — 重试/退避共享（080 起 mcp/hooks 同源）
 - `credential.rs` / `error.rs` — 凭证（不入日志/会话）与类型化错误
 

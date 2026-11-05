@@ -100,7 +100,7 @@ pub fn request_report(request: &ChatRequest, level: DebugLevel) -> DebugEvent {
     } else {
         String::new()
     };
-    DebugEvent::new(
+    let event = DebugEvent::new(
         DebugChannel::Provider,
         format!(
             "request model={} messages={} tools={}{body}",
@@ -111,7 +111,15 @@ pub fn request_report(request: &ChatRequest, level: DebugLevel) -> DebugEvent {
     )
     .field("model", &request.model)
     .field("messages", request.messages.len())
-    .field("tools", request.tools.as_ref().map_or(0, Vec::len))
+    .field("tools", request.tools.as_ref().map_or(0, Vec::len));
+    // REQ-SHADOW-050: the conversation identity is transport metadata (never
+    // serialized into the body), so this field is the only place an operator
+    // can confirm WHICH session header value a dispatch carried when an
+    // upstream routes or throttles by it.
+    match request.session_id.as_deref() {
+        Some(session_id) => event.field("session", session_id),
+        None => event.field("session", "none"),
+    }
 }
 
 /// The response summary (contract 191): the terminal usage chunk's counts.
@@ -272,6 +280,35 @@ mod tests {
             report.message().contains("image/png"),
             "the media type and size survive as the placeholder: {:?}",
             report.message().chars().take(400).collect::<String>()
+        );
+    }
+
+    #[test]
+    fn test_request_report_carries_the_conversation_identity() {
+        // REQ-SHADOW-050: the session id is transport metadata and never
+        // reaches the serialized body, so this field is the operator's only
+        // way to see which routing identity a dispatch used — and the only
+        // way to notice an internal one-shot request that lost it.
+        let mut request = request_with_secret_tool();
+        request.session_id = Some("sess-debug".to_owned());
+        let report = request_report(&request, DebugLevel::Trace);
+        let session = report
+            .fields()
+            .iter()
+            .find(|field| field.key == "session")
+            .map(|field| field.value.clone());
+        assert_eq!(session.as_deref(), Some("sess-debug"));
+        request.session_id = None;
+        let report = request_report(&request, DebugLevel::Trace);
+        let session = report
+            .fields()
+            .iter()
+            .find(|field| field.key == "session")
+            .map(|field| field.value.clone());
+        assert_eq!(
+            session.as_deref(),
+            Some("none"),
+            "an absent identity is stated, never omitted"
         );
     }
 

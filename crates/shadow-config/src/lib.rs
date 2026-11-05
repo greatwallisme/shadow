@@ -1569,20 +1569,44 @@ pub struct ProviderIdentity {
 ///
 /// Returns a classified error naming `provider.user_agent` /
 /// `provider.session_header` when the value is not a string, when the
-/// header name is not an RFC 7230 token, or when the User-Agent contains
-/// control characters (CR/LF injection).
+/// header name is not an RFC 7230 token, when the header name is one shadow
+/// itself sets (a second `content-length` / `host` / `authorization` would
+/// corrupt the request), when the User-Agent contains control characters
+/// (CR/LF injection), or when either key was written under a per-vendor
+/// table where nothing reads it.
 pub fn provider_identity(config: Option<&Config>) -> Result<ProviderIdentity, String> {
     let Some(config) = config else {
         return Ok(ProviderIdentity::default());
     };
     let user_agent = provider_identity_text(config, "user_agent")?;
     let session_header = provider_identity_text(config, "session_header")?;
-    if let Some(name) = session_header.as_deref()
-        && !is_http_token(name)
-    {
-        return Err(format!(
-            "provider.session_header must be a valid HTTP header name, got `{name}`"
-        ));
+    // A key under `[provider.<vendor>]` is never read (identity is a client
+    // property, not a vendor one). Silence there would leave the operator
+    // with a configured-looking header that never reaches the wire, so the
+    // misplacement fails startup and names the correct key.
+    for key in ["user_agent", "session_header"] {
+        if config.get(&format!("provider.{key}")).is_none()
+            && let Some(vendor) = provider_identity_misplaced(config, key)
+        {
+            return Err(format!(
+                "provider.{vendor}.{key} is ignored: client identity is configured at the \
+                 top-level `[provider]` table as `provider.{key}` (it applies to whichever \
+                 vendor `provider.default` activates)"
+            ));
+        }
+    }
+    if let Some(name) = session_header.as_deref() {
+        if !is_http_token(name) {
+            return Err(format!(
+                "provider.session_header must be a valid HTTP header name, got `{name}`"
+            ));
+        }
+        if let Some(reserved) = shadow_protocol::reserved_request_header(name) {
+            return Err(format!(
+                "provider.session_header must not be `{reserved}`: shadow sets that header \
+                 itself, so configuring it here would send the session id a second time"
+            ));
+        }
     }
     if let Some(value) = user_agent.as_deref()
         && value
@@ -1611,6 +1635,20 @@ fn provider_identity_text(config: &Config, key: &str) -> Result<Option<String>, 
         }
         Some(other) => Err(format!("provider.{key} must be a string, got `{other}`")),
     }
+}
+
+/// The per-vendor table that wrongly holds `key`, if any (REQ-SHADOW-050):
+/// every other provider knob lives under `[provider.<vendor>]`, so that is
+/// where an operator will naturally write the identity pair. Nothing reads it
+/// there, and a silent miss would look configured forever.
+fn provider_identity_misplaced(config: &Config, key: &str) -> Option<String> {
+    config
+        .get_table("provider")?
+        .iter()
+        .find_map(|(name, value)| {
+            let vendor = value.as_table()?;
+            vendor.contains_key(key).then(|| name.clone())
+        })
 }
 
 /// RFC 7230 `token` predicate: the character set a header NAME may use.
@@ -7997,5 +8035,55 @@ mod workspace_dirs_tests {
                 "and the legal type: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_provider_identity_rejects_reserved_header_names() {
+        // A reserved name is a VALID token, so the shape check alone let it
+        // through and every dispatch then carried a SECOND `content-length` /
+        // `host` / `authorization` (reqwest appends) — a protocol error whose
+        // message never names the config key. Refusing at startup is the only
+        // diagnosable outcome.
+        for reserved in ["content-length", "Host", "authorization", "User-Agent"] {
+            let config = identity_config(&format!("[provider]\nsession_header = \"{reserved}\"\n"));
+            let err = super::provider_identity(Some(&config)).expect_err("reserved name rejected");
+            assert!(
+                err.contains("provider.session_header"),
+                "the diagnostic names the key for {reserved}: {err}"
+            );
+        }
+        // A harmless custom name stays legal (the whole point of the setting).
+        let config = identity_config("[provider]\nsession_header = \"x-opencode-session\"\n");
+        assert!(
+            super::provider_identity(Some(&config)).is_ok(),
+            "a non-reserved custom header name is accepted"
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_rejects_per_vendor_placement() {
+        // Every OTHER provider knob lives under `[provider.<vendor>]`, so that
+        // is where an operator naturally writes the identity pair. Nothing
+        // reads it there; failing startup names the correct key instead of
+        // leaving a header that looks configured and never arrives.
+        for fragment in [
+            "[provider.deepseek]\nuser_agent = \"shadow/1.0\"\n",
+            "[provider.openai]\nsession_header = \"x-opencode-session\"\n",
+        ] {
+            let config = identity_config(fragment);
+            let err = super::provider_identity(Some(&config)).expect_err("misplaced key rejected");
+            assert!(
+                err.contains("top-level"),
+                "the diagnostic says where the key belongs: {err}"
+            );
+        }
+        // The same value at the top level is accepted (the intended shape).
+        let config = identity_config(
+            "[provider]\nuser_agent = \"shadow/1.0\"\n[provider.deepseek]\nmodel = \"m\"\n",
+        );
+        assert!(
+            super::provider_identity(Some(&config)).is_ok(),
+            "vendor tables without the identity keys stay fine"
+        );
     }
 }
