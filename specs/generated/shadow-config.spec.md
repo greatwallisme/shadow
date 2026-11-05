@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG, REQ-SHADOW-DEBUG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG, REQ-SHADOW-050-CONFIG, REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
@@ -591,3 +591,23 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
     - 缺失根跳过而非整体失败：启动成功，存在的根照常上报变更
     - 结构性事件重挂牌：只有结构性事件触发重挂牌（数据写不触发）；重链后的编辑仍被上报（零事件即 2026-10-29 缺陷）
     - 等待语义区分超时与断连：安静是超时（继续等）、变更返回路径、通道关闭是断连
+
+### Rule: provider-client-identity — 客户端身份配置
+
+场景: 身份键解析与校验
+  测试:
+    过滤: test_provider_identity_absent_is_none
+    过滤: test_provider_identity_reads_top_level_keys
+    过滤: test_provider_identity_blank_values_are_unset
+    过滤: test_provider_identity_rejects_invalid_header_name
+    过滤: test_provider_identity_rejects_header_value_control_chars
+    过滤: test_provider_identity_rejects_non_string_keys
+  层级: 单元
+  假设 `[provider]` 分别缺席两个键、配置合法值、配置空白值、配置含空格的非法头名、配置含换行的 UA、配置非字符串值
+  当 解析 provider 身份配置
+  那么 以下各条同时成立：
+    - 两个键都缺席时返回 unset，不发明默认 UA 或默认头名
+    - 合法值原样返回，头名保留 operator 的拼写
+    - 空白值按未配置处理（不发送空头）
+    - 非法头名与含控制字符的 UA 返回点名 `provider.<key>` 的分类错误，不静默回落
+    - 非字符串值返回点名键与合法类型的分类错误

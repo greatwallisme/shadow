@@ -217,6 +217,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         }
     }
 
@@ -260,6 +261,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let report = request_report(&request, DebugLevel::Verbose);
         assert!(

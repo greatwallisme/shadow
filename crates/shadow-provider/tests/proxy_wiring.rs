@@ -111,6 +111,7 @@ async fn test_provider_client_uses_proxy() {
         max_tokens: None,
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     };
     let _ = provider.stream_chat(request).await;
     assert_eq!(

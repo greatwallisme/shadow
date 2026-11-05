@@ -3831,6 +3831,9 @@ impl AgentLoop {
             max_tokens: self.budget.max_output_tokens(),
             stream: true,
             skip_cache_write: self.deps.skip_cache_write(),
+            // The conversation identity the provider adapters put into the
+            // configured session header (REQ-SHADOW-050).
+            session_id: self.deps.context().request_session_id_snapshot(),
         }
     }
 
@@ -3874,6 +3877,7 @@ impl AgentLoop {
             max_tokens: None,
             stream: false,
             skip_cache_write: false,
+            session_id: self.deps.context().request_session_id_snapshot(),
         }
     }
 

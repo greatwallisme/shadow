@@ -1135,6 +1135,15 @@ pub struct SessionFace {
     /// authority. `None` = off, not yet resolved, or the cache predates the
     /// current session id.
     pub session_env_dir: std::sync::Arc<std::sync::RwLock<Option<PathBuf>>>,
+    /// The model-service conversation identity (REQ-SHADOW-050): the value
+    /// the provider adapters put into the configured session header so the
+    /// upstream can route one conversation consistently and reuse its prompt
+    /// cache. Deliberately a SEPARATE cell from [`Self::session_id`]: that
+    /// one addresses the session task store and is absent on delegated
+    /// children, while a child still speaks for the SAME conversation on the
+    /// wire (it inherits this cell's snapshot at spawn). `None` falls back to
+    /// the live session id, so an ordinary session needs no extra wiring.
+    pub request_session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// Whether the operator opted into the harvest chain
     /// (REQ-SHADOW-042-CONFIG): the hooks-apply face mirrors
     /// `[hooks] session_env` here. Resolution is LAZY (see
@@ -1803,6 +1812,26 @@ impl ToolContext {
     #[must_use]
     pub fn session_id_snapshot(&self) -> Option<String> {
         shadow_protocol::lock::read(&self.session.session_id).clone()
+    }
+
+    /// The conversation identity the provider adapters put into their
+    /// configured session header (REQ-SHADOW-050): the explicit cell when a
+    /// subagent inherited one, else the LIVE session id. Reading the live
+    /// cell (rather than snapshotting at assembly) keeps a harness fork
+    /// (`/clear` / `/resume`) reflected in the very next request.
+    #[must_use]
+    pub fn request_session_id_snapshot(&self) -> Option<String> {
+        shadow_protocol::lock::read(&self.session.request_session_id)
+            .clone()
+            .or_else(|| self.session_id_snapshot())
+    }
+
+    /// Pins an explicit conversation identity for this context (REQ-SHADOW-050):
+    /// the subagent spawn face uses it to keep a child's wire requests
+    /// speaking for the parent conversation without giving the child a
+    /// session id (that cell addresses the task store and stays absent).
+    pub fn set_request_session_id(&self, session_id: Option<String>) {
+        *shadow_protocol::lock::write(&self.session.request_session_id) = session_id;
     }
 
     /// Attaches a permission gate (contract 032 shared pipeline).
@@ -3354,7 +3383,11 @@ mod tests {
             ("Gates", 4),
             ("Observers", 8),
             ("Remote", 4),
-            ("SessionFace", 8),
+            // 9 since REQ-SHADOW-050 added `request_session_id` (the
+            // wire-level conversation identity, kept separate from the
+            // session-store id). The guard still pins every field: a
+            // removal drops the count and fails here.
+            ("SessionFace", 9),
             ("CallMeta", 3),
         ] {
             let marker = format!("pub struct {name} {{");

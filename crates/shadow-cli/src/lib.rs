@@ -1354,6 +1354,16 @@ name = "my-project"
 [provider]
 # 默认使用哪家模型厂商：deepseek / openai / anthropic 三选一，写别的会启动报错。
 default = "deepseek"
+# ---- 客户端自我介绍（可选，两家以上共用） ----
+# 有些模型服务要求调用方在 HTTP 头上表明自己是谁（例如 OpenCode Go 要求
+# 客户端使用自己的 User-Agent，而不是通用 SDK 的名字），并给每个对话一个
+# 稳定会话 ID 以便它复用 prompt cache。这两个键是客户端属性，写在本段对
+# 三家厂商一起生效；不写就什么都不发（保持原来的请求形状）。
+# User-Agent 原文，例如 "shadow/0.10.0"。
+# user_agent = "shadow/0.10.0"
+# 承载会话 ID 的头名，值自动为 ses_<本会话 id>。OpenCode Go 用
+# x-opencode-session；重试与标题/压缩摘要等内部请求都带同一个值。
+# session_header = "x-opencode-session"
 
 [provider.deepseek]
 # 这个厂商用的模型名。

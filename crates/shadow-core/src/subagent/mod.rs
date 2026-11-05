@@ -774,6 +774,12 @@ impl SubagentRuntime {
         child_context.set_additional_context(self.context.additional_context().clone());
         child_context.set_ssh(self.context.ssh().cloned());
         child_context.set_ssh_session(self.context.ssh_session().cloned());
+        // REQ-SHADOW-050 (operator decision: a child speaks for the parent
+        // conversation): the wire-level session identity is inherited as a
+        // SNAPSHOT while `session_id` itself stays unset — the child owns no
+        // task store and exports no shell identity, but its provider requests
+        // carry the same routing id the parent's do.
+        child_context.set_request_session_id(self.context.request_session_id_snapshot());
         child_context
             .set_bash_command_prefix(self.context.bash_command_prefix().map(str::to_owned));
         // The identity face (REQ-SHADOW-042-CORE): a child shares the
@@ -1622,6 +1628,9 @@ impl SubagentRuntime {
         // streams on (contract 027 revision 2026-09-29): clone before `new`
         // consumes the handle.
         let summary_provider = Arc::clone(&provider);
+        // The conversation identity the child's summary requests report
+        // (REQ-SHADOW-050) is read BEFORE `context` moves into the loop.
+        let request_session_id = context.request_session_id_snapshot();
         let terminating: Vec<String> = registry
             .names()
             .into_iter()
@@ -1640,6 +1649,7 @@ impl SubagentRuntime {
                 window,
                 max_output,
                 summary_provider,
+                request_session_id,
             )),
             crate::compaction::FileState::default(),
             None,
@@ -3425,6 +3435,7 @@ pub fn wire_runtime_capabilities_tuned(
                 capability_window,
                 capability_max_output,
                 summary_provider,
+                wired.request_session_id_snapshot(),
             )),
             crate::compaction::FileState::default(),
             None,

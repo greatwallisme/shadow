@@ -54,6 +54,7 @@ fn request(messages: Vec<ChatMessage>) -> ChatRequest {
         max_tokens: None,
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     }
 }
 
@@ -888,6 +889,7 @@ fn test_warmup_request_prefix_is_legal() {
         max_tokens: None,
         stream: false,
         skip_cache_write: false,
+        session_id: None,
     };
     let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages on the wire");
@@ -2558,6 +2560,7 @@ fn test_thinking_budget_clamped_below_max_tokens() {
             max_tokens: Some(max_tokens),
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
         assert_eq!(body["max_tokens"], json!(max_tokens));
@@ -2585,6 +2588,7 @@ fn test_thinking_dropped_when_budget_cannot_fit() {
         max_tokens: Some(1_024),
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     };
     let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
     assert!(
@@ -3008,4 +3012,88 @@ fn test_anthropic_body_matches_latched_effort_snapshot() {
     provider
         .latch_config(&next)
         .expect("no flip error on the follow-up request");
+}
+
+// --- REQ-SHADOW-050: client identity headers ---
+
+/// Serves `connections` requests with a 200 (SSE for the real turn, plain
+/// JSON is enough for the warm-up) and returns every raw request in order.
+fn serve_capturing_headers(connections: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&buf).into_owned());
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+        seen
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// One header value out of a captured raw request, case-insensitively.
+fn header_value(raw: &str, name: &str) -> Option<String> {
+    raw.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+#[tokio::test]
+async fn test_anthropic_sends_configured_identity_headers() {
+    // The identity pair is a CLIENT property (REQ-SHADOW-050): the Anthropic
+    // adapter sends it on the warm-up AND on the real request, so a
+    // conversation is never split across two upstream routing identities.
+    let (base_url, thread) = serve_capturing_headers(2);
+    let provider = AnthropicProvider::with_credential(
+        AnthropicConfig {
+            base_url: format!("{base_url}/v1"),
+            user_agent: Some("shadow-test/1.0".to_owned()),
+            session_header: Some("x-opencode-session".to_owned()),
+            ..AnthropicConfig::claude_sonnet()
+        },
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(ChatRequest {
+            session_id: Some("s1".to_owned()),
+            ..request(vec![ChatMessage::text("user", "hi")])
+        })
+        .await
+        .expect("dispatches");
+    // The body is not a real SSE stream (the fixture answers JSON), so drain
+    // whatever the parser yields and only assert on the captured requests.
+    while stream.next().await.is_some() {}
+    let seen = thread.join().expect("server thread joins");
+    assert_eq!(seen.len(), 2, "a warm-up plus the real request");
+    for (index, raw) in seen.iter().enumerate() {
+        assert_eq!(
+            header_value(raw, "user-agent").as_deref(),
+            Some("shadow-test/1.0"),
+            "request {index} carries the configured User-Agent: {raw}"
+        );
+        assert_eq!(
+            header_value(raw, "x-opencode-session").as_deref(),
+            Some("ses_s1"),
+            "request {index} carries the session header: {raw}"
+        );
+    }
 }

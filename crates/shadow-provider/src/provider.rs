@@ -291,6 +291,13 @@ pub struct ChatRequest {
     /// (never serialized), so this cannot break any byte-stable prefix.
     #[serde(skip_serializing)]
     pub skip_cache_write: bool,
+    /// The stable conversation identity the adapters put into the configured
+    /// session header (REQ-SHADOW-050). Transport metadata only: never
+    /// serialized into the body and never part of the cache-prefix
+    /// fingerprint. `None` means the request belongs to no conversation
+    /// (no session header is sent).
+    #[serde(skip_serializing)]
+    pub session_id: Option<String>,
 }
 
 /// A chunk emitted by a provider stream.

@@ -201,6 +201,21 @@ fn provider_base_url(config: Option<&shadow_config::Config>, name: &str) -> Opti
         .map(str::to_owned)
 }
 
+/// Applies the client-identity pair (REQ-SHADOW-050) to one adapter config.
+/// The keys live at the TOP-LEVEL `[provider]` table — identity is a property
+/// of the client, not of a vendor — so one configuration covers whichever
+/// adapter `provider.default` selects. A parse error fails startup instead of
+/// silently sending nothing.
+fn apply_provider_identity<T>(
+    config: Option<&shadow_config::Config>,
+    target: &mut T,
+    set: impl FnOnce(&mut T, Option<String>, Option<String>),
+) -> Result<(), String> {
+    let identity = shadow_config::provider_identity(config)?;
+    set(target, identity.user_agent, identity.session_header);
+    Ok(())
+}
+
 /// Builds the DeepSeek adapter config: model, effort, credential, the
 /// optional `provider.deepseek.base_url` endpoint override, and the
 /// `provider.deepseek.max_retries` dispatch retry count.
@@ -224,6 +239,10 @@ fn deepseek_config(
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "deepseek")?;
     cfg.proxy = shadow_protocol::proxy::active_plan();
+    apply_provider_identity(config, &mut cfg, |cfg, user_agent, session_header| {
+        cfg.user_agent = user_agent;
+        cfg.session_header = session_header;
+    })?;
     Ok(cfg)
 }
 
@@ -253,6 +272,10 @@ fn openai_config(
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "openai")?;
     cfg.proxy = shadow_protocol::proxy::active_plan();
+    apply_provider_identity(config, &mut cfg, |cfg, user_agent, session_header| {
+        cfg.user_agent = user_agent;
+        cfg.session_header = session_header;
+    })?;
     Ok(cfg)
 }
 
@@ -279,6 +302,10 @@ fn anthropic_config(
     }
     cfg.max_retries = shadow_config::provider_max_retries(config, "anthropic")?;
     cfg.proxy = shadow_protocol::proxy::active_plan();
+    apply_provider_identity(config, &mut cfg, |cfg, user_agent, session_header| {
+        cfg.user_agent = user_agent;
+        cfg.session_header = session_header;
+    })?;
     Ok(cfg)
 }
 
@@ -5310,7 +5337,9 @@ pub(crate) async fn maybe_auto_title(
     if matches!(store.session_title(&session_id), Ok(Some(_))) {
         return;
     }
-    let Ok(title) = shadow_core::agent::generate_session_title(provider, &tail).await else {
+    let Ok(title) =
+        shadow_core::agent::generate_session_title(provider, &tail, Some(&session_id)).await
+    else {
         return;
     };
     let event = shadow_protocol::Event {
@@ -7521,6 +7550,113 @@ mod tests {
             "0".to_owned(),
         )])));
         assert!(!crate::project_trusted_from_env(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn test_provider_identity_config_wires_all_adapters() {
+        // REQ-SHADOW-050: the identity pair lives at the TOP-LEVEL
+        // `[provider]` table, so ONE configuration must reach whichever
+        // adapter `provider.default` activates — a per-vendor copy would
+        // let a provider switch silently drop the client identity.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[provider]\nuser_agent = \"shadow/0.10.0\"\nsession_header = \"x-opencode-session\"\n",
+        )
+        .expect("writes toml");
+        let config = loader(&dir);
+        let deepseek =
+            super::deepseek_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                .expect("config builds");
+        assert_eq!(deepseek.user_agent.as_deref(), Some("shadow/0.10.0"));
+        assert_eq!(
+            deepseek.session_header.as_deref(),
+            Some("x-opencode-session")
+        );
+        let openai =
+            super::openai_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                .expect("config builds");
+        assert_eq!(openai.user_agent.as_deref(), Some("shadow/0.10.0"));
+        assert_eq!(openai.session_header.as_deref(), Some("x-opencode-session"));
+        let anthropic =
+            super::anthropic_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                .expect("config builds");
+        assert_eq!(anthropic.user_agent.as_deref(), Some("shadow/0.10.0"));
+        assert_eq!(
+            anthropic.session_header.as_deref(),
+            Some("x-opencode-session")
+        );
+        // Unconfigured: every adapter keeps the pre-requirement wire shape.
+        for (label, user_agent, session_header) in [
+            (
+                "deepseek",
+                super::deepseek_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .user_agent,
+                super::deepseek_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .session_header,
+            ),
+            (
+                "openai",
+                super::openai_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .user_agent,
+                super::openai_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .session_header,
+            ),
+            (
+                "anthropic",
+                super::anthropic_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .user_agent,
+                super::anthropic_config(None, None, shadow_protocol::StartupProfile::Full)
+                    .expect("config builds")
+                    .session_header,
+            ),
+        ] {
+            assert!(user_agent.is_none(), "{label}: no default User-Agent");
+            assert!(
+                session_header.is_none(),
+                "{label}: no default session header"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_identity_config_errors_fail_startup() {
+        // A malformed identity fails assembly instead of sending nothing:
+        // a silently-dropped header would look configured and never arrive.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[provider]\nsession_header = \"not a header name\"\n",
+        )
+        .expect("writes toml");
+        let config = loader(&dir);
+        for (label, error) in [
+            (
+                "deepseek",
+                super::deepseek_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                    .expect_err("invalid header rejected"),
+            ),
+            (
+                "openai",
+                super::openai_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                    .expect_err("invalid header rejected"),
+            ),
+            (
+                "anthropic",
+                super::anthropic_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
+                    .expect_err("invalid header rejected"),
+            ),
+        ] {
+            assert!(
+                error.contains("provider.session_header"),
+                "{label}: the startup error names the key: {error}"
+            );
+        }
     }
 
     #[test]

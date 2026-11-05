@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI]
 ---
 
 ## 意图
@@ -2801,3 +2801,14 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     - fork 不在成功路径上留下孤儿会话
     - 没有零生产调用者的 pub 机制（白名单项均有显式理由）
     - 子进程面 / 进程内面 / 交互面三条长跑入口都在场（手动门，常规测试里被忽略）
+
+### Rule: provider-identity-wiring — 身份配置接线
+
+场景: 三家适配器装配读取同一身份配置
+  测试:
+    过滤: test_provider_identity_config_wires_all_adapters
+    过滤: test_provider_identity_config_errors_fail_startup
+  层级: 单元
+  假设 顶层 `[provider]` 配置了 `user_agent` 与 `session_header`；另一份配置把 `session_header` 写成非法头名
+  当 分别构造 deepseek / openai / anthropic 三个适配器配置
+  那么 三者都携带同一身份配置；非法值在装配期报错而不是静默丢弃

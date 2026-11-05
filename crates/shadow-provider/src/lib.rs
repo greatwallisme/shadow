@@ -20,6 +20,7 @@ pub mod debug;
 pub mod deepseek;
 pub mod effort;
 pub mod error;
+pub mod identity;
 pub mod openai;
 pub mod provider;
 pub mod proxy;
@@ -394,6 +395,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
 
         // deepseek: one connection.
@@ -510,6 +512,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         assert!(
             crate::deepseek::DeepSeekProvider::new(crate::deepseek::DeepSeekConfig::new(
@@ -554,6 +557,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         }
     }
 

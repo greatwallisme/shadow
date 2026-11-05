@@ -425,10 +425,13 @@ impl Compactor {
         context_window: u64,
         max_output_tokens: u64,
         provider: Arc<dyn shadow_provider::Provider>,
+        session_id: Option<String>,
     ) -> Self {
         Self::new(
             ContextBudget::new(context_window, max_output_tokens),
-            Arc::new(LlmSummaryGenerator::new(provider, context_window)),
+            Arc::new(
+                LlmSummaryGenerator::new(provider, context_window).with_session_id(session_id),
+            ),
         )
     }
 

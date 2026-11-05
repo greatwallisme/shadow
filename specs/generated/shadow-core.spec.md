@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE, REQ-SHADOW-050-CORE]
 ---
 
 ## 意图
@@ -4677,3 +4677,18 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 任务存储：行形状固定；任务存储的会话目录是私有的（0600/0700）
     - 代理流与中断：实时流仍发出分片（结构守卫）；中断抢救遵守聚合预算
     - web 工具代理：请求经代理出去（走 proxy 单源）
+
+### Rule: request-session-identity — 请求携带会话身份
+
+场景: 主请求与一次性内部请求都携带会话 id
+  测试:
+    过滤: test_build_request_carries_session_id
+    过滤: test_warm_up_request_carries_session_id
+    过滤: test_title_request_carries_session_id
+    过滤: test_summary_request_carries_session_id
+    过滤: test_collapse_request_carries_session_id
+    过滤: test_clone_request_preserves_session_id
+  层级: 单元
+  假设 一个已绑定 session id 的会话，以及标题、压缩摘要、折叠摘要三条一次性请求路径
+  当 构建 provider 请求
+  那么 每条请求都携带同一个 session id（重试复制也不丢）；没有会话身份时字段为 `None`，不发明 id

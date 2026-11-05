@@ -143,8 +143,11 @@ pub fn crosscheck_audit_report(report: &str) -> Result<(), String> {
 
 /// Clones a staging request for its retry burst: [`ChatRequest`] is not
 /// `Clone` (the tool table would be duplicated wholesale), so the staging
-/// face rebuilds the one field set it owns.
-fn clone_request(request: &ChatRequest) -> ChatRequest {
+/// face rebuilds the one field set it owns. Every transport-side field must
+/// be copied here or a retried attempt silently changes identity
+/// (REQ-SHADOW-050 `session_id` is the one that would split a conversation
+/// across two upstream routes).
+pub(super) fn clone_request(request: &ChatRequest) -> ChatRequest {
     ChatRequest {
         model: request.model.clone(),
         messages: request.messages.clone(),
@@ -152,6 +155,7 @@ fn clone_request(request: &ChatRequest) -> ChatRequest {
         max_tokens: request.max_tokens,
         stream: request.stream,
         skip_cache_write: request.skip_cache_write,
+        session_id: request.session_id.clone(),
     }
 }
 
@@ -640,6 +644,7 @@ impl AgentLoop {
             self.context_window(),
             self.resolved_max_output_tokens(),
             self.provider_handle(),
+            self.deps.context().request_session_id_snapshot(),
         )
     }
 
@@ -1305,6 +1310,7 @@ impl AgentLoop {
             max_tokens: None,
             stream: true,
             skip_cache_write: true,
+            session_id: self.deps.context().request_session_id_snapshot(),
         };
         // The span's summary gets a bounded retry burst (contract 200):
         // three consecutive failures stop staging for THIS turn — the flag

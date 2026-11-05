@@ -43,6 +43,12 @@ pub struct DeepSeekConfig {
     /// `max` (official thinking-mode guide) — so no OpenAI-compatibility
     /// clamp applies (contract 135).
     pub effort: Option<EffortLevel>,
+    /// The `User-Agent` the operator configured under the top-level
+    /// `[provider]` table (REQ-SHADOW-050). `None` sends no User-Agent.
+    pub user_agent: Option<String>,
+    /// The header name that carries `ses_<session id>` on every request
+    /// (REQ-SHADOW-050). `None` sends no session header.
+    pub session_header: Option<String>,
 }
 
 impl DeepSeekConfig {
@@ -58,6 +64,8 @@ impl DeepSeekConfig {
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
             proxy: None,
             effort: None,
+            user_agent: None,
+            session_header: None,
         }
     }
 
@@ -103,15 +111,16 @@ impl DeepSeekProvider {
         // request timeout PLUS the idle window, so it always fires strictly
         // AFTER `with_idle_timeout` — the provider idle wrapper stays the
         // sole idle authority at every config (contract 091/216).
-        let client = crate::proxy::apply(
-            reqwest::Client::builder()
-                .connect_timeout(config.request_timeout)
-                .read_timeout(config.request_timeout + config.stream_idle_timeout),
-            config.proxy.as_ref(),
-        )
-        .expect("the proxy URL passed the protocol parser")
-        .build()
-        .expect("reqwest client builds");
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout);
+        if let Some(user_agent) = config.user_agent.as_deref() {
+            builder = builder.user_agent(user_agent);
+        }
+        let client = crate::proxy::apply(builder, config.proxy.as_ref())
+            .expect("the proxy URL passed the protocol parser")
+            .build()
+            .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: ProviderCapability::deepseek(),
@@ -226,6 +235,7 @@ impl DeepSeekProvider {
         &self,
         body: &serde_json::Value,
         retry_after_slot: &mut Option<Duration>,
+        session_id: Option<&str>,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self
             .config
@@ -239,10 +249,13 @@ impl DeepSeekProvider {
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(key.expose())
+        let request = self.client.post(&url).bearer_auth(key.expose());
+        let request = crate::identity::apply_session_header(
+            request,
+            self.config.session_header.as_deref(),
+            session_id,
+        );
+        let response = request
             .json(&body)
             .send()
             .await
@@ -308,7 +321,13 @@ impl Provider for DeepSeekProvider {
                 crate::debug::request_report(&request, level)
             });
             let body = self.build_body(&request);
-            crate::reliability::run_reliable_dispatch(self, &body, None).await
+            crate::reliability::run_reliable_dispatch(
+                self,
+                &body,
+                None,
+                request.session_id.as_deref(),
+            )
+            .await
         })
     }
 }
@@ -338,8 +357,9 @@ impl crate::reliability::ReliableAdapter for DeepSeekProvider {
         &'a self,
         body: &'a serde_json::Value,
         retry_after: &'a mut Option<Duration>,
+        session_id: Option<&'a str>,
     ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
-        Box::pin(async move { self.attempt_once(body, retry_after).await })
+        Box::pin(async move { self.attempt_once(body, retry_after, session_id).await })
     }
 
     fn parse_stream(&self, response: reqwest::Response) -> crate::reliability::RawChunkStream {
@@ -442,6 +462,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         }
     }
 
@@ -514,6 +535,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let body = provider.build_body(&request);
         assert_eq!(
@@ -868,7 +890,11 @@ mod tests {
                     respond(
                         &mut stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
-                        "data: [DONE]\n\n",
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_cache_hit_tokens\":1,\"prompt_cache_miss_tokens\":2,\"completion_tokens\":1}}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
                     );
                 }
             }
@@ -1195,6 +1221,7 @@ mod contract181_tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let body = provider.build_body(&request);
         let serialized = serde_json::to_string(&body).expect("serializes");
@@ -1223,6 +1250,7 @@ mod contract181_tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let projected = provider.build_body(&plain);
         let direct = serde_json::json!({
@@ -1253,6 +1281,7 @@ mod contract181_tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let body = provider.build_body(&request);
         let serialized = serde_json::to_string(&body).expect("serializes");
@@ -1264,6 +1293,123 @@ mod contract181_tests {
         assert!(
             !serialized.contains("contentParts"),
             "no camelCase parts face: {serialized}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_identity_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use futures::StreamExt;
+
+    use super::{DeepSeekConfig, DeepSeekProvider};
+    use crate::provider::{ChatRequest, Provider};
+
+    /// Reads a client request until the header terminator or EOF.
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("sets timeout");
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            // EOF and a read error both end the capture: the header block
+            // already arrived in either case.
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return buf,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return buf;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a well-framed HTTP/1.1 response and closes the connection.
+    fn respond(stream: &mut std::net::TcpStream, status_line: &str, body: &str) {
+        let response = format!(
+            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+    }
+
+    /// Serves ONE SSE 200 and returns the captured raw request.
+    fn serve_capturing_headers() -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let request = read_request(&mut stream);
+            // A usage-bearing frame: the adapter refuses a stream with no
+            // usage chunk (missing-usage is a typed error), which would mask
+            // the header assertions this fixture exists for.
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_cache_hit_tokens\":1,\"prompt_cache_miss_tokens\":2,\"completion_tokens\":1}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// One header value out of a captured raw request, case-insensitively.
+    fn header_value(raw: &str, name: &str) -> Option<String> {
+        raw.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_sends_configured_identity_headers() {
+        // The identity pair is a CLIENT property (REQ-SHADOW-050), so the
+        // DeepSeek adapter must send it too — one configuration covers
+        // whichever adapter `provider.default` activates.
+        let (base_url, thread) = serve_capturing_headers();
+        let provider = DeepSeekProvider::new(DeepSeekConfig {
+            base_url,
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            user_agent: Some("shadow-test/1.0".to_owned()),
+            session_header: Some("x-opencode-session".to_owned()),
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        });
+        let mut stream = provider
+            .stream_chat(ChatRequest {
+                model: "deepseek-v4-flash".to_owned(),
+                messages: vec![crate::provider::ChatMessage::text("user", "hi")],
+                tools: None,
+                max_tokens: None,
+                stream: true,
+                skip_cache_write: false,
+                session_id: Some("s1".to_owned()),
+            })
+            .await
+            .expect("dispatches");
+        while let Some(item) = stream.next().await {
+            item.expect("chunk ok");
+        }
+        let seen = thread.join().expect("server thread joins");
+        assert_eq!(
+            header_value(&seen, "user-agent").as_deref(),
+            Some("shadow-test/1.0"),
+            "the configured User-Agent reaches the wire: {seen}"
+        );
+        assert_eq!(
+            header_value(&seen, "x-opencode-session").as_deref(),
+            Some("ses_s1"),
+            "the session header carries the ses_ shape: {seen}"
         );
     }
 }

@@ -890,6 +890,7 @@ fn discovery_request() -> shadow_provider::ChatRequest {
         max_tokens: None,
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     }
 }
 
@@ -12189,6 +12190,7 @@ async fn test_threshold_round_lights_compaction_active_flag() {
             120_000,
             crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
             provider,
+            None,
         )),
         crate::compaction::FileState::default(),
         None,
@@ -13014,6 +13016,7 @@ fn test_end_to_end_anthropic_nonempty_messages_after_compact() {
         max_tokens: None,
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     };
     let body = provider.build_body(
         &request,
@@ -13207,6 +13210,7 @@ fn test_end_to_end_anthropic_wire_tools() {
         max_tokens: None,
         stream: true,
         skip_cache_write: false,
+        session_id: None,
     };
     let provider = shadow_provider::anthropic::AnthropicProvider::new(
         shadow_provider::anthropic::AnthropicConfig::claude_sonnet(),
@@ -21032,4 +21036,96 @@ fn test_frozen_prefix_memos_collect_once() {
             );
         }
     }
+}
+
+// --- REQ-SHADOW-050: the conversation identity each request reports ---
+
+#[tokio::test]
+async fn test_build_request_carries_session_id() {
+    // The main turn request reports the conversation identity the provider
+    // adapters put into their session header; an unwired context reports
+    // nothing (never an invented id).
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, Arc::clone(&context));
+    let schema = loop_.schema_bytes();
+    assert_eq!(
+        loop_.build_request(&schema).session_id,
+        None,
+        "an unwired session invents no identity"
+    );
+    context.set_session_id(Some("sess-1".to_owned()));
+    assert_eq!(
+        loop_.build_request(&schema).session_id.as_deref(),
+        Some("sess-1"),
+        "the live session id is the fallback wire identity"
+    );
+    // An explicit request identity wins: the subagent spawn face pins the
+    // parent's conversation while the child's own session id stays unset.
+    context.set_request_session_id(Some("sess-parent".to_owned()));
+    assert_eq!(
+        loop_.build_request(&schema).session_id.as_deref(),
+        Some("sess-parent"),
+        "the explicit conversation identity wins over the session id"
+    );
+}
+
+#[tokio::test]
+async fn test_warm_up_request_carries_session_id() {
+    // The reload face's warm-up request shares the stable prefix, so it must
+    // also share the routing identity — otherwise the warm-up writes under a
+    // different upstream session than the turn that reuses it.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    context.set_session_id(Some("sess-warm".to_owned()));
+    let loop_ = AgentLoop::new(provider, registry, Arc::clone(&context));
+    assert_eq!(
+        loop_.warm_up_request().session_id.as_deref(),
+        Some("sess-warm"),
+        "the warm-up reports the same conversation identity"
+    );
+}
+
+#[tokio::test]
+async fn test_collapse_request_carries_session_id() {
+    // The staged collapse summary is an internal one-shot request for the
+    // SAME conversation (operator decision 2026-11-05), so it must arrive
+    // under that conversation's routing identity.
+    let (cwd, _guard) = temp_cwd();
+    let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+    loop_
+        .tool_context()
+        .set_session_id(Some("sess-collapse".to_owned()));
+    stage_seed_conversation(&mut loop_);
+    loop_.collapse_stage_at_boundary().await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "one staging request");
+    assert_eq!(
+        requests[0].session_id.as_deref(),
+        Some("sess-collapse"),
+        "the collapse summary reports the conversation identity"
+    );
+}
+
+#[tokio::test]
+async fn test_clone_request_preserves_session_id() {
+    // The staging retry burst rebuilds the request field by field; a missed
+    // transport field would silently move the retry to another upstream
+    // routing identity.
+    let mut request = discovery_request();
+    request.session_id = Some("sess-retry".to_owned());
+    let cloned = super::compaction::clone_request(&request);
+    assert_eq!(cloned.session_id.as_deref(), Some("sess-retry"));
+    assert_eq!(cloned.model, request.model);
+    assert_eq!(cloned.skip_cache_write, request.skip_cache_write);
 }

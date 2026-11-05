@@ -1544,6 +1544,83 @@ pub fn provider_stream_max_retries(config: Option<&Config>, provider: &str) -> R
     )
 }
 
+/// The client identity configured at the TOP-LEVEL `[provider]` table
+/// (REQ-SHADOW-050): the User-Agent the model clients introduce themselves
+/// with, and the header name that carries the per-conversation session id.
+///
+/// Both fields are opt-in. `None` means "send nothing", so an unconfigured
+/// shadow keeps the wire shape it had before this requirement — the config
+/// file, not a hidden default, decides whether the client identifies itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderIdentity {
+    /// The `User-Agent` value sent on every model request when configured.
+    pub user_agent: Option<String>,
+    /// The header name carrying `ses_<shadow session id>` on every model
+    /// request when configured (e.g. `x-opencode-session`).
+    pub session_header: Option<String>,
+}
+
+/// Resolves the top-level `[provider] user_agent` / `session_header` keys
+/// (REQ-SHADOW-050). The keys are deliberately NOT per-vendor: identity is a
+/// property of the client, so one configuration applies to whichever
+/// adapter the `provider.default` selection activates.
+///
+/// # Errors
+///
+/// Returns a classified error naming `provider.user_agent` /
+/// `provider.session_header` when the value is not a string, when the
+/// header name is not an RFC 7230 token, or when the User-Agent contains
+/// control characters (CR/LF injection).
+pub fn provider_identity(config: Option<&Config>) -> Result<ProviderIdentity, String> {
+    let Some(config) = config else {
+        return Ok(ProviderIdentity::default());
+    };
+    let user_agent = provider_identity_text(config, "user_agent")?;
+    let session_header = provider_identity_text(config, "session_header")?;
+    if let Some(name) = session_header.as_deref()
+        && !is_http_token(name)
+    {
+        return Err(format!(
+            "provider.session_header must be a valid HTTP header name, got `{name}`"
+        ));
+    }
+    if let Some(value) = user_agent.as_deref()
+        && value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+    {
+        return Err(
+            "provider.user_agent must not contain control characters (CR/LF injection)".to_owned(),
+        );
+    }
+    Ok(ProviderIdentity {
+        user_agent,
+        session_header,
+    })
+}
+
+/// Reads one top-level `provider.<key>` identity string. A blank/whitespace
+/// value is treated as unset (the operator wrote the key but wants nothing
+/// sent), matching the repository's "blank means unconfigured" convention.
+fn provider_identity_text(config: &Config, key: &str) -> Result<Option<String>, String> {
+    match config.get(&format!("provider.{key}")) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) => {
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_owned()))
+        }
+        Some(other) => Err(format!("provider.{key} must be a string, got `{other}`")),
+    }
+}
+
+/// RFC 7230 `token` predicate: the character set a header NAME may use.
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
 /// The resolved `[memory]` auto-memory settings (contract 160): the single
 /// typed source every entry point hands to the memory recaller. Constructed
 /// ONLY by [`resolve_memory_settings`] — the structural guard pins that no
@@ -7823,5 +7900,102 @@ mod workspace_dirs_tests {
                 .contains(shadow_protocol::REDACTED),
             "the display redacts the security-keyed set"
         );
+    }
+
+    // --- REQ-SHADOW-050: client identity configuration ---
+
+    /// Loads a config from a top-level `[provider]` fragment.
+    fn identity_config(global: &str) -> super::Config {
+        let table = toml::from_str(global).expect("global fragment parses");
+        loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("config loads")
+    }
+
+    #[test]
+    fn test_provider_identity_absent_is_none() {
+        // No key, no header: an unconfigured shadow must keep the wire shape
+        // it had before this requirement instead of inventing an identity.
+        let base = loader_with(BTreeMap::new()).load().expect("loads");
+        let identity = super::provider_identity(Some(&base)).expect("resolves");
+        assert_eq!(identity, super::ProviderIdentity::default());
+        assert!(identity.user_agent.is_none());
+        assert!(identity.session_header.is_none());
+        assert_eq!(
+            super::provider_identity(None).expect("resolves"),
+            super::ProviderIdentity::default(),
+            "no config at all resolves to the same unset pair"
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_reads_top_level_keys() {
+        // The keys are TOP-LEVEL `[provider]` entries: one client identity
+        // covers whichever adapter `provider.default` activates.
+        let config = identity_config(
+            "[provider]\nuser_agent = \"shadow/0.10.0\"\nsession_header = \"x-opencode-session\"\n",
+        );
+        let identity = super::provider_identity(Some(&config)).expect("resolves");
+        assert_eq!(identity.user_agent.as_deref(), Some("shadow/0.10.0"));
+        assert_eq!(
+            identity.session_header.as_deref(),
+            Some("x-opencode-session")
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_blank_values_are_unset() {
+        // A key written with only whitespace means "send nothing" — the same
+        // blank-means-unconfigured rule the credential keys follow.
+        let config = identity_config("[provider]\nuser_agent = \"   \"\nsession_header = \"\"\n");
+        let identity = super::provider_identity(Some(&config)).expect("resolves");
+        assert!(identity.user_agent.is_none(), "blank UA is unset");
+        assert!(
+            identity.session_header.is_none(),
+            "blank header name is unset"
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_rejects_invalid_header_name() {
+        // A header name with a space can never reach the wire; refusing it at
+        // startup beats a silent no-op that looks configured.
+        let config = identity_config("[provider]\nsession_header = \"x opencode session\"\n");
+        let err = super::provider_identity(Some(&config)).expect_err("invalid header rejected");
+        assert!(
+            err.contains("provider.session_header"),
+            "the diagnostic names the key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_rejects_header_value_control_chars() {
+        // CR/LF in the UA is header injection: rejected, never trimmed away.
+        let config = identity_config("[provider]\nuser_agent = \"shadow\\r\\nX-Injected: 1\"\n");
+        let err = super::provider_identity(Some(&config)).expect_err("control chars rejected");
+        assert!(
+            err.contains("provider.user_agent"),
+            "the diagnostic names the key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_provider_identity_rejects_non_string_keys() {
+        for (fragment, key) in [
+            ("[provider]\nuser_agent = 3\n", "provider.user_agent"),
+            (
+                "[provider]\nsession_header = [\"a\"]\n",
+                "provider.session_header",
+            ),
+        ] {
+            let config = identity_config(fragment);
+            let err = super::provider_identity(Some(&config)).expect_err("type mismatch rejected");
+            assert!(err.contains(key), "the diagnostic names {key}: {err}");
+            assert!(
+                err.contains("must be a string"),
+                "and the legal type: {err}"
+            );
+        }
     }
 }

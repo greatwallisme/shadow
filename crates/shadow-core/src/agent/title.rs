@@ -60,6 +60,10 @@ pub fn conversation_tail_text(messages: &[ChatMessage]) -> String {
 /// redacted error surface (the caller stays silent by contract — a failed
 /// title generation must never surface as a session event or a notice).
 ///
+/// `session_id` is the conversation identity the request reports
+/// (REQ-SHADOW-050): the title is generated FOR a conversation, so it rides
+/// the same routing identity as that conversation's own turns.
+///
 /// # Errors
 ///
 /// Returns the provider error text when the request fails or the answer
@@ -67,6 +71,7 @@ pub fn conversation_tail_text(messages: &[ChatMessage]) -> String {
 pub async fn generate_session_title(
     provider: Arc<dyn Provider>,
     tail: &str,
+    session_id: Option<&str>,
 ) -> Result<String, String> {
     let request = ChatRequest {
         model: provider.model().to_owned(),
@@ -81,6 +86,7 @@ pub async fn generate_session_title(
         // summary): a title request writes no cache tail in the main
         // conversation's cache namespace.
         skip_cache_write: true,
+        session_id: session_id.map(str::to_owned),
     };
     let mut streaming = super::stream_with_param_tolerance(&provider, &request, |_| {})
         .await
@@ -179,5 +185,96 @@ mod tests {
         );
         assert!(clean_title("   ").is_none());
         assert!(clean_title("{\"title\": \"\"}").is_none());
+    }
+
+    /// A provider that records the request it received and answers with a
+    /// fixed title — the capture face for the request-shape assertions.
+    #[derive(Debug)]
+    struct RecordingTitleProvider {
+        requests: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+
+    impl RecordingTitleProvider {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Provider for RecordingTitleProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "title-model"
+        }
+
+        fn name(&self) -> &'static str {
+            "recording-title"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<shadow_provider::Streaming, ProviderError>>
+        {
+            self.requests.lock().expect("requests").push(request);
+            let chunks = vec![
+                Ok(ProviderChunk::Text {
+                    text: "Fix the watcher race".to_owned(),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                    completion_tokens: 4,
+                }),
+            ];
+            Box::pin(async move {
+                Ok(Box::pin(futures::stream::iter(chunks)) as shadow_provider::Streaming)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_title_request_carries_session_id() {
+        // REQ-SHADOW-050 (operator decision: internal one-shot requests carry
+        // the SAME conversation id): the title is generated FOR a
+        // conversation, so it reports that conversation's routing identity.
+        let provider = Arc::new(RecordingTitleProvider::new());
+        let title = generate_session_title(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            "hello there",
+            Some("sess-title"),
+        )
+        .await
+        .expect("title generates");
+        assert_eq!(title, "Fix the watcher race");
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].session_id.as_deref(),
+            Some("sess-title"),
+            "the title request reports the conversation identity"
+        );
+        assert!(
+            requests[0].skip_cache_write,
+            "the anti-pollution flag is unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_title_request_without_session_id_reports_none() {
+        // No conversation wired: the request reports nothing rather than
+        // inventing an identity the upstream would route on.
+        let provider = Arc::new(RecordingTitleProvider::new());
+        generate_session_title(Arc::clone(&provider) as Arc<dyn Provider>, "hello", None)
+            .await
+            .expect("title generates");
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests[0].session_id, None);
     }
 }

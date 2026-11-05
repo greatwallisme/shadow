@@ -96,6 +96,12 @@ pub struct AnthropicConfig {
     /// thinking `budget_tokens` ladder — the Messages API has no independent
     /// effort parameter (contract 094).
     pub effort: Option<EffortLevel>,
+    /// The `User-Agent` the operator configured under the top-level
+    /// `[provider]` table (REQ-SHADOW-050). `None` sends no User-Agent.
+    pub user_agent: Option<String>,
+    /// The header name that carries `ses_<session id>` on every request
+    /// (REQ-SHADOW-050). `None` sends no session header.
+    pub session_header: Option<String>,
 }
 
 impl AnthropicConfig {
@@ -113,6 +119,8 @@ impl AnthropicConfig {
             api_version: "2023-06-01".to_owned(),
             thinking: false,
             effort: None,
+            user_agent: None,
+            session_header: None,
         }
     }
 
@@ -300,15 +308,16 @@ impl AnthropicProvider {
         // it always fires strictly AFTER `with_idle_timeout` — the provider
         // idle wrapper stays the sole idle authority at every config
         // (contract 091/216).
-        let client = crate::proxy::apply(
-            reqwest::Client::builder()
-                .connect_timeout(config.request_timeout)
-                .read_timeout(config.request_timeout + config.stream_idle_timeout),
-            config.proxy.as_ref(),
-        )
-        .expect("the proxy URL passed the protocol parser")
-        .build()
-        .expect("reqwest client builds");
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout);
+        if let Some(user_agent) = config.user_agent.as_deref() {
+            builder = builder.user_agent(user_agent);
+        }
+        let client = crate::proxy::apply(builder, config.proxy.as_ref())
+            .expect("the proxy URL passed the protocol parser")
+            .build()
+            .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: anthropic_capability(),
@@ -623,6 +632,7 @@ impl AnthropicProvider {
         &self,
         body: &Value,
         retry_after_slot: &mut Option<Duration>,
+        session_id: Option<&str>,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self
             .config
@@ -633,11 +643,17 @@ impl AnthropicProvider {
         // double-slash path (`v1//v1/messages`) that strict endpoints reject
         // (contract 052).
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
-        let response = self
+        let request = self
             .client
             .post(&url)
             .header("x-api-key", key.expose())
-            .header("anthropic-version", &self.config.api_version)
+            .header("anthropic-version", &self.config.api_version);
+        let request = crate::identity::apply_session_header(
+            request,
+            self.config.session_header.as_deref(),
+            session_id,
+        );
+        let response = request
             .json(body)
             .send()
             .await
@@ -763,7 +779,13 @@ impl AnthropicProvider {
             ));
         }
         let mut warmup_retry_after: Option<Duration> = None;
-        let result = self.attempt_once(&body, &mut warmup_retry_after).await;
+        let result = self
+            .attempt_once(
+                &body,
+                &mut warmup_retry_after,
+                request.session_id.as_deref(),
+            )
+            .await;
         // One critical section flips the warm-up status and (on failure)
         // releases the latch atomically — no observer can catch the pair
         // half-updated.
@@ -902,7 +924,13 @@ impl Provider for AnthropicProvider {
             crate::debug::report(&self.debug_sink, |level| {
                 crate::debug::request_report(&request, level)
             });
-            crate::reliability::run_reliable_dispatch(self, &body, None).await
+            crate::reliability::run_reliable_dispatch(
+                self,
+                &body,
+                None,
+                request.session_id.as_deref(),
+            )
+            .await
         })
     }
 }
@@ -932,8 +960,9 @@ impl crate::reliability::ReliableAdapter for AnthropicProvider {
         &'a self,
         body: &'a Value,
         retry_after: &'a mut Option<Duration>,
+        session_id: Option<&'a str>,
     ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
-        Box::pin(async move { self.attempt_once(body, retry_after).await })
+        Box::pin(async move { self.attempt_once(body, retry_after, session_id).await })
     }
 
     fn parse_stream(&self, response: reqwest::Response) -> crate::reliability::RawChunkStream {

@@ -68,6 +68,13 @@ pub struct OpenAIProviderConfig {
     /// an embedder or assembly overrides it, the default is the HLD
     /// constant.
     pub max_retries: u32,
+    /// The `User-Agent` the operator configured under the top-level
+    /// `[provider]` table (REQ-SHADOW-050). `None` sends no User-Agent at
+    /// all — the wire shape an unconfigured shadow always had.
+    pub user_agent: Option<String>,
+    /// The header name that carries `ses_<session id>` on every request
+    /// (REQ-SHADOW-050). `None` sends no session header.
+    pub session_header: Option<String>,
 }
 
 impl OpenAIProviderConfig {
@@ -85,6 +92,8 @@ impl OpenAIProviderConfig {
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: crate::STREAM_IDLE_TIMEOUT,
             max_retries: OPENAI_DEFAULT_MAX_RETRIES,
+            user_agent: None,
+            session_header: None,
         }
     }
 
@@ -166,15 +175,18 @@ impl OpenAIProvider {
         // it always fires strictly AFTER `with_idle_timeout` — the provider
         // idle wrapper stays the sole idle authority at every config
         // (contract 091/216).
-        let client = crate::proxy::apply(
-            reqwest::Client::builder()
-                .connect_timeout(config.request_timeout)
-                .read_timeout(config.request_timeout + config.stream_idle_timeout),
-            config.proxy.as_ref(),
-        )
-        .expect("the proxy URL passed the protocol parser")
-        .build()
-        .expect("reqwest client builds");
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout);
+        // Client identity (REQ-SHADOW-050): the User-Agent is a property of
+        // the client, so it rides the shared client instead of every request.
+        if let Some(user_agent) = config.user_agent.as_deref() {
+            builder = builder.user_agent(user_agent);
+        }
+        let client = crate::proxy::apply(builder, config.proxy.as_ref())
+            .expect("the proxy URL passed the protocol parser")
+            .build()
+            .expect("reqwest client builds");
         Self {
             config: Arc::new(config),
             capability: ProviderCapability::openai(),
@@ -312,6 +324,7 @@ impl OpenAIProvider {
         &self,
         body: &Value,
         retry_after_slot: &mut Option<Duration>,
+        session_id: Option<&str>,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self
             .config
@@ -325,10 +338,13 @@ impl OpenAIProvider {
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(key.expose())
+        let request = self.client.post(&url).bearer_auth(key.expose());
+        let request = crate::identity::apply_session_header(
+            request,
+            self.config.session_header.as_deref(),
+            session_id,
+        );
+        let response = request
             .json(body)
             .send()
             .await
@@ -411,7 +427,13 @@ impl Provider for OpenAIProvider {
                 crate::debug::request_report(&request, level)
             });
             let body = self.build_body(&request);
-            crate::reliability::run_reliable_dispatch(self, &body, None).await
+            crate::reliability::run_reliable_dispatch(
+                self,
+                &body,
+                None,
+                request.session_id.as_deref(),
+            )
+            .await
         })
     }
 }
@@ -441,9 +463,10 @@ impl crate::reliability::ReliableAdapter for OpenAIProvider {
         &'a self,
         body: &'a Value,
         retry_after: &'a mut Option<Duration>,
+        session_id: Option<&'a str>,
     ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
         Box::pin(async move {
-            let result = self.attempt_once(body, retry_after).await;
+            let result = self.attempt_once(body, retry_after, session_id).await;
             if let Err(ProviderError::ParamRejected { param }) = &result {
                 // The adapter's discovery arm already recorded the capability;
                 // the operator-facing trace records the adaptation itself.
@@ -818,6 +841,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         }
     }
 
@@ -1728,6 +1752,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let body = provider.build_body(&request);
         let messages = body["messages"].as_array().expect("messages array");
@@ -1770,6 +1795,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let projected = super::project_messages(&request.messages);
         assert_eq!(projected.len(), 1);
@@ -1809,6 +1835,7 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let projected = super::project_messages(&request.messages);
         let serialized = serde_json::to_string(&projected).unwrap_or_default();
@@ -1831,12 +1858,218 @@ mod tests {
             max_tokens: None,
             stream: true,
             skip_cache_write: false,
+            session_id: None,
         };
         let projected_user = super::project_messages(&user_parts.messages);
         let user_serialized = serde_json::to_string(&projected_user).unwrap_or_default();
         assert!(
             !user_serialized.contains("content_parts"),
             "the internal field never reaches the wire: {user_serialized}"
+        );
+    }
+
+    // --- REQ-SHADOW-050: client identity headers ---
+
+    /// Answers `statuses` in order (one connection each, `OK_SSE_BODY` on a
+    /// 200) and returns every request's raw header block in arrival order.
+    fn serve_capturing_headers(
+        statuses: Vec<&'static str>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::with_capacity(statuses.len());
+            for status in statuses {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let request = read_request(&mut stream);
+                seen.push(String::from_utf8_lossy(&request).into_owned());
+                respond(&mut stream, status, OK_SSE_BODY);
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// One header value out of a captured raw request, case-insensitively.
+    fn header_value(raw: &str, name: &str) -> Option<String> {
+        raw.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    /// A request carrying the given conversation identity.
+    fn request_with_session(session_id: Option<&str>) -> ChatRequest {
+        ChatRequest {
+            session_id: session_id.map(str::to_owned),
+            ..mock_request()
+        }
+    }
+
+    /// A provider over `base_url` with the identity pair configured.
+    fn identity_provider(base_url: String) -> OpenAIProvider {
+        OpenAIProvider::new(OpenAIProviderConfig {
+            base_url,
+            api_key: Some(Secret::new("test-key".to_owned())),
+            user_agent: Some("shadow-test/1.0".to_owned()),
+            session_header: Some("x-opencode-session".to_owned()),
+            ..OpenAIProviderConfig::new("gpt-5")
+        })
+    }
+
+    /// Drains a stream to completion so the request really reaches the wire.
+    async fn collect(mut stream: crate::provider::Streaming) {
+        while let Some(item) = stream.next().await {
+            item.expect("chunk ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_openai_sends_configured_identity_headers() {
+        // The operator's configured User-Agent and the session header both
+        // reach the wire; the session value is the documented `ses_` shape.
+        let (base_url, thread) =
+            serve_capturing_headers(vec!["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"]);
+        let provider = identity_provider(base_url);
+        collect(
+            provider
+                .stream_chat(request_with_session(Some("s1")))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        let seen = thread.join().expect("server thread joins");
+        assert_eq!(
+            header_value(&seen[0], "user-agent").as_deref(),
+            Some("shadow-test/1.0"),
+            "the configured User-Agent reaches the wire: {}",
+            seen[0]
+        );
+        assert_eq!(
+            header_value(&seen[0], "x-opencode-session").as_deref(),
+            Some("ses_s1"),
+            "the session header carries the documented ses_ shape: {}",
+            seen[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_without_identity_config_sends_no_identity_headers() {
+        // Zero-config endpoints keep the pre-requirement wire shape: no
+        // User-Agent and no session header when the operator configured none.
+        let (base_url, thread) =
+            serve_capturing_headers(vec!["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"]);
+        let provider = provider_at(base_url);
+        collect(
+            provider
+                .stream_chat(request_with_session(Some("s1")))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        let seen = thread.join().expect("server thread joins");
+        assert!(
+            header_value(&seen[0], "user-agent").is_none(),
+            "an unconfigured client sends no User-Agent: {}",
+            seen[0]
+        );
+        assert!(
+            header_value(&seen[0], "x-opencode-session").is_none(),
+            "an unconfigured client sends no session header: {}",
+            seen[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_session_header_stable_across_retries() {
+        // One dispatch cycle keeps ONE routing identity: the retry after a
+        // 429 must repeat the exact same session value (a per-attempt fresh
+        // id would split the conversation across two upstream routes).
+        let (base_url, thread) = serve_capturing_headers(vec![
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+        ]);
+        let provider = identity_provider(base_url);
+        collect(
+            provider
+                .stream_chat(request_with_session(Some("retry-1")))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        let seen = thread.join().expect("server thread joins");
+        assert_eq!(seen.len(), 2, "a 429 then a 200 means two attempts");
+        let first = header_value(&seen[0], "x-opencode-session");
+        assert_eq!(first.as_deref(), Some("ses_retry-1"));
+        assert_eq!(
+            header_value(&seen[1], "x-opencode-session"),
+            first,
+            "the retry repeats the same session value"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_session_header_follows_each_request() {
+        // `serve` shares one provider across conversations, so the session
+        // value must ride the REQUEST: two conversations can never collapse
+        // onto one routing identity.
+        let (base_url, thread) = serve_capturing_headers(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+        ]);
+        let provider = identity_provider(base_url);
+        collect(
+            provider
+                .stream_chat(request_with_session(Some("a")))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        collect(
+            provider
+                .stream_chat(request_with_session(Some("b")))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        let seen = thread.join().expect("server thread joins");
+        assert_eq!(
+            header_value(&seen[0], "x-opencode-session").as_deref(),
+            Some("ses_a")
+        );
+        assert_eq!(
+            header_value(&seen[1], "x-opencode-session").as_deref(),
+            Some("ses_b"),
+            "the second conversation reports its own id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_session_header_omitted_without_session_id() {
+        // No conversation identity means no session header: the adapter must
+        // not invent a throwaway id. The client identity (UA) still applies.
+        let (base_url, thread) =
+            serve_capturing_headers(vec!["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"]);
+        let provider = identity_provider(base_url);
+        collect(
+            provider
+                .stream_chat(request_with_session(None))
+                .await
+                .expect("dispatches"),
+        )
+        .await;
+        let seen = thread.join().expect("server thread joins");
+        assert!(
+            header_value(&seen[0], "x-opencode-session").is_none(),
+            "a request with no conversation sends no session header: {}",
+            seen[0]
+        );
+        assert_eq!(
+            header_value(&seen[0], "user-agent").as_deref(),
+            Some("shadow-test/1.0"),
+            "the client identity is independent of the conversation identity"
         );
     }
 }

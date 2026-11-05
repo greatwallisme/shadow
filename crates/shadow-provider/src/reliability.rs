@@ -80,6 +80,7 @@ pub trait ReliableAdapter {
         &'a self,
         body: &'a serde_json::Value,
         retry_after: &'a mut Option<Duration>,
+        session_id: Option<&'a str>,
     ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>>;
 
     /// Parses an accepted response's body into the raw chunk stream.
@@ -113,6 +114,10 @@ impl std::fmt::Debug for DispatchOutcome {
 /// (contract 191: the body is fixed across retry attempts, so re-serializing
 /// the whole message history per attempt is pure waste).
 ///
+/// `session_id` is the conversation identity the adapter may put into its
+/// configured session header (REQ-SHADOW-050). The envelope forwards the SAME
+/// value to every retry so one dispatch cycle keeps one routing identity.
+///
 /// The returned stream is the success arm wrapped in, in order: the idle
 /// window, the breaker-outcome recorder and the debug reporting stream. A
 /// stream that yields an error records a breaker FAILURE, and a stream that
@@ -128,6 +133,7 @@ pub async fn run_reliable_dispatch<A>(
     adapter: &A,
     body: &serde_json::Value,
     rejected: Option<&'static str>,
+    session_id: Option<&str>,
 ) -> Result<Streaming, ProviderError>
 where
     A: ReliableAdapter,
@@ -158,7 +164,7 @@ where
         if !breaker_allows_dispatch(breaker) {
             return Err(ProviderError::CircuitOpen);
         }
-        match adapter.attempt(body, &mut retry_after).await {
+        match adapter.attempt(body, &mut retry_after, session_id).await {
             Ok(response) => {
                 let stream = adapter.parse_stream(response);
                 let wrapped = crate::with_breaker_outcome(
@@ -305,6 +311,7 @@ mod tests {
             &'a self,
             _body: &'a serde_json::Value,
             _retry_after: &'a mut Option<Duration>,
+            _session_id: Option<&'a str>,
         ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ProviderError>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let next = self
@@ -354,7 +361,7 @@ mod tests {
                 }),
             ],
         );
-        let result = run_reliable_dispatch(&adapter, &body(), None).await;
+        let result = run_reliable_dispatch(&adapter, &body(), None, None).await;
         assert_eq!(adapter.calls(), 3, "one initial attempt plus two retries");
         match result.err() {
             Some(ProviderError::RateLimited { status, message }) => {
@@ -370,7 +377,7 @@ mod tests {
         // A permanent client error is never a capacity failure (contract 045):
         // it neither consumes retry budget nor advances the breaker.
         let adapter = Scripted::new(3, vec![Err(ProviderError::Auth("bad key".to_owned()))]);
-        let result = run_reliable_dispatch(&adapter, &body(), None).await;
+        let result = run_reliable_dispatch(&adapter, &body(), None, None).await;
         assert_eq!(adapter.calls(), 1, "auth never retries");
         assert!(matches!(result, Err(ProviderError::Auth(_))));
         assert!(
@@ -383,7 +390,7 @@ mod tests {
     async fn test_rejected_param_spends_no_retry_budget() {
         // A discovery the caller already recorded dispatches nothing at all.
         let adapter = Scripted::new(3, vec![]);
-        let result = run_reliable_dispatch(&adapter, &body(), Some("prompt_cache_key")).await;
+        let result = run_reliable_dispatch(&adapter, &body(), Some("prompt_cache_key"), None).await;
         assert_eq!(
             adapter.calls(),
             0,
@@ -406,7 +413,7 @@ mod tests {
                 breaker.record_failure();
             }
         }
-        let result = run_reliable_dispatch(&adapter, &body(), None).await;
+        let result = run_reliable_dispatch(&adapter, &body(), None, None).await;
         assert_eq!(adapter.calls(), 0, "an open breaker dispatches nothing");
         assert!(matches!(result, Err(ProviderError::CircuitOpen)));
     }

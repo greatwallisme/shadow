@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-provider"
 tags: [capability]
-satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
+satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025, REQ-SHADOW-050-PROVIDER]
 ---
 
 ## 意图
@@ -1197,3 +1197,33 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
   那么 以下各条同时成立：
     - 图像工具结果成块：该结果序列化成 tool_result 块，其内是 image 块（不塞进文本）
     - usage 映射：input / cache_read / output 三项按官方语义对应（缓存命中单独一列，不与 input 相加）
+
+### Rule: client-identity-headers — 客户端身份头
+
+场景: 配置身份后三家适配器都发送 UA 与会话头
+  测试:
+    过滤: test_openai_sends_configured_identity_headers
+    过滤: test_deepseek_sends_configured_identity_headers
+    过滤: test_anthropic_sends_configured_identity_headers
+  层级: 集成
+  假设 三家适配器各自配置 `user_agent = "shadow-test/1.0"` 与 `session_header = "x-opencode-session"`，请求携带 session id `s1`
+  当 发起一次流式请求并抓取请求头
+  那么 三家请求都携带 `User-Agent: shadow-test/1.0` 与 `x-opencode-session: ses_s1`
+
+场景: 未配置身份时不发送身份头
+  测试:
+    过滤: test_openai_without_identity_config_sends_no_identity_headers
+  层级: 集成
+  假设 OpenAI 兼容适配器未配置 `user_agent` 与 `session_header`
+  当 发起一次流式请求并抓取请求头
+  那么 请求不携带 `User-Agent`，也不携带 `x-opencode-session`（既有 wire 形状不变）
+
+场景: 会话头按请求取值且重试稳定
+  测试:
+    过滤: test_openai_session_header_stable_across_retries
+    过滤: test_openai_session_header_follows_each_request
+    过滤: test_session_header_omitted_without_session_id
+  层级: 集成
+  假设 首次请求返回 429 后重试成功；两个连续请求携带不同 session id；配置了会话头但请求没有 session id
+  当 抓取每次尝试的请求头
+  那么 同一请求的重试使用同一头值；两个会话的值不同；没有 session id 时不发送会话头（不发明临时 id）

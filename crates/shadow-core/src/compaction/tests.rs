@@ -2099,6 +2099,10 @@ use std::sync::Mutex;
 #[derive(Debug, Default)]
 struct SummaryScriptedProvider {
     requests: Mutex<Vec<(Vec<ChatMessage>, bool)>>,
+    /// The conversation identity each request carried (REQ-SHADOW-050),
+    /// recorded separately so the message/skip-cache tuple shape every
+    /// existing assertion reads stays untouched.
+    session_ids: Mutex<Vec<Option<String>>>,
     responses: Mutex<std::collections::VecDeque<Vec<Result<ProviderChunk, ProviderError>>>>,
     connect_errors: Mutex<std::collections::VecDeque<ProviderError>>,
 }
@@ -2125,6 +2129,7 @@ impl SummaryScriptedProvider {
     fn with_responses(responses: Vec<Vec<Result<ProviderChunk, ProviderError>>>) -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            session_ids: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
             connect_errors: Mutex::default(),
         }
@@ -2146,6 +2151,10 @@ impl SummaryScriptedProvider {
 
     fn requested(&self) -> Vec<(Vec<ChatMessage>, bool)> {
         self.requests.lock().expect("requests").clone()
+    }
+
+    fn requested_session_ids(&self) -> Vec<Option<String>> {
+        self.session_ids.lock().expect("session ids").clone()
     }
 }
 
@@ -2171,6 +2180,10 @@ impl Provider for SummaryScriptedProvider {
             .lock()
             .expect("requests")
             .push((request.messages, request.skip_cache_write));
+        self.session_ids
+            .lock()
+            .expect("session ids")
+            .push(request.session_id);
         if let Some(error) = self
             .connect_errors
             .lock()
@@ -2965,4 +2978,43 @@ fn test_partial_prompt_assets_single_source() {
     }
     assert_eq!(super::PartialDirection::From.as_str(), "from");
     assert_eq!(super::PartialDirection::UpTo.as_str(), "up_to");
+}
+
+#[tokio::test]
+async fn test_summary_request_carries_session_id() {
+    // REQ-SHADOW-050 (operator decision: internal one-shot requests carry the
+    // SAME conversation id): a compaction summary belongs to the conversation
+    // it summarizes, so it must not arrive as a different routing identity.
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text("summarized"));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000)
+            .with_session_id(Some("sess-42".to_owned()));
+    let messages = vec![
+        ChatMessage::text("user", "hello"),
+        ChatMessage::text("assistant", "hi"),
+    ];
+    generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("summary generates");
+    assert_eq!(
+        provider.requested_session_ids(),
+        vec![Some("sess-42".to_owned())],
+        "the summary request reports the conversation identity"
+    );
+}
+
+#[tokio::test]
+async fn test_summary_request_without_session_id_reports_none() {
+    // The generator never invents an identity: an unwired session (tests,
+    // embedders) sends no session header at all.
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text("summarized"));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("summary generates");
+    assert_eq!(provider.requested_session_ids(), vec![None]);
 }
