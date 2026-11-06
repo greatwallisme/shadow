@@ -1208,16 +1208,31 @@ mod batch6_wu1_face_tests {
             index.contains("data-i18n-attr=\"placeholder:composer.placeholder"),
             "the placeholder is localized through the same table"
         );
-        let conn_line = index
-            .split("id=\"conn-state\"")
+        // The live region is the hidden LABEL, not the control: the dot is
+        // also the retry button, and `role="status"` on a button erases its
+        // button role for assistive tech. What NU-7 needs is that state
+        // changes are announced — that is the label's job.
+        let conn_label = index
+            .split("id=\"conn-label\"")
             .nth(1)
-            .expect("conn-state element")
+            .expect("conn-label element")
             .split('\n')
             .next()
             .expect("element line");
         assert!(
-            conn_line.contains("role=\"status\""),
+            conn_label.contains("role=\"status\""),
             "the connection state is a live region (webui NU-7)"
+        );
+        let conn_button = index
+            .split("id=\"conn-state\"")
+            .nth(1)
+            .expect("conn-state element")
+            .split('>')
+            .next()
+            .expect("element attributes");
+        assert!(
+            !conn_button.contains("role=\"status\""),
+            "the retry control keeps its button role: the live region is the label"
         );
     }
 
@@ -1430,6 +1445,29 @@ mod timeline_model_tests {
         assert!(
             src.contains("windowTurns: 30"),
             "the rendered window is a turn count, not a DOM node count"
+        );
+    }
+
+    #[test]
+    fn test_disclosure_overrides_are_scoped_to_the_sessions_id() {
+        // Turn ids restart at `turn-1` per conversation, so the renderer keys
+        // its per-turn overrides by the session the model names; a replay of
+        // another session is what tells it to drop them. Both halves of the
+        // hand-off are pinned: the model carries the key, the replay sets it.
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            model_js().contains("session: function ()")
+                && render_js().contains("function syncSession(model)"),
+            "the model names its session and the renderer reads it"
+        );
+        assert!(
+            app_js.matches("model.reset(sessionId)").count() == 2,
+            "both replay arms (the window and its error path) name the session, \
+             so a switch cannot inherit the previous conversation's disclosure"
+        );
+        assert!(
+            render_js().contains("expandedTurns = {};"),
+            "a session change drops the overrides"
         );
     }
 
@@ -1807,7 +1845,7 @@ mod history_replay_tests {
             assert!(src.contains(name), "the model exposes `{name}`");
         }
         let reset = src
-            .split("function reset()")
+            .split("function reset(sessionId)")
             .nth(1)
             .expect("reset body")
             .split("function removeTurn")

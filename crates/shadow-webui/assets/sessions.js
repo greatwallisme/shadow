@@ -215,11 +215,16 @@
     }
 
     // The heading is the "which conversation am I reading" answer; every path
-    // that changes `currentId` or replaces the row set re-publishes it.
+    // that changes `currentId` or replaces the row set re-publishes it. The
+    // label is the SAME projection the list row uses (one derivation for both
+    // faces); "" means "no session is being read" and the caller picks its own
+    // fallback.
     function publishHeading() {
-      if (typeof opts.onHeading === "function") {
-        opts.onHeading(currentRow());
+      if (typeof opts.onHeading !== "function") {
+        return;
       }
+      var row = currentRow();
+      opts.onHeading(row === null ? "" : displayTitle(row));
     }
 
     function render() {
@@ -433,6 +438,10 @@
         var row = currentRow();
         return row === null ? "" : rowTitle(row);
       },
+      // The label ONE row is rendered with (the topbar heading is the same
+      // projection, so the two faces can never disagree about a session's
+      // name).
+      titleFor: displayTitle,
       currentId: function () {
         return state.currentId;
       },

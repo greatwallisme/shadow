@@ -224,6 +224,11 @@
     // each turn; this set is the reader's override and outlives tier switches
     // (an explicit choice beats a presentation default).
     var expandedTurns = {};
+    // The session the overrides above belong to. Turn ids restart at `turn-1`
+    // in every fresh conversation (the agent's counter resets with it), so an
+    // override left over from the session the reader just left would
+    // force-open or force-close the SAME id in the next one.
+    var drawnSession = null;
     // The presentation tier and the fold timing. Neither changes the DOM
     // structure: they change which turns `data-fold` marks, and reconciliation
     // writes that attribute on the existing sections.
@@ -770,11 +775,20 @@
       head.appendChild(time);
       head.appendChild(summary);
       head.addEventListener("click", function () {
-        if (expandedTurns[turn.id] === true) {
-          delete expandedTurns[turn.id];
-        } else {
-          expandedTurns[turn.id] = true;
+        // A RUNNING turn cannot fold (the tier rules force its body visible),
+        // so a click here has nothing to toggle. Recording an override anyway
+        // would make the turn snap shut the moment it settles — a click with
+        // no visible effect followed by a surprise collapse.
+        var section = head.parentNode;
+        if (section === null || section.getAttribute("data-state") === "running") {
+          return;
         }
+        // Toggle against what is ON SCREEN, not against the override map: a
+        // turn the tier left open has no override yet, and treating "absent"
+        // as "closed" made the first click a no-op (the head of the newest
+        // turn could never be folded).
+        var folded = section.getAttribute("data-fold") === "true";
+        expandedTurns[turn.id] = folded;
         if (drawnModel !== null) {
           schedule(drawnModel);
         }
@@ -1209,12 +1223,26 @@
       updateRailCurrent(model);
     }
 
+    // The reader's disclosure choices belong to ONE conversation: the model
+    // names the session it holds, and a switch (a replay of another id) drops
+    // every override instead of carrying them onto ids that restart at 1.
+    function syncSession(model) {
+      var key = typeof model.session === "function" ? model.session() : "";
+      if (key === drawnSession) {
+        return;
+      }
+      drawnSession = key;
+      expandedTurns = {};
+      expandedTurnId = null;
+    }
+
     function draw() {
       scheduled = false;
       var model = pendingModel;
       if (model === null) {
         return;
       }
+      syncSession(model);
       var windowed = model.windowed();
       if (windowed.turns.length === 0) {
         return;

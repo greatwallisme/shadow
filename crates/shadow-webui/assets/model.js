@@ -73,6 +73,7 @@
 
   function create() {
     var nextId = 1;
+    var sessionKey = "";
     var timeline = {
       turns: [],
       current: null,
@@ -319,7 +320,16 @@
     // Drops every turn. History replay calls this before rebuilding from the
     // file window: patching on top of live-rendered blocks would double every
     // turn the file also carries.
-    function reset() {
+    //
+    // `sessionId` names the conversation the rebuilt turns belong to. Turn
+    // ids restart at `turn-1` in every fresh session, so the renderer needs
+    // this to tell "rebuilding the same conversation" from "a different one"
+    // (an omitted id keeps the current one: a paging rebuild must not drop
+    // the reader's disclosure choices).
+    function reset(sessionId) {
+      if (typeof sessionId === "string" && sessionId !== "") {
+        sessionKey = sessionId;
+      }
       timeline.turns = [];
       timeline.current = null;
       nextId = 1;
@@ -367,6 +377,11 @@
       reset: reset,
       removeTurn: removeTurn,
       findTurn: findTurn,
+      // The conversation the turns in this model belong to ("" until a replay
+      // names one). The renderer keys its disclosure overrides by it.
+      session: function () {
+        return sessionKey;
+      },
       windowed: windowed,
       expandWindow: expandWindow
     };

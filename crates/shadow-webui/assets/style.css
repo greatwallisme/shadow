@@ -2119,7 +2119,11 @@ button.rail-file-row[data-kind="dir"][data-open="true"]::before { content: "▾"
   .sidebar {
     position: absolute;
     left: 0;
-    top: 0;
+    /* BELOW the topbar, not over it: the drawer is 280px wide on the left, the
+       same place the switch that opened it lives. Starting at y=0 painted the
+       drawer over that switch (z-index 25 vs the static topbar), so on a phone
+       the only close path was underneath the thing it had just covered. */
+    top: var(--h-topbar);
     bottom: 0;
     z-index: 25;
     width: var(--w-sidebar);

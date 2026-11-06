@@ -687,18 +687,20 @@ Web 界面上的「新会话」。在此之前，开始一段新对话的唯一�
 答 409，而不是把一个正在跑的回合脚下的会话清掉。响应同时给出新 id 与当前会话指针，客户端一次
 请求即可更新。
 
-场景: 创建新会话并切换驱动目标 等 2 项见证
+场景: 创建新会话并切换驱动目标 等 3 项见证
   标签: critical
   测试:
     过滤: test_new_session_creates_and_switches_the_driven_session
     过滤: test_new_session_requires_the_token
+    过滤: test_new_session_refused_seed_leaves_the_driven_session_untouched
     层级: 集成
-  假设 创建新会话并切换驱动目标：serve 已启动并驱动着一个会话；同一进程上再发一次创建；一次不带 token 的创建
-  当 创建新会话并切换驱动目标：`POST /api/sessions`，随后提交一回合；不带 token 请求同一面
+  假设 创建新会话并切换驱动目标：serve 已启动并驱动着一个会话；同一进程上再发一次创建；一次不带 token 的创建；一个装配侧接线（记忆源重指）会拒绝创建的驱动器
+  当 创建新会话并切换驱动目标：`POST /api/sessions`，随后提交一回合；不带 token 请求同一面；在拒绝型驱动器上创建
   那么 以下各条同时成立：
     - 新文件且已切换：响应 `session_id` 与 `current_session_id` 相等且不等于原会话，store 中确有该文件，列表面的 `current_session_id` 随之为新 id
     - 回合落到新会话：提交的回合**不**落进被离开的会话（其事件数不变），且新会话事件数增长
     - 未认证答 401：这是写面，裸请求不得重指进程后续的追加目标
+    - 接线拒绝即整体拒绝：可失败的接线先于不可逆的对话清空执行，答 409 `seed_failed`（带原话），列表面的 `current_session_id` 与共享指针都仍是原会话
 
 场景: 元信息面发布调试级别
   标签: critical

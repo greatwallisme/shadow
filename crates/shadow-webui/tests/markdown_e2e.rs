@@ -119,24 +119,33 @@ async fn start_serve_config(
     let pointer = serve_harness.session_pointer();
     if turns > 0 {
         let session_id = pointer.read().expect("session pointer").clone();
-        let mut events = Vec::with_capacity(turns * 3);
+        let mut events = Vec::with_capacity(turns * 3 + 1);
         // Built through the wire shape so this fixture needs no clock type:
         // the JSON is exactly what a session file holds.
         for index in 0..turns {
             let turn_id = format!("seed-turn-{index}");
-            for kind in [
-                serde_json::json!({
-                    "type": "turn_started",
-                    "model": "seed-model",
-                    "provider": "seed-provider",
-                }),
-                serde_json::json!({
-                    "type": "assistant_text",
-                    "index": 0,
-                    "text": format!("seed answer {index}"),
-                }),
-                serde_json::json!({ "type": "turn_completed" }),
-            ] {
+            let mut kinds = Vec::with_capacity(4);
+            if index == 0 {
+                // The session's first prompt is a harness-injected skill
+                // envelope (what a real store is full of): `first_prompt` —
+                // and therefore the sidebar's projection — is derived from it.
+                kinds.push(serde_json::json!({
+                    "type": "user_prompt",
+                    "text": "<skill name=\"init\"> # init An instruction file",
+                }));
+            }
+            kinds.push(serde_json::json!({
+                "type": "turn_started",
+                "model": "seed-model",
+                "provider": "seed-provider",
+            }));
+            kinds.push(serde_json::json!({
+                "type": "assistant_text",
+                "index": 0,
+                "text": format!("seed answer {index}"),
+            }));
+            kinds.push(serde_json::json!({ "type": "turn_completed" }));
+            for kind in kinds {
                 let line = serde_json::json!({
                     "seq": 0,
                     "ts": "2026-01-01T00:00:00Z",
@@ -2156,6 +2165,9 @@ fn test_asset_scripts_have_no_inline_ui_strings() {
         ("rail.js", include_str!("../assets/rail.js")),
         ("sessions.js", include_str!("../assets/sessions.js")),
         ("i18n.js", include_str!("../assets/i18n.js")),
+        ("theme.js", include_str!("../assets/theme.js")),
+        ("layout.js", include_str!("../assets/layout.js")),
+        ("settings.js", include_str!("../assets/settings.js")),
     ] {
         // Block comments are documentation, not UI text. Strip them so a
         // CJK sentence explaining the code does not fail the gate.
@@ -4426,6 +4438,36 @@ fn tier_shape(
     page_json(browser, rt, &script)
 }
 
+/// Seeds ONE running turn, clicks its head (which the tier must not fold), then
+/// settles it: the click must not queue a collapse for after the boundary.
+const SEED_RUNNING_TURN_CLICK: &str = r#"(async () => {
+    var transcript = document.getElementById('transcript');
+    transcript.textContent = '';
+    var model = window.ShadowModel.create();
+    var renderer = window.ShadowRender.create();
+    renderer.setTier('standard');
+    model.startTurn('turn-live');
+    model.push('user', { text: 'do the thing' }, 'turn-live');
+    model.appendText('assistant', 'working on it', 'turn-live');
+    renderer.schedule(model);
+    renderer.draw();
+    var turn = transcript.querySelector('[data-turn-id="turn-live"]');
+    turn.querySelector('.turn-head').click();
+    await new Promise(function (r) { setTimeout(r, 120); });
+    var state = {
+      runningFold: turn.getAttribute('data-fold'),
+      bodyVisible: getComputedStyle(turn.querySelector(':scope > .turn-body')).display !== 'none'
+    };
+    model.settleTurn('turn-live');
+    renderer.schedule(model);
+    renderer.draw();
+    await new Promise(function (r) { setTimeout(r, 120); });
+    state.settledFold = transcript
+      .querySelector('[data-turn-id="turn-live"]')
+      .getAttribute('data-fold');
+    return JSON.stringify(state);
+  })()"#;
+
 #[test]
 fn test_webui_density_tiers_are_measurably_different() {
     // The defect this replaces: `compact`, `standard` and `detailed` rendered
@@ -4547,6 +4589,65 @@ fn test_webui_turn_head_opens_and_closes_its_own_turn() {
         "the same head closes it again: {opened}"
     );
     assert!(opened["bodyHiddenAgain"] == true, "{opened}");
+
+    // The OTHER direction: a turn the TIER left open has no override yet, and
+    // reading "no override" as "closed" made the first click a no-op — under
+    // `standard` the newest turn could never be folded at all.
+    let newest = page_json(
+        &mut browser,
+        &rt,
+        r"(async () => {
+            var turns = [].slice.call(document.querySelectorAll('#transcript .turn'));
+            var turn = turns[turns.length - 1];
+            var head = turn.querySelector('.turn-head');
+            var body = turn.querySelector(':scope > .turn-body');
+            var state = {
+              foldedBefore: turn.getAttribute('data-fold'),
+              expandedBefore: head.getAttribute('aria-expanded')
+            };
+            head.click();
+            await new Promise(function (r) { setTimeout(r, 150); });
+            state.foldedAfter = turn.getAttribute('data-fold');
+            state.expandedAfter = head.getAttribute('aria-expanded');
+            state.bodyHidden = getComputedStyle(body).display === 'none';
+            head.click();
+            await new Promise(function (r) { setTimeout(r, 150); });
+            state.reopened = turn.getAttribute('data-fold');
+            return JSON.stringify(state);
+          })()",
+    );
+    assert_eq!(
+        newest["foldedBefore"], "false",
+        "the tier leaves the newest turn open: {newest}"
+    );
+    assert_eq!(newest["expandedBefore"], "true", "and says so: {newest}");
+    assert_eq!(
+        newest["foldedAfter"], "true",
+        "one click folds a turn the tier left open: {newest}"
+    );
+    assert_eq!(
+        newest["expandedAfter"], "false",
+        "the head reports the new state: {newest}"
+    );
+    assert_eq!(newest["bodyHidden"], true, "and the body is gone: {newest}");
+    assert_eq!(
+        newest["reopened"], "false",
+        "the second click reopens it: {newest}"
+    );
+
+    // A RUNNING turn cannot fold, so its head is inert: recording an override
+    // would snap the turn shut the moment it settles, i.e. a click with no
+    // visible effect followed by a surprise collapse.
+    let running = page_json(&mut browser, &rt, SEED_RUNNING_TURN_CLICK);
+    assert_eq!(
+        running["runningFold"], "false",
+        "a running turn is never folded: {running}"
+    );
+    assert_eq!(running["bodyVisible"], true, "{running}");
+    assert_eq!(
+        running["settledFold"], "false",
+        "and the inert click did not queue a collapse for when it settles: {running}"
+    );
 }
 
 #[test]
@@ -4672,6 +4773,22 @@ fn test_webui_debug_entry_is_hidden_at_silent() {
     );
 }
 
+/// Opens the debug drawer from the SETTINGS row and closes it with Escape: the
+/// row lives in a panel that hides itself first, so the drawer's own trigger is
+/// no longer focusable when the focus restore runs.
+const DEBUG_FROM_SETTINGS: &str = r"(() => {
+    document.getElementById('settings-toggle').click();
+    document.getElementById('settings-open-debug').click();
+    var state = {
+      panel: !document.getElementById('debug-panel').hidden,
+      settingsClosed: document.getElementById('settings-panel').hidden
+    };
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    state.panelAfterEscape = document.getElementById('debug-panel').hidden;
+    state.focusAfter = document.activeElement.id;
+    return JSON.stringify(state);
+  })()";
+
 #[test]
 fn test_webui_debug_panel_closes_three_ways() {
     webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
@@ -4758,5 +4875,291 @@ fn test_webui_debug_panel_closes_three_ways() {
     assert!(
         via_close["panel"] == true,
         "the header X closes it: {via_close}"
+    );
+
+    // Opened from the SETTINGS row, the drawer's own trigger closes with the
+    // panel it lives in; restoring focus to it would drop the reader on
+    // <body>. The topbar entry is the nearest still-visible one.
+    let from_settings = page_json(&mut browser, &rt, DEBUG_FROM_SETTINGS);
+    assert_eq!(
+        from_settings["panel"], true,
+        "the settings row opens the drawer: {from_settings}"
+    );
+    assert_eq!(
+        from_settings["settingsClosed"], true,
+        "and closes the settings panel first (two dialogs on a phone leave no way back): {from_settings}"
+    );
+    assert_eq!(
+        from_settings["panelAfterEscape"], true,
+        "Escape closes the drawer: {from_settings}"
+    );
+    assert_eq!(
+        from_settings["focusAfter"], "debug-toggle",
+        "focus lands on a VISIBLE control when the original trigger is back inside a hidden panel: {from_settings}"
+    );
+}
+
+#[test]
+fn test_webui_phone_drawer_keeps_the_topbar_switch_reachable() {
+    // The drawer is 280px wide on the left — where the switch that opened it
+    // lives. While it started at y=0 it painted OVER that switch (z-index 25
+    // against a static topbar), so on a phone the only close path was
+    // underneath the thing it had just covered.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.set_viewport(390, 844))
+        .expect("phone viewport");
+    // The resize debounce (120ms) re-applies the viewport default; land after
+    // it, then put the drawer in a known state instead of assuming one.
+    rt.block_on(browser.evaluate(
+        "new Promise(function (r) { setTimeout(r, 250); }).then(function () { return true; })",
+    ))
+    .expect("settle the relayout");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r"(async () => {
+            var toggle = document.getElementById('sidebar-toggle');
+            var sidebar = document.getElementById('sidebar');
+            var state = { atPhoneWidth: sidebar.getAttribute('data-open') };
+            // Normalise: closed drawer, whatever the two defaults above
+            // resolved to (a stored choice from a previous page can pin it).
+            if (sidebar.getAttribute('data-open') === 'true') {
+              toggle.click();
+              await new Promise(function (r) { setTimeout(r, 250); });
+            }
+            toggle.click();
+            await new Promise(function (r) { setTimeout(r, 250); });
+            var box = toggle.getBoundingClientRect();
+            var hit = document.elementFromPoint(
+              box.left + box.width / 2,
+              box.top + box.height / 2
+            );
+            state.open = sidebar.getAttribute('data-open');
+            state.drawerTop = Math.round(sidebar.getBoundingClientRect().top);
+            state.topbarHeight = Math.round(
+              document.querySelector('.topbar').getBoundingClientRect().height
+            );
+            state.switchReachable = hit === toggle || toggle.contains(hit);
+            toggle.click();
+            await new Promise(function (r) { setTimeout(r, 250); });
+            state.closedAgain = sidebar.getAttribute('data-open');
+            return JSON.stringify(state);
+          })()",
+    );
+    assert_eq!(
+        probe["open"], "true",
+        "the topbar switch opens the drawer on a phone: {probe}"
+    );
+    assert_eq!(
+        probe["drawerTop"], probe["topbarHeight"],
+        "the drawer starts BELOW the topbar, where the switch is: {probe}"
+    );
+    assert_eq!(
+        probe["switchReachable"], true,
+        "the switch that opened the drawer is still the element under the pointer: {probe}"
+    );
+    assert_eq!(
+        probe["closedAgain"], "false",
+        "so the same switch closes it: {probe}"
+    );
+}
+
+#[test]
+fn test_webui_language_switch_keeps_the_column_labels_truthful() {
+    // `localizeDocument` writes every `data-i18n-attr` from its STATIC key, and
+    // the two column switches carry a label that depends on their state. A
+    // language change used to leave a collapsed sidebar advertising "collapse".
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.getElementById('sidebar-toggle').click();
+            document.getElementById('settings-toggle').click();
+            document.querySelector('input[name=lang][value=en]').click();
+            var en = {
+              sidebar: document.getElementById('sidebar-toggle').getAttribute('aria-label'),
+              rail: document.getElementById('rail-toggle').getAttribute('aria-label')
+            };
+            document.querySelector('input[name=lang][value=zh]').click();
+            var zh = {
+              sidebar: document.getElementById('sidebar-toggle').getAttribute('aria-label'),
+              rail: document.getElementById('rail-toggle').getAttribute('aria-label')
+            };
+            return JSON.stringify({ en: en, zh: zh });
+          })()",
+    );
+    assert_eq!(
+        probe["en"]["sidebar"], "Show sidebar",
+        "a collapsed column says what a click will do, not what the static key says: {probe}"
+    );
+    assert_eq!(
+        probe["en"]["rail"], "Hide details panel",
+        "an open column keeps its own label: {probe}"
+    );
+    assert_eq!(
+        probe["zh"]["sidebar"], "展开侧栏",
+        "and the same holds in the other language: {probe}"
+    );
+    assert_eq!(probe["zh"]["rail"], "收起右栏", "{probe}");
+}
+
+#[test]
+fn test_webui_heading_uses_the_sessions_title_projection() {
+    // Two faces, one label. The list row projects a harness envelope into
+    // "Skill: init"; the topbar used to re-derive from the raw string and show
+    // `<skill name="init"> # init …` for the same session. The fixture's first
+    // session opens with exactly such an envelope as its first prompt.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve_with_history(1));
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "document.querySelector('.session-row[aria-current=\"true\"]') !== null",
+        std::time::Duration::from_secs(15),
+    ))
+    .expect("the sidebar lists the driven session");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r#"(() => {
+            var sessions = window.ShadowSessions.create({ token: 'test-token' });
+            var envelope = {
+              id: 'probe',
+              title: null,
+              first_prompt: '<skill name="init"> # init An instruction file',
+              model: 'm',
+              created_at: '2026-01-01T00:00:00Z',
+              modified: '2026-01-01T00:00:00Z',
+              size: 0,
+              event_count: 0,
+              closed: false,
+              parent_id: null
+            };
+            var plan = {
+              id: 'probe-2',
+              title: null,
+              first_prompt: '\u7ee7\u7eed --- [planning-with-files] ACTIVE PLAN',
+              model: 'm',
+              created_at: '2026-01-01T00:00:00Z',
+              modified: '2026-01-01T00:00:00Z',
+              size: 0,
+              event_count: 0,
+              closed: false,
+              parent_id: null
+            };
+            // The LIVE page: the heading and the current row must agree.
+            var heading = document.getElementById('session-heading').textContent;
+            var row = document.querySelector('.session-row[aria-current="true"]');
+            return JSON.stringify({
+              envelope: sessions.titleFor(envelope),
+              plan: sessions.titleFor(plan),
+              raw: sessions.titleFor({ id: 'x', title: null, first_prompt: null }),
+              heading: heading,
+              rowTitle: row === null ? null : row.querySelector('.session-row-title').textContent
+            });
+          })()"#,
+    );
+    assert_eq!(
+        probe["envelope"], "技能：init",
+        "a skill envelope becomes its own label: {probe}"
+    );
+    assert_eq!(
+        probe["plan"], "继续上次的计划",
+        "and so does a planning envelope: {probe}"
+    );
+    assert_eq!(
+        probe["raw"], "未命名会话",
+        "an untouched session is never a UUID: {probe}"
+    );
+    assert_eq!(
+        probe["rowTitle"], "技能：init",
+        "the row shows the projection, not the envelope: {probe}"
+    );
+    assert_eq!(
+        probe["heading"], "技能：init",
+        "and the topbar shows the SAME projection (it used to re-derive and print the raw envelope): {probe}"
+    );
+    assert_eq!(
+        probe["heading"], probe["rowTitle"],
+        "the topbar and the current row render the same label: {probe}"
+    );
+}
+
+#[test]
+fn test_webui_disclosure_overrides_belong_to_one_session() {
+    // Turn ids restart at `turn-1` in every fresh conversation, so an override
+    // left over from the session the reader just left would force-open the
+    // turn with the same id in the new one (the agent's counter resets with the
+    // conversation).
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r#"(async () => {
+            var transcript = document.getElementById('transcript');
+            transcript.textContent = '';
+            var model = window.ShadowModel.create();
+            var renderer = window.ShadowRender.create();
+            renderer.setTier('standard');
+            function seed(sessionId) {
+              model.reset(sessionId);
+              model.startTurn('turn-1');
+              model.push('user', { text: 'first words' }, 'turn-1');
+              model.appendText('assistant', 'an answer', 'turn-1');
+              model.settleTurn('turn-1');
+              model.startTurn('turn-2');
+              model.push('user', { text: 'second words' }, 'turn-2');
+              model.appendText('assistant', 'another answer', 'turn-2');
+              model.settleTurn('turn-2');
+              renderer.schedule(model);
+              renderer.draw();
+            }
+            seed('session-a');
+            var turnOne = transcript.querySelector('[data-turn-id="turn-1"]');
+            turnOne.querySelector('.turn-head').click();
+            await new Promise(function (r) { setTimeout(r, 150); });
+            var openedInA = turnOne.getAttribute('data-fold');
+            // Same ids, different conversation: the reader's choice does not
+            // follow the id.
+            seed('session-b');
+            var reopened = transcript.querySelector('[data-turn-id="turn-1"]');
+            var state = {
+              openedInA: openedInA,
+              foldedInB: reopened.getAttribute('data-fold'),
+              expandedInB: reopened.querySelector('.turn-head').getAttribute('aria-expanded')
+            };
+            // A paging rebuild of the SAME conversation keeps the choice.
+            seed('session-b');
+            state.foldedAfterSameSessionRebuild = transcript
+              .querySelector('[data-turn-id="turn-1"]')
+              .getAttribute('data-fold');
+            return JSON.stringify(state);
+          })()"#,
+    );
+    assert_eq!(
+        probe["openedInA"], "false",
+        "the reader's click opens the turn in the first session: {probe}"
+    );
+    assert_eq!(
+        probe["foldedInB"], "true",
+        "a different session starts from its own default: {probe}"
+    );
+    assert_eq!(
+        probe["expandedInB"], "false",
+        "and the head reports the folder state: {probe}"
+    );
+    assert_eq!(
+        probe["foldedAfterSameSessionRebuild"], "true",
+        "rebuilding the same conversation does not re-open it: {probe}"
     );
 }

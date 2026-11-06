@@ -5421,6 +5421,80 @@ async fn test_new_session_requires_the_token() {
 }
 
 #[tokio::test]
+async fn test_new_session_refused_seed_leaves_the_driven_session_untouched() {
+    // The create runs a side-face wiring step that can refuse. The harness
+    // documents "the previously driven session is untouched in that case", so
+    // the refusal must land BEFORE the irreversible conversation reset — a
+    // cleared conversation re-pointed at an id the process then reports as
+    // failed is the state that claim forbids.
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", Vec::new()));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::builtin::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        false,
+        &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Full,
+    )
+    .expect("session creates")
+    .with_new_session_seed(Arc::new(|_agent, _target| {
+        Err("memory sink unavailable".to_owned())
+    }));
+    let pointer = serve_harness.session_pointer();
+    let original = pointer.read().expect("session pointer").clone();
+    let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = state_with(configured("t"), runner);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+
+    let response = http()
+        .post(format!("http://{addr}/api/sessions?token=t"))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a refused side face is reported, not swallowed"
+    );
+    let body: serde_json::Value = response.json().await.expect("json");
+    assert_eq!(body["error"], "seed_failed", "{body}");
+    assert_eq!(
+        body["reason"], "memory sink unavailable",
+        "the refusal keeps its own words: {body}"
+    );
+
+    assert_eq!(
+        pointer.read().expect("session pointer").as_str(),
+        original,
+        "the shared pointer still names the session we were on"
+    );
+    assert_eq!(
+        context.session_id_snapshot().as_deref(),
+        Some(original.as_str()),
+        "the identity cell still names it too: a conversation cleared and \
+         re-pointed at an id the caller was then refused is the state the \
+         'untouched' claim forbids"
+    );
+}
+
+#[tokio::test]
 async fn test_meta_reports_the_debug_level() {
     // The Web UI's debug entry exists only for a level that emits rows; the
     // level has to reach the client on the one unauthenticated meta face (it

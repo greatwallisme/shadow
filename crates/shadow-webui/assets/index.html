@@ -41,9 +41,12 @@
         <!-- Connection state is a DOT plus an accessible name, not a word: the
              word costs 49px of a 280px column to say something the colour
              already says (clicking it retries right away). -->
-        <button type="button" id="conn-state" class="conn" data-state="disconnected" role="status" aria-label="未连接" data-i18n-attr="aria-label:conn.disconnected">
+        <button type="button" id="conn-state" class="conn" data-state="disconnected" aria-label="未连接" data-i18n-attr="aria-label:conn.disconnected">
           <span class="conn-dot" aria-hidden="true"></span>
-          <span id="conn-label" class="footer-label visually-hidden">未连接</span>
+          <!-- The live region is the hidden LABEL, never the button: a
+               `role="status"` on the button would erase its button role for
+               assistive tech, and this control is also the retry. -->
+          <span id="conn-label" class="footer-label visually-hidden" role="status">未连接</span>
         </button>
         <span id="profile-marker" class="profile minimal" data-i18n="profile.minimal" hidden>精简</span>
         <button type="button" id="settings-toggle" class="icon-button" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-panel" title="设置" data-i18n-attr="aria-label:settings.title;title:settings.title">

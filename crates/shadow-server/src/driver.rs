@@ -603,7 +603,8 @@ impl ServeHarness {
     ///
     /// [`ActivateError::Seed`] when the store cannot create the file or the
     /// injected side-face wiring refuses; the previously driven session is
-    /// untouched in that case.
+    /// untouched in that case (the seed runs FIRST, before anything
+    /// irreversible, so nothing has to be undone).
     pub async fn new_session(&mut self) -> Result<String, ActivateError> {
         let mut guard = self.harness.lock().await;
         let model = guard.model().to_owned();
@@ -611,14 +612,19 @@ impl ServeHarness {
             .store
             .create(&model, self.startup_profile)
             .map_err(|e| ActivateError::Seed(e.to_string()))?;
+        // The only fallible step after the file exists. Running it before the
+        // conversation reset is what makes the documented "untouched on
+        // refusal" true: the reset cannot be undone, and clearing a
+        // conversation for a session the caller was then denied would leave
+        // the driven session's id and its identity cell disagreeing.
+        if let Some(seed) = self.new_session_seed.clone() {
+            seed(guard.agent_mut(), &created).map_err(ActivateError::Seed)?;
+        }
         guard.agent_mut().clear_session();
         // Contract 174: the session-scoped task store keys on the identity
         // cell, so it must follow the switch, or the task tools of the session
         // just left would answer the next turn.
         guard.context().set_session_id(Some(created.clone()));
-        if let Some(seed) = self.new_session_seed.clone() {
-            seed(guard.agent_mut(), &created).map_err(ActivateError::Seed)?;
-        }
         drop(guard);
         created.clone_into(&mut shadow_protocol::lock::write(self.session.as_ref()));
         Ok(created)

@@ -258,14 +258,21 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     - 单一取数入口且无 innerHTML：侧栏脚本只有一个 HTTP 取值函数（token 只在一个地方拼），
       且不出现 `innerHTML`——会话标题来自磁盘，任何 HTML 解释都是一个注入面
 
-场景: 会话行与当前驱动会话
+场景: 会话行与当前驱动会话 等 2 项见证
   测试:
     过滤: test_sessions_js_marks_the_current_session_row
+    过滤: test_webui_heading_uses_the_sessions_title_projection
     层级: 集成
-  假设 一份列表响应，其中 `current_session_id` 指向某一行
+  假设 一份列表响应，其中 `current_session_id` 指向某一行；一份首条提示是 harness 注入信封
+    （`<skill name=…>` / 继续 --- [planning-with-files]）的会话
   当 渲染侧栏
-  那么 那一行带选中态标记，且行文本回落顺序为 标题 → 首条提示 → id（与 CLI picker 同序）；
-    降级的行（oversized/corrupt/too-new）显示其降级原因而不是静默消失
+  那么 以下各条同时成立：
+    - 那一行带选中态标记，且行文本回落顺序为 标题 → 首条提示 → id（与 CLI picker 同序）；
+      降级的行（oversized/corrupt/too-new）显示其降级原因而不是静默消失
+    - 顶栏标题与会话行是**同一个投影**：信封 → 「技能：{name}」/「继续上次的计划」，
+      未命名会话 → 「未命名会话」（绝不是一个 UUID）
+    - 两个面拿的是同一个函数的输出（`ShadowSessions.titleFor`），顶栏不得自己再推导一遍：
+      同一行在两个位置必须逐字相同
 
 ### Rule: history-replay — 刷新与重连按文件窗口重建时间线（Phase 3）
 
@@ -893,19 +900,22 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
     - 主题三态解析：`system` 解析为系统色、`dark` 恒为深色、未知值回落到浅色（不空白）
     - 令牌与原生配色同步：`data-theme` 与 `color-scheme` 同时变成 `dark`/`light`，画布颜色真的改变，偏好写入 `localStorage`
 
-场景: 语言即时切换且保住草稿 等 2 项见证
+场景: 语言即时切换且保住草稿 等 3 项见证
   标签: critical
   测试:
     过滤: test_webui_language_switch_rerenders_and_keeps_the_draft
     过滤: test_asset_scripts_have_no_inline_ui_strings
+    过滤: test_webui_language_switch_keeps_the_column_labels_truthful
     层级: 集成
-  假设 语言即时切换且保住草稿：输入框里有一段草稿；页面以 `?lang=en` 打开
-  当 切到中文，再切回英文
+  假设 语言即时切换且保住草稿：输入框里有一段草稿；页面以 `?lang=en` 打开；侧栏已收起
+  当 切到中文，再切回英文；收起侧栏后切换语言
   那么 以下各条同时成立：
     - 文案真的换了：档位按钮、附件按钮的 `aria-label` 都变成另一语言的表项
     - 草稿仍在：切换不刷新页面，输入框内容原样保留
     - 文档语言同步：`<html lang>` 跟随界面语言
-    - 全部脚本无内联 UI 文案：新增的 `theme.js` / `layout.js` / `settings.js` 也不得含 CJK 字面量
+    - 状态相关标签不被静态键覆盖：收起态侧栏的开关说「展开侧栏 / Show sidebar」，
+      展开态右栏的开关说「收起右栏 / Hide details panel」——语言切换后仍然按当前状态取名
+    - 全部脚本无内联 UI 文案：`theme.js` / `layout.js` / `settings.js` 也在扫描集内，不得含 CJK 字面量
 
 ### Rule: column-layout — 左右栏可收起展开（含窄屏）
 
@@ -915,18 +925,21 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
 修法是把「读者的选择」置于「视口的默认」之上：收起不等于消失——侧栏收成 56px 图标栏，
 新会话、设置、连接状态三个入口都还在；右栏收起为 0 但顶栏开关始终在；窄屏侧栏变抽屉。
 
-场景: 侧栏收起为图标栏、右栏可收起展开且选择持久 等 2 项见证
+场景: 侧栏收起为图标栏、右栏可收起展开且选择持久 等 3 项见证
   标签: critical
   测试:
     过滤: test_webui_columns_collapse_expand_and_persist
+    过滤: test_webui_phone_drawer_keeps_the_topbar_switch_reachable
     过滤: test_webui_debug_entry_is_hidden_at_silent
     层级: 集成
-  假设 侧栏收起为图标栏、右栏可收起展开且选择持久：页面已加载
-  当 点顶栏侧栏开关；点右栏开关两次；刷新页面
+  假设 侧栏收起为图标栏、右栏可收起展开且选择持久：页面已加载；一次 390×844 的手机视口
+  当 点顶栏侧栏开关；点右栏开关两次；刷新页面；在手机视口打开抽屉后取指针下的元素
   那么 以下各条同时成立：
     - 侧栏收起是 56px 图标栏：宽度为 56，齿轮与新会话按钮仍可命中（`offsetParent` 非空）
     - 右栏可关可开：同一个开关关闭后再打开
     - 选择持久：刷新后侧栏仍是收起状态（读者的选择压过视口默认）
+    - 手机抽屉不盖住自己的开关：抽屉从顶栏下沿开始（`top` = 顶栏高度），
+      打开后顶栏开关仍是命中测试命中的元素，因此同一个开关能把抽屉关回去
 
 ### Rule: turn-disclosure — 回合可单独展开，折叠后仍有摘要
 
@@ -938,18 +951,21 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
 修法：回合头本身是按钮（chevron + 摘要 + `aria-expanded`），展开集合按回合记录、独立于档位；
 档位只决定「默认折谁」与「工具体/推理体默认开不开」；动作行恒在。
 
-场景: 回合头单独开合且折叠态带摘要 等 3 项见证
+场景: 回合头单独开合且折叠态带摘要 等 4 项见证
   标签: critical
   测试:
     过滤: test_webui_turn_head_opens_and_closes_its_own_turn
+    过滤: test_webui_disclosure_overrides_belong_to_one_session
     过滤: test_webui_turn_actions_do_not_depend_on_usage
     过滤: test_webui_density_tiers_are_measurably_different
     层级: 集成
-  假设 回合头单独开合且折叠态带摘要：五条已完成的回合（其中偶数条带助手正文，每条带一个工具卡）
-  当 在标准档点击一条折叠回合的头，再点一次；把档位依次切到精简/标准/详细/全部；对一条没有 usage 的回合渲染尾巴
+  假设 回合头单独开合且折叠态带摘要：五条已完成的回合（其中偶数条带助手正文，每条带一个工具卡）；一轮读者点击后再换一段会话（回合 id 从 `turn-1` 重新开始）
+  当 在标准档点击一条折叠回合的头，再点一次；点击档位留下的**展开中**回合头；把档位依次切到精简/标准/详细/全部；对一条没有 usage 的回合渲染尾巴；带着某回合的展开选择换到另一段会话
   那么 以下各条同时成立：
     - 单条开合：点头后该回合 `aria-expanded=true` 且回合体可见，再点一次收回；不改变档位
+    - 展开中的回合也能折起：第一次点击按**屏幕上的状态**取反，档位留下的展开态不能被当成「已折叠」而空点一次（标准档最新回合同样一次点击即可折叠）
     - 折叠态有摘要：折叠时 `.turn-summary` 非空（助手首行或步骤数），展开时清空
+    - 展开选择属于一段会话：换到另一段会话后同 id（`turn-1`…）的回合按新会话的档位默认渲染，同一段会话的翻页重建保留读者的选择
     - 动作与 usage 解耦：没有 usage 的回合仍有 2 个动作、0 个统计药丸
     - 四档可测区分：四档的（可见回合体数, 展开的工具体数, 摘要数）三元组两两不同——精简 0/0/5、标准 1/0/4、详细 3/>0/2、全部 5/>0/0
 

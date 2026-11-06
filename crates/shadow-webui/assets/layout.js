@@ -211,7 +211,19 @@
       },
       // A viewport change re-applies the defaults for a reader who never
       // chose, and leaves a pinned column alone.
-      relayout: applyStored
+      relayout: applyStored,
+      // The column switches carry a label that depends on their STATE
+      // ("collapse" while open, "expand" while closed), so a language change
+      // cannot just re-read the static `data-i18n-attr` key: this re-applies
+      // the label for whatever state each column is in, without moving it.
+      refreshLabels: function () {
+        if (sidebar !== null) {
+          setSidebar(sidebar.getAttribute("data-open") === "true", false);
+        }
+        if (rail !== null) {
+          setRail(rail.getAttribute("data-open") === "true", false);
+        }
+      }
     };
   }
 

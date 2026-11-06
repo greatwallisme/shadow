@@ -246,6 +246,11 @@
   function switchLanguage(next) {
     i18n.set(next);
     localizeDocument();
+    // `localizeDocument` writes every `data-i18n-attr` from its static key, so
+    // the two column switches — whose label depends on whether the column is
+    // open — are left saying "collapse" on a collapsed column. The layout
+    // re-applies its own state to them.
+    layout.refreshLabels();
     if (settings !== null) {
       settings.sync("lang", i18n.lang());
     }
@@ -330,27 +335,18 @@
   }
 
 
-  // The topbar heading names the session being read. Empty title → the id, so
-  // the row is never blank (the store's own fallback chain, then the id).
-  function renderHeading(row) {
+  // The topbar heading names the session being read. The label comes from the
+  // SIDEBAR's own projection (`displayTitle`), never a second derivation: the
+  // first prompt is often a harness envelope, and a heading that re-derived
+  // the raw string read `<skill name="init"> # init …` where the list said
+  // "Skill: init".
+  function renderHeading(text) {
     var heading = document.getElementById("session-heading");
     if (heading === null) {
       return;
     }
-    var text = "";
-    if (row !== null && typeof row === "object") {
-      // The id is the LAST resort, not a title: an untouched session reads as
-      // a UUID in the topbar otherwise (measured on a fresh serve: the heading
-      // was `01a1aeff-2a2f-…`).
-      if (typeof row.title === "string" && row.title !== "") {
-        text = row.title;
-      } else if (typeof row.first_prompt === "string" && row.first_prompt !== "") {
-        text = row.first_prompt;
-      } else {
-        text = t("session.untitled");
-      }
-    }
-    heading.textContent = text === "" ? t("app.brand") : text;
+    var label = typeof text === "string" ? text : "";
+    heading.textContent = label === "" ? t("app.brand") : label;
     heading.setAttribute("title", heading.textContent);
   }
 
@@ -359,8 +355,8 @@
     onOpen: function (sessionId) {
       return replay(sessionId);
     },
-    onHeading: function (row) {
-      renderHeading(row);
+    onHeading: function (title) {
+      renderHeading(title);
     },
     onError: function (error) {
       pushNotice(t("notice.sessionListFailed", { reason: (error && error.code) || "unavailable" }), "notice");
@@ -1004,6 +1000,19 @@
       globalThis.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    // A socket still in CLOSING cannot be reused, and its `onclose` would arm
+    // a SECOND backoff after this call already opened a replacement — two
+    // live sockets, both writing the same model. Detach it first.
+    if (ws !== null) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch (err) {
+        // Already closed: nothing to release.
+      }
+    }
     reconnectDelayMs = 1000;
     connect();
   }
@@ -1198,8 +1207,16 @@
       debugToggle.setAttribute("aria-expanded", "false");
     }
     closeDebugSocket();
-    if (debugTrigger !== null && debugTrigger.isConnected) {
-      debugTrigger.focus();
+    // A trigger inside a hidden subtree (the settings row, when the drawer was
+    // opened from there and the settings panel closed itself) cannot take
+    // focus: fall back to the topbar entry instead of dropping the reader on
+    // <body>.
+    var target = debugTrigger;
+    if (target === null || !target.isConnected || target.offsetParent === null) {
+      target = debugToggle !== null && debugToggle.offsetParent !== null ? debugToggle : null;
+    }
+    if (target !== null) {
+      target.focus();
     }
     debugTrigger = null;
   }
@@ -1716,7 +1733,9 @@
     return sessions
       .window(sessionId, null)
       .then(function (body) {
-        model.reset();
+        // The id names the conversation: the renderer keys its disclosure
+        // overrides by it, because turn ids restart at `turn-1` per session.
+        model.reset(sessionId);
         expireApprovalCards();
         historyEvents = Array.isArray(body.events) ? body.events : [];
         applyEvents(historyEvents);
@@ -1734,7 +1753,7 @@
       })
       .catch(function (error) {
         replayAnchor = null;
-        model.reset();
+        model.reset(sessionId);
         flush();
         historyNotice(
           error && error.code === "no_session_store"
@@ -1909,6 +1928,9 @@
       url += "?token=" + encodeURIComponent(token);
     }
     ws = new WebSocket(url);
+    // Attempting a connection is a third state: not "connected", and not the
+    // "disconnected" that asks the reader to do something.
+    setState("connecting");
 
     ws.onopen = function () {
       setState("connected");
@@ -1983,6 +2005,11 @@
       // itself, and retrying in silence is exactly the "hang" the old UI
       // showed.
       probeFailure();
+      // The retry is armed, so the honest state is "reconnecting", not
+      // "disconnected": the reader is told whether to wait or to act, and the
+      // probe's notice (bad token / serve not running) is what names the
+      // action when there is one.
+      setState("connecting");
       reconnectTimer = setTimeout(function () {
         reconnectTimer = null;
         connect();
