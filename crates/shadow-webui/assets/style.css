@@ -516,6 +516,22 @@ body {
 
 .profile.minimal { color: var(--warn); background: var(--warn-soft); }
 
+/* REQ-SHADOW-052: a second writable shadow process on this project. Same
+   notice anatomy as the half-turn notice, but it stays until the page is
+   reloaded — it is a state, not an event. */
+.lock-banner {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-6);
+  flex: none;
+  font-size: var(--fs-12);
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.lock-banner[hidden] { display: none; }
+
 /* The half-turn notice: only visible while a reconnect is looking at a turn
    whose batch has not landed yet. */
 .history-notice {

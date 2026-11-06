@@ -85,6 +85,11 @@
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M10 3v10"/></svg>
         </button>
       </header>
+      <!-- REQ-SHADOW-052: another writable shadow process on this project.
+           The server publishes structured fields on `/meta`; this banner is
+           the browser's translation of them. It stays `hidden` until a
+           conflict exists, so a lone session pays no layout cost. -->
+      <p id="project-lock" class="lock-banner" role="alert" hidden></p>
       <!-- A reconnect mid-turn can only show the frames that were broadcast;
            the rest of that turn is completed from the file when it ends. -->
       <p id="history-notice" class="history-notice" role="status" hidden></p>

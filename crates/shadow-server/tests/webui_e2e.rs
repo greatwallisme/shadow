@@ -165,6 +165,7 @@ async fn start_serve_inner(
         }),
         delegation_poll: None,
         slash_catalog: Vec::new(),
+        project_lock: Vec::new(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

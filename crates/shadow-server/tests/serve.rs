@@ -56,6 +56,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         sessions: None,
         delegation_poll: None,
         slash_catalog: Vec::new(),
+        project_lock: Vec::new(),
     }
 }
 
@@ -100,6 +101,9 @@ struct Fixture {
     /// every fixture whose provider is scripted — the poll then answers
     /// empty, which is the honest answer, not a claim.
     delegation_runner: Option<Arc<dyn shadow_core::toolkit::SubagentRunner>>,
+    /// REQ-SHADOW-052: the lock conflicts the spawned state publishes on
+    /// `/meta`. Empty unless a test arms it.
+    project_lock: Vec<shadow_server::ProjectLockHolder>,
     _dir: TempDir,
     _spill: TempDir,
 }
@@ -304,9 +308,16 @@ impl Fixture {
             debug: None,
             slash_catalog: slash.map_or_else(Vec::new, |(_, catalog)| catalog),
             delegation_runner: None,
+            project_lock: Vec::new(),
             _dir: dir,
             _spill: spill,
         }
+    }
+
+    /// Arms the `/meta` lock projection (REQ-SHADOW-052).
+    fn with_project_lock(mut self, holders: Vec<shadow_server::ProjectLockHolder>) -> Self {
+        self.project_lock = holders;
+        self
     }
 
     /// Arms the `/ws/debug` fan-out (REQ-SHADOW-DEBUG) and returns the same
@@ -545,6 +556,7 @@ impl Fixture {
             }),
             delegation_poll: self.delegation_runner.clone(),
             slash_catalog: self.slash_catalog.clone(),
+            project_lock: self.project_lock.clone(),
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -3073,6 +3085,7 @@ async fn test_minimal_webui_shows_marker() {
         sessions: None,
         delegation_poll: None,
         slash_catalog: Vec::new(),
+        project_lock: Vec::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -4882,6 +4895,7 @@ async fn serve_tree(fixture: &Fixture, root: &std::path::Path) -> std::net::Sock
         }),
         delegation_poll: None,
         slash_catalog: Vec::new(),
+        project_lock: Vec::new(),
     };
     tokio::spawn(async move {
         let _ = axum::serve(listener, router(state)).await;
@@ -5086,21 +5100,32 @@ type SlashFace = (
 struct TestSlashDispatch;
 
 impl shadow_server::driver::SlashDispatch for TestSlashDispatch {
-    fn classify(&self, line: &str) -> shadow_server::driver::SlashOutcome {
-        use shadow_server::driver::SlashOutcome;
-        // `shadow-commands` is not a dependency of this crate: the one prefix
-        // rule the scenario needs is spelled here rather than pulling the
-        // production parser in for a fixture.
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix('/') else {
-            return SlashOutcome::Plain;
-        };
-        let name = rest.split_whitespace().next().unwrap_or("");
-        match name {
-            "hello" => SlashOutcome::Expanded("EXPANDED: say hello".to_owned()),
-            "compact" => SlashOutcome::Compact,
-            other => SlashOutcome::Refused(format!("`/{other}` does not run here")),
-        }
+    fn classify<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = shadow_server::driver::SlashOutcome> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            use shadow_server::driver::SlashOutcome;
+            // A yield before the answer: the driver must AWAIT the judge (a
+            // plugin command's classification runs its body), so a fixture
+            // that resolved synchronously would not witness the await.
+            tokio::task::yield_now().await;
+            // `shadow-commands` is not a dependency of this crate: the one
+            // prefix rule the scenario needs is spelled here rather than
+            // pulling the production parser in for a fixture.
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix('/') else {
+                return SlashOutcome::Plain;
+            };
+            let name = rest.split_whitespace().next().unwrap_or("");
+            match name {
+                "hello" => SlashOutcome::Expanded("EXPANDED: say hello".to_owned()),
+                "compact" => SlashOutcome::Compact,
+                other => SlashOutcome::Refused(format!("`/{other}` does not run here")),
+            }
+        })
     }
 }
 
@@ -5527,5 +5552,61 @@ async fn test_meta_reports_the_debug_level() {
     assert!(
         loud_meta["debug_level"] == "trace" || loud_meta["debug_level"] == "verbose",
         "an emitting level is what makes the entry appear: {loud_meta}"
+    );
+}
+#[tokio::test]
+async fn test_meta_publishes_project_lock_notice() {
+    // REQ-SHADOW-052: the lock is CLI assembly state; the transport only
+    // projects what it was handed. The fields are structured (the browser
+    // owns the wording), and the face still carries no credential or
+    // session content.
+    let holder = |pid: u32, surface: &str, mode: &str| shadow_server::ProjectLockHolder {
+        pid,
+        surface: surface.to_owned(),
+        mode: mode.to_owned(),
+        started_at: "2026-11-06T10:00:00+00:00".to_owned(),
+        cwd: "/tmp/project".to_owned(),
+    };
+    let busy = Arc::new(Fixture::single_reply().with_project_lock(vec![
+        holder(101, "tui", "ask"),
+        holder(202, "serve", "allow"),
+    ]));
+    let busy_addr = busy.spawn("t").await;
+    let busy_meta: serde_json::Value = http()
+        .get(format!("http://{busy_addr}/meta"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    let holders = busy_meta["project_lock"]
+        .as_array()
+        .expect("project_lock is an array");
+    assert_eq!(holders.len(), 2, "both holders are published: {busy_meta}");
+    assert_eq!(holders[0]["pid"], 101);
+    assert_eq!(holders[0]["surface"], "tui");
+    assert_eq!(holders[0]["mode"], "ask");
+    assert_eq!(holders[0]["started_at"], "2026-11-06T10:00:00+00:00");
+    assert_eq!(holders[0]["cwd"], "/tmp/project");
+    assert!(
+        !busy_meta.to_string().contains("\"t\""),
+        "the token never rides the meta face: {busy_meta}"
+    );
+
+    let quiet = Arc::new(Fixture::single_reply());
+    let quiet_addr = quiet.spawn("t").await;
+    let quiet_meta: serde_json::Value = http()
+        .get(format!("http://{quiet_addr}/meta"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        quiet_meta["project_lock"],
+        serde_json::json!([]),
+        "a lone process publishes an empty list: {quiet_meta}"
     );
 }

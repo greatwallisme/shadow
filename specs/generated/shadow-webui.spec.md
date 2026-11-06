@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-webui"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-WEBUI, REQ-SHADOW-036-WEBUI]
+satisfies: [REQ-SHADOW-016-WEBUI, REQ-SHADOW-036-WEBUI, REQ-SHADOW-052-WEBUI]
 ---
 ## 意图
 
@@ -1001,3 +1001,20 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
     - 入口按配置出现：`silent` 时顶栏按钮与设置行都不在；`trace/verbose` 时按钮可见
     - 面板是对话框：打开时 `aria-modal=true`、焦点进入面板、遮罩出现
     - 三条关闭路径：×、遮罩、Escape 都能关闭，关闭后焦点回到入口
+
+### Rule: project-lock-banner — 并发进程提醒横幅
+
+同一项目里另一个可写 shadow 进程的存在必须让读者看见一次，而不是藏在日志里。`/meta` 的
+`project_lock` 是结构化数据；横幅文案由 i18n 表翻译，浏览器不拼接服务端句子。横幅只出现在
+有冲突的页面：无冲突时元素保持 `hidden`，不占布局。
+
+场景: 有冲突时显示、无冲突时隐藏
+  标签: critical
+  测试:
+    过滤: test_project_lock_banner_renders
+  层级: 集成
+  假设 一个 `/meta` 带两个冲突条目的 serve；一个无冲突的 serve
+  当 分别打开首页
+  那么 有冲突时页面上出现 `role="alert"` 的横幅，文案含 pid / surface / mode；无冲突时该元素
+    `hidden`，且页面无控制台错误
+

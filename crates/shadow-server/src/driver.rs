@@ -127,9 +127,21 @@ pub enum SlashOutcome {
 }
 
 /// The injected judge for slash lines (see [`SlashOutcome`]).
+///
+/// Asynchronous by necessity: a plugin command's answer is the text its Lua
+/// body RETURNS, so classifying it means running it. The future is boxed for
+/// the same object-safety reason as [`DriverFuture`] — the judge rides
+/// `Arc<dyn SlashDispatch>`.
 pub trait SlashDispatch: Send + Sync {
-    /// Classifies one submission line. Pure: no I/O, no state.
-    fn classify(&self, line: &str) -> SlashOutcome;
+    /// Classifies one submission line.
+    ///
+    /// May run work (a custom / plugin command executes in its sandbox on the
+    /// blocking pool), so this is not pure: the decision is the command's
+    /// RESULT. Implementations must stay bounded and must not submit turns.
+    fn classify<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = SlashOutcome> + Send + 'a>>;
 }
 
 /// The session this serve process currently drives (contract 192's session
@@ -805,10 +817,13 @@ impl ServeDriver for ServeHarness {
             // operator typed as a command must become what that command means
             // (an expansion) or be refused — never reach the model as text
             // (see `SlashOutcome`). Images never ride a command.
+            // The judge is awaited: a plugin / custom command's answer is the
+            // text its body returns, so classification IS execution.
             let classified = if images.is_empty() {
-                self.slash
-                    .as_ref()
-                    .map_or(SlashOutcome::Plain, |dispatch| dispatch.classify(text))
+                match self.slash.clone() {
+                    Some(dispatch) => dispatch.classify(text).await,
+                    None => SlashOutcome::Plain,
+                }
             } else {
                 SlashOutcome::Plain
             };

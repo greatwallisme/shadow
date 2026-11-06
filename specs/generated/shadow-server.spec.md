@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-server"
 tags: [capability]
-satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE]
+satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028, REQ-SHADOW-047-SERVE, REQ-SHADOW-052-SERVE, REQ-SHADOW-053-SERVE]
 ---
 
 ## 意图
@@ -641,8 +641,10 @@ WebUI 输入框的 `/` 菜单必须只列**拿得到执行**的命令。serve �
 
 1. **目录随会话摘要下发**：`session_state` 首帧带 `slash`（名字与描述），客户端据此开菜单，
    不从别处猜；
-2. **派发在 CLI 侧**：命令语义（技能展开、压缩）属于 CLI 装配，不进传输层；服务端只问一个
-   注入的判定函数「这一行是什么」，再按答案决定提交什么；
+2. **派发在 CLI 侧，且判定可 await**：命令语义（技能展开、压缩、插件命令）属于 CLI 装配，不进
+   传输层；服务端只问一个注入的判定函数「这一行是什么」，再按答案决定提交什么。插件命令的答案就是
+   它 Lua 体返回的文本，所以判定是**异步**的（它可以执行命令体），`submit` 必须 await 它——把判定
+   写成纯函数就等于宣布插件命令没有消费方，那正是 `/plan` 被当普通文本发给模型的原因；
 3. **拒绝要出声**：认得出是命令但这里执行不了的行，回 `invalid_prompt` 错误帧，绝不静默当提示词
    发出去（那会烧一轮 token，且模型会认真回答一条它并不理解的命令）。
 
@@ -653,12 +655,13 @@ WebUI 输入框的 `/` 菜单必须只列**拿得到执行**的命令。serve �
     过滤: test_serve_slash_line_submits_the_expansion_not_the_raw_line
     过滤: test_serve_unknown_slash_line_is_refused_not_submitted
     层级: 集成
-  假设 命令目录下发且斜杠行在服务端派发：装配注入的命令目录与一个把 `/hello` 展开成「展开后的正文」的判定函数；未知名：一个目录里没有的 `/nope`
+  假设 命令目录下发且斜杠行在服务端派发：装配注入的命令目录与一个**先让出执行权再**把 `/hello` 展开成「展开后的正文」的判定函数（判定被 await 的见证）；未知名：一个目录里没有的 `/nope`
   当 建立 WS 连接；提交 `/hello`；提交 `/nope`
   那么 以下各条同时成立：
     - 目录随首帧下发：`session_state.slash` 是数组，每项带 `name` 与 `description`
     - 展开而不是原文：模型收到的是展开后的正文，会话文件里的 `user_prompt` 也是展开后的文本——
-      远程面的斜杠行不该以命令本身进入模型上下文
+      远程面的斜杠行不该以命令本身进入模型上下文；判定函数在返回前让出过执行权，这条因此同时
+      证明 `submit` 真的 await 了它（同步实现不可能产生这个结果）
     - 未知名被拒绝：回 `invalid_prompt` 错误帧，且**没有**开新回合（会话文件不增长）
 
 场景: 后台子代理经轮询可见并于完成后清场
@@ -712,3 +715,19 @@ Web 界面上的「新会话」。在此之前，开始一段新对话的唯一�
   那么 以下各条同时成立：
     - 级别原样发布：`debug_level` 等于该进程解析出的级别（`silent` / `trace` / `verbose`），未知客户端读不到字段时只是不显示入口
     - 该面仍不携带凭据与会话内容：它只多这一个词，token 门与内容边界都不变
+
+### Rule: serve-project-lock-meta — `/meta` 发布项目锁冲突
+
+项目锁由 CLI 装配持有，传输层不重新扫描磁盘：`ServeState` 只携带装配时解析出的冲突列表，`/meta`
+把它原样投影成结构化字段。浏览器用这些字段翻译成自己的语言——传输层不发送整句中文/英文。
+
+场景: 冲突发布为结构化字段
+  标签: critical
+  测试:
+    过滤: test_meta_publishes_project_lock_notice
+  层级: 集成
+  假设 一个装配时带两个冲突条目的 serve；一个没有冲突的 serve
+  当 分别请求 `GET /meta`
+  那么 有冲突时 `project_lock` 是数组，每项带 `pid` / `surface` / `mode` / `started_at` / `cwd`；
+    无冲突时是空数组；该面仍不携带 token 与会话内容
+

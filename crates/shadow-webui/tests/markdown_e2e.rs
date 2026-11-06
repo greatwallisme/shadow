@@ -70,18 +70,31 @@ async fn start_serve_with_effort(effort: Option<&str>) -> Fixture {
     reason = "one fixture assembly: store, agent, gates and ServeState in the order they depend on each other; splitting it would hide that order in a test that only needs a finished fixture"
 )]
 async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
-    start_serve_config(turns, effort, 2, None).await
+    start_serve_config(turns, effort, 2, None, Vec::new()).await
 }
 
 /// The same router with a large command catalog (the completion menu only
 /// scrolls when its rows overflow) or with the debug channel armed (the debug
 /// drawer only exists above `silent`).
 async fn start_serve_with_catalog(commands: usize) -> Fixture {
-    start_serve_config(0, None, commands, None).await
+    start_serve_config(0, None, commands, None, Vec::new()).await
 }
 
 async fn start_serve_with_debug() -> Fixture {
-    start_serve_config(0, None, 2, Some(shadow_protocol::DebugLevel::Verbose)).await
+    start_serve_config(
+        0,
+        None,
+        2,
+        Some(shadow_protocol::DebugLevel::Verbose),
+        Vec::new(),
+    )
+    .await
+}
+
+/// REQ-SHADOW-052: the same router with `/meta` publishing other live
+/// writable shadow processes on this project.
+async fn start_serve_with_project_lock(holders: Vec<shadow_server::ProjectLockHolder>) -> Fixture {
+    start_serve_config(0, None, 2, None, holders).await
 }
 
 #[allow(
@@ -93,6 +106,7 @@ async fn start_serve_config(
     effort: Option<String>,
     commands: usize,
     debug_level: Option<shadow_protocol::DebugLevel>,
+    project_lock: Vec<shadow_server::ProjectLockHolder>,
 ) -> Fixture {
     let store_dir = tempfile::tempdir().expect("store tempdir");
     let work_dir = tempfile::tempdir().expect("work tempdir");
@@ -203,6 +217,7 @@ async fn start_serve_config(
                 .map(|i| (format!("probe{i:02}"), format!("probe command {i}")))
                 .collect()
         },
+        project_lock,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -5162,4 +5177,90 @@ fn test_webui_disclosure_overrides_belong_to_one_session() {
         probe["foldedAfterSameSessionRebuild"], "true",
         "rebuilding the same conversation does not re-open it: {probe}"
     );
+}
+#[test]
+fn test_project_lock_banner_renders() {
+    // REQ-SHADOW-052: another writable shadow process on this project must be
+    // visible in the page, not only in a log. `/meta` publishes structured
+    // holders; the browser owns the sentence (i18n), and a lone process keeps
+    // the banner hidden so it costs no layout.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let holder = |pid: u32, surface: &str, mode: &str| shadow_server::ProjectLockHolder {
+        pid,
+        surface: surface.to_owned(),
+        mode: mode.to_owned(),
+        started_at: "2026-11-06T10:00:00+00:00".to_owned(),
+        cwd: "/tmp/project".to_owned(),
+    };
+
+    let busy = rt.block_on(start_serve_with_project_lock(vec![
+        holder(101, "tui", "ask"),
+        holder(202, "serve", "allow"),
+    ]));
+    let mut browser = open_page(&rt, &busy).expect("open busy page");
+    // `/meta` is a fetch: wait for the banner to actually settle before
+    // reading it, or the assertion races the network.
+    rt.block_on(browser.wait_for(
+        "document.body.dataset.metaLoaded === 'true' \
+         && document.getElementById('project-lock') !== null \
+         && !document.getElementById('project-lock').hidden",
+        std::time::Duration::from_secs(15),
+    ))
+    .expect("the banner appears once /meta resolves");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r#"(() => {
+          var node = document.getElementById("project-lock");
+          return JSON.stringify({
+            present: node !== null,
+            hidden: node === null ? null : node.hidden,
+            role: node === null ? null : node.getAttribute("role"),
+            text: node === null ? null : node.textContent
+          });
+        })()"#,
+    );
+    assert_eq!(probe["present"], true, "the banner element exists: {probe}");
+    assert_eq!(probe["role"], "alert", "it announces itself: {probe}");
+    assert_eq!(
+        probe["hidden"], false,
+        "a conflict makes it visible: {probe}"
+    );
+    let text = probe["text"].as_str().expect("text");
+    assert!(text.contains("101"), "the first pid is named: {text}");
+    assert!(text.contains("202"), "the second pid is named: {text}");
+    assert!(
+        text.contains("tui") && text.contains("serve"),
+        "the surfaces are named: {text}"
+    );
+
+    let quiet = rt.block_on(start_serve_with_project_lock(Vec::new()));
+    let mut browser = open_page(&rt, &quiet).expect("open quiet page");
+    // The quiet page must reach the same settled state, not merely start in
+    // it: wait for the page's own scripts to finish so a later `loadMeta`
+    // cannot flip the banner after the assertion read it.
+    rt.block_on(browser.wait_for(
+        "document.body.dataset.metaLoaded === 'true'",
+        std::time::Duration::from_secs(15),
+    ))
+    .expect("the quiet page's /meta settles");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r#"(() => {
+          var node = document.getElementById("project-lock");
+          return JSON.stringify({
+            present: node !== null,
+            hidden: node === null ? null : node.hidden,
+            text: node === null ? null : node.textContent
+          });
+        })()"#,
+    );
+    assert_eq!(probe["present"], true, "the element is stable: {probe}");
+    assert_eq!(
+        probe["hidden"], true,
+        "a lone process hides the banner: {probe}"
+    );
+    assert_eq!(probe["text"], "", "and it carries no stale text: {probe}");
 }

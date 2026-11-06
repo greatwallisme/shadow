@@ -39,10 +39,9 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v14 (contract 235): the `daemon` command joins (client/relay
-        // nested subcommand group, no top-level flags); kept in lockstep
+        // v16 (REQ-SHADOW-051): `serve --detach` joins; kept in lockstep
         // with `shadow_contract::cli_surface`.
-        snapshot_version: 15,
+        snapshot_version: 16,
         global_flags,
         commands,
     }
@@ -81,7 +80,7 @@ fn test_cli_contract_snapshot_places_session_flags() {
     // the LIVE clap surface against this snapshot, so the placement cannot
     // drift back unnoticed.
     let snapshot = shadow_contract::cli_surface();
-    assert_eq!(snapshot.snapshot_version, 15);
+    assert_eq!(snapshot.snapshot_version, 16);
     assert!(
         snapshot.global_flags.is_empty(),
         "no clap globals remain: {:?}",
@@ -99,10 +98,87 @@ fn test_cli_contract_snapshot_places_session_flags() {
             run.flags
         );
     }
+    let serve = snapshot
+        .commands
+        .iter()
+        .find(|command| command.name == "serve")
+        .expect("serve frozen");
+    assert!(
+        serve.flags.contains(&"--detach".to_owned()),
+        "serve carries --detach: {:?}",
+        serve.flags
+    );
     let gc = snapshot
         .commands
         .iter()
         .find(|command| command.name == "gc")
         .expect("gc frozen");
     assert_eq!(gc.flags, vec!["--dry-run".to_owned()]);
+}
+
+/// Every user-facing string in the clap tree: the command `about` /
+/// `long_about`, each argument's `help` / `long_help`, and the same faces on
+/// every nested subcommand. Enumerating the tree (instead of matching the
+/// source text) is what makes this a real gate: a field doc comment is help
+/// text the moment clap derives it.
+fn help_strings(command: &clap::Command, out: &mut Vec<(String, String)>) {
+    let path = command.get_name().to_owned();
+    for (label, text) in [
+        ("about", command.get_about()),
+        ("long_about", command.get_long_about()),
+    ] {
+        if let Some(text) = text {
+            out.push((format!("{path}.{label}"), text.to_string()));
+        }
+    }
+    for arg in command.get_arguments() {
+        for (label, text) in [("help", arg.get_help()), ("long_help", arg.get_long_help())] {
+            if let Some(text) = text {
+                out.push((format!("{path}.{}.{label}", arg.get_id()), text.to_string()));
+            }
+        }
+    }
+    for sub in command.get_subcommands() {
+        help_strings(sub, out);
+    }
+}
+
+#[test]
+fn test_cli_help_carries_no_internal_contract_jargon() {
+    // Operator report 2026-11-06: `shadow --help` printed "contract 029",
+    // "contract 193 cleanup, 2026-10-03", "(batch 4c2, third-party review
+    // NEW-7)" and similar internal bookkeeping. Contract ids, batch names,
+    // review tags and dates belong in code comments; a user reading help has
+    // no use for them (and cannot act on them). This gate refuses a
+    // regression at the string level, whichever field it is attached to.
+    let command = Cli::command();
+    let mut strings = Vec::new();
+    help_strings(&command, &mut strings);
+    assert!(
+        !strings.is_empty(),
+        "the walk found no help strings — the gate would be vacuous"
+    );
+    let jargon = [
+        "contract",
+        "CONTRACT",
+        "REQ-SHADOW",
+        "third-party review",
+        "batch ",
+        "批[",
+        "2026-",
+        "2025-",
+    ];
+    let offenders: Vec<(String, &str, String)> = strings
+        .iter()
+        .filter_map(|(path, text)| {
+            jargon
+                .iter()
+                .find(|needle| text.contains(**needle))
+                .map(|needle| (path.clone(), *needle, text.clone()))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "help text carries internal bookkeeping (move it to a code comment): {offenders:#?}"
+    );
 }

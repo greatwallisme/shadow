@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use shadow_server::ServeState;
-use shadow_server::auth::{TokenAuth, TokenSource};
-use shadow_server::driver::{ServeHarness, ServeRunner, TurnGuard};
+use shadow_server::auth::TokenAuth;
+use shadow_server::driver::{ServeHarness, ServeRunner, SlashOutcome, TurnGuard};
 use shadow_webui::WebAssets;
 
 #[cfg(unix)]
@@ -166,6 +166,14 @@ struct AssembledServe {
     /// The commands the transport advertises on the session summary — the
     /// SAME catalog the driver's judge resolves against.
     slash_catalog: Vec<(String, String)>,
+    /// REQ-SHADOW-052: the guard that releases this process's lock entry on
+    /// drop (normal exit and panic unwind alike). Kept alive by `run`.
+    project_lock_guard: Option<crate::project_lock::ProjectLock>,
+    /// The OTHER live holders, projected for `/meta`.
+    project_lock: Vec<shadow_server::ProjectLockHolder>,
+    /// The one-line notice for stderr (and the detached parent's relay), or
+    /// `None` when this process is alone.
+    lock_notice: Option<String>,
 }
 
 /// Resolves the serve token, reporting the actionable line and returning
@@ -181,11 +189,27 @@ fn resolve_auth() -> Option<TokenAuth> {
 }
 
 /// Runs the remote server until interrupted.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the serve entry is one linear startup script (detach hand-off, signal registration, assembly, lock declaration, state, shutdown select); splitting the lock arms out would move the guard's lifetime away from the future it protects"
+)]
 pub async fn run(
     addr: SocketAddr,
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
+    detach: bool,
 ) -> ExitCode {
+    // REQ-SHADOW-051: the PARENT half. The child inherits `--detach` but
+    // carries the marker, so it falls through to the real server below.
+    if detach && !crate::serve_detach::is_detached_child() {
+        return crate::serve_detach::spawn_detached();
+    }
+    if crate::serve_detach::is_detached_child() {
+        // The child's whole purpose is outliving the shell that started it;
+        // `setsid` covers the terminal's own hangup, and this covers the
+        // explicit one (`kill -HUP`, a session manager, a supervisor).
+        crate::serve_detach::ignore_hangup();
+    }
     // Contract 162 revision (2026-11-01): register the SIGTERM handler HERE,
     // before the assembly and before the bind — the port answering a connect
     // used to be the only readiness signal, and it could answer before the
@@ -218,7 +242,17 @@ pub async fn run(
         session_end_runner,
         diag_inputs,
         slash_catalog,
+        project_lock_guard: _project_lock_guard,
+        project_lock,
+        lock_notice,
     } = assembled;
+    // REQ-SHADOW-052: another writable shadow process on this project is a
+    // warning, not a refusal. stderr is where a headless serve reports it; a
+    // detached child's happens to land in its log, and the parent relays the
+    // line (`serve_detach`).
+    if let Some(notice) = lock_notice {
+        err_out(format!("shadow: warning: {notice}"));
+    }
     // The file-tree face reads only under this root, so it is resolved ONCE
     // here (canonicalized: the escape check compares two resolved paths).
     // `serve` has no `/cd`, so the root does not move.
@@ -297,6 +331,9 @@ pub async fn run(
             &serve_session,
             &workspace_root,
         )),
+        // REQ-SHADOW-052: the conflict set resolved at assembly; `/meta`
+        // projects it as structured fields for the Web UI banner.
+        project_lock,
     };
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
@@ -323,7 +360,10 @@ pub async fn run(
         // never accepted a connection.
         result = async {
             let listener = shadow_server::bind(addr).await?;
-            print_startup_banner(addr, &state.auth);
+            // Port 0 resolves to the real port only on the listener: printing
+            // the requested address would announce `:0`.
+            let bound = listener.local_addr().unwrap_or(addr);
+            print_startup_banner(bound, &state.auth);
             shadow_server::serve_on(listener, state).await
         } => {
             // Contract 229 review fix: the server-future exit arms fire the
@@ -405,17 +445,74 @@ fn spawn_retention_janitor(
     });
 }
 
-/// The startup lines: the address, plus the token ONCE (a generated token is
-/// never printed again, and a configured one is named but not echoed).
+/// The startup line: ONE copy-pasteable URL carrying the token.
+///
+/// The pre-2026-11-06 shape printed the address and the token as two lines,
+/// which forced the operator to assemble `http://<addr>/?token=<token>` by
+/// hand. `addr` is the LISTENER's own address (port 0 resolves to the real
+/// port), and a wildcard bind is displayed through a reachable local address
+/// so the copied URL is not the unroutable `0.0.0.0`.
 fn print_startup_banner(addr: SocketAddr, auth: &TokenAuth) {
-    out(format!("shadow: serving on http://{addr}"));
-    match auth.source() {
-        TokenSource::Configured => out(format!("shadow: token from {TOKEN_ENV}")),
-        TokenSource::Generated => out(format!(
-            "shadow: token {} (generated; pass it as ?token=...)",
-            auth.display_token()
-        )),
+    out(format!(
+        "shadow: serving on {}",
+        startup_url(addr, auth.display_token())
+    ));
+}
+
+/// Builds the copy-pasteable Web UI URL for a bound address and token.
+///
+/// The token is percent-encoded: a configured token may contain `&`, `/` or
+/// spaces, and a raw query value would truncate the token or change its
+/// meaning at the browser and at `token_from_query`'s decoder.
+#[must_use]
+fn startup_url(addr: SocketAddr, token: &str) -> String {
+    format!(
+        "http://{}/?token={}",
+        display_address(addr),
+        percent_encode_query(token)
+    )
+}
+
+/// The address to put in the URL: a concrete bind is used verbatim, a
+/// wildcard bind is replaced by the host's primary address of the same
+/// family (a UDP `connect` probe, no packets are sent). Falling back to the
+/// wildcard keeps the old string when the probe cannot resolve — the listener
+/// is still honest about where it bound.
+fn display_address(addr: SocketAddr) -> SocketAddr {
+    if !addr.ip().is_unspecified() {
+        return addr;
     }
+    primary_ip(addr.ip()).map_or(addr, |ip| SocketAddr::new(ip, addr.port()))
+}
+
+/// The local address the OS would use to reach `probe` — the standard
+/// no-traffic route probe (a UDP `connect` sends nothing).
+fn primary_ip(bind_ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    let (bind, probe) = match bind_ip {
+        std::net::IpAddr::V4(_) => ("0.0.0.0:0", "8.8.8.8:80"),
+        std::net::IpAddr::V6(_) => ("[::]:0", "[2001:4860:4860::8888]:53"),
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(probe).ok()?;
+    let local = socket.local_addr().ok()?.ip();
+    (!local.is_unspecified()).then_some(local)
+}
+
+/// RFC 3986 query-value encoding: unreserved characters pass, everything else
+/// becomes `%XX`. Mirrors [`shadow_server::auth::token_from_query`]'s
+/// percent decoder, so the printed URL and the handshake agree.
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(b"0123456789ABCDEF"[usize::from(byte >> 4)]));
+            out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0x0F)]));
+        }
+    }
+    out
 }
 
 /// The session face the transport reads: history, the switch cell, and the
@@ -700,6 +797,26 @@ async fn assemble_driver(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
+    // REQ-SHADOW-052: declare this serve process in the project lock before
+    // any turn can run. Advisory: a conflict is a notice, and an unwritable
+    // lock does not refuse a serve that otherwise works.
+    let (project_lock_guard, project_lock, lock_notice) = match crate::project_lock::acquire(
+        &cwd, "serve", mode,
+    ) {
+        crate::project_lock::ProjectLockState::Held { lock, conflicts } => (
+            Some(lock),
+            crate::project_lock::holders(&conflicts),
+            crate::project_lock::conflict_notice(&conflicts),
+        ),
+        crate::project_lock::ProjectLockState::Disabled => (None, Vec::new(), None),
+        crate::project_lock::ProjectLockState::Unavailable(reason) => (
+            None,
+            Vec::new(),
+            Some(format!(
+                "project lock unavailable — concurrent shadow processes will not see this session: {reason}"
+            )),
+        ),
+    };
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
     // The config-shaped startup gates (contract 139/193 discipline): limits
     // and `[features]` resolved at the entry through the ONE shared gate —
@@ -817,8 +934,11 @@ async fn assemble_driver(
     // now. Contract 183's reports ride the interactive/rpc `mcp.servers` frame
     // only — SERVE has no such frame (`ClientMessage`/`ServerFrame` carry no
     // MCP surface), so its three wiring returns are dropped. The command
-    // channel is interactive-only, so script-registered commands warn once per
-    // script. Contract 204 lifecycle note (review round D3): the serve
+    // channel is NOT interactive-only any more: the Lua bindings ride out of
+    // this assembly into `serve_command_face`, so the face consumes them (a
+    // `false` here would keep printing "registered but not consumed" for
+    // commands the remote surface really runs). Contract 204 lifecycle note
+    // (review round D3): the serve
     // manager's lifetime is the PROCESS lifetime — sessions do not reap it
     // (the route table and registry outlive any one session by design, and
     // serve has no natural exit funnel); process shutdown relies on
@@ -838,7 +958,7 @@ async fn assemble_driver(
             config: config.as_ref(),
             profile: startup_profile,
             cwd: &cwd,
-            consumes_lua_commands: false,
+            consumes_lua_commands: true,
         },
     )
     .await?;
@@ -995,15 +1115,17 @@ async fn assemble_driver(
         project_trusted,
         prompt_layers.clone(),
     );
-    // The command face (see `slash_catalog_for` / `ServeSlashDispatch`): the
+    // The command face (see `serve_command_face` / `ServeSlashDispatch`): the
     // menu and the submit-time judge are built from ONE catalog, so an
-    // advertised command always has an execution path.
-    let (slash_catalog, slash_sources) = slash_catalog_for(startup_profile, project_trusted);
-    let slash_dispatch: Option<Arc<dyn shadow_server::driver::SlashDispatch>> =
-        Some(Arc::new(ServeSlashDispatch {
-            sources: slash_sources,
-            names: slash_catalog.iter().map(|(name, _)| name.clone()).collect(),
-        }));
+    // advertised command always has an execution path. Custom (markdown) and
+    // plugin (Lua) commands are registered here through the SAME wiring the
+    // TUI uses — a plugin that registers `/plan` is a command channel the
+    // remote face can actually run, not one that only warns at startup.
+    let (slash_catalog, slash_sources, command_table) =
+        serve_command_face(startup_profile, project_trusted, &cwd, &lua_load.commands);
+    let slash_dispatch: Option<Arc<dyn shadow_server::driver::SlashDispatch>> = Some(Arc::new(
+        ServeSlashDispatch::new(slash_sources, command_table, &slash_catalog),
+    ));
     let serve_harness = ServeHarness::new(
         harness,
         Arc::clone(&store),
@@ -1068,7 +1190,39 @@ async fn assemble_driver(
         session_end_runner,
         diag_inputs,
         slash_catalog,
+        project_lock_guard,
+        project_lock,
+        lock_notice,
     })
+}
+
+/// The remote command face, built once at assembly.
+///
+/// Returns the menu catalog (skills + custom/plugin commands + `/compact`),
+/// the skill-expansion sources and the command table the submit-time judge
+/// executes. One construction feeds both the advertised menu and the
+/// execution path, which is what keeps "listed but refused" impossible.
+fn serve_command_face(
+    startup_profile: shadow_protocol::StartupProfile,
+    project_trusted: bool,
+    cwd: &std::path::Path,
+    lua_commands: &[shadow_lua::LuaCommandBinding],
+) -> (
+    Vec<(String, String)>,
+    crate::completion::CompletionSources,
+    shadow_commands::CommandDispatcher,
+) {
+    let mut commands = shadow_commands::CommandDispatcher::default();
+    let (_, warnings) = crate::run::wire_custom_commands_with_global_dir(
+        &mut commands,
+        cwd,
+        project_trusted,
+        lua_commands,
+        crate::run::global_commands_dir().as_deref(),
+    );
+    crate::run::report_agent_spec_warnings(&warnings);
+    let (catalog, sources) = slash_catalog_for(startup_profile, project_trusted, &commands);
+    (catalog, sources, commands)
 }
 
 /// The slash catalog this serve process advertises AND can dispatch.
@@ -1081,6 +1235,7 @@ async fn assemble_driver(
 fn slash_catalog_for(
     startup_profile: shadow_protocol::StartupProfile,
     project_trusted: bool,
+    commands: &shadow_commands::CommandDispatcher,
 ) -> (Vec<(String, String)>, crate::completion::CompletionSources) {
     let (skills, _errors) = crate::interactive::discover_skills(startup_profile, project_trusted);
     let sources = crate::completion::build_sources(&[], &skills);
@@ -1089,6 +1244,13 @@ fn slash_catalog_for(
         .filter(|skill| skill.user_invocable)
         .map(|skill| (skill.name.clone(), skill.description.clone()))
         .collect();
+    // Custom and plugin commands carry their own descriptions (a Lua command
+    // registers none, so the menu renders the label alone — same as the TUI).
+    catalog.extend(
+        commands
+            .entries()
+            .map(|(name, description)| (name.to_owned(), description.to_owned())),
+    );
     catalog.push((
         "compact".to_owned(),
         "Compact this conversation now".to_owned(),
@@ -1100,43 +1262,84 @@ fn slash_catalog_for(
 /// [`shadow_server::driver::SlashOutcome`]).
 ///
 /// It resolves against the SAME catalog the menu shows, so "listed but
-/// refused" cannot happen. A name that is neither a skill nor `/compact` is
-/// REFUSED rather than submitted: the remote face has no command channel for
-/// the TUI-only commands, and sending `/clear` to the model as prose burns a
-/// turn on a sentence the model cannot act on.
+/// refused" cannot happen. Skills and `/compact` keep their own arms; every
+/// other registered command (markdown or plugin/Lua) is EXECUTED through the
+/// host's single dispatcher, and its returned text becomes the submission —
+/// that is what makes `/plan` mean something in the Web UI instead of being
+/// sent to the model as prose. A name that is neither registered nor a skill
+/// is refused rather than submitted.
 struct ServeSlashDispatch {
     sources: crate::completion::CompletionSources,
+    /// The host command table: custom markdown + plugin Lua bindings, built by
+    /// the SAME wiring the TUI uses. No built-ins are registered here — the
+    /// only built-in the remote face executes is `/compact`, handled above
+    /// (it runs a compaction round, not a command body).
+    commands: Arc<shadow_commands::CommandDispatcher>,
     names: Vec<String>,
 }
 
+impl ServeSlashDispatch {
+    fn new(
+        sources: crate::completion::CompletionSources,
+        commands: shadow_commands::CommandDispatcher,
+        catalog: &[(String, String)],
+    ) -> Self {
+        Self {
+            sources,
+            commands: Arc::new(commands),
+            names: catalog.iter().map(|(name, _)| name.clone()).collect(),
+        }
+    }
+}
+
 impl shadow_server::driver::SlashDispatch for ServeSlashDispatch {
-    fn classify(&self, line: &str) -> shadow_server::driver::SlashOutcome {
-        use shadow_server::driver::SlashOutcome;
-        let Some((name, _args)) = shadow_commands::parse_command_line(line) else {
-            return SlashOutcome::Plain;
-        };
-        if name == "compact" {
-            return SlashOutcome::Compact;
-        }
-        if let Some(expanded) = crate::completion::expand_skill_line(line, &self.sources) {
-            return SlashOutcome::Expanded(expanded);
-        }
-        if self.names.iter().any(|known| known == name) {
-            // A catalog entry with no execution path cannot exist (the
-            // catalog is built from the same two sources checked above), so
-            // this arm means the two drifted apart.
-            return SlashOutcome::Refused(format!(
-                "`/{name}` is advertised but has no dispatch path; this is a shadow bug"
-            ));
-        }
-        SlashOutcome::Refused(format!(
-            "`/{name}` does not run on the remote surface; available: {}",
-            self.names
-                .iter()
-                .map(|known| format!("/{known}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
+    fn classify<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlashOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let Some((name, _args)) = shadow_commands::parse_command_line(line) else {
+                return SlashOutcome::Plain;
+            };
+            if name == "compact" {
+                return SlashOutcome::Compact;
+            }
+            if let Some(expanded) = crate::completion::expand_skill_line(line, &self.sources) {
+                return SlashOutcome::Expanded(expanded);
+            }
+            if self.commands.get(name).is_some() {
+                // Executing the body is what classifies it: a custom command's
+                // return text IS the prompt expansion (REQ-SHADOW-043), and a
+                // failing plugin must surface its own error instead of being
+                // silently swallowed.
+                return match self.commands.dispatch_line(line).await {
+                    shadow_commands::CommandResult::Expansion(text) => SlashOutcome::Expanded(text),
+                    // Unreachable with no built-ins registered; kept so a
+                    // future built-in cannot silently vanish into a refused
+                    // line without saying what it printed.
+                    shadow_commands::CommandResult::Output(text) => SlashOutcome::Refused(text),
+                    shadow_commands::CommandResult::Error(error) => {
+                        SlashOutcome::Refused(error.to_string())
+                    }
+                };
+            }
+            if self.names.iter().any(|known| known == name) {
+                // A catalog entry with no execution path cannot exist (the
+                // catalog is built from the same sources checked above), so
+                // this arm means the two drifted apart.
+                return SlashOutcome::Refused(format!(
+                    "`/{name}` is advertised but has no dispatch path; this is a shadow bug"
+                ));
+            }
+            SlashOutcome::Refused(format!(
+                "`/{name}` does not run on the remote surface; available: {}",
+                self.names
+                    .iter()
+                    .map(|known| format!("/{known}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })
     }
 }
 
@@ -1144,6 +1347,37 @@ impl shadow_server::driver::SlashDispatch for ServeSlashDispatch {
 mod tests {
     use super::ServeHarness;
     use super::shutdown_drain;
+
+    #[test]
+    fn test_startup_banner_is_one_copyable_url() {
+        // One line, address + token together. The pre-2026-11-06 shape split
+        // them, forcing the operator to assemble the URL by hand.
+        let addr: std::net::SocketAddr = "127.0.0.1:8917".parse().expect("addr");
+        let auth = shadow_server::auth::TokenAuth::from_config("abc123").expect("auth");
+        assert_eq!(
+            super::startup_url(addr, auth.display_token()),
+            "http://127.0.0.1:8917/?token=abc123"
+        );
+        // A concrete bind is displayed verbatim; an IPv6 bind keeps brackets.
+        let v6: std::net::SocketAddr = "[::1]:8917".parse().expect("addr");
+        assert!(
+            super::startup_url(v6, "abc123").starts_with("http://[::1]:8917/?token="),
+            "IPv6 keeps its brackets"
+        );
+    }
+
+    #[test]
+    fn test_startup_url_percent_encodes_the_token() {
+        // A configured token may carry query separators or spaces; the URL
+        // must survive the round trip through `token_from_query`.
+        let encoded = super::percent_encode_query("a b/c&d=e%f");
+        assert_eq!(encoded, "a%20b%2Fc%26d%3De%25f");
+        let decoded = shadow_server::auth::token_from_query(&format!("token={encoded}"));
+        assert_eq!(
+            decoded,
+            shadow_server::auth::HandshakeToken(Some("a b/c&d=e%f".to_owned()))
+        );
+    }
 
     #[tokio::test]
     async fn test_serve_wires_task_identity() {
@@ -1672,6 +1906,95 @@ mod tests {
             rewakes.len(),
             1,
             "the tail harvest lands the completion in the session file"
+        );
+    }
+}
+
+#[cfg(test)]
+mod serve_slash_tests {
+    use shadow_server::driver::{SlashDispatch as _, SlashOutcome};
+
+    use super::ServeSlashDispatch;
+
+    /// A project with one plugin module registering a command that echoes its
+    /// arguments. The loader and the wiring are the PRODUCTION ones, pointed
+    /// at a temp dir, so the test exercises the real
+    /// load → bind → register → execute chain (a hand-built dispatcher would
+    /// only test the test).
+    fn judge(project: &std::path::Path) -> ServeSlashDispatch {
+        let lua_root = project.join(".shadow").join("lua");
+        let module = lua_root.join("planning");
+        std::fs::create_dir_all(&module).expect("module dir");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_command("plan", function(args) return "PLAN VIEW " .. args.args end)"#,
+        )
+        .expect("script writes");
+
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &lua_root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        assert!(
+            load.warnings.is_empty(),
+            "the fixture script loads cleanly: {:?}",
+            load.warnings
+        );
+        assert_eq!(load.commands.len(), 1, "one command registered");
+
+        let (catalog, sources, commands) = super::serve_command_face(
+            shadow_protocol::StartupProfile::Full,
+            true,
+            project,
+            &load.commands,
+        );
+        assert!(
+            catalog.iter().any(|(name, _)| name == "plan"),
+            "the menu advertises the plugin command: {catalog:?}"
+        );
+        ServeSlashDispatch::new(sources, commands, &catalog)
+    }
+
+    #[tokio::test]
+    async fn test_serve_slash_judge_runs_plugin_commands() {
+        // REQ-SHADOW-052 of the command face: `/plan` registered by a Lua
+        // plugin must EXECUTE on the remote surface, and its return text is
+        // the submission. Before this wiring the line was refused and the
+        // plugin only produced a startup warning.
+        let project = tempfile::tempdir().expect("project");
+        let dispatch = judge(project.path());
+        let outcome = dispatch.classify("/plan 2").await;
+        assert_eq!(
+            outcome,
+            SlashOutcome::Expanded("PLAN VIEW 2".to_owned()),
+            "the plugin body ran and its text became the expansion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_serve_slash_judge_keeps_compact_and_refusals() {
+        // The two neighbouring arms must not be swallowed by the command
+        // channel: `/compact` still means the compaction round, and an
+        // unregistered name is still refused rather than submitted.
+        let project = tempfile::tempdir().expect("project");
+        let dispatch = judge(project.path());
+        assert_eq!(dispatch.classify("/compact").await, SlashOutcome::Compact);
+        match dispatch.classify("/nope").await {
+            SlashOutcome::Refused(reason) => {
+                assert!(reason.contains("/nope"), "{reason}");
+                assert!(reason.contains("/plan"), "lists what does run: {reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            dispatch.classify("just text").await,
+            SlashOutcome::Plain,
+            "a non-slash line is untouched"
         );
     }
 }

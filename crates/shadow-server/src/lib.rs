@@ -35,6 +35,7 @@ use futures::SinkExt as _;
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use shadow_protocol::{Event, EventKind};
+use shadow_rollout::WindowAnchor;
 use shadow_webui::WebAssets;
 
 use crate::auth::{TokenAuth, token_from_query};
@@ -78,6 +79,27 @@ impl std::fmt::Debug for SessionFace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionFace").finish_non_exhaustive()
     }
+}
+
+/// One live holder of the project lock (REQ-SHADOW-052), projected for the
+/// unauthenticated `/meta` face.
+///
+/// The fields are structured facts, never a sentence: the browser owns the
+/// wording (i18n), the transport owns the data. `started_at` is the writer's
+/// own RFC 3339 stamp, so a reader can order holders without a clock of its
+/// own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectLockHolder {
+    /// Process id of the holder.
+    pub pid: u32,
+    /// `tui` / `run` / `rpc` / `serve`.
+    pub surface: String,
+    /// The holder's permission mode (`ask` / `allow`).
+    pub mode: String,
+    /// RFC 3339 start time, operator-facing.
+    pub started_at: String,
+    /// The project root the holder locked.
+    pub cwd: String,
 }
 
 /// Shared server state.
@@ -185,6 +207,12 @@ pub struct ServeState {
     /// exactly what `submit` can dispatch — a menu entry with no execution
     /// path is a trap. Empty when the assembly installed no dispatch face.
     pub slash_catalog: Vec<(String, String)>,
+    /// REQ-SHADOW-052: the OTHER live shadow processes on this project,
+    /// resolved ONCE at assembly (the transport never scans the disk). The
+    /// `/meta` face publishes them as structured fields; the CLI relay's
+    /// startup warning is the same list's sentence form. Empty when this
+    /// process is alone — the normal case.
+    pub project_lock: Vec<ProjectLockHolder>,
 }
 
 impl Clone for ServeState {
@@ -211,6 +239,7 @@ impl Clone for ServeState {
             sessions: self.sessions.clone(),
             delegation_poll: self.delegation_poll.clone(),
             slash_catalog: self.slash_catalog.clone(),
+            project_lock: self.project_lock.clone(),
         }
     }
 }
@@ -436,6 +465,10 @@ async fn meta_handler(State(state): State<ServeState>) -> impl IntoResponse {
         // exists only for a level that emits rows. Absence in an older client
         // simply keeps the entry hidden.
         "debug_level": state.debug_level.as_str(),
+        // REQ-SHADOW-052: structured lock holders, empty when this process is
+        // alone. The browser translates the fields; the transport sends no
+        // sentence.
+        "project_lock": state.project_lock,
     }))
 }
 
@@ -665,8 +698,7 @@ async fn session_events_handler(
 
 /// Resolves the query into a window anchor. `None` means the request is
 /// contradictory (`before` and `after` together) — the caller answers 400.
-fn events_anchor(query: &EventsQuery) -> Option<shadow_rollout::WindowAnchor> {
-    use shadow_rollout::WindowAnchor;
+fn events_anchor(query: &EventsQuery) -> Option<WindowAnchor> {
     match (query.before, query.after) {
         (Some(_), Some(_)) => None,
         (Some(before), None) => Some(WindowAnchor::Before(before)),
@@ -1032,8 +1064,6 @@ async fn ws_debug_handler(
 }
 
 async fn ws_debug_session(socket: WebSocket, state: ServeState) {
-    use futures::SinkExt as _;
-    use futures::StreamExt as _;
     let (mut sink, mut stream) = socket.split();
     let Some(bus) = state.debug.clone() else {
         // Nothing to stream (`silent`/`off`): say so once instead of

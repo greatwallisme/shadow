@@ -1562,6 +1562,17 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 队列预览：预览作为自己的一行出现在输入带与页脚之间；截断按显示宽度而不是字符数；8 行时预览让位
     - 导航 chip 的显示宽度：按终端格计（CJK 每字符 3 字节 2 格），不按字节也不按字符
 
+场景: 粘贴形态与陈旧偏移不 panic 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_caret_offset_lone_carriage_return_never_panics
+    过滤: test_caret_offset_mid_char_caret_never_panics
+    过滤: test_pasted_bare_cr_prompt_renders_without_panicking
+  层级: 单元
+  假设 裸回车粘贴：输入缓冲为 `a\rb│`、caret 在文末（裸 `\r` 归一成换行但字节数不变）；陈旧偏移：caret 落在多字节字符 `│` 的中间字节上；绘制路径：`a\r意` 的模型用 `TestBackend` 走完整 `draw`
+  当 计算光标投影
+  那么 裸回车粘贴：caret 落在规范化后的文末，不 panic（旧实现把所有 `\r` 都从偏移里减掉，错位后切在 `│` 中间）；陈旧偏移：caret 向下钳到最近的字符边界后照常投影，不 panic；绘制路径：完整 `draw` 不 panic，`意` 出现在帧里——渲染异常只允许降级，不允许崩溃
+
 ### Rule: tui-footer — 页脚
 
 场景: 各段渲染与来源 等 6 项见证

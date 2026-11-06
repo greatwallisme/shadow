@@ -44,7 +44,7 @@ pub fn baseline() -> Vec<UpstreamBaseline> {
         },
         UpstreamBaseline {
             provider: "openai".to_owned(),
-            pinned: "POST /chat/completions (Responses API excluded by PRD §1.3)".to_owned(),
+            pinned: "POST /chat/completions (streaming; the Responses API is not used)".to_owned(),
             owner: "crates/shadow-provider/src/openai".to_owned(),
             excluded: vec!["/v1/responses: non-goal per PRD §1.3".to_owned()],
         },

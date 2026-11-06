@@ -47,7 +47,9 @@ pub struct CliContract {
 ///   rollout summary, the jsonl arm the unchanged contract 165 record
 ///   projection
 /// + the REQ-SHADOW-047 revision `stats` (runtime observability): the
-///   metrics-log summary viewer with `--last` / `--session` filters).
+///   metrics-log summary viewer with `--last` / `--session` filters
+/// + the REQ-SHADOW-051 revision `serve --detach`: run the server outside
+///   the controlling terminal and return after the child reports its URL).
 ///
 /// Two version counters ride this face and they count DIFFERENT things
 /// (review N-3, batch 4b): `snapshot_version` (13) versions THIS snapshot's
@@ -63,7 +65,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 15,
+        snapshot_version: 16,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -102,6 +104,10 @@ pub fn cli_surface() -> CliContract {
                 flags: vec![
                     "--addr".to_owned(),
                     "--add-dir".to_owned(),
+                    // REQ-SHADOW-051: `--detach` runs the server outside the
+                    // controlling terminal (setsid / detached process group)
+                    // and returns after the child reports its URL.
+                    "--detach".to_owned(),
                     "--minimal".to_owned(),
                 ],
             },

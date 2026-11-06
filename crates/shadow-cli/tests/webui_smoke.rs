@@ -150,3 +150,136 @@ fn test_real_serve_binary_serves_a_usable_webui() {
 
     drop(serve);
 }
+
+/// Seeds a live project-lock holder (the test process itself) under `root`,
+/// so a spawned serve must see a conflict and still start.
+fn seed_live_lock(root: &std::path::Path) {
+    let lock_dir = root.join(".shadow").join("project.lock");
+    std::fs::create_dir_all(&lock_dir).expect("lock dir");
+    let holder = serde_json::json!({
+        "pid": std::process::id(),
+        "surface": "tui",
+        "mode": "ask",
+        "started_at": "2026-11-06T10:00:00+00:00",
+        "cwd": root.display().to_string(),
+    });
+    std::fs::write(
+        lock_dir.join("tui-holder.json"),
+        serde_json::to_string(&holder).expect("encode"),
+    )
+    .expect("seed holder");
+}
+
+/// Starts the real serve binary with stderr captured to a file and waits for
+/// its listening line. Returns the child guard, the bound address and the
+/// captured stderr path.
+fn spawn_serve_capturing_stderr(
+    root: &std::path::Path,
+    token: &str,
+) -> (ServeChild, String, std::path::PathBuf) {
+    let addr = format!("127.0.0.1:{}", free_port());
+    let log_path = root.join("serve.stderr");
+    let log = std::fs::File::create(&log_path).expect("stderr log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .arg("serve")
+        .arg("--addr")
+        .arg(&addr)
+        .current_dir(root)
+        .env("SHADOW_SERVE_TOKEN", token)
+        .env_remove("SHADOW_VAULT_PASSPHRASE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("shadow serve spawns");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let Some(Ok(line)) = lines.next() else { break };
+        if line.contains("shadow: serving on") {
+            ready = true;
+            break;
+        }
+    }
+    let serve = ServeChild(Some(child));
+    assert!(ready, "serve never announced its listening address");
+    (serve, addr, log_path)
+}
+
+#[test]
+fn test_real_serve_binary_surfaces_a_project_lock_conflict() {
+    // REQ-SHADOW-052 end to end: the CLI assembly acquires the lock and hands
+    // the other holders to the transport, the transport publishes them on
+    // `/meta`, and the shipped page turns them into a banner. A source-level
+    // assertion cannot witness that chain — this drives the real binary.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+
+    let root = std::env::temp_dir().join(format!("shadow-lock-smoke-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let _root_guard = TempGuard(root.clone());
+    seed_live_lock(&root);
+    let (serve, addr, log_path) = spawn_serve_capturing_stderr(&root, "lock-token");
+
+    // The conflict line is on stderr: the serve face has no timeline and the
+    // banner is for the browser, so stderr is the terminal's copy.
+    let stderr_deadline = Instant::now() + Duration::from_secs(10);
+    let mut stderr_text = String::new();
+    while Instant::now() < stderr_deadline {
+        stderr_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if stderr_text.contains("another shadow process is active") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        stderr_text.contains("another shadow process is active in this project"),
+        "the serve process announces the conflict: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("tui / ask"),
+        "the notice names the other holder: {stderr_text}"
+    );
+
+    let rt = runtime();
+    let origin = format!("http://{addr}");
+    let mut browser = rt
+        .block_on(async {
+            let mut browser = Browser::launch().await?;
+            browser.set_viewport(1280, 900).await?;
+            browser
+                .navigate(&format!("{origin}/?token=lock-token&lang=zh"))
+                .await?;
+            browser
+                .wait_for(
+                    "document.body.dataset.metaLoaded === 'true'",
+                    Duration::from_secs(20),
+                )
+                .await?;
+            Ok::<_, String>(browser)
+        })
+        .expect("open the real binary's page");
+    let probe = rt
+        .block_on(browser.evaluate(
+            "JSON.stringify({\
+               hidden: document.getElementById('project-lock').hidden,\
+               text: document.getElementById('project-lock').textContent\
+             })",
+        ))
+        .expect("evaluate");
+    let parsed: serde_json::Value =
+        serde_json::from_str(probe.as_str().expect("string payload")).expect("json");
+    assert_eq!(
+        parsed["hidden"], false,
+        "the real page shows the conflict banner: {parsed}"
+    );
+    let text = parsed["text"].as_str().expect("text");
+    assert!(
+        text.contains("tui") && text.contains("ask"),
+        "the banner names the holder from /meta: {text}"
+    );
+    let errors = browser.console_errors();
+    assert!(errors.is_empty(), "the page logged errors: {errors:#?}");
+
+    drop(serve);
+}

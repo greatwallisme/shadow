@@ -735,10 +735,12 @@ fn test_doctor_reports_proxy_source() {
 }
 
 #[test]
-fn test_doctor_reports_contract_status() {
-    // Contract 034 user-visible face: `doctor` prints the frozen surfaces'
-    // registered versions and the pinned upstream baseline, so a user can
-    // check contract state before upgrading without reading source.
+fn test_doctor_reports_surface_versions_and_upstream_api() {
+    // The compatibility face a bug report needs: `doctor` prints the surface
+    // versions this binary speaks and the upstream API each provider targets.
+    // Operator report 2026-11-06: the earlier wording printed internal
+    // bookkeeping (contract ids, guard inventory, adapter source paths) that
+    // a reader cannot act on.
     let (dir, _guard) = temp_root();
     std::fs::write(
         dir.join("shadow.toml"),
@@ -758,17 +760,20 @@ fn test_doctor_reports_contract_status() {
     let cli_version = changelog.latest_version(shadow_contract::Surface::Cli);
     assert!(
         stdout.contains(&format!(
-            "contract: cli v{cli_version}, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
+            "surfaces: cli v{cli_version}, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
         )),
-        "the frozen-surface versions are reported — sdk's ledger entry included \
-         (contract 034 SD-7): {stdout}"
+        "the surface versions are reported — sdk's ledger entry included: {stdout}"
     );
     for provider in ["deepseek", "openai", "anthropic"] {
         assert!(
-            stdout.contains(&format!("upstream baseline: {provider} ")),
-            "the upstream baseline is reported for {provider}: {stdout}"
+            stdout.contains(&format!("upstream api: {provider} — ")),
+            "the upstream API is reported for {provider}: {stdout}"
         );
     }
+    assert!(
+        !stdout.contains("contract:") && !stdout.contains("upstream baseline:"),
+        "the runtime face carries no contract bookkeeping: {stdout}"
+    );
 }
 
 #[test]
@@ -2737,4 +2742,131 @@ fn test_sigusr2_triggers_incident_unix() {
     let bundle = found.expect("a manual incident bundle appeared");
     assert!(bundle.join("meta.json").exists(), "meta present");
     assert!(bundle.join("samples.jsonl").exists(), "samples present");
+}
+
+/// Writes a project-lock entry for the CURRENT test process (a genuinely
+/// live pid) under `dir`, so a spawned face must see a conflict.
+fn seed_live_project_lock(dir: &Path) -> PathBuf {
+    let lock_dir = dir.join(".shadow").join("project.lock");
+    std::fs::create_dir_all(&lock_dir).expect("lock dir");
+    let path = lock_dir.join("other-face.json");
+    let entry = serde_json::json!({
+        "pid": std::process::id(),
+        "surface": "tui",
+        "mode": "ask",
+        "started_at": "2026-11-06T10:00:00+00:00",
+        "cwd": dir.display().to_string(),
+    });
+    std::fs::write(&path, serde_json::to_string(&entry).expect("encode")).expect("seed lock");
+    path
+}
+
+/// The live `.json` entries under the project lock (stale ones are removed
+/// by the acquire sweep, so this counts real holders).
+fn project_lock_entries(dir: &Path) -> Vec<PathBuf> {
+    let lock_dir = dir.join(".shadow").join("project.lock");
+    let Ok(entries) = std::fs::read_dir(&lock_dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect()
+}
+
+#[test]
+fn test_run_reports_project_lock_conflict_and_releases_its_entry() {
+    // REQ-SHADOW-052 on the headless face: a second writable process is
+    // ANNOUNCED on stderr (stdout stays pure `--json`) and never refused, and
+    // the process's own entry is gone once it exits — the Drop guard is what
+    // makes the next process's view honest.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".shadow")).expect("shadow dir");
+    let seeded = seed_live_project_lock(&dir);
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the conflict is advisory: {stderr}"
+    );
+    assert!(
+        stderr.contains("another shadow process is active in this project"),
+        "the conflict is announced on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("tui / ask"),
+        "the notice names the other holder: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(report["ok"], true, "the turn still ran: {stdout}");
+    assert!(
+        !stdout.contains("shadow process"),
+        "the notice never pollutes the protocol face: {stdout}"
+    );
+    let remaining = project_lock_entries(&dir);
+    assert_eq!(
+        remaining,
+        vec![seeded],
+        "only the seeded holder survives: the child released its own entry"
+    );
+}
+
+#[test]
+fn test_rpc_declares_itself_and_read_only_mode_does_not() {
+    // REQ-SHADOW-052-ACQUIRE on both edges of the mode rule: `rpc` runs tools,
+    // so it declares itself (a seeded live holder produces the stderr notice
+    // with stdout still protocol-clean); `permissions.mode = never` cannot
+    // modify the project and writes nothing at all.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".shadow")).expect("shadow dir");
+    let seeded = seed_live_project_lock(&dir);
+    let mut child = sandboxed_shadow(&dir, &["rpc"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("shadow rpc spawns");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .expect("writes ping");
+    };
+    let output = child.wait_with_output().expect("rpc exits on EOF");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stderr.contains("another shadow process is active in this project"),
+        "rpc announces the conflict on stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("shadow process"),
+        "rpc keeps stdout protocol-clean: {stdout}"
+    );
+    assert_eq!(
+        project_lock_entries(&dir),
+        vec![seeded.clone()],
+        "rpc released its own entry"
+    );
+
+    // The read-only face: same project, `never` mode writes no lock.
+    std::fs::remove_file(&seeded).expect("removes the seed");
+    let (read_only, _read_only_guard) = temp_root_with_config("[permissions]\nmode = \"never\"\n");
+    let fixture = write_fixture(&read_only);
+    let output = sandboxed_shadow(&read_only, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(output.status.success(), "the read-only run still completes");
+    assert!(
+        project_lock_entries(&read_only).is_empty(),
+        "never mode declares nothing"
+    );
 }

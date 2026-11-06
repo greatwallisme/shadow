@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI]
 ---
 
 ## 意图
@@ -1252,7 +1252,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_doctor_detects_env_credential
     过滤: test_doctor_detects_auth_file_credential
     过滤: test_doctor_reports_proxy_source
-    过滤: test_doctor_reports_contract_status
+    过滤: test_doctor_reports_surface_versions_and_upstream_api
     过滤: test_doctor_lists_incidents
     过滤: test_stats_renders_summary
     过滤: test_stats_empty_state
@@ -1260,7 +1260,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   层级: 集成
   假设 一次 doctor 与一次 stats；一次配置了 `[debug] dir = "var/dbg"` 的 stats
   当 执行
-  那么 doctor 读项目层、能识别环境与 auth 文件凭据来源、报告代理来源与冻结面状态、列出
+  那么 doctor 读项目层、能识别环境与 auth 文件凭据来源、报告代理来源与面版本/上游 API、列出
     incidents；stats 渲染摘要，空态可渲染；且 stats/doctor/symbols 按写入侧同一规则解析产物根
     （`shadow.toml` 所在项目根 + `[debug] dir`），配置过的 dir 不需要 `--dir` 也能读到
 
@@ -2812,3 +2812,157 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   假设 顶层 `[provider]` 配置了 `user_agent` 与 `session_header`；另一份配置把 `session_header` 写成非法头名
   当 分别构造 deepseek / openai / anthropic 三个适配器配置
   那么 三者都携带同一身份配置；非法值在装配期报错而不是静默丢弃
+
+### Rule: cli-serve-banner — serve 启动横幅是一条可复制的 URL
+
+启动横幅是操作者拿到 Web UI 的唯一入口。分成「地址一行、token 一行」时，用户必须手动拼接两段
+（还要自己补 `?token=`），这是产品面的缺陷，不是排版偏好。地址必须来自**真正 bind 成功**的
+`listener.local_addr()`：绑定 `:0` 时打印请求值会给出端口 0。token 进 URL query 前必须做
+RFC 3986 百分号编码——配置 token 可能含 `&`、`/`、空格，原样拼进去会截断 query 或改变语义。
+绑定 `0.0.0.0`/`::` 时，展示地址换成一条可达的本机地址（UDP connect 探测），否则复制出来的 URL
+在另一台机器上永远连不上。
+
+场景: 单行 URL 携 token 且端口来自真实监听
+  标签: critical
+  测试:
+    过滤: test_startup_banner_is_one_copyable_url
+    过滤: test_startup_url_percent_encodes_the_token
+  层级: 单元
+  假设 一次已绑定的监听：`127.0.0.1:0` 拿到真实端口；一个含空格与斜杠的配置 token
+  当 生成启动横幅
+  那么 只输出一行 `shadow: serving on http://<ip>:<真实端口>/?token=<编码后的 token>`；不再出现单独的
+    `shadow: token ...` 行；token 中的保留字符被百分号编码；未指定地址（`0.0.0.0`/`::`）时展示地址
+    换成本机可达地址，而不是通配地址
+
+### Rule: cli-serve-detach — `--detach` 让 serve 脱离终端继续运行
+
+`shadow serve` 是前台进程，SSH 一断就随 SIGHUP 退出。`--detach` 把它交给一个脱离控制终端的子进程：
+Unix 用 `setsid` 并显式忽略 SIGHUP（会话管理器或 `kill -HUP` 仍能投递该信号，靠推理「没有控制终端」
+不足以保证存活）、Windows 用独立进程组 + `DETACHED_PROCESS`；stdin 接 `/dev/null`，stdout/stderr 追加
+到 `<project>/.shadow/serve.log`。父进程**先等子进程的启动行**再退出：token 由子进程生成，不读回
+日志就只能给出一个没有 token 的 URL；绑定失败时也不能打印一个没起来的服务地址。
+
+场景: 父 shell 退出后 detached serve 仍可访问
+  标签: critical
+  测试:
+    过滤: test_detached_serve_survives_parent_exit
+  层级: 集成
+  假设 `shadow serve --detach --addr 127.0.0.1:0` 在临时项目目录启动
+  当 父进程退出（命令返回）后访问横幅里的 URL
+  那么 首页可打开；显式 SIGHUP 下仍存活并继续应答（SSH 断开的形状）；日志落在 `.shadow/serve.log`
+    且权限为 `0600`（日志里有带 token 的 URL）；SIGTERM 后进程退出且端口释放
+
+### Rule: cli-project-lock — 同一项目的可写进程互相看得见
+
+跨进程的存在性声明放在 `<project>/.shadow/project.lock/`，一个进程一个 JSON 条目。目录形态而不是
+单文件：第二个进程也要持锁，先退出的进程 Drop 只删自己的条目，不会把后来者的锁一起抹掉。
+PID 可复用，所以条目里带**进程起点**（Linux `/proc/<pid>/stat` 的 starttime）；pid 存活但起点不同
+视为 stale。SIGKILL 下没有用户态代码能执行，stale 清理放在下一次启动——这是唯一可行的释放点。
+冲突只提醒、不阻断：操作者可能就是要同时开两个面，工具的职责是让他知情。
+
+场景: 并发进程互相提醒且各自释放 等 7 项见证
+  标签: critical
+  测试:
+    过滤: test_project_lock_second_holder_is_reported_not_blocked
+    过滤: test_project_lock_stale_entry_is_reclaimed
+    过滤: test_project_lock_release_removes_only_own_entry
+    过滤: test_project_lock_skips_read_only_mode
+    过滤: test_project_lock_unwritable_is_advisory_not_fatal
+    过滤: test_project_lock_holders_project_structured_fields
+    过滤: test_pty_project_lock_conflict_shows_on_timeline
+  层级: 单元
+  假设 两个不同 pid 的持有者；一个 pid 已死的 stale 条目；只读模式（`permissions.mode = never`）；
+    `.shadow` 是文件的项目；一个在真实 pty 里启动、项目里已有存活条目的 TUI
+  当 各自 acquire / 其中一个 drop / 新进程 acquire
+  那么 第二个持有者拿到冲突信息但 acquire 仍成功，两个条目都在；stale 条目被删除且不报冲突；
+    先退出的进程只删除自己的条目；`never` 模式不写锁；锁写不进去时返回带原因的 `Unavailable` 而
+    不是拒绝启动；TUI 时间线出现点名 `serve / ask` 的冲突提醒（stderr 被备用屏抹掉）
+
+
+### Rule: cli-paste-editor — 粘贴不预归一，字节原样进编辑器
+
+输入栏的编辑层只存字节：`Event::Paste` 整段插入，`LineEdit::insert` 不在插入时改写行尾。归一化只发生在
+渲染与光标投影那一侧（`shadow-tui` 的单次扫描映射负责两个坐标系）。这条分工正是 2026-11-06 粘贴崩溃的
+分界线所在：编辑器若预处理行尾，投影侧的原始偏移就再也对不上，而崩溃发生在渲染线程上。
+
+场景: 裸回车与多行粘贴按字节保留
+  标签: critical
+  测试:
+    过滤: test_key_router_paste_inserts_whole_text
+    过滤: test_pasted_bare_cr_projects_caret_without_panicking
+  层级: 单元
+  假设 一个 bracketed-paste 事件：中文单行、`\n` 多行、以及 `a\rb│`（裸 `\r` + 多字节字符）
+  当 经过路由器并写入真实 `LineEdit`，随后做光标投影
+  那么 路由器返回整段 `Insert`，不拆分、不改写任何字节；caret 停在插入文本的末尾；`\r` 与多字节字符
+    原样留在缓冲里；投影仍返回位置而不是 panic
+
+### Rule: cli-project-lock-headless — 无界面入口同样声明自己
+
+`run` / `rpc` 也是可写进程，必须在项目锁里声明自己，否则一个正在跑 `shadow run` 的项目对 TUI 与 WebUI
+是隐形的。两者都只往 stderr 报冲突：`run --json` 的 stdout 是协议面，`rpc` 的 stdout 是整个 JSON-RPC
+通道，任何一句人话混进去都是协议破坏。`permissions.mode = never` 的只读进程不写锁。
+
+场景: 冲突提醒只走 stderr，退出即释放
+  标签: critical
+  测试:
+    过滤: test_run_reports_project_lock_conflict_and_releases_its_entry
+    过滤: test_rpc_declares_itself_and_read_only_mode_does_not
+  层级: 集成
+  假设 项目锁里已有一个存活条目（当前测试进程，`tui / ask`）；另一组用 `permissions.mode = never`
+  当 分别启动 `shadow run --json`、`shadow rpc`，以及只读模式下的 `shadow run`
+  那么 前两者在 stderr 出现 `another shadow process is active in this project` 并点名 `tui / ask`，
+    但都照常完成（run 的 `--json` 报告 `ok=true`，rpc 照常应答）；两者的 stdout 里没有任何提醒文字；
+    退出后只剩预置条目（自己的条目被 Drop 删除）；只读模式完全不写锁目录条目
+
+### Rule: cli-project-lock-wiring — serve 的锁贯通到 `/meta` 与页面
+
+锁的四个入口里，serve 是唯一要跨进程序列化的一环：CLI 装配在启动时 acquire 并把冲突列表交给
+`ServeState`，传输层只做投影（`/meta` 的结构化字段），页面再把字段翻译成横幅。链路上任何一段断开，
+浏览器里就看不到另一个进程的存在——所以这条由真实二进制 + 真浏览器见证，而不是源码字符串断言。
+detached 子进程的冲突行由父进程从日志里转发，否则 `--detach` 就把这条提醒藏进了用户不会看的文件。
+
+场景: 真实 serve 的冲突贯通到页面与 stderr
+  标签: critical
+  测试:
+    过滤: test_real_serve_binary_surfaces_a_project_lock_conflict
+    过滤: test_detached_serve_survives_parent_exit
+  层级: 集成
+  假设 临时项目里预置一个存活的锁条目（当前测试进程，`tui / ask`），随后启动真实 `shadow serve`
+  当 serve 就绪后打开页面（`?lang=zh`）等 `/meta` 落定
+  那么 stderr 出现点名 `tui / ask` 的冲突提醒；页面上的横幅可见且文案含 `tui` 与 `ask`；页面无控制台
+    错误；`--detach` 下父进程照常把可复制 URL 与 pid 交回终端并在收到 SIGTERM 后退出
+
+### Rule: cli-help-face — 运行期帮助只讲用户能做的事
+
+`--help` 是产品面。clap 把 Rust 文档注释当作帮助文本，于是仓库内部的合约编号、批次名、评审标签与
+日期顺着 `///` 漏进了用户读到的句子——这些信息对用户没有任何可执行含义。它们属于代码注释（`//`），
+不属于帮助输出。这条由遍历真实 clap 命令树的守卫钉住：新增任何一个参数时，只要文档注释里带内部
+簿记，测试就红。
+
+场景: 帮助面不出现内部簿记
+  标签: critical
+  测试:
+    过滤: test_cli_help_carries_no_internal_contract_jargon
+  层级: 单元
+  假设 完整的 clap 命令树（顶层、每个子命令、每个嵌套动作）
+  当 遍历每个命令的 `about` / `long_about` 与每个参数的 `help` / `long_help`
+  那么 任一字符串都不含 `contract` / `REQ-SHADOW` / 第三方评审标签 / 批次名 / 年份；合约编号只
+    留在代码注释里
+
+### Rule: cli-serve-command-channel — 远程面执行插件命令
+
+serve 的命令表与 TUI 从同一处来：`wire_custom_commands_into_dispatcher` 把 `.shadow/commands` 的
+markdown 与插件 `shadow.register_command` 的 Lua 绑定注册进一张表，菜单（`session_state.slash`）与
+提交时的执行都从这张表读，所以「列出来但跑不了」不可能成立。`/compact` 仍然走压缩轮而不是命令体；
+名字既不在表里也不是技能的，仍然拒绝而不是当提示词发出去。
+
+场景: 插件命令在远程面装配并执行 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_serve_slash_judge_runs_plugin_commands
+    过滤: test_serve_slash_judge_keeps_compact_and_refusals
+  层级: 单元
+  假设 一个临时项目，`.shadow/lua/planning/init.lua` 注册 `/plan` 并返回 `PLAN VIEW <args>`
+  当 用生产的装配函数建出命令表与菜单，然后判定 `/plan 2`、`/compact`、`/nope` 与一行普通文本
+  那么 `/plan 2` 的判定结果是 `PLAN VIEW 2`（Lua 体真的执行了）；菜单里出现 `plan`；`/compact`
+    仍是 `Compact`；`/nope` 被拒绝且提示里列出可用命令；普通文本原样通过

@@ -43,6 +43,12 @@ pub(crate) struct StartupFace {
     pub(crate) resume_id: Option<String>,
     pub(crate) picker_prefill: Option<String>,
     pub(crate) unclean_notice: Option<String>,
+    /// REQ-SHADOW-052: another shadow process is active in this project.
+    /// The lock itself is acquired in `interactive::run` (the mode comes
+    /// from the same config read); the notice rides the startup face so it
+    /// reaches the timeline instead of stderr, which the alternate screen
+    /// would erase.
+    pub(crate) lock_notice: Option<String>,
     /// The session the unclean notice names (2026-10-03 review F-8): the
     /// notice is computed BEFORE the startup sweep runs, and the sweep may
     /// delete the stale candidate — the id lets the notice be reconciled

@@ -99,7 +99,52 @@ fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
     text
 }
 
-/// Projects the edit caret onto the input area (contract 152): derives the
+/// The largest char boundary at or below `index` (the std method is still
+/// unstable). Used to keep every render-path slice panic-free: a stale caret
+/// or a wrapping walk must degrade, never abort the process (contract
+/// Forbidden — rendering errors are notices, not panics).
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Normalizes the prompt's line endings and maps a RAW byte caret into the
+/// normalized string in ONE pass.
+///
+/// The two line-ending rules differ in length: `\r\n` collapses to a single
+/// `\n` (one byte removed), while a lone `\r` becomes `\n` in place (length
+/// preserved). Subtracting every `\r` from the caret (the pre-2026-11-06
+/// shape) is therefore only correct for CRLF input; a lone CR shifts the
+/// offset and the caller's slice can land mid-character. Walking both
+/// strings together makes the mapping exact for every shape:
+///
+/// - caret on a boundary → that boundary in the normalized text;
+/// - caret INSIDE a multi-byte char (a stale caller offset) → the boundary
+///   before it, so the caller never slices mid-char.
+fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
+    let caret = caret.min(prompt.len());
+    let mut normalized = String::with_capacity(prompt.len());
+    let mut mapped = None;
+    let mut chars = prompt.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if mapped.is_none() && (index >= caret || caret < index + ch.len_utf8()) {
+            mapped = Some(normalized.len());
+        }
+        // CRLF collapses: the `\r` contributes nothing and the `\n` that
+        // follows is pushed on its own iteration. A lone CR keeps its byte
+        // as a row break, exactly like `Renderer::input_lines`.
+        if ch == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
+            continue;
+        }
+        normalized.push(if ch == '\r' { '\n' } else { ch });
+    }
+    let mapped = mapped.unwrap_or(normalized.len());
+    (normalized, mapped)
+}
+
 /// (row, column-in-cells) from the PROMPT side with the SAME wrapping
 /// `Renderer::input_lines` applies — same splitter, same width walk —
 /// plus the first row's `❯ ` prefix cells — so the caret can never drift
@@ -123,16 +168,16 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
     let mut found = false;
     // Mirrors `Renderer::input_lines` chunk-for-chunk: same splitter, same
     // prefix-budget on the very first row — the projection cannot drift.
-    // 2026-10-06 批4a TU-5 bug fix (review A1): `caret` is a byte offset
-    // into the RAW buffer while the walk splits the CR-normalized text —
-    // bracketed paste lands CRLF verbatim, so every preceding `\r` skewed
-    // all later offsets. Map once into normalized coordinates (normalized
-    // = raw minus every `\r`); the walk itself charges one `\n` per
-    // logical-row crossing (the first-round half of the same fix).
-    let normalized = prompt.replace("\r\n", "\n").replace('\r', "\n");
-    let raw_clamped = &prompt[..caret.min(prompt.len())];
-    let mut target = caret.min(prompt.len()) - raw_clamped.matches('\r').count();
-    target = target.min(normalized.len());
+    // 2026-10-06 批4a TU-5 (review A1) mapped the caret into CR-normalized
+    // coordinates; the 2026-11-06 fix replaces that arithmetic with a
+    // single pass. The old shape collapsed `\r\n` (one byte removed) but
+    // kept a lone `\r` (replaced by `\n`, same length), then subtracted
+    // EVERY `\r` before the caret — so a lone CR shifted the target and the
+    // slice below could land inside a multi-byte char (the crash packets:
+    // `end byte index 5 ... inside '│'`). One pass produces both the
+    // normalized text and the corresponding caret offset, so the two
+    // coordinate systems cannot disagree.
+    let (normalized, target) = normalize_prompt_and_caret(prompt, caret);
     'outer: for (line_index, logical) in normalized.split('\n').enumerate() {
         if line_index > 0 {
             consumed += 1; // the `\n` between logical rows
@@ -148,7 +193,8 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
             };
             let chunk = wrap_cells_prefix(remaining, budget);
             if target <= consumed + chunk.len() {
-                let within = &remaining[..target - consumed];
+                let within_len = floor_char_boundary(remaining, target.saturating_sub(consumed));
+                let within = &remaining[..within_len];
                 let cells: u16 = within
                     .chars()
                     .map(|ch| {
@@ -17546,6 +17592,73 @@ mod tests {
                 "end-of-text caret must agree across the two anchors for {prompt:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_pasted_bare_cr_prompt_renders_without_panicking() {
+        // The reported symptom was "paste and shadow exits", i.e. the panic
+        // happened on the DRAW path, not in the projector alone. This drives
+        // the production frame: a model whose prompt carries a lone CR and a
+        // caret at the end (exactly what a bracketed paste leaves behind)
+        // must render. Under the pre-fix arithmetic the caret offset lands
+        // one byte inside `意` and the draw panics.
+        let mut model = Model::new();
+        model.prompt = "a\r意".to_owned();
+        model.prompt_caret = model.prompt.len();
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines.iter().any(|line| line.contains('意')),
+            "the pasted glyph is on screen: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_caret_offset_lone_carriage_return_never_panics() {
+        // 2026-11-06 paste crash: a lone `\r` (not CRLF) kept its byte in the
+        // normalized text, but the old mapping subtracted it from the caret
+        // offset. The target then landed inside `│` and the render path
+        // panicked (`end byte index 5 is not a char boundary`). The caret at
+        // text end must project to the end of the last row.
+        let input = Rect::new(0, 20, 80, 5);
+        assert_eq!(
+            caret_at_offset(input, "a\rb│", "a\rb│".len(), 0),
+            Some(Position { x: 2, y: 21 }),
+            "lone CR is a row break; the caret maps to the normalized end"
+        );
+    }
+
+    #[test]
+    fn test_caret_offset_mid_char_caret_never_panics() {
+        // A stale caller offset inside a multi-byte char must floor to the
+        // boundary before it: the render path degrades, it never aborts.
+        let input = Rect::new(0, 20, 80, 5);
+        assert_eq!(
+            caret_at_offset(input, "ab│", 3, 0),
+            Some(Position { x: 4, y: 20 }),
+            "caret floors to the boundary before the sliced char"
+        );
+    }
+
+    #[test]
+    fn test_normalize_prompt_and_caret_maps_both_line_endings() {
+        // The one-pass mapper is the single place the raw caret becomes a
+        // normalized offset. CRLF removes a byte, a lone CR keeps it; both
+        // shapes and the mid-char floor are pinned here.
+        assert_eq!(
+            super::normalize_prompt_and_caret("ab\r\ncd", 5),
+            ("ab\ncd".to_owned(), 4),
+            "CRLF: one byte removed before the caret"
+        );
+        assert_eq!(
+            super::normalize_prompt_and_caret("a\rb", 2),
+            ("a\nb".to_owned(), 2),
+            "lone CR: the byte is preserved, the caret does not shift"
+        );
+        assert_eq!(
+            super::normalize_prompt_and_caret("ab│", 3),
+            ("ab│".to_owned(), 2),
+            "mid-char caret floors to the boundary before it"
+        );
     }
 
     #[test]

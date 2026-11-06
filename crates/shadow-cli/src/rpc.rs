@@ -343,6 +343,10 @@ pub async fn run(
                 return ExitCode::from(2);
             }
         };
+    // REQ-SHADOW-052: rpc persists no session file (contract 193) but it runs
+    // tools, so it declares itself in the project lock like every writable
+    // face. stderr keeps stdout protocol-clean; the guard lives to the end.
+    let _project_lock = crate::project_lock::acquire_for_headless(&cwd, "rpc", config.as_ref());
     // Contract 189: the rpc question gate rides the assembly before the
     // context is wired — its parks emit the `agent.question` notification.
     let writer: LineWriter = Arc::new(|line: &str| out(line));

@@ -914,9 +914,11 @@
 
   // ---- session meta / connection state ----
 
-  // The session-meta face. Two facts ride it:
+  // The session-meta face. Three facts ride it:
   //   - `startup_profile`, for the minimal marker;
-  //   - `debug_level`, which decides whether the debug entry exists AT ALL.
+  //   - `debug_level`, which decides whether the debug entry exists AT ALL;
+  //   - `project_lock`, the OTHER live writable shadow processes on this
+  //     project (REQ-SHADOW-052).
   //
   // A debug button that can only ever say "this session emits no debug rows"
   // is noise in every session nobody is debugging (the default level is
@@ -936,6 +938,11 @@
           marker.hidden = false;
         }
         applyDebugAvailability(meta.debug_level);
+        applyProjectLock(meta.project_lock);
+        // The meta face is a fetch, so everything it drives settles later
+        // than `load`. This marker is how a caller (and the browser gate)
+        // knows the settled state was reached instead of racing it.
+        document.body.dataset.metaLoaded = "true";
       })
       .catch(function () {
         /* the marker is cosmetic; offline stays hidden */
@@ -960,6 +967,35 @@
     if (levelNode !== null) {
       levelNode.textContent = typeof level === "string" ? "debug.level = " + level : "";
     }
+  }
+
+  // REQ-SHADOW-052: the project-lock banner. `/meta` sends structured holders
+  // (`pid` / `surface` / `mode` / `started_at`), never a sentence, so the
+  // wording and the language stay on this side. An empty or absent list means
+  // this process is alone — the banner stays hidden and costs no layout.
+  function applyProjectLock(holders) {
+    var node = document.getElementById("project-lock");
+    if (node === null) {
+      return;
+    }
+    if (!Array.isArray(holders) || holders.length === 0) {
+      node.textContent = "";
+      node.hidden = true;
+      return;
+    }
+    var described = holders.map(function (holder) {
+      return t("lock.holder", {
+        pid: holder.pid,
+        surface: holder.surface,
+        mode: holder.mode,
+        started: holder.started_at
+      });
+    });
+    node.textContent =
+      described.length === 1
+        ? t("lock.banner.one", { holder: described[0] })
+        : t("lock.banner.many", { count: described.length, holders: described.join("; ") });
+    node.hidden = false;
   }
 
   // The connection state is a DOT with an accessible name (operator request):

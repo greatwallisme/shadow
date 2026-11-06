@@ -17,10 +17,12 @@ pub mod editing;
 pub mod history;
 pub mod interactive;
 pub mod mcp_cmd;
+mod project_lock;
 pub(crate) mod reload;
 pub mod rpc;
 pub mod run;
 pub mod serve;
+mod serve_detach;
 mod vault_cmd;
 
 use std::io::Write as _;
@@ -119,14 +121,10 @@ pub(crate) fn rewire_memory_session(
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct SessionFlags {
     /// Resume an existing session by id or title. Without a value,
-    /// interactive mode opens the session picker at startup (contract
-    /// 192); run mode requires a value. Clap grammar note (batch 4c2,
-    /// third-party review NEW-7, empirically probed 2026-10-07): a
-    /// value-shaped token next to `--resume` is SWALLOWED as the value —
-    /// even a subcommand name (`shadow --resume run` resumes the session
-    /// titled "run", no picker). The value-carrying form past a
-    /// subcommand is `shadow run --resume=<id>`; the picker face is the
-    /// bare flag with NO adjacent token.
+    /// interactive mode opens the session picker at startup; `run` requires
+    /// a value. A word directly after the flag is taken as the id/title —
+    /// even a subcommand name — so use `--resume=<id>` past a subcommand and
+    /// the bare flag when you want the picker.
     #[arg(long, num_args = 0..=1)]
     #[allow(
         clippy::option_option,
@@ -134,38 +132,35 @@ pub struct SessionFlags {
     )]
     pub resume: Option<Option<String>>,
 
-    /// Resume the most recent resumable session in this project (contract
-    /// 192).
+    /// Resume the most recent resumable session in this project.
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
 
-    /// Intercept operations that would require approval (never auto-approve;
-    /// contract 032 one-shot trust override).
+    /// Never auto-approve: intercept every operation that would require
+    /// approval.
     #[arg(long)]
     pub no_approve: bool,
 
     /// Emit redacted debug traces (provider request/response summaries,
     /// retry decisions, config reloads, per-turn cache usage) onto the live
-    /// event stream — TUI dim rows / run stderr / rpc `agent.debug`
-    /// notifications (contract 191). Session modes only; serve refuses it
-    /// at dispatch.
+    /// event stream: dim rows in the TUI, stderr for `run`, `agent.debug`
+    /// notifications for `rpc`. Session modes only; `serve` refuses it.
     #[arg(long)]
     pub debug: bool,
 
-    /// Record the minimal startup profile on the session (contract 205
-    /// skeleton). `SHADOW_MINIMAL=1` folds the same way; resume follows the
-    /// session HEADER's profile — the flag only shapes new sessions. The
-    /// profile is surfaced on the TUI status bar and the serve WebUI; the
-    /// reduced discovery, prompt and tool faces land in contracts 206/207.
+    /// Record the minimal startup profile on the session (`SHADOW_MINIMAL=1`
+    /// does the same). Resume follows the profile recorded in the session;
+    /// this flag only shapes new sessions. The profile is shown on the TUI
+    /// status bar and the serve Web UI, and it narrows new-session discovery,
+    /// prompts and tools.
     #[arg(long)]
     pub minimal: bool,
 
-    /// Join a directory to the session's additional working directories
-    /// (contract 232, claude-code parity): the set drives the isolated
-    /// sandbox mounts, the additional instruction layer and the skills
-    /// discovery union. Repeatable; persisted per session and restored on
-    /// resume. `rpc` refuses it (the `/cd` discipline); `serve` accepts it
-    /// for its remote sessions.
+    /// Join a directory to the session's additional working directories.
+    /// Repeatable; persisted per session and restored on resume. The set
+    /// adds sandbox mounts, an additional instruction layer and a skills
+    /// discovery root. `rpc` refuses it; `serve` accepts it for its remote
+    /// sessions.
     #[arg(long = "add-dir", value_name = "DIRECTORY")]
     pub add_dir: Vec<String>,
 }
@@ -274,17 +269,17 @@ fn merged_dirs(top: &[String], sub: &[String]) -> Vec<String> {
 /// here — the help face lists exactly what rpc honors.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct RpcFlags {
-    /// Intercept operations that would require approval (never
-    /// auto-approve; contract 032 one-shot trust override).
+    /// Never auto-approve: intercept every operation that would require
+    /// approval.
     #[arg(long)]
     pub no_approve: bool,
 
     /// Emit redacted debug traces onto the live event stream as
-    /// `agent.debug` notifications (contract 191).
+    /// `agent.debug` notifications.
     #[arg(long)]
     pub debug: bool,
 
-    /// Record the minimal startup profile on the session (contract 205).
+    /// Record the minimal startup profile on the session.
     #[arg(long)]
     pub minimal: bool,
 }
@@ -296,18 +291,25 @@ pub struct RpcFlags {
 /// resume selection — a remote server runs fresh sessions per
 /// connection), and `--no-approve` is not declared either (the serve
 /// permission model is fixed at `no_approve = false`, module docs). The
-/// declared two are the flags the serve face honors.
+/// declared flags are the ones the serve face honors.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct ServeFlags {
-    /// Record the minimal startup profile for every remote session
-    /// (contract 205).
+    /// Record the minimal startup profile for every remote session.
     #[arg(long)]
     pub minimal: bool,
 
     /// Join a directory to the remote sessions' additional working
-    /// directories (contract 232).
+    /// directories.
     #[arg(long = "add-dir", value_name = "DIRECTORY")]
     pub add_dir: Vec<String>,
+
+    /// Run the server in the background: detach from the controlling
+    /// terminal, append output to `.shadow/serve.log`, print the
+    /// copy-pasteable URL, and return. The server keeps serving after the
+    /// shell / SSH session closes; stop it with SIGTERM (or the pid printed
+    /// alongside the URL).
+    #[arg(long)]
+    pub detach: bool,
 }
 
 /// shadow — a lightweight agent harness.
@@ -346,7 +348,7 @@ pub enum Command {
         #[command(flatten)]
         flags: RpcFlags,
     },
-    /// Serve the remote control server (WS + Web UI, contract 029).
+    /// Serve the remote control server (WebSocket + Web UI).
     Serve {
         /// Listen address (`127.0.0.1:0` picks an ephemeral port).
         #[arg(long, default_value = "127.0.0.1:8917")]
@@ -368,10 +370,10 @@ pub enum Command {
         /// `.shadow/debug`).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Offline symbolization for a diagnostics bundle's captured stack
-        /// (REQ-SHADOW-047). Release artifacts are stripped, so a bundle
-        /// records `module+0xoffset` coordinates; this resolves them against a
-        /// build that carries line tables.
+        /// Offline symbolization for a diagnostics bundle's captured stack.
+        /// Release artifacts are stripped, so a bundle records
+        /// `module+0xoffset` coordinates; this resolves them against a build
+        /// that carries line tables.
         ///
         /// Build the matching artifact with:
         /// `cargo build --profile symbolized -p shadow-cli`
@@ -383,9 +385,10 @@ pub enum Command {
         /// Show only the N most recent metrics files.
         #[arg(long)]
         last: Option<usize>,
-        /// Restrict to one session id. The clap id is distinct from the
-        /// field name: `session` is the id the live-surface guard reserves
-        /// for the inherited top-level session-flag group.
+        /// Restrict to one session id.
+        // The clap id is distinct from the field name: `session` is the id the
+        // live-surface guard reserves for the inherited top-level session-flag
+        // group.
         #[arg(long = "session", id = "stats_session")]
         session: Option<String>,
         /// The debug artifact root to read (defaults to the project's
@@ -394,13 +397,13 @@ pub enum Command {
         dir: Option<PathBuf>,
     },
     /// Sweep the current project's expired sessions and orphaned
-    /// checkpoint blobs (contract 193 cleanup, 2026-10-03).
+    /// checkpoint blobs.
     Gc {
         /// Report what would be removed without deleting anything.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Export a stored session's sanitized audit projection (contract 165).
+    /// Export a stored session's sanitized audit projection.
     Audit {
         /// The session id to export.
         session_id: String,
@@ -412,8 +415,8 @@ pub enum Command {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Manage MCP servers (contract 186 revision): configure, catalog and
-    /// inspect without starting a session — a server added here is
+    /// Manage MCP servers: configure, catalog and inspect without starting a
+    /// session — a server added here is
     /// handshaken immediately, its tool catalog persisted, and the next
     /// `shadow` startup rides the full advertised table from turn one.
     Mcp {
@@ -429,7 +432,7 @@ pub enum Command {
         #[command(subcommand)]
         action: VaultAction,
     },
-    /// Daemon mode: relay an intranet shadow to external browsers (contract 235).
+    /// Daemon mode: relay an intranet shadow to external browsers.
     Daemon {
         /// The subcommand: client / relay.
         #[command(subcommand)]
@@ -830,6 +833,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 addr,
                 folded_profile(startup_profile, flags.minimal),
                 merged_dirs(&top.add_dir, &flags.add_dir),
+                flags.detach,
             )
             .await
         }
@@ -1974,15 +1978,15 @@ fn doctor_cmd(dir: Option<&std::path::Path>) -> ExitCode {
             ok = false;
         }
     }
-    // Contract 034 face: the frozen surfaces and their registered versions,
-    // plus the pinned upstream baseline — read-only, so a user can check
-    // the contract state before upgrading. Informational only: the exit
+    // The compatibility face a bug report needs: which surface versions this
+    // binary speaks, and which upstream API each provider adapter targets.
+    // Operator report 2026-11-06: the previous wording printed internal
+    // bookkeeping ("contract:" plus the guard inventory and each adapter's
+    // source path) that a reader cannot act on. Informational only — the exit
     // code stays bound to the config/credential health above.
     let changelog = shadow_contract::shipped_changelog();
     out(format!(
-        "contract: cli v{}, config v{}, session v{}, sdk v{} (sdk wire guarded \
-         by the sdk conformance suite, its type surface by the structural \
-         guard; permission/mcp vocabularies frozen in their crates)",
+        "surfaces: cli v{}, config v{}, session v{}, sdk v{}",
         changelog.latest_version(shadow_contract::Surface::Cli),
         changelog.latest_version(shadow_contract::Surface::Config),
         changelog.latest_version(shadow_contract::Surface::Session),
@@ -1990,8 +1994,8 @@ fn doctor_cmd(dir: Option<&std::path::Path>) -> ExitCode {
     ));
     for entry in shadow_contract::baseline() {
         out(format!(
-            "upstream baseline: {} pinned `{}` -> {}",
-            entry.provider, entry.pinned, entry.owner
+            "upstream api: {} — {}",
+            entry.provider, entry.pinned
         ));
     }
     // REQ-SHADOW-047-CLI: the runtime diagnostics face — the incident

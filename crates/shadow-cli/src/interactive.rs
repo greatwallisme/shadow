@@ -500,6 +500,36 @@ pub async fn run(
     // lands before build_agent opens or creates any session file.
     crate::startup_gc_sweep(&store, startup.resume_id.as_deref());
     reconcile_unclean_notice(&store, &mut startup);
+    // REQ-SHADOW-052: declare this writable session in the project lock and
+    // surface any other live holder. The guard lives to the end of `run`;
+    // the notice rides the startup face into the timeline (stderr is erased
+    // by the alternate screen).
+    let lock_cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            err_out(format!("shadow: cannot resolve the project directory: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let (_project_lock, lock_notice) = match crate::project_lock::acquire_in(
+        &lock_cwd,
+        "tui",
+        config.as_ref(),
+    ) {
+        crate::project_lock::ProjectLockState::Held { lock, conflicts } => {
+            (Some(lock), crate::project_lock::conflict_notice(&conflicts))
+        }
+        crate::project_lock::ProjectLockState::Disabled => (None, None),
+        // Advisory by construction: an unwritable lock is a notice, never
+        // a refused startup — the degraded-store faces stay usable.
+        crate::project_lock::ProjectLockState::Unavailable(reason) => (
+            None,
+            Some(format!(
+                "project lock unavailable — concurrent shadow processes will not see this session: {reason}"
+            )),
+        ),
+    };
+    startup.lock_notice = lock_notice;
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
     // outside `build_agent` so the receiver belongs to the loop task alone.
@@ -807,6 +837,11 @@ async fn run_tui(
     // (or an ambiguous title) pre-opens the picker over the fresh session.
     if let Some(notice) = startup.unclean_notice {
         model.info_notice(notice);
+    }
+    // REQ-SHADOW-052: a second writable shadow process on this project is a
+    // warning, not a refusal — the operator may have opened both on purpose.
+    if let Some(notice) = startup.lock_notice {
+        model.warn_notice(notice);
     }
 
     // RAII terminal ownership: raw mode / alternate screen / bracketed paste
@@ -4113,6 +4148,36 @@ mod tests {
         assert_eq!(
             key_router(&multi, &mut state, false, "", 0),
             UiAction::Insert("第一行\n第二行".to_owned())
+        );
+        // A paste whose line endings are bare CR (old-Mac text, a stray CR in
+        // a copied block) is inserted verbatim: the editor stores bytes, the
+        // renderer normalizes. The 2026-11-06 crash was this shape reaching
+        // the caret projection, so the router's part — keep every byte — is
+        // pinned here and the projection itself in shadow-tui.
+        let bare_cr = Event::Paste("a\r意".to_owned());
+        assert_eq!(
+            key_router(&bare_cr, &mut state, false, "", 0),
+            UiAction::Insert("a\r意".to_owned()),
+            "bare CR survives the router: the editor must not pre-normalize"
+        );
+    }
+
+    #[test]
+    fn test_pasted_bare_cr_projects_caret_without_panicking() {
+        // The 2026-11-06 paste crash, end to end through the REAL editor and
+        // the REAL caret projection: `insert` keeps the bytes, so the caret
+        // lands after a bare CR while the renderer splits on normalized line
+        // endings. The projection must survive that mismatch (the pre-fix
+        // arithmetic shifted the offset into a multi-byte char and panicked
+        // with `end byte index ... is not a char boundary`).
+        let mut prompt = crate::editing::LineEdit::new();
+        prompt.insert("a\r意");
+        assert_eq!(prompt.cursor(), "a\r意".len());
+        let area = ratatui::layout::Rect::new(0, 20, 80, 5);
+        let caret = shadow_tui::render::caret_at_offset(area, prompt.text(), prompt.cursor(), 0);
+        assert!(
+            caret.is_some(),
+            "the caret still projects after a bare-CR paste"
         );
     }
 

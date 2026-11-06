@@ -4765,6 +4765,10 @@ pub async fn run(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
+    // REQ-SHADOW-052: declare this one-shot process in the project lock. The
+    // guard lives to the end of `run`; the notice goes to stderr so `--json`
+    // stdout stays pure protocol. Advisory — a conflict never refuses a turn.
+    let _project_lock = crate::project_lock::acquire_for_headless(&cwd, "run", config.as_ref());
     // Contract-156 resolution rides at the entry point: a config error
     // (both-configured without a selector, misdeclared api_key_env, bad
     // base_url) fails the run here — never a silent no-web session.

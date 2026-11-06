@@ -624,6 +624,53 @@ fn test_pty_e2e_bracketed_paste_chinese_input() {
 }
 
 #[test]
+fn test_pty_project_lock_conflict_shows_on_timeline() {
+    // REQ-SHADOW-052 on the TUI face: the alternate screen erases stderr, so
+    // a conflict must reach the timeline. This drives the real binary in a
+    // pty against a project that already holds a live lock entry.
+    let root = std::env::temp_dir().join(format!(
+        "shadow-pty-lock-p{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(root.join(".shadow").join("project.lock")).expect("lock dir");
+    let _root_guard = ProjectDirGuard { path: root.clone() };
+    let holder = serde_json::json!({
+        "pid": std::process::id(),
+        "surface": "serve",
+        "mode": "ask",
+        "started_at": "2026-11-06T10:00:00+00:00",
+        "cwd": root.display().to_string(),
+    });
+    std::fs::write(
+        root.join(".shadow")
+            .join("project.lock")
+            .join("serve-holder.json"),
+        serde_json::to_string(&holder).expect("encode"),
+    )
+    .expect("seed holder");
+
+    let (child, reader) = spawn_shadow_in(&root, false);
+    let mut guard = ChildGuard(Some(child));
+    let boot = wait_for(&reader, "❯", Duration::from_secs(15));
+    assert!(boot.contains('❯'), "the TUI booted: {boot:?}");
+    // The notice wraps inside the timeline, so the needle is the longest
+    // contiguous run the renderer emits for one line.
+    let out = wait_for(&reader, "another shadow process", Duration::from_secs(10));
+    assert!(
+        out.contains("another shadow process is active in this project"),
+        "the conflict lands on the timeline: {out:?}"
+    );
+    assert!(
+        out.contains("serve / ask"),
+        "the notice names the other holder: {out:?}"
+    );
+    guard.0.take();
+}
+
+#[test]
 fn test_pty_burst_keys_all_delivered() {
     // shadow-146: ONE write carries many key events; crossterm parses them
     // from a single fd read into its internal queue. The reader must keep
