@@ -4181,6 +4181,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "shadow-core",
+ "shadow-debug",
  "shadow-protocol",
  "shadow-provider",
  "shadow-rollout",

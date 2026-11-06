@@ -150,6 +150,34 @@
       return haystack.indexOf(state.filter) >= 0;
     }
 
+    // A title is DISPLAY text, and a session's first prompt is often a
+    // harness-injected envelope rather than something the operator typed
+    // (`<skill name="init"> # init An instruction file ...` — measured in a real
+    // store). The stored value is untouched; only the rendered label is
+    // projected, so a 533-row list stops being a wall of XML-ish prefixes.
+    function displayTitle(row) {
+      var raw = rowTitle(row);
+      // The store's chain ends at the id: an untouched session would otherwise
+      // read as a UUID in both the list and the topbar heading.
+      if (typeof row.title !== "string" && typeof row.first_prompt !== "string") {
+        return t("session.untitled");
+      }
+      var skill = /^\s*<skill\s+name="([^"]+)"\s*>/.exec(raw);
+      if (skill !== null) {
+        return t("session.skillTitle", { name: skill[1] });
+      }
+      // The first two code points are the CJK word "continue", written as
+      // escapes so this source carries no CJK literal (the i18n source guard)
+      // while still matching the injected planning envelope verbatim.
+      var plan = /^\s*\u7ee7\u7eed\s*---\s*\[planning-with-files\]/.exec(raw);
+      if (plan !== null) {
+        return t("session.planTitle");
+      }
+      return raw.replace(/\s+/g, " ").trim();
+    }
+
+    var rovingIndex = 0;
+
     function renderRow(row) {
       var button = document.createElement("button");
       button.type = "button";
@@ -161,7 +189,7 @@
       button.setAttribute("data-session-id", row.id);
       var title = document.createElement("span");
       title.className = "session-row-title";
-      title.textContent = rowTitle(row);
+      title.textContent = displayTitle(row);
       var meta = document.createElement("span");
       meta.className = "session-row-meta";
       meta.textContent = rowMeta(row);
@@ -176,8 +204,27 @@
       return button;
     }
 
+    // The row this process is driving (the store's own current pointer).
+    function currentRow() {
+      for (var i = 0; i < state.rows.length; i += 1) {
+        if (state.rows[i].id === state.currentId) {
+          return state.rows[i];
+        }
+      }
+      return null;
+    }
+
+    // The heading is the "which conversation am I reading" answer; every path
+    // that changes `currentId` or replaces the row set re-publishes it.
+    function publishHeading() {
+      if (typeof opts.onHeading === "function") {
+        opts.onHeading(currentRow());
+      }
+    }
+
     function render() {
       if (list === null) {
+        publishHeading();
         return;
       }
       list.textContent = "";
@@ -195,6 +242,48 @@
         empty.textContent = state.rows.length === 0 ? t("sidebar.empty.none") : t("sidebar.empty.match");
         list.appendChild(empty);
       }
+      applyRoving();
+      publishHeading();
+    }
+
+    // Roving tabindex: 533 rows must not be 533 Tab stops (measured: a real
+    // store put every session row in the tab order, so the composer was 170+
+    // presses away). One row is reachable with Tab; ArrowUp/Down move within
+    // the list, Home/End jump, Enter opens.
+    function applyRoving() {
+      var rows = list === null ? [] : list.querySelectorAll(".session-row");
+      if (rows.length === 0) {
+        return;
+      }
+      var current = -1;
+      for (var i = 0; i < rows.length; i += 1) {
+        if (rows[i].getAttribute("data-session-id") === state.currentId) {
+          current = i;
+          break;
+        }
+      }
+      if (current >= 0) {
+        rovingIndex = current;
+      }
+      if (rovingIndex >= rows.length) {
+        rovingIndex = rows.length - 1;
+      }
+      for (var j = 0; j < rows.length; j += 1) {
+        rows[j].tabIndex = j === rovingIndex ? 0 : -1;
+      }
+    }
+
+    function focusRow(index) {
+      var rows = list === null ? [] : list.querySelectorAll(".session-row");
+      if (rows.length === 0) {
+        return;
+      }
+      var next = Math.min(rows.length - 1, Math.max(0, index));
+      rovingIndex = next;
+      for (var i = 0; i < rows.length; i += 1) {
+        rows[i].tabIndex = i === next ? 0 : -1;
+      }
+      rows[next].focus();
     }
 
     // `GET /api/sessions` — the list face. `current_session_id` is the session
@@ -265,6 +354,21 @@
       );
     }
 
+    // `POST /api/sessions` — a fresh conversation, the action a first-time
+    // visitor wants. The server owns creation (id, header, startup profile)
+    // and refuses while a turn is in flight (409 `busy`): the refusal is
+    // surfaced, never retried into a second turn.
+    function createSession() {
+      return request("POST", "/api/sessions").then(function (body) {
+        if (typeof body.current_session_id === "string") {
+          state.currentId = body.current_session_id;
+        }
+        return load().then(function () {
+          return body;
+        });
+      });
+    }
+
     function open(sessionId) {
       var switching = sessionId === state.currentId ? Promise.resolve(null) : activate(sessionId);
       return switching
@@ -288,6 +392,33 @@
         state.filter = search.value.trim().toLowerCase();
         render();
       });
+      // The list's own keys: Ctrl/Cmd+K jumps to the search field from
+      // anywhere (the shortcut the design spec names), in the composer too.
+      document.addEventListener("keydown", function (ev) {
+        if ((ev.ctrlKey || ev.metaKey) && (ev.key === "k" || ev.key === "K")) {
+          ev.preventDefault();
+          search.focus();
+          search.select();
+        }
+      });
+    }
+
+    if (list !== null) {
+      list.addEventListener("keydown", function (ev) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          focusRow(rovingIndex + 1);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          focusRow(rovingIndex - 1);
+        } else if (ev.key === "Home") {
+          ev.preventDefault();
+          focusRow(0);
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          focusRow(list.querySelectorAll(".session-row").length - 1);
+        }
+      });
     }
 
     return {
@@ -296,20 +427,18 @@
       window: window_,
       tree: tree,
       activate: activate,
+      createSession: createSession,
       open: open,
+      currentTitle: function () {
+        var row = currentRow();
+        return row === null ? "" : rowTitle(row);
+      },
       currentId: function () {
         return state.currentId;
       },
       // The row this process is driving. The composer displays its model
       // read-only: the store resolved that name, so the page never guesses.
-      current: function () {
-        for (var i = 0; i < state.rows.length; i += 1) {
-          if (state.rows[i].id === state.currentId) {
-            return state.rows[i];
-          }
-        }
-        return null;
-      },
+      current: currentRow,
       rows: function () {
         return state.rows;
       }

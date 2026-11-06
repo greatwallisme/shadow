@@ -134,6 +134,17 @@
   var density = ShadowDensity.create({
     onChange: function (mode) {
       syncDensityButtons(mode);
+      // The tier is TWO things at once: a container attribute (the stylesheet
+      // decides the fold's look) and a renderer input (it decides WHICH turns
+      // fold, which tool bodies open by default). Writing only the attribute
+      // was why three of the four tiers looked identical (measured: identical
+      // visible-turn counts under compact/standard/detailed).
+      if (typeof renderer !== "undefined" && renderer !== null) {
+        renderer.setTier(mode);
+      }
+      if (settings !== null && settings !== undefined) {
+        settings.sync("mode", mode);
+      }
     }
   });
 
@@ -155,6 +166,107 @@
     }
   );
   syncDensityButtons(density.mode());
+  renderer.setTier(density.mode());
+
+  // ---- layout ----------------------------------------------------------
+  // Two independently closable columns, with the reader's choice persisted
+  // and the viewport supplying only a default.
+  var layout = ShadowLayout.create();
+
+  // ---- settings panel --------------------------------------------------
+  // The three decisions live in their own modules; the panel only reflects
+  // them. `null` when the markup is missing (an older cached page), in which
+  // case every `settings.*` call below is a no-op.
+  var settings = ShadowSettings.create();
+
+  // ---- theme -----------------------------------------------------------
+  // Three preferences, one resolved scheme. `ShadowTheme` writes BOTH the
+  // token attribute and `color-scheme`; the second is what keeps native chrome
+  // (scrollbars, radios) in the same scheme as the palette.
+  var theme = ShadowTheme.create({
+    // `onChange` fires once DURING creation, before the assignment above
+    // completes — so it must use its own arguments, never the `theme` binding
+    // (reading it there is a ReferenceError-shaped crash that blanks the page).
+    onChange: function (scheme, preference) {
+      if (settings !== null) {
+        settings.sync("theme", preference);
+      }
+      themeScheme = scheme;
+    }
+  });
+  var themeScheme = "";
+
+  // The fold timing: when a finished turn collapses. `completion` is the
+  // default; `next_input` keeps the newest turn open until the operator sends
+  // the next message, so the last answer can be read in place.
+  var FOLD_TIMING_KEY = "shadow.webui.foldTiming";
+  var foldTiming = "completion";
+  try {
+    var storedFold = globalThis.localStorage.getItem(FOLD_TIMING_KEY);
+    if (storedFold === "next_input") {
+      foldTiming = storedFold;
+    }
+  } catch (err) {
+    // A privacy mode can throw; the default stands.
+  }
+  function persistFoldTiming(value) {
+    try {
+      globalThis.localStorage.setItem(FOLD_TIMING_KEY, value);
+    } catch (err) {
+      // Same reason.
+    }
+  }
+  renderer.setFoldTiming(foldTiming);
+
+  // The panel's initial state and its four change handlers. One writer per
+  // decision: the panel reflects the module, never the other way round.
+  if (settings !== null) {
+    settings.sync("lang", i18n.lang());
+    settings.sync("mode", density.mode());
+    settings.sync("fold", foldTiming);
+    settings.onChange("theme", function (value) {
+      theme.set(value);
+    });
+    settings.onChange("lang", function (value) {
+      switchLanguage(value);
+    });
+    settings.onChange("mode", function (value) {
+      density.apply(value);
+    });
+    settings.onChange("fold", function (value) {
+      foldTiming = value;
+      persistFoldTiming(value);
+      renderer.setFoldTiming(value);
+    });
+  }
+
+  // Language switching is a RE-RENDER, not a reload: a reload would drop the
+  // draft and the expanded turns. Order matters — the tables are swapped
+  // first, then every face that holds text is rebuilt from the model.
+  function switchLanguage(next) {
+    i18n.set(next);
+    localizeDocument();
+    if (settings !== null) {
+      settings.sync("lang", i18n.lang());
+    }
+    sessions.render();
+    renderRail();
+    renderComposerModel(currentModelName);
+    renderComposerEffort(currentEffort);
+    renderApproval();
+    renderQueue();
+    renderAttachments();
+    renderSendButton();
+    syncConnState(connectedState);
+    // `schedule` (not `draw`): every rendered label lives in the model, and a
+    // schedule is what re-reads it. A bare `draw()` would find no pending
+    // model and silently leave the timeline in the old language.
+    renderer.schedule(model);
+  }
+
+  var currentModelName = "";
+  var currentEffort = "";
+  var connectedState = "disconnected";
   // The token rides the URL query (?token=...), the same one the WS handshake
   // uses. Every history request goes through the sessions module, so there is
   // one place that builds a URL — and therefore one place that adds the token.
@@ -217,26 +329,38 @@
     }
   }
 
-  Array.prototype.forEach.call(
-    document.querySelectorAll("#rail .rail-tabs button"),
-    function (button) {
-      button.addEventListener("click", function () {
-        activeRailPanel = button.getAttribute("data-panel");
-        Array.prototype.forEach.call(
-          document.querySelectorAll("#rail .rail-tabs button"),
-          function (other) {
-            other.setAttribute("aria-selected", other === button ? "true" : "false");
-          }
-        );
-        applyRailTab();
-      });
+
+  // The topbar heading names the session being read. Empty title → the id, so
+  // the row is never blank (the store's own fallback chain, then the id).
+  function renderHeading(row) {
+    var heading = document.getElementById("session-heading");
+    if (heading === null) {
+      return;
     }
-  );
+    var text = "";
+    if (row !== null && typeof row === "object") {
+      // The id is the LAST resort, not a title: an untouched session reads as
+      // a UUID in the topbar otherwise (measured on a fresh serve: the heading
+      // was `01a1aeff-2a2f-…`).
+      if (typeof row.title === "string" && row.title !== "") {
+        text = row.title;
+      } else if (typeof row.first_prompt === "string" && row.first_prompt !== "") {
+        text = row.first_prompt;
+      } else {
+        text = t("session.untitled");
+      }
+    }
+    heading.textContent = text === "" ? t("app.brand") : text;
+    heading.setAttribute("title", heading.textContent);
+  }
 
   var sessions = ShadowSessions.create({
     token: serveToken,
     onOpen: function (sessionId) {
       return replay(sessionId);
+    },
+    onHeading: function (row) {
+      renderHeading(row);
     },
     onError: function (error) {
       pushNotice(t("notice.sessionListFailed", { reason: (error && error.code) || "unavailable" }), "notice");
@@ -251,6 +375,16 @@
   function pushNotice(text, level) {
     model.push("notice", { text: text, level: level || "info" });
     flush();
+  }
+
+  // A frame this client has no face for. It is a protocol detail, so it rides
+  // the debug drawer (when one is open and the session emits rows) instead of
+  // becoming a transcript line the reader has to scroll past.
+  function traceEvent(event) {
+    if (!debugAvailable || !debugOpen) {
+      return;
+    }
+    appendDebugRow("event  " + (event.seq === undefined ? "-" : event.seq) + "  " + event.type);
   }
 
   // The ONE live region (design spec §7): state changes are announced, the
@@ -298,29 +432,33 @@
     queue.appendChild(note);
   }
 
+  // ONE button with four states, drawn as icons: a paper plane (idle) and a
+  // stop square (running). The label lives in `aria-label` and `title` — a
+  // 32px square with the word 发送 in it was both wider than it looked and the
+  // reason the toolbar read as two different control weights.
   function renderSendButton() {
     var connected = ws && ws.readyState === WebSocket.OPEN;
+    var state = "idle";
+    var key = "composer.sendAria";
     if (!connected) {
-      sendButton.textContent = t("composer.send");
-      sendButton.disabled = true;
-      sendButton.setAttribute("aria-label", t("composer.sendAria"));
-      return;
+      state = "disabled";
+      key = "composer.sendAria";
+    } else if (stopPending) {
+      state = "stopping";
+      key = "composer.stoppingAria";
+    } else if (turnRunning) {
+      state = "running";
+      key = "composer.stopAria";
     }
-    if (stopPending) {
-      sendButton.textContent = t("composer.stopping");
-      sendButton.disabled = true;
-      sendButton.setAttribute("aria-label", t("composer.stoppingAria"));
-      return;
+    sendButton.disabled = state === "disabled" || state === "stopping";
+    sendButton.setAttribute("data-state", state);
+    var label = t(key);
+    sendButton.setAttribute("aria-label", label);
+    sendButton.setAttribute("title", label);
+    var hidden = sendButton.querySelector(".visually-hidden");
+    if (hidden !== null) {
+      hidden.textContent = t(state === "running" ? "composer.stop" : state === "stopping" ? "composer.stopping" : "composer.send");
     }
-    if (turnRunning) {
-      sendButton.textContent = t("composer.stop");
-      sendButton.disabled = false;
-      sendButton.setAttribute("aria-label", t("composer.stopAria"));
-      return;
-    }
-    sendButton.textContent = t("composer.send");
-    sendButton.disabled = false;
-    sendButton.setAttribute("aria-label", t("composer.sendAria"));
   }
 
   // ---- approval card (control plane, rendered outside the transcript) ----
@@ -780,30 +918,94 @@
 
   // ---- session meta / connection state ----
 
-  // The session-meta face — show the minimal marker only when the serve
-  // process runs the Minimal startup profile.
-  function loadProfileMarker() {
+  // The session-meta face. Two facts ride it:
+  //   - `startup_profile`, for the minimal marker;
+  //   - `debug_level`, which decides whether the debug entry exists AT ALL.
+  //
+  // A debug button that can only ever say "this session emits no debug rows"
+  // is noise in every session nobody is debugging (the default level is
+  // `silent`). `trace` / `verbose` are the levels that emit rows, so those are
+  // the levels that get an entry — the same rule the debug channel itself
+  // follows (`debug: None` at silent/off).
+  function loadMeta() {
     fetch("/meta")
       .then(function (r) {
         return r.ok ? r.json() : null;
       })
       .then(function (meta) {
-        if (meta && meta.startup_profile === "minimal") {
+        if (!meta) {
+          return;
+        }
+        if (meta.startup_profile === "minimal") {
           marker.hidden = false;
         }
+        applyDebugAvailability(meta.debug_level);
       })
       .catch(function () {
         /* the marker is cosmetic; offline stays hidden */
       });
   }
 
-  function setState(label, connected) {
-    var state = document.getElementById("conn-state");
-    if (state === null) {
+  // `debugAvailable` gates three things: the topbar entry, the settings row,
+  // and the `[seq] type` rows that used to land in the transcript as noise.
+  var debugAvailable = false;
+
+  function applyDebugAvailability(level) {
+    var available = level === "trace" || level === "verbose";
+    debugAvailable = available;
+    if (debugToggle !== null) {
+      debugToggle.hidden = !available;
+    }
+    var group = document.getElementById("settings-debug-group");
+    if (group !== null) {
+      group.hidden = !available;
+    }
+    var levelNode = document.getElementById("settings-debug-level");
+    if (levelNode !== null) {
+      levelNode.textContent = typeof level === "string" ? "debug.level = " + level : "";
+    }
+  }
+
+  // The connection state is a DOT with an accessible name (operator request):
+  // the word cost 49px of a 280px column to say what the colour says. The
+  // button stays clickable — clicking it requests an immediate reconnect.
+  //
+  // Three states, not two: a drop that is being retried is not the same fact
+  // as a drop that needs an operator action, and the retry delay is up to 15s.
+  function syncConnState(state) {
+    connectedState = state;
+    var node = document.getElementById("conn-state");
+    if (node === null) {
       return;
     }
-    state.textContent = label;
-    state.className = "state " + (connected ? "connected" : "disconnected");
+    node.setAttribute("data-state", state);
+    var key = "conn." + state;
+    var text = t(key);
+    node.setAttribute("aria-label", text);
+    node.setAttribute("title", text);
+    var visible = document.getElementById("conn-label");
+    if (visible !== null) {
+      visible.textContent = text;
+    }
+  }
+
+  function setState(state) {
+    syncConnState(state);
+  }
+
+  // Clicking the dot retries immediately instead of waiting for the backoff.
+  // A socket that is already open has nothing to retry: a click then just
+  // re-renders, which is honest (the state did not change).
+  function requestReconnect() {
+    if (ws !== null && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      globalThis.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnectDelayMs = 1000;
+    connect();
   }
 
   // A connection failure has THREE causes, and the old UI showed one word for
@@ -815,6 +1017,9 @@
   // unauthenticated `/api/sessions` answers 401 while an absent server refuses
   // the connection outright.
   var authProbeDone = false;
+  // The reconnect timer. A manual retry (clicking the dot) must cancel the
+  // pending backoff, or the two paths open two sockets (measured once).
+  var reconnectTimer = null;
 
   function showNotice(kind, text) {
     var node = document.getElementById("history-notice");
@@ -843,6 +1048,23 @@
         return null;
       });
   }
+
+  var connButton = document.getElementById("conn-state");
+  if (connButton !== null) {
+    connButton.addEventListener("click", requestReconnect);
+  }
+  // A viewport change re-applies the layout DEFAULTS for a reader who never
+  // chose; a pinned column keeps the reader's own choice.
+  var relayoutTimer = null;
+  globalThis.addEventListener("resize", function () {
+    if (relayoutTimer !== null) {
+      globalThis.clearTimeout(relayoutTimer);
+    }
+    relayoutTimer = globalThis.setTimeout(function () {
+      relayoutTimer = null;
+      layout.relayout();
+    }, 120);
+  });
 
   // ---- debug panel ----
 
@@ -936,18 +1158,95 @@
     };
   }
 
+  // Three close paths — the header X, the mask, and Escape — plus focus
+  // restoration. The old panel had NONE of them: it was a fixed drawer that
+  // covered the right rail, and the only exit was the same topbar button,
+  // which is exactly what a reader stops seeing once the drawer is open.
+  var debugMask = document.getElementById("debug-mask");
+  var debugClose = document.getElementById("debug-close");
+  var debugTrigger = null;
+
+  function openDebug(trigger) {
+    if (!debugPanel) {
+      return;
+    }
+    debugTrigger = trigger || debugToggle || null;
+    debugOpen = true;
+    debugPanel.hidden = false;
+    if (debugMask !== null) {
+      debugMask.hidden = false;
+    }
+    if (debugToggle !== null) {
+      debugToggle.setAttribute("aria-expanded", "true");
+    }
+    if (debugClose !== null) {
+      debugClose.focus();
+    }
+    openDebugSocket();
+  }
+
+  function closeDebug() {
+    if (!debugPanel || !debugOpen) {
+      return;
+    }
+    debugOpen = false;
+    debugPanel.hidden = true;
+    if (debugMask !== null) {
+      debugMask.hidden = true;
+    }
+    if (debugToggle !== null) {
+      debugToggle.setAttribute("aria-expanded", "false");
+    }
+    closeDebugSocket();
+    if (debugTrigger !== null && debugTrigger.isConnected) {
+      debugTrigger.focus();
+    }
+    debugTrigger = null;
+  }
+
   if (debugToggle && debugPanel) {
     debugToggle.addEventListener("click", function () {
-      debugOpen = !debugOpen;
-      debugPanel.hidden = !debugOpen;
-      debugToggle.setAttribute("aria-expanded", debugOpen ? "true" : "false");
       if (debugOpen) {
-        openDebugSocket();
+        closeDebug();
       } else {
-        closeDebugSocket();
+        openDebug(debugToggle);
       }
     });
   }
+  if (debugClose !== null) {
+    debugClose.addEventListener("click", closeDebug);
+  }
+  if (debugMask !== null) {
+    debugMask.addEventListener("click", closeDebug);
+  }
+  // Opening the debug drawer from the settings row closes the settings panel
+  // first: two dialogs stacked on a phone leave no way back to the page.
+  var settingsOpenDebug = document.getElementById("settings-open-debug");
+  if (settingsOpenDebug !== null) {
+    settingsOpenDebug.addEventListener("click", function () {
+      if (settings !== null) {
+        settings.hide();
+      }
+      openDebug(settingsOpenDebug);
+    });
+  }
+  // One document-level Escape handler for every layer, outermost first. The
+  // settings panel stops its own Escape while it holds focus; this covers the
+  // debug drawer and the completion menu.
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Escape") {
+      return;
+    }
+    if (debugOpen) {
+      ev.preventDefault();
+      closeDebug();
+      return;
+    }
+    if (completionOpen()) {
+      ev.preventDefault();
+      closeCompletion();
+    }
+  });
 
   // The pinned background band (see `delegations.js`): a detached child's
   // start record never reaches a client, so this is fed by the summary poll.
@@ -1169,9 +1468,10 @@
       }
     } else if (event.type === "tool_call_started") {
       // A live card already shows the running state, so the frame is
-      // consumed by it; with no card it reports the frame.
+      // consumed by it. With no card there is nothing to draw: the frame is a
+      // protocol detail, not something the reader asked to see.
       if (!kind.call_id || model.findToolBlock(kind.call_id) === null) {
-        pushNotice("[" + event.seq + "] " + event.type);
+        traceEvent(event);
         model.closeStreaming();
       }
     } else if (
@@ -1186,10 +1486,16 @@
       rail.noteToolResult(kind.call_id, kind.ok, toolResultText(kind));
       renderRail();
       if (!settleToolCard(kind.call_id, kind)) {
-        pushNotice(
-          "[" + event.seq + "] " + (kind.tool_name || "tool") + (kind.ok === false ? " failed" : " ok"),
-          kind.ok === false ? "error" : "info"
-        );
+        // The result's own card is not on screen (its call came from an
+        // earlier window, or from before this client connected). Say THAT —
+        // in the reader's language and without a wire sequence number.
+        if (kind.ok === false) {
+          pushNotice(
+            t("notice.orphanToolFailure", { tool: kind.tool_name || "tool" }),
+            "error"
+          );
+        }
+        traceEvent(event);
       }
       if (kind.notice && kind.notice.kind === "cwd_reset") {
         pushNotice(t("notice.cwdReset", { dir: kind.notice.dir || "" }));
@@ -1331,11 +1637,13 @@
         stopBlock.data.status = kind.ok === false ? "failed" : "ok";
       }
     } else if (event.seq !== undefined && !replay) {
-      // Not yet consumed by a dedicated face (Phase 4 owns the remaining
-      // event vocabulary). Reported as a line rather than dropped silently —
-      // LIVE only: a replay must not manufacture rows for the 38 kinds it does
-      // not render yet.
-      pushNotice("[" + event.seq + "] " + event.type);
+      // Not consumed by a dedicated face. It goes to the DEBUG drawer, never
+      // into the transcript: `[1847] bash failed` is a protocol line with zero
+      // information for a reader, and the design spec forbids the transcript
+      // becoming a protocol dump. With no debug drawer open it is dropped —
+      // silently, because a reader who did not ask to debug does not need to
+      // be told that an internal frame had no face.
+      traceEvent(event);
       model.closeStreaming();
     }
     flush();
@@ -1603,7 +1911,7 @@
     ws = new WebSocket(url);
 
     ws.onopen = function () {
-      setState(t("conn.connected"), true);
+      setState("connected");
       reconnectDelayMs = 1000;
       // A successful handshake clears a stale failure notice (the operator may
       // have restarted serve, or fixed the token).
@@ -1655,7 +1963,7 @@
     };
 
     ws.onclose = function () {
-      setState(t("conn.disconnected"), false);
+      setState("disconnected");
       // A queued steer lives on the dead connection's turn: the strip must not
       // outlive it and pretend the message is still on its way.
       queuedSteer = null;
@@ -1675,7 +1983,10 @@
       // itself, and retrying in silence is exactly the "hang" the old UI
       // showed.
       probeFailure();
-      setTimeout(connect, reconnectDelayMs);
+      reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
+        connect();
+      }, reconnectDelayMs);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
     };
   }
@@ -1685,21 +1996,47 @@
   // Image attachments: picked through the file input or dropped onto the
   // composer; each file base64-encodes locally and rides one
   // user_input_image frame at submit. Four images per message max.
+  // A chip is a filename, a size and a REMOVE ICON (a typed "x" reads as a
+  // character of the filename at 12px, not as a control).
+  var SVG_NS = "http://www.w3.org/2000/svg";
+
+  function removeIcon() {
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    var path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M4 4l8 8M12 4l-8 8");
+    svg.appendChild(path);
+    return svg;
+  }
+
   function renderAttachments() {
     var holder = document.getElementById("attachments");
+    if (holder === null) {
+      return;
+    }
     holder.textContent = "";
     pendingImages.forEach(function (img, index) {
       var chip = document.createElement("span");
       chip.className = "attachment";
-      chip.textContent = img.name + " (" + Math.round((img.bytes.length * 0.75) / 1024) + " KB)";
+      var name = document.createElement("span");
+      name.className = "attachment-name";
+      name.textContent = img.name + " (" + Math.round((img.bytes.length * 0.75) / 1024) + " KB)";
       var remove = document.createElement("button");
       remove.type = "button";
-      remove.textContent = "x";
+      remove.className = "attachment-remove";
+      remove.appendChild(removeIcon());
       remove.setAttribute("aria-label", t("composer.removeImage", { name: img.name }));
+      remove.setAttribute("title", t("composer.removeImage", { name: img.name }));
       remove.addEventListener("click", function () {
         pendingImages.splice(index, 1);
         renderAttachments();
       });
+      chip.appendChild(name);
       chip.appendChild(remove);
       holder.appendChild(chip);
     });
@@ -1756,11 +2093,27 @@
   //   - the field grows with its content up to the CSS cap.
 
   var imeComposing = false;
+  // WebKit sends one extra `compositionend` + Enter pair with
+  // `isComposing === false` right after a candidate is confirmed. Trusting the
+  // flag alone sends half a sentence on macOS Safari/Chrome, so the guard is
+  // a short window after composition ends — the same 500ms the design spec
+  // names (and the same window the reference client uses).
+  var imeJustEnded = 0;
+  var IME_GUARD_MS = 500;
+
+  function imeBlocking(ev) {
+    if (imeComposing || ev.isComposing) {
+      return true;
+    }
+    return Date.now() - imeJustEnded < IME_GUARD_MS;
+  }
+
   input.addEventListener("compositionstart", function () {
     imeComposing = true;
   });
   input.addEventListener("compositionend", function () {
     imeComposing = false;
+    imeJustEnded = Date.now();
   });
 
   function autoGrow() {
@@ -1790,6 +2143,7 @@
     completion.rows = [];
     completion.selected = 0;
     completion.context = null;
+    input.removeAttribute("aria-activedescendant");
     if (completionEl !== null) {
       completionEl.hidden = true;
       completionEl.textContent = "";
@@ -1821,6 +2175,7 @@
         description.textContent = row.description;
         option.appendChild(description);
       }
+      option.id = "completion-row-" + i;
       (function (index) {
         option.addEventListener("mousedown", function (ev) {
           // `mousedown`, not `click`: the click would land after the
@@ -1833,6 +2188,35 @@
       completionEl.appendChild(option);
     }
     completionEl.hidden = false;
+    syncCompletionSelection();
+  }
+
+  // Two things the old menu was missing, and both were measured against a
+  // 12-row list inside a 264px scroller:
+  //
+  //   - the SELECTED row must be scrolled into view. Focus stays in the
+  //     textarea (combobox pattern), so the browser never scrolls anything on
+  //     its own: pressing ArrowDown eleven times moved the highlight to a row
+  //     135px BELOW the menu's bottom edge, invisible and unreachable.
+  //   - `aria-activedescendant` names the highlighted row, because the listbox
+  //     never holds focus and a screen reader has no other way to follow it.
+  function syncCompletionSelection() {
+    if (completionEl === null) {
+      return;
+    }
+    var rows = completionEl.querySelectorAll(".completion-row");
+    for (var i = 0; i < rows.length; i += 1) {
+      var selected = i === completion.selected;
+      rows[i].classList.toggle("selected", selected);
+      rows[i].setAttribute("aria-selected", selected ? "true" : "false");
+    }
+    var active = rows[completion.selected];
+    if (!active) {
+      input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    input.setAttribute("aria-activedescendant", active.id);
+    active.scrollIntoView({ block: "nearest" });
   }
 
   // Recomputes the candidate list from the caret. Called on every input and
@@ -1895,13 +2279,26 @@
     // is a SECOND listener on the same element, and `preventDefault` alone
     // does not keep it from firing — the menu applying a row would submit it
     // in the same keystroke.
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "PageDown" || ev.key === "PageUp" || ev.key === "Home" || ev.key === "End") {
       ev.preventDefault();
       ev.stopImmediatePropagation();
       var count = completion.rows.length;
-      var step = ev.key === "ArrowDown" ? 1 : count - 1;
-      completion.selected = (completion.selected + step) % count;
-      renderCompletion();
+      var next = completion.selected;
+      if (ev.key === "ArrowDown") {
+        next = (completion.selected + 1) % count;
+      } else if (ev.key === "ArrowUp") {
+        next = (completion.selected + count - 1) % count;
+      } else if (ev.key === "PageDown") {
+        next = Math.min(count - 1, completion.selected + 5);
+      } else if (ev.key === "PageUp") {
+        next = Math.max(0, completion.selected - 5);
+      } else if (ev.key === "Home") {
+        next = 0;
+      } else {
+        next = count - 1;
+      }
+      completion.selected = next;
+      syncCompletionSelection();
       return;
     }
     if (ev.key === "Tab") {
@@ -1916,7 +2313,7 @@
       closeCompletion();
       return;
     }
-    if (ev.key === "Enter" && !imeComposing && !ev.isComposing && !ev.shiftKey) {
+    if (ev.key === "Enter" && !imeBlocking(ev) && !ev.shiftKey) {
       // Enter takes the highlighted candidate; the NEXT Enter submits. Two
       // steps, because a command usually takes an argument the operator
       // wants to type first.
@@ -1937,13 +2334,13 @@
     if (ev.key !== "Enter") {
       return;
     }
-    if (imeComposing || ev.isComposing) {
+    if (imeBlocking(ev)) {
       // Confirming an IME candidate: the keystroke belongs to the input method.
       return;
     }
     if (ev.shiftKey) {
       // Default behaviour inserts the newline; let it, then re-measure.
-      global.setTimeout(autoGrow, 0);
+      globalThis.setTimeout(autoGrow, 0);
       return;
     }
     ev.preventDefault();
@@ -2056,6 +2453,9 @@
     if (ring === null || text === null) {
       return;
     }
+    // A zero WINDOW means "the agent has not published a reading" and the ring
+    // stays hidden. `used === 0` is a different, truthful fact (an empty
+    // context) and must still render as 0% of the real window.
     if (typeof window !== "number" || window <= 0) {
       ring.hidden = true;
       return;
@@ -2105,6 +2505,7 @@
       return;
     }
     chip.hidden = false;
+    currentModelName = modelName;
     chip.textContent = t("composer.model", { model: modelName });
   }
 
@@ -2120,6 +2521,7 @@
       return;
     }
     chip.hidden = false;
+    currentEffort = level;
     chip.textContent = t("composer.effort", { level: level });
   }
 
@@ -2147,10 +2549,106 @@
     flush();
   }
 
+  // ---- new session -----------------------------------------------------
+  // The one action a first-time visitor wants and the old page could not
+  // offer at all: starting a conversation required restarting `serve`.
+  var newSessionButton = document.getElementById("new-session");
+  function createNewSession() {
+    if (newSessionButton === null || newSessionButton.disabled) {
+      return;
+    }
+    newSessionButton.disabled = true;
+    sessions
+      .createSession()
+      .then(function (body) {
+        model.reset();
+        historyEvents = [];
+        historyFirstSeq = null;
+        historyHasMoreBefore = false;
+        replayAnchor = null;
+        renderer.setEarlierAvailable(false);
+        flush();
+        // The server already switched the driven session; the replay lands on
+        // an empty file, and the composer is where the operator starts.
+        var fresh = body && body.current_session_id;
+        if (typeof fresh === "string" && fresh !== "") {
+          return replay(fresh);
+        }
+        return null;
+      })
+      .catch(function (error) {
+        // A busy server (a turn in flight) refuses the create: say so and
+        // leave the reader in the conversation they were already in.
+        pushNotice(
+          t(
+            error && error.code === "busy" ? "notice.newSessionBusy" : "notice.newSessionFailed",
+            { reason: (error && error.code) || "error" }
+          ),
+          "notice"
+        );
+        return null;
+      })
+      .then(function () {
+        newSessionButton.disabled = false;
+        input.focus();
+      });
+  }
+  if (newSessionButton !== null) {
+    newSessionButton.addEventListener("click", createNewSession);
+  }
+
+  // Ctrl/Cmd+N is the platform's "new" binding. It must not fire with Shift or
+  // Alt (those are a browser's own new-window/window-menu).
+  document.addEventListener("keydown", function (ev) {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && (ev.key === "n" || ev.key === "N")) {
+      ev.preventDefault();
+      createNewSession();
+    }
+  });
+
+  // ---- right rail tabs (keyboard) -------------------------------------
+  // A tablist is expected to move with the arrow keys and to hold ONE tab
+  // stop. The old markup left all three tabs in the tab order and ignored the
+  // arrows entirely (measured: ArrowRight did not change focus).
+  var railTabs = document.querySelectorAll("#rail .rail-tabs button");
+  function selectRailTab(index, focus) {
+    for (var i = 0; i < railTabs.length; i += 1) {
+      var selected = i === index;
+      railTabs[i].setAttribute("aria-selected", selected ? "true" : "false");
+      railTabs[i].tabIndex = selected ? 0 : -1;
+    }
+    if (focus) {
+      railTabs[index].focus();
+    }
+    activeRailPanel = railTabs[index].getAttribute("data-panel");
+    applyRailTab();
+  }
+  Array.prototype.forEach.call(railTabs, function (tab, index) {
+    tab.tabIndex = index === 0 ? 0 : -1;
+    tab.addEventListener("click", function () {
+      selectRailTab(index, false);
+    });
+    tab.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        selectRailTab((index + 1) % railTabs.length, true);
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        selectRailTab((index + railTabs.length - 1) % railTabs.length, true);
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        selectRailTab(0, true);
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        selectRailTab(railTabs.length - 1, true);
+      }
+    });
+  });
+
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
   localizeDocument();
-  loadProfileMarker();
+  loadMeta();
   renderApproval();
   // The sidebar does not need the socket: render it as soon as the page opens
   // so a stalled handshake still shows where you are.

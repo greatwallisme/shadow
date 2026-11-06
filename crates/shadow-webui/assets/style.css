@@ -8,7 +8,11 @@
    - the dark block is a plain `html[data-theme="dark"]` override, not
      `prefers-color-scheme`, so the theme is an explicit, testable choice. */
 :root {
-  color-scheme: light dark;
+  /* The resolved theme writes `color-scheme` on the root at runtime. Declaring
+     `light dark` here made the UA paint native controls for the OS preference
+     while the token palette stayed light — dark buttons on a white page under
+     a dark OS (measured). */
+  color-scheme: light;
   /* --- canvas and layering --- */
   --bg-canvas: #ffffff;
   --bg-surface: #f7f8fa;
@@ -87,9 +91,11 @@
 
   /* --- layout --- */
   --w-sidebar: 280px;
+  --w-sidebar-collapsed: 56px;
   --w-column: 640px;           /* bilingual: 45 CJK chars / 82 latin per line */
   --w-composer: calc(var(--w-column) + 32px);
   --w-rail: 360px;
+  --h-topbar: 48px;
 
   /* The embedded subsets, then the system fallbacks: a glyph outside the two
      subsets falls through to a system face rather than becoming a box. */
@@ -104,6 +110,9 @@
 }
 
 html[data-theme="dark"] {
+  /* Native chrome (scrollbars, radio/checkbox) follows the palette. Without
+     this the dark page kept a light scrollbar and light form controls. */
+  color-scheme: dark;
   --bg-canvas: #121417;
   --bg-surface: #181b1f;
   --bg-card: #1f2328;
@@ -184,6 +193,53 @@ body {
   min-height: 0;
 }
 
+/* Icon buttons: one shape for every 28px control (topbar, rail, composer,
+   settings, debug). A text button next to an icon button reads as two
+   different products on one row (design spec §6). */
+.icon,
+.icon-button .icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+}
+
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  color: var(--fg-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-card);
+  cursor: pointer;
+}
+
+.icon-button:hover { color: var(--fg-primary); background: var(--bg-hover); }
+.icon-button:active { background: var(--bg-active); }
+.icon-button[hidden] { display: none; }
+
+/* One focus ring for every control (design spec §7): the old sheet only styled
+   four selectors, so a keyboard reader lost the cursor on the session list,
+   the topbar and the whole composer. */
+.icon-button:focus-visible,
+.session-row:focus-visible,
+.density-switch button:focus-visible,
+.rail-tabs button:focus-visible,
+#composer button:focus-visible,
+.new-session:focus-visible,
+.conn:focus-visible,
+.turn-action:focus-visible,
+.empty-card:focus-visible,
+.settings-panel input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .sidebar {
   display: flex;
   flex-direction: column;
@@ -194,6 +250,38 @@ body {
   gap: var(--sp-4);
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
+  transition: width 120ms ease;
+}
+
+/* A collapsed sidebar is an ICON RAIL, never `display: none`: losing the
+   new-session / settings / connection entry points is what made the old
+   narrow-screen layout unusable (no way back to them at any width). */
+.sidebar[data-open="false"] {
+  width: var(--w-sidebar-collapsed);
+  padding: var(--sp-4) var(--sp-3);
+  align-items: center;
+}
+
+.sidebar[data-open="false"] .brand-mark { width: 20px; height: 20px; }
+.sidebar[data-open="false"] .brand-name,
+.sidebar[data-open="false"] .sidebar-search,
+.sidebar[data-open="false"] .session-list,
+.sidebar[data-open="false"] .new-session span {
+  display: none;
+}
+
+.sidebar[data-open="false"] .sidebar-brand { padding: var(--sp-2); }
+.sidebar[data-open="false"] .new-session {
+  width: 40px;
+  justify-content: center;
+  padding: 0;
+}
+.sidebar[data-open="false"] .sidebar-footer {
+  flex-direction: column;
+  /* The footer sticks to the bottom even when the list is hidden (a collapsed
+     rail with the gear floating under the "+" button leaves 300px of dead
+     column and puts settings nowhere near the lower-left corner). */
+  margin-top: auto;
 }
 
 .sidebar-brand {
@@ -201,20 +289,49 @@ body {
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
+  min-width: 0;
 }
 
-.brand-dot {
-  width: 8px;
-  height: 8px;
+.brand-mark {
+  /* 20px: the crescent's stroke is ~2px at the favicon's own 32px viewBox, so
+     at 16px it reads as a stray grey hook rather than a mark (measured). */
+  width: 20px;
+  height: 20px;
   flex: none;
-  border-radius: 50%;
-  background: var(--accent);
+  color: var(--accent);
 }
 
 .brand-name {
   font-size: var(--fs-15);
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+
+/* The first action a visitor needs. Secondary weight (not the accent): the
+   accent belongs to Send, and two primaries on one screen read as neither. */
+.new-session {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-3);
+  width: 100%;
+  height: 32px;
+  flex: none;
+  padding: 0 var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-13);
+  color: var(--fg-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.new-session:hover { background: var(--bg-hover); }
+.new-session:disabled { opacity: 0.5; cursor: default; }
 
 .sidebar-search input {
   width: 100%;
@@ -294,9 +411,43 @@ body {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
+  flex: none;
+  padding: var(--sp-2) var(--sp-1);
   border-top: 1px solid var(--border-subtle);
 }
+
+/* The connection state is a DOT plus an accessible name (operator request):
+   the word cost 49px of a 280px column to say what the colour says. The
+   button stays clickable — it requests an immediate reconnect. */
+.conn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-card);
+  cursor: pointer;
+}
+
+.conn:hover { background: var(--bg-hover); }
+
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg-caption);
+}
+
+.conn[data-state="connected"] .conn-dot { background: var(--ok); }
+.conn[data-state="connecting"] .conn-dot { background: var(--warn); }
+.conn[data-state="disconnected"] .conn-dot { background: var(--error); }
+
+#settings-toggle { margin-left: auto; }
+.sidebar[data-open="false"] #settings-toggle { margin-left: 0; }
 
 .visually-hidden {
   position: absolute;
@@ -315,23 +466,36 @@ body {
   min-height: 0;
 }
 
+/* 48px: the row now carries two icon buttons, the session heading and the
+   four-tier control; 44px clipped the focus ring at the top edge. Every child
+   is `nowrap` + `min-width: 0` (design spec §1 — the rule the first prototype
+   violated, which wrapped the four tiers into a vertical column). */
 .topbar {
   display: flex;
   align-items: center;
-  gap: var(--sp-5);
-  height: 44px;
+  gap: var(--sp-2);
+  height: var(--h-topbar);
   flex: none;
-  padding: 0 var(--sp-6);
+  padding: 0 var(--sp-3);
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.topbar h1 {
-  margin: 0;
-  font-size: var(--fs-15);
+/* The session this page is showing — the old heading repeated the brand
+   instead, so reading a long transcript never told you where you were. */
+.session-heading {
+  margin: 0 var(--sp-2);
+  min-width: 0;
+  font-size: var(--fs-13);
   font-weight: 600;
+  color: var(--fg-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-#debug-toggle { margin-left: auto; }
+.topbar-spacer { flex: 1; }
+
+#debug-toggle { flex: none; }
 
 .state {
   font-size: var(--fs-11);
@@ -370,6 +534,7 @@ body {
 .density-switch {
   display: flex;
   gap: 1px;
+  flex: none;
   padding: 1px;
   background: var(--bg-card-sunken);
   border-radius: var(--r-card);
@@ -385,6 +550,7 @@ body {
   border: 0;
   border-radius: calc(var(--r-card) - 2px);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .density-switch button[aria-pressed="true"] {
@@ -550,21 +716,81 @@ body {
   gap: var(--sp-5);
 }
 
+/* A real button, token-styled. The UA default painting (grey 2px bevel) made
+   this look like a stray OS control dropped into the page, and under a dark OS
+   its label went dark-on-dark (measured). */
 .folded-head {
-  margin-bottom: var(--sp-4);
-  font-size: var(--fs-11);
-  color: var(--fg-caption);
+  display: block;
+  height: 32px;
+  margin: 0 auto var(--sp-5);
+  font: inherit;
+  font-size: var(--fs-12);
+  color: var(--fg-secondary);
   text-align: center;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-card);
+  cursor: pointer;
+}
+
+.folded-head:hover {
+  color: var(--fg-primary);
+  background: var(--bg-hover);
 }
 
 /* ===== turn head / tail (design spec §3.3 / §3.12) ===== */
+/* The head is a BUTTON: it is the only way to open one folded turn without
+   changing the tier for the whole session. 28px tall, chevron first, the
+   summary last (it is what a folded turn is read as). */
 .turn-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: var(--sp-3);
+  width: 100%;
+  height: 28px;
+  padding: 0 var(--sp-2);
+  font: inherit;
   font-size: var(--fs-11);
   color: var(--fg-caption);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-chip);
+  cursor: pointer;
 }
+
+.turn-head:hover { background: var(--bg-hover); }
+.turn-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Drawn, not typed: the source font has no U+25B8 glyph. Collapsed points
+   right, expanded points down. */
+.turn-head .chev {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+.turn-head[aria-expanded="true"] .chev { transform: rotate(45deg); }
+
+.turn-label { flex: none; font-weight: 500; }
+.turn-time { flex: none; font-variant-numeric: tabular-nums; }
+
+/* What a folded turn did. Empty while expanded (the body says it), and the
+   rule that follows it fills the rest of the row either way. */
+.turn-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-12);
+  color: var(--fg-secondary);
+}
+
+.turn-summary:empty { display: none; }
 
 .turn-head::after {
   content: "";
@@ -573,11 +799,10 @@ body {
   background: linear-gradient(to right, var(--border-subtle), transparent);
 }
 
-.turn-label { font-weight: 500; }
-
 .turn-tail {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--sp-2);
   padding-top: var(--sp-2);
 }
@@ -601,10 +826,13 @@ body {
 /* The tail's actions (design spec §3.12). Quiet until hovered: they are a
    convenience, and a row of bordered buttons would compete with the pills the
    reader actually came for. */
+/* The actions sit at the far right of the tail — the same place on every
+   turn, so the reader learns one position instead of hunting. They are quiet
+   (no border until hovered) but always present. */
 .turn-actions {
   display: inline-flex;
-  gap: var(--sp-2);
-  margin-left: var(--sp-2);
+  gap: var(--sp-1);
+  margin-left: auto;
 }
 
 .turn-action {
@@ -630,22 +858,16 @@ body {
 
 /* ===== density tiers (design spec §3.2.1 / §3.17) =====
    The tier is ONE attribute on #transcript and everything below is CSS
-   selectors: switching a tier moves no DOM node. Three rules, in this order —
-   they must stay in this order, because `verbose` has to be able to override
-   the fold the other tiers apply:
+   selectors: switching a tier moves no DOM node. The renderer decides which
+   turns carry `data-fold="true"` (compact: all; standard: all but the newest;
+   detailed: all but the last three; verbose: none), and `#transcript[data-mode]`
+   decides what a folded turn looks like and how open a tool/reasoning body
+   starts.
 
-     1. a running turn is always visible (any tier);
-     2. compact / standard / detailed hide a settled turn's body;
-     3. verbose shows every body regardless of the fold flag.
-
-   Folding is a VISIBILITY switch: the body stays in the DOM, so nothing is
-   lost, and `verbose` can bring it back without a re-render. */
-#transcript[data-mode="compact"] .turn[data-state="running"] > .turn-body,
-#transcript[data-mode="standard"] .turn[data-state="running"] > .turn-body,
-#transcript[data-mode="detailed"] .turn[data-state="running"] > .turn-body,
-#transcript[data-mode="verbose"] .turn[data-state="running"] > .turn-body {
-  display: flex;
-}
+   Two rules that outrank the tier table, in this order:
+     1. a RUNNING turn is always visible (any tier);
+     2. a body the reader opened stays open (data-open="true" beats `auto`). */
+#transcript .turn[data-state="running"] > .turn-body { display: flex; }
 
 #transcript[data-mode="compact"] .turn[data-fold="true"][data-state="settled"] > .turn-body,
 #transcript[data-mode="standard"] .turn[data-fold="true"][data-state="settled"] > .turn-body,
@@ -653,14 +875,33 @@ body {
   display: none;
 }
 
-#transcript[data-mode="verbose"] .turn > .turn-body {
-  display: flex;
-}
+#transcript[data-mode="verbose"] .turn > .turn-body { display: flex; }
 
 /* compact de-emphasises the live detail in a tool row (the text stays: it is
    the tool's identity, and a tier must never hide what a tool did). */
 #transcript[data-mode="compact"] .tool-card-summary {
   color: var(--fg-caption);
+}
+
+/* Tool bodies: `data-open` is the reader's state, `auto` defers to the tier.
+   Detailed and verbose open a tool body by default — the difference is the
+   whole reason those tiers exist. */
+.tool-card[data-open="true"] .tool-card-body { display: block; }
+.tool-card[data-open="false"] .tool-card-body { display: none; }
+
+#transcript[data-mode="compact"] .tool-card[data-open="auto"] .tool-card-body,
+#transcript[data-mode="standard"] .tool-card[data-open="auto"] .tool-card-body {
+  display: none;
+}
+
+#transcript[data-mode="detailed"] .tool-card[data-open="auto"] .tool-card-body,
+#transcript[data-mode="verbose"] .tool-card[data-open="auto"] .tool-card-body {
+  display: block;
+}
+
+/* Reasoning: `verbose` opens it, the other tiers keep the one-line summary. */
+#transcript[data-mode="verbose"] .reasoning[data-open="false"]:not([data-touched]) .reasoning-body {
+  display: block;
 }
 
 /* ===== markdown ===== */
@@ -843,7 +1084,14 @@ body {
 
 .reasoning[data-open="true"] .reasoning-head .chev { transform: rotate(45deg); }
 
-.reasoning-head .who { font-weight: 500; }
+/* `flex: none` + `nowrap`: the old rule let a 15px label wrap to two lines,
+   so 「思考」 rendered as a vertical strip of two characters next to a 600px
+   summary (measured: 15.1px wide, 48px tall). */
+.reasoning-head .who {
+  flex: none;
+  white-space: nowrap;
+  font-weight: 500;
+}
 
 .reasoning-head .sum {
   min-width: 0;
@@ -987,7 +1235,6 @@ body {
 
 /* The expandable tool body: the wrapper hides/shows the pre + fold button
    together, so a collapsed card contributes nothing but its head row. */
-.tool-card-body[hidden] { display: none; }
 
 /* Tool output: preformatted, sideways-scrollable, capped height. */
 .tool-card-result {
@@ -1190,12 +1437,10 @@ body {
   box-shadow: none;
 }
 
+/* Composer buttons are all 32px squares or pills: the old 40px text button
+   next to a 32px one made one row look like two control weights. */
 #composer button {
-  height: 40px;
-  padding: 0 var(--sp-6);
   font: inherit;
-  font-size: var(--fs-13);
-  font-weight: 500;
   color: var(--fg-primary);
   background: var(--bg-card);
   border: 1px solid var(--border-strong);
@@ -1203,29 +1448,42 @@ body {
   cursor: pointer;
 }
 
-#composer button[type="submit"] {
+/* Attach is an ICON button (operator request): the word cost 44px to say what
+   a paperclip says. */
+#composer .composer-toolbar .icon-button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  color: var(--fg-secondary);
+  background: transparent;
+  border: 0;
+}
+
+#composer .composer-toolbar .icon-button:hover {
+  color: var(--fg-primary);
+  background: var(--bg-hover);
+}
+
+/* The send key: 32px, square, never shrunk (design spec §3.15). It swaps a
+   paper plane for a stop square while a turn is in flight — the same button,
+   so the reader does not have to hunt for "stop" in a different place. */
+#composer button.composer-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  flex: none;
   color: #ffffff;
   background: var(--accent);
-  border-color: var(--accent);
+  border: 1px solid var(--accent);
 }
 
-/* The send key: 32px and never shrunk (design spec §3.15). A flex-shrinkable
-   button on a 390px phone collapsed to a sliver, which is why the rule is
-   explicit rather than inherited. */
-#composer button.composer-send {
-  height: 32px;
-  margin-left: 0;
-  flex: none;
-  white-space: nowrap;
-}
-
-/* The toolbar's own buttons are 32px too: a 40px "Attach" beside a 32px
-   "Send" reads as two different control weights on one row. */
-#composer .composer-toolbar button {
-  height: 32px;
-  padding: 0 var(--sp-4);
-  font-size: var(--fs-12);
-}
+#composer button.composer-send:hover { filter: brightness(1.08); }
+#composer button.composer-send .stop-icon { display: none; }
+#composer button.composer-send[data-state="running"] .send-icon { display: none; }
+#composer button.composer-send[data-state="running"] .stop-icon { display: block; }
 
 /* The reading sits at the far right of the row, the actions before it. */
 #composer .context-ring { margin-left: auto; }
@@ -1289,15 +1547,25 @@ body {
   border-radius: var(--r-chip);
 }
 
+.attachment-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .attachment button {
-  height: auto;
-  padding: 0 var(--sp-1);
-  font-size: var(--fs-12);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
   background: none;
   border: 0;
+  border-radius: var(--r-chip);
   color: var(--fg-secondary);
   cursor: pointer;
 }
+
+.attachment button:hover { color: var(--fg-primary); background: var(--bg-hover); }
+.attachment button .icon { width: 12px; height: 12px; }
 
 /* ===== AskUserQuestion dialog ===== */
 /* The dialog is anchored to the bottom and grows UPWARD, and a fixed box is
@@ -1412,6 +1680,18 @@ body {
 }
 
 /* ===== debug panel ===== */
+/* A right drawer OVER a dimmed mask. The old panel had no mask and no close
+   path at all: it covered the rail, and the only way out was the same topbar
+   button, which was invisible while the panel was open on a narrow window. */
+.debug-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(8, 10, 13, 0.32);
+}
+
+.debug-mask[hidden] { display: none; }
+
 #debug-panel {
   position: fixed;
   top: 0;
@@ -1425,7 +1705,7 @@ body {
   box-shadow: var(--shadow-lv3);
   font-family: var(--font-code);
   font-size: var(--fs-12);
-  z-index: 20;
+  z-index: 31;
 }
 
 #debug-panel[hidden] { display: none; }
@@ -1434,7 +1714,8 @@ body {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
+  flex: none;
+  padding: var(--sp-2) var(--sp-3);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -1452,9 +1733,88 @@ body {
 
 #debug-rows li { padding: var(--sp-1) 0; }
 #debug-rows li.gap { color: var(--warn); font-style: italic; }
+#debug-rows li.dim { color: var(--fg-tertiary); }
+
+/* ===== settings ===== */
+/* A mask plus a card anchored above the gear. The mask is what makes "click
+   outside to close" work; the panel itself is a plain card, not a modal
+   window, because the settings are small and the transcript stays readable
+   behind it. */
+.settings-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+
+.settings-mask[hidden] { display: none; }
+
+.settings-panel {
+  position: absolute;
+  left: var(--sp-4);
+  bottom: 44px;
+  width: 300px;
+  max-height: min(70vh, 620px);
+  overflow-y: auto;
+  z-index: 41;
+  padding: var(--sp-2);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-panel);
+  box-shadow: var(--shadow-lv3);
+}
+
+.settings-panel[hidden] { display: none; }
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--sp-1) var(--sp-1) var(--sp-2);
+}
+
+.settings-title { font-size: var(--fs-13); font-weight: 600; }
+
+.settings-group { padding: var(--sp-3) var(--sp-1); border-top: 1px solid var(--border-subtle); }
+.settings-group:first-of-type { border-top: 0; }
+
+.settings-label {
+  font-size: var(--fs-11);
+  color: var(--fg-caption);
+  margin-bottom: var(--sp-2);
+}
+
+/* A radio row is a full-width hit target with a two-line option (name plus
+   one sentence saying what it does). The description is the answer to
+   "what do these four names mean". */
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-13);
+  border-radius: var(--r-chip);
+  cursor: pointer;
+}
+
+.choice:hover { background: var(--bg-hover); }
+.choice input { margin: 3px 0 0; flex: none; accent-color: var(--accent); }
+.choice small { display: block; font-size: var(--fs-11); line-height: 16px; color: var(--fg-secondary); }
+
+.settings-debug-row { display: flex; align-items: center; gap: var(--sp-3); }
+.settings-debug-level {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: var(--fs-11);
+  color: var(--fg-secondary);
+}
 
 /* ===== right rail (design spec §3.16) ===== */
+/* The rail is open by default and closable; its closed state is the only one
+   that removes the column (there is nothing useful to keep in a 24px sliver,
+   and the topbar switch is always reachable). */
 .rail {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: var(--w-rail);
@@ -1464,12 +1824,35 @@ body {
   border-left: 1px solid var(--border-subtle);
 }
 
+.rail[data-open="false"] { display: none; }
+
+/* An 8px grab strip on the rail's left edge; the visible line is the border.
+   `tabindex=-1` (separator role) keeps it out of the Tab order — resizing is a
+   pointer affordance, and the keyboard never needs it. */
+.rail-resizer {
+  position: absolute;
+  left: -4px;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 1;
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 .rail-tabs {
   display: flex;
   gap: var(--sp-1);
-  flex: none;
-  padding: var(--sp-2) var(--sp-3);
-  border-bottom: 1px solid var(--border-subtle);
+  flex: 1;
+  min-width: 0;
 }
 
 .rail-tabs button {
@@ -1704,25 +2087,79 @@ button.rail-file-row[data-kind="dir"][data-open="true"]::before { content: "▾"
 .rail-output-status.fail { color: var(--error); }
 
 /* ===== responsive (design spec §1.3) ===== */
-@media (max-width: 1080px) {
-  /* The rail folds before the sidebar: the session list is navigation, the
-     rail is a detail view of the turn you are already reading. */
-  .rail { display: none; }
+/* The rail gives up its width before the sidebar does, but NEITHER ever
+   becomes unreachable: the topbar switches stay, and the sidebar keeps its
+   56px icon rail (so new-session / settings / connection are one click away at
+   every width). */
+@media (max-width: 1180px) {
+  :root { --w-rail: 300px; }
+}
+
+@media (max-width: 1024px) {
+  /* Auto-collapse the sidebar to the icon rail. This only applies while the
+     reader has not chosen: an explicit choice writes `localStorage` and the
+     attribute, which outranks the media query (the class is set by app.js). */
+  .sidebar:not([data-pinned="true"]) {
+    width: var(--w-sidebar-collapsed);
+    padding: var(--sp-4) var(--sp-3);
+    align-items: center;
+  }
+  .sidebar:not([data-pinned="true"]) .brand-name,
+  .sidebar:not([data-pinned="true"]) .sidebar-search,
+  .sidebar:not([data-pinned="true"]) .session-list,
+  .sidebar:not([data-pinned="true"]) .new-session span {
+    display: none;
+  }
+  .sidebar:not([data-pinned="true"]) #settings-toggle { margin-left: 0; }
 }
 
 @media (max-width: 820px) {
-  /* The sidebar is navigation, not content: on a 390px phone a 280px rail
-     leaves 110px of transcript. */
-  .sidebar { display: none; }
-  /* The rail is a locator for a long session; on a phone it costs more width
-     than it saves (design spec §1.3). */
+  /* A phone turns the sidebar into an overlay drawer: it keeps its full width
+     when open, and the topbar switch (always visible) opens and closes it. */
+  .sidebar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 25;
+    width: var(--w-sidebar);
+    padding: var(--sp-4);
+    align-items: stretch;
+    box-shadow: var(--shadow-lv3);
+    transform: translateX(-100%);
+    transition: transform 120ms ease;
+  }
+  /* Closed on a phone means OFF SCREEN (a 56px icon rail would still eat the
+     left edge of a 390px screen); the topbar toggle is the way back. */
+  .sidebar[data-open="false"] {
+    width: var(--w-sidebar);
+    padding: var(--sp-4);
+    transform: translateX(-100%);
+  }
+  .sidebar[data-open="true"] { transform: none; }
+  .sidebar .brand-name,
+  .sidebar .sidebar-search,
+  .sidebar .session-list,
+  .sidebar .new-session span { display: revert; }
+  .sidebar #settings-toggle { margin-left: auto; }
+  /* The turn rail costs 28px of a 390px screen for a locator the reader can
+     replace by scrolling. */
   .turn-rail { display: none; }
-  /* The density switcher is four words that wrap to a vertical column below
-     this width (design spec §1.3 names it with the rail). */
+  /* Four words do not fit beside a session title on a phone; the same four
+     choices live in settings, which stays reachable. */
   .density-switch { display: none; }
-  #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
   #transcript { padding: var(--sp-5) var(--sp-4) var(--sp-3); }
   #composer { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
+  /* The settings card becomes a bottom sheet: a 300px popover does not fit. */
+  .settings-panel {
+    left: var(--sp-2);
+    right: var(--sp-2);
+    bottom: var(--sp-2);
+    width: auto;
+    max-height: 72vh;
+    border-radius: var(--r-panel);
+  }
+  #debug-panel { width: 100%; }
 }
 
 /* Below 520px the approval card keeps only the core facts (design spec §1.3):
@@ -1732,6 +2169,33 @@ button.rail-file-row[data-kind="dir"][data-open="true"]::before { content: "▾"
   .approval-kind { display: none; }
   .approval-text { max-height: 64px; }
 }
+
+/* The floating "back to the bottom" button: a 32px circle that appears once
+   the reader has left the tail of the transcript. */
+.scroll-bottom {
+  position: absolute;
+  left: 50%;
+  /* 16px above the transcript's bottom edge keeps clear of the last line and
+     the composer's focus ring. */
+  bottom: var(--sp-6);
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  color: var(--fg-secondary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: 50%;
+  box-shadow: var(--shadow-lv2);
+  cursor: pointer;
+  z-index: 3;
+}
+
+.scroll-bottom:hover { color: var(--fg-primary); background: var(--bg-hover); }
+.scroll-bottom[hidden] { display: none; }
 
 /* The composer completion popup (design spec §3.15 / TUI parity). It sits on
    top of the composer card, anchored above the textarea so the caret stays

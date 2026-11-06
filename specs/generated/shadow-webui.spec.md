@@ -865,3 +865,123 @@ basename——`src/lib.rs` 与 `vendor/lib.rs` 是两个文件。
   假设 会话文件里的事件多于首屏一页，首屏回放的回合少于文件里的回合
   当 连续点击折叠头直到没有更早的回合
   那么 请求带 `before=<首屏 first_seq>`，更早的回合进入时间线，最终折叠头消失
+
+### Rule: settings-surface — 设置面（主题 / 语言 / 档位 / 折叠时机）
+
+此前面板上没有任何设置入口：深色令牌在样式表里成对定义却**没有写入者**，`ShadowI18n.set()`
+存在却**没有调用者**，四档开关有三档只是换个名字。设置面把这三件事接到读者手上，形态是一个
+锚在齿轮上方的对话框卡片，三条关闭路径（×、遮罩、Escape）缺一不可，关闭后焦点回到触发元素。
+
+三条必须同时成立的保证：
+
+1. **主题是两处写入**：`html[data-theme]` 选令牌，`html.style.colorScheme` 让原生控件（滚动条、
+   radio、插入符）跟随同一套配色。只写前者的后果实测过：深色 OS 下白底页面上出现深色滚动条。
+2. **语言是即时重渲染，不是刷新**：草稿与已展开的回合必须活下来。
+3. **一个决定一个真源**：主题住在 `ShadowTheme`、栏宽住在 `ShadowLayout`、档位住在
+   `ShadowDensity`；设置面板只反映与转发，绝不成为第二个真源。
+
+场景: 设置面板可开可关且焦点回到齿轮 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_settings_panel_opens_closes_and_restores_focus
+    过滤: test_webui_theme_resolves_and_applies_both_directions
+    层级: 集成
+  假设 设置面板可开可关且焦点回到齿轮：页面已加载；一次真实点击（按钮先获得焦点）；随后按 Escape；再打开后点击遮罩；四种主题偏好（`system` 且系统深色 / `system` 且系统浅色 / `dark` / 未知值）
+  当 设置面板可开可关且焦点回到齿轮：点齿轮；按 Escape；点遮罩；调用主题解析器并依次选择深色与浅色
+  那么 以下各条同时成立：
+    - 三条关闭路径：×、遮罩、Escape 都能关闭；打开时焦点在面板内，关闭后回到齿轮
+    - 主题三态解析：`system` 解析为系统色、`dark` 恒为深色、未知值回落到浅色（不空白）
+    - 令牌与原生配色同步：`data-theme` 与 `color-scheme` 同时变成 `dark`/`light`，画布颜色真的改变，偏好写入 `localStorage`
+
+场景: 语言即时切换且保住草稿 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_language_switch_rerenders_and_keeps_the_draft
+    过滤: test_asset_scripts_have_no_inline_ui_strings
+    层级: 集成
+  假设 语言即时切换且保住草稿：输入框里有一段草稿；页面以 `?lang=en` 打开
+  当 切到中文，再切回英文
+  那么 以下各条同时成立：
+    - 文案真的换了：档位按钮、附件按钮的 `aria-label` 都变成另一语言的表项
+    - 草稿仍在：切换不刷新页面，输入框内容原样保留
+    - 文档语言同步：`<html lang>` 跟随界面语言
+    - 全部脚本无内联 UI 文案：新增的 `theme.js` / `layout.js` / `settings.js` 也不得含 CJK 字面量
+
+### Rule: column-layout — 左右栏可收起展开（含窄屏）
+
+三块固定宽度、没有开关，加上两个媒体查询直接 `display:none`，结果是：1024px 的笔记本上右栏
+（改动/文件/输出）彻底消失且没有任何入口；390px 的手机上侧栏同样消失，导航全丢。
+
+修法是把「读者的选择」置于「视口的默认」之上：收起不等于消失——侧栏收成 56px 图标栏，
+新会话、设置、连接状态三个入口都还在；右栏收起为 0 但顶栏开关始终在；窄屏侧栏变抽屉。
+
+场景: 侧栏收起为图标栏、右栏可收起展开且选择持久 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_columns_collapse_expand_and_persist
+    过滤: test_webui_debug_entry_is_hidden_at_silent
+    层级: 集成
+  假设 侧栏收起为图标栏、右栏可收起展开且选择持久：页面已加载
+  当 点顶栏侧栏开关；点右栏开关两次；刷新页面
+  那么 以下各条同时成立：
+    - 侧栏收起是 56px 图标栏：宽度为 56，齿轮与新会话按钮仍可命中（`offsetParent` 非空）
+    - 右栏可关可开：同一个开关关闭后再打开
+    - 选择持久：刷新后侧栏仍是收起状态（读者的选择压过视口默认）
+
+### Rule: turn-disclosure — 回合可单独展开，折叠后仍有摘要
+
+折叠此前是「内容消失」：折叠头只有 `回合 N · HH:MM:SS`，没有展开控件、没有摘要；没有
+`turn_usage` 的回合连复制/重试都没有（动作行被 usage 门控）。四档中 `compact`/`standard`/
+`detailed` 渲染完全相同——同一份会话在三种档位下的 `scrollHeight` 一模一样，只有 `verbose`
+有差别。
+
+修法：回合头本身是按钮（chevron + 摘要 + `aria-expanded`），展开集合按回合记录、独立于档位；
+档位只决定「默认折谁」与「工具体/推理体默认开不开」；动作行恒在。
+
+场景: 回合头单独开合且折叠态带摘要 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_turn_head_opens_and_closes_its_own_turn
+    过滤: test_webui_turn_actions_do_not_depend_on_usage
+    过滤: test_webui_density_tiers_are_measurably_different
+    层级: 集成
+  假设 回合头单独开合且折叠态带摘要：五条已完成的回合（其中偶数条带助手正文，每条带一个工具卡）
+  当 在标准档点击一条折叠回合的头，再点一次；把档位依次切到精简/标准/详细/全部；对一条没有 usage 的回合渲染尾巴
+  那么 以下各条同时成立：
+    - 单条开合：点头后该回合 `aria-expanded=true` 且回合体可见，再点一次收回；不改变档位
+    - 折叠态有摘要：折叠时 `.turn-summary` 非空（助手首行或步骤数），展开时清空
+    - 动作与 usage 解耦：没有 usage 的回合仍有 2 个动作、0 个统计药丸
+    - 四档可测区分：四档的（可见回合体数, 展开的工具体数, 摘要数）三元组两两不同——精简 0/0/5、标准 1/0/4、详细 3/>0/2、全部 5/>0/0
+
+### Rule: completion-scroll — 补全选中项始终在可视区内
+
+补全菜单是 12 行放在 264px 的滚动容器里；焦点按 combobox 模式留在 textarea，浏览器不会替
+选中项滚动。实测按 11 次 ↓ 后选中行落在菜单底边之外 135px，`scrollTop` 仍是 0。
+
+场景: 方向键选择时菜单跟随滚动
+  标签: critical
+  测试:
+    过滤: test_webui_completion_keeps_the_selected_row_in_view
+    层级: 集成
+  假设 一个超过可视高度的补全候选列表（服务端目录足以填满 12 行）
+  当 输入 `/` 后连续按 11 次 ↓
+  那么 选中行的矩形完全落在菜单可视区内、`scrollTop>0`、恰有一行高亮，
+    且 textarea 的 `aria-activedescendant` 指向该行（焦点不出输入框）
+
+### Rule: debug-surface — 调试入口按配置出现，且三条关闭路径
+
+调试面板此前是：无关闭按钮、Escape 不生效、任何配置下都出现；默认 `level=silent` 时它永远
+只有一行「本会话不产生调试行」。一个只能展示「没有内容」的控件，在每一个不调试的会话里都是噪音。
+
+场景: silent 下无入口、verbose 下可开可关 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_webui_debug_entry_is_hidden_at_silent
+    过滤: test_webui_debug_panel_closes_three_ways
+    层级: 集成
+  假设 silent 下无入口、verbose 下可开可关：一个 `debug_level=silent` 的 serve 与一个 `trace/verbose` 的 serve
+  当 打开页面；在 verbose 实例上点入口，然后分别按 Escape、点遮罩、点头部 ×
+  那么 以下各条同时成立：
+    - 入口按配置出现：`silent` 时顶栏按钮与设置行都不在；`trace/verbose` 时按钮可见
+    - 面板是对话框：打开时 `aria-modal=true`、焦点进入面板、遮罩出现
+    - 三条关闭路径：×、遮罩、Escape 都能关闭，关闭后焦点回到入口

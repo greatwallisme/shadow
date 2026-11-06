@@ -65,12 +65,39 @@ async fn start_serve_with_effort(effort: Option<&str>) -> Fixture {
     start_serve_full(0, effort.map(str::to_owned)).await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture assembly: store, agent, gates and ServeState in the order they depend on each other; splitting it would hide that order in a test that only needs a finished fixture"
+)]
 async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
+    start_serve_config(turns, effort, 2, None).await
+}
+
+/// The same router with a large command catalog (the completion menu only
+/// scrolls when its rows overflow) or with the debug channel armed (the debug
+/// drawer only exists above `silent`).
+async fn start_serve_with_catalog(commands: usize) -> Fixture {
+    start_serve_config(0, None, commands, None).await
+}
+
+async fn start_serve_with_debug() -> Fixture {
+    start_serve_config(0, None, 2, Some(shadow_protocol::DebugLevel::Verbose)).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture assembly: store, agent, gates and ServeState in the order they depend on each other; splitting it would hide that order in a test that only needs a finished fixture"
+)]
+async fn start_serve_config(
+    turns: usize,
+    effort: Option<String>,
+    commands: usize,
+    debug_level: Option<shadow_protocol::DebugLevel>,
+) -> Fixture {
     let store_dir = tempfile::tempdir().expect("store tempdir");
     let work_dir = tempfile::tempdir().expect("work tempdir");
     let spill_dir = store_dir.path().join("spill");
     std::fs::create_dir_all(&spill_dir).expect("spill dir");
-
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("phase4-model", Vec::new()));
     let context = Arc::new(ToolContext::new(work_dir.path().to_path_buf(), spill_dir));
     let harness = shadow_sdk::AgentHarness::new(
@@ -142,7 +169,8 @@ async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
-        debug: None,
+        debug: debug_level.map(|level| Arc::new(shadow_debug::BroadcastSink::new(level, 64))),
+        debug_level: debug_level.unwrap_or(shadow_protocol::DebugLevel::Silent),
         sessions: Some(shadow_server::SessionFace {
             store,
             session: pointer,
@@ -156,10 +184,16 @@ async fn start_serve_full(turns: usize, effort: Option<String>) -> Fixture {
         // and the judge below makes the catalog HONEST (an advertised command
         // has a dispatch path).
         delegation_poll: None,
-        slash_catalog: vec![
-            ("compact".to_owned(), "Compact this conversation".to_owned()),
-            ("review".to_owned(), "Review the working tree".to_owned()),
-        ],
+        slash_catalog: if commands == 2 {
+            vec![
+                ("compact".to_owned(), "Compact this conversation".to_owned()),
+                ("review".to_owned(), "Review the working tree".to_owned()),
+            ]
+        } else {
+            (0..commands)
+                .map(|i| (format!("probe{i:02}"), format!("probe command {i}")))
+                .collect()
+        },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -807,15 +841,24 @@ fn test_render_turn_tail_omits_absent_usage() {
         model.settleTurn('t1');
         renderer.schedule(model);
         renderer.draw();
-        return JSON.stringify({ tail: !!transcript.querySelector('.turn-tail') });
+        var tail = transcript.querySelector('.turn-tail');
+        return JSON.stringify({
+          tail: !!tail,
+          pills: tail ? tail.querySelectorAll('.turn-tail-pill').length : -1,
+          actions: tail ? tail.querySelectorAll('.turn-action').length : -1
+        });
       })()";
     let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
     let parsed: serde_json::Value =
         serde_json::from_str(value.as_str().expect("string")).expect("json");
     assert_eq!(
-        parsed["tail"], false,
+        parsed["pills"], 0,
         "a turn that reported no usage shows no stats row — `0 tokens` would \
          read as a measurement that never happened: {parsed}"
+    );
+    assert_eq!(
+        parsed["actions"], 2,
+        "the actions do NOT depend on a usage report: copy and retry stay reachable: {parsed}"
     );
 
     // The zero-token report is a DIFFERENT case from "no report", and it is
@@ -1724,21 +1767,31 @@ fn test_app_js_sends_on_enter_and_breaks_on_shift_enter() {
 #[test]
 fn test_app_js_ignores_enter_during_ime_composition() {
     // The single most damaging input bug for a Chinese-input user: pressing
-    // Enter to CONFIRM a candidate would send half a sentence.
+    // Enter to CONFIRM a candidate would send half a sentence. WebKit sends
+    // one extra Enter with `isComposing === false` right after composition
+    // ends, so the guard is a short WINDOW after `compositionend`, not just a
+    // boolean flag read at keydown time.
     webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
     let rt = runtime();
     let fixture = rt.block_on(start_serve());
     let mut browser = open_page(&rt, &fixture).expect("open page");
-    let script = r"(function () {
+    let script = r"(async function () {
         var field = document.getElementById('message');
         field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
         var enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
         field.dispatchEvent(enter);
         var during = enter.defaultPrevented;
         field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+        var immediate = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        field.dispatchEvent(immediate);
+        await new Promise(function (r) { setTimeout(r, 600); });
         var after = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
         field.dispatchEvent(after);
-        return JSON.stringify({ during: during, after: after.defaultPrevented });
+        return JSON.stringify({
+          during: during,
+          immediate: immediate.defaultPrevented,
+          after: after.defaultPrevented
+        });
       })()";
     let value = rt.block_on(browser.evaluate(script)).expect("evaluate");
     let parsed: serde_json::Value =
@@ -1748,8 +1801,12 @@ fn test_app_js_ignores_enter_during_ime_composition() {
         "an Enter that confirms an IME candidate must NOT be taken over: {parsed}"
     );
     assert_eq!(
+        parsed["immediate"], false,
+        "the extra post-composition Enter inside the guard window is not taken over: {parsed}"
+    );
+    assert_eq!(
         parsed["after"], true,
-        "once composition ends, Enter sends again: {parsed}"
+        "once the guard window has passed, Enter sends again: {parsed}"
     );
 }
 
@@ -3080,7 +3137,7 @@ fn test_composer_focus_ring_uses_the_accent_token() {
     let script = r"(async function () {
         var card = document.querySelector('.composer-card');
         var input = document.getElementById('message');
-        document.getElementById('debug-toggle').focus();
+        document.getElementById('sidebar-toggle').focus();
         await new Promise(function (r) { setTimeout(r, 250); });
         var before = getComputedStyle(card).borderColor;
         input.focus();
@@ -3577,9 +3634,12 @@ fn test_composer_slash_menu_lists_the_servers_catalog_and_enter_applies() {
     let rt = runtime();
     let fixture = rt.block_on(start_serve());
     let mut browser = open_page(&rt, &fixture).expect("open page");
+    // The state is an attribute now (the visible pill became a dot), and the
+    // catalog itself rides the first `session_state` frame — wait for the
+    // connection, not merely for the element.
     rt.block_on(browser.wait_for(
-        "document.querySelector('#conn-state') !== null && \
-         !document.querySelector('#conn-state').classList.contains('disconnected')",
+        "document.getElementById('conn-state') !== null && \
+         document.getElementById('conn-state').getAttribute('data-state') === 'connected'",
         std::time::Duration::from_secs(10),
     ))
     .unwrap_or_else(|error| panic!("the page never connected: {error}"));
@@ -3643,9 +3703,12 @@ fn test_composer_mention_menu_reads_one_tree_level() {
     let rt = runtime();
     let fixture = rt.block_on(start_serve());
     let mut browser = open_page(&rt, &fixture).expect("open page");
+    // The state is an attribute now (the visible pill became a dot), and the
+    // catalog itself rides the first `session_state` frame — wait for the
+    // connection, not merely for the element.
     rt.block_on(browser.wait_for(
-        "document.querySelector('#conn-state') !== null && \
-         !document.querySelector('#conn-state').classList.contains('disconnected')",
+        "document.getElementById('conn-state') !== null && \
+         document.getElementById('conn-state').getAttribute('data-state') === 'connected'",
         std::time::Duration::from_secs(10),
     ))
     .unwrap_or_else(|error| panic!("the page never connected: {error}"));
@@ -4060,5 +4123,640 @@ fn test_subagent_row_shows_the_childs_run_content() {
     assert_eq!(
         parsed["emptyFaceIgnored"], 0,
         "a face with no text is not appended: {parsed}"
+    );
+}
+
+// ===== settings / theme / language / layout (2026-11-06 usability round) =====
+
+/// Reads a JSON object out of the page. These tests assert what the browser
+/// computed, never a string found in the source.
+fn page_json(browser: &mut Browser, rt: &tokio::runtime::Runtime, expr: &str) -> serde_json::Value {
+    let value = rt.block_on(browser.evaluate(expr)).expect("evaluate");
+    serde_json::from_str(value.as_str().expect("string payload")).expect("json")
+}
+
+#[test]
+fn test_webui_settings_panel_opens_closes_and_restores_focus() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let opened = page_json(
+        &mut browser,
+        &rt,
+        r#"(() => {
+            // A real click focuses the button; the synthetic `.click()` does
+            // not, and "focus returns to where it was" would then legitimately
+            // restore the composer instead.
+            document.getElementById('settings-toggle').focus();
+            document.getElementById('settings-toggle').click();
+            return JSON.stringify({
+              open: !document.getElementById('settings-panel').hidden,
+              mask: !document.getElementById('settings-mask').hidden,
+              expanded: document.getElementById('settings-toggle').getAttribute('aria-expanded'),
+              focusInside: document.getElementById('settings-panel').contains(document.activeElement)
+            });
+          })()"#,
+    );
+    assert!(opened["open"] == true, "the gear opens the panel: {opened}");
+    assert!(
+        opened["mask"] == true,
+        "a mask is what makes outside-click close: {opened}"
+    );
+    assert!(
+        opened["expanded"] == "true",
+        "the trigger reports its state: {opened}"
+    );
+    assert!(
+        opened["focusInside"] == true,
+        "focus enters the dialog: {opened}"
+    );
+
+    rt.block_on(browser.evaluate(
+        r"(() => { document.getElementById('settings-panel')
+             .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); })()",
+    ))
+    .expect("escape");
+    let closed = page_json(
+        &mut browser,
+        &rt,
+        r"JSON.stringify({
+            open: !document.getElementById('settings-panel').hidden,
+            focus: document.activeElement.id
+          })",
+    );
+    assert!(closed["open"] == false, "Escape closes the panel: {closed}");
+    assert!(
+        closed["focus"] == "settings-toggle",
+        "focus returns to the gear: {closed}"
+    );
+
+    let masked = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.getElementById('settings-toggle').click();
+            document.getElementById('settings-mask').click();
+            return JSON.stringify({ open: !document.getElementById('settings-panel').hidden });
+          })()",
+    );
+    assert!(
+        masked["open"] == false,
+        "clicking the mask closes the panel: {masked}"
+    );
+}
+
+#[test]
+fn test_webui_theme_resolves_and_applies_both_directions() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let resolved = page_json(
+        &mut browser,
+        &rt,
+        r"JSON.stringify({
+            systemDark: window.ShadowTheme.resolve('system', true),
+            systemLight: window.ShadowTheme.resolve('system', false),
+            fixedDark: window.ShadowTheme.resolve('dark', false),
+            bogus: window.ShadowTheme.resolve('purple', false)
+          })",
+    );
+    assert!(resolved["systemDark"] == "dark", "{resolved}");
+    assert!(resolved["systemLight"] == "light", "{resolved}");
+    assert!(resolved["fixedDark"] == "dark", "{resolved}");
+    assert!(
+        resolved["bogus"] == "light",
+        "an unknown preference falls back, never blanks: {resolved}"
+    );
+
+    let applied = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.getElementById('settings-toggle').click();
+            document.querySelector('input[name=theme][value=dark]').click();
+            const dark = {
+              theme: document.documentElement.getAttribute('data-theme'),
+              scheme: getComputedStyle(document.documentElement).colorScheme,
+              canvas: getComputedStyle(document.body).backgroundColor
+            };
+            document.querySelector('input[name=theme][value=light]').click();
+            const light = {
+              theme: document.documentElement.getAttribute('data-theme'),
+              scheme: getComputedStyle(document.documentElement).colorScheme
+            };
+            return JSON.stringify({ dark, light, stored: localStorage.getItem(window.ShadowTheme.STORAGE_KEY) });
+          })()",
+    );
+    assert!(applied["dark"]["theme"] == "dark", "{applied}");
+    assert!(
+        applied["dark"]["scheme"] == "dark",
+        "native chrome must follow the palette: {applied}"
+    );
+    assert!(applied["light"]["theme"] == "light", "{applied}");
+    assert!(applied["light"]["scheme"] == "light", "{applied}");
+    assert!(
+        applied["stored"] == "light",
+        "the preference persists: {applied}"
+    );
+    assert!(
+        applied["dark"]["canvas"] != "rgb(255, 255, 255)",
+        "the canvas really repainted: {applied}"
+    );
+}
+
+#[test]
+fn test_webui_language_switch_rerenders_and_keeps_the_draft() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    // `?lang=zh` is what this suite pins; the switch walks to en and back.
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let switched = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            const field = document.getElementById('message');
+            field.value = 'draft survives the switch';
+            document.getElementById('settings-toggle').click();
+            document.querySelector('input[name=lang][value=en]').click();
+            const en = {
+              density: document.querySelector('#density-switch button').textContent,
+              attach: document.getElementById('attach').getAttribute('aria-label'),
+              draft: field.value,
+              lang: document.documentElement.lang
+            };
+            document.querySelector('input[name=lang][value=zh]').click();
+            return JSON.stringify({ en, zhDensity: document.querySelector('#density-switch button').textContent });
+          })()",
+    );
+    assert!(switched["en"]["density"] == "Compact", "{switched}");
+    assert!(
+        switched["en"]["attach"] == "Attach",
+        "the attachment label is re-translated: {switched}"
+    );
+    assert!(
+        switched["en"]["draft"] == "draft survives the switch",
+        "a language switch must not eat the draft: {switched}"
+    );
+    assert!(
+        switched["en"]["lang"] == "en",
+        "the document language follows: {switched}"
+    );
+    assert!(
+        switched["zhDensity"] == "精简",
+        "switching back re-translates again: {switched}"
+    );
+}
+
+#[test]
+fn test_webui_columns_collapse_expand_and_persist() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let toggled = page_json(
+        &mut browser,
+        &rt,
+        r"(async () => {
+            document.getElementById('sidebar-toggle').click();
+            // The column animates its width over 120ms; measure after it lands.
+            await new Promise(function (r) { setTimeout(r, 250); });
+            const collapsed = {
+              width: document.getElementById('sidebar').getBoundingClientRect().width,
+              gear: !!document.getElementById('settings-toggle').offsetParent,
+              newSession: !!document.getElementById('new-session').offsetParent
+            };
+            document.getElementById('rail-toggle').click();
+            const railClosed = document.getElementById('rail').getAttribute('data-open');
+            document.getElementById('rail-toggle').click();
+            const railOpen = document.getElementById('rail').getAttribute('data-open');
+            return JSON.stringify({ collapsed, railClosed, railOpen });
+          })()",
+    );
+    assert!(
+        (toggled["collapsed"]["width"].as_f64().unwrap_or(0.0) - 56.0).abs() < 0.5,
+        "a collapsed sidebar is a 56px icon rail, not display:none: {toggled}"
+    );
+    assert!(
+        toggled["collapsed"]["gear"] == true,
+        "the gear stays reachable: {toggled}"
+    );
+    assert!(
+        toggled["collapsed"]["newSession"] == true,
+        "new-session stays reachable: {toggled}"
+    );
+    assert!(toggled["railClosed"] == "false", "{toggled}");
+    assert!(
+        toggled["railOpen"] == "true",
+        "the rail reopens from the same control: {toggled}"
+    );
+
+    // A reload keeps the reader's choice (localStorage), not the viewport default.
+    let url = format!("{}/?token=test-token&lang=zh", fixture.origin);
+    rt.block_on(browser.navigate(&url)).expect("reload");
+    let after = page_json(
+        &mut browser,
+        &rt,
+        r"JSON.stringify({ sidebar: document.getElementById('sidebar').getAttribute('data-open') })",
+    );
+    assert!(
+        after["sidebar"] == "false",
+        "a chosen layout survives a reload: {after}"
+    );
+    rt.block_on(browser.evaluate(
+        "(() => { localStorage.removeItem('shadow.webui.sidebar'); localStorage.removeItem('shadow.webui.rail'); })()",
+    ))
+    .expect("cleanup");
+}
+
+// ===== timeline disclosure + density + completion + debug =====
+
+const SEED_TIMELINE: &str = r"
+(function () {
+  var transcript = document.getElementById('transcript');
+  transcript.textContent = '';
+  var model = window.ShadowModel.create();
+  var renderer = window.ShadowRender.create();
+  for (var i = 1; i <= 5; i += 1) {
+    model.startTurn('T' + i);
+    model.push('user', { text: 'prompt ' + i }, 'T' + i);
+    model.push('tool', { callId: 'c' + i, toolName: 'bash', arguments: { command: 'ls' }, status: 'ok', resultRows: ['out'] }, 'T' + i);
+    if (i % 2 === 0) {
+      model.appendText('assistant', 'answer number ' + i, 'T' + i);
+    }
+    model.setUsage({ prompt_cache_hit_tokens: 900, prompt_cache_miss_tokens: 100, completion_tokens: 10 }, 'T' + i);
+    model.settleTurn('T' + i);
+  }
+  renderer.schedule(model);
+  renderer.draw();
+  window.__probe = { model: model, renderer: renderer };
+})();
+";
+
+fn tier_shape(
+    browser: &mut Browser,
+    rt: &tokio::runtime::Runtime,
+    mode: &str,
+) -> serde_json::Value {
+    let script = format!(
+        r"(() => {{
+            window.__probe.renderer.setTier('{mode}');
+            window.__probe.renderer.draw();
+            var turns = [].slice.call(document.querySelectorAll('#transcript .turn'));
+            var tools = [].slice.call(document.querySelectorAll('#transcript .tool-card'));
+            return JSON.stringify({{
+              visible: turns.filter(function (t) {{
+                var body = t.querySelector(':scope > .turn-body');
+                return body && getComputedStyle(body).display !== 'none';
+              }}).length,
+              summaries: [].slice.call(document.querySelectorAll('.turn-summary'))
+                .filter(function (n) {{ return n.textContent.trim() !== ''; }}).length,
+              toolsOpen: tools.filter(function (t) {{
+                var body = t.querySelector('.tool-card-body');
+                return body && getComputedStyle(body).display !== 'none';
+              }}).length,
+              pills: document.querySelectorAll('.turn-tail-pill').length
+            }});
+          }})()"
+    );
+    page_json(browser, rt, &script)
+}
+
+#[test]
+fn test_webui_density_tiers_are_measurably_different() {
+    // The defect this replaces: `compact`, `standard` and `detailed` rendered
+    // IDENTICALLY (same visible-turn count, same scrollHeight); only `verbose`
+    // had a rule of its own. A tier must be a different SHAPE, not a name.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.evaluate(SEED_TIMELINE)).expect("seed");
+
+    let compact = tier_shape(&mut browser, &rt, "compact");
+    let standard = tier_shape(&mut browser, &rt, "standard");
+    let detailed = tier_shape(&mut browser, &rt, "detailed");
+    let verbose = tier_shape(&mut browser, &rt, "verbose");
+
+    let shape = |v: &serde_json::Value| {
+        (
+            v["visible"].as_u64().unwrap_or(0),
+            v["toolsOpen"].as_u64().unwrap_or(0),
+            v["summaries"].as_u64().unwrap_or(0),
+        )
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, value) in [
+        ("compact", &compact),
+        ("standard", &standard),
+        ("detailed", &detailed),
+        ("verbose", &verbose),
+    ] {
+        assert!(
+            seen.insert(shape(value)),
+            "tier {name} is indistinguishable from an earlier one: {compact} {standard} {detailed} {verbose}"
+        );
+    }
+    assert!(
+        compact["visible"] == 0,
+        "compact folds every settled turn: {compact}"
+    );
+    assert!(
+        standard["visible"] == 1,
+        "standard keeps the newest turn open: {standard}"
+    );
+    assert!(
+        detailed["visible"] == 3,
+        "detailed keeps the last three open: {detailed}"
+    );
+    assert!(verbose["visible"] == 5, "verbose folds nothing: {verbose}");
+    assert!(
+        compact["toolsOpen"] == 0,
+        "compact keeps tool bodies closed: {compact}"
+    );
+    assert!(
+        detailed["toolsOpen"].as_u64().unwrap_or(0) > 0,
+        "detailed opens tool bodies by default: {detailed}"
+    );
+    assert!(
+        compact["summaries"] == 5,
+        "every folded turn carries a summary: {compact}"
+    );
+    assert!(
+        verbose["summaries"] == 0,
+        "nothing is folded, so no summary is drawn: {verbose}"
+    );
+}
+
+#[test]
+fn test_webui_turn_head_opens_and_closes_its_own_turn() {
+    // The fold used to be tier-only: a reader could not open ONE turn without
+    // changing the tier for the whole session, and a folded turn showed nothing
+    // but "回合 N · HH:MM:SS".
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.evaluate(SEED_TIMELINE)).expect("seed");
+    let _ = tier_shape(&mut browser, &rt, "standard");
+
+    let opened = page_json(
+        &mut browser,
+        &rt,
+        r#"(async () => {
+            var head = document.querySelector('#transcript .turn[data-fold="true"] .turn-head');
+            var summaryBefore = head.querySelector('.turn-summary').textContent;
+            head.click();
+            await new Promise(function (r) { setTimeout(r, 150); });
+            var turn = head.closest('.turn');
+            var body = turn.querySelector(':scope > .turn-body');
+            var state = {
+              expanded: head.getAttribute('aria-expanded'),
+              bodyVisible: getComputedStyle(body).display !== 'none',
+              summaryBefore: summaryBefore,
+              summaryAfter: head.querySelector('.turn-summary').textContent
+            };
+            head.click();
+            await new Promise(function (r) { setTimeout(r, 150); });
+            state.closedAgain = head.getAttribute('aria-expanded');
+            state.bodyHiddenAgain = getComputedStyle(body).display === 'none';
+            return JSON.stringify(state);
+          })()"#,
+    );
+    assert!(
+        opened["expanded"] == "true",
+        "clicking the head opens THIS turn: {opened}"
+    );
+    assert!(opened["bodyVisible"] == true, "{opened}");
+    assert!(
+        opened["summaryBefore"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "a folded turn must say what it did (assistant text or the step count): {opened}"
+    );
+    assert!(
+        opened["summaryAfter"] == "",
+        "an open turn hides the summary: {opened}"
+    );
+    assert!(
+        opened["closedAgain"] == "false",
+        "the same head closes it again: {opened}"
+    );
+    assert!(opened["bodyHiddenAgain"] == true, "{opened}");
+}
+
+#[test]
+fn test_webui_turn_actions_do_not_depend_on_usage() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            var transcript = document.getElementById('transcript');
+            transcript.textContent = '';
+            var model = window.ShadowModel.create();
+            var renderer = window.ShadowRender.create();
+            model.startTurn('T1');
+            model.appendText('assistant', 'no usage here', 'T1');
+            model.settleTurn('T1');
+            renderer.schedule(model);
+            renderer.draw();
+            var tail = transcript.querySelector('.turn-tail');
+            return JSON.stringify({
+              actions: tail.querySelectorAll('.turn-action').length,
+              pills: tail.querySelectorAll('.turn-tail-pill').length
+            });
+          })()",
+    );
+    assert!(
+        probe["actions"] == 2,
+        "copy and retry stay reachable without usage: {probe}"
+    );
+    assert!(
+        probe["pills"] == 0,
+        "no empty '0 tokens' row is invented: {probe}"
+    );
+}
+
+#[test]
+fn test_webui_completion_keeps_the_selected_row_in_view() {
+    // Measured defect: 12 rows in a 262px scroller; eleven ArrowDown presses
+    // moved the highlight to a row 135px BELOW the menu's bottom edge, with
+    // scrollTop still 0. Focus stays in the textarea (combobox pattern), so
+    // nothing scrolls it into view unless the page does.
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve_with_catalog(24));
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "document.getElementById('conn-state') !== null && \
+         document.getElementById('conn-state').getAttribute('data-state') === 'connected'",
+        std::time::Duration::from_secs(10),
+    ))
+    .unwrap_or_else(|error| panic!("the page never connected: {error}"));
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            var field = document.getElementById('message');
+            field.focus();
+            field.value = '/';
+            field.setSelectionRange(1, 1);
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+            for (var i = 0; i < 11; i += 1) {
+              field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+            }
+            var menu = document.getElementById('completion');
+            var rows = [].slice.call(menu.querySelectorAll('.completion-row'));
+            var selected = rows.filter(function (r) { return r.classList.contains('selected'); });
+            var box = menu.getBoundingClientRect();
+            var row = selected.length === 1 ? selected[0].getBoundingClientRect() : null;
+            return JSON.stringify({
+              rows: rows.length,
+              selectedCount: selected.length,
+              inView: row !== null && row.top >= box.top - 1 && row.bottom <= box.bottom + 1,
+              scrolled: menu.scrollTop > 0,
+              activeDescendant: field.getAttribute('aria-activedescendant')
+            });
+          })()",
+    );
+    assert!(
+        probe["rows"].as_u64().unwrap_or(0) >= 8,
+        "the menu really overflows: {probe}"
+    );
+    assert!(
+        probe["selectedCount"] == 1,
+        "exactly one row is highlighted: {probe}"
+    );
+    assert!(
+        probe["inView"] == true,
+        "the selected row is inside the menu: {probe}"
+    );
+    assert!(
+        probe["scrolled"] == true,
+        "the menu scrolled to reach it: {probe}"
+    );
+    assert!(
+        probe["activeDescendant"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("completion-row-")),
+        "the textarea names the highlighted option (combobox pattern): {probe}"
+    );
+}
+
+#[test]
+fn test_webui_debug_entry_is_hidden_at_silent() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    let probe = page_json(
+        &mut browser,
+        &rt,
+        r"JSON.stringify({
+            hidden: document.getElementById('debug-toggle').hidden,
+            settingsRow: document.getElementById('settings-debug-group').hidden
+          })",
+    );
+    assert!(probe["hidden"] == true, "no debug entry at silent: {probe}");
+    assert!(
+        probe["settingsRow"] == true,
+        "the settings row is hidden too: {probe}"
+    );
+}
+
+#[test]
+fn test_webui_debug_panel_closes_three_ways() {
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve_with_debug());
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+
+    let opened = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            var toggle = document.getElementById('debug-toggle');
+            var state = { entryVisible: !toggle.hidden };
+            toggle.focus();
+            toggle.click();
+            state.panel = !document.getElementById('debug-panel').hidden;
+            state.mask = !document.getElementById('debug-mask').hidden;
+            state.ariaModal = document.getElementById('debug-panel').getAttribute('aria-modal');
+            state.focusInside = document.getElementById('debug-panel').contains(document.activeElement);
+            return JSON.stringify(state);
+          })()",
+    );
+    assert!(
+        opened["entryVisible"] == true,
+        "verbose exposes the entry: {opened}"
+    );
+    assert!(
+        opened["panel"] == true,
+        "clicking the entry opens the drawer: {opened}"
+    );
+    assert!(
+        opened["mask"] == true,
+        "a mask makes outside-click a close path: {opened}"
+    );
+    assert!(
+        opened["ariaModal"] == "true",
+        "the drawer is a dialog: {opened}"
+    );
+    assert!(opened["focusInside"] == true, "{opened}");
+
+    let escaped = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            return JSON.stringify({
+              panel: document.getElementById('debug-panel').hidden,
+              focus: document.activeElement.id
+            });
+          })()",
+    );
+    assert!(
+        escaped["panel"] == true,
+        "Escape closes the drawer: {escaped}"
+    );
+    assert!(
+        escaped["focus"] == "debug-toggle",
+        "focus returns to the entry: {escaped}"
+    );
+
+    let via_mask = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.getElementById('debug-toggle').click();
+            document.getElementById('debug-mask').click();
+            return JSON.stringify({ panel: document.getElementById('debug-panel').hidden });
+          })()",
+    );
+    assert!(
+        via_mask["panel"] == true,
+        "clicking the mask closes it: {via_mask}"
+    );
+
+    let via_close = page_json(
+        &mut browser,
+        &rt,
+        r"(() => {
+            document.getElementById('debug-toggle').click();
+            document.getElementById('debug-close').click();
+            return JSON.stringify({ panel: document.getElementById('debug-panel').hidden });
+          })()",
+    );
+    assert!(
+        via_close["panel"] == true,
+        "the header X closes it: {via_close}"
     );
 }

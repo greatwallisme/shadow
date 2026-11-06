@@ -118,6 +118,26 @@ fn build_activate_seed(
     )
 }
 
+/// Builds the side-face wiring a fresh session runs after the driver cleared
+/// the conversation (`POST /api/sessions`).
+///
+/// Only the session-keyed memory sources need re-pointing: the conversation
+/// reset, the identity cell and the pointer are the driver's own
+/// (`ServeHarness::new_session`), while the recaller's sources belong to this
+/// crate's memory assembly. Getting this wrong would leave the new session
+/// writing memory events into the file of the session it replaced.
+fn build_new_session_seed(
+    store: Arc<shadow_rollout::SessionStore>,
+    recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+) -> shadow_server::driver::NewSessionSeed {
+    Arc::new(
+        move |_agent: &mut shadow_core::agent::AgentLoop, target: &str| {
+            crate::rewire_memory_session(recaller.as_deref(), Some(&store), Some(target), None);
+            Ok(())
+        },
+    )
+}
+
 /// The assembled serve faces (contract 231 revision): everything the run
 /// loop needs after assembly, named instead of a growing position tuple.
 /// The transport faces (`questions` / `approvals` / `steer`) are the SAME
@@ -148,6 +168,18 @@ struct AssembledServe {
     slash_catalog: Vec<(String, String)>,
 }
 
+/// Resolves the serve token, reporting the actionable line and returning
+/// `None` when it is missing or malformed.
+fn resolve_auth() -> Option<TokenAuth> {
+    match auth_from_env() {
+        Ok(auth) => Some(auth),
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            None
+        }
+    }
+}
+
 /// Runs the remote server until interrupted.
 pub async fn run(
     addr: SocketAddr,
@@ -155,17 +187,12 @@ pub async fn run(
     add_dirs: Vec<String>,
 ) -> ExitCode {
     // Contract 162 revision (2026-11-01): register the SIGTERM handler HERE,
-    // before the assembly and before the bind. See `ShutdownSources` for the
-    // measured race this closes — the port answering a connect used to be
-    // the only readiness signal an operator has, and it could answer before
-    // the handler existed.
+    // before the assembly and before the bind — the port answering a connect
+    // used to be the only readiness signal, and it could answer before the
+    // handler existed (see `ShutdownSources` for the measured race).
     let sources = ShutdownSources::install();
-    let auth = match auth_from_env() {
-        Ok(auth) => auth,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
+    let Some(auth) = resolve_auth() else {
+        return ExitCode::from(2);
     };
     // Contract 162: assemble the real execution driver through the SAME
     // single-source helpers the other entries use. A provider-resolution or
@@ -259,6 +286,9 @@ pub async fn run(
         // emit into, so `/ws/debug` streams exactly what the file holds.
         // `None` at `silent`/`off` — the channel then says why it is empty.
         debug: diag_inputs.broadcast(false),
+        // The resolved level, published on `/meta`: the Web UI shows a debug
+        // entry only for a level that emits rows.
+        debug_level: diag_inputs.effective_level(false),
         // Contract 192 on the remote surface: the history head and the
         // switch face over the SAME store and the SAME current-session cell
         // persistence uses.
@@ -984,7 +1014,8 @@ async fn assemble_driver(
     )?
     .with_park_gates(Some(Arc::clone(&approvals)), Some(Arc::clone(&questions)))
     .with_slash_dispatch(slash_dispatch)
-    .with_activate_seed(activate_seed);
+    .with_activate_seed(activate_seed)
+    .with_new_session_seed(build_new_session_seed(Arc::clone(&store), recaller.clone()));
     // The turn-end dream arm's gate inputs and lifecycle sink ride the one
     // serve session through the shared wiring point (97afaf5 review F6:
     // neither setter was reached on this face, so the arm stayed

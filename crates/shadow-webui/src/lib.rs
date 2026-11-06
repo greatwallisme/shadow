@@ -69,7 +69,7 @@ fn content_version(body: &[u8]) -> String {
 fn versioned_index(stylesheet: &[u8]) -> String {
     // One row per subresource: the attribute form in `index.html`, and the
     // body whose hash it carries. Adding an asset is one row.
-    let versioned_assets: [(&str, &[u8]); 13] = [
+    let versioned_assets: [(&str, &[u8]); 16] = [
         (
             "src=\"/app.js\"",
             include_str!("../assets/app.js").as_bytes(),
@@ -94,6 +94,18 @@ fn versioned_index(stylesheet: &[u8]) -> String {
         (
             "src=\"/i18n.js\"",
             include_str!("../assets/i18n.js").as_bytes(),
+        ),
+        (
+            "src=\"/theme.js\"",
+            include_str!("../assets/theme.js").as_bytes(),
+        ),
+        (
+            "src=\"/layout.js\"",
+            include_str!("../assets/layout.js").as_bytes(),
+        ),
+        (
+            "src=\"/settings.js\"",
+            include_str!("../assets/settings.js").as_bytes(),
         ),
         (
             "src=\"/density.js\"",
@@ -169,9 +181,12 @@ pub struct WebAssets {
 /// Every JavaScript asset, one row each. Load order is the dependency order
 /// declared in `index.html`; this table only decides what is SERVED, and the
 /// two are cross-checked by the versioned-index guard.
-const SCRIPTS: [(&str, &str); 11] = [
+const SCRIPTS: [(&str, &str); 14] = [
     ("/i18n-tables.js", include_str!("../assets/i18n-tables.js")),
     ("/i18n.js", include_str!("../assets/i18n.js")),
+    ("/theme.js", include_str!("../assets/theme.js")),
+    ("/layout.js", include_str!("../assets/layout.js")),
+    ("/settings.js", include_str!("../assets/settings.js")),
     ("/model.js", include_str!("../assets/model.js")),
     ("/markdown.js", include_str!("../assets/markdown.js")),
     ("/density.js", include_str!("../assets/density.js")),
@@ -348,10 +363,13 @@ mod tool_result_notice_tests {
     #[test]
     fn test_app_js_tool_result_notice_row() {
         let app_js = include_str!("../assets/app.js");
-        // The head line keys its severity on the ok state (unchanged).
+        // A result with no card no longer reprints the wire line; a FAILED
+        // orphan is the one case that stays visible, and it keys its severity
+        // on the ok state.
         assert!(
-            app_js.contains("kind.ok === false ? \"error\" : \"info\""),
-            "the tool_result head line keys its severity on the ok state"
+            app_js.contains("if (kind.ok === false) {")
+                && app_js.contains("notice.orphanToolFailure"),
+            "an orphan tool_result keys its visible notice on the ok state"
         );
         // Phase 5: the row is still built from the STRUCTURED field, and its
         // wording now comes from the language table. The protocol's English
@@ -466,7 +484,8 @@ mod upload_dom_safety_tests {
             "file names and transcript text enter the DOM via textContent only: no innerHTML anywhere"
         );
         assert!(
-            app_js.contains("chip.textContent = img.name"),
+            app_js.contains("name.textContent = img.name + \" (\" +")
+                || app_js.contains("chip.textContent = img.name"),
             "attachment chips assign file names through textContent"
         );
     }
@@ -547,14 +566,16 @@ mod control_face_tests {
             "the button state rides the turn lifecycle events"
         );
         assert!(
-            app_js.contains("sendButton.textContent = t(\"composer.stop\")")
-                && app_js.contains("sendButton.textContent = t(\"composer.stopping\")")
-                && app_js.contains("sendButton.textContent = t(\"composer.send\")"),
-            "the button is one element with the Send/Stop/Stopping labels, \
-             each from the language table"
+            app_js.contains("sendButton.setAttribute(\"data-state\", state)")
+                && app_js.contains("\"composer.stopAria\"")
+                && app_js.contains("\"composer.stoppingAria\"")
+                && app_js.contains("\"composer.sendAria\""),
+            "the button is one element with four states; its Send/Stop/Stopping \
+             names come from the language table (drawn as icons)"
         );
         assert!(
-            app_js.contains("sendButton.disabled = true"),
+            app_js
+                .contains("sendButton.disabled = state === \"disabled\" || state === \"stopping\""),
             "the stopping and disconnected states disable the button"
         );
         assert!(
@@ -1010,8 +1031,9 @@ mod batch6_wu1_face_tests {
             "the tool_result arm settles by call_id, with the line fallback"
         );
         assert!(
-            app_js.contains("kind.ok === false ? \"error\" : \"info\""),
-            "the fallback line keys its severity on the ok state"
+            app_js.contains("notice.orphanToolFailure")
+                && app_js.contains("if (kind.ok === false) {"),
+            "an orphan result keys its visible notice on the ok state"
         );
         // The turn-end sweep: a card whose result frame never arrived
         // settles to "interrupted" instead of an eternal badge.
@@ -1061,7 +1083,7 @@ mod batch6_wu1_face_tests {
             "the renderer exposes the jump used above"
         );
         assert!(
-            render_js.contains("turn.id !== expandedTurnId"),
+            render_js.contains("turn.id === expandedTurnId"),
             "the tier must not fold the located turn back on the next frame"
         );
     }
@@ -1122,8 +1144,8 @@ mod batch6_wu1_face_tests {
             "a live card consumes the started frame (it already shows running)"
         );
         assert!(
-            started.contains("pushNotice(\"[\" + event.seq + \"] \" + event.type)"),
-            "without a card the frame keeps the unlisted-type fallback line"
+            started.contains("traceEvent(event)"),
+            "without a card the frame goes to the debug drawer, never the transcript"
         );
     }
 
@@ -1544,9 +1566,9 @@ mod timeline_model_tests {
             .filter(|line| line.contains("scrollHeight"))
             .count();
         assert_eq!(
-            scroll_reads, 2,
-            "scrollHeight is read for the bottom check and the follow scroll \
-             only, never per append"
+            scroll_reads, 4,
+            "scrollHeight is read for the bottom check, the follow scroll and \
+             the two back-to-bottom reads only, never per append"
         );
         let patch = render
             .split("function patch(node, block)")
@@ -1605,8 +1627,13 @@ mod timeline_model_tests {
             "the collapsed row only ever shows a truncated one-line summary"
         );
         // The expandable body exists, so the raw payload is still reachable.
+        // Its three-state contract (`auto` follows the tier, a click records
+        // the reader's choice) replaced the old boolean `hidden` flip.
         assert!(
-            render.contains("wrap.hidden = !wrap.hidden"),
+            render.contains("root.setAttribute(\"data-open\", \"auto\")")
+                && render.contains(
+                    "root.getAttribute(\"data-open\") === \"true\" ? \"false\" : \"true\""
+                ),
             "the tool row expands to show the body"
         );
     }

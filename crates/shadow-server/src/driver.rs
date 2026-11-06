@@ -153,6 +153,15 @@ pub type SessionPointer = Arc<RwLock<String>>;
 pub type ActivateSeed =
     Arc<dyn Fn(&mut shadow_core::agent::AgentLoop, &str) -> Result<(), String> + Send + Sync>;
 
+/// Re-points the session-scoped side faces at a BRAND-NEW session id — the
+/// counterpart of [`ActivateSeed`] for `POST /api/sessions`.
+///
+/// The agent's own conversation reset belongs to the driver (it is the same
+/// `clear_session` every `/clear` face runs); what lives in the CLI assembly is
+/// the memory wiring, which is why that part is injected instead of duplicated.
+pub type NewSessionSeed =
+    Arc<dyn Fn(&mut shadow_core::agent::AgentLoop, &str) -> Result<(), String> + Send + Sync>;
+
 /// Why a session activation was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivateError {
@@ -305,6 +314,24 @@ impl ServeRunner {
         driver.activate(target).await
     }
 
+    /// Creates and switches to a fresh session (`POST /api/sessions`).
+    ///
+    /// The single-flight slot is claimed for the whole creation: a turn in
+    /// flight answers [`ActivateError::Busy`] instead of having the
+    /// conversation cleared under it.
+    ///
+    /// # Errors
+    ///
+    /// [`ActivateError::Busy`] with a turn in flight; otherwise the driver's
+    /// own refusal (no creation face / store failure).
+    pub async fn new_session(&self) -> Result<String, ActivateError> {
+        let Some(_lease) = self.guard.try_acquire() else {
+            return Err(ActivateError::Busy);
+        };
+        let mut driver = self.driver.lock().await;
+        driver.new_session().await
+    }
+
     /// Claims the slot and opens one turn stream.
     /// `Err(SubmitError::Busy)` when a turn is already in flight — the
     /// caller answers the busy frame; the in-flight turn is never
@@ -392,6 +419,12 @@ pub struct ServeHarness {
     /// The injected resume semantics; `None` when this instance was built
     /// without an activation face (see [`ActivateError::Unavailable`]).
     activate_seed: Option<ActivateSeed>,
+    /// The injected side-face wiring for a fresh session; `None` keeps the
+    /// driver's own reset only.
+    new_session_seed: Option<NewSessionSeed>,
+    /// The folded startup profile every session this process creates records
+    /// (`POST /api/sessions` needs it a second time, after construction).
+    startup_profile: shadow_protocol::StartupProfile,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     audit: Option<AuditLog>,
     /// The turn-cancellation handle (contract 231), prefetched at
@@ -502,6 +535,8 @@ impl ServeHarness {
             store,
             session: Self::pointer_to(session_id),
             activate_seed: None,
+            new_session_seed: None,
+            startup_profile,
             recaller,
             audit,
             approval_gate: None,
@@ -545,6 +580,48 @@ impl ServeHarness {
     pub fn with_activate_seed(mut self, seed: ActivateSeed) -> Self {
         self.activate_seed = Some(seed);
         self
+    }
+
+    /// Installs the injected side-face wiring a fresh session runs after the
+    /// conversation reset (memory sources, and anything else the assembly
+    /// keys by session id).
+    #[must_use]
+    pub fn with_new_session_seed(mut self, seed: NewSessionSeed) -> Self {
+        self.new_session_seed = Some(seed);
+        self
+    }
+
+    /// Creates a fresh session and makes it the driven one: a new store
+    /// session, the agent conversation cleared, the session-scoped identity
+    /// cell re-pointed, and every id-keyed face following the shared pointer.
+    ///
+    /// The CALLER has already claimed the single-flight slot, so no turn can
+    /// be in flight — a conversation reset under a running turn would corrupt
+    /// both. Returns the new id.
+    ///
+    /// # Errors
+    ///
+    /// [`ActivateError::Seed`] when the store cannot create the file or the
+    /// injected side-face wiring refuses; the previously driven session is
+    /// untouched in that case.
+    pub async fn new_session(&mut self) -> Result<String, ActivateError> {
+        let mut guard = self.harness.lock().await;
+        let model = guard.model().to_owned();
+        let created = self
+            .store
+            .create(&model, self.startup_profile)
+            .map_err(|e| ActivateError::Seed(e.to_string()))?;
+        guard.agent_mut().clear_session();
+        // Contract 174: the session-scoped task store keys on the identity
+        // cell, so it must follow the switch, or the task tools of the session
+        // just left would answer the next turn.
+        guard.context().set_session_id(Some(created.clone()));
+        if let Some(seed) = self.new_session_seed.clone() {
+            seed(guard.agent_mut(), &created).map_err(ActivateError::Seed)?;
+        }
+        drop(guard);
+        created.clone_into(&mut shadow_protocol::lock::write(self.session.as_ref()));
+        Ok(created)
     }
 
     /// Switches this harness to an existing session: re-seeds the agent
@@ -699,6 +776,12 @@ impl ServeDriver for ServeHarness {
             }
             self.reseed_to(target).await
         })
+    }
+
+    fn new_session<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ActivateError>> + Send + 'a>> {
+        Box::pin(async move { ServeHarness::new_session(self).await })
     }
 
     #[allow(
@@ -1385,6 +1468,16 @@ pub trait ServeDriver: Send + std::fmt::Debug {
         &'a mut self,
         target: &'a str,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ActivateError>> + Send + 'a>>;
+
+    /// Starts a fresh session and switches to it (`POST /api/sessions`). The
+    /// caller has already claimed the single-flight slot. Default: no creation
+    /// face assembled ([`ActivateError::Unavailable`]) — a fixture must not
+    /// grow a session store by accident.
+    fn new_session<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ActivateError>> + Send + 'a>> {
+        Box::pin(async { Err(ActivateError::Unavailable) })
+    }
 }
 
 #[cfg(test)]

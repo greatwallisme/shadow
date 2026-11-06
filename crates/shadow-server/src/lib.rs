@@ -166,6 +166,11 @@ pub struct ServeState {
     /// subscribes to; `None` when the session emits no trace rows, and the
     /// channel then closes immediately with an explanatory frame.
     pub debug: Option<std::sync::Arc<shadow_debug::BroadcastSink>>,
+    /// The resolved `[debug] level`. `/meta` publishes it so the Web UI can
+    /// decide whether a debug entry is worth showing at all: at `off`/`silent`
+    /// the channel emits nothing, and a control that can only ever say "this
+    /// session emits no debug rows" is noise in every normal session.
+    pub debug_level: shadow_protocol::DebugLevel,
     /// The session history/switch face (contract 192 on the remote
     /// surface); `None` for a store-less entry point, and the `/api/sessions`
     /// endpoints then answer `503 no_session_store` — a different operator
@@ -202,6 +207,7 @@ impl Clone for ServeState {
             next_connection: Arc::clone(&self.next_connection),
             metrics: self.metrics.clone(),
             debug: self.debug.clone(),
+            debug_level: self.debug_level,
             sessions: self.sessions.clone(),
             delegation_poll: self.delegation_poll.clone(),
             slash_catalog: self.slash_catalog.clone(),
@@ -258,6 +264,9 @@ pub fn router(state: ServeState) -> Router {
         .route("/markdown.js", get(asset_handler))
         .route("/i18n-tables.js", get(asset_handler))
         .route("/i18n.js", get(asset_handler))
+        .route("/theme.js", get(asset_handler))
+        .route("/layout.js", get(asset_handler))
+        .route("/settings.js", get(asset_handler))
         .route("/density.js", get(asset_handler))
         .route("/rail.js", get(asset_handler))
         .route("/render.js", get(asset_handler))
@@ -329,6 +338,16 @@ pub fn router(state: ServeState) -> Router {
         // Switching the driven session is a WRITE: it changes which file the
         // next turn appends to, so it takes the token gate AND is the only
         // `/api/sessions` surface that is not a GET.
+        // Starting a fresh conversation (the Web UI's "new session"). A
+        // WRITE, so it takes the token gate like `/activate`; a turn in flight
+        // refuses it (409) instead of clearing the conversation under it.
+        .route(
+            "/api/sessions",
+            axum::routing::post(new_session_handler).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                token_auth_middleware,
+            )),
+        )
         .route(
             "/api/sessions/{id}/activate",
             axum::routing::post(activate_handler).layer(axum::middleware::from_fn_with_state(
@@ -413,6 +432,10 @@ async fn health_handler() -> impl IntoResponse {
 async fn meta_handler(State(state): State<ServeState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "startup_profile": state.startup_profile.as_str(),
+        // Additive (the field did not exist before): the Web UI's debug entry
+        // exists only for a level that emits rows. Absence in an older client
+        // simply keeps the entry hidden.
+        "debug_level": state.debug_level.as_str(),
     }))
 }
 
@@ -690,6 +713,38 @@ async fn activate_handler(
         )
             .into_response(),
         Err(ActivateError::Unavailable) => no_session_store(),
+    }
+}
+
+/// `POST /api/sessions` — create a fresh session and switch to it.
+///
+/// The creation semantics (new store file, conversation reset, memory
+/// re-wire) live in the driver: the transport must not grow a second, weaker
+/// copy of "start a session". The answer names both the new id and the
+/// current-session pointer so a client can update from one response.
+async fn new_session_handler(State(state): State<ServeState>) -> axum::response::Response {
+    match state.driver.new_session().await {
+        Ok(created) => Json(serde_json::json!({
+            "session_id": created,
+            "current_session_id": current_session_id(&state),
+        }))
+        .into_response(),
+        Err(ActivateError::Busy) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "busy" })),
+        )
+            .into_response(),
+        Err(ActivateError::Unavailable) => no_session_store(),
+        Err(ActivateError::Seed(reason)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "seed_failed", "reason": reason })),
+        )
+            .into_response(),
+        Err(ActivateError::NotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response(),
     }
 }
 

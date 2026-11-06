@@ -8,6 +8,8 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 
 - `GET /`、`/app.js`、`/style.css` — 内嵌 Web UI（零构建 Vanilla JS，资产在 `shadow-webui`）
 - `GET /healthz` — 健康检查（无认证）
+- `GET /meta` — 进程级元信息（无认证，只带 `startup_profile` 与 `debug_level` 两个词）：
+  WebUI 用前者显示 Minimal 标记，用后者决定调试入口是否存在（`trace`/`verbose` 才有）
 - `GET /ws?token=...` — 认证双向事件流（`auth.rs` `TokenAuth`；`token_auth_middleware` 前置于
   WS upgrade extractor，未认证拿不到升级）
 - `GET /metrics?token=...` — 进程资源快照（REQ-SHADOW-047-SERVE）：与 `/ws` 同一
@@ -23,6 +25,10 @@ tokio + axum。暴露会话 over WebSocket + JSON：
   装配侧——`driver.rs` `ServeDriver` trait 之后的 `ServeHarness` 包装 CLI 装配好的
   `shadow_sdk::AgentHarness`（128 嵌入者先例），回合真实驱动（162）、逐事件流式推送、
   权威批次落盘（先落盘后关流）
+- `POST /api/sessions?token=...` — 新建会话并切换（`serve-new-session` 合约）：写面，同一
+  token 门 + 同一单飞槽（回合在飞答 409）。创建语义在驱动里（`ServeHarness::new_session`：
+  新 store 文件 → `clear_session` → 重指会话身份 → 注入的记忆接线），传输层不得自己拼一份；
+  响应同时给 `session_id` 与 `current_session_id`
 - `driver.rs` 职责面：`ServeDriver` trait（对象安全，`submit` 收 TurnLease + prompt 文本，
   返回 live `TurnStream`；`cancel_handle` 构造期预取）、`TurnGuard` 原子 CAS 单飞 + owned RAII
   lease（lease 随回合任务移交，回合+落盘全程持槽）、`SubmitError::{Busy,Invalid}` 两类（回合

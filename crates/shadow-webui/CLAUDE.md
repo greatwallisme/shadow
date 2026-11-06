@@ -15,7 +15,16 @@
     目录树 + 本会话改动叠加：有改动的文件累计 `+N −M` 且可定位，目录行只负责展开；输出 = 只读）
   - `i18n.js` + `i18n-tables.js` — 文案查表（后者由 `scripts/i18n-tables.py` 从
     `i18n/{zh,en}.json` 生成，**不要手改**；守卫是双向的）
-  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐、上下文环）
+  - `theme.js` — 主题解析：`system|light|dark` → 一个 scheme；**同时**写
+    `html[data-theme]` 与 `colorScheme`（只写前者会让原生滚动条/radio 跟随 OS，而页面的令牌
+    还是浅色——实测过）；`system` 监听 `prefers-color-scheme` 的变化
+  - `layout.js` — 三栏状态：侧栏开/收（收起是 56px 图标栏，不是 `display:none`）、右栏开/关、
+    右栏拖拽宽度（300–560）；读者的显式选择写 `localStorage` 并把 `data-pinned` 钉在侧栏上，
+    媒体查询只供应「默认」
+  - `settings.js` — 设置对话框：三条关闭路径（×、遮罩、Escape）+ 焦点陷阱 + 焦点回到齿轮；
+    只反映和转发三个真源（主题/布局/档位），不自己存状态
+  - `app.js` — WS 接线 + 控制面（发送/停止、提问对话框、审批、历史回放与补齐、上下文环、
+    新会话、语言切换重渲染、debug 抽屉）
   - `style.css` — 令牌与组件样式（`lib.rs` 在加载时把字体 URL 换成带内容哈希的形式）
   - `index.html` — 骨架；空态与 `#approval-slot` 在文档里而不是脚本里
   - `favicon.svg` — 内嵌图标（`/favicon.ico` 与 `/favicon.svg` 双路由，避免每次加载一条 404）
@@ -24,9 +33,19 @@
 - **资产类型是字节**（`Asset::body: Cow<'static, [u8]>`），文本面走 `Asset::text()`；字体是二进制，
   一条资产表同时容纳两者。新增资产要改**两处**：资产表与 `shadow-server` 的 `/router` 显式路径表
   （漏了会 404，实测过一次）
-- 调试面板（REQ-SHADOW-DEBUG）：页头 `Debug` 按钮 + 固定右侧面板，连 `/ws/debug`，
-  行数上限 `MAX_DEBUG_ROWS` 并裁剪；`debug_gap`（带 drop 计数）与 `debug_unavailable`
-  两种控制帧都渲染。它是调试的三个开关载体之一（config 文件 + TUI `/debug` + 本面板）
+- 调试面板（REQ-SHADOW-DEBUG）：右侧抽屉 + 遮罩，连 `/ws/debug`，行数上限 `MAX_DEBUG_ROWS`
+  并裁剪；`debug_gap`（带 drop 计数）与 `debug_unavailable` 两种控制帧都渲染。入口**只在
+  `/meta` 报告 `debug_level` 为 `trace`/`verbose` 时存在**（`silent`/`off` 下通道本来就不发任何行，
+  一个只能显示「没有内容」的控件在每个不调试的会话里都是噪音）；关闭路径三条：×、遮罩、Escape
+- **协议噪音不进正文**：未消费的事件走 `traceEvent()` 进调试抽屉（或直接丢弃），绝不
+  `pushNotice("[seq] type")` 到时间线——设计规格 P1-3 明令，实测它会把 `[1847] bash failed`
+  塞进对话
+- **回合折叠是读者动作**：回合头是 `<button aria-expanded>`，点击只切换**该回合**；档位只决定
+  「默认折谁」和「工具体/推理体默认开不开」。折叠态必须有摘要（助手首行或步骤数），
+  没有 usage 的回合也必须保留复制/重试
+- **四档必须两两可测区分**：精简（全折，无摘要文字但给步骤数）、标准（除最新外折，带摘要）、
+  详细（只折最近 3 个之外，工具体默认展开）、全部（不折，推理展开）。CDP 用
+  （可见回合体数, 展开工具体数, 摘要数）三元组判定
 
 ## 边界
 
@@ -58,6 +77,7 @@
 
 ```bash
 cargo test -p shadow-webui                                    # 含真浏览器 markdown/投影见证
+cargo test -p shadow-server --test webui_e2e                  # 设置/主题/语言/栏位/折叠/补全/debug 的 CDP 见证
 cargo clippy -p shadow-webui --all-targets
 bash scripts/font-subset.sh                                   # 重新生成字体子集（需 uv fonttools+brotli）
 # 改本 crate 任何行为前：先在 specs/generated/shadow-webui.spec.md 补场景，再改代码。

@@ -8,34 +8,79 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <!-- Two columns in Phase 3 (sidebar + main). The right rail arrives in
-       Phase 5; this flex skeleton already allows it (design spec §1). -->
   <div class="app">
-    <aside id="sidebar" class="sidebar" aria-label="sessions" data-i18n-attr="aria-label:sidebar.label">
+    <aside id="sidebar" class="sidebar" data-open="true" aria-label="sessions" data-i18n-attr="aria-label:sidebar.label">
       <div class="sidebar-brand">
-        <span class="brand-dot" aria-hidden="true"></span>
+        <!-- The brand is a MARK, not a lamp: an 8px filled circle here read as
+             a second status light next to the connection dot (both are 8px
+             circles in the same column, one at each end). The crescent is the
+             favicon's own glyph, so the two can never be confused. -->
+        <!-- A crescent MARK, not a lamp: an 8px filled circle here read as a
+             second status light next to the connection dot (both 8px circles in
+             the same column, one at each end). Drawn as disc-minus-disc with
+             `evenodd` so the shape survives at 20px (a single thin arc reads as
+             a stray hook at that size — measured). -->
+        <svg class="brand-mark" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" fill-rule="evenodd" d="M15 8a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM16 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0Z"/>
+        </svg>
         <span class="brand-name" data-i18n="app.brand">shadow</span>
       </div>
+      <!-- The one action a visitor wants first: start a fresh conversation.
+           The server face is `POST /api/sessions`; a failed create reports
+           its own error and never drops the reader out of the current one. -->
+      <button type="button" id="new-session" class="new-session" title="新会话" aria-label="新会话" data-i18n-attr="title:sidebar.newSession;aria-label:sidebar.newSession">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>
+        <span data-i18n="sidebar.newSession">新会话</span>
+      </button>
       <label class="sidebar-search">
         <span class="visually-hidden" data-i18n="sidebar.search">搜索会话</span>
         <input id="session-search" type="search" placeholder="搜索会话" data-i18n-attr="placeholder:sidebar.search" autocomplete="off">
       </label>
       <div id="session-list" class="session-list" aria-label="会话列表" data-i18n-attr="aria-label:sidebar.list" aria-live="polite"></div>
       <div class="sidebar-footer">
-        <span id="conn-state" class="state disconnected" role="status">未连接</span>
+        <!-- Connection state is a DOT plus an accessible name, not a word: the
+             word costs 49px of a 280px column to say something the colour
+             already says (clicking it retries right away). -->
+        <button type="button" id="conn-state" class="conn" data-state="disconnected" role="status" aria-label="未连接" data-i18n-attr="aria-label:conn.disconnected">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="conn-label" class="footer-label visually-hidden">未连接</span>
+        </button>
         <span id="profile-marker" class="profile minimal" data-i18n="profile.minimal" hidden>精简</span>
+        <button type="button" id="settings-toggle" class="icon-button" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-panel" title="设置" data-i18n-attr="aria-label:settings.title;title:settings.title">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="2.1"/>
+            <path d="M8 1.9v1.4M8 12.7v1.4M1.9 8h1.4M12.7 8h1.4M3.7 3.7l1 1M11.3 11.3l1 1M12.3 3.7l-1 1M4.7 11.3l-1 1"/>
+          </svg>
+        </button>
       </div>
     </aside>
     <main class="main">
       <header class="topbar">
-        <h1>shadow</h1>
+        <button type="button" id="sidebar-toggle" class="icon-button" aria-label="收起侧栏" aria-expanded="true" aria-controls="sidebar" title="收起侧栏" data-i18n-attr="aria-label:sidebar.collapse;title:sidebar.collapse">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10"/></svg>
+        </button>
+        <!-- The session this page shows. Reading a long transcript without
+             knowing WHICH conversation it is was the old topbar's defect: the
+             heading said "shadow", the brand, twice. -->
+        <h1 id="session-heading" class="session-heading">shadow</h1>
+        <span class="topbar-spacer"></span>
         <div id="density-switch" class="density-switch" role="group" aria-label="细节档位" data-i18n-attr="aria-label:density.label">
-          <button type="button" data-mode="compact" data-i18n="density.compact">精简</button>
-          <button type="button" data-mode="standard" data-i18n="density.standard">标准</button>
-          <button type="button" data-mode="detailed" data-i18n="density.detailed">详细</button>
-          <button type="button" data-mode="verbose" data-i18n="density.verbose">全部</button>
+          <button type="button" data-mode="compact" data-i18n="density.compact" data-i18n-attr="title:density.compact.desc">精简</button>
+          <button type="button" data-mode="standard" data-i18n="density.standard" data-i18n-attr="title:density.standard.desc">标准</button>
+          <button type="button" data-mode="detailed" data-i18n="density.detailed" data-i18n-attr="title:density.detailed.desc">详细</button>
+          <button type="button" data-mode="verbose" data-i18n="density.verbose" data-i18n-attr="title:density.verbose.desc">全部</button>
         </div>
-        <button type="button" id="debug-toggle" aria-expanded="false" aria-controls="debug-panel" data-i18n="topbar.debug">调试</button>
+        <!-- Rendered only when `/meta` reports a debug level that emits rows:
+             a control that can only ever show "this session emits no debug
+             rows" is noise in every session that is not being debugged. -->
+        <button type="button" id="debug-toggle" class="icon-button" aria-expanded="false" aria-controls="debug-panel" title="调试" aria-label="调试" data-i18n-attr="title:topbar.debug;aria-label:topbar.debug" hidden>
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false">
+            <rect x="5" y="5" width="6" height="6" rx="1"/><path d="M6.5 3h3M6.5 13h3M3 6.5v3M13 6.5v3"/>
+          </svg>
+        </button>
+        <button type="button" id="rail-toggle" class="icon-button" aria-label="收起右栏" aria-expanded="true" aria-controls="rail" title="收起右栏" data-i18n-attr="aria-label:rail.collapse;title:rail.collapse">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M10 3v10"/></svg>
+        </button>
       </header>
       <!-- A reconnect mid-turn can only show the frames that were broadcast;
            the rest of that turn is completed from the file when it ends. -->
@@ -54,19 +99,19 @@
             <h2 class="empty-title" data-i18n="empty.title">今天想让 shadow 做什么？</h2>
             <p class="empty-hint" data-i18n="empty.hint">把任务描述清楚；它会读文件、跑命令、改代码。</p>
             <div class="empty-cards">
-              <button type="button" class="empty-card" data-prompt-key="empty.card.bug">
+              <button type="button" class="empty-card" data-prompt-key="empty.card.bug.prompt">
                 <span class="empty-card-title" data-i18n="empty.card.bug.title">修一个 bug</span>
                 <span class="empty-card-desc" data-i18n="empty.card.bug.desc">复现、定位、修好并验证</span>
               </button>
-              <button type="button" class="empty-card" data-prompt-key="empty.card.test">
+              <button type="button" class="empty-card" data-prompt-key="empty.card.test.prompt">
                 <span class="empty-card-title" data-i18n="empty.card.test.title">写测试</span>
                 <span class="empty-card-desc" data-i18n="empty.card.test.desc">覆盖新行为与边界</span>
               </button>
-              <button type="button" class="empty-card" data-prompt-key="empty.card.explain">
+              <button type="button" class="empty-card" data-prompt-key="empty.card.explain.prompt">
                 <span class="empty-card-title" data-i18n="empty.card.explain.title">解释这段代码</span>
                 <span class="empty-card-desc" data-i18n="empty.card.explain.desc">讲清数据流与不变量</span>
               </button>
-              <button type="button" class="empty-card" data-prompt-key="empty.card.refactor">
+              <button type="button" class="empty-card" data-prompt-key="empty.card.refactor.prompt">
                 <span class="empty-card-title" data-i18n="empty.card.refactor.title">重构</span>
                 <span class="empty-card-desc" data-i18n="empty.card.refactor.desc">行为不变，结构变好</span>
               </button>
@@ -77,12 +122,16 @@
              being read highlighted, failures marked. It sits outside the
              scroller so it never scrolls away from the pointer. -->
         <nav id="turn-rail" class="turn-rail" aria-label="回合导航" data-i18n-attr="aria-label:turn.navigation"></nav>
+        <!-- The way back from "I scrolled up to read something": without it the
+             reader has to drag the scrollbar to the bottom by hand. -->
+        <button type="button" id="scroll-bottom" class="scroll-bottom" aria-label="回到底部" title="回到底部" data-i18n-attr="aria-label:turn.scrollBottom;title:turn.scrollBottom" hidden>
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M4 6.5 8 10.5 12 6.5"/></svg>
+        </button>
       </div>
       <!-- The approval card lives OUTSIDE the scrollable transcript: a parked
            ask must survive any turn-window trim (design review P0-2 — the old
            shape stored the card node in the control state, so trimming the
-           node made the ask invisible while its flag still blocked new asks).
-           Phase 5 moves this slot above the composer's visual card. -->
+           node made the ask invisible while its flag still blocked new asks). -->
       <!-- The pinned background band (TUI parity): one row per live
            delegation. A detached child's start record never reaches a
            client, so this is fed by the session_state poll. -->
@@ -102,7 +151,7 @@
         <!-- A textarea, not an input: Shift+Enter has to insert a newline, and
              an <input> cannot hold one. Height grows with the content up to a
              cap (design spec §3.15). -->
-        <textarea id="message" rows="1" placeholder="给远程会话发一条消息" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
+        <textarea id="message" rows="1" placeholder="发消息…（Shift+Enter 换行）" data-i18n-attr="placeholder:composer.placeholder;aria-label:composer.message" autocomplete="off" autofocus></textarea>
         <!-- The completion popup: one listbox over the composer. It is
              populated from the server's command catalog or one directory of
              the workspace tree — never from a client guess (design spec
@@ -116,7 +165,9 @@
         <div class="composer-toolbar">
           <span id="composer-model" class="composer-chip"></span>
           <span id="composer-effort" class="composer-chip" hidden></span>
-          <button type="button" id="attach" data-i18n="composer.attach">附件</button>
+          <button type="button" id="attach" class="icon-button" aria-label="附件" title="附件" data-i18n-attr="aria-label:composer.attach;title:composer.attach">
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M9.6 4.4 5.1 8.9a2.1 2.1 0 0 0 3 3l4.8-4.8a3.2 3.2 0 0 0-4.6-4.5L3.4 7.4a4.3 4.3 0 0 0 6.1 6.1l4.4-4.4"/></svg>
+          </button>
           <!-- The context ring: the same live pair the TUI footer reads. A
                zero window means "not published yet", and the ring says so
                rather than drawing 0% used. -->
@@ -124,7 +175,11 @@
             <span class="ring" aria-hidden="true"></span>
             <span id="context-text" class="context-text"></span>
           </div>
-          <button type="submit" class="composer-send" data-i18n="composer.send">发送</button>
+          <button type="submit" class="composer-send" aria-label="发送" title="发送（Enter）" data-i18n-attr="aria-label:composer.sendAria;title:composer.sendAria">
+            <svg class="icon send-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M14 2 7.6 8.4M14 2l-4.4 12L7.6 8.4 2 6.5 14 2Z"/></svg>
+            <svg class="icon stop-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false" hidden><rect x="4.5" y="4.5" width="7" height="7" rx="1"/></svg>
+            <span class="visually-hidden" data-i18n="composer.send">发送</span>
+          </button>
         </div>
       </div>
       </form>
@@ -132,19 +187,83 @@
     <!-- The right rail: changes / files / output (design spec §3.16). Its
          content is built by rail.js from data the page already has (tool
          arguments) plus the one new read face for the file tree. -->
-    <aside id="rail" class="rail" aria-label="本会话" data-i18n-attr="aria-label:rail.label">
-      <div class="rail-tabs" role="tablist" aria-label="右栏面板" data-i18n-attr="aria-label:rail.tabs">
-        <button type="button" role="tab" aria-selected="true" data-panel="rail-changes" data-i18n="rail.changes">改动</button>
-        <button type="button" role="tab" aria-selected="false" data-panel="rail-files" data-i18n="rail.files">文件</button>
-        <button type="button" role="tab" aria-selected="false" data-panel="rail-output" data-i18n="rail.output">输出</button>
+    <aside id="rail" class="rail" data-open="true" aria-label="本会话" data-i18n-attr="aria-label:rail.label">
+      <div class="rail-resizer" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="-1" data-i18n-attr="aria-label:rail.resizer"></div>
+      <div class="rail-head">
+        <div class="rail-tabs" role="tablist" aria-label="右栏面板" data-i18n-attr="aria-label:rail.tabs">
+          <button type="button" role="tab" aria-selected="true" tabindex="0" data-panel="rail-changes" aria-controls="rail-body" data-i18n="rail.changes">改动</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-panel="rail-files" aria-controls="rail-body" data-i18n="rail.files">文件</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-panel="rail-output" aria-controls="rail-body" data-i18n="rail.output">输出</button>
+        </div>
+        <button type="button" id="rail-close" class="icon-button" aria-label="收起右栏" title="收起右栏" data-i18n-attr="aria-label:rail.collapse;title:rail.collapse">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
       </div>
       <div id="rail-body" class="rail-body"></div>
     </aside>
   </div>
-  <aside id="debug-panel" hidden aria-label="调试事件" data-i18n-attr="aria-label:debug.panel">
+  <!-- ===== settings ===== -->
+  <!-- A mask plus a card anchored above the gear. Three close paths (the X,
+       the mask, and document Escape) are the whole point: a panel that only
+       closes one way is a trap. -->
+  <div id="settings-mask" class="settings-mask" hidden></div>
+  <div id="settings-panel" class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+    <div class="settings-head">
+      <span id="settings-title" class="settings-title" data-i18n="settings.title">设置</span>
+      <button type="button" id="settings-close" class="icon-button" aria-label="关闭设置" title="关闭设置" data-i18n-attr="aria-label:settings.close;title:settings.close">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="settings-group">
+      <div class="settings-label" id="settings-theme-label" data-i18n="settings.theme">主题</div>
+      <div role="radiogroup" aria-labelledby="settings-theme-label">
+        <label class="choice"><input type="radio" name="theme" value="system"><span data-i18n="settings.themeSystem">跟随系统</span></label>
+        <label class="choice"><input type="radio" name="theme" value="light"><span data-i18n="settings.themeLight">浅色</span></label>
+        <label class="choice"><input type="radio" name="theme" value="dark"><span data-i18n="settings.themeDark">深色</span></label>
+      </div>
+    </div>
+    <div class="settings-group">
+      <div class="settings-label" id="settings-lang-label" data-i18n="settings.language">语言</div>
+      <div role="radiogroup" aria-labelledby="settings-lang-label">
+        <label class="choice"><input type="radio" name="lang" value="zh"><span data-i18n="settings.langZh">中文</span></label>
+        <label class="choice"><input type="radio" name="lang" value="en"><span data-i18n="settings.langEn">English</span></label>
+      </div>
+    </div>
+    <div class="settings-group">
+      <div class="settings-label" id="settings-mode-label" data-i18n="settings.density">细节档位</div>
+      <div role="radiogroup" aria-labelledby="settings-mode-label">
+        <label class="choice"><input type="radio" name="mode" value="compact"><span><span data-i18n="density.compact">精简</span><small data-i18n="density.compact.desc">全部回合折叠，只留回合头</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="standard"><span><span data-i18n="density.standard">标准</span><small data-i18n="density.standard.desc">折叠除最新一个之外的回合，带摘要</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="detailed"><span><span data-i18n="density.detailed">详细</span><small data-i18n="density.detailed.desc">只折最近 3 个之外的回合，工具输出默认展开</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="verbose"><span><span data-i18n="density.verbose">全部</span><small data-i18n="density.verbose.desc">不折叠，推理与工具输出全部展开</small></span></label>
+      </div>
+    </div>
+    <div class="settings-group">
+      <div class="settings-label" id="settings-fold-label" data-i18n="settings.foldTiming">折叠时机</div>
+      <div role="radiogroup" aria-labelledby="settings-fold-label">
+        <label class="choice"><input type="radio" name="fold" value="completion"><span data-i18n="settings.foldCompletion">回合完成即折叠</span></label>
+        <label class="choice"><input type="radio" name="fold" value="next_input"><span data-i18n="settings.foldNextInput">下一次输入时折叠</span></label>
+      </div>
+    </div>
+    <div class="settings-group" id="settings-debug-group" hidden>
+      <div class="settings-label" data-i18n="settings.debug">调试</div>
+      <div class="settings-debug-row">
+        <span id="settings-debug-level" class="settings-debug-level"></span>
+        <button type="button" id="settings-open-debug" class="icon-button" aria-label="打开调试面板" title="打开调试面板" data-i18n-attr="aria-label:settings.openDebug;title:settings.openDebug">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><rect x="5" y="5" width="6" height="6" rx="1"/><path d="M6.5 3h3M6.5 13h3M3 6.5v3M13 6.5v3"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+  <!-- ===== debug ===== -->
+  <div id="debug-mask" class="debug-mask" hidden></div>
+  <aside id="debug-panel" class="debug" role="dialog" aria-modal="true" hidden aria-label="调试事件" data-i18n-attr="aria-label:debug.panel">
     <div id="debug-head">
       <strong>debug</strong>
       <span id="debug-state" class="state disconnected" role="status">已关闭</span>
+      <button type="button" id="debug-close" class="icon-button" aria-label="关闭调试面板" title="关闭调试面板" data-i18n-attr="aria-label:debug.close;title:debug.close">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
     </div>
     <ul id="debug-rows" aria-live="polite"></ul>
   </aside>
@@ -154,6 +273,9 @@
        plane). -->
   <script src="/i18n-tables.js"></script>
   <script src="/i18n.js"></script>
+  <script src="/theme.js"></script>
+  <script src="/layout.js"></script>
+  <script src="/settings.js"></script>
   <script src="/model.js"></script>
   <script src="/markdown.js"></script>
   <script src="/density.js"></script>

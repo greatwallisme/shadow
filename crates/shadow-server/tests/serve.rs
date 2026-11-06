@@ -52,6 +52,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        debug_level: shadow_protocol::DebugLevel::Silent,
         sessions: None,
         delegation_poll: None,
         slash_catalog: Vec::new(),
@@ -518,7 +519,12 @@ impl Fixture {
             current_submitter: Arc::new(AtomicU64::new(0)),
             next_connection: Arc::new(AtomicU64::new(0)),
             metrics,
-            debug: debug_bus,
+            debug: debug_bus.clone(),
+            debug_level: if debug_bus.is_some() {
+                shadow_protocol::DebugLevel::Verbose
+            } else {
+                shadow_protocol::DebugLevel::Silent
+            },
             // The scripted fixtures carry a real store, so the history face
             // is available to them: the transport scenarios that assert the
             // session file also read it back through the same HTTP surface
@@ -3063,6 +3069,7 @@ async fn test_minimal_webui_shows_marker() {
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        debug_level: shadow_protocol::DebugLevel::Silent,
         sessions: None,
         delegation_poll: None,
         slash_catalog: Vec::new(),
@@ -4865,6 +4872,7 @@ async fn serve_tree(fixture: &Fixture, root: &std::path::Path) -> std::net::Sock
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        debug_level: shadow_protocol::DebugLevel::Silent,
         // Only the tree face is under test here, so the store face is left
         // off: a store-less instance is a shape the router already answers.
         sessions: Some(shadow_server::SessionFace {
@@ -5309,5 +5317,141 @@ async fn test_session_state_publishes_live_delegations_and_ticks_them() {
     assert!(
         idle.is_err(),
         "an idle session gets no periodic summaries: {idle:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_new_session_creates_and_switches_the_driven_session() {
+    // The Web UI's "new session" action. Before this face existed the only way
+    // to start a conversation was to restart `serve` — the interface could not
+    // answer the first thing a visitor wants.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let original = fixture.session_id.clone();
+    let body: serde_json::Value = http()
+        .post(format!("http://{addr}/api/sessions?token=t"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    let created = body["session_id"].as_str().expect("session_id").to_owned();
+    assert_ne!(
+        created, original,
+        "a fresh file, not the one we were on: {body}"
+    );
+    assert_eq!(
+        body["current_session_id"], created,
+        "the switch and the creation are one operation: {body}"
+    );
+    assert!(
+        fixture.store.session_exists(&created),
+        "the id names a file that now exists: {body}"
+    );
+    let list: serde_json::Value = http()
+        .get(format!("http://{addr}/api/sessions?token=t"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        list["current_session_id"], created,
+        "every face follows: {list}"
+    );
+
+    // A submission lands in the NEW file, not the old one.
+    let before_original = fixture
+        .store
+        .session_event_count(&original)
+        .expect("counts the original");
+    let mut socket = connect(addr, "t").await;
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "user_input", "text": "first words of a new conversation"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("sends");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), socket.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let frame: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if frame["type"] == "turn_completed" {
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("the turn ends with its boundary: {other:?}"),
+        }
+    }
+    assert_eq!(
+        fixture
+            .store
+            .session_event_count(&original)
+            .expect("counts the original"),
+        before_original,
+        "the new turn did not leak into the conversation we left"
+    );
+    assert!(
+        fixture
+            .store
+            .session_event_count(&created)
+            .expect("counts the new session")
+            > 0,
+        "the turn landed in the session the create switched to"
+    );
+}
+
+#[tokio::test]
+async fn test_new_session_requires_the_token() {
+    // A create is a WRITE: it takes the same gate as `/activate`, and a bare
+    // request must not be able to re-point the process.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let response = http()
+        .post(format!("http://{addr}/api/sessions"))
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_meta_reports_the_debug_level() {
+    // The Web UI's debug entry exists only for a level that emits rows; the
+    // level has to reach the client on the one unauthenticated meta face (it
+    // carries no credential and no session content).
+    let quiet = Arc::new(Fixture::single_reply());
+    let quiet_addr = quiet.spawn("t").await;
+    let quiet_meta: serde_json::Value = http()
+        .get(format!("http://{quiet_addr}/meta"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        quiet_meta["debug_level"], "silent",
+        "the default level is published verbatim: {quiet_meta}"
+    );
+
+    let (loud, _bus) = Arc::new(Fixture::single_reply()).with_debug();
+    let loud_addr = loud.spawn("t").await;
+    let loud_meta: serde_json::Value = http()
+        .get(format!("http://{loud_addr}/meta"))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        loud_meta["debug_level"] == "trace" || loud_meta["debug_level"] == "verbose",
+        "an emitting level is what makes the entry appear: {loud_meta}"
     );
 }

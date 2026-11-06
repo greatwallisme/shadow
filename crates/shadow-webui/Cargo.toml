@@ -31,6 +31,9 @@ shadow-provider = { path = "../shadow-provider" }
 shadow-sdk = { path = "../shadow-sdk" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-protocol = { path = "../shadow-protocol" }
+# The debug-drawer gate is a browser fact (`/meta` level -> entry visible), so
+# the fixture needs the same broadcast sink the server's e2e suite uses.
+shadow-debug = { path = "../shadow-debug" }
 tokio = { workspace = true }
 tokio-tungstenite = "0.30.0"
 futures = { workspace = true }

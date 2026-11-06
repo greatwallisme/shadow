@@ -154,6 +154,7 @@ async fn start_serve_inner(
         next_connection: Arc::new(AtomicU64::new(0)),
         metrics: None,
         debug: None,
+        debug_level: shadow_protocol::DebugLevel::Silent,
         sessions: Some(shadow_server::SessionFace {
             store: Arc::clone(&store),
             session: session_pointer,

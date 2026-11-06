@@ -220,6 +220,63 @@
     // folding it back would hide the very card the locate scrolled to, so the
     // override survives reconciliation until another locate.
     var expandedTurnId = null;
+    // Turns the READER opened by hand. A tier decides the DEFAULT fold for
+    // each turn; this set is the reader's override and outlives tier switches
+    // (an explicit choice beats a presentation default).
+    var expandedTurns = {};
+    // The presentation tier and the fold timing. Neither changes the DOM
+    // structure: they change which turns `data-fold` marks, and reconciliation
+    // writes that attribute on the existing sections.
+    var densityMode = "standard";
+    var foldTiming = "completion";
+
+    // Whether a turn folds under the current tier. `verbose` folds nothing;
+    // `standard` keeps the newest turn open; `detailed` keeps the last three;
+    // `compact` folds all. The newest turn is also held open under
+    // `next_input`, which is the whole difference between the two timings.
+    function tierFolds(index, total) {
+      if (index === total - 1 && foldTiming === "next_input") {
+        return false;
+      }
+      switch (densityMode) {
+        case "compact":
+          return true;
+        case "standard":
+          return index < total - 1;
+        case "detailed":
+          return index < total - 3;
+        case "verbose":
+          return false;
+        default:
+          return index < total - 1;
+      }
+    }
+
+    // A folded turn must still say what it did: the old head printed only
+    // "回合 N · HH:MM:SS" and the fold hid everything else, which reads as an
+    // empty turn. The summary is the first assistant sentence, else the step
+    // count, else an explicit "empty turn" — never a blank.
+    function turnSummary(turn) {
+      var blocks = turn.blocks;
+      for (var i = 0; i < blocks.length; i += 1) {
+        if (blocks[i].kind === "assistant") {
+          var text = String(blocks[i].data.text || "").replace(/\s+/g, " ").trim();
+          if (text !== "") {
+            return text.length > 80 ? text.slice(0, 80) + "…" : text;
+          }
+        }
+      }
+      var tools = 0;
+      for (var j = 0; j < blocks.length; j += 1) {
+        if (blocks[j].kind === "tool" || blocks[j].kind === "subagent") {
+          tools += 1;
+        }
+      }
+      if (tools > 0) {
+        return t("turn.steps", { count: tools });
+      }
+      return t("turn.empty");
+    }
 
     function isAtBottom() {
       var distance = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
@@ -318,6 +375,9 @@
       root.appendChild(body);
       function toggle() {
         root.setAttribute("data-open", root.getAttribute("data-open") === "true" ? "false" : "true");
+        // `data-touched` is what makes the reader's choice beat the tier's
+        // default (verbose opens reasoning by default, not against the reader).
+        root.setAttribute("data-touched", "true");
       }
       head.addEventListener("click", toggle);
       head.addEventListener("keydown", function (ev) {
@@ -353,12 +413,15 @@
       head.appendChild(status);
       var wrap = document.createElement("div");
       wrap.className = "tool-card-body";
-      wrap.hidden = true;
       var body = document.createElement("pre");
       body.className = "tool-card-result";
       wrap.appendChild(body);
+      // Three states, not a boolean: `auto` lets the tier decide (detailed and
+      // verbose open a tool body by default), a click records the reader's own
+      // choice and survives tier switches.
+      root.setAttribute("data-open", "auto");
       head.addEventListener("click", function () {
-        wrap.hidden = !wrap.hidden;
+        root.setAttribute("data-open", root.getAttribute("data-open") === "true" ? "false" : "true");
       });
       root.appendChild(head);
       root.appendChild(wrap);
@@ -682,19 +745,40 @@
     }
 
     // Ensures the transcript holds one section per visible turn, in order.
-    // The turn head: `回合 N · HH:MM:SS` (design spec §3.3). Numbering is
-    // positional within the rendered window, which is what the reader counts.
+    // The turn head: a BUTTON, not a caption (design spec §3.3). It carries
+    // the chevron, `回合 N · HH:MM:SS`, and — while it is folded — a summary of
+    // what the turn did. Clicking toggles THIS turn; the tier supplies the
+    // default and the reader's click overrides it for the session.
     function buildTurnHead(turn, ordinal) {
-      var head = document.createElement("header");
+      var head = document.createElement("button");
+      head.type = "button";
       head.className = "turn-head";
+      head.setAttribute("aria-expanded", "true");
+      var chev = document.createElement("span");
+      chev.className = "chev";
+      chev.setAttribute("aria-hidden", "true");
       var label = document.createElement("span");
       label.className = "turn-label";
       label.textContent = t("turn.label", { n: ordinal });
       var time = document.createElement("span");
       time.className = "turn-time";
       time.textContent = formatClock(turn.startedAt);
+      var summary = document.createElement("span");
+      summary.className = "turn-summary";
+      head.appendChild(chev);
       head.appendChild(label);
       head.appendChild(time);
+      head.appendChild(summary);
+      head.addEventListener("click", function () {
+        if (expandedTurns[turn.id] === true) {
+          delete expandedTurns[turn.id];
+        } else {
+          expandedTurns[turn.id] = true;
+        }
+        if (drawnModel !== null) {
+          schedule(drawnModel);
+        }
+      });
       return head;
     }
 
@@ -719,36 +803,38 @@
     }
 
     // The turn tail: usage pills plus the two actions that have a real
-    // destination. Returns null when the turn reported no usage AND has no
-    // actions — an empty stats row ("0 tokens") is more misleading than none.
+    // destination. The ACTIONS are unconditional — a turn without a usage
+    // report is still a turn the reader may want to copy or retry, and the old
+    // shape wrapped the whole row in a usage check, so exactly those turns had
+    // no actions at all.
     function buildTurnTail(turn, ordinal) {
-      if (turn.usage === null || typeof turn.usage !== "object") {
-        return null;
-      }
-      var usage = turn.usage;
+      var usage = turn.usage !== null && typeof turn.usage === "object" ? turn.usage : null;
       var tail = document.createElement("div");
       tail.className = "turn-tail";
-      var pills = [];
-      pills.push(t("turn.label", { n: ordinal }));
-      if (usage.completion > 0 || usage.prompt > 0) {
-        pills.push(
-          t("turn.input", { count: fmtNumber(usage.prompt) }) +
+      if (usage !== null) {
+        // `compact` shows the one number this repository is judged by; the
+        // wider tiers add the token counts. That difference is what makes the
+        // tiers measurable instead of four names for one look.
+        if ((usage.completion > 0 || usage.prompt > 0) && densityMode !== "compact") {
+          var input = document.createElement("span");
+          input.className = "turn-tail-pill";
+          input.setAttribute("data-kind", "usage");
+          input.textContent =
+            t("turn.input", { count: fmtNumber(usage.prompt) }) +
             " · " +
-            t("turn.output", { count: fmtNumber(usage.completion) })
-        );
-      }
-      if (usage.cacheHitRate !== null) {
-        var pct = Math.round(usage.cacheHitRate * 100);
-        pills.push(t("turn.cacheHit", { percent: fmtPercent(usage.cacheHitRate) }));
-        // The rate is this repository's headline invariant (steady state
-        // >= 99%), so a healthy value is highlighted and a broken one is not.
-        tail.setAttribute("data-cache", pct >= 99 ? "good" : "low");
-      }
-      for (var i = 0; i < pills.length; i += 1) {
-        var pill = document.createElement("span");
-        pill.className = "turn-tail-pill";
-        pill.textContent = pills[i];
-        tail.appendChild(pill);
+            t("turn.output", { count: fmtNumber(usage.completion) });
+          tail.appendChild(input);
+        }
+        if (usage.cacheHitRate !== null) {
+          var cache = document.createElement("span");
+          cache.className = "turn-tail-pill";
+          cache.setAttribute("data-kind", "cache");
+          cache.textContent = t("turn.cacheHit", { percent: fmtPercent(usage.cacheHitRate) });
+          // The rate is this repository's headline invariant (steady state
+          // >= 99%), so a healthy value is highlighted and a broken one is not.
+          tail.setAttribute("data-cache", Math.round(usage.cacheHitRate * 100) >= 99 ? "good" : "low");
+          tail.appendChild(cache);
+        }
       }
       // The action row. Copy is local; retry hands the turn back to the app
       // (the renderer owns no socket, and a retry with nowhere to go is a
@@ -808,13 +894,28 @@
         if (section.getAttribute("data-state") !== state) {
           section.setAttribute("data-state", state);
         }
-        // Independent of the state write above: a section CREATED already
-        // settled (a replayed turn, or any turn drawn after its boundary) has
-        // no state transition to hang the fold flag on, and a missing
-        // `data-fold` means the tier CSS cannot fold it at all.
-        var fold = state === "settled" && turn.id !== expandedTurnId ? "true" : "false";
-        if (section.getAttribute("data-fold") !== fold) {
-          section.setAttribute("data-fold", fold);
+        // The fold is the TIER's decision plus the reader's override:
+        //   - a running turn never folds (any tier);
+        //   - the tier decides per index (see `tierFolds`);
+        //   - a turn the reader opened stays open, and a turn the reader
+        //     closed stays closed, across tier switches;
+        //   - a located turn is force-opened (the card must be reachable).
+        var override = expandedTurns[turn.id];
+        var fold;
+        if (state === "running") {
+          fold = false;
+        } else if (turn.id === expandedTurnId) {
+          fold = false;
+        } else if (override === true) {
+          fold = false;
+        } else if (override === false) {
+          fold = true;
+        } else {
+          fold = tierFolds(i, windowed.turns.length);
+        }
+        var foldAttr = fold ? "true" : "false";
+        if (section.getAttribute("data-fold") !== foldAttr) {
+          section.setAttribute("data-fold", foldAttr);
         }
         var head = section.querySelector(".turn-head");
         if (head !== null) {
@@ -822,6 +923,20 @@
           var wantedLabel = t("turn.label", { n: ordinal });
           if (label !== null && label.textContent !== wantedLabel) {
             label.textContent = wantedLabel;
+          }
+          var expandedAttr = fold ? "false" : "true";
+          if (head.getAttribute("aria-expanded") !== expandedAttr) {
+            head.setAttribute("aria-expanded", expandedAttr);
+          }
+          // Folded turns carry a summary; an expanded one hides it (the body
+          // says it all). Only the newest turn can be open under standard, so
+          // the summary is what most turns are read as.
+          var summaryNode = head.querySelector(".turn-summary");
+          if (summaryNode !== null) {
+            var summaryText = fold ? turnSummary(turn) : "";
+            if (summaryNode.textContent !== summaryText) {
+              summaryNode.textContent = summaryText;
+            }
           }
         }
         reconcileBlocks(section.querySelector(".turn-body"), turn.blocks);
@@ -959,10 +1074,22 @@
       }
     }
 
+    // The tick says "take me to that turn", which means SHOWING it: scrolling
+    // to a folded turn's head would land the reader on an empty row. Opening
+    // the turn is the same per-turn override a click on its head records.
     function scrollToTurn(turnId) {
       var section = transcript.querySelector('[data-turn-id="' + turnId + '"]');
       if (section === null) {
         return;
+      }
+      expandedTurns[turnId] = true;
+      if (drawnModel !== null) {
+        schedule(drawnModel);
+        draw();
+        section = transcript.querySelector('[data-turn-id="' + turnId + '"]');
+        if (section === null) {
+          return;
+        }
       }
       transcript.scrollTop = section.offsetTop - transcript.offsetTop;
       if (drawnModel !== null) {
@@ -1125,13 +1252,76 @@
     transcript.addEventListener("scroll", function () {
       follow = isAtBottom();
       updateRailCurrent(drawnModel);
+      syncScrollBottom();
     });
+
+    // The floating "back to the bottom" button: shown once the reader has left
+    // the tail of the transcript by more than a screenful, hidden again when
+    // they return. Without it, a reader who scrolled up to read something had
+    // to drag the scrollbar back by hand.
+    function syncScrollBottom() {
+      var button = document.getElementById("scroll-bottom");
+      if (button === null) {
+        return;
+      }
+      var distance = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
+      button.hidden = distance <= 200;
+    }
+
+    function jumpToBottom() {
+      follow = true;
+      transcript.scrollTop = transcript.scrollHeight;
+      syncScrollBottom();
+      if (drawnModel !== null) {
+        updateRailCurrent(drawnModel);
+      }
+    }
+
+    var scrollBottomButton = document.getElementById("scroll-bottom");
+    if (scrollBottomButton !== null) {
+      scrollBottomButton.addEventListener("click", jumpToBottom);
+    }
 
     return {
       schedule: schedule,
       draw: draw,
       isAtBottom: isAtBottom,
       locate: locate,
+      jumpToBottom: jumpToBottom,
+      syncScrollBottom: syncScrollBottom,
+      // The tier and the fold timing are RENDERER state: they decide the
+      // default fold per turn and the tool/reasoning expansion, and both are
+      // applied on the next draw without touching a single tier class.
+      setTier: function (mode) {
+        // The container attribute is part of the same decision: the stylesheet
+        // reads it for the fold's look and for the tool/reasoning defaults.
+        // Writing it here keeps the renderer self-consistent when a caller
+        // drives the tier directly (a test, or a future shortcut) instead of
+        // through `ShadowDensity.apply`.
+        if (transcript !== null && transcript.getAttribute("data-mode") !== mode) {
+          transcript.setAttribute("data-mode", mode);
+        }
+        if (mode !== densityMode) {
+          densityMode = mode;
+          if (drawnModel !== null) {
+            schedule(drawnModel);
+            draw();
+          }
+        }
+        syncScrollBottom();
+      },
+      setFoldTiming: function (timing) {
+        if (timing !== foldTiming) {
+          foldTiming = timing;
+          if (drawnModel !== null) {
+            schedule(drawnModel);
+            draw();
+          }
+        }
+      },
+      tier: function () {
+        return densityMode;
+      },
       setEarlierAvailable: function (flag) {
         earlierAvailable = flag === true;
       },
