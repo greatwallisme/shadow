@@ -1300,12 +1300,23 @@ body {
 }
 
 /* ===== AskUserQuestion dialog ===== */
+/* The dialog is anchored to the bottom and grows UPWARD, and a fixed box is
+   not clipped to the viewport: with no height cap a maximum payload (4
+   questions × 4 described options) draws its own top above y=0 while offering
+   no scroller to reach it — the first questions become unreachable, not just
+   hard to read (measured: top −383 in an 800px viewport). So cap the height,
+   and split the dialog into a scrolling question body plus a pinned action
+   row, which is the only part that stays reachable on its own. */
 .qdialog {
   position: fixed;
   left: 50%;
   bottom: var(--sp-11);
   transform: translateX(-50%);
   width: min(calc(100% - var(--sp-8)), 42rem);
+  max-height: calc(100vh - var(--sp-11) * 2);
+  max-height: calc(100dvh - var(--sp-11) * 2);
+  display: flex;
+  flex-direction: column;
   z-index: 50;
   padding: var(--sp-5);
   background: var(--bg-card);
@@ -1314,11 +1325,18 @@ body {
   box-shadow: var(--shadow-lv3);
 }
 
+/* `min-height: 0` keeps the scroller free of the flex automatic minimum (an
+   `overflow-y` box already zeroes it, so this is defence in depth, not the
+   mechanism that makes scrolling engage — removing it alone does not change
+   the measured geometry). */
+.qbody { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.qbody > .qquestion:last-child { margin-bottom: 0; }
+
 .qquestion { margin-bottom: var(--sp-5); }
 .qtitle { margin-bottom: var(--sp-3); font-size: var(--fs-15); font-weight: 600; }
 .qoption { display: flex; align-items: center; gap: var(--sp-3); margin: var(--sp-2) 0; }
 .qother-text { flex: 1; min-width: 0; }
-.qactions { display: flex; align-items: baseline; justify-content: flex-end; gap: var(--sp-3); }
+.qactions { display: flex; flex: 0 0 auto; align-items: baseline; justify-content: flex-end; gap: var(--sp-3); }
 .qbacklog { margin-right: auto; font-size: var(--fs-11); color: var(--fg-caption); }
 
 /* ===== empty state ===== */

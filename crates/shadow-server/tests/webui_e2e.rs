@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use shadow_core::agent::ScriptedProvider;
-use shadow_core::toolkit::ToolContext;
+use shadow_core::toolkit::{QuestionGate as _, ToolContext};
+use shadow_protocol::question::{
+    OPTIONS_MAX, QUESTIONS_MAX, QuestionOption, QuestionPayload, QuestionSpec,
+};
 use shadow_provider::Provider;
 use shadow_rollout::SessionStore;
 use shadow_server::driver::{ServeHarness, ServeRunner};
@@ -64,12 +67,30 @@ struct ServeFixture {
 /// drives a turn — the scripted provider is empty on purpose, so a turn would
 /// fail loudly rather than silently stream nothing.
 async fn start_serve() -> ServeFixture {
-    start_serve_with_effort(None).await
+    start_serve_inner(None, None).await
 }
 
 /// The same router with a configured reasoning-effort level: the summary
 /// carries it so the composer can display it read-only.
 async fn start_serve_with_effort(effort: Option<String>) -> ServeFixture {
+    start_serve_inner(effort, None).await
+}
+
+/// The same router with a question LIVE on the gate for the whole test.
+///
+/// The browser face only shows the dialog when `session_state` carries
+/// `pending_question`, and that summary reads the gate's front ask — so a
+/// geometry test needs a real park, not a frame injected into the page. The
+/// ask task is kept on the runtime, because dropping its receiver prunes the
+/// entry and the dialog would disappear before it renders.
+async fn start_serve_with_parked_question(payload: QuestionPayload) -> ServeFixture {
+    start_serve_inner(None, Some(payload)).await
+}
+
+async fn start_serve_inner(
+    effort: Option<String>,
+    parked_question: Option<QuestionPayload>,
+) -> ServeFixture {
     let store_dir = TempDir::new().expect("store tempdir");
     let work_dir = TempDir::new().expect("work tempdir");
     let spill_dir = store_dir.path().join("spill");
@@ -105,6 +126,15 @@ async fn start_serve_with_effort(effort: Option<String>) -> ServeFixture {
     let approvals = Arc::new(shadow_core::toolkit::ParkApprovalGate::new());
     let session_pointer = serve_harness.session_pointer();
     let session_id = serve_harness.session_id();
+
+    // A parked ask must stay LIVE: a gate entry whose receiver is dropped is
+    // pruned, so the spawn is what keeps `pending_question` in the summary.
+    let _parked = parked_question.map(|payload| {
+        let gate = Arc::clone(&questions);
+        tokio::spawn(async move {
+            let _ = gate.ask("call-parked-question", &payload).await;
+        })
+    });
 
     let state = ServeState {
         auth: shadow_server::auth::TokenAuth::from_config("test-token").expect("token"),
@@ -327,6 +357,17 @@ fn test_webui_screenshot_ignores_the_blinking_caret() {
 
     // Without a focused field there is no caret, and this test would then pass
     // while measuring nothing.
+    //
+    // `autofocus` is applied after parse, and a browser tab that is not the
+    // active one on a loaded machine can settle it a few frames later — so
+    // WAIT for the signal this assertion is about instead of sampling it once.
+    // The assertion is unchanged: a page that never focuses the composer still
+    // fails, now with the timeout named.
+    rt.block_on(browser.wait_for(
+        "(document.activeElement || {}).id === 'message'",
+        std::time::Duration::from_secs(5),
+    ))
+    .unwrap_or_else(|error| panic!("the composer never took focus: {error}"));
     let focused = rt
         .block_on(browser.evaluate(
             "JSON.stringify({id: (document.activeElement || {}).id || '', \
@@ -539,6 +580,146 @@ fn test_webui_reload_replays_the_session_history() {
     });
     let errors = browser.console_errors();
     assert!(errors.is_empty(), "reload is not error-free: {errors:#?}");
+}
+
+#[test]
+fn test_webui_question_dialog_scrolls_within_viewport() {
+    // Measured defect: `.qdialog` was a bottom-anchored `position: fixed` box
+    // with no height cap and no scroll parent. A maximum payload grew it to
+    // 1135px inside an 800px viewport, so its top edge landed at -383px. The
+    // first question was not hard to read — it was unreachable, and there was
+    // no scroller to reach it with (`scrollHeight == clientHeight`,
+    // `overflow-y: visible`).
+    webui_e2e::browser_binary().unwrap_or_else(|reason| panic!("{reason}"));
+    let rt = runtime();
+    let fixture = rt.block_on(start_serve_with_parked_question(max_question_payload()));
+    let mut browser = open_page(&rt, &fixture).expect("open page");
+    rt.block_on(browser.wait_for(
+        "!!document.querySelector('.qdialog')",
+        std::time::Duration::from_secs(10),
+    ))
+    .unwrap_or_else(|error| panic!("the parked question never opened the dialog: {error}"));
+
+    let geometry = dialog_geometry(&rt, &mut browser);
+    let viewport = geometry["viewport"].as_f64().unwrap_or(0.0);
+    let top = geometry["top"].as_f64().unwrap_or(f64::MIN);
+    let bottom = geometry["bottom"].as_f64().unwrap_or(f64::MAX);
+    assert!(
+        top >= 0.0 && bottom <= viewport,
+        "the dialog must fit inside the viewport (top {top}, bottom {bottom}, viewport {viewport}): {geometry}"
+    );
+    assert_eq!(
+        geometry["scrollTop"], 0,
+        "the dialog opens at its top, so reading starts at the first question: {geometry}"
+    );
+    assert_eq!(
+        geometry["firstVisible"], true,
+        "the first question is visible without scrolling: {geometry}"
+    );
+    assert_eq!(
+        geometry["bodyScrolls"], true,
+        "a maximum payload must produce a scroll container, not a box that \
+         simply grows past the viewport: {geometry}"
+    );
+    assert_eq!(
+        geometry["actionsVisible"], true,
+        "the submit/decline row is visible without scrolling — it was the only \
+         reachable part before the fix, and must not regress: {geometry}"
+    );
+
+    let scrolled = rt
+        .block_on(browser.evaluate(
+            "(function () {\
+               var d = document.querySelector('.qdialog');\
+               var body = d.querySelector('.qbody') || d;\
+               body.scrollTop = body.scrollHeight;\
+               var titles = d.querySelectorAll('.qtitle');\
+               var last = titles[titles.length - 1].getBoundingClientRect();\
+               var box = d.getBoundingClientRect();\
+               return JSON.stringify({\
+                 scrollTop: Math.round(body.scrollTop),\
+                 lastTop: Math.round(last.top),\
+                 lastBottom: Math.round(last.bottom),\
+                 dialogBottom: Math.round(box.bottom),\
+                 lastInDialog: last.top >= box.top && last.bottom <= box.bottom\
+               });\
+             })()",
+        ))
+        .expect("evaluate");
+    let scrolled: serde_json::Value =
+        serde_json::from_str(scrolled.as_str().expect("string payload")).expect("json");
+    assert_eq!(
+        scrolled["lastInDialog"], true,
+        "the remaining questions are reachable by scrolling inside the dialog: {scrolled}"
+    );
+
+    let errors = browser.console_errors();
+    assert!(
+        errors.is_empty(),
+        "the dialog renders without errors: {errors:#?}"
+    );
+}
+
+/// The schema's maximum question payload: every question the tool accepts,
+/// with every option it accepts, each carrying a description. Not an
+/// artificial stress case — `QUESTIONS_MAX` × `OPTIONS_MAX` plus descriptions
+/// is exactly what the tool accepts, and a real ask of that size overflows one
+/// screen. Reading the bounds from the protocol keeps the fixture honest if
+/// they ever change.
+fn max_question_payload() -> QuestionPayload {
+    QuestionPayload {
+        questions: (0..QUESTIONS_MAX)
+            .map(|q| QuestionSpec {
+                question: format!(
+                    "第 {} 个问题：这条问题本身就足够长，用来让一个真实载荷把对话框撑过一屏。",
+                    q + 1
+                ),
+                header: format!("Q{}", q + 1),
+                options: (0..OPTIONS_MAX)
+                    .map(|o| QuestionOption {
+                        label: format!("option-{q}-{o}"),
+                        description: "选项说明写清代价与取舍，真实载荷里它通常有两三行。".repeat(3),
+                        preview: None,
+                    })
+                    .collect(),
+                multi_select: false,
+            })
+            .collect(),
+    }
+}
+
+/// Reads the dialog's measured geometry (viewport, box, scroller, first
+/// question, action row) out of the live page.
+fn dialog_geometry(
+    rt: &tokio::runtime::Runtime,
+    browser: &mut webui_e2e::Browser,
+) -> serde_json::Value {
+    let probe = rt
+        .block_on(browser.evaluate(
+            "(function () {\
+               var d = document.querySelector('.qdialog');\
+               if (!d) { return JSON.stringify({ open: false }); }\
+               var box = d.getBoundingClientRect();\
+               var scroller = d.querySelector('.qbody') || d;\
+               var titles = d.querySelectorAll('.qtitle');\
+               var first = titles.length ? titles[0].getBoundingClientRect() : null;\
+               var actions = d.querySelector('.qactions');\
+               var act = actions ? actions.getBoundingClientRect() : null;\
+               var vh = window.innerHeight;\
+               return JSON.stringify({\
+                 open: true,\
+                 viewport: vh,\
+                 top: Math.round(box.top),\
+                 bottom: Math.round(box.bottom),\
+                 bodyScrolls: scroller.scrollHeight > scroller.clientHeight,\
+                 scrollTop: Math.round(scroller.scrollTop),\
+                 firstVisible: !!first && first.top >= 0 && first.bottom <= vh,\
+                 actionsVisible: !!act && act.top >= 0 && act.bottom <= vh\
+               });\
+             })()",
+        ))
+        .expect("evaluate");
+    serde_json::from_str(probe.as_str().expect("string payload")).expect("json")
 }
 
 #[tokio::test]

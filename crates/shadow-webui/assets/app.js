@@ -497,6 +497,12 @@
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-label", t("question.label"));
+    // The question body is its own scroll container: `.qdialog` caps its
+    // height and never scrolls, so the action row stays put while a long
+    // payload scrolls. Without this split a maximum payload grows past the
+    // top of the viewport and the first questions cannot be reached at all.
+    var body = document.createElement("div");
+    body.className = "qbody";
     questions.forEach(function (q, qIndex) {
       // The inner options list is model-produced raw JSON validated only when
       // the tool runs, so a non-array here must degrade to a notice like the
@@ -537,8 +543,9 @@
       otherText.placeholder = t("question.otherPlaceholder");
       other.appendChild(otherText);
       block.appendChild(other);
-      dialog.appendChild(block);
+      body.appendChild(block);
     });
+    dialog.appendChild(body);
     var actions = document.createElement("div");
     actions.className = "qactions";
     // The queue can hold more than one parked ask (a parent turn and a
