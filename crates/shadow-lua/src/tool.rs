@@ -428,14 +428,14 @@ pub fn unconsumed_registration_warnings(
     let mut warnings = Vec::new();
     if commands_consumed < commands_total {
         warnings.push(format!(
-            "{}: {} command(s) registered but not consumed — this face has no command channel",
+            "{}: {} command(s) registered but not consumed — this mode has no command channel",
             script.display(),
             commands_total - commands_consumed
         ));
     }
     if hooks_consumed < hooks_total {
         warnings.push(format!(
-            "{}: {} hook(s) registered but not consumed — this face has no hook channel",
+            "{}: {} hook(s) registered but not consumed — this mode has no hook channel",
             script.display(),
             hooks_total - hooks_consumed
         ));

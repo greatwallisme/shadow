@@ -1541,7 +1541,7 @@ default = "medium"
 # enabled = false                  # 用量遥测
 # crash_reports = false            # 崩溃报告
 
-# ---- 调试（REQ-SHADOW-DEBUG：发射 + 采样/检测/incident，全部本地文件，零外发）----
+# ---- 调试（发射 + 采样/检测/incident，全部本地文件，零外发）----
 # 一张表管全部调试面。产物落在项目下 .shadow/debug/（events.jsonl / metrics /
 # incidents / logs），项目目录不可写时不落盘、提示一次、进程照常运行。
 # 档位：off 全关；silent 机制装配但一行不发（默认）；trace 每个决策点一行；
@@ -1770,7 +1770,7 @@ default = "medium"
 # agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
 # keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）
 
-# ---- 守护进程模式（内网 shadow 经公网中继给外网浏览器，合约 235）----
+# ---- 守护进程模式（内网 shadow 经公网中继给外网浏览器）----
 # [daemon] 全族是安全键：只能由 managed/global/local 层设置，项目层写了
 # 会被剥除并记违规——不受信项目不能把 daemon client 的中继指向攻击者。
 # [daemon]
@@ -1978,20 +1978,12 @@ fn doctor_cmd(dir: Option<&std::path::Path>) -> ExitCode {
             ok = false;
         }
     }
-    // The compatibility face a bug report needs: which surface versions this
-    // binary speaks, and which upstream API each provider adapter targets.
-    // Operator report 2026-11-06: the previous wording printed internal
-    // bookkeeping ("contract:" plus the guard inventory and each adapter's
-    // source path) that a reader cannot act on. Informational only — the exit
-    // code stays bound to the config/credential health above.
-    let changelog = shadow_contract::shipped_changelog();
-    out(format!(
-        "surfaces: cli v{}, config v{}, session v{}, sdk v{}",
-        changelog.latest_version(shadow_contract::Surface::Cli),
-        changelog.latest_version(shadow_contract::Surface::Config),
-        changelog.latest_version(shadow_contract::Surface::Session),
-        changelog.latest_version(shadow_contract::Surface::Sdk),
-    ));
+    // The environment facts a user can act on: which upstream API each
+    // provider adapter targets. Operator report 2026-11-06: the previous
+    // wording also printed the frozen-surface version ledger and the guard
+    // inventory (contract ids, adapter source paths) — internal bookkeeping
+    // a reader cannot act on. Informational only — the exit code stays bound
+    // to the config/credential health above.
     for entry in shadow_contract::baseline() {
         out(format!(
             "upstream api: {} — {}",
@@ -2077,6 +2069,35 @@ mod tests {
             !SAMPLE_CONFIG.contains("配置了会启动报错"),
             "the '4 without producers' classification is retired"
         );
+    }
+
+    #[test]
+    fn test_sample_config_carries_no_internal_bookkeeping() {
+        // Operator report 2026-11-06 (bug2.md): `shadow config --init`
+        // writes this sample, so a contract/requirement id inside a comment
+        // is runtime output a user reads — not a code comment. Internal
+        // bookkeeping (contract ids, requirement ids, batch names, review
+        // tags, internal doc-section marks) belongs in source comments.
+        let markers = [
+            "contract",
+            "Contract",
+            "REQ-SHADOW",
+            "第三方评审",
+            "评审",
+            "批次",
+            "合约",
+            "契约",
+            "§",
+            "PRD",
+            "HLD",
+        ];
+        for marker in markers {
+            assert!(
+                !SAMPLE_CONFIG.contains(marker),
+                "the generated sample carries internal bookkeeping ({marker}); \
+                 move it to a source comment"
+            );
+        }
     }
 
     #[test]

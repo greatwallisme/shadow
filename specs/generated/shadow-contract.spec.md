@@ -173,6 +173,14 @@ satisfies: [REQ-SHADOW-023]
   当 迁移并查询 changelog
   那么 v2 扩展已登记，v1 头部经恒等步迁到当前版本且头部内容保留
 
+场景: 退役事件改写不携带内部编号
+  测试:
+    过滤: test_retired_skill_denied_rewrite_carries_no_internal_id
+    层级: 集成
+  假设 一条携带 `skill_tool_denied` 的旧事件行
+  当 迁移到当前版本
+  那么 该行被改写成 `debug_trace` 且保留 seq；改写文案只描述历史事实，不含合约编号或需求编号
+
 场景: v2 头部经恒等步全链迁移（critical）
   标签: critical
   测试:

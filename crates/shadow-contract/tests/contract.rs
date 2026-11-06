@@ -171,6 +171,46 @@ fn test_session_version23_registration_and_roundtrip() {
 }
 
 #[test]
+fn test_retired_skill_denied_rewrite_carries_no_internal_id() {
+    // Operator report 2026-11-06 (bug2.md): the rewritten row lands in the
+    // user's session file (and the audit projection), so its message is
+    // runtime text. It states the historical fact only; contract ids belong
+    // in source comments.
+    let lines = [
+        r#"{"format":"shadow-session","version":23,"session_id":"s","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#.to_owned(),
+        r#"{"seq":2,"ts":"2026-01-01T00:00:02Z","turn_id":"t1","kind":{"type":"skill_tool_denied","call_id":"c1","tool_name":"bash","skill":"refactor"}}"#.to_owned(),
+    ];
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let migrated = migrate_session_lines(&refs).expect("a v23 file loads");
+    let rewritten: serde_json::Value =
+        serde_json::from_str(&migrated[1]).expect("the rewritten row parses");
+    let message = rewritten
+        .get("kind")
+        .and_then(|kind| kind.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .expect("the rewrite carries a message");
+    assert!(
+        message.contains("refactor") && message.contains("bash") && message.contains("c1"),
+        "the historical fact stays (skill / tool / call): {message}"
+    );
+    for marker in [
+        "contract",
+        "REQ-SHADOW",
+        "第三方评审",
+        "评审",
+        "批次",
+        "合约",
+        "契约",
+        "§",
+    ] {
+        assert!(
+            !message.contains(marker),
+            "the rewrite message carries internal bookkeeping ({marker}): {message}"
+        );
+    }
+}
+
+#[test]
 fn test_v21_file_loads_under_v22() {
     // Contract 219: a v21 file (no start records, no durations) loads under
     // the v22 reader — the header rides the identity step, the event

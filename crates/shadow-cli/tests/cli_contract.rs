@@ -167,6 +167,16 @@ fn test_cli_help_carries_no_internal_contract_jargon() {
         "批[",
         "2026-",
         "2025-",
+        "合约",
+        "契约",
+        "评审",
+        "批次",
+        "§",
+        "PRD",
+        "HLD",
+        "specs/",
+        "knowledge/",
+        "crates/shadow-",
     ];
     let offenders: Vec<(String, &str, String)> = strings
         .iter()

@@ -2899,9 +2899,8 @@ pub(crate) fn apply_hooks_for_profile(
         for entry in &entries {
             if entry.event == "config_change" {
                 err_out(
-                    "shadow: warning: hooks.config_change has no producer in this session face; \
-                     the hook will not fire (it only fires from the reload apply face in \
-                     interactive / rpc sessions)",
+                    "shadow: warning: a `config_change` hook will not fire in this mode; \
+                     it only fires from `/reload` in interactive or rpc sessions",
                 );
                 break;
             }

@@ -478,7 +478,7 @@ fn rewrite_retired_skill_tool_denied(line: &str) -> Option<String> {
         "type": "debug_trace",
         "category": "skill_tool_denied",
         "message": format!(
-            "retired contract-217 refusal record: skill {skill} refused {tool_name} (call {call_id})"
+            "retired refusal record: skill {skill} refused {tool_name} (call {call_id})"
         ),
     });
     kind.clone_from(replacement.as_object()?);

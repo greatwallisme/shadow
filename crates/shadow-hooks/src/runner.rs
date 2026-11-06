@@ -1194,7 +1194,7 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
                 .as_deref()
                 .unwrap_or("?"),
             "hook announcement carries an unknown decision value; it is ignored and the \
-             run classifies by exit code"
+             exit code decides the outcome"
         );
     }
     // A decision-carrying face whose stdout could have held a decision but
@@ -1207,8 +1207,8 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     if announcement_diagnosis_needed_parsed(event, &stdout, announcement.as_ref()) {
         tracing::warn!(
             event = event.as_str(),
-            "hook stdout is not a parseable decision announcement; the decision contract \
-             requires the WHOLE stdout to be one JSON object — other output goes to stderr"
+            "hook stdout is not a parseable decision announcement; the whole stdout must be \
+             one JSON object — other output goes to stderr"
         );
     }
     match exit_code {
@@ -1485,7 +1485,7 @@ async fn run_process(
                 tracing::warn!(
                     dirs = ?payload.dirs(),
                     error = %error,
-                    "SHADOW_DIRS cannot be built (a directory contains the path separator); the env face omits it while stdin still carries dirs"
+                    "SHADOW_DIRS cannot be built (a directory contains the path separator); the variable is omitted from the environment while stdin still carries the directory list"
                 );
             }
         }

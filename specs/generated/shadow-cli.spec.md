@@ -1252,7 +1252,8 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_doctor_detects_env_credential
     过滤: test_doctor_detects_auth_file_credential
     过滤: test_doctor_reports_proxy_source
-    过滤: test_doctor_reports_surface_versions_and_upstream_api
+    过滤: test_doctor_reports_upstream_api
+    过滤: test_doctor_output_carries_no_internal_bookkeeping
     过滤: test_doctor_lists_incidents
     过滤: test_stats_renders_summary
     过滤: test_stats_empty_state
@@ -1260,7 +1261,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   层级: 集成
   假设 一次 doctor 与一次 stats；一次配置了 `[debug] dir = "var/dbg"` 的 stats
   当 执行
-  那么 doctor 读项目层、能识别环境与 auth 文件凭据来源、报告代理来源与面版本/上游 API、列出
+  那么 doctor 读项目层、能识别环境与 auth 文件凭据来源、报告代理来源与上游 API、列出
     incidents；stats 渲染摘要，空态可渲染；且 stats/doctor/symbols 按写入侧同一规则解析产物根
     （`shadow.toml` 所在项目根 + `[debug] dir`），配置过的 dir 不需要 `--dir` 也能读到
 
@@ -2948,6 +2949,32 @@ detached 子进程的冲突行由父进程从日志里转发，否则 `--detach`
   当 遍历每个命令的 `about` / `long_about` 与每个参数的 `help` / `long_help`
   那么 任一字符串都不含 `contract` / `REQ-SHADOW` / 第三方评审标签 / 批次名 / 年份；合约编号只
     留在代码注释里
+
+### Rule: cli-runtime-text-hygiene — 运行期文案不出现内部簿记
+
+`--help` 之外，CLI 还会产出用户逐行读的文本：`shadow config --init` 写出的样例配置与
+`shadow doctor` 的健康检查输出。判定标准与帮助面相同：只讲用户能做的事与能判断的事实；合约编号、需求
+编号、批次名、评审标签、内部文档小节属于源码注释，不属于这些输出。样例配置同时被
+`shadow.toml.example` 逐字节镜像，所以两处一起守。
+
+场景: 样例配置不出现内部簿记
+  标签: critical
+  测试:
+    过滤: test_sample_config_carries_no_internal_bookkeeping
+  层级: 单元
+  假设 `shadow config --init` 写出的内置样例，以及与之字节镜像的 `shadow.toml.example`
+  当 逐行读取样例文本
+  那么 不含合约编号、需求编号、批次名、评审标签或内部文档小节标记；这些只留在源码注释里
+
+场景: doctor 输出不出现内部簿记
+  标签: critical
+  测试:
+    过滤: test_doctor_output_carries_no_internal_bookkeeping
+  层级: 集成
+  假设 一个隔离配置的临时项目
+  当 运行 `shadow doctor`
+  那么 stdout 不含 `contract` / `REQ-SHADOW` / 批次名 / 评审标签 / 内部文档小节标记；每行都是
+    用户能判断或行动的事实
 
 ### Rule: cli-serve-command-channel — 远程面执行插件命令
 

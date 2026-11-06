@@ -242,7 +242,8 @@ fn test_config_change_hook_without_producer_warns() {
         .expect("shadow run spawns");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert!(
-        stderr.contains("hooks.config_change has no producer"),
+        stderr.contains("`config_change` hook will not fire")
+            && stderr.contains("`/reload` in interactive or rpc sessions"),
         "the producer-less face warns on stderr: {stderr}"
     );
 }
@@ -735,12 +736,12 @@ fn test_doctor_reports_proxy_source() {
 }
 
 #[test]
-fn test_doctor_reports_surface_versions_and_upstream_api() {
-    // The compatibility face a bug report needs: `doctor` prints the surface
-    // versions this binary speaks and the upstream API each provider targets.
-    // Operator report 2026-11-06: the earlier wording printed internal
-    // bookkeeping (contract ids, guard inventory, adapter source paths) that
-    // a reader cannot act on.
+fn test_doctor_reports_upstream_api() {
+    // The environment fact a bug report can use: which upstream API each
+    // provider adapter targets. Operator report 2026-11-06: doctor stopped
+    // printing the frozen-surface version ledger and the guard inventory
+    // (contract ids, adapter source paths) — internal bookkeeping a reader
+    // cannot act on.
     let (dir, _guard) = temp_root();
     std::fs::write(
         dir.join("shadow.toml"),
@@ -749,21 +750,6 @@ fn test_doctor_reports_surface_versions_and_upstream_api() {
     .expect("writes project config");
     let output = doctor_in(&dir).output().expect("shadow doctor spawns");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    // The sdk version is read from the ledger, not pinned here: the surface
-    // has grown (v6 added `agent_mut` on 2026-10-19) and a hardcoded literal
-    // makes every additive registration edit this test instead of guarding
-    // the report.
-    let changelog = shadow_contract::shipped_changelog();
-    let sdk_version = changelog.latest_version(shadow_contract::Surface::Sdk);
-    // The cli version reads from the ledger too (REQ-SHADOW-047 `stats` made
-    // the old `v10` literal stale — the same drift the sdk note describes).
-    let cli_version = changelog.latest_version(shadow_contract::Surface::Cli);
-    assert!(
-        stdout.contains(&format!(
-            "surfaces: cli v{cli_version}, config v2, session v{CURRENT_SESSION_VERSION}, sdk v{sdk_version}"
-        )),
-        "the surface versions are reported — sdk's ledger entry included: {stdout}"
-    );
     for provider in ["deepseek", "openai", "anthropic"] {
         assert!(
             stdout.contains(&format!("upstream api: {provider} — ")),
@@ -771,9 +757,46 @@ fn test_doctor_reports_surface_versions_and_upstream_api() {
         );
     }
     assert!(
-        !stdout.contains("contract:") && !stdout.contains("upstream baseline:"),
-        "the runtime face carries no contract bookkeeping: {stdout}"
+        !stdout.contains("surfaces:")
+            && !stdout.contains("contract:")
+            && !stdout.contains("upstream baseline:"),
+        "the runtime face carries no internal ledger: {stdout}"
     );
+}
+
+#[test]
+fn test_doctor_output_carries_no_internal_bookkeeping() {
+    // Operator report 2026-11-06 (bug2.md): doctor is a runtime face read
+    // line by line. Contract ids, requirement ids, batch names and review
+    // tags belong in source comments; a reader cannot act on them. The
+    // upstream-API line stays — it is an environment fact a bug report can
+    // use — but no internal ledger vocabulary may ride along.
+    let (dir, _guard) = temp_root();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"deepseek\"\n",
+    )
+    .expect("writes project config");
+    let output = doctor_in(&dir).output().expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let markers = [
+        "contract",
+        "REQ-SHADOW",
+        "第三方评审",
+        "评审",
+        "批次",
+        "合约",
+        "契约",
+        "§",
+        "PRD",
+        "HLD",
+    ];
+    for marker in markers {
+        assert!(
+            !stdout.contains(marker),
+            "doctor prints internal bookkeeping ({marker}): {stdout}"
+        );
+    }
 }
 
 #[test]

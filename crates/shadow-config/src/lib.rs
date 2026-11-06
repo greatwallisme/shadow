@@ -3833,7 +3833,7 @@ const HOOKS_PROMPT_FORM_EVENT: &str = "user_prompt_submit";
 fn resolve_hook_entry(event: &str, value: &toml::Value) -> Result<HookEntry, String> {
     if shadow_hooks::HookEvent::from_str(event).is_err() {
         return Err(format!(
-            "hooks.{event}: unknown hook event (expected one of the contract-013 event names, \
+            "hooks.{event}: unknown hook event (expected one of the supported hook event names, \
              e.g. pre_tool_use, user_prompt_submit)"
         ));
     }
@@ -3856,8 +3856,8 @@ fn resolve_hook_entry(event: &str, value: &toml::Value) -> Result<HookEntry, Str
     };
     if hooks_unreachable_events().contains(&event) {
         return Err(format!(
-            "hooks.{event}: this event currently has no producer in the core loop, so the hook \
-             would never fire; reachable events are {}",
+            "hooks.{event}: this event is not emitted yet, so the hook would never fire; \
+             supported events are {}",
             hooks_reachable_event_names()
         ));
     }
@@ -5058,6 +5058,40 @@ pub(crate) mod tests {
             err.contains("one hooks.<event> section"),
             "the error states the one-section rule: {err}"
         );
+    }
+
+    #[test]
+    fn test_hook_unknown_event_error_carries_no_contract_reference() {
+        // Operator report 2026-11-06 (bug2.md): a config parse error is
+        // runtime text the user reads. It names the offending event and a
+        // legal example — internal contract/requirement ids belong in
+        // source comments.
+        let table: Table =
+            toml::from_str("[hooks.not_an_event]\ncommand = \"echo x\"\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let err = super::hooks_from_config(Some(&config)).expect_err("unknown event rejected");
+        assert!(
+            err.contains("hooks.not_an_event") && err.contains("pre_tool_use"),
+            "the error names the unknown event and a legal example: {err}"
+        );
+        for marker in [
+            "contract",
+            "REQ-SHADOW",
+            "第三方评审",
+            "评审",
+            "批次",
+            "合约",
+            "契约",
+            "§",
+        ] {
+            assert!(
+                !err.contains(marker),
+                "the error carries internal bookkeeping ({marker}): {err}"
+            );
+        }
     }
 
     #[test]
