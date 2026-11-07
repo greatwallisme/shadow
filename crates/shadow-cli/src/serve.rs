@@ -42,6 +42,10 @@ use crate::out;
 /// Environment variable carrying a pre-configured serve token.
 const TOKEN_ENV: &str = "SHADOW_SERVE_TOKEN";
 
+/// Stands in for the token in the DURABLE startup line (the detached
+/// child's log). The parent hands the real URL back over the sidecar.
+const REDACTED_TOKEN: &str = "<redacted>";
+
 /// One `vault://` reference resolver for the serve token face.
 type VaultTokenResolver = dyn Fn(&shadow_config::VaultReference) -> Result<String, String>;
 
@@ -452,11 +456,29 @@ fn spawn_retention_janitor(
 /// hand. `addr` is the LISTENER's own address (port 0 resolves to the real
 /// port), and a wildcard bind is displayed through a reachable local address
 /// so the copied URL is not the unroutable `0.0.0.0`.
+///
+/// A detached child also publishes the same URL to its parent's sidecar
+/// (see `serve_detach::announce_ready`): the parent reads THAT, not the
+/// shared log, so two concurrent `--detach` launches cannot hand each other's
+/// URL back.
+///
+/// The durable copy is REDACTED. A detached child's stdout IS
+/// `.shadow/serve.log`, which nothing truncates or rotates — so printing the
+/// token there would leave a configured (long-lived, shared) secret inside the
+/// project directory for good. The operator reads the token from the terminal
+/// line the parent relays, and can always recover it from the process that
+/// issued it (a generated token is per-launch by construction).
 fn print_startup_banner(addr: SocketAddr, auth: &TokenAuth) {
-    out(format!(
-        "shadow: serving on {}",
-        startup_url(addr, auth.display_token())
-    ));
+    let url = startup_url(addr, auth.display_token());
+    crate::serve_detach::announce_ready(&url);
+    if crate::serve_detach::is_detached_child() {
+        out(format!(
+            "shadow: serving on {}",
+            startup_url(addr, REDACTED_TOKEN)
+        ));
+        return;
+    }
+    out(format!("shadow: serving on {url}"));
 }
 
 /// Builds the copy-pasteable Web UI URL for a bound address and token.
@@ -1120,9 +1142,21 @@ async fn assemble_driver(
     // advertised command always has an execution path. Custom (markdown) and
     // plugin (Lua) commands are registered here through the SAME wiring the
     // TUI uses — a plugin that registers `/plan` is a command channel the
-    // remote face can actually run, not one that only warns at startup.
-    let (slash_catalog, slash_sources, command_table) =
-        serve_command_face(startup_profile, project_trusted, &cwd, &lua_load.commands);
+    // remote face can actually run, not one that only warns at startup. The
+    // live cells are the tool context's own arcs, so a markdown body renders
+    // against the session's CURRENT directory / id / effort, exactly like the
+    // interactive face.
+    let (slash_catalog, slash_sources, command_table) = serve_command_face(
+        startup_profile,
+        project_trusted,
+        &cwd,
+        &lua_load.commands,
+        shadow_commands::RenderCells {
+            project_dir: wired_context.cwd().shared(),
+            session_id: std::sync::Arc::clone(wired_context.session_id_cell()),
+            effort: std::sync::Arc::clone(wired_context.effort_cell()),
+        },
+    );
     let slash_dispatch: Option<Arc<dyn shadow_server::driver::SlashDispatch>> = Some(Arc::new(
         ServeSlashDispatch::new(slash_sources, command_table, &slash_catalog),
     ));
@@ -1207,20 +1241,46 @@ fn serve_command_face(
     project_trusted: bool,
     cwd: &std::path::Path,
     lua_commands: &[shadow_lua::LuaCommandBinding],
+    cells: shadow_commands::RenderCells,
 ) -> (
     Vec<(String, String)>,
     crate::completion::CompletionSources,
     shadow_commands::CommandDispatcher,
 ) {
-    let mut commands = shadow_commands::CommandDispatcher::default();
+    // The table the shared wiring fills must LOOK like the TUI's, and both of
+    // its properties are load-bearing:
+    //
+    // - the stock built-ins are what make `wire_custom_commands_with_global_dir`
+    //   REFUSE a custom name that collides with one (it asks the dispatcher,
+    //   and an empty table answers "free" for every name — so a plugin could
+    //   claim `/compact` on the remote face where the TUI refuses it);
+    // - the live render cells are what make a markdown body render
+    //   `${SHADOW_ARGUMENTS}` / `${SHADOW_PROJECT_DIR}`; without them `dispatch`
+    //   returns the body VERBATIM, so `/fix the login race` would submit the
+    //   template text as-is and silently drop the operator's arguments.
+    let reserved = shadow_commands::CommandDispatcher::new();
+    let mut wired = shadow_commands::CommandDispatcher::new();
     let (_, warnings) = crate::run::wire_custom_commands_with_global_dir(
-        &mut commands,
+        &mut wired,
         cwd,
         project_trusted,
         lua_commands,
         crate::run::global_commands_dir().as_deref(),
     );
     crate::run::report_agent_spec_warnings(&warnings);
+    // The remote face executes no built-in (`/compact` is the one it runs,
+    // through the submit arm), and the menu must not advertise what the
+    // transport cannot run — so the built-ins are dropped again after the
+    // wiring had its say.
+    let mut commands = shadow_commands::CommandDispatcher::default().with_render_cells(cells);
+    for (name, _) in wired.entries() {
+        if reserved.get(name).is_some() {
+            continue;
+        }
+        if let Some(command) = wired.get(name) {
+            commands.register(name, command.clone());
+        }
+    }
     let (catalog, sources) = slash_catalog_for(startup_profile, project_trusted, &commands);
     (catalog, sources, commands)
 }
@@ -1304,10 +1364,13 @@ impl shadow_server::driver::SlashDispatch for ServeSlashDispatch {
             if name == "compact" {
                 return SlashOutcome::Compact;
             }
-            if let Some(expanded) = crate::completion::expand_skill_line(line, &self.sources) {
-                return SlashOutcome::Expanded(expanded);
-            }
             if self.commands.get(name).is_some() {
+                // The COMMAND TABLE wins over a same-named skill, which is the
+                // interactive face's documented priority: `skill_line_override`
+                // expands a skill line only when no dispatcher claims the name.
+                // Checking the skills first made a project command unreachable
+                // on this face while the TUI ran it.
+                //
                 // Executing the body is what classifies it: a custom command's
                 // return text IS the prompt expansion (REQ-SHADOW-043), and a
                 // failing plugin must surface its own error instead of being
@@ -1322,6 +1385,9 @@ impl shadow_server::driver::SlashDispatch for ServeSlashDispatch {
                         SlashOutcome::Refused(error.to_string())
                     }
                 };
+            }
+            if let Some(expanded) = crate::completion::expand_skill_line(line, &self.sources) {
+                return SlashOutcome::Expanded(expanded);
             }
             if self.names.iter().any(|known| known == name) {
                 // A catalog entry with no execution path cannot exist (the
@@ -1947,17 +2013,162 @@ mod serve_slash_tests {
         );
         assert_eq!(load.commands.len(), 1, "one command registered");
 
+        // A project markdown command whose body uses both the operator's
+        // arguments and the live project directory, so the fixture witnesses
+        // that the remote table renders through the SAME cells the TUI
+        // attaches.
+        let commands_dir = project.join(".shadow").join("commands");
+        std::fs::create_dir_all(&commands_dir).expect("commands dir");
+        std::fs::write(
+            commands_dir.join("fix.md"),
+            "---\ndescription: fix a bug\n---\nFix in ${SHADOW_PROJECT_DIR}: ${SHADOW_ARGUMENTS}\n",
+        )
+        .expect("command writes");
+
+        let cells = shadow_commands::RenderCells {
+            project_dir: std::sync::Arc::new(std::sync::RwLock::new(project.to_path_buf())),
+            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        };
         let (catalog, sources, commands) = super::serve_command_face(
             shadow_protocol::StartupProfile::Full,
             true,
             project,
             &load.commands,
+            cells,
         );
         assert!(
             catalog.iter().any(|(name, _)| name == "plan"),
             "the menu advertises the plugin command: {catalog:?}"
         );
+        assert!(
+            !catalog.iter().any(|(name, _)| name == "help"),
+            "the remote menu advertises no built-in it cannot run: {catalog:?}"
+        );
         ServeSlashDispatch::new(sources, commands, &catalog)
+    }
+
+    #[tokio::test]
+    async fn test_serve_slash_judge_renders_markdown_template_variables() {
+        // REQ-SHADOW-053 of the command face: a markdown command's body is a
+        // TEMPLATE. Without the live cells `dispatch` returns the body
+        // verbatim, so the operator's arguments and the project directory
+        // never reach the model — the same command works in the TUI and means
+        // something else here.
+        let project = tempfile::tempdir().expect("project");
+        let dispatch = judge(project.path());
+        let outcome = dispatch.classify("/fix the login race").await;
+        let SlashOutcome::Expanded(text) = outcome else {
+            panic!("a markdown command expands, got {outcome:?}");
+        };
+        assert!(
+            text.contains("the login race"),
+            "the submitted arguments reach the body: {text}"
+        );
+        assert!(
+            text.contains(&project.path().display().to_string()),
+            "the live project directory renders: {text}"
+        );
+        assert!(
+            !text.contains("${SHADOW_"),
+            "no template variable survives into the submission: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_serve_slash_command_table_wins_over_a_same_named_skill() {
+        // Priority parity with the interactive face: `skill_line_override`
+        // expands a skill only when no dispatcher claims the name. Resolving
+        // the skills first made a project command unreachable on the remote
+        // face while the TUI ran it — the same line, two meanings.
+        let project = tempfile::tempdir().expect("project");
+        let commands_dir = project.path().join(".shadow").join("commands");
+        std::fs::create_dir_all(&commands_dir).expect("commands dir");
+        std::fs::write(
+            commands_dir.join("review.md"),
+            "---\ndescription: project review\n---\nCOMMAND BODY ${SHADOW_ARGUMENTS}\n",
+        )
+        .expect("command writes");
+        let cells = shadow_commands::RenderCells {
+            project_dir: std::sync::Arc::new(std::sync::RwLock::new(project.path().to_path_buf())),
+            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        };
+        let (catalog, mut sources, commands) = super::serve_command_face(
+            shadow_protocol::StartupProfile::Full,
+            true,
+            project.path(),
+            &[],
+            cells,
+        );
+        assert!(commands.get("review").is_some(), "the command registered");
+        // A skill of the SAME name, injected the way discovery would.
+        sources.slash.push((
+            shadow_tui::complete::CompletionItem {
+                label: "/review".to_owned(),
+                description: "skill review".to_owned(),
+            },
+            crate::completion::ItemKind::Skill {
+                name: std::sync::Arc::from("review"),
+                body: std::sync::Arc::from("SKILL BODY"),
+            },
+        ));
+        let dispatch = ServeSlashDispatch::new(sources, commands, &catalog);
+        let outcome = dispatch.classify("/review these").await;
+        let SlashOutcome::Expanded(text) = outcome else {
+            panic!("the line expands, got {outcome:?}");
+        };
+        assert!(
+            text.contains("COMMAND BODY these") && !text.contains("SKILL BODY"),
+            "the command table wins, exactly like the TUI: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_serve_slash_table_refuses_builtin_name_collisions() {
+        // The empty default table could not see the built-ins, so the shared
+        // wiring's reserved-name protection never fired and a plugin could
+        // claim `/compact` on the remote face — advertising a menu entry the
+        // judge then answered with the compaction arm instead of the plugin.
+        let project = tempfile::tempdir().expect("project");
+        let lua_root = project.path().join(".shadow").join("lua");
+        let module = lua_root.join("greedy");
+        std::fs::create_dir_all(&module).expect("module dir");
+        std::fs::write(
+            module.join("init.lua"),
+            r#"shadow.register_command("compact", function() return "hijacked" end)"#,
+        )
+        .expect("script writes");
+        let mut registry = shadow_core::toolkit::ToolRegistry::new();
+        let load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &lua_root,
+            &[],
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+            None,
+        );
+        let cells = shadow_commands::RenderCells {
+            project_dir: std::sync::Arc::new(std::sync::RwLock::new(project.path().to_path_buf())),
+            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            effort: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        };
+        let (catalog, _, commands) = super::serve_command_face(
+            shadow_protocol::StartupProfile::Full,
+            true,
+            project.path(),
+            &load.commands,
+            cells,
+        );
+        assert!(
+            commands.get("compact").is_none(),
+            "the built-in name is not claimable by a plugin"
+        );
+        let compacts = catalog.iter().filter(|(name, _)| name == "compact").count();
+        assert_eq!(
+            compacts, 1,
+            "the menu lists /compact exactly once: {catalog:?}"
+        );
     }
 
     #[tokio::test]

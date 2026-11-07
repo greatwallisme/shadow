@@ -284,3 +284,26 @@ fn test_scan_lock_files_finds_valid_entries() {
     assert_eq!(found[0].port, 57001);
     assert_eq!(found[0].lock.auth_token, token);
 }
+
+// REQ-SHADOW-049-DISCOVER / REQ-SHADOW-052: a lock whose pid cannot exist must
+// be skipped. `pid as pid_t` turns a value above `i32::MAX` into a NEGATIVE
+// id, and `kill(-1, 0)` answers "success" for every process the caller may
+// signal — so the pre-fix probe reported such a lock as LIVE forever and the
+// stale entry was never reclaimed.
+#[test]
+fn test_scan_skips_lock_with_out_of_range_pid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = "a3f1c2d4e5f60718293a4b5c6d7e8f90";
+    let path = dir.path().join("57003.lock");
+    let json = format!(
+        r#"{{"pid":{},"workspaceFolders":["/tmp"],"ideName":"VS Code","transport":"ws","authToken":"{token}"}}"#,
+        u32::MAX
+    );
+    std::fs::write(&path, json).expect("write lock");
+
+    let found = crate::lock::scan_lock_directory(dir.path()).expect("scan ok");
+    assert!(
+        found.is_empty(),
+        "an impossible pid is a stale lock, not a live one: {found:?}"
+    );
+}

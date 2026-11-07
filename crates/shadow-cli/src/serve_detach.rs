@@ -33,7 +33,14 @@ use crate::{err_out, out};
 const DETACHED_ENV: &str = "SHADOW_SERVE_DETACHED";
 
 /// How long the parent waits for the child to announce its listener.
-const READY_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// The child's startup is the FULL serve assembly — provider resolution,
+/// credential probes, and every configured MCP server's handshake, which is
+/// awaited — so a cold start with a couple of `npx`-launched servers can take
+/// tens of seconds. The bound is a ceiling on how long a broken launch may
+/// hang, not an estimate of a healthy one; killing a server that was about to
+/// bind reports a startup failure that did not happen.
+const READY_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Poll interval while waiting for the startup line.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
@@ -41,9 +48,39 @@ const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// Where the detached child's stdout/stderr land, relative to the project.
 const LOG_PATH: &str = ".shadow/serve.log";
 
+/// The per-child readiness sidecar: the child writes its bound URL here and
+/// the parent reads ONLY this. The shared log cannot carry that role — two
+/// concurrent `--detach` launches append to the same file.
+const READY_ENV: &str = "SHADOW_SERVE_READY_FILE";
+
 /// True when this process IS the detached child.
 pub(crate) fn is_detached_child() -> bool {
     std::env::var_os(DETACHED_ENV).is_some()
+}
+
+/// Publishes the bound URL to the parent that is waiting for it.
+///
+/// A no-op unless this process was started by `--detach` (the env var is the
+/// parent's own marker for the sidecar path).
+pub(crate) fn announce_ready(url: &str) {
+    let Some(path) = std::env::var_os(READY_ENV) else {
+        return;
+    };
+    // Best-effort: the child's own stdout copy of the line is the fallback,
+    // and a failed sidecar write must not fail a server that already binds.
+    let _ = std::fs::write(path, url);
+}
+
+/// The sidecar path this parent uses for its one child.
+fn ready_path_for(log_path: &Path) -> PathBuf {
+    log_path.with_file_name(format!("serve.ready.{}", std::process::id()))
+}
+
+/// The URL the child announced, or `None` while it has not bound yet.
+fn read_ready(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let url = text.trim();
+    (!url.is_empty()).then(|| url.to_owned())
 }
 
 /// Makes a detached child immune to SIGHUP.
@@ -94,6 +131,19 @@ pub(crate) fn spawn_detached() -> ExitCode {
         ));
         return ExitCode::from(2);
     }
+    // A symlink here would let a project redirect the child's stdout — and
+    // therefore the startup URL's token — onto a file of its choosing, and
+    // the mode hardening below would then chmod the TARGET.
+    match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            err_out(format!(
+                "shadow: {} is a symlink; refusing to write the detached log through it",
+                log_path.display()
+            ));
+            return ExitCode::from(2);
+        }
+        _ => {}
+    }
     let log = match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => file,
         Err(error) => {
@@ -107,14 +157,28 @@ pub(crate) fn spawn_detached() -> ExitCode {
     // The log carries the child's stdout, and the startup line includes the
     // copy-pasteable URL — which may carry a CONFIGURED token. Keep the file
     // owner-only so a detached session's credential does not inherit the
-    // project directory's readability.
+    // project directory's readability. A failure here is reported rather than
+    // dropped: the file now holds a credential, and silently leaving it
+    // world-readable is the one outcome the caller must hear about.
     #[cfg(unix)]
     {
-        let _ = std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600));
+        if let Err(error) =
+            std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600))
+        {
+            err_out(format!(
+                "shadow: warning: cannot restrict {} to the owner ({error}); \
+                 the log carries the serve token",
+                log_path.display()
+            ));
+        }
     }
     // Only bytes written AFTER this spawn are this child's startup output; a
     // long-lived log keeps old sessions' lines.
     let start = log.metadata().map_or(0, |meta| meta.len());
+    let ready_path = ready_path_for(&log_path);
+    // A previous parent with the same pid (pid reuse) may have left its
+    // sidecar; its URL describes a dead server.
+    let _ = std::fs::remove_file(&ready_path);
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -122,7 +186,7 @@ pub(crate) fn spawn_detached() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(mut child) = spawn_child(&exe, &log) else {
+    let Some(mut child) = spawn_child(&exe, &log, &ready_path) else {
         return ExitCode::from(2);
     };
     let mut reader = match File::open(&log_path) {
@@ -136,17 +200,23 @@ pub(crate) fn spawn_detached() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    wait_for_ready(&mut child, &mut reader, start, &log_path)
+    let verdict = wait_for_ready(&mut child, &mut reader, start, &log_path, &ready_path);
+    // The sidecar is this parent's own scratch: it names a server pid and
+    // carries the URL (and therefore the token), so it must not outlive the
+    // hand-off. The child's log keeps the durable copy.
+    let _ = std::fs::remove_file(&ready_path);
+    verdict
 }
 
 /// Re-executes this binary as the detached child.
-fn spawn_child(exe: &Path, log: &File) -> Option<Child> {
+fn spawn_child(exe: &Path, log: &File, ready_path: &Path) -> Option<Child> {
     let stdout = log.try_clone().ok()?;
     let stderr = log.try_clone().ok()?;
     let mut command = Command::new(exe);
     command
         .args(std::env::args_os().skip(1))
         .env(DETACHED_ENV, "1")
+        .env(READY_ENV, ready_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
@@ -186,34 +256,56 @@ fn detach_terminal(command: &mut Command) {
 #[cfg(not(any(unix, windows)))]
 fn detach_terminal(_command: &mut Command) {}
 
-/// Reads the child's new log bytes until the startup line or a terminal
-/// condition (child exit / timeout) decides the verdict.
-fn wait_for_ready(child: &mut Child, log: &mut File, start: u64, log_path: &Path) -> ExitCode {
+/// Reads the child's own ready file until it appears or a terminal condition
+/// (child exit / timeout) decides the verdict.
+///
+/// The URL is taken from a PER-CHILD file rather than from the shared
+/// `.shadow/serve.log`: two `--detach` launches in one project append to the
+/// same log, so a byte offset cannot say whose `serving on` line a read
+/// returned. Reading another child's line would print that child's URL next
+/// to THIS child's pid and report success for a launch that failed to bind.
+fn wait_for_ready(
+    child: &mut Child,
+    log: &mut File,
+    start: u64,
+    log_path: &Path,
+    ready_path: &Path,
+) -> ExitCode {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut cursor = start;
     let mut pending = String::new();
     loop {
+        if let Some(url) = read_ready(ready_path) {
+            out(format!("shadow: serving on {url}"));
+            out(format!(
+                "shadow: detached pid {}; log {}",
+                child.id(),
+                log_path.display()
+            ));
+            return ExitCode::SUCCESS;
+        }
+        // The log is still read for the DIAGNOSTIC lines: non-fatal startup
+        // warnings belong in the operator's terminal, not only in the file the
+        // parent just detached them from. The URL above never comes from here.
         read_more(log, &mut cursor, &mut pending);
         while let Some(line) = take_line(&mut pending) {
-            // Non-fatal startup diagnostics (the project-lock conflict among
-            // them) belong in the operator's terminal, not only in the log the
-            // parent just detached them from. Anything else is progress noise.
             if let Some(rest) = line.strip_prefix("shadow: warning: ") {
                 err_out(format!("shadow: warning: {rest}"));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("shadow: serving on ") {
-                out(format!("shadow: serving on {rest}"));
-                out(format!(
-                    "shadow: detached pid {}; log {}",
-                    child.id(),
-                    log_path.display()
-                ));
-                return ExitCode::SUCCESS;
             }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                // One last look: a child can bind and exit-status in the same
+                // poll window.
+                if let Some(url) = read_ready(ready_path) {
+                    out(format!("shadow: serving on {url}"));
+                    out(format!(
+                        "shadow: detached pid {}; log {}",
+                        child.id(),
+                        log_path.display()
+                    ));
+                    return ExitCode::SUCCESS;
+                }
                 read_more(log, &mut cursor, &mut pending);
                 for line in pending.lines() {
                     err_out(line);

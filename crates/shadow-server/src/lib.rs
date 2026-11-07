@@ -88,6 +88,11 @@ impl std::fmt::Debug for SessionFace {
 /// wording (i18n), the transport owns the data. `started_at` is the writer's
 /// own RFC 3339 stamp, so a reader can order holders without a clock of its
 /// own.
+///
+/// This face has NO token gate, so it carries only what the banner needs.
+/// The lock file also records each holder's project root and the browser
+/// never reads it — publishing an absolute path to an unauthenticated reader
+/// (a non-loopback `--addr` is allowed) would be disclosure with no consumer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectLockHolder {
     /// Process id of the holder.
@@ -98,8 +103,6 @@ pub struct ProjectLockHolder {
     pub mode: String,
     /// RFC 3339 start time, operator-facing.
     pub started_at: String,
-    /// The project root the holder locked.
-    pub cwd: String,
 }
 
 /// Shared server state.
@@ -311,9 +314,14 @@ pub fn router(state: ServeState) -> Router {
         .route("/favicon.ico", get(favicon_handler))
         .route("/favicon.svg", get(asset_handler))
         .route("/healthz", get(health_handler))
-        // Contract 205: the session-meta face the WebUI reads for the
-        // minimal marker. Unauthenticated like `/healthz` — it carries the
-        // profile word and nothing else; no credential or session content.
+        // Contract 205 / REQ-SHADOW-052: the session-meta face the WebUI reads
+        // for the minimal marker and the project-lock banner. Unauthenticated
+        // like `/healthz` — it carries the profile word, the debug level and
+        // the OTHER live shadow processes on this project (pid / surface /
+        // mode / start time — no project root: the face has no token gate and
+        // the browser never reads it). No credential and no session content
+        // rides it; the lock fields are process facts and the browser is
+        // their only consumer.
         .route("/meta", get(meta_handler))
         // REQ-SHADOW-047-SERVE: the process resource snapshot. It carries
         // session runtime data, so it sits behind the SAME token gate as

@@ -19,9 +19,12 @@
 //! blocked. Two faces on one project is sometimes exactly what is wanted.
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError};
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{OpenProcess, SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -35,7 +38,14 @@ const LOCK_RELATIVE: &str = ".shadow/project.lock";
 pub(crate) struct LockEntry {
     /// Process id.
     pub pid: u32,
-    /// Linux process start time in clock ticks (`/proc/<pid>/stat` field 22);
+    /// The pid NAMESPACE the writer saw itself in, as an opaque host string
+    /// (`<boot-id>:<ns-inode>` on Linux, the host name elsewhere). A pid is
+    /// only meaningful inside its own namespace: a devcontainer sharing a
+    /// bind-mounted project sees its OWN pids, so the host's `4242` is either
+    /// absent or somebody else entirely. Absent on older entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The process start time, platform-encoded ([`process_start_token`]);
     /// distinguishes a live pid from a reused one. `None` on platforms with no
     /// cheap probe — liveness then falls back to the pid alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,17 +62,37 @@ pub(crate) struct LockEntry {
 
 impl LockEntry {
     /// The operator-facing one-line description of this holder.
+    ///
+    /// The fields come from an on-disk file that a project can ship, so they
+    /// are run through [`terminal_safe`]: a `surface` of
+    /// `"\u{1b}]52;c;<base64>\u{7}"` would otherwise rewrite the operator's
+    /// clipboard or clear the screen on the very next startup warning.
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         format!(
             "pid {} ({} / {}, started {})",
-            self.pid, self.surface, self.mode, self.started_at
+            self.pid,
+            terminal_safe(&self.surface),
+            terminal_safe(&self.mode),
+            terminal_safe(&self.started_at)
         )
     }
 
     /// True while the process that wrote this entry is still the one running.
+    ///
+    /// An entry from ANOTHER pid namespace is never judged: its pid names a
+    /// different process here (or none), so both "dead" and the reuse check
+    /// would be answers about the wrong process. It counts as live —
+    /// reporting a possible holder is the advisory lock's job, and deleting
+    /// it would erase a working process's declaration for everyone.
     fn is_live(&self) -> bool {
-        if self.pid == 0 || !pid_alive(self.pid) {
+        if self.pid == 0 {
+            return false;
+        }
+        if self.namespace.as_deref() != Some(namespace_id()) {
+            return true;
+        }
+        if !pid_alive(self.pid) {
             return false;
         }
         match (self.start_token.as_deref(), process_start_token(self.pid)) {
@@ -73,11 +103,70 @@ impl LockEntry {
     }
 }
 
+/// The identity of the pid namespace this process sees, as one opaque token.
+///
+/// Linux is the platform where namespaces actually differ for shadow's users
+/// (containers on a bind mount), so it combines the host's boot id with this
+/// process's pid-namespace inode — both change exactly when the pid space
+/// does. Elsewhere the host name is enough: two machines sharing a network
+/// mount still get distinct tokens.
+fn namespace_id() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            linux_namespace_id()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            host_identity()
+        }
+    })
+}
+
+/// `<boot-id>:<pid-namespace inode>`; both parts degrade to a fixed token when
+/// the procfs entry is unreadable, so the identity still compares equal to
+/// itself on this host.
+#[cfg(target_os = "linux")]
+fn linux_namespace_id() -> String {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_or_else(|_| "no-boot-id".to_owned(), |text| text.trim().to_owned());
+    // The inode NUMBER of the namespace link identifies the namespace.
+    let ns = std::fs::metadata("/proc/self/ns/pid").map_or_else(
+        |_| "no-ns".to_owned(),
+        |meta| std::os::unix::fs::MetadataExt::ino(&meta).to_string(),
+    );
+    format!("{boot}:{ns}")
+}
+
+/// The host name, or `unknown` when it cannot be read (an unknown token still
+/// compares equal to itself, so same-host entries stay judgeable).
+#[cfg(not(target_os = "linux"))]
+fn host_identity() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_owned())
+}
+
 /// The held lock: the directory plus this process's entry path.
 #[derive(Debug)]
 pub(crate) struct ProjectLock {
     dir: PathBuf,
     path: PathBuf,
+}
+
+impl ProjectLock {
+    /// This process's own entry file.
+    ///
+    /// The naming rule lives in ONE place ([`acquire`]); a test that
+    /// re-derived `{pid}.json` would miss the namespace qualifier.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Drop for ProjectLock {
@@ -128,9 +217,15 @@ pub(crate) fn acquire(cwd: &Path, surface: &str, mode: &str) -> ProjectLockState
         return ProjectLockState::Unavailable(format!("cannot create {}: {error}", dir.display()));
     }
     let pid = std::process::id();
-    let path = dir.join(format!("{pid}.json"));
+    let namespace = namespace_id().to_owned();
+    // The namespace is part of the NAME: two namespaces can hand out the same
+    // pid (a container that starts its own pid 1, or a host process and a
+    // container process both numbered 4242), and a shared `{pid}.json` would
+    // make whichever exits first delete the other's declaration.
+    let path = dir.join(format!("{}-{pid}.json", namespace.replace(':', "-")));
     let entry = LockEntry {
         pid,
+        namespace: Some(namespace),
         start_token: process_start_token(pid),
         surface: surface.to_owned(),
         mode: mode.to_owned(),
@@ -138,7 +233,16 @@ pub(crate) fn acquire(cwd: &Path, surface: &str, mode: &str) -> ProjectLockState
         cwd: cwd.display().to_string(),
     };
     if let Err(error) = write_entry(&dir, &path, &entry) {
-        return ProjectLockState::Unavailable(error);
+        // `create_dir_all` above and this write are not atomic together: a
+        // process holding the LAST entry can exit in between, and its Drop
+        // removes the directory it just emptied. Re-create and retry ONCE
+        // rather than reporting this process as undeclared (a spurious
+        // "lock unavailable" would be the only visible result).
+        let retried =
+            std::fs::create_dir_all(&dir).is_ok() && write_entry(&dir, &path, &entry).is_ok();
+        if !retried {
+            return ProjectLockState::Unavailable(error);
+        }
     }
     match scan(&dir, &path) {
         Ok(conflicts) => ProjectLockState::Held {
@@ -170,6 +274,9 @@ pub(crate) fn acquire_in(
 /// Projections of the conflict set onto the transport's structured shape
 /// (REQ-SHADOW-052): `/meta` publishes fields, never sentences, so the
 /// browser can translate them into its own language.
+///
+/// The project root stays OUT of the projection: `/meta` has no token gate
+/// and the browser never reads that field.
 #[must_use]
 pub(crate) fn holders(conflicts: &[LockEntry]) -> Vec<shadow_server::ProjectLockHolder> {
     conflicts
@@ -179,7 +286,6 @@ pub(crate) fn holders(conflicts: &[LockEntry]) -> Vec<shadow_server::ProjectLock
             surface: entry.surface.clone(),
             mode: entry.mode.clone(),
             started_at: entry.started_at.clone(),
-            cwd: entry.cwd.clone(),
         })
         .collect()
 }
@@ -258,7 +364,21 @@ fn scan(dir: &Path, own: &Path) -> Result<Vec<LockEntry>, String> {
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if path == own || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if path == own {
+            continue;
+        }
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if extension == Some("tmp") {
+            // A writer killed between `fs::write` and `rename` leaves its
+            // staging file behind. Nothing else ever removes it, and a
+            // non-empty directory means `Drop`'s `remove_dir` can never
+            // succeed — so every hard kill would add one permanent residue
+            // file. A live writer's own `fs::write` truncates its file, so
+            // reclaiming it cannot corrupt a concurrent acquire.
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if extension != Some("json") {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -280,13 +400,35 @@ fn scan(dir: &Path, own: &Path) -> Result<Vec<LockEntry>, String> {
     Ok(conflicts)
 }
 
+/// Replaces every control character with `?` so a value read from disk cannot
+/// drive the terminal it is printed on.
+///
+/// The lock entry is project-controlled data (a `.shadow/project.lock/*.json`
+/// file can arrive with an archive or a shared directory) and it reaches both
+/// `stderr` and the TUI timeline, which pass their text to the tty verbatim.
+fn terminal_safe(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+
 /// Whether a process with `pid` exists.
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // A pid is a signed type on the syscall boundary: a value above
+        // `i32::MAX` cannot be a real pid, and the cast would turn it into a
+        // NEGATIVE id that `kill` reads as a process GROUP (`-1` being "every
+        // process", which always succeeds). An entry carrying such a pid is
+        // garbage from a corrupt/foreign writer and must be reclaimed, never
+        // reported as a live holder forever.
+        let Ok(signed) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
         // SAFETY: signal 0 performs no action; it only checks existence and
         // permission.
-        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let result = unsafe { libc::kill(signed, 0) };
         if result == 0 {
             return true;
         }
@@ -296,10 +438,18 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        // SAFETY: SYNCHRONIZE is a read-only query; the handle is closed below.
-        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        // SAFETY: process-access query only; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
-            return false;
+            // `OpenProcess` fails for BOTH a dead pid (ERROR_INVALID_PARAMETER)
+            // and a live process the caller may not open (a different user, a
+            // higher integrity level). Only the latter is a holder: reporting
+            // it dead would delete a live process's entry — the exact
+            // fail-open the Unix EPERM arm refuses. Read the reason instead of
+            // guessing from the null handle.
+            // SAFETY: no arguments; reads this thread's last error.
+            let error = unsafe { GetLastError() };
+            return error == ERROR_ACCESS_DENIED;
         }
         // SAFETY: the handle was just opened and is non-null.
         let waited = unsafe { WaitForSingleObject(handle, 0) };
@@ -315,18 +465,92 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// The process start time in clock ticks (Linux only): the PID-reuse check.
+/// The process start time, expressed as an opaque token the PID-reuse check
+/// compares — for the pid the ENTRY recorded against the pid's CURRENT owner.
 ///
-/// `/proc/<pid>/stat` fields after the parenthesized command name start at
-/// field 3 (`state`), so field 22 (`starttime`) is index 19. The command name
-/// itself may contain spaces and parentheses, hence the LAST `)` split.
+/// Every platform that can distinguish a live pid from a reused one must
+/// implement it: without a token `is_live` has to trust the bare pid, and a
+/// pid reused by an unrelated process then keeps a dead entry alive for good
+/// (every startup warns about a phantom holder, with no way to clear it).
+///
+/// - Linux: field 22 of `/proc/<pid>/stat` (clock ticks since boot). Fields
+///   after the parenthesized command name start at field 3 (`state`), so
+///   field 22 is index 19; the command name may contain spaces and
+///   parentheses, hence the LAST `)` split.
+/// - macOS: `proc_pidinfo(PROC_PIDTBSDINFO)`'s `pbi_start_tvsec:usec`.
+/// - Windows: `GetProcessTimes`' creation `FILETIME`.
 fn process_start_token(pid: u32) -> Option<String> {
-    if !cfg!(target_os = "linux") {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1;
+        rest.split_whitespace().nth(19).map(str::to_owned)
     }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.rsplit_once(')')?.1;
-    rest.split_whitespace().nth(19).map(str::to_owned)
+    #[cfg(target_os = "macos")]
+    {
+        let signed = libc::pid_t::try_from(pid).ok()?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: `proc_pidinfo` fills at most `buffersize` bytes into
+        // `buffer`; the size passed is the real struct size, and the return
+        // value is checked for a full write before the buffer is assumed
+        // initialised.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                signed,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            )
+        };
+        if written != std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
+            return None;
+        }
+        // SAFETY: the full struct was written, so it is initialised.
+        let info = unsafe { info.assume_init() };
+        Some(format!(
+            "{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ))
+    }
+    #[cfg(windows)]
+    {
+        // QUERY_LIMITED_INFORMATION is the least privilege that reaches
+        // `GetProcessTimes` and it works across integrity levels that a
+        // stronger mask refuses.
+        // SAFETY: a process-access query; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: the handle is live and each out-pointer addresses a local.
+        let ok = unsafe {
+            GetProcessTimes(
+                handle,
+                &raw mut created,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: the handle is owned by this call and closed exactly once.
+        unsafe { CloseHandle(handle) };
+        (ok != 0).then(|| {
+            format!(
+                "{:08x}{:08x}",
+                created.dwHighDateTime, created.dwLowDateTime
+            )
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 #[cfg(test)]
@@ -359,8 +583,12 @@ mod tests {
         // file name. Liveness is genuine (the pid exists), and no external
         // process is needed on any platform.
         let pid = std::process::id();
+        // The fixture must live in THIS namespace, otherwise the entry is
+        // deliberately reported as a holder regardless of liveness (see
+        // `is_live`), and the "genuinely live pid" claim would not be tested.
         let first = LockEntry {
             pid,
+            namespace: Some(super::namespace_id().to_owned()),
             start_token: process_start_token(pid),
             surface: "tui".to_owned(),
             mode: "ask".to_owned(),
@@ -383,11 +611,16 @@ mod tests {
         );
         // Both entries are present: the second holder did not take over.
         assert!(first_path.exists());
-        assert!(
-            lock_dir
-                .join(format!("{}.json", std::process::id()))
-                .exists(),
-            "this process wrote its own entry"
+        let own: Vec<_> = std::fs::read_dir(&lock_dir)
+            .expect("lock dir reads")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path() != first_path)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            own.len(),
+            1,
+            "this process wrote exactly one entry: {own:?}"
         );
         drop(lock);
     }
@@ -397,22 +630,110 @@ mod tests {
         let dir = project("stale");
         let lock_dir = dir.path().join(LOCK_RELATIVE);
         std::fs::create_dir_all(&lock_dir).expect("lock dir");
-        let stale_path = lock_dir.join("4294967294.json");
-        let stale = LockEntry {
-            // A pid that cannot be running (max u32 minus one).
-            pid: 4_294_967_294,
+        // `u32::MAX` is the trap the cast used to fall into: `pid as pid_t`
+        // is -1, which `kill` reads as "every process" and answers with
+        // success, so the entry stayed live forever. `u32::MAX - 1` becomes
+        // -2 (process group 2). Both are garbage pids a corrupt/foreign
+        // writer can produce, and both must be reclaimed.
+        let mut stale_paths = Vec::new();
+        for pid in [u32::MAX, u32::MAX - 1] {
+            let path = lock_dir.join(format!("{pid}.json"));
+            let stale = LockEntry {
+                pid,
+                namespace: Some(super::namespace_id().to_owned()),
+                start_token: Some("bogus".to_owned()),
+                surface: "run".to_owned(),
+                mode: "ask".to_owned(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                cwd: dir.path().display().to_string(),
+            };
+            std::fs::write(&path, serde_json::to_string(&stale).expect("encode"))
+                .expect("seed stale");
+            stale_paths.push(path);
+        }
+        let (lock, conflicts) = held(acquire(dir.path(), "serve", "ask"));
+        assert!(conflicts.is_empty(), "an impossible pid is not a conflict");
+        for path in &stale_paths {
+            assert!(!path.exists(), "the stale entry is removed: {path:?}");
+        }
+        drop(lock);
+    }
+
+    #[test]
+    fn test_project_lock_never_judges_a_foreign_namespace_entry() {
+        // A devcontainer sharing a bind-mounted project sees its OWN pids: the
+        // host's `4242` is absent (or somebody else) in here. Deleting that
+        // entry would erase a working process's declaration for everyone, so a
+        // foreign-namespace entry counts as a holder — and its file name is
+        // namespace-qualified so two namespaces cannot collide on one file.
+        let dir = project("foreign");
+        let lock_dir = dir.path().join(LOCK_RELATIVE);
+        std::fs::create_dir_all(&lock_dir).expect("lock dir");
+        let foreign_path = lock_dir.join("other-host-4242.json");
+        let foreign = LockEntry {
+            pid: 4242,
+            namespace: Some("other-host".to_owned()),
+            // An impossible pid: if the entry were judged, it would be dead
+            // and deleted. It must survive on the namespace rule alone.
             start_token: Some("bogus".to_owned()),
-            surface: "run".to_owned(),
+            surface: "tui".to_owned(),
             mode: "ask".to_owned(),
             started_at: chrono::Utc::now().to_rfc3339(),
             cwd: dir.path().display().to_string(),
         };
-        std::fs::write(&stale_path, serde_json::to_string(&stale).expect("encode"))
-            .expect("seed stale");
+        std::fs::write(
+            &foreign_path,
+            serde_json::to_string(&foreign).expect("encode"),
+        )
+        .expect("seed foreign");
         let (lock, conflicts) = held(acquire(dir.path(), "serve", "ask"));
-        assert!(conflicts.is_empty(), "a dead pid is not a conflict");
-        assert!(!stale_path.exists(), "the stale entry is removed");
+        assert_eq!(conflicts.len(), 1, "the foreign holder is reported");
+        assert_eq!(conflicts[0].pid, 4242);
+        assert!(
+            foreign_path.exists(),
+            "an entry this process cannot judge is never deleted"
+        );
         drop(lock);
+    }
+
+    #[test]
+    fn test_project_lock_reclaims_an_abandoned_temp_file() {
+        // A writer killed between `fs::write` and `rename` leaves `<pid>.tmp`.
+        // Nothing else sweeps it, and a non-empty directory means `Drop`'s
+        // `remove_dir` can never succeed, so each hard kill would leak one
+        // permanent file.
+        let dir = project("temp");
+        let lock_dir = dir.path().join(LOCK_RELATIVE);
+        std::fs::create_dir_all(&lock_dir).expect("lock dir");
+        let residue = lock_dir.join("12345.tmp");
+        std::fs::write(&residue, "{\"partial\"").expect("seed residue");
+        let (lock, _conflicts) = held(acquire(dir.path(), "serve", "ask"));
+        assert!(!residue.exists(), "the staging residue is reclaimed");
+        drop(lock);
+        assert!(!lock_dir.exists(), "and the empty directory goes with it");
+    }
+
+    #[test]
+    fn test_project_lock_entry_text_cannot_drive_the_terminal() {
+        // The entry file is project-controlled data (an archive or a shared
+        // directory can carry one). Its fields reach stderr and the TUI
+        // timeline verbatim, so a control character must not survive into the
+        // notice: an OSC-52 sequence would rewrite the operator's clipboard.
+        let entry = LockEntry {
+            pid: 7,
+            namespace: None,
+            start_token: None,
+            surface: "\u{1b}]52;c;ZXZpbA==\u{7}".to_owned(),
+            mode: "ask\r\n".to_owned(),
+            started_at: "2026-11-06\u{0}".to_owned(),
+            cwd: "/tmp/project".to_owned(),
+        };
+        let described = entry.describe();
+        assert!(
+            !described.chars().any(char::is_control),
+            "no control character reaches the notice: {described:?}"
+        );
+        assert!(described.contains("pid 7"), "{described}");
     }
 
     #[test]
@@ -420,12 +741,13 @@ mod tests {
         let dir = project("release");
         let (first, _) = held(acquire(dir.path(), "tui", "ask"));
         let lock_dir = dir.path().join(LOCK_RELATIVE);
-        let first_path = lock_dir.join(format!("{}.json", std::process::id()));
+        let first_path = first.path().to_path_buf();
         assert!(first_path.exists());
         // Another live entry (this pid, different file) must survive.
         let other_path = lock_dir.join("serve-holder.json");
         let other = LockEntry {
             pid: std::process::id(),
+            namespace: Some(super::namespace_id().to_owned()),
             start_token: process_start_token(std::process::id()),
             surface: "serve".to_owned(),
             mode: "ask".to_owned(),
@@ -462,9 +784,12 @@ mod tests {
     #[test]
     fn test_project_lock_holders_project_structured_fields() {
         // `/meta` publishes fields, never a sentence: the projection is the
-        // single place the entry shape becomes the transport shape.
+        // single place the entry shape becomes the transport shape. The
+        // project root stays behind — that face has no token gate and the
+        // browser never reads the field.
         let entry = LockEntry {
             pid: 42,
+            namespace: None,
             start_token: Some("999".to_owned()),
             surface: "serve".to_owned(),
             mode: "ask".to_owned(),
@@ -477,7 +802,11 @@ mod tests {
         assert_eq!(projected[0].surface, "serve");
         assert_eq!(projected[0].mode, "ask");
         assert_eq!(projected[0].started_at, "2026-11-06T10:00:00+00:00");
-        assert_eq!(projected[0].cwd, "/tmp/project");
+        let serialized = serde_json::to_string(&projected[0]).expect("serializes");
+        assert!(
+            !serialized.contains("/tmp/project"),
+            "the absolute project path never rides the unauthenticated face: {serialized}"
+        );
     }
 
     #[test]

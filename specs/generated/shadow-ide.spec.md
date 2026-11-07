@@ -53,7 +53,7 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
 
 ### Rule: ide-lock — 锁文件与发现
 
-场景: 扩展激活时写锁文件 等 6 项见证
+场景: 扩展激活时写锁文件 等 7 项见证
   标签: critical
   测试:
     过滤: test_lock_file_written_with_correct_fields
@@ -62,9 +62,10 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
     过滤: test_malformed_lock_file_skipped
     过滤: test_lock_file_port_extraction
     过滤: test_discovered_lock_carries_port
+    过滤: test_scan_skips_lock_with_out_of_range_pid
     层级: 单元
-  假设 扩展激活时写锁文件：扩展已激活并在 loopback 上起了 WebSocket 服务器；token 形状不符即判无效：锁文件的 `auth_token` 含非十六进制字符或长度不为 32；shadow 启动时扫描锁文件：锁目录里有一条活锁与一条 pid 已死的陈旧锁；锁文件格式错误时跳过不 panic：锁目录里有一个不是合法 JSON 的文件；从文件名取端口：文件名分别为合法端口、无端口（`abc.lock`）、超出 u16 范围（`99999.lock`）；发现结果携带端口：一条合法锁文件
-  当 扩展激活时写锁文件：写锁文件并被解析；token 形状不符即判无效：解析并校验；shadow 启动时扫描锁文件：扫描；锁文件格式错误时跳过不 panic：扫描；从文件名取端口：提取端口；发现结果携带端口：发现
+  假设 扩展激活时写锁文件：扩展已激活并在 loopback 上起了 WebSocket 服务器；token 形状不符即判无效：锁文件的 `auth_token` 含非十六进制字符或长度不为 32；shadow 启动时扫描锁文件：锁目录里有一条活锁与一条 pid 已死的陈旧锁；锁文件格式错误时跳过不 panic：锁目录里有一个不是合法 JSON 的文件；从文件名取端口：文件名分别为合法端口、无端口（`abc.lock`）、超出 u16 范围（`99999.lock`）；发现结果携带端口：一条合法锁文件；越界 pid：一条凭据合法、`pid` 为 `u32::MAX` 的锁（有符号化后是 -1，`kill(-1, 0)` 对任何可发信号的调用者都成功）
+  当 扩展激活时写锁文件：写锁文件并被解析；token 形状不符即判无效：解析并校验；shadow 启动时扫描锁文件：扫描；锁文件格式错误时跳过不 panic：扫描；从文件名取端口：提取端口；发现结果携带端口：发现；越界 pid：扫描
   那么 以下各条同时成立：
     - 扩展激活时写锁文件：五个字段齐备（`pid` / `workspace_folders` / `ide_name` / `transport` / `auth_token`）， `auth_token` 为 32 字符小写十六进制，`transport` 为 `ws`
     - token 形状不符即判无效：`is_valid()` 为假（JSON 本身能解析，但凭据形状不合格即整体不可用）
@@ -72,6 +73,7 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
     - 锁文件格式错误时跳过不 panic：整体返回成功且跳过该文件（不 panic、不中断启动）
     - 从文件名取端口：只有合法端口能取出；其余返回空（不把畸形名当端口）
     - 发现结果携带端口：返回的条目携带其端口
+    - 越界 pid：该锁被当作陈旧条目跳过（不可能存在的 pid 不能因为 `kill(-1, 0)` 成功而被判为存活）
 
 场景: 目录不存在是具名错误
   测试:

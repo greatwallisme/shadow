@@ -45,3 +45,7 @@ tempfile = "3"
 axum = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
+# The shared CDP harness group-kills each browser it launches (Chromium's
+# zygote tree outlives a direct-child kill), so the crate that compiles the
+# harness needs `libc` too.
+libc = "0.2"

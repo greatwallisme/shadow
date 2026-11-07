@@ -48,7 +48,7 @@ None.
 ## Source Trace
 
 - specs/generated/shadow-cli.spec.md：Rule `cli-serve-detach`
-- crates/shadow-cli/src/serve.rs（启动横幅、shutdown）、crates/shadow-cli/src/detach.rs
+- crates/shadow-cli/src/serve.rs（启动横幅、shutdown）、crates/shadow-cli/src/serve_detach.rs
 
 ## Open Questions
 

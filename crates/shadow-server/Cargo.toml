@@ -58,6 +58,10 @@ image = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+# The Web UI e2e harness group-kills each browser it launches: Chromium forks
+# a zygote/crashpad tree whose members outlive a direct-child SIGKILL and keep
+# writing into the profile directory, so the directory cannot be reclaimed.
+libc = "0.2"
 
 [lints]
 workspace = true

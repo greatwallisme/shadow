@@ -151,22 +151,38 @@ pub fn discover_lock_files() -> Vec<DiscoveredLock> {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // A pid is signed at the syscall boundary: a value above `i32::MAX`
+        // cannot be a real pid, and the cast would turn it into a NEGATIVE id
+        // that `kill` reads as a process GROUP (`-1` = "every process",
+        // which always succeeds) — the lock would then look live forever.
+        let Ok(signed) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
         // SAFETY: kill with signal 0 performs no action on the target
         // process; it only checks for existence/permission.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        unsafe { libc::kill(signed, 0) == 0 }
     }
     #[cfg(windows)]
     {
-        // SAFETY: OpenProcess with SYNCHRONIZE access is a read-only query.
+        // `SYNCHRONIZE` alone is enough to wait on a handle, and it is the
+        // LEAST privilege that suffices — a stronger mask (QUERY_INFORMATION)
+        // would fail for a process this user may not inspect.
+        // SAFETY: a process-access query; the handle is closed below.
         let handle = unsafe {
             windows_sys::Win32::System::Threading::OpenProcess(
-                windows_sys::Win32::System::Threading::SYNCHRONIZE,
+                windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
                 0,
                 pid,
             )
         };
         if handle.is_null() {
-            return false;
+            // A null handle means EITHER "no such pid" OR "live process this
+            // caller may not open" (another user, a higher integrity level).
+            // This function's documented contract is the conservative one:
+            // an unreadable answer is not evidence of death.
+            // SAFETY: no arguments; reads this thread's last error.
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return error == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         }
         // SAFETY: the handle was just opened and is not null.
         let waited =

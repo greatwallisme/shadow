@@ -19,8 +19,13 @@
 //! exists only in a browser, so "no browser here" would otherwise be
 //! indistinguishable from "the page is fine".
 
+use std::collections::VecDeque;
+use std::io::{BufRead as _, BufReader};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -71,10 +76,168 @@ pub fn browser_binary() -> Result<PathBuf, String> {
 /// A profile directory removed on drop, so a failing test leaks no temp dir.
 struct ProfileDir(PathBuf);
 
+/// How many times reclaiming a profile directory is retried, and the delay
+/// between attempts.
+///
+/// Chromium's helper processes (the crashpad handler writes into `Default`)
+/// outlive the browser by a few milliseconds, so an immediate `remove_dir_all`
+/// fails with "Directory not empty" even after the browser was killed and
+/// reaped: measured 2 of 5 launches left `Default` behind without a retry. The
+/// delay is bounded so a wedged helper cannot hang a test binary, and the
+/// budget (20 × 50 ms = 1 s) covers the observed lag by an order of magnitude.
+const PROFILE_RECLAIM_ATTEMPTS: usize = 20;
+const PROFILE_RECLAIM_DELAY: Duration = Duration::from_millis(50);
+
+/// A profile directory older than this cannot belong to a live test run.
+///
+/// Every run creates its directory at launch, so age — not process id — is
+/// the safe criterion: a run that is still working has a fresh directory.
+const STALE_PROFILE_AGE: Duration = Duration::from_hours(1);
+
+/// The prefix every profile directory this harness creates carries.
+pub const PROFILE_PREFIX: &str = "shadow-webui-e2e-";
+
+/// Reclaims profile directories under `root` whose age is at least `max_age`,
+/// and returns how many were removed.
+///
+/// Two conditions, both load-bearing: only this harness's prefix is touched
+/// (a `tmp` directory is shared with everything else on the machine), and only
+/// directories older than `max_age` are touched (a concurrently running test
+/// binary owns a fresh one). Taking the age as a parameter is what lets a test
+/// witness the age gate instead of trusting it.
+pub fn reclaim_profile_residue(root: &std::path::Path, max_age: Duration) -> usize {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with(PROFILE_PREFIX) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if modified.elapsed().is_ok_and(|age| age >= max_age)
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Reclaims profile directories left behind by earlier runs.
+///
+/// The bounded retry below loses the race whenever a helper outlives the
+/// window, and residue that is never revisited grows without bound: 13,528
+/// directories (474 MB of a 2 GB `tmpfs`) had accumulated before this sweep
+/// existed, which turns an unrelated test's `tmp` write into a failure. Run
+/// once per test binary, because the directory listing is not cheap.
+fn reclaim_stale_profiles() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        reclaim_profile_residue(&std::env::temp_dir(), STALE_PROFILE_AGE);
+    });
+}
+
+/// True when the directory no longer exists.
+fn reclaim(path: &std::path::Path) -> bool {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 impl Drop for ProfileDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        for attempt in 1..=PROFILE_RECLAIM_ATTEMPTS {
+            if reclaim(&self.0) {
+                return;
+            }
+            if attempt < PROFILE_RECLAIM_ATTEMPTS {
+                std::thread::sleep(PROFILE_RECLAIM_DELAY);
+            }
+            // Out of attempts: `reclaim_stale_profiles` picks this up on a
+            // later run instead of the directory leaking forever.
+        }
     }
+}
+
+/// The last lines the browser itself printed, kept bounded.
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+/// How many lines of browser stderr a failure message carries.
+const STDERR_TAIL_LINES: usize = 40;
+
+/// Reads a browser's stderr into the shared tail for the life of the pipe.
+///
+/// The pipe must be drained continuously: a full pipe would block the browser
+/// on its next write.
+fn drain_stderr(pipe: std::process::ChildStderr) -> StderrTail {
+    let tail = StderrTail::default();
+    let sink = Arc::clone(&tail);
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            let Ok(mut tail) = sink.lock() else { break };
+            if tail.len() >= STDERR_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    });
+    tail
+}
+
+fn stderr_tail_text(tail: &StderrTail) -> String {
+    tail.lock().ok().map_or_else(
+        || "unavailable".to_owned(),
+        |lines| {
+            if lines.is_empty() {
+                "empty".to_owned()
+            } else {
+                lines.iter().cloned().collect::<Vec<_>>().join(" | ")
+            }
+        },
+    )
+}
+
+fn child_state(child: &mut Child) -> String {
+    match child.try_wait() {
+        Ok(Some(status)) => format!("browser exited: {status}"),
+        Ok(None) => "browser still running".to_owned(),
+        Err(error) => format!("browser status unavailable: {error}"),
+    }
+}
+
+/// Kills a browser and everything it forked, then reaps the direct child.
+///
+/// A direct-child kill is not enough: Chromium forks a zygote plus helper
+/// processes, and those keep writing into the profile directory after their
+/// parent is SIGKILLed (measured: 543 of 2,050 profiles survived a bounded
+/// reclaim retry across 25 runs). Each browser therefore leads its own process
+/// group and is killed with `killpg`.
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        // The child was spawned with `process_group(0)`, so `pid` is also its
+        // group id; the conversion cannot lose a value because process ids are
+        // bounded well below `pid_t::MAX`.
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            //
+            // SAFETY: `killpg` is async-signal-safe, and the group named here
+            // is the one this harness created for its own child moments ago;
+            // it cannot name an unrelated group. A group that already exited
+            // yields ESRCH, which is ignored.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A live headless browser with one attached page target.
@@ -83,7 +246,8 @@ impl Drop for ProfileDir {
 /// failed assertion cannot leave a process or a temp dir behind.
 pub struct Browser {
     child: Child,
-    _profile: ProfileDir,
+    profile: ProfileDir,
+    stderr_tail: StderrTail,
     ws: Ws,
     session_id: String,
     next_id: u64,
@@ -92,8 +256,7 @@ pub struct Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate(&mut self.child);
     }
 }
 
@@ -106,9 +269,10 @@ impl Browser {
     /// will not start, its DevTools endpoint never appears, or the initial
     /// target cannot attach.
     pub async fn launch() -> Result<Self, String> {
+        reclaim_stale_profiles();
         let binary = browser_binary()?;
         let profile = ProfileDir(std::env::temp_dir().join(format!(
-            "shadow-webui-e2e-{}-{}",
+            "{PROFILE_PREFIX}{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -118,7 +282,12 @@ impl Browser {
             .await
             .map_err(|e| format!("create profile dir: {e}"))?;
 
-        let child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        // Lead its own process group so `terminate` can reach the zygote and
+        // helper processes a direct-child kill leaves behind.
+        #[cfg(unix)]
+        command.process_group(0);
+        command
             .arg("--headless=new")
             .arg("--no-sandbox")
             .arg("--disable-gpu")
@@ -138,26 +307,81 @@ impl Browser {
             .arg(format!("--user-data-dir={}", profile.0.display()))
             .arg("about:blank")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn browser: {e}"))?;
+            // The browser's own words are the only evidence a CDP connection
+            // reset can be attributed with; /dev/null would leave "connection
+            // reset by peer" naming no cause at all.
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return Err(format!("spawn browser: {error}")),
+        };
+        let stderr_tail = child
+            .stderr
+            .take()
+            .map_or_else(StderrTail::default, drain_stderr);
 
-        let port = wait_for_devtools_port(&profile.0).await?;
-        let ws_url = browser_ws_url(port).await?;
-        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("connect CDP: {e}"))?;
+        let started = async {
+            let port = wait_for_devtools_port(&profile.0).await?;
+            let ws_url = browser_ws_url(port).await?;
+            let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .map_err(|e| format!("connect CDP: {e}"))?;
+            Ok::<_, String>(ws)
+        }
+        .await;
+        let ws = match started {
+            Ok(ws) => ws,
+            Err(error) => {
+                // A browser that never became usable must not outlive the
+                // attempt: the old `?` left it running with nothing holding a
+                // handle to it.
+                let message = format!(
+                    "{error} ({}; browser stderr: {})",
+                    child_state(&mut child),
+                    stderr_tail_text(&stderr_tail)
+                );
+                terminate(&mut child);
+                return Err(message);
+            }
+        };
 
         let mut browser = Self {
             child,
-            _profile: profile,
+            profile,
+            stderr_tail,
             ws,
             session_id: String::new(),
             next_id: 0,
             errors: Vec::new(),
         };
-        browser.attach_target().await?;
-        Ok(browser)
+        match browser.attach_target().await {
+            Ok(()) => Ok(browser),
+            Err(error) => Err(browser.diagnose(&error)),
+        }
+    }
+
+    /// Completes a failure message with what the browser actually did.
+    ///
+    /// A bare CDP error hides whether the browser crashed, was killed, or is
+    /// still alive but wedged; its exit status and last stderr lines say
+    /// which.
+    fn diagnose(&mut self, context: &str) -> String {
+        format!(
+            "{context} ({}; browser stderr: {})",
+            child_state(&mut self.child),
+            stderr_tail_text(&self.stderr_tail)
+        )
+    }
+
+    /// The profile directory this browser writes into.
+    ///
+    /// Exposed so a test can assert the directory is reclaimed and that no
+    /// process still names it — the residue leak this harness had grew to
+    /// 13,528 directories (474 MB of a 2 GB `tmpfs`) before anything could
+    /// observe it.
+    #[must_use]
+    pub fn profile_path(&self) -> &std::path::Path {
+        &self.profile.0
     }
 
     async fn attach_target(&mut self) -> Result<(), String> {
@@ -275,9 +499,9 @@ impl Browser {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(format!(
+                return Err(self.diagnose(&format!(
                     "wait_for timed out after {timeout:?}: {expression}"
-                ));
+                )));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -407,21 +631,33 @@ impl Browser {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        self.ws
+        let sent = self
+            .ws
             .send(Message::Text(message.to_string().into()))
-            .await
-            .map_err(|e| format!("send {method}: {e}"))?;
+            .await;
+        if let Err(error) = sent {
+            return Err(self.diagnose(&format!("send {method}: {error}")));
+        }
 
         let mut budget = 2000_u32;
         loop {
             if budget == 0 {
-                return Err(format!("no reply to {method}"));
+                return Err(self.diagnose(&format!("no reply to {method}")));
             }
             budget -= 1;
-            let Some(frame) = self.ws.next().await else {
-                return Err(format!("CDP socket closed while awaiting {method}"));
+            let received = self.ws.next().await;
+            let frame = match received {
+                Some(Ok(frame)) => frame,
+                Some(Err(error)) => {
+                    return Err(self.diagnose(&format!("recv {method}: {error}")));
+                }
+                None => {
+                    return Err(
+                        self.diagnose(&format!("CDP socket closed while awaiting {method}"))
+                    );
+                }
             };
-            let Message::Text(text) = frame.map_err(|e| format!("recv {method}: {e}"))? else {
+            let Message::Text(text) = frame else {
                 continue;
             };
             let value: Value = match serde_json::from_str(&text) {
@@ -488,6 +724,41 @@ impl Browser {
             _ => {}
         }
     }
+}
+
+/// Pids whose command line still names `needle`.
+///
+/// Used to assert that releasing a browser left no process behind: the profile
+/// path is unique per launch, so any survivor names exactly this run.
+///
+/// Linux only: it reads `/proc`. macOS and Windows lose only this extra
+/// assertion — the profile directory check stays, and it is stronger there
+/// (an open handle blocks the deletion).
+///
+/// # Errors
+///
+/// Returns the read error when the process table itself is unreadable.
+#[cfg(target_os = "linux")]
+pub fn processes_naming(needle: &std::path::Path) -> Result<Vec<u32>, String> {
+    let needle = needle.to_string_lossy();
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if String::from_utf8_lossy(&cmdline).contains(needle.as_ref()) {
+            found.push(pid);
+        }
+    }
+    Ok(found)
 }
 
 /// Waits for the browser's `DevToolsActivePort` file and returns the port.

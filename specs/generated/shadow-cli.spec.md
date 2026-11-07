@@ -2850,7 +2850,15 @@ RFC 3986 百分号编码——配置 token 可能含 `&`、`/`、空格，原样
 Unix 用 `setsid` 并显式忽略 SIGHUP（会话管理器或 `kill -HUP` 仍能投递该信号，靠推理「没有控制终端」
 不足以保证存活）、Windows 用独立进程组 + `DETACHED_PROCESS`；stdin 接 `/dev/null`，stdout/stderr 追加
 到 `<project>/.shadow/serve.log`。父进程**先等子进程的启动行**再退出：token 由子进程生成，不读回
-日志就只能给出一个没有 token 的 URL；绑定失败时也不能打印一个没起来的服务地址。
+日志就只能给出一个没有 token 的 URL；绑定失败时也不能打印一个没起来的服务地址。这个 URL 从
+**该子进程自己的 sidecar** 读（`SHADOW_SERVE_READY_FILE`，父进程退出时删除），不从共享日志读：
+同一项目并发两次 `--detach` 会追加到同一个日志，字节偏移说不出读到的 `serving on` 是哪一次的子进程，
+读错就会把别人的 URL 配自己的 pid、并为一个没绑上端口的启动报成功。等待的上限是
+「坏启动能挂多久」的封顶，不是健康启动的估计值——serve 装配会等待每个已配置 MCP server 的握手，
+给健康但慢的启动发 SIGKILL 等于报告一次没发生的启动失败。日志里带 token，所以它是 `0600` 且
+**拒绝符号链接**（否则项目可以把子进程的 stdout 引到任意文件，再把它 chmod 成 `0600`）；收紧权限
+失败时必须出声，静默留下一个带凭据的可读文件是唯一不可接受的结果。启动行里的 token 只在
+**终端**里出现真实值；写进日志的那一份是脱敏占位符（`<redacted>`），见下文场景。
 
 场景: 父 shell 退出后 detached serve 仍可访问
   标签: critical
@@ -2860,33 +2868,60 @@ Unix 用 `setsid` 并显式忽略 SIGHUP（会话管理器或 `kill -HUP` 仍能
   假设 `shadow serve --detach --addr 127.0.0.1:0` 在临时项目目录启动
   当 父进程退出（命令返回）后访问横幅里的 URL
   那么 首页可打开；显式 SIGHUP 下仍存活并继续应答（SSH 断开的形状）；日志落在 `.shadow/serve.log`
-    且权限为 `0600`（日志里有带 token 的 URL）；SIGTERM 后进程退出且端口释放
+    且权限为 `0600`；父进程打印的 URL 来自该子进程自己的 sidecar 且 sidecar 在父进程退出后不再
+    存在；**日志里那一行是脱敏的**（token 位置是占位符）——这个文件从不轮转，配置 token 往往是
+    长期共享的，写进项目目录等于永久留凭据，真实 token 只经终端那一行交给操作者；SIGTERM 后进程
+    退出且端口释放
 
 ### Rule: cli-project-lock — 同一项目的可写进程互相看得见
 
 跨进程的存在性声明放在 `<project>/.shadow/project.lock/`，一个进程一个 JSON 条目。目录形态而不是
 单文件：第二个进程也要持锁，先退出的进程 Drop 只删自己的条目，不会把后来者的锁一起抹掉。
-PID 可复用，所以条目里带**进程起点**（Linux `/proc/<pid>/stat` 的 starttime）；pid 存活但起点不同
-视为 stale。SIGKILL 下没有用户态代码能执行，stale 清理放在下一次启动——这是唯一可行的释放点。
+PID 可复用，所以条目里带**进程起点**：Linux 用 `/proc/<pid>/stat` 的 starttime，macOS 用
+`proc_pidinfo(PROC_PIDTBSDINFO)` 的 `pbi_start_tvsec/usec`，Windows 用 `GetProcessTimes` 的创建
+`FILETIME`。三个平台都必须有：缺一个就退化成「只信 pid」，而 pid 被无关进程复用后，一条死条目会被
+永久当作活持有者（每次启动都报同一条幽灵冲突，且没有清除入口）。pid 还必须按有符号 id 校验（超出
+`i32` 的值在 `kill` 里会变成进程组号，`-1` 表示「所有进程」，这样一条垃圾条目会永远自称存活）；
+Windows 上 `OpenProcess` 失败必须读错误码区分「已死」与「无权限」，后者与 Unix 的 EPERM 同义，是
+**存活**。
+
+条目还带 **pid 命名空间身份**（Linux 是 `<boot-id>:<ns-inode>`，其余平台是主机名），文件名也带它。
+同一个 bind-mount 项目被容器与宿主同时打开时，两侧看到的 pid 是两套：宿主进程的 pid 在容器里要么
+不存在、要么是别人，按「不存在」把它删掉会抹掉一个仍在工作的进程的声明；两侧 pid 相同时，共享的
+`{pid}.json` 会让先退出的一方删掉另一方的条目。所以判定不了命名空间的条目一律按**存活**处理
+（advisory 锁的职责是报告可能的持有者），并且文件名不会互相覆盖。
+
+SIGKILL 下没有用户态代码能执行，stale 清理放在下一次启动——这是唯一可行的释放点，它同时清掉被 kill
+的写入者留下的 `<pid>.tmp` 暂存文件（否则目录永远非空，`remove_dir` 再也不会成功）。条目来自磁盘
+（项目可携带），它的字段进 stderr 与时间线，所以控制字符必须被替换——否则一条 OSC-52 序列就能改写
+操作者的剪贴板。
 冲突只提醒、不阻断：操作者可能就是要同时开两个面，工具的职责是让他知情。
 
-场景: 并发进程互相提醒且各自释放 等 7 项见证
+场景: 并发进程互相提醒且各自释放 等 10 项见证
   标签: critical
   测试:
     过滤: test_project_lock_second_holder_is_reported_not_blocked
     过滤: test_project_lock_stale_entry_is_reclaimed
+    过滤: test_project_lock_never_judges_a_foreign_namespace_entry
+    过滤: test_project_lock_reclaims_an_abandoned_temp_file
+    过滤: test_project_lock_entry_text_cannot_drive_the_terminal
     过滤: test_project_lock_release_removes_only_own_entry
     过滤: test_project_lock_skips_read_only_mode
     过滤: test_project_lock_unwritable_is_advisory_not_fatal
     过滤: test_project_lock_holders_project_structured_fields
     过滤: test_pty_project_lock_conflict_shows_on_timeline
   层级: 单元
-  假设 两个不同 pid 的持有者；一个 pid 已死的 stale 条目；只读模式（`permissions.mode = never`）；
+  假设 两个不同 pid 的持有者；`u32::MAX` 与 `u32::MAX - 1` 这样越界的 pid 条目；一条命名空间
+    为 `other-host`、pid 不可能存在的条目；一个被 kill 在 `write`/`rename` 之间留下的
+    `<pid>.tmp`；一条带 OSC-52 控制字符的条目；只读模式（`permissions.mode = never`）；
     `.shadow` 是文件的项目；一个在真实 pty 里启动、项目里已有存活条目的 TUI
   当 各自 acquire / 其中一个 drop / 新进程 acquire
-  那么 第二个持有者拿到冲突信息但 acquire 仍成功，两个条目都在；stale 条目被删除且不报冲突；
-    先退出的进程只删除自己的条目；`never` 模式不写锁；锁写不进去时返回带原因的 `Unavailable` 而
-    不是拒绝启动；TUI 时间线出现点名 `serve / ask` 的冲突提醒（stderr 被备用屏抹掉）
+  那么 第二个持有者拿到冲突信息但 acquire 仍成功，两个条目都在；越界 pid 的条目被删除且不报
+    冲突（旧实现把它算成「永远存活」）；异命名空间的条目被报为持有者且**从不被删除**（这个进程
+    无法判定它）；`.tmp` 残留被回收且空目录随之删除；条目文案里不含任何控制字符；先退出的进程只
+    删除自己的条目；`never` 模式不写锁；锁写不进去时返回带原因的 `Unavailable` 而不是拒绝启动；
+    TUI 时间线出现点名 `serve / ask` 的冲突提醒（stderr 被备用屏抹掉）
+
 
 
 ### Rule: cli-paste-editor — 粘贴不预归一，字节原样进编辑器
@@ -2989,16 +3024,36 @@ detached 子进程的冲突行由父进程从日志里转发，否则 `--detach`
 
 serve 的命令表与 TUI 从同一处来：`wire_custom_commands_into_dispatcher` 把 `.shadow/commands` 的
 markdown 与插件 `shadow.register_command` 的 Lua 绑定注册进一张表，菜单（`session_state.slash`）与
-提交时的执行都从这张表读，所以「列出来但跑不了」不可能成立。`/compact` 仍然走压缩轮而不是命令体；
-名字既不在表里也不是技能的，仍然拒绝而不是当提示词发出去。
+提交时的执行都从这张表读，所以「列出来但跑不了」不可能成立。这张表必须与 TUI 的**形状**一致：
+先装内置表（它是共享接线判断「保留名」的依据——空表对每个名字都答「空闲」，插件于是能在远程面
+抢下 `/compact`），再接上 `RenderCells`（markdown body 是模板；没有 cells 时 `dispatch` 原样返回
+body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模型），最后再把内置项摘掉
+（远程面不执行内置，菜单不得广告）。命令表的优先级也沿用交互面：**命令表压过同名技能**
+（`skill_line_override` 只在没有 dispatcher 认领该名时才展开技能）。`/compact` 仍然走压缩轮而不是
+命令体；名字既不在表里也不是技能的，仍然拒绝而不是当提示词发出去。
 
-场景: 插件命令在远程面装配并执行 等 2 项见证
+场景: 插件命令在远程面装配并执行 等 3 项见证
   标签: critical
   测试:
     过滤: test_serve_slash_judge_runs_plugin_commands
     过滤: test_serve_slash_judge_keeps_compact_and_refusals
+    过滤: test_serve_slash_judge_renders_markdown_template_variables
   层级: 单元
-  假设 一个临时项目，`.shadow/lua/planning/init.lua` 注册 `/plan` 并返回 `PLAN VIEW <args>`
-  当 用生产的装配函数建出命令表与菜单，然后判定 `/plan 2`、`/compact`、`/nope` 与一行普通文本
-  那么 `/plan 2` 的判定结果是 `PLAN VIEW 2`（Lua 体真的执行了）；菜单里出现 `plan`；`/compact`
-    仍是 `Compact`；`/nope` 被拒绝且提示里列出可用命令；普通文本原样通过
+  假设 一个临时项目，`.shadow/lua/planning/init.lua` 注册 `/plan` 并返回 `PLAN VIEW <args>`；
+    另有一个 `.shadow/commands/fix.md`，body 含 `${SHADOW_PROJECT_DIR}` 与 `${SHADOW_ARGUMENTS}`
+  当 用生产的装配函数建出命令表与菜单，然后判定 `/plan 2`、`/fix the login race`、`/compact`、
+    `/nope` 与一行普通文本
+  那么 `/plan 2` 的判定结果是 `PLAN VIEW 2`（Lua 体真的执行了）；`/fix the login race` 的展开里
+    出现真实项目目录与被提交的参数，且不残留任何 `${SHADOW_` 形式；菜单里出现 `plan` 与 `fix` 且
+    不含远程面跑不了的内置项；`/compact` 仍是 `Compact`；`/nope` 被拒绝且提示里列出可用命令；
+    普通文本原样通过
+
+场景: 内置名不能被插件占用
+  标签: critical
+  测试:
+    过滤: test_serve_slash_table_refuses_builtin_name_collisions
+  层级: 单元
+  假设 一个插件用 `shadow.register_command("compact", ...)` 注册同名命令
+  当 用生产的装配函数建出命令表与菜单
+  那么 该绑定被拒绝并给出「built-in owns that name」告警；命令表里没有 `compact`；菜单里
+    `compact` 只出现一次（仍指向压缩轮）

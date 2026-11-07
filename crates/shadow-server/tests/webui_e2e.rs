@@ -839,3 +839,124 @@ fn test_webui_harness_launches_with_deterministic_painting() {
          different glyph shapes into the same box"
     );
 }
+
+/// How many browsers the release test launches at once.
+///
+/// The leak this guards is a race, not a steady state: one browser killed on
+/// its own dies fast enough that a bounded reclaim retry still wins (measured:
+/// six consecutive single-browser runs green even with the group kill
+/// removed). Concurrency is what makes Chromium's helper processes outlive the
+/// window — 16 at once is what a test binary does on a 16-core machine, and it
+/// is where 543 of 2,050 launches left their profile behind before the release
+/// became group-scoped.
+const CONCURRENT_BROWSERS: usize = 16;
+
+#[test]
+fn test_webui_browser_release_leaves_no_process_or_profile() {
+    // The harness launches one browser per test, so anything it fails to
+    // release accumulates across runs. Measured on this machine before the
+    // release was group-scoped: 13,528 profile directories (474 MB of a 2 GB
+    // `tmpfs`) and, once the `tmpfs` filled, unrelated tests began failing.
+    //
+    // Both facts are asserted for EVERY browser: the directory is gone, and no
+    // process still names its unique path. A source-shape check for
+    // `process_group(0)` would instead pass while a helper process kept
+    // writing into the directory.
+    let rt = runtime();
+    let browsers: Vec<_> = rt.block_on(futures::future::join_all(
+        (0..CONCURRENT_BROWSERS).map(|_| Browser::launch()),
+    ));
+    let mut browsers: Vec<_> = browsers
+        .into_iter()
+        .map(|browser| browser.expect("launch browser"))
+        .collect();
+    let profiles: Vec<PathBuf> = browsers
+        .iter()
+        .map(|browser| browser.profile_path().to_owned())
+        .collect();
+    for profile in &profiles {
+        assert!(
+            profile.is_dir(),
+            "a launched browser must have created its profile directory at {}",
+            profile.display()
+        );
+    }
+
+    browsers.clear();
+
+    let mut reclaimed_failures = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut survivors = Vec::new();
+    for profile in &profiles {
+        if profile.exists() {
+            reclaimed_failures.push(profile.display().to_string());
+        }
+        #[cfg(target_os = "linux")]
+        match webui_e2e::processes_naming(profile) {
+            Ok(pids) if pids.is_empty() => {}
+            Ok(pids) => survivors.push(format!("{} by {pids:?}", profile.display())),
+            Err(error) => panic!("read the process table: {error}"),
+        }
+    }
+    assert!(
+        reclaimed_failures.is_empty(),
+        "releasing a browser must reclaim its profile directory; {} of {} survived: {:?}",
+        reclaimed_failures.len(),
+        profiles.len(),
+        reclaimed_failures
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        survivors.is_empty(),
+        "no process may outlive a released browser, but {} still name a \
+         profile directory: {:?}",
+        survivors.len(),
+        survivors
+    );
+}
+
+#[test]
+fn test_webui_stale_profile_residue_is_reclaimed_within_bounds() {
+    // Residue that is never revisited grows without bound (13,528 directories,
+    // 474 MB of a 2 GB `tmpfs`, before the sweep existed), so the sweep has to
+    // do two things right and each is asserted separately:
+    //
+    // * it must reclaim this harness's own leftovers, and
+    // * it must leave everything else alone — `tmp` is shared, and a
+    //   concurrently running test owns a directory that is not stale.
+    //
+    // The age bound is passed in rather than baked in: a zero bound proves the
+    // removal path works, a huge bound proves the age gate is a real gate
+    // instead of "delete everything with the prefix".
+    let root = tempfile::tempdir().expect("temp root");
+    let harness_dir = root
+        .path()
+        .join(format!("{}keep-me-not", webui_e2e::PROFILE_PREFIX));
+    let unrelated_dir = root.path().join("someone-elses-tmp-dir");
+    for dir in [&harness_dir, &unrelated_dir] {
+        std::fs::create_dir_all(dir).expect("create fixture dir");
+        std::fs::write(dir.join("payload"), b"x").expect("write payload");
+    }
+
+    let removed = webui_e2e::reclaim_profile_residue(root.path(), std::time::Duration::MAX);
+    assert_eq!(removed, 0, "no directory is older than `Duration::MAX`");
+    assert!(
+        harness_dir.is_dir(),
+        "a directory inside the age bound must survive: a concurrently running \
+         test binary owns a fresh profile"
+    );
+
+    let removed = webui_e2e::reclaim_profile_residue(root.path(), std::time::Duration::ZERO);
+    assert_eq!(
+        removed, 1,
+        "exactly the harness's own leftover is reclaimed"
+    );
+    assert!(
+        !harness_dir.exists(),
+        "stale residue with this harness's prefix must be reclaimed"
+    );
+    assert!(
+        unrelated_dir.is_dir(),
+        "the sweep must not touch a directory outside its own prefix: tmp is shared"
+    );
+}

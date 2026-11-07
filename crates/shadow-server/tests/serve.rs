@@ -5565,7 +5565,6 @@ async fn test_meta_publishes_project_lock_notice() {
         surface: surface.to_owned(),
         mode: mode.to_owned(),
         started_at: "2026-11-06T10:00:00+00:00".to_owned(),
-        cwd: "/tmp/project".to_owned(),
     };
     let busy = Arc::new(Fixture::single_reply().with_project_lock(vec![
         holder(101, "tui", "ask"),
@@ -5588,7 +5587,10 @@ async fn test_meta_publishes_project_lock_notice() {
     assert_eq!(holders[0]["surface"], "tui");
     assert_eq!(holders[0]["mode"], "ask");
     assert_eq!(holders[0]["started_at"], "2026-11-06T10:00:00+00:00");
-    assert_eq!(holders[0]["cwd"], "/tmp/project");
+    assert!(
+        holders[0].get("cwd").is_none() && !busy_meta.to_string().contains("/tmp/project"),
+        "the absolute project path never rides the unauthenticated face: {busy_meta}"
+    );
     assert!(
         !busy_meta.to_string().contains("\"t\""),
         "the token never rides the meta face: {busy_meta}"

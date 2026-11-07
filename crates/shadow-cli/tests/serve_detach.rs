@@ -11,6 +11,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+
 /// Kills a detached pid on drop, so a failed assertion leaks no server.
 struct DetachedGuard(Option<u32>);
 
@@ -80,12 +87,8 @@ fn alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, SYNCHRONIZE, WaitForSingleObject,
-        };
-        // SAFETY: SYNCHRONIZE is a read-only query; the handle is closed below.
-        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        // SAFETY: a process-access query; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
             return false;
         }
@@ -209,13 +212,38 @@ fn test_detached_serve_survives_parent_exit() {
 
     let log = root.join(".shadow").join("serve.log");
     let log_text = std::fs::read_to_string(&log).expect("the detached log exists");
-    // The log holds the startup URL (and therefore a configured token):
-    // owner-only is the readable boundary, not the project directory's umask.
+    // The log holds the startup URL: owner-only is the readable boundary, not
+    // the project directory's umask.
     assert_log_owner_only(&log);
     assert!(
         log_text.contains("shadow: serving on "),
         "the child's startup line lands in {}",
         log.display()
+    );
+    // But the DURABLE copy is redacted: nothing truncates or rotates this
+    // file, so a configured (long-lived, shared) token written here would live
+    // in the project directory forever. The operator gets the real URL from
+    // the parent's terminal line instead.
+    assert!(
+        !log_text.contains("detach-token"),
+        "the configured token never lands in the durable log: {log_text}"
+    );
+    assert!(
+        log_text.contains("token=%3Credacted%3E") || log_text.contains("token=<redacted>"),
+        "the durable line carries a placeholder: {log_text}"
+    );
+    // The URL the parent printed came from THIS child's sidecar, not from the
+    // shared log — and the sidecar (which carries the token) does not outlive
+    // the hand-off.
+    let sidecars: Vec<_> = std::fs::read_dir(root.join(".shadow"))
+        .expect("shadow dir reads")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("serve.ready."))
+        .collect();
+    assert!(
+        sidecars.is_empty(),
+        "the readiness sidecar is removed once the parent has the URL: {sidecars:?}"
     );
     assert!(
         alive(pid),

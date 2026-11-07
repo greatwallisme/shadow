@@ -8,8 +8,13 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 
 - `GET /`、`/app.js`、`/style.css` — 内嵌 Web UI（零构建 Vanilla JS，资产在 `shadow-webui`）
 - `GET /healthz` — 健康检查（无认证）
-- `GET /meta` — 进程级元信息（无认证，只带 `startup_profile` 与 `debug_level` 两个词）：
-  WebUI 用前者显示 Minimal 标记，用后者决定调试入口是否存在（`trace`/`verbose` 才有）
+- `GET /meta` — 进程级元信息（无认证，带 `startup_profile` / `debug_level` / `project_lock`）：
+  WebUI 用第一个显示 Minimal 标记，用第二个决定调试入口是否存在（`trace`/`verbose` 才有），
+  用第三个（REQ-SHADOW-052）在页面上显示同一项目里其他可写 shadow 进程——`project_lock` 是
+  结构化字段数组（pid / surface / mode / started_at），句子由浏览器 i18n 表翻译；无冲突时
+  是空数组。该面无凭据、无会话内容，锁列表由 CLI 装配时解析后注入，传输层不扫磁盘。字段集只取
+  横幅真正读到的那些：锁文件里的项目根不在其中——这个面无 token 门且 `--addr` 允许非回环，
+  发一个没有消费者的绝对路径就是纯泄露
 - `GET /ws?token=...` — 认证双向事件流（`auth.rs` `TokenAuth`；`token_auth_middleware` 前置于
   WS upgrade extractor，未认证拿不到升级）
 - `GET /metrics?token=...` — 进程资源快照（REQ-SHADOW-047-SERVE）：与 `/ws` 同一

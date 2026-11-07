@@ -5191,7 +5191,6 @@ fn test_project_lock_banner_renders() {
         surface: surface.to_owned(),
         mode: mode.to_owned(),
         started_at: "2026-11-06T10:00:00+00:00".to_owned(),
-        cwd: "/tmp/project".to_owned(),
     };
 
     let busy = rt.block_on(start_serve_with_project_lock(vec![
