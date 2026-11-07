@@ -164,6 +164,17 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   那么 两者逐字节镜像；web / mcp / dream / memory 各段都在样例里有说明；mcp 段明确劝阻
     使用 `latest` 标签（浮动标签会让同一配置在不同时间拉到不同 server）
 
+场景: 样例的活跃键面与文档一致
+  测试:
+    过滤: test_sample_config_active_keys_match_documented_shape
+  层级: 守卫
+  假设 内置样例（以及与之字节镜像的 `shadow.toml.example`）
+  当 解析成 TOML 表，并与文档声明的活跃键面比对
+  那么 活跃键恰为 project.name、provider.default、provider.deepseek.model、effort.default
+    四项（外加空的 `[include]` 段）；其余键一律是注释。注释改写可能把一行键提升到上一个
+    段（段头被注释掉、键还留着），这种偏移不会被 loader 往返测试发现——`[include]` 在加载
+    前就被摘掉，落进去的键静默加载成功——所以判定必须看解析后的键面
+
 <!-- 来源: shadow-234 代理与凭据次序 -->
 
 ### Rule: cli-env-order — 代理与凭据的注入次序

@@ -1,279 +1,266 @@
-# shadow.toml —— 本项目的 shadow 配置，由 `shadow config --init` 生成，可随意修改。
-#
+# shadow.toml —— 本项目的 shadow 配置，由 `shadow config --init` 生成，可自行修改。
+
 # == 配置从哪里来 ==
-# shadow 启动时按固定顺序读取六层配置并合并，排在前面的会被后面的覆盖：
-#   1. 出厂默认值（编译在程序里）
-#   2. 管理策略文件：路径由环境变量 SHADOW_POLICY_FILE 指定（企业统一管控才用得到）
-#   3. 全局配置：Linux/macOS 在 ~/.shadow/shadow.toml；Windows 在
-#      %USERPROFILE%\.shadow\shadow.toml。对你机器上所有项目生效
-#   4. 项目配置：就是本文件，随 git 提交，对团队所有人生效
-#   5. 个人私有配置：在本文件旁边建一个隐藏目录 .shadow.local（名字以点开头，
-#      平时不显示），里面放一个同样格式的 shadow.toml。密钥等私密配置放这里；
-#      shadow 不会自动忽略它，请自行把 .shadow.local/ 加进项目的 .gitignore
-#   6. 环境变量：SHADOW_* 开头的变量，优先级最高
-#
-# == 哪些键不许写进本文件 ==
-# 凡是能改变安全行为的键，下文都标注了「安全键」。因为本文件要进 git、全团队可见，
-# 安全键写在这里不会生效，加载时会直接剥掉。它们只能写在第 3 层全局配置或第 5 层
-# .shadow.local/shadow.toml 里；注意 .shadow.local 里的安全键还要求本项目受信
-# （见下面 [project] 段的说明）。
+# shadow 启动时按固定顺序读取六层配置，后读的覆盖先读的：
+#   1. 出厂默认值（编译进程序）
+#   2. 管理策略文件：路径由环境变量 SHADOW_POLICY_FILE 指定（集中管控时使用）
+#   3. 全局配置：Linux / macOS 为 ~/.shadow/shadow.toml，Windows 为
+#      %USERPROFILE%\.shadow\shadow.toml，对全部项目生效
+#   4. 项目配置：本文件，随 git 提交，对团队全部成员生效
+#   5. 个人配置：本文件同目录下 .shadow.local/ 中的 shadow.toml，存放密钥等不共享的值
+#   6. 环境变量：SHADOW_* 前缀，优先级最高
+# shadow 不会自动忽略 .shadow.local/，需要时自行写入项目 .gitignore。
 
+# == 安全键 ==
+# 能改变安全行为的键在下方各段标注为「安全键」。本文件随 git 提交、对全团队可见，
+# 因此安全键写在项目层不生效：加载时剥离该键并给出警告。
+# 安全键可写在全局配置层或个人配置层；个人配置层中的安全键还要求本项目受信。
+
+# == 基础配置 ==
+
+# ---- 项目 ----
 [project]
-# 项目名，展示用。
-name = "my-project"
-# shadow 默认不信任任何项目：设置环境变量 SHADOW_TRUST_PROJECT=1 才算受信。
-# 不受信时有三样东西不生效：本项目的 AGENTS.md / CLAUDE.md 不注入给模型、
-# 项目里的敏感内容不读取、.shadow.local 里的安全键不生效。受信后三样才打开。
+name = "my-project" # 项目名，仅用于展示
 
+# 项目默认不受信；设置 SHADOW_TRUST_PROJECT=1 后本项目受信。受信前以下三项不生效：
+# 本项目的 AGENTS.md / CLAUDE.md 不注入模型上下文、项目内的敏感内容不读取、
+# 个人配置层中的安全键不生效。
+
+# ---- 配置引入 ----
+# 需要拆分配置时列出要引入的 TOML 文件；路径相对本文件所在目录。
+# 绝对路径、以 .. 跳出项目目录、嵌套超过四层均被拒绝。
+# 数组中靠后的文件覆盖靠前的，本文件覆盖全部被引入文件。
 [include]
-# 想把配置拆成多个文件时，在这里列出要引入的 toml 文件。路径相对本文件所在目录，
-# 不允许绝对路径、也不允许 .. 跳出项目目录，最多嵌套四层；数组里排后的覆盖排前的。
-# 被引入文件的格式和本文件完全一样，例如 team.toml 的内容可以是：
-#   [sandbox]
-#   enabled = true
-# files = ["team.toml"]
+# files = ["team.toml"] # 被引入文件与本文格式相同
 
+# == 模型与推理 ==
+
+# ---- 模型服务商 ----
+# 安全键：api_key、api_key_env、auth_file、keyring 与 base_url 只能写在全局配置或个人
+# 配置层；项目层写入会被剥离并给出警告。其余键项目层可配置。
 [provider]
-# 默认使用哪家模型厂商：deepseek / openai / anthropic 三选一，写别的会启动报错。
-default = "deepseek"
-# ---- 客户端自我介绍（可选，两家以上共用） ----
-# 有些模型服务要求调用方在 HTTP 头上表明自己是谁（例如 OpenCode Go 要求
-# 客户端使用自己的 User-Agent，而不是通用 SDK 的名字），并给每个对话一个
-# 稳定会话 ID 以便它复用 prompt cache。这两个键是客户端属性，写在本段对
-# 三家厂商一起生效；不写就什么都不发（保持原来的请求形状）。
-# User-Agent 原文，例如 "shadow/0.10.0"。
-# user_agent = "shadow/0.10.0"
-# 承载会话 ID 的头名，值自动为 ses_<本会话 id>。OpenCode Go 用
-# x-opencode-session；重试与标题/压缩摘要等内部请求都带同一个值。
-# 注意：本段是顶层 [provider]，写进 [provider.deepseek] 这类厂商段不生效
-# （启动会报错指路）；content-length / host / authorization 这类 shadow 自己
-# 会设置的头名也不允许，同样在启动期报错。
-# session_header = "x-opencode-session"
+default = "deepseek" # 可选 deepseek | openai | anthropic；其他值启动时报错
 
+# 客户端身份（可选，对本段列出的全部服务商生效）。部分服务要求在 HTTP 头中表明调用方
+# 身份，并为每个会话提供稳定 ID 以复用缓存；两项都不设置时不发送相关内容，请求形状不变。
+# user_agent = "shadow/0.10.0"          # User-Agent 原文
+# session_header = "x-opencode-session" # 承载会话 ID 的头名，值为 ses_<会话 id>
+# 两个键只在顶层 [provider] 生效，写入 [provider.deepseek] 等厂商段启动时报错。
+# shadow 自行设置的头（content-length / host / authorization 等）同样不允许，启动时报错。
+
+# ---- DeepSeek ----
 [provider.deepseek]
-# 这个厂商用的模型名。
-model = "deepseek-v4-flash"
-# 服务地址，默认官方 API。base_url 是安全键：项目层 shadow.toml 写了会被
-# 剥离（启动时有 warning）；要改地址请写进下方 .shadow.local 层（见
-# 「方式二」），或全局/受信本地层。
-# base_url = "https://api.deepseek.com/v1"
-# ---- 模型的两个容量参数（不写就用 shadow 内置的官方默认值）----
-# 上下文窗口（token 数）。shadow 按它决定什么时候自动压缩会话。内置默认值
-# 取自各厂商公开规格：DeepSeek 为 1000000（即 1M），OpenAI 兼容端点为
-# 128000，Anthropic 为 1000000。你用的模型或网关和默认值不符时才需要改，
-# 例如给 DeepSeek 配一个更保守的窗口：
-# context_window = 500000
-# 单次回复最多生成多少 token（输出上限）。注意这条与上一条不同：不写时
-# DeepSeek/OpenAI 兼容端点根本不会发送这个参数、由服务端用自己的默认值；
-# Anthropic 的接口必填这个字段，不写时用其内置默认值 128000。想自己钳住
-# 输出长度时才写，例如：
-# max_output_tokens = 65536
-# 注意：Anthropic 按各模型自身的输出上限校验这个字段，内置默认值 128000
-# 只对 Claude Sonnet 5 一类大输出上限的模型安全；你的模型上限更小（例如
-# Haiku 档只有 8192）时必须显式设置，否则每个请求都会被整批拒绝。
-# ---- 重试次数（不写就用默认值 3）----
-# 「派发层」重试：连接失败、429 / 503 这类瞬时错误时，首次请求之后最多
-# 再补发几次。0 表示不补发，但仍会发一次、把真实错误报出来。
-# max_retries = 3
-# 「流中段」重试：响应流已开始后被空闲看门狗掐断 / 传输中断 / 5xx 时的
-# 重连预算。每轮请求各自享有完整预算——上一轮用掉多少不影响下一轮；
-# 界面上 "reconnecting (attempt n/max)" 的 max 就是它。同一预算也传给
-# task 派生的子代理与记忆子代理（子代理不再回落到内置值 3）。
-# stream_max_retries = 3
-# ---- API 密钥怎么配 ----
-# 方式一（最省事）：什么都不写，直接设环境变量再启动：
-#   export DEEPSEEK_API_KEY=sk-xxx   # openai 用 OPENAI_API_KEY；anthropic 用 ANTHROPIC_API_KEY
-# 方式二：写进 .shadow.local/shadow.toml。注意它是完整配置文件，段头不能省：
-#   [provider.deepseek]
-#   api_key = "sk-xxx"
-#   base_url = "https://gateway.example.com/api/v3"   # 自建网关/代理时才改
-#   model = "deepseek-v4-flash"
-#   且启动前需 export SHADOW_TRUST_PROJECT=1：密钥是安全键，项目不受信时
-#   本地层里的它会被忽略（启动时会看到对应的 warning 提示）。
-# 方式三：想用别的环境变量名，就在上面位置改成 api_key_env = "MY_DEEPSEEK_KEY"；
-#   一旦写了，该变量就必须已设置，否则启动报错。
-# 方式四：api_key_env 不方便时用 auth_file = "creds.toml"。只有这种凭证文件
-#   才是「一行式」裸键格式——文件内容就一行：api_key = "sk-xxx"
+model = "deepseek-v4-flash" # 模型名
+# base_url 是安全键，项目层写入会被剥离并给出警告；修改地址请写入全局配置或个人配置层。
+# base_url = "https://api.deepseek.com/v1" # 默认值
 
-# 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补
-# base_url 时同样只在 .shadow.local/全局层写（安全键，项目层会被剥离）。
+# 模型容量不设置时使用内建默认值。context_window 为上下文窗口（token），决定自动压缩的
+# 触发预算；内建默认值按厂商公开规格：DeepSeek 1000000、OpenAI 兼容端点 128000、
+# Anthropic 1000000。仅当所选模型或网关与默认值不一致时需要设置。
+# context_window = 500000
+#
+# max_output_tokens 为单次回复的输出上限。不设置时 DeepSeek 与 OpenAI 兼容端点不发送该
+# 参数，由服务端使用自身默认值；Anthropic 接口必填该字段，不设置时取内建默认值 128000。
+# Anthropic 按各模型自身的输出上限校验该字段，128000 仅适用于 Sonnet 一类大输出模型；
+# 模型上限更小时（如 Haiku 档的 8192）必须显式设置，否则请求被拒绝。
+# max_output_tokens = 65536
+
+# 重试预算不设置时均为 3。max_retries 为派发层重试次数：连接失败、429、503 等瞬时错误后，
+# 首次请求之外的重发次数；0 表示不重发，首次请求仍会发出并如实报告错误。
+# max_retries = 3
+# stream_max_retries 为流中段重试预算：响应流开始后因空闲超时、传输中断或 5xx 中断时的
+# 重连次数。每个请求轮次各自享有完整预算，上一轮的消耗不影响下一轮；界面上的
+# "reconnecting (attempt n/max)" 中的 max 即该值。同一预算也适用于 task 子代理与记忆子代理。
+# stream_max_retries = 3
+
+# 密钥配置四选一：
+#   1. 设置环境变量后启动：DEEPSEEK_API_KEY（openai 用 OPENAI_API_KEY，
+#      anthropic 用 ANTHROPIC_API_KEY）。
+#   2. 写入个人配置 .shadow.local/shadow.toml。该文件是完整配置，需要保留段头：
+#        [provider.deepseek]
+#        api_key = "sk-xxx"
+#        base_url = "https://gateway.example.com/api/v3" # 仅在自建网关或代理时设置
+#        model = "deepseek-v4-flash"
+#      密钥是安全键；写入个人配置层前需设置 SHADOW_TRUST_PROJECT=1，否则该键被忽略
+#      并给出警告。
+#   3. 使用其他环境变量名：api_key_env = "MY_DEEPSEEK_KEY"。设置后该变量必须存在，
+#      否则启动报错。
+#   4. 使用凭证文件：auth_file = "creds.toml"。凭证文件只支持单行裸键格式，内容为
+#        api_key = "sk-xxx"
+
+# ---- OpenAI 兼容端点 ----
 # [provider.openai]
-# base_url = "https://api.openai.com/v1"   # 默认即此地址，接第三方兼容服务时改
+# base_url = "https://api.openai.com/v1" # 默认值；接入第三方兼容服务时修改
 # model = "gpt-5"
 
+# ---- Anthropic ----
 # [provider.anthropic]
-# base_url = "https://api.anthropic.com"   # 默认即此地址
+# base_url = "https://api.anthropic.com" # 默认值
 # model = "claude-sonnet-5"
 
+# 切换服务商：修改 provider.default 并取消对应段的注释。base_url 是安全键，
+# 修改时只能写入全局配置或个人配置层。
+
+# ---- 思考深度 ----
 [effort]
-# 思考深度四档：low / medium / high / max。medium 即默认值，不写效果相同。
-default = "medium"
-# 同一个档位在各家的传法不同：
-# - DeepSeek 与 OpenAI 兼容端点转成 reasoning_effort 参数；DeepSeek 四档全支持，
-#   OpenAI 官方没有 max 这一档，选了会被降成 high
-# - Anthropic 没有 reasoning_effort，改为按档位设定 thinking.budget_tokens 预算
+default = "medium" # 可选 low | medium | high | max
 
-# ---- 整轮回答的最长时限（可选，默认不限）----
-# shadow 默认不给一轮回答设总时限：一轮要跑多久由模型和工具自己决定，
-# 卡死的网络请求另有流空闲超时兜底。想强制「一轮最多 N 秒」时，取消下面
-# 两行注释（注意必须连 [agent] 段头一起放开，否则键会落进上面 [effort] 段、
-# 静默不生效）；写 0 等于不限。
+# 同一档位在各服务商的传法：DeepSeek 与 OpenAI 兼容端点映射为 reasoning_effort 参数，
+# DeepSeek 支持四档，OpenAI 官方不支持 max，该档降级为 high；Anthropic 无
+# reasoning_effort 参数，按档位设置 thinking.budget_tokens。
+
+# ---- 回合时限 ----
+# 默认不限制单轮回答的总时长，网络卡死由流空闲超时兜底；设置后该轮回答在指定秒数后中止，
+# 0 表示不限。取消注释时需连同段头 [agent] 一起取消，否则键会落入上一个段并静默不生效。
 # [agent]
-# turn_timeout_secs = 1800
-# subagent_turn_timeout_secs = 600  # 单个 task 子代理的回合时限（0=显式不限）
+# turn_timeout_secs = 1800         # 单轮回答上限（秒）
+# subagent_turn_timeout_secs = 600 # 子代理回合上限（秒，0 不限）
 
-# ---- 子代理并发与嵌套深度----
+# ---- 子代理 ----
 # [agents]
-# subagent_concurrency = 4          # 同时运行的 task 子代理上限（正整数）
-# max_depth = 1                     # 嵌套深度上限：1 = 子代理不能再派生孙代理（默认）
+# subagent_concurrency = 4 # 同时运行的 task 子代理上限（正整数）
+# max_depth = 1            # 嵌套深度上限；1 表示子代理不能再派生孙代理
 
-# ---- 附加工作目录（把其他目录放进工具可触达面）----
-# [workspace]
-# additional_directories = ["/home/me/shared-lib"]   # 与 --add-dir flag 同效；
-#   注意：这是安全键，项目层写了会被剥离，只能放全局或 .shadow.local 层；
-#   运行中也可以用 /add-dir 斜杠命令临时追加
-
-# ---- 自动压缩的档位----
+# ---- 自动压缩 ----
 # [compaction]
-# collapse_model = "deepseek-v4-flash"   # 压缩摘要用的模型（不写沿用会话模型）
-# collapse_stage_tokens = 70000          # 压缩分阶段启动阈值（token）
+# collapse_model = "deepseek-v4-flash" # 摘要模型；不设置时沿用会话模型
+# collapse_stage_tokens = 70000        # 分阶段压缩的启动阈值（token）
 
-# ---- 任务列表提醒开关----
+# ---- 任务列表提醒 ----
 # [todo]
-# reminder_enabled = true           # 回合末提醒未完成任务（默认开；false 关闭）
+# reminder_enabled = true # 回合结束时提醒未完成任务；false 关闭
 
+# == 网络与执行 ==
 
-# ---- 网络代理（安全键，只能放全局配置或 .shadow.local）----
-# 需要代理才能连模型或访问网页时配置。不写这里也没关系：设置了
-# HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量同样生效。
-# 选择规则：配置了 [proxy] url 就用它；否则用环境变量；两者都没有就直连。
-# 代理连不上会直接报错，不会悄悄改走直连（避免绕过公司出口策略）。
-# 本机回环（localhost / 127.0.0.1 / ::1）默认直连，不会被送进代理。
-# 协议：http:// https:// socks5:// socks5h://
-#   socks5  = 本地解析域名后再交给代理
-#   socks5h = 域名交给代理解析（Clash 的 7890 端口两种都支持）
-# 凭据三种写法：
-#   url = "http://user:pass@proxy.corp:8080"          直接写
-#   url = "http://${PROXY_USER}:${PROXY_PASS}@proxy:8080"   取环境变量
-#   url = "vault://user/proxy-url"                    存进 vault（整串引用）
-# 没有密码的代理直接写 "http://proxy.corp:8080" 即可。
-# 代理只影响 shadow 自己；bash / MCP / LSP / hooks 子进程不会继承。
+# ---- 网络代理 ----
+# 需要经代理访问模型或网页时配置；未配置本段时读取 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY。
+# 取值顺序：本段 url > 环境变量 > 直连。代理不可用时报错，不回落到直连；回环地址
+# （localhost / 127.0.0.1 / ::1）始终直连。
+# 协议：http | https | socks5 | socks5h；socks5 在本地解析域名，socks5h 由代理解析。
+# 凭据：直接写入 url，或用 ${VAR} 引用环境变量，或用 vault:// 整串引用。
+# 生效范围：仅作用于 shadow 自身，bash / MCP / LSP / hooks 子进程不继承。
+# 安全键：只能写在全局配置或个人配置层；项目层会被剥离并给出警告。
 # [proxy]
-# url = "http://proxy.corp:8080"
-# no_proxy = "localhost,127.0.0.1,.corp"   # 可选；不写沿用 NO_PROXY 环境变量
+# url = "http://proxy.corp:8080"         # 代理地址
+# no_proxy = "localhost,127.0.0.1,.corp" # 直连名单；不设置时读取 NO_PROXY
 
-# ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
-# 注意：取消注释时必须连下面的段头 [permissions] 一起放开，
-# 否则这些键会落进上面的 [effort] 段、静默不生效：
-# [permissions]
-# mode = "ask"                     # allow 放行一切不再询问；ask 危险命令先征求同意（默认）；never 全部拒绝
-# 追加的权限规则文件，相对启动 shadow 时所在的目录；当前目录下的 shadow.rules
-# 存在时即使不配这里也会自动读它。规则文件是 toml，内容例如：
+# ---- 工具审批 ----
+# 安全键：mode 与 autoMode 只能写在全局配置或个人配置层；项目层写入会被剥离并给出警告。
+# 取消注释时需连同段头 [permissions] 一起取消，否则键会落入上一个段并静默不生效。
+# rules_files 不是安全键，项目层可配置；它列出追加的权限规则文件，路径相对启动 shadow
+# 时的目录。当前目录下的 shadow.rules 无需配置即自动读取。规则文件为 TOML：
 #   allow = ["git status", "cargo test"]
 #   deny = ["rm -rf"]
+# [permissions]
+# mode = "ask" # allow 全部放行 | ask 危险命令先征求同意（默认）| never 全部拒绝
 # rules_files = ["my.rules"]
-# 其余安全键还有：permissions.autoMode、tools.bash.command_prefix、audit.*、sandbox.force
+# 其他安全键：tools.bash.command_prefix、audit.*
 
-# ---- 沙箱（安全键，只能放全局配置 ~/.shadow/shadow.toml 或受信的 .shadow.local）----
-# 这一整段是安全键：项目目录下的 shadow.toml 写 [sandbox] 会被剥离并记一条
-# violation（未受信项目不能关掉操作员开的隔离）。要启用沙箱，把下面的配置
-# 放进你的全局 shadow.toml。
+# ---- 沙箱 ----
+# 仅 Linux 支持。安全键：enabled 与 mode 只能写在全局配置或个人配置层；项目层写入会被
+# 剥离并给出警告。writable、readonly 与 image 不是安全键，项目层可配置。
+# 未设置 mode 时等同 local_direct，命令直接执行，不做隔离。mode 取以下值之一：
+# local_direct 直接执行 | bubblewrap 进程与文件系统隔离 | container 容器隔离。
+# image 仅 container 模式需要，例如 "docker.io/library/alpine:3"。
 # [sandbox]
-# 是否把命令执行关进沙箱。注意：只把 enabled 改成 true 还不够隔离——
-# 不写 mode 时等价于 local_direct（命令照样直接跑）。要真隔离需同时指定：
-#   mode = "bubblewrap"   用系统的 bwrap 工具做进程与文件系统隔离
-#   mode = "container"    跑进容器镜像（必须配 image）
-# v1 仅支持 Linux。
-# enabled = false
-# writable / readonly 列出沙箱内允许访问的目录，必须写绝对路径
-# （bwrap 模式遇到相对路径会启动报错）。沙箱里只有列出的这些路径能碰，
-# 访问之外的路径会被拦截。例子：
-# mode = "bubblewrap"
-# writable = ["/home/me/code/my-project"]
-# readonly = ["/opt/datasets"]
-# bubblewrap 模式无需（也不应）把 /usr /lib 等系统目录写进 readonly：
-# shadow 会自动以只读方式挂载这些目录（/usr /bin /sbin /lib /lib64 里
-# 存在的），工具二进制开箱可用且宿主系统在沙箱内不可改。readonly 只用于
-# 追加你自己的数据目录。
-# image = ""                       # 仅 container 模式需要，例如 "docker.io/library/alpine:3"
+# enabled = false # 是否在沙箱中执行命令
+# mode = "local_direct"
+# writable = ["/home/me/code/my-project"] # 沙箱内可写目录，必须为绝对路径
+# readonly = ["/opt/datasets"] # 沙箱内只读目录，必须为绝对路径
+# image = ""
+# bubblewrap 模式自动以只读方式挂载 /usr /bin /sbin /lib /lib64（存在时），工具二进制
+# 可直接使用；readonly 仅用于追加数据目录。未列出的路径在沙箱内不可访问。
 
-# ---- 网页搜索（安全键，只能放全局配置或 .shadow.local）----
-# 配了密钥才会启用 web_search 工具；不配则模型看不到它。web_fetch 抓网页
-# 不需要密钥、恒可用。两家供应商二选一：Tavily（海外）或博查 Bocha（国内）。
-# 本节三个键（api_key/api_key_env/base_url）都是安全键：base_url 决定密钥
-# 发往哪个端点，与密钥同级防护，项目层 shadow.toml 写了会被忽略。
+# ---- 附加工作目录 ----
+# 安全键：只能写在全局配置或个人配置层；项目层会被剥离并给出警告。
+# 与 --add-dir 参数同效；会话内可用 /add-dir 命令追加。
+# [workspace]
+# additional_directories = ["/home/me/shared-lib"]
+
+# ---- 网页搜索 ----
+# web_search 工具需要密钥，未配置时模型不可见；web_fetch 无需密钥，始终可用。
+# 安全键：api_key、api_key_env 与 base_url 只能写在全局配置或个人配置层；项目层写入会被
+# 剥离并给出警告（base_url 决定密钥发往的端点，与密钥同级）。provider 不是安全键。
 # [web.search]
-# provider = "tavily"              # tavily | bocha；两家都配密钥时必填，只配一家可省
+# provider = "tavily" # tavily（海外）| bocha（国内）；两家都配置密钥时必填
 # [web.search.tavily]
-# api_key_env = "TAVILY_API_KEY"   # 密钥环境变量名（推荐，优先于明文）
-# api_key = "tvly-xxx"             # 或明文密钥（不推荐，须放 .shadow.local 或全局层）
-# base_url = "https://api.tavily.com/search"   # 自建网关/代理时才改
+# api_key_env = "TAVILY_API_KEY" # 密钥所在环境变量（优先于明文）
+# api_key = "tvly-xxx" # 明文密钥，不推荐
+# base_url = "https://api.tavily.com/search" # 仅自建网关或代理时修改
 # [web.search.bocha]
 # api_key_env = "BOCHA_API_KEY"
 # api_key = "sk-xxx"
-# base_url = "https://api.bochaai.com/v1/web-search"   # 备用域名 api.bocha.cn
+# base_url = "https://api.bochaai.com/v1/web-search" # 备用域名 api.bocha.cn
 
-# ---- 遥测与崩溃上报（安全键，只能放全局配置或 .shadow.local）----
-# 两项默认全关（零遥测是默认行为，不需要你做任何事）。
+# == 观测 ==
+
+# ---- 遥测与崩溃上报 ----
+# 安全键：整段只能写在全局配置或个人配置层；项目层写入会被剥离并给出警告。
+# 两项默认关闭；未做任何配置时不上报任何数据。
 # [telemetry]
-# enabled = false                  # 用量遥测
-# crash_reports = false            # 崩溃报告
+# enabled = false       # 用量遥测
+# crash_reports = false # 崩溃报告
 
-# ---- 调试（发射 + 采样/检测/incident，全部本地文件，零外发）----
-# 一张表管全部调试面。产物落在项目下 .shadow/debug/（events.jsonl / metrics /
-# incidents / logs），项目目录不可写时不落盘、提示一次、进程照常运行。
-# 档位：off 全关；silent 机制装配但一行不发（默认）；trace 每个决策点一行；
-# verbose 再加物理载荷摘要。headless 的 `--debug` 只能把档位抬到 trace。
-# `shadow stats` 读 metrics，`shadow doctor` 看 incident，SIGUSR2 手动抓 incident，
-# panic 自动落 crash bundle。TUI 时间线不渲染任何调试行：用 /debug 面板。
+# ---- 调试 ----
+# 全部产物为本地文件，不向外发送。产物根为项目下的 .shadow/debug/，包含 events.jsonl、
+# metrics、incidents 与 logs；项目目录不可写时不写入磁盘，提示一次后继续运行。
+# 档位：off 关闭全部发射 | silent 机制装配但不发送（默认）| trace 每个决策点一行 |
+# verbose 在 trace 之外附加物理载荷摘要。headless 模式的 --debug 只能把档位提升到 trace。
+# 读面：shadow stats 读 metrics，shadow doctor 看 incident，SIGUSR2 手动触发 incident，
+# panic 自动写入 crash bundle。TUI 时间线不渲染调试行，使用 /debug 面板查看。
+# 安全键：仅 dir 一项，只能写在全局配置或个人配置层；项目层写入会被剥离并给出警告。
+# 其余键项目层可配置。
 # [debug]
-# enabled = true                 # 采样/检测机制总开关
-# level = "silent"               # off / silent / trace / verbose
-# dir = ".shadow/debug"          # 产物根（相对项目根；绝对路径原样使用）
-# sample_interval_ms = 1000      # 采样间隔
-# stall_cpu_milli_pct = 50000    # 自旋判定：单核占用阈值（千分比，50000=半核）
-# stall_secs = 10                # 自旋判定：持续秒数
-# cpu_sustained_secs = 30        # 持续高 CPU 告警：平均窗口秒数（阈值同上，不要求事件停滞）
-# rss_growth_mb_per_min = 50     # 内存增长告警斜率
-# loop_lag_ms = 500              # 事件循环卡顿告警阈值
-# incidents_keep = 20            # incident 保留数
-# metrics_keep_days = 7          # metrics 文件保留天数
-# ring_samples = 1800            # 采样环容量（1s 节拍下 30 分钟）
-# ring_logs = 2048               # 日志环行数（incident bundle 携带）
-# capture_stacks = true          # 告警时抓热线程栈（未武装时捕获拒绝发送）
+# enabled = true              # 采样与检测机制总开关
+# level = "silent"            # off | silent | trace | verbose
+# dir = ".shadow/debug"       # 产物根；相对项目根，绝对路径原样使用
+# sample_interval_ms = 1000   # 采样间隔（毫秒）
+# stall_cpu_milli_pct = 50000 # 自旋判定：单核占用阈值（千分比，50000 为半核）
+# stall_secs = 10             # 自旋判定：持续秒数
+# cpu_sustained_secs = 30     # 持续高 CPU 告警的平均窗口（秒，阈值同上）
+# rss_growth_mb_per_min = 50  # 内存增长告警斜率（MB/分钟）
+# loop_lag_ms = 500           # 事件循环卡顿告警阈值（毫秒）
+# incidents_keep = 20         # incident 保留数量
+# metrics_keep_days = 7       # metrics 文件保留天数
+# ring_samples = 1800         # 采样环容量（1 秒节拍下约 30 分钟）
+# ring_logs = 2048            # 日志环行数（incident bundle 携带）
+# capture_stacks = true       # 告警时抓取热线程栈；未启用时捕获请求被拒绝
 
-# ---- 跨会话记忆（十三键默认全部生效，注释形态即默认值）----
-# 记忆是纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型 read 消费；
-# 回合结束自动 fork 一个受限子代理（只许读项目与只读检索、只许写记忆目录）
-# 沉淀新记忆；/dream 手动收敛、/remember 手动补充。全部键可写在任意配置层。
+# == 记忆 ==
+
+# ---- 跨会话记忆 ----
+# 记忆为纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型按需读取。回合结束时
+# 派生一个受限子代理写入新记忆（只读项目与只读检索，只写记忆目录）；/dream 手动收敛，
+# /remember 手动补充。全部键可写在任意配置层；注释中的值为默认值，默认全部生效。
 # [memory]
-# enabled = true                   # 总开关：false 时无记忆层、无自动抽取
-# auto_extract = true              # 回合末自动抽取开关（false = 只保留手动 /remember）
-# extract_every_n_turns = 1        # 每 N 个回合才派生一次抽取（正整数，0/负数启动报错）
-# extract_max_turns = 5            # 抽取子代理的回合帽（正整数）
-# extract_drain_timeout_secs = 60  # 退出前等待在飞抽取收尾的上限秒数（正整数）
-# auto_dream_on_exit = false       # 会话退出时自动跑一次 /dream LLM 反思收敛
-# dream_max_turns = 30             # dream 反思子代理的回合帽（正整数）
-# dream_timeout_secs = 120         # 退出臂 dream 反思的超时上限秒数（正整数）
-# auto_extract_noninteractive = false  # 非交互面（run/rpc/serve）自动臂开关：
-#                                  # 默认关——开了才在一次性/远端会话跑回合末
-#                                  # 抽取与 dream 尝试（交互面不受此键影响）
-# auto_dream_on_turn_end = true    # 回合末 dream 尝试臂（默认开；跑前过下面三门）
-# dream_min_hours = 4              # 距上次整并至少 N 小时才允许 dream（正整数）
-# dream_min_sessions = 2           # 上次整并后至少 N 个新会话才允许 dream（正整数）
-# dream_scan_throttle_secs = 600   # 两次门扫描尝试的最小间隔秒数（正整数）
+# enabled = true                      # 总开关；false 时无记忆层，无自动抽取
+# auto_extract = true                 # 回合末自动抽取；false 时仅保留手动 /remember
+# extract_every_n_turns = 1           # 每 N 个回合抽取一次（正整数）
+# extract_max_turns = 5               # 抽取子代理的回合上限（正整数）
+# extract_drain_timeout_secs = 60     # 退出前等待抽取收尾的上限秒数（正整数）
+# auto_dream_on_exit = false          # 会话退出时自动执行一次 /dream 收敛
+# dream_max_turns = 30                # dream 子代理的回合上限（正整数）
+# dream_timeout_secs = 120            # 退出时 dream 的超时上限秒数（正整数）
+# auto_extract_noninteractive = false # 非交互面的抽取与 dream 开关
+# auto_dream_on_turn_end = true       # 回合末执行 dream（需通过下方三项门槛）
+# dream_min_hours = 4                 # 距上次记忆合并至少 N 小时（正整数）
+# dream_min_sessions = 2              # 上次记忆合并后至少 N 个新会话（正整数）
+# dream_scan_throttle_secs = 600      # 两次门检查的最小间隔秒数（正整数）
 
-# ---- MCP 服务器（把外部 MCP 服务器的工具接进会话工具表）----
-# 每个 [mcp.servers.<name>] 段声明一台服务器，两形二选一：
-#   stdio 形：command（必填）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
-#   remote 形：url（必填），scheme 选传输 —— http(s):// 走 streamable HTTP，
-#              sse:// 走 SSE（明文），sse+tls:// 走 SSE（TLS 加密）
-# 可选键：trusted = true 时工具输出直通（默认 false，输出经数据边界清洗）；
-#         connect_timeout_secs = 10（默认 10，严格正整数，握手超时上限）
-# 单台服务器连接失败只产生一条启动警告，不影响其余服务器与会话建立。
-# 启动速度提示：多台服务器并发握手（上限 4）；交互模式下后台接线、首屏
-# 不等它们就绪。用 npx 时建议省去 `@latest` 后缀——每次启动强制查询
-# npm registry 需 2~3 秒，固定版本从本地缓存启动最快。
+# == 扩展能力 ==
+
+# ---- MCP 服务器 ----
+# 安全键：整棵 mcp.servers.<name> 子树只能写在全局配置或个人配置层；项目层写入会被剥离
+# 并给出警告（声明服务器即意味着让宿主派生该进程或连接该端点）。
+# 每个 [mcp.servers.<name>] 段声明一台服务器，两种形式二选一：
+#   stdio：command（必填）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
+#   remote：url（必填）；http(s):// 使用 streamable HTTP，sse:// 使用 SSE，
+#           sse+tls:// 使用 TLS 上的 SSE
+# 可选键：trusted = true 时工具输出直通（默认 false，输出经过数据边界清洗）；
+# connect_timeout_secs 为握手超时上限（严格正整数，默认 10）。
+# 单台服务器连接失败只产生一条启动警告，不影响其他服务器与会话建立。多台服务器并发握手
+# （上限 4）；交互模式下后台接线，首屏不等待就绪。使用 npx 时省略 @latest：每次启动都会
+# 查询 npm registry，耗时 2~3 秒；固定版本可直接从本地缓存启动。
 # [mcp.servers.docs]
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
@@ -283,24 +270,27 @@ default = "medium"
 # trusted = false
 # connect_timeout_secs = 10
 
-
-# ---- LSP 服务器（把语言智能接进会话——定义/引用/悬停/符号/调用层级）----
-# 每个 [lsp.servers.<name>] 段声明一台语言服务器（用户自装自配二进制）：
-#   command（必填，argv[0]）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
-#   extension_to_language（必填，至少一项：扩展名 → languageId，扩展名小写、前导点可省）
-# 可选键（注释形态即默认值）：diagnostics = true（编辑后诊断是否进上下文）；
-#   startup_timeout_secs = 30（握手超时，正整数）；restart_on_crash = true（崩溃自动重启）；
-#   max_restarts = 3（崩溃重启预算，超限置永久错误，非负整数）；
-#   shutdown_timeout_secs = 10（优雅停止超时后强杀，正整数）；
-#   initialization_options / settings（表透传，键名大小写原样下发 server）
-# [lsp] 顶层键：max_open_documents = 50（文档 LRU 上限，驱逐最旧补发 didClose）
-# 惰性启动：会话启动只建路由表不 spawn；首个命中路由的文件访问才启动对应服务器。
-# 同扩展名多台声明时首注册者胜出；单台启动失败不影响其余服务器与会话建立。
-# 零 [lsp] 配置时 lsp 工具不出现在工具表。
+# ---- LSP 服务器 ----
+# 安全键：整棵 lsp.servers.<name> 子树只能写在全局配置或个人配置层；项目层写入会被剥离
+# 并给出警告（声明服务器即意味着让宿主派生该进程）。[lsp] 段的 max_open_documents 不是
+# 安全键，项目层可配置。
+# 每个 [lsp.servers.<name>] 段声明一台语言服务器，二进制由用户自行安装与配置。
+# 惰性启动：会话启动只建立路由表，不派生进程；首个命中路由的文件访问才启动对应服务器。
+# 多个服务器声明同一扩展名时先注册者生效；单台启动失败不影响其他服务器与会话建立。
+# 未配置任何 [lsp] 时 lsp 工具不出现在工具表。
 # [lsp]
-# max_open_documents = 50
+# max_open_documents = 50 # 打开文档上限（LRU，驱逐时补发 didClose）
 # [lsp.servers.rust]
-# command = "rust-analyzer"
+# command = "rust-analyzer"  # 必填，argv[0]
+# args = []                  # 可选，字符串数组，追加在 command 之后
+# env = []                   # 可选，"KEY=VALUE" 字符串数组，子进程环境
+# diagnostics = true         # 可选，编辑后的诊断是否进入上下文
+# startup_timeout_secs = 30  # 可选，握手超时（严格正整数）
+# restart_on_crash = true    # 可选，崩溃后自动重启
+# max_restarts = 3           # 可选，崩溃重启预算，超限即永久错误
+# shutdown_timeout_secs = 10 # 可选，优雅停止超时，超时后强制结束（严格正整数）
+# extension_to_language 必填至少一项：扩展名（小写，前导点可省略）映射到 languageId。
+# initialization_options 与 settings 均为透传表，键名大小写原样下发服务器。
 # [lsp.servers.rust.extension_to_language]
 # rs = "rust"
 # [lsp.servers.rust.settings]
@@ -311,146 +301,139 @@ default = "medium"
 # [lsp.servers.go.extension_to_language]
 # go = "go"
 
-# ---- 生命周期钩子（把外部命令/服务接进回合事件流）----
-# 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
-# 可配置的事件名 = 词汇表全集 23 个（历次扩表后的现行词汇，
-# 单源 HookEvent::all()——下方列出与词汇表逐字一致，结构守卫钉住）：
-# session_start / session_end / user_prompt_submit / user_prompt_expansion
-# / pre_tool_use / post_tool_use / post_tool_use_failure / post_tool_batch
-# / permission_request / permission_denied / pre_compact / post_compact
-# / subagent_start / subagent_stop / stop / stop_failure / config_change
-# / notification / task_created / task_completed / file_changed / cwd_changed
-# / dir_added。
-# 其中 config_change 的 auto face 刻意不进配置面（保持程序
-# 化面）；全部 23 个名字均可配置，无「配置即报错」的名字（该
-# 分类面已退役）。
-# 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
-# 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 作为附加上下文注入在
-# 原 prompt 之后，永不替换提交原文）：
-#   command = "<shell 命令行>"        —— 经平台 shell 执行；上下文 JSON 写入 stdin
-#   [hooks.<event>.http]              —— 发一个 HTTP 请求
-#   url = "https://audit.example/hook"
-#   method = "POST"                   # 可选，默认 GET
-#   [hooks.<event>.http.headers]      # 可选
-#   Authorization = "Bearer xxx"
-#   prompt = "<shell 命令行>"         —— stdout 注入为原 prompt 之后的附加上下文
-#   [hooks.<event>.agent]             —— 派生一个命名子代理
-#   name = "reviewer"
-#   prompt = "检查这次改动"
-# 可选键：matcher = "bash*"（工具/命令通配，只对携带工具名的事件生效：
-#         pre_tool_use / post_tool_use / post_tool_use_failure /
-#         permission_request / permission_denied）；
-#         timeout_ms = 5000（默认 5000，严格正整数）；
-#         failure_policy = "continue"（默认）或 "block"（钩子失败即否决操作）；
-#         on_timeout = "pass"（默认）或 "block"（钩子超时即否决操作）
-# 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 否决该工具调用，
-#       输出 {"decision":"rewrite","input":{...}} 以改写后的参数执行该调用
-#       （缺 input 不算改写，按原参数执行），拒绝/改写原因含钩子名；其余事件
-#       只执行与留痕，不产生否决。公告前提：决策 JSON 必须占据 stdout 全部
-#       内容（一个 JSON 对象），其余输出一律走 stderr——stdout 前置了任何
-#       其他输出，决策即被静默丢弃并记录警告。
-# 安全：hooks.<event>.command 与 hooks.<event>.prompt 同为宿主执行的 shell
-#       行（同走平台 shell），都属安全键，项目层 shadow.toml 不可设置——只能
-#       写在全局配置或受信 .shadow.local 层；其余键项目层可配。
+# ---- 生命周期钩子 ----
+# 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上，每个事件一个段。
+# 可配置事件共 23 个，与内建事件表逐项一致：
+#   session_start / session_end / user_prompt_submit / user_prompt_expansion
+#   pre_tool_use / post_tool_use / post_tool_use_failure / post_tool_batch
+#   permission_request / permission_denied / pre_compact / post_compact
+#   subagent_start / subagent_stop / stop / stop_failure / config_change
+#   notification / task_created / task_completed / file_changed / cwd_changed / dir_added
+# 23 个事件均可配置。config_change 由 /reload 热重载生效后触发（仅在钩子配置实际换入时），
+# 运行在回合循环之外；其余 22 个由回合循环派发。
+#
+# 执行形态四选一，同一段写入多个形态时按 command > prompt > http > agent 取其一，不报错；
+# 以下四种形态各自对应一套键：
+#   command 形态：经平台 shell 执行，上下文 JSON 从 stdin 传入
+#   prompt 形态：仅 user_prompt_submit 支持；stdout 作为附加上下文注入，追加在原 prompt
+#                之后，不替换提交原文
+#   http 形态：发送一个 HTTP 请求，必填 url
+#   agent 形态：派生一个具名子代理，必填 name 与 prompt
+#
 # [hooks.pre_tool_use]
-# command = "python3 ~/.shadow/hooks/guard.py"
-# matcher = "bash*"
-# timeout_ms = 3000
-# mode = "async"                   # 可选：sync（默认，派发流等待）| async（后台执行）| asyncrewake（后台+完成通告，blocking 完成唤起 agent）
-# name = "guard"                   # 可选：这条 hook 的操作者可见名字。同一事件在
-#                                  # 多层/多个 lua 插件上各挂一条时（都很常见），
-#                                  # 不命名则时间线与 /status 只能显示 "config"，
-#                                  # 无法区分是哪条在跑；命名后显示为 "guard"。
-# [hooks.user_prompt_submit.http]
-# url = "https://audit.example/prompt"
-# method = "POST"
+# command = "python3 ~/.shadow/hooks/guard.py" # shell 命令行
+# matcher = "bash*" # 工具或命令通配，仅对携带工具名的事件生效
+# timeout_ms = 3000 # 钩子超时（严格正整数，默认 5000）
+# failure_policy = "continue" # continue 钩子失败继续（默认）| block 钩子失败即否决操作
+# on_timeout = "pass" # pass 钩子超时放行（默认）| block 钩子超时即否决操作
+# mode = "async" # sync 派发流等待（默认）| async 后台执行 | asyncrewake 完成时唤起 agent
+# name = "guard" # 操作者可见名字；未命名时显示为 "config"
+#
+# [hooks.user_prompt_submit]
+# prompt = "python3 ~/.shadow/hooks/expand.py" # stdout 作为附加上下文注入
+#
+# [hooks.post_tool_use.http]
+# url = "https://audit.example/tool" # 必填
+# method = "POST"                    # 默认 GET
+# [hooks.post_tool_use.http.headers]
+# Authorization = "Bearer xxx" # 可选，请求头
+#
+# [hooks.subagent_stop.agent]
+# name = "reviewer" # 必填，子代理名
+# prompt = "检查这次改动" # 必填，子代理任务
+#
+# matcher 仅对携带工具名的事件生效：pre_tool_use / post_tool_use /
+# post_tool_use_failure / permission_request / permission_denied。
+# name 用于区分同一事件挂的多条钩子；多层配置或多个 Lua 插件各挂一条时都会出现这种情况。
+#
+# 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 否决该工具调用；输出
+# {"decision":"rewrite","input":{...}} 以改写后的参数执行该调用，缺少 input 时按原参数执行。
+# 拒绝与改写的原因包含钩子名。其余事件只执行并留痕，不产生否决。决策 JSON 必须占据
+# stdout 全部内容（单个 JSON 对象），其余输出一律走 stderr；stdout 中出现其他输出时决策
+# 被丢弃并记录警告。
+#
+# 安全键：hooks.<event>.command 与 hooks.<event>.prompt 都是宿主执行的 shell 行，只能写在
+# 全局配置或个人配置层；其余键项目层可配置。
 
-# ---- 实验开关（布尔键，键名必须在内建旗标目录里）----
-# 写 true 把对应实验功能打开（不写即默认值，全部默认关；也接受 "true" 这类
-# 布尔字符串）。内建目录：experimental_lua（写错键名会在启动报错并列出全
-# 部可用名）。当前只有 experimental_lua 一个消费者：与 [lua] enabled 一起
-# 双闸控制用户 Lua 工具脚本加载。
+# ---- 实验开关 ----
+# 布尔键，键名必须在内建旗标目录内；写入 true 打开对应实验功能，不写即默认值，全部默认关闭，
+# 也接受 "true" 这类布尔字符串。写错键名启动时报错并列出全部可用名。当前目录只有
+# experimental_lua：与 [lua] enabled 一起构成双闸，控制用户 Lua 工具脚本加载。
 # [flags]
 # experimental_lua = true
 
-# ---- checkpointing（文件备份与 /rewind 回退）----
-# false 关闭每回合文件快照与写前备份（零 blob 落盘、会话无 file_checkpoint
-# 事件），/rewind 报告不可用。不写即默认开。
+# ---- 文件检查点 ----
+# 安全键：只能写在全局配置或个人配置层；项目层写入会被剥离并给出警告。
+# false 关闭每回合文件快照与写前备份（不写入 blob，会话中无 file_checkpoint 事件），
+# /rewind 报告不可用。不写即默认开启。
 # [features]
 # checkpointing = false
 
-# ---- 用户 Lua 工具脚本（双闸实验通道）----
-# enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
-# .shadow/lua/ 下每个直接子目录：一个子目录即一个模块，入口固定为
-# <子目录>/init.lua，每模块一个独立 Lua 虚拟机，该模块目录是它的文件与
-# require 主根——兄弟模块目录不在任何根序列内，跨模块依赖结构性不可能，
-# 删除子目录即完整移除该模块（增删改以目录为单位，无需排查脚本间依赖）。
-# 模块内部用 require("lib.util") 从本模块目录的子目录装载自己的模块
-# （点分名映射子目录路径，模块与入口同虚拟机执行、同受沙箱钳制）。
-# 顶层散置的 *.lua 不再装载，逐个出具名迁移警告。经
-# shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具会进会话
-# 工具表（与内建工具同名会被拒绝并警告，内建永远优先）；脚本里的
-# shadow.terminal.write 输出会被收集成启动诊断，不会写进终端或协议流。
-# 任一模块报错只警告并跳过该模块，不影响会话；enabled = false 或目录不
-# 存在时零开销。注意：脚本是可执行内容，只在项目受信时生效（同 AGENTS.md
-# 的信任门控；不受信时会给出跳过警告与 SHADOW_TRUST_PROJECT=1 提示）。
-# 同一双闸还控制全局插件目录 ~/.shadow/lua/（操作者自己的目录，不受项目
-# 信任门控，脚本额外获得 shadow.process / shadow.http 特权模块，布局同
-# 一规则）；项目与全局注册同名工具时项目脚本胜出并警告点名著覆盖的全局
-# 工具。
+# ---- 用户 Lua 工具脚本 ----
+# 需要同时打开 [lua] enabled 与 [flags] experimental_lua。
+# 启动时扫描项目目录 .shadow/lua/ 下的每个直接子目录：一个子目录即一个模块，入口固定为
+# <子目录>/init.lua。每个模块使用独立 Lua 虚拟机，模块目录是它的文件与 require 主根；
+# 同级模块目录不在任何根序列内，跨模块依赖无法成立；删除子目录即完整移除该模块。
+# 模块内部用 require("lib.util") 装载本模块子目录中的模块：点分名映射子目录路径，与入口
+# 同虚拟机执行并受同一沙箱限制。顶层散置的 *.lua 不再装载，每个文件给出一条指明文件名
+# 的迁移警告。
+# 通过 shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具进入会话工具表；与内建
+# 工具同名时拒绝注册并警告，内建工具优先。脚本中 shadow.terminal.write 的输出被收集为
+# 启动诊断，不写入终端或协议流。任一模块报错只警告并跳过该模块，不影响会话；
+# enabled = false 或目录不存在时无开销。
+# 脚本属于可执行内容，仅在项目受信时生效（与 AGENTS.md 使用同一信任门控）；未受信时给出
+# 跳过警告与 SHADOW_TRUST_PROJECT=1 提示。同一双闸也控制全局插件目录 ~/.shadow/lua/：该
+# 目录属于操作者，不受项目信任门控，布局规则相同，脚本额外获得 shadow.process 与
+# shadow.http 特权模块。项目与全局注册同名工具时项目脚本生效，并给出警告指明被覆盖的
+# 全局工具。
 #
-# 资源限额（可配置，不写用缺省 30 秒 / 128 MiB）：timeout_secs 钳每个模块
-# 的执行 deadline（含 fs/http/process 等原生阻塞调用），1..=600；memory_mb
-# 是每个模块虚拟机的内存上限，16..=1024（缺省足以容纳 shadow.fs 单次
-# 64 MiB 读帽）。越界或类型错启动即报错，不会静默取缺省。
-# timeout_secs = 30
-# memory_mb = 128
+# 资源限额不设置时取 30 秒 / 128 MiB；越界或类型错误启动即报错，不会静默取默认值。
+# timeout_secs 为每个模块的执行期限，包含 fs / http / process 等阻塞调用。
+# timeout_secs = 30 # 秒，1..=600
+# memory_mb = 128   # 每个模块虚拟机的内存上限（MiB，16..=1024）
 #
-# 文件访问根：shadow.fs / shadow.glob 的访问根 = 模块目录 + 当前项目
-# 根（读面依序试根取首个存在者；写已有文件就地写，新文件落模块目录）。
-# fs_roots 追加更多根（绝对路径或相对项目根的相对路径；`..` 成分与不
-# 存在的路径启动即具名拒绝）。它是安全键：只能由 managed/global/local
-# 层设置，项目层写了会被剥除并记违规——不受信项目不能借此扩大脚本的
-# 文件视野。
-# fs_roots = ["/srv/shared-assets"]
+# 文件访问根：shadow.fs 与 shadow.glob 的访问根为模块目录与当前项目根；读取时依次尝试
+# 各根并取首个存在的路径，写已有文件就地写入，新文件写入模块目录。fs_roots 追加更多根
+# （绝对路径，或相对项目根的相对路径）；含 .. 或不存在的路径启动时报错并指出该项。
+# fs_roots 是安全键：只能由管理策略、全局配置或个人配置层设置；
+# 项目层写入会被剥离并给出警告。
 # [lua]
 # enabled = true
+# fs_roots = ["/srv/shared-assets"]
 
-# ---- 远程服务审计----
-# shadow serve 每个回合结束、会话文件落盘后，把同批事件经同一套脱敏投影
-# 追加到审计文件 <项目根>/.shadow/audit/<会话id>.jsonl（审计随项目走，
-# 便于项目迁移）。写失败只在日志警告一次，不影响回合和远程响应。
-# audit_enabled 不写默认开（远程访问是最需要审计留痕的场景）；写错值
-# （非布尔）会在启动时分类报错，不会静默关掉审计；设 false 关闭后审计
-# 目录零写入。此开关只控制留痕写入，不是安全键，项目层可配。
+# ---- 自定义子代理 ----
+# 常开，无开关。把 <name>.md 放入项目 .shadow/agents/ 或全局 ~/.shadow/agents/；同名时项目
+# 定义生效并给出启动警告。frontmatter 中 name 与 description 必填，可选 tools /
+# disallowedTools / permissionMode / maxTurns / mcpServers / initialPrompt；frontmatter 以下
+# 的正文即子代理的 system prompt，同时提供 initialPrompt 时以它为准。合法的自定义代理会
+# 出现在系统提示词的 <available_agents> 清单中，模型的 task 工具按 name 派发。与内建
+# general-purpose 同名的定义被忽略并给出启动警告，内建代理优先；tools / disallowedTools 中
+# 出现注册表之外的名称同样给出警告。项目目录仅在项目受信时读取。
+
+# == 远程与服务 ==
+
+# ---- 服务审计 ----
+# shadow serve 在每个回合结束、会话文件写入后，把同批事件经同一套脱敏投影追加到
+# <项目根>/.shadow/audit/<会话 id>.jsonl（审计随项目移动）。写入失败只在日志中警告一次，
+# 不影响回合与远程响应。audit_enabled 不写时默认开启；值为非布尔时启动报错，不会静默
+# 关闭审计。此键只控制审计写入，不是安全键，项目层可配置。
 # [serve]
 # audit_enabled = false
 
-# ---- 自定义子代理（默认常开，无开关）----
-# 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
-# ~/.shadow/agents/；同名时项目层胜出，项目定义
-# 覆盖全局，覆盖发生时会启动警告），frontmatter 里 name 与 description
-# 必填，可选 tools / disallowedTools / permissionMode / maxTurns /
-# mcpServers / initialPrompt；frontmatter 以下的正文即子代理的 system
-# prompt（同时写了 initialPrompt 时以它为准）。合法的自定义代理会进系统
-# 提示词的 <available_agents> 清单，模型的 task 工具按 name 派发；与内建
-# general-purpose 同名的定义被忽略并启动警告（内建永远优先）；tools /
-# disallowedTools 里写了注册表中不存在的工具名也会启动警告。项目目录只在
-# 项目受信时读取（同 AGENTS.md 的信任门控）。
-
-# ---- 内置 SSH 客户端（零远端安装的远程执行与文件传输）----
-# 配齐 host 与 user 后 /ssh 工具才出现在工具表；不配则模型看不到它。
+# ---- SSH ----
+# 配置 host 与 user 后 /ssh 工具才出现，未配置时模型不可见。
+# key_path 不设置时回落到 SSH agent 认证，不会扫描默认私钥路径。
 # [ssh]
-# host = "build.example.com"        # 目标主机（必填）
-# user = "me"                       # 登录用户（必填）
-# port = 22                         # 端口（默认 22，1-65535）
-# key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写且 agent=false 时用 SSH agent 认证；无默认键扫描）
-# agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
-# keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）
+# host = "build.example.com"     # 目标主机（必填）
+# user = "me"                    # 登录用户（必填）
+# port = 22                      # 端口（1..=65535，默认 22）
+# key_path = "~/.ssh/id_ed25519" # 私钥路径；支持 ~ 与前导 /，相对路径以主配置目录为锚
+# agent = false                  # true 时忽略 key_path，改用 SSH agent 认证（布尔值）
+# keepalive_secs = 30            # 心跳间隔秒数（正整数；不设置时不发送心跳）
 
-# ---- 守护进程模式（内网 shadow 经公网中继给外网浏览器）----
-# [daemon] 全族是安全键：只能由 managed/global/local 层设置，项目层写了
-# 会被剥除并记违规——不受信项目不能把 daemon client 的中继指向攻击者。
+# ---- 守护进程 ----
+# 整段为安全键：只能由管理策略、全局配置或个人配置层设置；项目层写入会被剥离并给出警告。
+# 用于把内网 shadow 经公网中继提供给外网浏览器。
 # [daemon]
-# relay_addr = "1.2.3.4:7000"      # 中继服务器地址（client 角色连出目标）
-# local_port = 8081                 # 本地 shadow-server 端口（默认 8081）
+# relay_addr = "1.2.3.4:7000" # 中继服务器地址（client 角色连出目标）
+# local_port = 8081           # 本地 shadow-server 端口（默认 8081）

@@ -87,7 +87,9 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 - 新增/修改需求后必须跑 `bash scripts/spec-gate.sh --staged`：四 gate（lint / lint-knowledge / requirements graph / requirements plan）+ 结构守卫 + selector-ownership 守卫 + 顶层锁，全绿才算完成
 - CLI 改 flags/子命令语义 → 同步 `shadow-contract/src/cli.rs` 冻结快照；provider 上游 API 变更 → 同步 `shadow-contract/src/upstream.rs` 基线
 - 需求追溯：`knowledge/requirements/req-*.md`（KLL/EARS），`agent-spec trace <req-id>` 可查链路
-- 配置样例 `shadow.toml.example` 与本地 `shadow.toml` 保持字节镜像（前者入库，后者 gitignore）
+- 配置样例 `shadow.toml.example` 与 `crates/shadow-cli/src/lib.rs` 的 `SAMPLE_CONFIG` 保持字节镜像
+  （前者入库；后者是 `shadow config --init` 写出的正文，由
+  `test_shadow_toml_example_is_byte_mirror_of_sample` 把守）；本地 `shadow.toml` 是各人的实际配置，gitignore，不参与镜像
 
 ## 合约驱动的执行流程（任何变动的唯一入口）
 
