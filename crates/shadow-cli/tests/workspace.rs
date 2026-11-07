@@ -35,6 +35,53 @@ fn test_single_binary_output() {
     assert!(Path::new(bin).exists(), "shadow executable exists at {bin}");
 }
 
+/// Reads one `kB`-valued field out of a `/proc` file.
+#[cfg(target_os = "linux")]
+fn proc_kb(path: &str, field: &str) -> Option<u64> {
+    let content = std::fs::read_to_string(path).expect("proc file readable");
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kb| kb.trim().parse::<u64>().ok())
+}
+
+/// Spawns `shadow rpc`, holds stdin open, and returns `(VmRSS kB,
+/// AnonHugePages kB)` once the runtime has reached its idle baseline.
+///
+/// `AnonHugePages` is the direct readout of whether the process took
+/// transparent huge pages — the quantity the allocator policy pins.
+///
+/// The child runs from this crate's directory so the measurement does not
+/// depend on the caller's cwd: `shadow rpc` loads project context, and the repo
+/// root carries `.shadow/` (skills, memory) that the crate dir does not — worth
+/// ~3 MB, which is exactly what this gate cannot afford to leave to chance.
+#[cfg(target_os = "linux")]
+fn idle_allocator_probe(env: &[(&str, &str)]) -> (u64, u64) {
+    let bin = env!("CARGO_BIN_EXE_shadow");
+    let mut command = Command::new(bin);
+    command
+        .arg("rpc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("shadow rpc spawns");
+    // Give the runtime a moment to reach its idle baseline.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let pid = child.id();
+    let rss_kb = proc_kb(&format!("/proc/{pid}/status"), "VmRSS:").expect("VmRSS present");
+    let huge_kb = proc_kb(&format!("/proc/{pid}/smaps_rollup"), "AnonHugePages:")
+        .expect("AnonHugePages present");
+    let _ = child.stdin.take();
+    let _ = child.kill();
+    let _ = child.wait();
+    (rss_kb, huge_kb)
+}
+
 /// The steady-state RSS gate (contract 233). The ceiling was raised from
 /// 50 MB to 60 MB on 2026-10-19 by operator decision: the old line left
 /// ~1.5 MB of headroom, so ordinary dependency growth tripped it and the
@@ -45,32 +92,48 @@ fn test_single_binary_output() {
 fn test_idle_rss_under_60mb() {
     #[cfg(target_os = "linux")]
     {
-        let bin = env!("CARGO_BIN_EXE_shadow");
-        // `shadow rpc` idles on stdin: keep the pipe open and measure RSS.
-        let mut child = Command::new(bin)
-            .arg("rpc")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("shadow rpc spawns");
-        // Give the runtime a moment to reach its idle baseline.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let pid = child.id();
-        let status_path = format!("/proc/{pid}/status");
-        let content = std::fs::read_to_string(&status_path).expect("proc status readable");
-        let rss_kb = content
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))
-            .and_then(|rest| rest.trim().strip_suffix("kB"))
-            .and_then(|kb| kb.trim().parse::<u64>().ok())
-            .expect("VmRSS present");
-        let _ = child.stdin.take();
-        let _ = child.kill();
-        let _ = child.wait();
+        let (rss_kb, _) = idle_allocator_probe(&[]);
         assert!(
             rss_kb < 60 * 1024,
             "idle RSS {rss_kb}kB < 60MB steady state (mimalloc purge_delay=0, contract 233)",
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // RSS measurement is Linux-specific; other platforms run in CI legs.
+        assert!(true);
+    }
+}
+
+/// The binary pins its own allocator policy from a pre-main initializer, so
+/// neither the environment nor the entry point can reopen it. The pin has to
+/// live there: mimalloc latches these options during its own startup, which
+/// happens before `main`.
+///
+/// Both hostile settings carry their own witness in this run:
+/// - honouring `MIMALLOC_ALLOW_THP=1` shows `AnonHugePages` of 8192 kB instead
+///   of 0 — this is the deterministic half, and the one that moves RSS;
+/// - honouring `MIMALLOC_ARENA_EAGER_COMMIT=1` pushes the idle RSS back over
+///   the 60 MB line (61.0-61.4 MB from this crate's directory, measured
+///   2026-11-06 on the debug build).
+///
+/// On a host whose THP policy is `madvise`/`never` the huge-page half passes
+/// vacuously; the RSS half holds everywhere.
+#[test]
+fn test_idle_rss_allocator_policy_is_pinned() {
+    #[cfg(target_os = "linux")]
+    {
+        let (rss_kb, huge_kb) = idle_allocator_probe(&[
+            ("MIMALLOC_ARENA_EAGER_COMMIT", "1"),
+            ("MIMALLOC_ALLOW_THP", "1"),
+        ]);
+        assert!(
+            rss_kb < 60 * 1024,
+            "idle RSS {rss_kb}kB stays under 60MB with the allocator policy forced off via env",
+        );
+        assert_eq!(
+            huge_kb, 0,
+            "the process takes no transparent huge pages (contract 233)",
         );
     }
     #[cfg(not(target_os = "linux"))]

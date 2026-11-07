@@ -8,7 +8,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 模块
 
-- `main.rs` — 入口；`Cli::parse()` 后全部分派走库（`shadow_cli::dispatch`），集成测试与生产走同一路径
+- `main.rs` — 入口；`Cli::parse()` 后全部分派走库（`shadow_cli::dispatch`），集成测试与生产走同一路径。
+  分配器策略（`purge_delay` / `arena_eager_commit` / `allow_thp`）挂在**前置构造器**
+  （`.init_array` / `__DATA,__mod_init_func` / `.CRT$XCU`）里，不在 `main` 里：mimalloc 在自己
+  初始化时就 latch 掉这些取值（arena 提交策略、`prctl(PR_SET_THP_DISABLE)`），而 Rust runtime
+  进 `main` 前已经分配过——从 `main` 设置是空操作（实测同值）。`main` 仍调一次，只为没有构造器
+  表的平台保留晚生效的 `purge_delay`。改这里要跑 `test_idle_rss_allocator_policy_is_pinned`
+  （用敌意 `MIMALLOC_*` 环境反向验证钉定真的生效）
 - `interactive.rs` — `shadow`（裸）= 交互 TUI（`shadow-tui` 渲染 + `shadow-core` 循环）
 - `run.rs` — `shadow run` 一次性 headless 执行
 - `rpc.rs` — `shadow rpc`：JSON-RPC 2.0 over stdio（wire 信封/方法词表/钉定文本/应答策略

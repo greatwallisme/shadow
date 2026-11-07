@@ -82,6 +82,15 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 测量 RSS
   那么 稳态低于 60 MB（2026-10-19 操作者定案把上限从 50 MB 提到 60 MB；旧线只留约 1.5 MB 余量）
 
+场景: 分配器内存策略钉定（critical）
+  标签: critical
+  测试:
+    过滤: test_idle_rss_allocator_policy_is_pinned
+  层级: 集成
+  假设 环境把 mimalloc 的 arena 预提交与巨页都放开（MIMALLOC_ARENA_EAGER_COMMIT=1 / MIMALLOC_ALLOW_THP=1）
+  当 `shadow rpc` 空闲启动并测量 RSS 与 AnonHugePages
+  那么 前置构造器钉定的策略压过环境变量：arena 按需提交、进程不取巨页（AnonHugePages 为 0），稳态仍在 60 MB 门内
+
 场景: 依赖与清单约束
   测试:
     过滤: test_invalid_workspace_manifest_rejected
