@@ -39,8 +39,9 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 - **成本 = 0.365 s × 场景数，与每场景的 selector 数无关**（探针：1 场景 10 选择器 0.41 s，
   10 场景各 1 选择器 3.63 s）。每场景跑一次完整 verify。所以省时间的唯一杠杆是
   **按行为归场景、让一条场景挂它全部的见证测试**，不是砍选择器。
-- **当前实测**：core 147 s（257 场景）、cli 85 s（154 场景）、tui 36 s、provider 90 s，
-  其余多在 1 分钟内；`guard` 全量 31 份约 **9 分钟**（含 lint + 结构性 verify）。
+- **当前场景数（2026-11-08 实测 `^场景: ` 计数）**：core 272、cli 182、tui 103、provider 77、
+  protocol 61、webui 52、rollout 49、server 37；其余更少。按上面的成本式推算 core ≈ 100 s、
+  cli ≈ 67 s。`guard` 全量 31 份约 **9 分钟**（含 lint + 结构性 verify）。
 - **必须分批跑**：任何批量循环都要拆到单次调用 10 分钟以内，否则会被工具超时整组杀掉，
   表现为**静默中断**——输出文件为 0 字节、连循环里的 `echo` 都不回显。判据：循环停在
   同一位置且该位置前后耗时之和跨过 600 秒。
@@ -69,7 +70,7 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 
 - **活合约只有两种落点**，新建合约必须择一，不得在 `specs/` 顶层造 `shadow-NNN-*.spec.md`：
   - `specs/generated/<crate>.spec.md` —— **活合约与新增场景/Rule 的唯一落点**（一 crate 一份）
-  - `.agent-spec/archive/specs/shadow-NNN-*.spec.md` —— **task 合约的最终归宿**（M3 起 232 份已归档）
+  - `.agent-spec/archive/specs/shadow-NNN-*.spec.md` —— **task 合约的最终归宿**（M3 起 233 份已归档）
 - **`specs/capabilities/` 已于 2026-11-01 退役**：它是与 `specs/generated/` 并存的第二份真相，
   触发 `plan` gate 的 `duplicate-spec-id`，且场景大面积错挂 crate。不要再往里写任何东西。
 - 临时工作的新建 task 合约先写进 `specs/shadow-NNN-*.spec.md` 再随 `done` 标签 `git mv` 归档**是被

@@ -22,7 +22,7 @@
   `DebugRoot::disabled_at` 带原因，`degrade_notice` 只提示一次，不落盘、不改道家目录。
   `[debug] dir` 是安全键（`SecurityKey::DebugDir`），项目层不得指向项目之外。
 
-## 进程自观测（继承 shadow-diag 的 11 个模块）
+## 进程自观测（原 `shadow-diag` 的 11 个模块，已并入本 crate）
 
 - `sampler.rs` — 分层采集：Linux 读 `/proc` 全量含每线程归因；macOS `proc_pid_rusage` +
   `task_threads`/`thread_info`（不用 Mach absolute time）；Windows psapi + Toolhelp。缺失字段

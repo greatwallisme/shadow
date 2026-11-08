@@ -60,8 +60,8 @@
   错误**分类**翻译，错误**原文**透传
 - **控制面状态不得持有 DOM 节点句柄**：挂起审批/提问/工具卡的存活由数据判定，节点被裁掉
   不等于状态消失（旧形态曾让长回合静默吞掉下一次审批）
-- 客户端消费 WS 事件流并承载**控制面行为**（合约 231，视觉形态以用户批准的
-  `.planning/2026-10-02-serve-ws-control-face/ui-design.md` 为准）：
+- 客户端消费 WS 事件流并承载**控制面行为**（合约 231，形态定案见
+  `.agent-spec/archive/specs/shadow-231-serve-ws-control-face.spec.md`）：
   - 发送按钮四态：idle=`Send`（提交）/ running=`Stop`（发 `cancel` 帧，输入框仍可
     打字=steer）/ stopping=`Stop…` 禁用（防连点）/ 断线禁用；状态骑 `turn_started`
     / `turn_completed`，同一 `<button type=submit>` 原地转化（用户定夺形态）
@@ -76,12 +76,10 @@
 ## 验证
 
 ```bash
-cargo test -p shadow-webui                                    # 含真浏览器 markdown/投影见证
-cargo test -p shadow-server --test webui_e2e                  # 设置/主题/语言/栏位/折叠/补全/debug 的 CDP 见证
+cargo test -p shadow-webui                                    # 全量 130 个；markdown_e2e 的 76 个需 chromium（SHADOW_WEBUI_BROWSER 可指路径），lib 内联 48 个免浏览器
+cargo test -p shadow-server --test webui_e2e                  # 设置/主题/语言/栏位/折叠/补全/debug 的 CDP 见证（同样需 chromium）
 cargo clippy -p shadow-webui --all-targets
 bash scripts/font-subset.sh                                   # 重新生成字体子集（需 uv fonttools+brotli）
 # 改本 crate 任何行为前：先在 specs/generated/shadow-webui.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-webui.spec.md   # 跨 crate 一律 --code .
-cargo clippy -p shadow-webui --all-targets
 ```

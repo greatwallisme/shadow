@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 # shadow-tui — ratatui 块流 TUI 框架与终端适配（合约 010/011）
 
 两个关注点严格分离：
@@ -45,7 +41,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo test -p shadow-tui
 cargo clippy -p shadow-tui --all-targets
 # 改本 crate 任何行为前：先在 specs/generated/shadow-tui.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-tui.spec.md   # 跨 crate 一律 --code .
 ```
 

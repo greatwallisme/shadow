@@ -20,7 +20,7 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   `replace_store` 一处）、`BudgetState`（turn/compact 计数器 + 请求 memo + 缓存诊断 + 两个实时快照）、
   `TurnPolicy`（回合时限 + 恢复臂与三个一次性门 + 重试阶梯 + stop hook 压制闩）、`Reminders`（dream
   通知队列 + lazy 指令 tracker + 提醒开关 + 注入上限门组）、`CompactionState`（压缩输入 + head 边界与
-  计价锚 + 对话节点 + collapse 面 + breaker 与 live 旗标）。`AgentLoop` 因此只剩 10 个字段：
+  计价锚 + 对话节点 + collapse 面 + breaker 与 live 旗标）。`AgentLoop` 因此只剩 11 个字段：
   每簇一个平面、事件/`hook_plane` 两个既有平面，加 `cancel` 与 `last_assistant_at`；
   平面字段全私有，只能经方法触达（`test_agent_loop_holds_one_field_per_plane` 钉住）
 - `context/` — **前缀稳定纪律** + 预算（005）：latch（system prompt / tools / model / flag 集合）进入稳定前缀后禁止变异
@@ -108,6 +108,5 @@ Bash 工具子进程（直连 `sh -c` 面）注入会话身份三键：`SHADOW_S
 cargo test -p shadow-core                                    # 含内联 tests.rs（agent/compaction/subagent）
 cargo clippy -p shadow-core --all-targets                    # 零警告
 # 改本 crate 任何行为前：先在 specs/generated/shadow-core.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-core.spec.md   # 跨 crate 一律 --code .
 ```

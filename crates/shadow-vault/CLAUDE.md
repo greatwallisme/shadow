@@ -60,7 +60,6 @@ Argon2id 口令派生（OWASP 基线 m=19456 KiB / t=2 / p=1，参数随帧头�
 cargo test -p shadow-vault
 cargo clippy -p shadow-vault --all-targets
 # 改本 crate 任何行为前：先在 specs/generated/shadow-vault.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-vault.spec.md
 ```
 

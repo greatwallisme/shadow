@@ -39,6 +39,5 @@ Lua 命令与内置命令不渲染；参数提交经 `zip_prompt_arguments` 按�
 cargo test -p shadow-commands
 cargo clippy -p shadow-commands --all-targets
 # 改本 crate 任何行为前：先在 specs/generated/shadow-commands.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-commands.spec.md   # 跨 crate 一律 --code .
 ```

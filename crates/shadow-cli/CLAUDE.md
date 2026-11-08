@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 # shadow-cli — `shadow` 二进制入口（合约 009）
 
 全系统接线终点：三种模式共享同一 agent core 与事件模型，lib 拆分为四个模块避免 main 膨胀。
@@ -73,6 +69,5 @@ cargo build -p shadow-cli          # 产出主二进制 `shadow`
 cargo test -p shadow-cli
 cargo clippy -p shadow-cli --all-targets
 # 改本 crate 任何行为前：先在 specs/generated/shadow-cli.spec.md 补场景，再改代码。
-# 七步法见仓库根 AGENTS.md（合同先于代码；第 4 步失败只许修码，不许改场景）。
 agent-spec lifecycle --code . specs/generated/shadow-cli.spec.md   # 跨 crate 一律 --code .
 ```
