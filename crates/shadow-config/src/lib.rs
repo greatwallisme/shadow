@@ -282,8 +282,8 @@ impl Config {
         self.get(key).and_then(Value::as_str)
     }
 
-    /// Whether the turn-boundary task reminder fires (contract 174
-    /// revision): the `todo.reminder_enabled` switch, default on. A plain
+    /// Whether the request-head task reminder fires (contract 174 revision,
+    /// 2026-11-08): the `todo.reminder_enabled` switch, default on. A plain
     /// default (no entry in [`default_layer`]) keeps the sample config and
     /// the trust-gate surface untouched — absent means enabled.
     #[must_use]

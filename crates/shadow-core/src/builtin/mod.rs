@@ -4101,14 +4101,18 @@ fn type_matches(expected: &str, value: &serde_json::Value) -> bool {
     }
 }
 
-/// Turns without any successful todo-tool action after which the turn-end
-/// reminder fires (contract 174; CC's message.ts:3770-3779 shape). Single
-/// source: the production loop reads this constant, never a literal.
+/// Provider request rounds without any successful todo-tool action after
+/// which the request-head reminder fires (contract 174 revision,
+/// 2026-11-08; CC's message.ts:3770-3779 shape). Single source: the
+/// production loop reads this constant, never a literal. The unit is the
+/// request head inside `drive_turn`, not the user turn — a shadow turn can
+/// carry an unbounded number of rounds (measured median 34), so a
+/// turn-boundary counter never reached its window in long sessions.
 /// (2026-09-25 cleanup revision: the interval floor rides the SAME window —
 /// firing resets it, so two reminders are always >= threshold apart; the
 /// old second counter was a dead gate and retired. A future
 /// unequal-interval requirement restores the pair.)
-pub const TODO_REMINDER_AFTER_TURNS: u32 = 10;
+pub const TODO_REMINDER_AFTER_ROUNDS: u32 = 10;
 
 /// The default number of search results requested from either provider
 /// (contract 156): the same value rides `max_results` (tavily) and `count`
@@ -5220,10 +5224,10 @@ mod tests {
 
     #[test]
     fn test_reminder_threshold_named_constant_structural() {
-        // The reminder turn threshold AND the reminder interval floor live
-        // on exactly one named definition each in shadow-core; neither the
-        // production tooling module nor the production agent loop carries a
-        // stray literal (contract 174 revision, 2026-09-24).
+        // The reminder request-round threshold AND the reminder interval
+        // floor live on exactly one named definition each in shadow-core;
+        // neither the production tooling module nor the production agent
+        // loop carries a stray literal (contract 174 revision, 2026-11-08).
         let tooling = include_str!("mod.rs");
         // The agent face spans multiple files since the C1 decomposition:
         // the threshold literal scan covers every agent face file.
@@ -5248,11 +5252,11 @@ mod tests {
         // scan cuts at the tests MODULE (the file carries earlier inline
         // cfg(test) items, and the test's own sentinel literals must not
         // scan).
-        assert!(tooling.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 10"));
+        assert!(tooling.contains("pub const TODO_REMINDER_AFTER_ROUNDS: u32 = 10"));
         assert!(
             agent_sources
                 .iter()
-                .any(|(_, source)| source.contains("crate::builtin::TODO_REMINDER_AFTER_TURNS")),
+                .any(|(_, source)| source.contains("crate::builtin::TODO_REMINDER_AFTER_ROUNDS")),
             "the turn face reads the named threshold constant"
         );
         let tooling_production = tooling

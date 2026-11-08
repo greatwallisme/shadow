@@ -1364,11 +1364,12 @@ impl EventKind {
 
     /// The injected `<system-reminder>` body, when this is a
     /// harness-injected content event: the lazy channel
-    /// ([`EventKind::LazyInstructionInjected`]), the turn-boundary reminder
-    /// ([`EventKind::TodoReminderInjected`]) or the per-turn memory recall
-    /// ([`EventKind::MemoryRecallInjected`], contract 160 revision). The
-    /// single dual-side accessor — projection (mid-turn flush) and resume
-    /// reconstruction must not re-enumerate the injected family by hand, or
+    /// ([`EventKind::LazyInstructionInjected`]), the request-head task
+    /// reminder ([`EventKind::TodoReminderInjected`]) or the per-turn memory
+    /// recall ([`EventKind::MemoryRecallInjected`], contract 160 revision).
+    /// The single dual-side accessor — projection (mid-turn flush) and
+    /// resume reconstruction must not re-enumerate the injected family by
+    /// hand, or
     /// a future injected kind silently drops its body.
     #[must_use]
     pub fn injected_reminder_text(&self) -> Option<&str> {

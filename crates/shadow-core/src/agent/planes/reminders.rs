@@ -21,7 +21,7 @@ use std::sync::Arc;
 use shadow_instructions::LazyTracker;
 
 use super::super::InjectionGates;
-use super::super::turn::{STOP_CONTINUATION_CAP, turns_since_todo_touch_next};
+use super::super::turn::{STOP_CONTINUATION_CAP, rounds_since_todo_touch_next};
 
 /// The loop's reminder-and-injection state (cluster H).
 #[derive(Debug)]
@@ -32,8 +32,8 @@ pub(crate) struct Reminders {
     /// The lazy module-level instruction channel (contract 172); `None`
     /// disables it entirely (the untrusted-project gate).
     lazy: Option<Arc<std::sync::Mutex<LazyTracker>>>,
-    /// Whether the turn-boundary task reminder is enabled (contract 174
-    /// revision); default on, set once at assembly.
+    /// Whether the request-head task reminder is enabled (contract 174
+    /// revision, 2026-11-08); default on, set once at assembly.
     task_reminder_enabled: bool,
     /// The turn's bounded-injection gates (contracts 174 / 229).
     injection: InjectionGates,
@@ -73,13 +73,13 @@ impl Reminders {
         self.lazy.as_ref()
     }
 
-    /// Enables or disables the turn-boundary task reminder (contract 174
-    /// revision).
+    /// Enables or disables the request-head task reminder (contract 174
+    /// revision, 2026-11-08).
     pub(crate) fn set_task_reminder_enabled(&mut self, enabled: bool) {
         self.task_reminder_enabled = enabled;
     }
 
-    /// Whether the turn-boundary task reminder is enabled.
+    /// Whether the request-head task reminder is enabled.
     pub(crate) fn task_reminder_enabled(&self) -> bool {
         self.task_reminder_enabled
     }
@@ -89,25 +89,26 @@ impl Reminders {
         self.injection.arm_turn();
     }
 
-    /// Records one successful task mutation this turn (contract 174).
+    /// Records one successful task mutation in the just-finished tool round
+    /// (contract 174 revision, 2026-11-08).
     pub(crate) fn note_todo_touch(&mut self) {
         self.injection.todo_touched = true;
     }
 
     /// Drains the touch accumulator and folds it into the idle counter,
     /// returning the pair the reminder boundary gates on:
-    /// `(touched_this_turn, idle_turns_after_folding)`.
+    /// `(touched_this_round, idle_rounds_after_folding)`.
     pub(crate) fn drain_todo_touch(&mut self) -> (bool, u32) {
         let touched = std::mem::take(&mut self.injection.todo_touched);
-        self.injection.turns_since_todo_touch =
-            turns_since_todo_touch_next(self.injection.turns_since_todo_touch, touched);
-        (touched, self.injection.turns_since_todo_touch)
+        self.injection.rounds_since_todo_touch =
+            rounds_since_todo_touch_next(self.injection.rounds_since_todo_touch, touched);
+        (touched, self.injection.rounds_since_todo_touch)
     }
 
     /// Restarts the reminder window after a fired reminder (contract 174's
     /// no-stacking rule).
     pub(crate) fn reset_reminder_window(&mut self) {
-        self.injection.turns_since_todo_touch = 0;
+        self.injection.rounds_since_todo_touch = 0;
     }
 
     /// Resets the consecutive stop-block count (contract 229: per dispatch

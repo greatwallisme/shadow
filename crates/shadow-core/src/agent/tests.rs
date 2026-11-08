@@ -7357,6 +7357,26 @@ fn task_update_call(id: &str, task_id: &str, status: &str) -> ProviderChunk {
     }
 }
 
+fn task_list_call(id: &str) -> ProviderChunk {
+    ProviderChunk::ToolCall {
+        call_id: id.to_owned(),
+        tool_name: "TaskList".to_owned(),
+        arguments: serde_json::json!({}),
+    }
+}
+
+/// Scripts ONE long turn: `rounds` builtin read-tool responses followed by
+/// a terminal text response, i.e. `rounds + 1` provider request heads. The
+/// read-only `TaskList` keeps the dispatch loop going without touching the
+/// task store (a touch would reset the reminder window).
+fn long_turn_with_rounds(rounds: usize) -> Vec<Vec<ProviderChunk>> {
+    let mut responses = (0..rounds)
+        .map(|index| vec![task_list_call(&format!("tl-{index}"))])
+        .collect::<Vec<_>>();
+    responses.push(vec![text_chunk("done")]);
+    responses
+}
+
 fn is_task_reminder(text: &str) -> bool {
     let Some(body) = text.strip_prefix(shadow_instructions::REMINDER_OPEN) else {
         return false;
@@ -7375,21 +7395,21 @@ fn reminder_count(loop_: &AgentLoop) -> usize {
 #[test]
 fn test_turns_since_touch_named_counter_source() {
     // The idle counter is a named transition: a touch resets to zero, an
-    // idle turn advances by one, and the value saturates instead of
-    // overflowing a long-lived session.
-    assert_eq!(super::turn::turns_since_todo_touch_next(0, true), 0);
-    assert_eq!(super::turn::turns_since_todo_touch_next(0, false), 1);
-    assert_eq!(super::turn::turns_since_todo_touch_next(2, false), 3);
+    // idle request round advances by one, and the value saturates instead
+    // of overflowing a long-lived session.
+    assert_eq!(super::turn::rounds_since_todo_touch_next(0, true), 0);
+    assert_eq!(super::turn::rounds_since_todo_touch_next(0, false), 1);
+    assert_eq!(super::turn::rounds_since_todo_touch_next(2, false), 3);
     assert_eq!(
-        super::turn::turns_since_todo_touch_next(u32::MAX, false),
+        super::turn::rounds_since_todo_touch_next(u32::MAX, false),
         u32::MAX,
         "saturates"
     );
-    assert_eq!(super::turn::turns_since_todo_touch_next(u32::MAX, true), 0);
+    assert_eq!(super::turn::rounds_since_todo_touch_next(u32::MAX, true), 0);
 }
 
 #[tokio::test]
-async fn test_reminder_after_ten_idle_turns() {
+async fn test_reminder_after_ten_idle_rounds() {
     let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
     seed_session_task(&cwd, "ship it");
     for turn in 1..=9 {
@@ -7403,7 +7423,11 @@ async fn test_reminder_after_ten_idle_turns() {
     }
     loop_.inject("t10").expect("injects");
     loop_.run_turn().await.expect("turn 10 runs");
-    assert_eq!(reminder_count(&loop_), 1, "the tenth idle boundary fires");
+    assert_eq!(
+        reminder_count(&loop_),
+        1,
+        "the tenth idle request head fires"
+    );
     let reminder = loop_
         .messages()
         .iter()
@@ -7418,10 +7442,11 @@ async fn test_reminder_after_ten_idle_turns() {
 
 #[tokio::test]
 async fn test_todo_touch_resets_counter() {
-    // The reminder evaluates the PRE-turn state at each boundary, so the
-    // touch must land before the threshold boundary: 4 idle turns, a
-    // successful TaskUpdate in turn 5, then the window restarts — nine
-    // idle boundaries stay silent, the tenth fires.
+    // The reminder evaluates the PRE-round state at each request head, so
+    // the touch must land before the threshold head: 4 idle turns, a
+    // successful TaskUpdate in turn 5 (whose post-tool request head drains
+    // the touch and resets to zero), then the window restarts — nine idle
+    // heads stay silent, the tenth (turn 15) fires.
     let mut responses = Vec::new();
     for index in 0..=16 {
         if index == 4 {
@@ -7442,7 +7467,7 @@ async fn test_todo_touch_resets_counter() {
     loop_.inject("t5").expect("injects");
     loop_.run_turn().await.expect("the touching turn runs");
     assert_eq!(reminder_count(&loop_), 0, "the threshold was not reached");
-    for turn in 6..=15 {
+    for turn in 6..=14 {
         loop_.inject(&format!("t{turn}")).expect("injects");
         loop_.run_turn().await.expect("turn runs");
         assert_eq!(
@@ -7451,9 +7476,13 @@ async fn test_todo_touch_resets_counter() {
             "turn {turn}: the touch inside the window suppresses reminders"
         );
     }
-    loop_.inject("t16").expect("injects");
-    loop_.run_turn().await.expect("turn 16 runs");
-    assert_eq!(reminder_count(&loop_), 1, "the window eventually fires");
+    loop_.inject("t15").expect("injects");
+    loop_.run_turn().await.expect("turn 15 runs");
+    assert_eq!(
+        reminder_count(&loop_),
+        1,
+        "the tenth idle round after the touch fires"
+    );
 }
 
 #[tokio::test]
@@ -7543,7 +7572,7 @@ async fn test_reminder_disabled_by_config() {
 }
 
 #[tokio::test]
-async fn test_reminder_prefix_unchanged_and_single_per_turn() {
+async fn test_reminder_prefix_unchanged_and_single_per_window() {
     // Every response carries a terminal Usage frame so the turn produces
     // a cache-diagnostics record whose prefix fingerprint we can diff.
     let usage = || {
@@ -7563,8 +7592,8 @@ async fn test_reminder_prefix_unchanged_and_single_per_turn() {
     loop_.run_turn().await.expect("turn runs");
     let baseline_fingerprint = loop_.cache_diagnostics().records()[0].prefix.system_prompt;
     assert_eq!(reminder_count(&loop_), 0);
-    // Ten idle turns later the reminder fires exactly once, appended at
-    // the tail only — the system prefix bytes are identical.
+    // Ten idle request heads later the reminder fires exactly once,
+    // appended at the tail only — the system prefix bytes are identical.
     for turn in 2..=10 {
         loop_.inject(&format!("t{turn}")).expect("injects");
         loop_.run_turn().await.expect("turn runs");
@@ -7614,6 +7643,71 @@ async fn test_failed_task_call_does_not_touch_counter() {
         1,
         "the failed task call never reset the window: the reminder fires once at the threshold"
     );
+}
+
+#[tokio::test]
+async fn test_reminder_fires_mid_turn_before_the_next_request() {
+    // Contract 174 revision (2026-11-08): the boundary runs at EVERY
+    // provider request head, so a single long turn — the dominant shadow
+    // shape — reaches the window. Twelve request heads (eleven tool rounds
+    // plus the terminal text) cross the ten-round threshold inside ONE
+    // `run_turn`; the reminder must precede the terminal assistant text.
+    let (mut loop_, cwd, _guard) = task_loop(long_turn_with_rounds(11));
+    seed_session_task(&cwd, "ship it");
+    loop_.inject("long task").expect("injects");
+    let events = loop_.run_turn().await.expect("turn runs");
+    let fired: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event.kind, EventKind::TodoReminderInjected { .. }))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        fired.len(),
+        1,
+        "exactly one reminder inside the single long turn"
+    );
+    let terminal_text = events
+        .iter()
+        .rposition(|event| matches!(event.kind, EventKind::TextDelta { .. }))
+        .expect("terminal assistant text");
+    assert!(
+        fired[0] < terminal_text,
+        "the reminder precedes the terminal text: it fired mid-turn, not at the end"
+    );
+    assert_eq!(reminder_count(&loop_), 1);
+}
+
+#[tokio::test]
+async fn test_reminder_window_repeats_inside_one_turn() {
+    // Twenty-two request heads: the reset window fires again at round 20
+    // inside the SAME turn — the old "one per turn" cap is gone.
+    let (mut loop_, cwd, _guard) = task_loop(long_turn_with_rounds(21));
+    seed_session_task(&cwd, "ship it");
+    loop_.inject("long task").expect("injects");
+    let events = loop_.run_turn().await.expect("turn runs");
+    let fired = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. }))
+        .count();
+    assert_eq!(fired, 2, "the reset window fires again inside one turn");
+    assert_eq!(reminder_count(&loop_), 2);
+}
+
+#[tokio::test]
+async fn test_at_most_one_reminder_per_window() {
+    // Nineteen request heads: the window fires at round 10, then the next
+    // nine rounds stay silent — no stacking before round 20.
+    let (mut loop_, cwd, _guard) = task_loop(long_turn_with_rounds(18));
+    seed_session_task(&cwd, "ship it");
+    loop_.inject("long task").expect("injects");
+    let events = loop_.run_turn().await.expect("turn runs");
+    let fired = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. }))
+        .count();
+    assert_eq!(fired, 1, "one reminder per ten-round window");
+    assert_eq!(reminder_count(&loop_), 1);
 }
 
 #[tokio::test]
@@ -7696,6 +7790,35 @@ fn test_reminder_boundary_is_pure_read_structural() {
     );
 }
 
+#[test]
+fn test_reminder_evaluated_at_request_head_structural() {
+    // The boundary must be evaluated INSIDE `drive_turn`'s request loop and
+    // must NOT return to the user-turn head (contract 174 revision,
+    // 2026-11-08): a shadow turn is one user prompt plus an unbounded
+    // provider loop, so a turn-head sample cannot reach its window in the
+    // long turns where the list goes stale — the defect witness was zero
+    // `todo_reminder_injected` events across every recorded session.
+    let source = include_str!("turn.rs");
+    let run_turn = source
+        .split("pub async fn run_turn")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn drive_turn").next())
+        .expect("run_turn body");
+    assert!(
+        !run_turn.contains("task_reminder_boundary"),
+        "the reminder must not run at the user-turn head"
+    );
+    let drive_turn = source
+        .split("async fn drive_turn")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn emit_provider_adapted").next())
+        .expect("drive_turn body");
+    assert!(
+        drive_turn.contains("self.task_reminder_boundary(turn_id, events).await"),
+        "the reminder runs at every provider request head"
+    );
+}
+
 #[tokio::test]
 async fn test_dwell_clear_emits_empty_snapshot() {
     // Contract 174 revision: the turn-end sweep driver clears a list
@@ -7758,34 +7881,6 @@ async fn test_failed_task_call_emits_nothing() {
             .iter()
             .any(|e| matches!(e.kind, EventKind::TodoUpdated { .. })),
         "a failed mutation never publishes a snapshot"
-    );
-}
-
-#[tokio::test]
-async fn test_at_most_one_reminder_per_turn() {
-    // Contract 174 revision: even with the condition long-satisfied, ONE
-    // boundary injects at most one reminder message and one event.
-    let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
-    seed_session_task(&cwd, "ship it");
-    for turn in 1..=9 {
-        loop_.inject(&format!("t{turn}")).expect("injects");
-        loop_.run_turn().await.expect("turn runs");
-    }
-    loop_.inject("t10").expect("injects");
-    let events = loop_.run_turn().await.expect("turn 10 runs");
-    let fired = events
-        .iter()
-        .filter(|e| matches!(e.kind, EventKind::TodoReminderInjected { .. }))
-        .count();
-    assert_eq!(fired, 1, "exactly one announcement event in the turn");
-    assert_eq!(
-        loop_
-            .messages()
-            .iter()
-            .filter(|m| m.content.as_deref().is_some_and(is_task_reminder))
-            .count(),
-        1,
-        "exactly one reminder message in the conversation"
     );
 }
 

@@ -328,10 +328,12 @@ use chrono::Utc;
 use crate::builtin::tasks::{TaskStore, task_snapshots};
 use crate::prompt::texts::TASK_REMINDER_LEAD_SENTENCE;
 
-/// The todo idle-counter transition (contract 174): a successful touch
-/// resets to zero; an untouched turn advances the count. Free function so
-/// the unit test pins it directly at the named-constant level.
-pub(super) fn turns_since_todo_touch_next(current: u32, touched: bool) -> u32 {
+/// The todo idle-counter transition (contract 174 revision, 2026-11-08): a
+/// successful touch resets to zero; an untouched request round advances the
+/// count. The unit is the provider request head, not the user turn — a
+/// shadow turn can carry an unbounded number of rounds. Free function so the
+/// unit test pins it directly at the named-constant level.
+pub(super) fn rounds_since_todo_touch_next(current: u32, touched: bool) -> u32 {
     if touched {
         0
     } else {
@@ -732,22 +734,13 @@ impl AgentLoop {
         // reminders ride the tail of the message flow the request builds.
         self.inject_lazy_instructions(&turn_id, &mut events).await;
 
-        // Task tail reminder (contract 174 revision, 2026-09-24): after a
-        // run of turns with no successful task mutation and open work on the
-        // session list, one `<system-reminder>` user message rides the
-        // conversation tail so the list re-enters attention (CC's turn-
-        // boundary reminder; same append channel as contract 172 — the
-        // prefix never changes). Emitted BEFORE `drive_turn`: the appended
-        // user message joins THIS turn's request. Contract 206: the reminder
-        // rides the BUILT-IN task-tool face — name presence alone would let
-        // an extension tool named TaskCreate arm the boundary (extension
-        // registration only skips on collision, and under Minimal there is
-        // no built-in to collide), while its idle turns never touch the
-        // built-in's store file, so the reminder would fire with no tool to
-        // act on.
-        if self.deps.registry().is_builtin("TaskCreate") {
-            self.task_reminder_boundary(&turn_id, &mut events).await;
-        }
+        // The task tail reminder intentionally does NOT run here: a shadow
+        // turn is one user prompt plus an unbounded provider/tool loop
+        // (median 34 requests, measured), so a turn-boundary sample never
+        // reaches its window in the sessions that need it. The boundary
+        // runs at every request head inside `drive_turn` instead (contract
+        // 174, 2026-11-08 revision) — the first loop iteration subsumes the
+        // old turn-head arm.
 
         let turn_started_at = std::time::Instant::now();
         let outcome = match self.policy.turn_timeout() {
@@ -1245,6 +1238,23 @@ impl AgentLoop {
             // request (2026-09-30b: the head comment claimed the opposite
             // order and lied against the wire).
             self.changed_files_before_request(turn_id, events).await;
+            // Task tail reminder (contract 174 revision, 2026-11-08): one
+            // `<system-reminder>` user message rides the conversation tail
+            // after ten request rounds without a successful task mutation
+            // and with open work on the session list. It runs HERE, at every
+            // request head, because a shadow turn is one user prompt plus an
+            // unbounded provider/tool loop — a turn-boundary sample could
+            // never reach its window inside the long turns where the list
+            // goes stale (the same defect class 5a3329b fixed for recall).
+            // The counter gate runs before any disk access; the store is
+            // read only when the window opens. Contract 206: the reminder
+            // rides the BUILT-IN task-tool face — name presence alone would
+            // let an extension tool named TaskCreate arm the boundary while
+            // its idle rounds never touch the built-in's store file, so the
+            // reminder would fire with no tool to act on.
+            if self.deps.registry().is_builtin("TaskCreate") {
+                self.task_reminder_boundary(turn_id, events).await;
+            }
             // Mid-turn queued-prompt injection (contract 224): queued prompt
             // lines join THIS turn's next request as tail user messages,
             // after the LSP block so the operator's text stays the last
@@ -3176,21 +3186,22 @@ impl AgentLoop {
         }
     }
 
-    /// Records successful task mutations this turn (contract 174
-    /// revision): a successful TaskCreate / TaskUpdate resets the idle
-    /// counter at the boundary. The flag is an in-turn accumulator;
-    /// [`Self::task_reminder_boundary`]'s drain is its only consumer.
+    /// Records successful task mutations in the just-finished tool round
+    /// (contract 174 revision, 2026-11-08): a successful TaskCreate /
+    /// TaskUpdate resets the idle counter at the next request head. The flag
+    /// is a per-round accumulator; [`Self::task_reminder_boundary`]'s drain
+    /// is its only consumer.
     fn record_todo_touch(&mut self) {
         self.reminders.note_todo_touch();
     }
 
-    /// Runs the turn-boundary task reminder (contract 174 revision):
-    /// config gate, touch-drain, threshold check, reminder-interval floor
-    /// and tail injection with its announcement event. The store read runs
-    /// OFF the async worker (contract 227's spawn_blocking discipline, the
-    /// same face as the lazy-instruction chain collection above); the
-    /// counter arithmetic gates first so a below-threshold turn never
-    /// touches disk.
+    /// Runs the request-head task reminder (contract 174 revision,
+    /// 2026-11-08): config gate, touch-drain, threshold check,
+    /// reminder-interval floor and tail injection with its announcement
+    /// event. The store read runs OFF the async worker (contract 227's
+    /// spawn_blocking discipline, the same face as the lazy-instruction
+    /// chain collection above); the counter arithmetic gates first so a
+    /// below-threshold round never touches disk.
     ///
     /// This face is PURE READ (contract 174 reminder-boundary rule): the
     /// harness side here never passed a permission gate, so it must not
@@ -3200,17 +3211,17 @@ impl AgentLoop {
     async fn task_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         // The counter arithmetic runs before any filesystem access, and its
         // verdict gates the store read too: a disabled switch, a
-        // below-threshold window or a touched turn returns here without
+        // below-threshold window or a touched round returns here without
         // touching the disk — the read below exists only to feed the
         // injection. ONE window gates the injection (contract 174 revision,
         // 2026-09-25 cleanup): firing a reminder resets the same window, so
         // two reminders are always >= threshold apart — the interval floor
         // is implied by the touch window, and the old second counter was a
         // dead gate.
-        let (touched, idle_turns) = self.reminders.drain_todo_touch();
+        let (touched, idle_rounds) = self.reminders.drain_todo_touch();
         let reminder_allowed = self.reminders.task_reminder_enabled()
             && !touched
-            && idle_turns >= crate::builtin::TODO_REMINDER_AFTER_TURNS;
+            && idle_rounds >= crate::builtin::TODO_REMINDER_AFTER_ROUNDS;
         if !reminder_allowed {
             return;
         }

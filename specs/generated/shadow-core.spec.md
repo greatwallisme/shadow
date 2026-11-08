@@ -2118,57 +2118,71 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 30 天清扫只删过期伴生文件：仅过期的 todo 伴生文件被删除，会话正文与新伴生文件零触碰
     - [2026-09-25 第三战役清偿] 清扫跳过指定会话自身伴生文件：`<old>.todo.json` 被删除、`<live>.todo.json` 保留（常驻 serve 的每时 janitor 不删自身活库）
 
-### Rule: reminder — 尾部提醒
+### Rule: reminder — 请求头尾注提醒
 
-场景: 十回合未触达触发提醒 等 6 项见证
+场景: 十轮未触达触发提醒 等 6 项见证
   标签: critical
   测试:
-    过滤: test_reminder_after_ten_idle_turns
+    过滤: test_reminder_after_ten_idle_rounds
     过滤: test_reminder_interval_floor_suppresses
     过滤: test_todo_touch_resets_counter
     过滤: test_reminder_disabled_by_config
     过滤: test_all_completed_no_reminder
-    过滤: test_reminder_prefix_unchanged_and_single_per_turn
+    过滤: test_reminder_prefix_unchanged_and_single_per_window
     层级: 集成
-  假设 十回合未触达触发提醒：会话任务库非空且最后触达后已过 10 个无任务工具动作的回合；间隔下限抑制重复提醒：提醒刚在 5 个回合前发生过；触达后计数归零抑制提醒：提醒已临近触发；配置开关关闭零提醒：`todo.reminder_enabled=false` 且库非空多回合未触达；全完成或空库零提醒：库为空或全部 completed 且多回合未触达
-  当 十回合未触达触发提醒：驱动下一回合；间隔下限抑制重复提醒：触达窗口再次越过阈值；触达后计数归零抑制提醒：模型执行成功的 TaskCreate/TaskUpdate 后驱动后续回合；配置开关关闭零提醒：驱动多回合；全完成或空库零提醒：驱动多回合；提醒前缀零破坏：提醒发生与未发生的相邻回合对比 wire_prefix
+  假设 十轮未触达触发提醒：会话任务库非空且最后一次成功任务动作后已过 10 个无任务动作的 provider 请求轮（轮 = 一次请求组装，一条用户输入可含多轮）；间隔下限抑制重复提醒：提醒刚在 5 轮前发生过；触达后计数归零抑制提醒：提醒已临近触发；配置开关关闭零提醒：`todo.reminder_enabled=false` 且库非空多轮未触达；全完成或空库零提醒：库为空或全部 completed 且多轮未触达
+  当 十轮未触达触发提醒：驱动下一请求轮；间隔下限抑制重复提醒：触达窗口再次越过阈值；触达后计数归零抑制提醒：模型执行成功的 TaskCreate/TaskUpdate 后驱动后续轮；配置开关关闭零提醒：驱动多轮；全完成或空库零提醒：驱动多轮
   那么 以下各条同时成立：
-    - 十回合未触达触发提醒：该回合消息尾部含 system-reminder 包裹的提醒消息且含当前列表渲染 （每条 `#<id> [<status>] <subject>`，与 TaskList 行同源）
-    - 间隔下限抑制重复提醒：距上次提醒不足 10 回合内无新提醒（间隔下限独立生效）
-    - 触达后计数归零抑制提醒：后续 10 回合内无提醒消息（触达归零）
+    - 十轮未触达触发提醒：该请求的消息尾部含 system-reminder 包裹的提醒消息且含当前列表渲染（每条 `#<id> [<status>] <subject>`，与 TaskList 行同源）
+    - 间隔下限抑制重复提醒：距上次提醒不足 10 轮内无新提醒（间隔下限由同一窗口蕴含）
+    - 触达后计数归零抑制提醒：后续 10 轮内无提醒消息（触达归零）
     - 配置开关关闭零提醒：无任何提醒消息（其余工具面不受影响）
     - 全完成或空库零提醒：无任何提醒消息（提醒只服务未完任务）
     - 提醒前缀零破坏：system 指纹与既有对话前缀字节一致（仅尾部追加）
 
-场景: 每回合至多一条提醒 等 6 项见证
+场景: 长回合内按窗口触发 等 5 项见证
+  标签: critical
   测试:
-    过滤: test_at_most_one_reminder_per_turn
-    过滤: test_failed_task_call_does_not_touch_counter
+    过滤: test_reminder_fires_mid_turn_before_the_next_request
+    过滤: test_reminder_window_repeats_inside_one_turn
+    过滤: test_at_most_one_reminder_per_window
     过滤: test_reminder_emits_event_for_resume_replay
+    过滤: test_failed_task_call_does_not_touch_counter
+    层级: 集成
+  假设 单回合长任务内触发：一条用户输入驱动超过 10 个 provider 请求轮且库内有未完任务；窗口重置后可再次触发：首次提醒发出后模型不触达并继续驱动 10 轮；每窗口至多一条：同一窗口内条件持续满足；失败任务调用不重置：某轮 TaskUpdate 指向不存在 id 而其余工具成功；事件可回放：提醒触发
+  当 单回合长任务内触发：在一次 run_turn 内驱动到第 11 个请求轮；窗口重置后可再次触发：继续驱动到第 20 个请求轮；每窗口至多一条：单窗口内连续满足条件；失败任务调用不重置：驱动后续轮越过阈值；事件可回放：提醒触发
+  那么 以下各条同时成立：
+    - 单回合长任务内触发：回合流在终局 assistant 文本之前含恰一条 TodoReminderInjected，提醒消息先于该请求发出（长回合不再静默）
+    - 窗口重置后可再次触发：同一回合内恰两条提醒，两条之间至少 10 轮（不堆叠、不吞并）
+    - 每窗口至多一条：每 10 轮窗口恰追加一条提醒消息
+    - 失败任务调用不重置：提醒照常按轮窗口触发（逐对判定，任何他工具的成功不洗白失败的任务调用）
+    - 事件可回放：回合流含 TodoReminderInjected 事件、携带被推送消息的逐字字节、turn_id 为当前回合
+
+场景: 提醒边界保持纯读 等 5 项见证
+  测试:
     过滤: test_reminder_boundary_read_never_writes
     过滤: test_reminder_boundary_is_pure_read_structural
+    过滤: test_reminder_evaluated_at_request_head_structural
     过滤: test_dwell_clear_emits_empty_snapshot
-    层级: 单元
-  假设 [174 评审修订] 失败的任务调用不重置触达窗口：同一工具回合内任务调用失败而其他工具成功；[2026-09-24 质询修订] 提醒边界纯读不写库：会话伴生库文件为腐损 JSON；[2026-09-24 评审修订] 提醒边界纯读结构守卫：turn 源码中提醒边界函数体；[2026-09-24 评审修订] 驻留清库发空快照事件：库内全部任务 completed 且驻留已满 5 秒
-  当 每回合至多一条提醒：单回合内提醒条件多次满足；[174 评审修订] 失败的任务调用不重置触达窗口：驱动后续回合越过阈值；[174 评审修订] 提醒注入发出事件供 resume 回放：提醒触发；[2026-09-24 质询修订] 提醒边界纯读不写库：提醒边界读取；[2026-09-24 评审修订] 提醒边界纯读结构守卫：扫描其存储访问；[2026-09-24 评审修订] 驻留清库发空快照事件：回合末驱动执行清库
-  那么 以下各条同时成立：
-    - 每回合至多一条提醒：恰追加一条提醒消息（不重复堆叠）
-    - [174 评审修订] 失败的任务调用不重置触达窗口：提醒照常触发（逐对判定，任何他工具的成功不洗白失败的任务调用）
-    - [174 评审修订] 提醒注入发出事件供 resume 回放：回合流含恰一条 TodoReminderInjected 事件、携带被推送消息的逐字 字节、turn_id 为当前回合
-    - [2026-09-24 质询修订] 提醒边界纯读不写库：库按空处理且文件字节零改动（未过权限门不落盘；驻留清改由 回合末与任务操作后驱动）
-    - [2026-09-24 评审修订] 提醒边界纯读结构守卫：无 sweep 调用、仅纯读 load（驻留满亦不写，写臂全部位于 任务操作后/回合末/关停臂三位点）
-    - [2026-09-24 评审修订] 驻留清库发空快照事件：回合流含恰一条空 tasks 的 TodoUpdated、文件清空（显示面随空快照收起）
-
-场景: [2026-09-24 评审修订] 任务工具不经执行策略字符串门 等 2 项见证
-  测试:
-    过滤: test_task_create_subject_not_policy_gated
     过滤: test_reminder_threshold_named_constant_structural
     层级: 单元
-  假设 [2026-09-24 评审修订] 任务工具不经执行策略字符串门：执行策略配置 deny 前缀 "rm" 且会话身份已接线；提醒阈值命名常量结构守卫：shadow-core 生产段源码
-  当 [2026-09-24 评审修订] 任务工具不经执行策略字符串门：TaskCreate 提交 subject 含 "; rm" 切段敏感词；提醒阈值命名常量结构守卫：扫描提醒回合阈值数值来源
+  假设 腐损任务库边界读不覆盖：会话伴生库文件为腐损 JSON；纯读结构守卫：turn 源码中提醒边界函数体；请求头结构守卫：turn 源码中 `run_turn` 与 `drive_turn` 函数体；驻留清库发空快照事件：库内全部任务 completed 且驻留已满 5 秒；阈值命名常量结构守卫：shadow-core 生产段源码
+  当 腐损任务库边界读不覆盖：提醒边界读取；纯读结构守卫：扫描其存储访问；请求头结构守卫：扫描提醒调用点所在函数体；驻留清库发空快照事件：回合末驱动执行清库；阈值命名常量结构守卫：扫描提醒轮阈值数值来源
+  那么 以下各条同时成立：
+    - 腐损任务库边界读不覆盖：库按空处理且文件字节零改动（未过权限门不落盘；驻留清改由 回合末与任务操作后驱动）
+    - 纯读结构守卫：无 sweep 调用、仅纯读 load（驻留满亦不写，写臂全部位于 任务操作后/回合末/关停臂三位点）
+    - 请求头结构守卫：`run_turn` 体内零提醒调用，`drive_turn` 体内每轮请求头调用提醒边界（长回合不再静默，且调用点不会被搬回回合头）
+    - 驻留清库发空快照事件：回合流含恰一条空 tasks 的 TodoUpdated、文件清空（显示面随空快照收起）
+    - 阈值命名常量结构守卫：TODO_REMINDER_AFTER_ROUNDS 经命名常量单点定义、无生产字面量（间隔下限由同窗口蕴含，第二计数器已退役）
+
+场景: [2026-09-24 评审修订] 任务工具不经执行策略字符串门 等 1 项见证
+  测试:
+    过滤: test_task_create_subject_not_policy_gated
+    层级: 单元
+  假设 [2026-09-24 评审修订] 任务工具不经执行策略字符串门：执行策略配置 deny 前缀 "rm" 且会话身份已接线
+  当 [2026-09-24 评审修订] 任务工具不经执行策略字符串门：TaskCreate 提交 subject 含 "; rm" 切段敏感词
   那么 以下各条同时成立：
     - [2026-09-24 评审修订] 任务工具不经执行策略字符串门：任务照常创建（subject 是自由文本非命令面，不触发 PermissionRequired）
-    - 提醒阈值命名常量结构守卫：TODO_REMINDER_AFTER_TURNS 经命名常量单点定义、无生产字面量（间隔 下限由同窗口蕴含，第二计数器已退役——见常量单源决策行修订）
 
 ### Rule: clear-command — /clear 全套语义
 

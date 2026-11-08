@@ -128,7 +128,7 @@ default = "medium" # 可选 low | medium | high | max
 
 # ---- 任务列表提醒 ----
 # [todo]
-# reminder_enabled = true # 回合结束时提醒未完成任务；false 关闭
+# reminder_enabled = true # 任务列表长期未更新时提醒；false 关闭
 
 # == 网络与执行 ==
 

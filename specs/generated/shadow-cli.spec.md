@@ -2576,11 +2576,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_resume_reconciles_task_display_with_store
     过滤: test_resume_reconcile_resets_anchors_and_stays_closed
     过滤: test_startup_resume_reconciles_task_display_structural
+    过滤: test_task_reminder_fires_inside_one_long_turn_pty
   层级: 集成
-  假设 一次 clear、一次退出、一次 fork、一次恢复
-  当 处理
+  假设 一次 clear、一次退出、一次 fork、一次恢复；真二进制单条输入驱动十一个工具请求轮且库内有未完任务
+  当 处理；提交提示并跑完该回合
   那么 clear 重置任务显示状态；退出漏斗清扫任务存储；fork 清空台账并武装对账（结构守卫）；
-    恢复时任务显示与存储对账、锚点重置且保持关闭；启动恢复同样对账
+    恢复时任务显示与存储对账、锚点重置且保持关闭；启动恢复同样对账；长回合内第 11 个请求头
+    的请求体携带任务提醒（此前各轮不携带），且面板显示该任务行
 
 场景: effort 与 experimental 命令
   测试:

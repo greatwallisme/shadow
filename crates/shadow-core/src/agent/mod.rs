@@ -462,17 +462,19 @@ impl RecoveryGates {
 }
 
 /// The turn's bounded-injection gates: the counters and latches that make
-/// each per-turn injection observable exactly once, plus the turn-scoped
+/// each per-turn injection observable exactly once, plus the round-scoped
 /// accumulator the task-reminder boundary drains (contracts 174 / 229).
 #[derive(Debug, Default)]
 struct InjectionGates {
-    /// Successful task-tool actions this turn (contract 174): a touch
-    /// resets the idle counter so a list the model is actively updating
-    /// never earns a reminder. Drained at the turn boundary — an in-turn
-    /// read, not state.
+    /// Successful task-tool actions in the just-finished tool round
+    /// (contract 174 revision, 2026-11-08): a touch resets the idle counter
+    /// so a list the model is actively updating never earns a reminder.
+    /// Drained at the next request head — a per-round read, not state.
     todo_touched: bool,
-    /// Turns since the last successful todo-tool action (contract 174).
-    turns_since_todo_touch: u32,
+    /// Provider request rounds since the last successful todo-tool action
+    /// (contract 174 revision, 2026-11-08). Session-scoped: it survives the
+    /// per-turn re-arm and counts request heads, not user turns.
+    rounds_since_todo_touch: u32,
     /// Consecutive stop-block count within the CURRENT turn, bounded by
     /// [`STOP_CONTINUATION_CAP`]; reset at every turn head (contract 229).
     stop_continuation_count: usize,
@@ -488,7 +490,7 @@ struct InjectionGates {
 
 impl InjectionGates {
     /// Re-arms the per-turn faces (contract 229 review fix): the counters
-    /// and the one-warning latch. `turns_since_todo_touch` deliberately
+    /// and the one-warning latch. `rounds_since_todo_touch` deliberately
     /// stays — it is the SESSION-scoped idle counter behind the reminder,
     /// not a per-turn budget.
     fn arm_turn(&mut self) {
@@ -1092,9 +1094,9 @@ impl AgentLoop {
         self.prefix.manager().set_system_prompt(prompt);
     }
 
-    /// Enables or disables the turn-boundary task reminder (contract 174
-    /// revision): the CLI assembly reads `todo.reminder_enabled` once and
-    /// installs it here. Default on.
+    /// Enables or disables the request-head task reminder (contract 174
+    /// revision, 2026-11-08): the CLI assembly reads `todo.reminder_enabled`
+    /// once and installs it here. Default on.
     pub fn set_task_reminder_enabled(&mut self, enabled: bool) {
         self.reminders.set_task_reminder_enabled(enabled);
     }

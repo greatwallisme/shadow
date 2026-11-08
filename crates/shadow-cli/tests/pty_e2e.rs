@@ -4878,3 +4878,191 @@ async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
     drop(guard);
     let _ = reader.snapshot();
 }
+
+// --- Contract 174 (2026-11-08 revision): the task reminder rides the
+// request head, so it fires INSIDE a single long turn ---
+
+/// A mock gateway keeping ONE turn alive for twelve request heads: the
+/// first answer creates a task, the next ten answer with a read-only
+/// `TaskList` call, and the twelfth closes the turn. Every request body is
+/// captured, so the test can prove exactly WHICH head carried the reminder —
+/// the defect witness was that no recorded session ever carried one.
+mod task_reminder_gateway {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+
+    /// The terminal usage frame (the deepseek adapter requires usage).
+    const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
+    /// The finish frame of the closing text answer.
+    const FINISH_FRAME: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    /// The closing text answer — the turn ends here.
+    const DONE_TEXT_FRAME: &str = r#"{"choices":[{"delta":{"content":"reminder probe done"}}]}"#;
+    /// Idle tool rounds scripted after the creating round. The task store
+    /// touch in the creating round resets the window, so head 11 is the
+    /// first one whose idle count reaches ten.
+    const TOOL_HEADS: usize = 10;
+
+    pub struct Gateway {
+        pub port: u16,
+        pub hits: Arc<AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
+    struct GatewayState {
+        hits: Arc<AtomicUsize>,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn tool_call_frame(name: &str, arguments: &str, call_id: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "function": { "name": name, "arguments": arguments },
+                    }],
+                },
+            }],
+        })
+        .to_string()
+    }
+
+    #[axum::debug_handler]
+    async fn chat(
+        State(state): State<GatewayState>,
+        body: axum::body::Bytes,
+    ) -> Sse<
+        std::pin::Pin<
+            Box<dyn futures::Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        >,
+    > {
+        let index = state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let frames: Vec<Result<Event, std::convert::Infallible>> = match index {
+            0 => vec![
+                Ok(Event::default().data(tool_call_frame(
+                    "TaskCreate",
+                    r#"{"subject":"reminder probe","description":"probe"}"#,
+                    "call-create",
+                ))),
+                Ok(Event::default().data(USAGE_FRAME)),
+            ],
+            head if head <= TOOL_HEADS => vec![
+                Ok(Event::default().data(tool_call_frame(
+                    "TaskList",
+                    "{}",
+                    &format!("call-list-{head}"),
+                ))),
+                Ok(Event::default().data(USAGE_FRAME)),
+            ],
+            _ => vec![
+                Ok(Event::default().data(DONE_TEXT_FRAME)),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ],
+        };
+        Sse::new(Box::pin(futures::stream::iter(frames)))
+    }
+
+    pub async fn start() -> Gateway {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(chat))
+            .with_state(GatewayState {
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits, bodies }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_task_reminder_fires_inside_one_long_turn_pty() {
+    // The end-to-end witness for the 2026-11-08 revision: the reminder is
+    // sampled at every request head, so a single long turn — the dominant
+    // shadow shape, measured at 45.6 provider requests per user prompt —
+    // reaches its window. Request body 11 is the first head whose idle count
+    // hits ten; it must carry the reminder, and every earlier head must not.
+    let gateway = task_reminder_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('❯'), "input line rendered: {boot:?}");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"keep working\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // Wait on the measured face (request heads served), not on a rendered
+    // frame: the body assertions below are the contract, and the frame is
+    // only a secondary display check.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while gateway.hits.load(std::sync::atomic::Ordering::SeqCst) < 12 {
+        assert!(
+            Instant::now() < deadline,
+            "the turn never drove twelve request heads (served: {})",
+            gateway.hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let screen = wait_for_async(&reader, "reminder probe done", Duration::from_secs(10)).await;
+    // The non-empty snapshot auto-opens the task panel: the created subject
+    // is on screen, so the display face folded the mutation mid-turn.
+    assert!(
+        screen.contains("reminder probe"),
+        "the task panel shows the created row: {screen:?}"
+    );
+
+    let bodies = gateway.bodies.lock().expect("bodies").clone();
+    assert!(
+        bodies.len() > 11,
+        "the turn drove at least twelve request heads: {}",
+        bodies.len()
+    );
+    let reminder_lead = "Here are the existing contents of your task list";
+    assert!(
+        bodies[11].contains(reminder_lead),
+        "head 11 (eleventh tool round) carries the reminder"
+    );
+    assert!(
+        bodies[11].contains("#1 [pending] reminder probe"),
+        "the reminder renders the current list in the TaskList row format"
+    );
+    for (index, body) in bodies.iter().enumerate().take(11) {
+        assert!(
+            !body.contains(reminder_lead),
+            "head {index} precedes the ten-round window: no reminder yet"
+        );
+    }
+
+    let _ = child.stdin.as_mut().expect("stdin").write_all(b"/quit\r");
+    let _ = child.stdin.as_mut().expect("stdin").flush();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(guard);
+    let _ = reader.snapshot();
+}
