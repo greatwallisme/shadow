@@ -13610,6 +13610,133 @@ async fn test_submit_prompt_injects_and_builds_event() {
 }
 
 #[tokio::test]
+async fn test_submit_parts_carries_text_display_and_images() {
+    // REQ-SHADOW-054-EXPAND: the three faces (model text, operator-facing
+    // display text, image parts) must land on ONE submission. Before this
+    // entry existed there was no call that could carry all three, so an
+    // expansion that also produced an image had to drop one of them.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_accepts_images(true));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    let event = loop_
+        .submit_prompt_parts(
+            "expanded body",
+            "@a.rs",
+            vec![("image/png".to_owned(), "aGVsbG8=".to_owned())],
+            false,
+        )
+        .expect("submits");
+    let EventKind::UserPrompt {
+        text,
+        display_text,
+        images,
+    } = &event.kind
+    else {
+        panic!("a submission records UserPrompt: {:?}", event.kind);
+    };
+    assert_eq!(text, "expanded body");
+    assert_eq!(display_text, "@a.rs", "the operator's line rides along");
+    assert_eq!(images.len(), 1, "the image part is carried");
+    // One user message with a parts face (text + image), not two messages.
+    let messages = loop_.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let parts = messages[0].content_parts.as_ref().expect("parts face");
+    assert!(parts.iter().any(|p| p.as_text() == Some("expanded body")));
+    assert!(parts.iter().any(|p| p.as_image().is_some()));
+}
+
+#[tokio::test]
+async fn test_submit_parts_arms_expansion_face() {
+    // The expansion flag is what makes the turn head fire
+    // `user_prompt_expansion` before `user_prompt_submit` (contract 229);
+    // losing it silently changes which hook the operator's rules see.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    loop_
+        .submit_prompt_parts("body", "/cmd", Vec::new(), true)
+        .expect("submits");
+    assert!(
+        loop_.hook_plane.take_prompt_expansion(),
+        "the expansion arm is armed"
+    );
+    assert!(
+        !loop_.hook_plane.take_prompt_expansion(),
+        "and it is one shot"
+    );
+}
+
+#[tokio::test]
+async fn test_submit_parts_rejects_image_on_text_only_model_without_injecting() {
+    // REQ-SHADOW-054-IMAGE: the rejection must happen BEFORE the store grows.
+    // A half-built message left behind by a refused submission would ride into
+    // the next turn's prefix and silently change what the model sees.
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    let error = loop_
+        .submit_prompt_parts(
+            "hi",
+            "",
+            vec![("image/png".to_owned(), "aGVsbG8=".to_owned())],
+            false,
+        )
+        .expect_err("a text-only model refuses images");
+    assert!(matches!(error, super::LoopError::InvalidInject(_)));
+    assert_eq!(loop_.messages().len(), 0, "nothing was injected");
+}
+
+#[tokio::test]
+async fn test_submit_parts_empty_degrades_to_plain_submit() {
+    // Empty display text and no images is exactly `submit_prompt`: the event
+    // must stay in the plain shape (no display_text on the wire).
+    let (cwd, _guard) = temp_cwd();
+    let provider = Arc::new(super::ScriptedProvider::new(
+        "deepseek-v4-flash",
+        vec![vec![text_chunk("ok")]],
+    ));
+    let registry = Arc::new(builtin_registry());
+    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut loop_ = AgentLoop::new(provider, registry, context);
+    let event = loop_
+        .submit_prompt_parts("plain", "", Vec::new(), false)
+        .expect("submits");
+    let EventKind::UserPrompt {
+        text,
+        display_text,
+        images,
+    } = &event.kind
+    else {
+        panic!("a submission records UserPrompt");
+    };
+    assert_eq!(text, "plain");
+    assert!(
+        display_text.is_empty(),
+        "the plain form carries no display text"
+    );
+    assert!(images.is_empty());
+    let blank = loop_
+        .submit_prompt_parts("   ", "", Vec::new(), false)
+        .expect_err("blank is still rejected");
+    assert!(matches!(blank, super::LoopError::InvalidInject(_)));
+}
+
+#[tokio::test]
 async fn test_submit_prompt_rejects_empty() {
     // Empty / whitespace prompts are rejected with InvalidInject, the same
     // semantics as inject (contract 076 error path; mock provider is the

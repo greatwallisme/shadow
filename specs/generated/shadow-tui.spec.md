@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI, REQ-SHADOW-054-TUI]
 ---
 
 ## 意图
@@ -1799,3 +1799,64 @@ hunk 合成一段）。
   假设 卡片内容恰好八行（折叠阈值的边界）
   当 计算行数
   那么 得到 8 行且不发生下溢（边界值不落进少一行的分支）
+
+<!-- 来源: shadow-054 @ 文件提及展开 -->
+
+### Rule: mention-token-grammar — `@` 提及的词法（REQ-SHADOW-054-TOKEN）
+
+提及是**输入行本身**的语法，不是「最后一处 `@` 到行尾的猜测」。补全菜单与提交展开必须
+共用这一份扫描，否则菜单认得的提及与提交点并入的文件会分叉：菜单补了 `@a b.md`，提交点
+按空格切成两条路径。
+
+三条边界：
+
+- 转义只影响**路径解析**，不改写操作者所见：`\ ` 是路径内空格，`\@` 是字面 `@`，`\\` 是
+  字面反斜杠。`file_insert_text` 因此写 `@a\ b.md` 而不是 `@"a b.md"`（引号会让同一行
+  出现两种路径书写法，而提交点只认转义）。
+- 裸词 `@handle`（既不含 `/` 也不含 `.`）不是路径——它是缩写引用，展开点必须跳过且不告警。
+  这一条写进 token 结构（`looks_like_path`），因为把判据留在展开点会让两个消费者各写一份。
+- `mentions_in` 返回**全部**提及，`at_mention_at` 返回光标所在的那一个；两者必须由同一个
+  扫描产出，逐字节一致。
+
+场景: 一行内多个提及按出现顺序返回（critical）
+  标签: critical
+  测试:
+    过滤: test_mentions_in_returns_every_mention_in_order
+    过滤: test_mentions_in_and_at_mention_agree_on_the_same_token
+  层级: 单元
+  假设 输入 `见 @a.rs 与 @b/c.rs 两处`
+  当 取这一行的全部提及
+  那么 返回两个提及，路径依次是 `a.rs`、`b/c.rs`，区间落在各自 `@` 到 token 末端；
+    光标停在第一个提及内时 `at_mention_at` 给出的区间与 `mentions_in` 的第一项完全相同
+
+场景: 转义让路径里的空格与 `@` 保持字面（critical）
+  标签: critical
+  测试:
+    过滤: test_escaped_space_keeps_one_path
+    过滤: test_escaped_at_is_literal
+    过滤: test_escaped_backslash_is_literal
+    过滤: test_bare_at_word_is_not_a_path
+  层级: 单元
+  假设 输入 `@"my notes.txt"` 的转义写法 `@my\ notes.txt`；`@a\@b.md`；`@dir\\x.rs`；`@handle`
+  当 取全部提及
+  那么 第一条给出一条路径 `my notes.txt`；第二条给出路径 `a@b.md`；第三条给出 `dir\x.rs`；
+    第四条被标记为不像路径（裸词），供展开点跳过而不告警
+
+场景: 中文路径与全角空白同样是边界（critical）
+  标签: critical
+  测试:
+    过滤: test_cjk_path_mention_spans_whole_path
+    过滤: test_fullwidth_space_separates_mentions
+  层级: 单元
+  假设 输入 `@文档/设计.md 看看`；输入 `甲　@a.rs`（全角空格分隔）
+  当 取全部提及
+  那么 中文路径整段成为一个提及；全角空格同样终止前一个 token 并让 `@` 开启新提及
+
+场景: 提及语法不吞普通文本
+  测试:
+    过滤: test_email_like_at_is_not_a_mention
+    过滤: test_mentions_in_empty_line_is_empty
+  层级: 单元
+  假设 `mail me at a@b.com`；空行
+  当 取全部提及
+  那么 前者零提及（`@` 不在词首）；后者零提及

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use shadow_protocol::{Event, EventKind, UserImagePart};
-use shadow_provider::ChatMessage;
+use shadow_provider::{ChatMessage, ContentPart};
 
 use super::{AgentLoop, HookVerdict, LoopError, next_seq};
 
@@ -847,30 +847,108 @@ impl AgentLoop {
         }
     }
 
-    /// The single prompt-submission entry (contract 076): injects `text` and
-    /// returns the `UserPrompt` event that records it, tagged with the same
-    /// turn id the next `run_turn` produces. A persisting caller (run /
-    /// interactive) appends the returned event to its session store — the
-    /// loop never touches persistence (core does not depend on rollout).
-    /// `inject` keeps its raw semantics for non-persisting entries (rpc,
-    /// subagent); this method is the type-level single entry for prompt
-    /// submission, replacing the scattered inject+persist call-site
-    /// convention.
+    /// The single prompt-submission entry (contract 076; REQ-SHADOW-054-EXPAND
+    /// folded the three faces into one call): injects the message and returns
+    /// the `UserPrompt` event that records it, tagged with the same turn id the
+    /// next `run_turn` produces. A persisting caller (run / interactive) appends
+    /// the returned event to its session store — the loop never touches
+    /// persistence (core does not depend on rollout). `inject` keeps its raw
+    /// semantics for non-persisting entries (rpc, subagent); this method is the
+    /// type-level single entry for prompt submission, replacing the scattered
+    /// inject+persist call-site convention.
+    ///
+    /// The three faces a submission can carry, all on this one call:
+    ///
+    /// * `text` — what the model receives (possibly an expansion product);
+    /// * `display_text` — what the operator typed, rendered by the TUI instead
+    ///   of the model text; empty degenerates to the plain form;
+    /// * `images` — image parts forming ONE user message with the text (an
+    ///   empty list is the text-only case).
+    ///
+    /// `expanded` arms the `user_prompt_expansion` hook face (contract 229).
     ///
     /// # Errors
     ///
     /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only
-    /// payloads (same semantics as [`Self::inject`]).
-    pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
-        self.inject(text)?;
+    /// payloads with no images, and rejects images up front on a session whose
+    /// provider is text-only. Every rejection happens BEFORE the message store
+    /// is touched, so a refused submission never leaves a half-built user
+    /// message behind.
+    pub fn submit_prompt_parts(
+        &mut self,
+        text: &str,
+        display_text: &str,
+        images: Vec<(String, String)>,
+        expanded: bool,
+    ) -> Result<Event, LoopError> {
+        if images.is_empty() && text.trim().is_empty() {
+            return Err(LoopError::InvalidInject("message is empty".to_owned()));
+        }
+        if !images.is_empty() && !self.tool_context().accepts_images() {
+            return Err(LoopError::InvalidInject(
+                "this model does not accept image inputs".to_owned(),
+            ));
+        }
+        if images.is_empty() {
+            self.inject(text)?;
+        } else {
+            let mut parts = vec![ContentPart::Text {
+                text: text.to_owned(),
+            }];
+            parts.extend(images.iter().map(|(media_type, data)| {
+                // Dimensions decode from the header when possible (contract 181
+                // revision): the ctx estimator prices images at the vision
+                // formula instead of the constant fallback.
+                let (width, height) = crate::builtin::image::probe_dimensions(data);
+                ContentPart::Image {
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                    width,
+                    height,
+                }
+            }));
+            self.prefix
+                .messages_mut()
+                .push(ChatMessage::user_parts(parts));
+            self.publish_ctx_snapshot();
+        }
         // Contract 163 review fix F6: only a REAL submission arms the
-        // `user_prompt_submit` hook face. `inject` / `inject_replay` /
-        // `steer` push user-role messages without touching this field, so
-        // a bang-shell replay or a steering instruction is never mistaken
-        // for the operator's prompt. Taken (consumed) at the next turn's
-        // prompt face.
+        // `user_prompt_submit` hook face. `inject` / `inject_replay` / `steer`
+        // push user-role messages without touching this field, so a bang-shell
+        // replay or a steering instruction is never mistaken for the operator's
+        // prompt. Taken (consumed) at the next turn's prompt face.
         self.hook_plane.hand_off_prompt(text);
-        Ok(self.user_prompt_event(text, Vec::new()))
+        if expanded {
+            self.hook_plane.arm_prompt_expansion();
+        }
+        let event_images = images
+            .into_iter()
+            .map(|(media_type, data_base64)| UserImagePart {
+                media_type,
+                data_base64,
+            })
+            .collect();
+        Ok(self.user_prompt_event_with_display(text, display_text.to_owned(), event_images))
+    }
+
+    /// Submits a prompt that is the product of an expansion (contract 229,
+    /// claude-code parity): a slash-command or MCP prompt expansion whose
+    /// output IS this turn's operator input. Arms the
+    /// `user_prompt_expansion` face beside the regular `user_prompt_submit`
+    /// face — at the turn head the expansion face fires first, with the
+    /// final (expanded) prompt as the message payload.
+    ///
+    /// `display_text` carries what the operator actually typed (e.g.
+    /// `/commit fix the footer`) so the TUI can render the operator's
+    /// line instead of the expanded body. Pass an empty string when the
+    /// submitted text IS the operator's line (no expansion).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] under the same conditions as
+    /// [`Self::submit_prompt`].
+    pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
+        self.submit_prompt_parts(text, "", Vec::new(), false)
     }
 
     /// Submits a prompt that is the product of an expansion (contract 229,
@@ -894,12 +972,7 @@ impl AgentLoop {
         text: &str,
         display_text: &str,
     ) -> Result<Event, LoopError> {
-        self.inject(text)?;
-        // Contract 163 review fix F6: only a REAL submission arms the
-        // `user_prompt_submit` hook face (same semantics as `submit_prompt`).
-        self.hook_plane.hand_off_prompt(text);
-        self.hook_plane.arm_prompt_expansion();
-        Ok(self.user_prompt_event_with_display(text, display_text.to_owned(), Vec::new()))
+        self.submit_prompt_parts(text, display_text, Vec::new(), true)
     }
 
     /// Submits a prompt carrying image parts (contract 181) — the image
@@ -917,44 +990,6 @@ impl AgentLoop {
         text: &str,
         images: Vec<(String, String)>,
     ) -> Result<Event, LoopError> {
-        if images.is_empty() {
-            return self.submit_prompt(text);
-        }
-        if !self.tool_context().accepts_images() {
-            return Err(LoopError::InvalidInject(
-                "this model does not accept image inputs".to_owned(),
-            ));
-        }
-        if text.trim().is_empty() {
-            return Err(LoopError::InvalidInject("message is empty".to_owned()));
-        }
-        let mut parts = vec![shadow_provider::ContentPart::Text {
-            text: text.to_owned(),
-        }];
-        parts.extend(images.iter().map(|(media_type, data)| {
-            // Dimensions decode from the header when possible (contract 181
-            // revision): the ctx estimator prices uploaded images at the
-            // vision formula instead of the constant fallback.
-            let (width, height) = crate::builtin::image::probe_dimensions(data);
-            shadow_provider::ContentPart::Image {
-                media_type: media_type.clone(),
-                data: data.clone(),
-                width,
-                height,
-            }
-        }));
-        self.prefix
-            .messages_mut()
-            .push(ChatMessage::user_parts(parts));
-        self.publish_ctx_snapshot();
-        self.hook_plane.hand_off_prompt(text);
-        let event_images = images
-            .into_iter()
-            .map(|(media_type, data_base64)| UserImagePart {
-                media_type,
-                data_base64,
-            })
-            .collect();
-        Ok(self.user_prompt_event(text, event_images))
+        self.submit_prompt_parts(text, "", images, false)
     }
 }

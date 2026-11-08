@@ -22,6 +22,8 @@ use crate::toolkit::{
 };
 
 pub mod image;
+pub mod listing;
+pub mod mention;
 pub mod report_findings;
 mod search_hint;
 pub mod tasks;
@@ -313,7 +315,11 @@ fn resolve_for_boundary(path: &Path) -> Result<PathBuf, String> {
 /// destination the check just proved in-bounds (the same open(2) follows
 /// the same links). Without a sandbox the resolution never runs — the
 /// default mode pays nothing and sees nothing changed.
-fn checked_path_in_bounds(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
+pub(crate) fn checked_path_in_bounds(
+    ctx: &ToolContext,
+    raw: &str,
+    tool: &str,
+) -> Result<PathBuf, ToolError> {
     let path = checked_path(ctx, raw, tool)?;
     if let Some(sandbox) = &ctx.sandbox() {
         let resolved = resolve_for_boundary(&path).map_err(|detail| ToolError::Execution {

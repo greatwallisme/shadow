@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI]
 ---
 
 ## 意图
@@ -1509,7 +1509,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_file_candidate_scoring_order
     过滤: test_tab_applies_file_candidate_with_trailing_space
     过滤: test_directory_candidate_appends_slash
-    过滤: test_space_path_quoted_on_apply
+    过滤: test_space_path_escaped_on_apply
     过滤: test_second_mention_after_directory_opens_its_own_menu
     过滤: test_mid_sentence_mention_completes_and_keeps_its_tail
     过滤: test_mention_closes_once_caret_leaves_the_token
@@ -1526,11 +1526,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   层级: 单元
   假设 各类 `@` 提及
   当 补全
-  那么 提及由光标定位触发、候选按评分排序、Tab 应用并补尾随空格、目录补斜杠、含空格路径加引号；
-    第二个提及开自己的菜单；句中提及补全后保留尾部；光标离开 token 即关闭；菜单的提及与光标不符
-    时**拒绝应用**（否则会往错误位置插入）；根列举覆盖全部顶层目录、可逐层下钻；超帽时确定；
-    不可读的下钻根被报告而非静默；下钻前缀不能逃出项目根；无匹配给空菜单；隐藏与构建目录排除；
-    `@` 作用域查询扫基目录
+  那么 提及由光标定位触发、候选按评分排序、Tab 应用并补尾随空格、目录补斜杠、含空格路径以反斜杠
+    转义空格（REQ-SHADOW-054-APPLY：2026-11-08 修订，原为「加引号」——引号会让同一行出现两种
+    路径书写法，而提交点只认转义）；第二个提及开自己的菜单；句中提及补全后保留尾部；光标离开
+    token 即关闭；菜单的提及与光标不符时**拒绝应用**（否则会往错误位置插入）；根列举覆盖全部
+    顶层目录、可逐层下钻；超帽时确定；不可读的下钻根被报告而非静默；下钻前缀不能逃出项目根；
+    无匹配给空菜单；隐藏与构建目录排除；`@` 作用域查询扫基目录；应用后的文本保留 `@`，因此提交点
+    仍能把它识别为提及（REQ-SHADOW-054-APPLY）
 
 场景: 斜杠补全与技能
   测试:
@@ -3081,3 +3083,74 @@ body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模�
   当 用生产的装配函数建出命令表与菜单
   那么 该绑定被拒绝并给出「built-in owns that name」告警；命令表里没有 `compact`；菜单里
     `compact` 只出现一次（仍指向压缩轮）
+
+<!-- 来源: shadow-054 @ 文件提及展开 -->
+
+### Rule: cli-mention-expansion — 提交点把提及展开成上下文附件（REQ-SHADOW-054-EXPAND/BOUND/DEDUP）
+
+展开发生在**提交点**，不在输入框：输入行始终只有路径，正文绝不进编辑器（与技能展开同一条定案）。
+展开结果是模型文本的追加块，操作者原文原样进 `display_text`——于是 TUI 渲染的仍是操作者打的
+那一行，正文不刷屏，但 `UserPrompt` 事件里存的是带正文的完整文本（恢复会话与后续请求重放同一
+字节，缓存前缀不因展开方式漂移）。
+
+块形状固定：文件是 `<file path="…">` 三行式（路径经属性转义，正文原样——core 已消毒并加过
+`<external-data>` 包裹，截断与二进制各自在块属性上标注）；目录是 `<directory path="…" entries="N">`
+块，条目一行一个、与补全菜单同源同序，超限时带 `omitted="K"`。渲染是纯函数，IO 在它外面，这样
+「同一行 + 同一批读取结果 → 同一字节」可以被单元测试钉住。
+
+失败形状：缺失、无效图片、不可读、沙箱拒绝**各有自己的告警文本**且提及原文保留（不猜测、不替换）；
+裸词 `@handle` 跳过且不告警；聚合预算耗尽后剩余文件逐一点名。**目录不是失败**：它是补全菜单自己的
+产物（应用目录候选写入 `@src/`），所以并一层列举、零告警（REQ-SHADOW-054-DIRECTORY）。
+
+场景: 提交一行提及产出确定文本（critical）
+  标签: critical
+  测试:
+    过滤: test_expand_mentions_appends_file_blocks_after_the_line
+    过滤: test_expand_mentions_keeps_display_text_verbatim
+    过滤: test_expand_mentions_dedups_the_same_path
+  层级: 单元
+  假设 行 `@a.rs 解释一下`，`a.rs` 读取成功；同一行里 `@a.rs` 出现两次
+  当 展开
+  那么 模型文本 = 原行 + 换行 + 一个 `<file path="a.rs">` 块；`display_text` 仍是原行；
+    重复路径只并入一次
+
+场景: 每种失败都有自己的名字（critical）
+  标签: critical
+  测试:
+    过滤: test_expand_mentions_warns_per_failure_kind
+    过滤: test_expand_mentions_skips_bare_words_silently
+    过滤: test_expand_mentions_reports_budget_exhaustion_per_path
+  层级: 单元
+  假设 缺失 / 二进制 / 不可读三种提及，**外加一个目录**；一个裸词 `@handle`；聚合预算只够第一个文件
+  当 展开
+  那么 三种失败各自产出不同的告警文本且原行不变；目录产出列举块且**零告警**；裸词零告警；
+    预算耗尽后每个剩余路径各一条告警
+
+场景: 目录并一层列举且与菜单同源（critical）
+  标签: critical
+  测试:
+    过滤: test_expand_mentions_directory_matches_the_menu_listing
+  层级: 单元
+  假设 目录 `src/` 含两个普通文件、一个隐藏项与一个 `target/`，行里出现 `@src/`
+  当 展开
+  那么 生成 `<directory path="src/" entries="2">` 块，条目与补全菜单完全一致（噪声被滤掉、
+    排序、目录带尾斜杠），零告警
+
+场景: 图片提及走图片载体
+  测试:
+    过滤: test_expand_mentions_collects_image_parts
+  层级: 单元
+  假设 行里同时有一个文本文件与一张 PNG
+  当 展开
+  那么 返回的图片列表带一张图，模型文本里该图片只留元信息行，不出现 base64
+
+场景: 应用候选后提及仍可再解析（关键回归）
+  标签: critical
+  测试:
+    过滤: test_tab_applies_file_candidate_with_trailing_space
+    过滤: test_space_path_escaped_on_apply
+    过滤: test_directory_candidate_appends_slash
+  层级: 单元
+  假设 候选 `README.md`；候选 `my notes.txt`；候选目录 `src/`
+  当 应用
+  那么 插入文本分别是 `@README.md `、`@my\ notes.txt `、`@src/`——三者都能被提及语法重新解析出同一路径

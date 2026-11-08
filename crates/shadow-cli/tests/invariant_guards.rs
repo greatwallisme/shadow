@@ -655,20 +655,58 @@ fn test_prompt_submission_single_production_entry() {
         std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/agent/events.rs"))
             .expect("agent events source readable");
     let non_test = core.split("\n#[cfg(test)]").next().unwrap_or(&core);
+    // REQ-SHADOW-054-EXPAND moved the single entry from `submit_prompt` to
+    // `submit_prompt_parts`, so the model text, the operator-facing display
+    // text and the image parts can land on ONE submission. The invariant is
+    // unchanged and so is the check: the message store is written from exactly
+    // one place, and every other submission face is a thin delegation to it.
     assert!(
-        non_test.contains("pub fn submit_prompt("),
-        "submit_prompt is the single production prompt entry"
+        non_test.contains("pub fn submit_prompt_parts("),
+        "submit_prompt_parts is the single production prompt entry"
     );
-    // submit_prompt internally calls inject exactly once (the single internal
-    // call site) — scan its fn body.
-    let marker = "pub fn submit_prompt(";
-    let head = non_test.find(marker).expect("submit_prompt present");
+    for delegation in [
+        "pub fn submit_prompt(",
+        "pub fn submit_expanded_prompt(",
+        "pub fn submit_prompt_with_images(",
+    ] {
+        assert!(
+            non_test.contains(delegation),
+            "the public submission face {delegation} still exists"
+        );
+    }
+    // submit_prompt_parts internally calls inject exactly once (the single
+    // internal call site) — scan its fn body.
+    let marker = "pub fn submit_prompt_parts(";
+    let head = non_test.find(marker).expect("submit_prompt_parts present");
     let submit = &non_test[head..];
     let submit = &submit[..submit.find("\n    }\n").map_or(submit.len(), |e| e + 6)];
     assert_eq!(
         submit.matches("self.inject(").count(),
         1,
-        "submit_prompt's inject is the single production call (contract 076)"
+        "submit_prompt_parts' inject is the single production call (contract 076)"
+    );
+    // No OTHER SUBMISSION function may reach `inject` on its own: a second
+    // internal call site inside the submit family would recreate the scattered
+    // convention this guard exists to prevent. The two dedicated replay entries
+    // (`inject_replay` / `inject_memory_recall`) delegate to `inject` by design
+    // — they are not prompt submissions, so they are out of scope here.
+    let mut submit_family_injects = 0;
+    for function in [
+        "pub fn submit_prompt_parts(",
+        "pub fn submit_prompt(",
+        "pub fn submit_expanded_prompt(",
+        "pub fn submit_prompt_with_images(",
+    ] {
+        let head = non_test
+            .find(function)
+            .unwrap_or_else(|| panic!("{function} present"));
+        let body = &non_test[head..];
+        let body = &body[..body.find("\n    }\n").map_or(body.len(), |e| e + 6)];
+        submit_family_injects += body.matches("self.inject(").count();
+    }
+    assert_eq!(
+        submit_family_injects, 1,
+        "exactly one inject site exists across the submit family"
     );
 }
 

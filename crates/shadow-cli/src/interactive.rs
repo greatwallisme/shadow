@@ -9117,12 +9117,13 @@ mod tests {
     #[test]
     fn test_interactive_persist_helper_shared_with_run() {
         // Both persisting modes submit their prompt through the single entry
-        // `AgentLoop::submit_prompt` (contract 076): one construction site, not
-        // per-mode inject+persist conventions (contract 065).
+        // `AgentLoop::submit_prompt_parts` (contract 076; REQ-SHADOW-054-EXPAND
+        // folded the plain / expanded / image faces into it): one construction
+        // site, not per-mode inject+persist conventions (contract 065).
         let source = interactive_production();
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
-            non_test.contains("agent.submit_prompt("),
+            non_test.contains("agent.submit_prompt_parts("),
             "the interactive loop submits through the single entry"
         );
         let run_source =
@@ -9133,7 +9134,7 @@ mod tests {
             .next()
             .unwrap_or(&run_source);
         assert!(
-            run_non_test.contains("agent.submit_prompt(&prompt)"),
+            run_non_test.contains("agent.submit_prompt_parts("),
             "run.rs submits through the same single entry"
         );
     }

@@ -5034,18 +5034,27 @@ pub async fn run(
     if let Some(recaller) = recaller.as_ref() {
         let _started = recaller.start_recall_prefetch(&agent, &prompt);
     }
-    let prompt_event = match agent.submit_prompt(&prompt) {
-        Ok(event) => event,
-        Err(e) => {
-            // Contract 160 (2026-11-03 revision): the selector started just
-            // above for a prompt that was never accepted — close it out, or it
-            // settles against words no turn will ever carry.
-            if let Some(recaller) = recaller.as_ref() {
-                recaller.finish_recall_prefetch();
+    // REQ-SHADOW-054-EXPAND: `shadow run -p "…@file…"` folds the mentioned
+    // files in through the SAME assembly the interactive loop uses. `-p` is a
+    // one-shot turn and nothing expands the line first, so the operator's text
+    // IS the model text here.
+    let expansion = crate::mention::expand_mentions(agent.tool_context(), &prompt, &prompt).await;
+    for warning in &expansion.warnings {
+        err_out(format!("shadow: {warning}"));
+    }
+    let prompt_event =
+        match agent.submit_prompt_parts(&expansion.model_text, "", expansion.images, false) {
+            Ok(event) => event,
+            Err(e) => {
+                // Contract 160 (2026-11-03 revision): the selector started just
+                // above for a prompt that was never accepted — close it out, or it
+                // settles against words no turn will ever carry.
+                if let Some(recaller) = recaller.as_ref() {
+                    recaller.finish_recall_prefetch();
+                }
+                return fail(json, &e.to_string(), 2);
             }
-            return fail(json, &e.to_string(), 2);
-        }
-    };
+        };
     // C2: a REAL operator submission re-arms the unattended completion chain —
     // the same reset the interactive host's `rewake_chain.store(0)` performs.
     // Without it the counter would only ever climb within one process.

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE, REQ-SHADOW-050-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE, REQ-SHADOW-050-CORE, REQ-SHADOW-054-CORE]
 ---
 
 ## 意图
@@ -4727,3 +4727,109 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   假设 一个已绑定 session id 的会话，以及标题、压缩摘要、折叠摘要三条一次性请求路径；另一种情况是压缩器在会话 id 解析之前就已装配完成（CLI 装配顺序）
   当 构建 provider 请求
   那么 每条请求都携带同一个 session id（重试复制也不丢）；压缩器持有的是活句柄而不是快照，晚到的会话 id 仍进入摘要请求；没有会话身份时字段为 `None`，不发明 id
+
+<!-- 来源: shadow-054 @ 文件提及展开 -->
+
+### Rule: mention-content — 提及的文件正文读取（REQ-SHADOW-054-READ/BUDGET/IMAGE/DIRECTORY）
+
+core 读一个提及的文件，**不得**自建第二套策略：`read` 工具对同一路径给出什么，这里就必须给出
+什么。差异只有两条：非普通文件拒绝，目录列一层。
+
+为什么不能各写一份：`read` 的边界是沙箱 + 权限 + 路径解析（`checked_path_in_bounds`），文本上限
+与二进制判定（`MAX_TEXT_READ_BYTES`、UTF-8 失败即字节数事实），图片管线（扩展名 + magic bytes +
+缩放 + 重编码到 3.75 MB）。任何一条在展开点重写一遍，就会出现「`read` 拒绝的路径被 `@` 读进来」
+或「`@` 塞进一张未经缩放的 40 MB 图」——两者都是同一类越界。
+
+非普通文件为什么单独拒绝：FIFO 的 `read_to_string` 会一直等到写端出现。提及是提交路径的一部分，
+挂住它等于挂住整个 TUI。
+
+目录为什么不拒绝（2026-11-08 修订，操作者质询）：`read` 对目录报错，是因为它承诺的是「返回正文」；
+提及承诺的是「把这个路径带进对话」，而目录完全能做到——它的列举就是有界、有用的信息。更关键的是
+`@src/` **正是补全菜单应用目录候选后写入输入框的形状**（`file_insert_text` 对目录返回 `@src/`，
+无尾随空格以便继续下钻），提交点拒绝它等于把操作者刚做的动作驳回，且不给任何替代。所以目录折叠
+一段一层列举块，列举走 `shadow_core::builtin::listing` —— 与补全菜单同一个函数，同一份噪声过滤与
+排序，菜单里看得到什么，消息里就是什么。
+
+场景: 文本文件按 read 语义读取并包裹（critical）
+  标签: critical
+  测试:
+    过滤: test_mention_text_is_sanitized_and_wrapped
+    过滤: test_mention_text_caps_at_single_result_budget
+    过滤: test_mention_truncates_on_a_char_boundary
+  层级: 单元
+  假设 一个普通 UTF-8 文本文件；一个大于 50000 字符的文本文件；一个第 50000 字节落在多字节字符内部的文件
+  当 读该提及
+  那么 正文经 `sanitize_for_model_context` 处理（含 `<external-data>` 包裹）；超预算的只保留前缀并标注
+    truncated 与原始字符数；截断点回退到字符边界而不是产生无效 UTF-8
+
+场景: 二进制与图片各有自己的形状（critical）
+  标签: critical
+  测试:
+    过滤: test_mention_binary_reports_byte_count_only
+    过滤: test_mention_image_returns_image_part
+    过滤: test_mention_image_rejected_on_text_only_model
+    过滤: test_mention_image_with_bad_magic_is_not_an_image
+  层级: 单元
+  假设 含 NUL 字节的 `.bin`；合法 PNG；同一 PNG 但会话不接受图片；扩展名是 `.png` 而字节不是图片
+  当 读该提及
+  那么 二进制只给字节数事实；图片给出图片 part 与元信息行；不接受图片时是类型化拒绝（不是 panic、
+    也不把图片塞进文本）；magic 不符时拒绝
+
+场景: 缺失路径与特殊文件被类型化拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_mention_missing_path_is_rejected
+    过滤: test_mention_special_file_is_refused_not_blocked
+  层级: 单元
+  假设 一个不存在的路径；一个命名的 FIFO
+  当 读该提及
+  那么 两者各自给出不同的类型化拒绝；FIFO 分支立即返回而不是等待写端（守卫在 `is_file()` 判定上）
+
+场景: 目录并入一层列举而非被拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_mention_directory_lists_one_level
+    过滤: test_mention_directory_reports_omitted_entries
+  层级: 单元
+  假设 一个含普通文件、子目录、隐藏项与 `target/` 的目录；另一个条目数超过可见上限的目录
+  当 读该提及
+  那么 正常返回一层列举（噪声被滤掉、排序、目录带尾斜杠、不递归）；超限时 `omitted` 报出未列出
+    的可见条目数——目录是提及的合法目标，不是拒绝
+
+场景: 单文件预算先于聚合预算生效
+  测试:
+    过滤: test_mention_text_caps_at_single_result_budget
+  层级: 单元
+  假设 一个 55000 字符的文本文件，且调用方给出的剩余预算有富余
+  当 读该提及
+  那么 只保留 50000 字符（单条结果预算），块上标注 truncated 并报出原始字符数；聚合层
+    「预算耗尽后跳过剩余文件并逐条点名」属 CLI 装配面，见 cli 契约的 `cli-mention-expansion`
+
+### Rule: prompt-submission-entry — 提交入口携带展示文本与图片（REQ-SHADOW-054-EXPAND）
+
+提交入口有三个面可能同时出现：模型文本（可能已展开）、操作者原文（TUI 渲染这一份）、图片 part。
+今天它们分散在 `submit_prompt` / `submit_expanded_prompt` / `submit_prompt_with_images` 三个函数里，
+于是「展开 + 图片同时发生」这种组合根本没有入口——任一展开都必须绕开图片那条路。
+
+收敛成一个 `submit_prompt_parts(text, display_text, images, expanded)`：
+
+- 空文本 + 空图片仍然拒绝（沿用 `InvalidInject`）；
+- 图片非空且会话不接受图片时拒绝，且**不注入**任何东西（不能出现「图片被拒但这轮已经吃掉了
+  一条半成品 user 消息」）；
+- `expanded` 为真时武装 `user_prompt_expansion`；
+- `display_text` 为空时事件退化成不带展示文本的普通形态（序列化省略该字段）。
+
+三个旧函数变成本入口的薄委托，语义逐字不变（既有场景继续绿）。
+
+场景: 四个面组合成一个事件（critical）
+  标签: critical
+  测试:
+    过滤: test_submit_parts_carries_text_display_and_images
+    过滤: test_submit_parts_arms_expansion_face
+    过滤: test_submit_parts_rejects_image_on_text_only_model_without_injecting
+    过滤: test_submit_parts_empty_degrades_to_plain_submit
+  层级: 单元
+  假设 一次带展开正文、操作者原文与一张图片的提交；一次只带展开正文的提交；一次在纯文本模型上带图片的提交；一次空提交
+  当 走提交入口
+  那么 消息 store 里是一条 parts 面 user 消息（文本 + 图片），事件的 text/display_text/images 三者齐备；
+    只带展开正文时武装展开面；纯文本模型上的图片被拒且 store 里**没有**新增消息；空提交报 InvalidInject

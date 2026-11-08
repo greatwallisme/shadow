@@ -806,6 +806,25 @@ pub(super) async fn snapshot_turn(
     {
         r.note_user_prompt(line).await;
     }
+    // REQ-SHADOW-054-EXPAND: fold every `@` mention on the OPERATOR's line into
+    // the model text. This sits at the one place a turn is created, so the
+    // idle submit face, the queued-line drain and the rewake chain all get the
+    // same behaviour without each remembering to call it.
+    //
+    // The scan runs over `display_text` when the caller supplied one: a skill
+    // body or a command template may legitimately contain `@something`, and
+    // attaching a file the operator never asked for would be the one way this
+    // feature can surprise them. A line with no `@` costs one scan and no I/O.
+    let operator_line = if display_text.is_empty() {
+        line
+    } else {
+        display_text
+    };
+    let expansion = crate::mention::expand_mentions(tool_context, line, operator_line).await;
+    for warning in &expansion.warnings {
+        model.warn_notice(warning.clone());
+    }
+    let effective_line = expansion.model_text.as_str();
     // Contract 229: an expansion-product submission enters through
     // `submit_expanded_prompt` (the flag the interception arms set), so the
     // turn head fires `user_prompt_expansion` before `user_prompt_submit`.
@@ -818,9 +837,18 @@ pub(super) async fn snapshot_turn(
         } else {
             display_text
         };
-        agent.submit_expanded_prompt(line, display)
+        agent.submit_prompt_parts(effective_line, display, expansion.images, true)
     } else {
-        agent.submit_prompt(line)
+        // Only a real fold-in gets a display text: a line whose mentions all
+        // failed reads exactly as the operator typed it, so labelling it an
+        // expansion would put a redundant `display_text` on the wire and in
+        // the session file forever.
+        let display = if expansion.expanded {
+            operator_line
+        } else {
+            ""
+        };
+        agent.submit_prompt_parts(effective_line, display, expansion.images, false)
     };
     let prompt_event = match submit_result {
         Ok(event) => event,

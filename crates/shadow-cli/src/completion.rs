@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind};
+use shadow_core::builtin::listing;
 use shadow_skills::Skill;
 use shadow_tui::complete::{
     CompletionItem, CompletionState, MentionToken, at_mention_at, fuzzy_score, rank_files,
@@ -107,12 +108,6 @@ fn global_skills_dir_from(home: Option<PathBuf>) -> Option<PathBuf> {
     Some(home?.join(".shadow").join("skills"))
 }
 
-/// Entries the file scan never descends into (contract 142 decision): hidden
-/// entries plus the common build/dependency directories.
-fn scan_skipped(name: &str) -> bool {
-    name.starts_with('.') || name == "target" || name == "node_modules"
-}
-
 /// Whether one typed drill prefix stays inside the project (contract 142
 /// revision 2026-10-29b): every segment must be an ordinary name, so `..`,
 /// an absolute path, or a Windows drive/UNC root cannot turn the completion
@@ -145,13 +140,16 @@ pub const SCAN_ENTRY_CAP: usize = 100;
 /// filesystem handed back first".
 pub const SCAN_RAW_LIMIT: usize = 10_000;
 
+/// The menu's limits on the shared one-level listing.
+const MENU_LIMITS: listing::ListingLimits = listing::ListingLimits {
+    entries: SCAN_ENTRY_CAP,
+    raw: SCAN_RAW_LIMIT,
+};
+
 /// Lists the immediate children of `root` (contract 142 revision
 /// 2026-10-29): relative paths with `/` separators, directories carrying a
 /// trailing slash, hidden and build directories skipped, capped at
-/// [`SCAN_ENTRY_CAP`] entries. Deterministic: names are collected up to
-/// [`SCAN_RAW_LIMIT`], skipped entries dropped, the rest sorted, and only then
-/// the visible cap applied — so the same directory always yields the same
-/// listing.
+/// [`SCAN_ENTRY_CAP`] entries.
 ///
 /// ONE LEVEL ONLY — no recursion. The pre-revision scan was a depth-first
 /// walk, so on a repository whose first subdirectory alone holds more than
@@ -163,35 +161,21 @@ pub const SCAN_RAW_LIMIT: usize = 10_000;
 /// the base directory becomes the scan root — so listing one level keeps
 /// every directory discoverable at the level where it lives.
 ///
+/// The walk itself lives in `shadow_core::builtin::listing` because the `@`
+/// mention fold lists a directory through the SAME rules (REQ-SHADOW-054):
+/// a menu that offered an entry the folded listing omits would make the
+/// drill-down lie, and two implementations would drift the first time either
+/// changed.
+///
 /// `Err` carries the I/O failure so a drill into an unreadable directory can
 /// be REPORTED instead of silently rendering as "no candidates".
 fn scan_project_files(root: &Path) -> Result<Vec<String>, ScanError> {
-    let dir_entries = std::fs::read_dir(root).map_err(|source| ScanError {
-        root: root.to_path_buf(),
-        source,
-    })?;
-    let mut names: Vec<(std::ffi::OsString, bool)> = Vec::new();
-    for entry in dir_entries {
-        if names.len() >= SCAN_RAW_LIMIT {
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let name = entry.file_name();
-        if scan_skipped(&name.to_string_lossy()) {
-            continue;
-        }
-        names.push((name, entry.file_type().is_ok_and(|t| t.is_dir())));
-    }
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    names.truncate(SCAN_ENTRY_CAP);
-    let mut out = Vec::with_capacity(names.len());
-    for (name, is_dir) in names {
-        let rel = name.to_string_lossy().into_owned();
-        out.push(if is_dir { format!("{rel}/") } else { rel });
-    }
-    Ok(out)
+    listing::list_entries(root, MENU_LIMITS)
+        .map(|listed| listed.names)
+        .map_err(|source| ScanError {
+            root: root.to_path_buf(),
+            source,
+        })
 }
 
 /// A directory a scan could not read (contract 142 revision 2026-10-29b):
@@ -212,20 +196,20 @@ impl std::fmt::Display for ScanError {
     }
 }
 
-/// The text one applied file candidate inserts (contract 142): a directory
-/// keeps its `@` and gains a trailing slash for continued drill-down; a file
-/// completes the mention with a trailing space, quoted when the path
-/// contains spaces.
+/// The text one applied file candidate inserts (REQ-SHADOW-054-APPLY).
+///
+/// The `@` is KEPT: the submit face reads it back to decide which files to fold
+/// into the message, so dropping it would silently turn the mention into plain
+/// prose. A directory keeps its trailing slash with no separator — that slash
+/// IS the drill-down. A path carrying a space escapes the spaces rather than
+/// quoting them: quoting would put a second path spelling on the line while the
+/// mention grammar only understands escapes.
 #[must_use]
 fn file_insert_text(path: &str) -> String {
     if path.ends_with('/') {
         return format!("@{path}");
     }
-    if path.contains(' ') {
-        format!("\"{path}\" ")
-    } else {
-        format!("{path} ")
-    }
+    format!("@{} ", path.replace(' ', "\\ "))
 }
 
 /// The expanded submission text for one skill (contract 142 revision,
@@ -386,7 +370,7 @@ pub fn refresh_detailed(
     }
     if let Some(mention) = at_mention_at(prompt, caret) {
         let anchor = mention.start..mention.end;
-        let query = mention.query;
+        let query = mention.path;
         // `@src/foo` drills into the base directory (contract 142): the
         // segments before the last `/` become the scan root, so a deep path
         // is reachable no matter how many entries the repo root has, and
@@ -644,12 +628,14 @@ mod tests {
     #[test]
     fn test_tab_applies_file_candidate_with_trailing_space() {
         // Tab applies the selection without submitting (contract 142): the
-        // partial mention is replaced by the completed path plus a space.
+        // partial mention is replaced by the completed mention plus a space.
+        // The `@` survives (REQ-SHADOW-054-APPLY): it is what tells the submit
+        // face that this token names a file to fold in.
         let mut prompt = LineEdit::from_text("@Re");
         let outcome = apply_selection(&mut prompt, &menu_of("README.md", ItemKind::File));
         assert_eq!(outcome, Some(ApplyOutcome::Text));
-        assert_eq!(prompt.text(), "README.md ");
-        assert_eq!(prompt.cursor(), "README.md ".len(), "caret at the tail");
+        assert_eq!(prompt.text(), "@README.md ");
+        assert_eq!(prompt.cursor(), "@README.md ".len(), "caret at the tail");
     }
 
     #[test]
@@ -664,12 +650,22 @@ mod tests {
     }
 
     #[test]
-    fn test_space_path_quoted_on_apply() {
-        // A path with spaces is applied quoted (contract 142): the mention
-        // survives as one token.
+    fn test_space_path_escaped_on_apply() {
+        // A path with spaces is applied with the spaces ESCAPED (REQ-SHADOW-
+        // 054-APPLY). Quoting was the pre-054 shape; it put a second path
+        // spelling on the line while the mention grammar only understands the
+        // backslash form, so a quoted apply produced a mention the submit face
+        // could not read back.
         let mut prompt = LineEdit::from_text("@my");
         let _ = apply_selection(&mut prompt, &menu_of("my notes.txt", ItemKind::File));
-        assert_eq!(prompt.text(), "\"my notes.txt\" ");
+        assert_eq!(prompt.text(), "@my\\ notes.txt ");
+        // The round trip is the point: what the apply writes, the grammar reads
+        // back as the SAME path.
+        let mention = shadow_tui::complete::mentions_in(prompt.text())
+            .into_iter()
+            .next()
+            .expect("the applied text is a mention");
+        assert_eq!(mention.path, "my notes.txt");
     }
 
     #[test]
@@ -711,10 +707,10 @@ mod tests {
             refresh(prompt.text(), prompt.cursor(), &sources, &dir).expect("mid-sentence menu");
         assert_eq!(menu.state.selected_label(), Some("README.md"));
         let _ = apply_selection(&mut prompt, &menu);
-        assert_eq!(prompt.text(), "see README.md  and keep this tail");
+        assert_eq!(prompt.text(), "see @README.md  and keep this tail");
         assert_eq!(
             prompt.cursor(),
-            "see README.md ".len(),
+            "see @README.md ".len(),
             "caret lands after the insertion, before the preserved tail"
         );
         let _ = fs::remove_dir_all(&dir);

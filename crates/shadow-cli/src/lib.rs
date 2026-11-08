@@ -17,6 +17,7 @@ pub mod editing;
 pub mod history;
 pub mod interactive;
 pub mod mcp_cmd;
+mod mention;
 mod project_lock;
 pub(crate) mod reload;
 pub mod rpc;

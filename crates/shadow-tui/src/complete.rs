@@ -73,88 +73,160 @@ impl CompletionState {
     }
 }
 
-/// One live `@` mention in the buffer: the token's byte range and the query
-/// the menu should rank against.
+/// One live `@` mention in the buffer: the token's byte range and the path it
+/// resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionToken {
-    /// Byte offset where the mention's token starts — always the `@` itself.
+    /// Byte offset where the mention starts — always the `@` itself.
     pub start: usize,
     /// Byte offset just past the token's last character — the replace end.
     pub end: usize,
-    /// The effective query: the drill prefix accumulated between the token's
-    /// leading `@` and its last `@`, followed by the typed partial.
-    pub query: String,
+    /// The path the mention resolves to: escapes already unescaped, a drill
+    /// segment (a second `@` after a `/`) folded into its prefix. The menu
+    /// ranks against it and the submit face reads it — one spelling for both,
+    /// so the two consumers cannot disagree about which file a mention names.
+    pub path: String,
 }
 
-/// The live `@` mention under `caret` (contract 142), or `None` when the
-/// caret's token carries none.
+impl MentionToken {
+    /// Whether this mention is shaped like a filesystem path at all.
+    ///
+    /// A bare word (`@handle`: no separator, no dot) is an abbreviation rather
+    /// than a path, so the submit face must read no file for it and warn
+    /// nothing when nothing exists. `README` / `Makefile` need no dot, so an
+    /// EXISTING regular file is a path regardless — this predicate only picks
+    /// the "nothing there, stay quiet" arm.
+    #[must_use]
+    pub fn looks_like_a_path(&self) -> bool {
+        self.path.contains('/') || self.path.contains('.')
+    }
+}
+
+/// Characters that END a mention body because prose puts them right after a
+/// path: sentence punctuation (ASCII plus the CJK fullwidth forms an IME
+/// produces) and closing brackets / quotes.
 ///
-/// Three properties:
+/// The ASCII colon is deliberately absent: `C:\` opens a Windows path and
+/// `@a.rs:12` is a line selector an operator may type — neither may be cut.
+const MENTION_TERMINATORS: [char; 23] = [
+    ',', ';', '!', '?', ')', ']', '}', '"', '\'', '，', '。', '、', '；', '：', '！', '？', '）',
+    '」', '』', '】', '》', '”', '’',
+];
+
+/// Characters that may open a mention from their left: the openers prose wraps
+/// a path in — `(@a.rs)` / `「@a.rs」`. Whitespace is the common case and is
+/// tested separately by the caller.
+fn opens_a_mention(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | '[' | '{' | '<' | '"' | '\'' | '「' | '『' | '【' | '（' | '“' | '‘'
+    )
+}
+
+/// True when the byte at `offset` sits behind an odd number of backslashes —
+/// the standard escape-parity test (`\\@` is a literal backslash then a real
+/// mention; `\@` is a literal `@`).
+fn is_escaped(text: &str, offset: usize) -> bool {
+    text[..offset]
+        .chars()
+        .rev()
+        .take_while(|ch| *ch == '\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Consumes one mention body starting just past its `@`; returns the byte end
+/// and the resolved path.
 ///
-/// * The token is found by CARET, not by "the last whitespace of the whole
-///   buffer", so a mention typed mid-sentence completes. A caret parked past
-///   the token's end sits in the NEXT token, which carries no `@` — the
-///   mention is closed rather than resurrected.
-/// * The token must START with `@`, so `email@x` / `src/@na` stay literal
-///   text (the pre-revision boundary rule, unchanged).
-/// * A mention that already carries an applied DIRECTORY keeps the menu
-///   alive: `@crates/x/@comp` ranks `comp` under the `crates/x/` prefix
-///   instead of reading as one dead query. A directory apply deliberately
-///   inserts no separator (`@src/` — that IS the drill-down), so this is the
-///   shape the operator reaches by applying a directory and typing the next
-///   segment. The nested `@` counts ONLY when preceded by `/`, which keeps a
-///   file whose own name carries an `@` (`my@notes.txt`, `icon@2x.png`)
-///   completable.
+/// `\X` contributes `X` verbatim, which is how a path carrying a space, a `@`
+/// or a backslash stays ONE mention. A `@` directly after a `/` is a drill
+/// segment (`@crates/x/` + `@comp`) and contributes nothing — that is exactly
+/// the shape a directory apply leaves behind.
+fn consume_mention_body(text: &str, body_start: usize) -> (usize, String) {
+    let mut path = String::new();
+    let mut chars = text[body_start..].char_indices().peekable();
+    let mut end = text.len();
+    while let Some((offset, ch)) = chars.next() {
+        let absolute = body_start + offset;
+        if ch.is_whitespace() || MENTION_TERMINATORS.contains(&ch) {
+            end = absolute;
+            break;
+        }
+        if ch == '\\' {
+            // An escape needs a character after it; a trailing backslash with
+            // nothing left contributes itself (the operator is mid-typing).
+            match chars.next() {
+                Some((_, escaped)) => path.push(escaped),
+                None => path.push('\\'),
+            }
+            continue;
+        }
+        if ch == '@' && path.ends_with('/') {
+            continue;
+        }
+        path.push(ch);
+    }
+    (end, path)
+}
+
+/// Every `@` mention in `text`, in buffer order (REQ-SHADOW-054-TOKEN).
 ///
-/// Scanning walks CHAR boundaries — a byte offset +1 inside a multi-byte
-/// space (full-width U+3000, NBSP) would panic the slice.
+/// One scanner backs both public faces: [`at_mention_at`] is this list filtered
+/// by the caret, so the completion menu and the submit-time expansion cannot
+/// disagree about where a mention starts, where it ends, or which path it
+/// names.
+///
+/// Scanning walks CHAR boundaries — a byte offset +1 inside a multi-byte space
+/// (full-width U+3000, NBSP) would panic the slice.
+#[must_use]
+pub fn mentions_in(text: &str) -> Vec<MentionToken> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find('@') {
+        let at = from + offset;
+        from = at + 1;
+        let opened = at == 0
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| prev.is_whitespace() || opens_a_mention(prev));
+        if !opened || is_escaped(text, at) {
+            continue;
+        }
+        let (end, path) = consume_mention_body(text, at + 1);
+        out.push(MentionToken {
+            start: at,
+            end,
+            path,
+        });
+        // The body consumed everything up to `end`; a mention inside it was
+        // already folded (a drill segment) or is a literal `@` in a file name.
+        from = end.max(from);
+    }
+    out
+}
+
+/// The live `@` mention under `caret` (contract 142), or `None` when no
+/// mention covers it.
+///
+/// `caret` is inclusive on BOTH ends: a caret parked right after the last
+/// character is still "in" the mention the operator just typed, while a caret
+/// past it sits in the next token and closes the mention rather than
+/// resurrecting it.
 #[must_use]
 pub fn at_mention_at(text: &str, caret: usize) -> Option<MentionToken> {
     // Clamp onto a char boundary, not just to the length: this is a `pub` API,
     // so a caller deriving the caret from a display/byte offset can hand in an
-    // index inside a multi-byte char, and `text[..caret]` below would panic on
-    // exactly the input class the doc promises about. Rounding DOWN keeps the
-    // caret inside the char it landed in, which is the token the operator sees.
+    // index inside a multi-byte char. Rounding DOWN keeps the caret inside the
+    // char it landed in, which is the token the operator sees.
     let mut caret = caret.min(text.len());
     while caret > 0 && !text.is_char_boundary(caret) {
         caret -= 1;
     }
-    let start = match text[..caret]
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_whitespace())
-    {
-        Some((byte_index, ch)) => byte_index + ch.len_utf8(),
-        None => 0,
-    };
-    let end = text[caret..]
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map_or(text.len(), |(offset, _)| caret + offset);
-    let token = &text[start..end];
-    token.strip_prefix('@')?;
-    // A later `@` opens a new segment ONLY when the text before it ends with
-    // a path separator — that is exactly the shape a directory apply leaves
-    // behind (`@crates/x/` + `@comp`). Without the separator test a file whose
-    // OWN name carries an `@` (`my@notes.txt`, `icon@2x.png`) would read as a
-    // drill prefix and become uncompletable: `@my@n` would query `my` + `n`
-    // instead of `my@n`.
-    let mut partial_at = 0;
-    for (offset, ch) in token.char_indices() {
-        if offset > 0 && ch == '@' && token[..offset].ends_with('/') {
-            partial_at = offset;
-        }
-    }
-    let prefix = if partial_at > 0 {
-        &token[1..partial_at]
-    } else {
-        ""
-    };
-    Some(MentionToken {
-        start,
-        end,
-        query: format!("{prefix}{}", &token[partial_at + 1..]),
-    })
+    mentions_in(text)
+        .into_iter()
+        .find(|mention| mention.start <= caret && caret <= mention.end)
 }
 
 /// The query after a `/` trigger (contract 142): the whole buffer is one
@@ -257,7 +329,7 @@ mod tests {
     fn test_at_query_trigger_boundaries() {
         // The trigger fires only for an @ token at line head or after
         // whitespace (contract 142): mid-word @ stays literal text.
-        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.query);
+        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.path);
         assert_eq!(q("@Re").as_deref(), Some("Re"));
         assert_eq!(q("see @rea").as_deref(), Some("rea"));
         assert_eq!(q("src/@na"), None);
@@ -274,7 +346,7 @@ mod tests {
         // at the head was invisible to a caret parked elsewhere.
         let text = "see @RE and keep this";
         let at_re = at_mention_at(text, "see @RE".len()).expect("caret inside the mention");
-        assert_eq!(at_re.query, "RE");
+        assert_eq!(at_re.path, "RE");
         assert_eq!((at_re.start, at_re.end), (4, 7));
         assert!(
             at_mention_at(text, text.len()).is_none(),
@@ -290,7 +362,7 @@ mod tests {
         // `@`s becomes the drill prefix of the query.
         let text = "@crates/shadow-cli/src/@comp";
         let mention = at_mention_at(text, text.len()).expect("the token still starts with @");
-        assert_eq!(mention.query, "crates/shadow-cli/src/comp");
+        assert_eq!(mention.path, "crates/shadow-cli/src/comp");
         assert_eq!((mention.start, mention.end), (0, text.len()));
     }
 
@@ -304,7 +376,7 @@ mod tests {
         // rounds DOWN to 1, which still sits inside the mention.
         let text = "@\u{4f60}\u{597d}r";
         let mention = at_mention_at(text, 2).expect("the token still carries @");
-        assert_eq!(mention.query, "\u{4f60}\u{597d}r");
+        assert_eq!(mention.path, "\u{4f60}\u{597d}r");
         assert_eq!((mention.start, mention.end), (0, text.len()));
         // And every byte offset in the string must be safe.
         for caret in 0..=text.len() + 3 {
@@ -319,7 +391,7 @@ mod tests {
         // read as "prefix + partial" and became uncompletable: `@my@n` asked
         // for `my` + `n` and matched nothing, where the pre-revision query
         // `my@n` scored `my@notes.txt` 80.
-        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.query);
+        let q = |text: &str| at_mention_at(text, text.len()).map(|m| m.path);
         assert_eq!(q("@my@n").as_deref(), Some("my@n"));
         assert_eq!(q("@icon@2x").as_deref(), Some("icon@2x"));
         assert_eq!(
@@ -339,14 +411,14 @@ mod tests {
                 "\u{4f60}\u{597d}\u{3000}@rea",
                 "\u{4f60}\u{597d}\u{3000}@rea".len()
             )
-            .map(|m| m.query)
+            .map(|m| m.path)
             .as_deref(),
             Some("rea"),
             "full-width space then @token"
         );
         assert_eq!(
             at_mention_at("a\u{00a0}@x", "a\u{00a0}@x".len())
-                .map(|m| m.query)
+                .map(|m| m.path)
                 .as_deref(),
             Some("x"),
             "NBSP"
@@ -362,6 +434,125 @@ mod tests {
         assert_eq!(slash_query("/cmp").as_deref(), Some("cmp"));
         assert_eq!(slash_query("/model x"), None);
         assert_eq!(slash_query("say /hi"), None);
+    }
+
+    #[test]
+    fn test_mentions_in_returns_every_mention_in_order() {
+        // REQ-SHADOW-054-TOKEN: the row carries all its mentions, in buffer
+        // order. The submit-time expansion reads THIS list, so a mention that
+        // only the caret-search can see would be silently dropped from the
+        // context.
+        let text = "见 @a.rs 与 @b/c.rs 两处";
+        let mentions = mentions_in(text);
+        let paths: Vec<&str> = mentions.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.rs", "b/c.rs"], "{mentions:?}");
+        assert_eq!((mentions[0].start, mentions[0].end), (4, 9));
+        assert_eq!(
+            &text[mentions[1].start..mentions[1].end],
+            "@b/c.rs",
+            "the range covers the @ through the token end"
+        );
+    }
+
+    #[test]
+    fn test_mentions_in_and_at_mention_agree_on_the_same_token() {
+        // Both faces ride ONE scanner (REQ-SHADOW-054-TOKEN): the menu's
+        // mention and the submit face's mention must be the same bytes, or the
+        // menu could complete a path the submit face then refuses to read.
+        let text = "explain @src/a.rs and @lib/b.rs, thanks";
+        for mention in mentions_in(text) {
+            let under_caret = at_mention_at(text, mention.start + 1)
+                .expect("a mention start is inside its own mention");
+            assert_eq!(under_caret, mention);
+        }
+        // A caret in the prose between them belongs to neither.
+        assert!(at_mention_at(text, "explain".len()).is_none());
+    }
+
+    #[test]
+    fn test_escaped_space_keeps_one_path() {
+        // REQ-SHADOW-054-TOKEN: `\ ` is a literal space inside the path, so an
+        // applied path carrying a space stays ONE mention. The alternative
+        // (quoting) would put two path spellings in one line while the submit
+        // face only understands this one.
+        let mentions = mentions_in("@my\\ notes.txt and");
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert_eq!(mentions[0].path, "my notes.txt");
+        assert_eq!(
+            &"@my\\ notes.txt and"[mentions[0].start..mentions[0].end],
+            "@my\\ notes.txt"
+        );
+    }
+
+    #[test]
+    fn test_escaped_at_is_literal() {
+        // `\@` is a literal at-sign: the operator escapes an abbreviation that
+        // must not be read as a mention, and the submit face must agree.
+        assert!(mentions_in("\\@handle").is_empty());
+        assert_eq!(mentions_in("@a\\@b.md")[0].path, "a@b.md");
+        // A real mention after an escaped one still works.
+        let mentions = mentions_in("\\@handle then @a.rs");
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert_eq!(mentions[0].path, "a.rs");
+    }
+
+    #[test]
+    fn test_escaped_backslash_is_literal() {
+        // `\\` is one literal backslash — the parity rule, not a greedy
+        // "escape the next character" rule.
+        let mentions = mentions_in("@dir\\\\x.rs");
+        assert_eq!(mentions[0].path, "dir\\x.rs");
+    }
+
+    #[test]
+    fn test_bare_at_word_is_not_a_path() {
+        // REQ-SHADOW-054-BOUND: `@handle` is an abbreviation, not a path. The
+        // token face says so, and the submit face then only expands it when a
+        // regular file by that name actually exists — `@README` lives in every
+        // repository, `@handle` does not, and the difference is not spellable
+        // as a lexeme test. Nothing there therefore stays silent.
+        let mentions = mentions_in("@handle");
+        assert_eq!(mentions.len(), 1);
+        assert!(!mentions[0].looks_like_a_path());
+        assert!(
+            !mentions_in("@README")[0].looks_like_a_path(),
+            "a dotless bare word is never path-SHAPED; existence decides"
+        );
+        assert!(mentions_in("@src/a")[0].looks_like_a_path());
+        assert!(mentions_in("@a.rs")[0].looks_like_a_path());
+    }
+
+    #[test]
+    fn test_cjk_path_mention_spans_whole_path() {
+        // A CJK path is a path: nothing in the scanner may treat a non-ASCII
+        // char as a boundary.
+        let mentions = mentions_in("@文档/设计.md 看看");
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert_eq!(mentions[0].path, "文档/设计.md");
+    }
+
+    #[test]
+    fn test_fullwidth_space_separates_mentions() {
+        // IME input produces U+3000; it ends the previous token exactly like an
+        // ASCII space, so `甲　@a.rs` is one mention and `@a.rs　@b.rs` is two.
+        let text = "甲\u{3000}@a.rs";
+        let mentions = mentions_in(text);
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert_eq!(mentions[0].start, "甲\u{3000}".len());
+        assert_eq!(mentions_in("@a.rs\u{3000}@b.rs").len(), 2);
+    }
+
+    #[test]
+    fn test_email_like_at_is_not_a_mention() {
+        // The `@` must open a word; an address-shaped `a@b.com` never triggers
+        // (the pre-142 boundary rule, preserved through the rewrite).
+        assert!(mentions_in("mail me at a@b.com").is_empty());
+    }
+
+    #[test]
+    fn test_mentions_in_empty_line_is_empty() {
+        assert!(mentions_in("").is_empty());
+        assert!(mentions_in("   ").is_empty());
     }
 
     #[test]
