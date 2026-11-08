@@ -150,9 +150,11 @@ injects. `{decision="block"}` classifies the run as failed and injects nothing.
 Measured across all four arms: a string injects; a plain table injects as JSON;
 `{decision="continue", ...}` injects as JSON; `block` injects nothing.
 
-**Only the first injector wins.** Several hooks returning text on one event do
-not concatenate — the first non-empty one is injected, the rest are dropped
-silently.
+**Injectors compose, in registration order.** Several hooks returning text on
+one event all contribute: each non-empty body becomes one labeled segment, and
+the segments land in a single tail message (blank line between them) as one
+`hook_context_injected` record naming every contributor. Empty output and
+failed runs contribute nothing and block nobody.
 
 **A hook that raises is a failed hook, not a release.** Unwrapped, it becomes a
 `hook_failed` event reading `failed to spawn hook: lua hook callable failed:
@@ -433,6 +435,11 @@ module's `init.lua`:
 - `crates/shadow-lua/examples/planning/` — three hooks, a slash command, a
   model-callable tool, and a `lib/` split via `require`. The template for
   anything beyond one hook.
+- `crates/shadow-lua/examples/skill-forced-eval/` — one `user_prompt_submit`
+  injector returning a constant instruction: the smallest complete example of
+  the injection face. It is a port of a CC `UserPromptSubmit` shell hook, and
+  its header names the two rewrites that port needed (a skill loads via the
+  `read` tool; an agent spawns via the `task` tool).
 
 The installed copy is separate from the source copy. Editing
 `crates/shadow-lua/examples/<name>/init.lua` changes nothing on screen until it

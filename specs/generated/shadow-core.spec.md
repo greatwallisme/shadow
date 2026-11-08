@@ -3589,6 +3589,17 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 钩子失败事件：失败与超时各产出一条 `hook_failed` 事件并携带触发它的回合 id；宿主事件面把超时的钩子呈现 出来；后台失败经**同一条** bus 面呈现（不是第二条通道）；退出收割只收走已完成（且失败过）的 后台派发，成功的后台派发被吞掉不误报
     - 钩子输出注入前清洗：钩子 stdout 经 033 清洗后才进入上下文；prompt 形与 parts 面同样注入；lua 钩子是注入器 类型且字符串返回注入、决策表返回不注入（提示面没有否决杠杆）
 
+场景: 提示面多注入者按注册顺序拼接 等 2 项见证
+  测试:
+    过滤: test_prompt_face_concatenates_all_injectors_in_registry_order
+    过滤: test_prompt_face_skips_failed_and_empty_injectors
+    层级: 集成
+  假设 多注入者按注册顺序拼接：同一 `user_prompt_submit` 事件上按注册顺序挂两个注入器（prompt 形与 lua 形各一）；失败与空输出不贡献正文：同一事件上另挂一个以失败结束的注入器与一个 stdout 为空的注入器
+  当 多注入者按注册顺序拼接：提交一条提示并跑完一回合；失败与空输出不贡献正文：同上提交并运行
+  那么 以下各条同时成立：
+    - 多注入者按注册顺序拼接：两段正文按注册顺序同时出现在同一条尾注入消息中（先注册的在前），该回合恰好一条 `HookContextInjected` 事件、恰好追加一条 user 消息——后注册的注入者不再被单槽静默丢弃
+    - 失败与空输出不贡献正文：失败者照常落 `hook_failed` 但不贡献正文，空输出者不贡献正文，两者都不阻止其余注入器注入
+
 场景: 工具结果与拒绝消息顺序 等 4 项见证
   测试:
     过滤: test_hook_denial_message_order_matches_event_order

@@ -790,7 +790,10 @@ pub enum EventKind {
     /// harness-injected content the model received must be persisted and
     /// traceable).
     HookContextInjected {
-        /// The operator-facing hook label that produced the context.
+        /// The operator-facing hook label(s) that produced the context. One
+        /// injector names itself; when several injectors on one event each
+        /// contribute a body, their labels are comma-joined in registration
+        /// order — the same order and count as the segments in `content`.
         hook: String,
         /// The lifecycle event the hook was attached to (`user_prompt_submit`).
         event: String,

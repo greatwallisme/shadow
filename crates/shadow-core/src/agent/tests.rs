@@ -15475,6 +15475,15 @@ fn hooked_agent(
     spec: shadow_hooks::HookSpec,
     response: Vec<ProviderChunk>,
 ) -> (AgentLoop, crate::agent::testutil::TempDirGuard) {
+    hooked_agent_with_specs(vec![spec], response)
+}
+
+/// [`hooked_agent`] with several hooks in one registry, added in the given
+/// order — the prompt-face composition tests need registration order.
+fn hooked_agent_with_specs(
+    specs: Vec<shadow_hooks::HookSpec>,
+    response: Vec<ProviderChunk>,
+) -> (AgentLoop, crate::agent::testutil::TempDirGuard) {
     let guard = crate::agent::testutil::TempDirGuard::new();
     let mut responses = Vec::new();
     if !response.is_empty() {
@@ -15488,7 +15497,9 @@ fn hooked_agent(
         std::env::temp_dir(),
     ));
     let mut registry_hooks = shadow_hooks::HookRegistry::new();
-    registry_hooks.add(shadow_hooks::Hook::new(spec));
+    for spec in specs {
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+    }
     let runner = shadow_hooks::HookRunner::new(Arc::new(registry_hooks));
     let mut agent = AgentLoop::new(provider, registry, context);
     agent.enable_hooks(runner);
@@ -16845,6 +16856,136 @@ async fn test_lua_hook_decision_table_does_not_inject_on_prompt_face() {
             .iter()
             .any(|e| matches!(e.kind, EventKind::HookContextInjected { .. })),
         "no hook_context_injected record for a failed run"
+    );
+}
+
+#[tokio::test]
+async fn test_prompt_face_concatenates_all_injectors_in_registry_order() {
+    // Contract core-hook-wiring: every successful injector on the prompt
+    // face contributes, in REGISTRATION order, inside ONE tail message.
+    // The retired single-slot rule kept only the first, so a second
+    // plugin's injection depended on module load order and was dropped
+    // with no diagnostic at all.
+    let (mut agent, _guard) = hooked_agent_with_specs(
+        vec![
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Prompt(hook_shell_argv("echo first-body")),
+            )
+            .labeled("order#first"),
+            lua_prompt_spec(0, "second-body"),
+        ],
+        vec![],
+    );
+    agent.submit_prompt("original").expect("submits");
+    let events = agent.run_turn().await.expect("turn runs");
+    let users: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter(|m| m.role == "user")
+        .collect();
+    assert_eq!(
+        users.len(),
+        2,
+        "prompt + exactly one composed injection message"
+    );
+    assert_eq!(
+        users[0].content.as_deref(),
+        Some("original"),
+        "the submitted prompt text is untouched"
+    );
+    let injected = users[1].content.as_deref().expect("context body");
+    let first = injected.find("first-body").expect("first injector body");
+    let second = injected.find("second-body").expect("second injector body");
+    assert!(
+        first < second,
+        "segments compose in registration order: {injected}"
+    );
+    let records: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::HookContextInjected { hook, content, .. } => {
+                Some((hook.as_str(), content.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "one injection record per turn, not one per injector: {records:?}"
+    );
+    assert!(
+        records[0].0.contains("order#first") && records[0].0.contains("lua:probe/init.lua"),
+        "the record names every contributing injector: {}",
+        records[0].0
+    );
+}
+
+#[tokio::test]
+async fn test_prompt_face_skips_failed_and_empty_injectors() {
+    // A failed injector (non-zero exit) still lands a `hook_failed`
+    // record but contributes no body; an injector whose stdout is only
+    // whitespace contributes nothing either. Neither blocks the clean
+    // injector behind them.
+    let (mut agent, _guard) = hooked_agent_with_specs(
+        vec![
+            lua_prompt_spec(1, "failed-body"),
+            lua_prompt_spec(0, "   \n  "),
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Prompt(hook_shell_argv("echo surviving-body")),
+            )
+            .labeled("survivor"),
+        ],
+        vec![],
+    );
+    agent.submit_prompt("original").expect("submits");
+    let events = agent.run_turn().await.expect("turn runs");
+    let users: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter(|m| m.role == "user")
+        .collect();
+    assert_eq!(users.len(), 2, "one composed injection message");
+    let injected = users[1].content.as_deref().expect("context body");
+    assert!(
+        injected.contains("surviving-body"),
+        "the clean injector still lands: {injected}"
+    );
+    assert!(
+        !injected.contains("failed-body"),
+        "a failed injector contributes no body: {injected}"
+    );
+    // Exactly ONE segment, and it names only the survivor: a failure that
+    // leaked into the composed body would either add a second segment
+    // marker or change the label list, and both are caught here.
+    assert_eq!(
+        injected.matches("hook context from ").count(),
+        1,
+        "one segment, from the surviving injector: {injected}"
+    );
+    assert!(
+        injected.contains("hook context from survivor:"),
+        "the segment names the survivor: {injected}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::HookFailed { .. })),
+        "the failed injector is still reported: {events:?}"
+    );
+    let labels: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::HookContextInjected { hook, .. } => Some(hook.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["survivor"],
+        "one record naming only the survivor, never the failed or empty injector"
     );
 }
 

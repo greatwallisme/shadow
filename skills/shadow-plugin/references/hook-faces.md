@@ -100,8 +100,9 @@ return { decision = "block", reason = "fix the 3 placeholders you just wrote" }
   `hook_context_injected` row with
   `hook = "post_tool_use"`, `event = "post_tool_use"`, and the content
   `Contents of hook feedback from post_tool_use hook:<reason>`.
-- Multiple `post_tool_use` hooks' reasons ACCUMULATE, joined by newlines —
-  unlike `user_prompt_submit`, where only the first injector wins.
+- Multiple `post_tool_use` hooks' reasons ACCUMULATE, joined by newlines — the
+  `user_prompt_submit` injectors likewise compose (each body becomes its own
+  labeled segment inside one tail message).
 - This is the face that costs cache: every attachment adds bytes after a tool
   result. Fingerprint and skip when you have nothing new to say.
 
@@ -138,12 +139,15 @@ return { decision = "block", reason = "nope" }              -- NOT injected; run
 
 - The text is appended AFTER the submitted prompt, wrapped in a
   system-reminder, never replacing what the operator wrote.
-- Single slot: the first non-empty injector among the event's hooks wins; the
-  rest run but their stdout is dropped.
+- Composition: every non-empty injector among the event's hooks contributes a
+  labeled segment, in registration order, inside ONE tail message (blank line
+  between segments). Empty stdout and failed runs contribute nothing.
 - The injected text passes through the trusted-content sanitizer (invisible
-  characters stripped, a forged `</system-reminder>` neutralized).
-- The persisted record is `hook_context_injected`, whose `hook` field is the
-  plugin label (`<module>` or `<module>#<name>`).
+  characters stripped, a forged `</system-reminder>` neutralized) once per
+  segment.
+- The persisted record is `hook_context_injected`, whose `hook` field names
+  every contributing plugin label (`<module>` or `<module>#<name>`),
+  comma-joined.
 
 ### Faces whose returns are discarded
 

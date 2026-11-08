@@ -982,11 +982,9 @@ impl AgentLoop {
         // The prompt face INJECTS additional context (contract 184 F6
         // revision, claude-code parity): a prompt-form hook's trimmed
         // stdout rides the tail-reminder channel after the submitted
-        // prompt — it never replaces the prompt text. The runner ran every
-        // hook; the FIRST injector-kind `Ran` execution with non-empty
-        // stdout wins — later hooks in the same face still ran, but their
-        // output cannot compose a single message, and empty output means
-        // nothing to inject.
+        // prompt — it never replaces the prompt text. Every injector-kind
+        // `Ran` execution with non-empty stdout contributes a segment;
+        // empty output means nothing to inject.
         //
         // REQ-SHADOW-043-LUA revision (2026-10-24): a `lua` hook is an
         // injector kind too. Its adapter already projects a string return as
@@ -1001,10 +999,12 @@ impl AgentLoop {
         // "return a string on an injector face", documented on the Lua
         // registration surface.
         //
-        // The single-slot rule is unchanged and deliberate: one injected
-        // message per turn, first injector wins. Aggregating every hook's
-        // stdout into one message is a semantic change to 184 F6, not a
-        // consequence of widening the kind set.
+        // The single-slot rule was retired (prompt-face composition): every
+        // injector-kind execution with a clean exit and non-empty trimmed
+        // stdout contributes one labeled segment, and the segments compose
+        // IN REGISTRATION ORDER into one tail message. The old rule kept
+        // only the first one, so a second plugin's injection depended on
+        // module load order and vanished with no diagnostic at all.
         if face == HookFace::UserPromptSubmit {
             let run = runner.run(hook_event, &context, matcher.as_deref()).await;
             let injection = match &run {
@@ -1012,20 +1012,16 @@ impl AgentLoop {
                     for execution in &summary.executions {
                         self.hook_plane.push_trail(render_hook_line(execution));
                     }
-                    summary
+                    let segments: Vec<(&str, String)> = summary
                         .executions
                         .iter()
-                        .find(|execution| {
-                            matches!(execution.kind, "prompt" | "lua")
-                                && matches!(
-                                    execution.status,
-                                    shadow_hooks::HookStatus::Ran {
-                                        exit_code: Some(0),
-                                        ..
-                                    }
-                                )
-                        })
-                        .and_then(|execution| match &execution.status {
+                        .filter(|execution| matches!(execution.kind, "prompt" | "lua"))
+                        .filter_map(|execution| match &execution.status {
+                            // `Ran` is by construction a CLEAN exit: the
+                            // runner classifies `Some(0)` as `Ran` and every
+                            // other outcome (non-zero exit, signal death) as
+                            // `Failed`, which carries no stdout field at all
+                            // — so a failed injector can never leak a body.
                             shadow_hooks::HookStatus::Ran { stdout, .. } => {
                                 let trimmed = stdout.trim();
                                 (!trimmed.is_empty()).then(|| {
@@ -1041,26 +1037,43 @@ impl AgentLoop {
                                     // neutralized. The classification stays
                                     // "trusted": no `<external-data>` wrap
                                     // (contract 033, 2026-09-25 revision).
-                                    let cleaned =
-                                        shadow_sanitize::sanitize_trusted_content(trimmed);
-                                    // The lazy-channel wrapper shape: OPEN
-                                    // ends with a newline, CLOSE begins with
-                                    // one, so the body sits between them.
-                                    let wrapped = format!(
-                                        "{}hook context from {label}:{}{}",
-                                        shadow_instructions::REMINDER_OPEN,
-                                        cleaned,
-                                        shadow_instructions::REMINDER_CLOSE,
-                                    );
-                                    EventKind::HookContextInjected {
-                                        hook: label.to_owned(),
-                                        event: hook_event.as_str().to_owned(),
-                                        content: wrapped,
-                                    }
+                                    //
+                                    // Sanitized PER BODY, before the segment
+                                    // separator is added: one hook's output
+                                    // can never forge another segment's label
+                                    // or the wrapper's close.
+                                    (label, shadow_sanitize::sanitize_trusted_content(trimmed))
                                 })
                             }
                             _ => None,
                         })
+                        .collect();
+                    (!segments.is_empty()).then(|| {
+                        // The lazy-channel wrapper shape: OPEN ends with a
+                        // newline, CLOSE begins with one, so the body sits
+                        // between them. A blank line separates segments so
+                        // each hook's body stays visually attributable.
+                        let body = segments
+                            .iter()
+                            .map(|(label, cleaned)| format!("hook context from {label}:{cleaned}"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        let hook_labels = segments
+                            .iter()
+                            .map(|(label, _)| *label)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        EventKind::HookContextInjected {
+                            hook: hook_labels,
+                            event: hook_event.as_str().to_owned(),
+                            content: format!(
+                                "{}{}{}",
+                                shadow_instructions::REMINDER_OPEN,
+                                body,
+                                shadow_instructions::REMINDER_CLOSE,
+                            ),
+                        }
+                    })
                 }
                 Err(_) => None,
             };
