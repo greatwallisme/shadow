@@ -5036,14 +5036,18 @@ pub async fn run(
     }
     // REQ-SHADOW-054-EXPAND: `shadow run -p "…@file…"` folds the mentioned
     // files in through the SAME assembly the interactive loop uses. `-p` is a
-    // one-shot turn and nothing expands the line first, so the operator's text
-    // IS the model text here.
+    // one-shot turn and nothing expands the line first, so the operator's
+    // typed line is the base of the model text.
     let expansion = crate::mention::expand_mentions(agent.tool_context(), &prompt, &prompt).await;
     for warning in &expansion.warnings {
         err_out(format!("shadow: {warning}"));
     }
+    // The model text carries the folded blocks; the operator's line rides
+    // `display_text` so a resumed session replays what was typed, never the
+    // file body. The interactive face makes the same call (REQ-SHADOW-054-CLI).
+    let display = crate::mention::display_text_for(&prompt, expansion.expanded);
     let prompt_event =
-        match agent.submit_prompt_parts(&expansion.model_text, "", expansion.images, false) {
+        match agent.submit_prompt_parts(&expansion.model_text, display, expansion.images, false) {
             Ok(event) => event,
             Err(e) => {
                 // Contract 160 (2026-11-03 revision): the selector started just

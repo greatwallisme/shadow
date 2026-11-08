@@ -14,8 +14,8 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use shadow_core::builtin::listing;
 use shadow_skills::Skill;
 use shadow_tui::complete::{
-    CompletionItem, CompletionState, MentionToken, at_mention_at, fuzzy_score, rank_files,
-    slash_query,
+    CompletionItem, CompletionState, MentionToken, at_mention_at, fuzzy_score, mention_escape,
+    rank_files, slash_query,
 };
 
 /// How an applied menu item reaches the prompt (contract 142): commands
@@ -201,15 +201,17 @@ impl std::fmt::Display for ScanError {
 /// The `@` is KEPT: the submit face reads it back to decide which files to fold
 /// into the message, so dropping it would silently turn the mention into plain
 /// prose. A directory keeps its trailing slash with no separator — that slash
-/// IS the drill-down. A path carrying a space escapes the spaces rather than
-/// quoting them: quoting would put a second path spelling on the line while the
-/// mention grammar only understands escapes.
+/// IS the drill-down. Every character the mention grammar reserves for itself
+/// (whitespace, a terminator, a backslash, an `@` after `/`) is escaped, so a
+/// candidate such as `报告（2026）.md` or `src/@scope/x.ts` parses back to the
+/// SAME path at submit time rather than a prefix.
 #[must_use]
 fn file_insert_text(path: &str) -> String {
+    let escaped = mention_escape(path);
     if path.ends_with('/') {
-        return format!("@{path}");
+        return format!("@{escaped}");
     }
-    format!("@{} ", path.replace(' ', "\\ "))
+    format!("@{escaped} ")
 }
 
 /// The expanded submission text for one skill (contract 142 revision,
@@ -666,6 +668,30 @@ mod tests {
             .next()
             .expect("the applied text is a mention");
         assert_eq!(mention.path, "my notes.txt");
+    }
+
+    #[test]
+    fn test_special_char_path_round_trips_on_apply() {
+        // REQ-SHADOW-054-APPLY: the apply output must re-parse to the SAME
+        // path for every character the grammar reserves. A name carrying a
+        // terminator (the fullwidth `）` an IME produces, or ASCII `)`/`,`),
+        // a backslash, or an `@` after a slash would otherwise resolve to a
+        // prefix (or be dropped silently as a bare word), so the file the
+        // operator picked never reaches the model.
+        for path in [
+            "foo(1).txt",
+            "报告（2026）.md",
+            "notes, final.md",
+            "src/@scope/x.ts",
+        ] {
+            let mut prompt = LineEdit::from_text("@");
+            let _ = apply_selection(&mut prompt, &menu_of(path, ItemKind::File));
+            let mention = shadow_tui::complete::mentions_in(prompt.text())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{path:?} applies as a mention"));
+            assert_eq!(mention.path, path, "{:?}", prompt.text());
+        }
     }
 
     #[test]

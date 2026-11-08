@@ -815,12 +815,21 @@ pub(super) async fn snapshot_turn(
     // body or a command template may legitimately contain `@something`, and
     // attaching a file the operator never asked for would be the one way this
     // feature can surprise them. A line with no `@` costs one scan and no I/O.
+    //
+    // A HARNESS body is not an operator line at all (REQ-SHADOW-041): a
+    // blocking rewake notice or a delegation completion embeds the subagent's
+    // answer, which routinely carries `@path` prose, so scanning it would
+    // attach files nobody typed.
     let operator_line = if display_text.is_empty() {
         line
     } else {
         display_text
     };
-    let expansion = crate::mention::expand_mentions(tool_context, line, operator_line).await;
+    let expansion = if crate::mention::expands_mentions(origin) {
+        crate::mention::expand_mentions(tool_context, line, operator_line).await
+    } else {
+        crate::mention::MentionExpansion::unchanged(line)
+    };
     for warning in &expansion.warnings {
         model.warn_notice(warning.clone());
     }
@@ -843,11 +852,7 @@ pub(super) async fn snapshot_turn(
         // failed reads exactly as the operator typed it, so labelling it an
         // expansion would put a redundant `display_text` on the wire and in
         // the session file forever.
-        let display = if expansion.expanded {
-            operator_line
-        } else {
-            ""
-        };
+        let display = crate::mention::display_text_for(operator_line, expansion.expanded);
         agent.submit_prompt_parts(effective_line, display, expansion.images, false)
     };
     let prompt_event = match submit_result {

@@ -1836,11 +1836,15 @@ hunk 合成一段）。
     过滤: test_escaped_at_is_literal
     过滤: test_escaped_backslash_is_literal
     过滤: test_bare_at_word_is_not_a_path
+    过滤: test_mention_escape_round_trips_every_reserved_character
+    过滤: test_unrecognised_backslash_stays_a_path_separator
   层级: 单元
-  假设 输入 `@"my notes.txt"` 的转义写法 `@my\ notes.txt`；`@a\@b.md`；`@dir\\x.rs`；`@handle`
+  假设 输入 `@"my notes.txt"` 的转义写法 `@my\ notes.txt`；`@a\@b.md`；`@dir\\x.rs`；`@handle`；
+    `@C:\Users\me\a.rs`（Windows 分隔符，`\U` 不在保留集内）
   当 取全部提及
   那么 第一条给出一条路径 `my notes.txt`；第二条给出路径 `a@b.md`；第三条给出 `dir\x.rs`；
-    第四条被标记为不像路径（裸词），供展开点跳过而不告警
+    第四条被标记为不像路径（裸词），供展开点跳过而不告警；第五条原样保留反斜杠分隔符
+    （只有空白、终止符、反斜杠与 `@` 需要转义）；补全应用写出的转义对每个保留字符都能读回同一路径
 
 场景: 中文路径与全角空白同样是边界（critical）
   标签: critical

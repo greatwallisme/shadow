@@ -136,13 +136,28 @@ fn is_escaped(text: &str, offset: usize) -> bool {
         == 1
 }
 
+/// Whether a backslash before `ch` is an ESCAPE rather than a literal
+/// backslash.
+///
+/// Only the characters the grammar reserves need one: whitespace (a token
+/// boundary), a [`MENTION_TERMINATORS`] entry (prose punctuation that ends a
+/// path), the escape introducer itself, and `@` (dropped as a drill segment
+/// after a `/`). Every other `\X` stays BOTH characters — that is what keeps a
+/// Windows path (`@C:\Users\me\a.rs`) and a Unix file name carrying a backslash
+/// (`@a\b.txt`) naming the file the operator meant.
+fn is_reserved_after_backslash(ch: char) -> bool {
+    ch == '\\' || ch == '@' || ch.is_whitespace() || MENTION_TERMINATORS.contains(&ch)
+}
+
 /// Consumes one mention body starting just past its `@`; returns the byte end
 /// and the resolved path.
 ///
-/// `\X` contributes `X` verbatim, which is how a path carrying a space, a `@`
-/// or a backslash stays ONE mention. A `@` directly after a `/` is a drill
-/// segment (`@crates/x/` + `@comp`) and contributes nothing — that is exactly
-/// the shape a directory apply leaves behind.
+/// `\X` contributes `X` when `X` is one of the characters the grammar reserves
+/// (see [`is_reserved_after_backslash`]), which is how a path carrying a space,
+/// a `@` or a backslash stays ONE mention; any other `\X` stays both characters
+/// so a platform path separator is not eaten. A `@` directly after a `/` is a
+/// drill segment (`@crates/x/` + `@comp`) and contributes nothing — that is
+/// exactly the shape a directory apply leaves behind.
 fn consume_mention_body(text: &str, body_start: usize) -> (usize, String) {
     let mut path = String::new();
     let mut chars = text[body_start..].char_indices().peekable();
@@ -156,9 +171,14 @@ fn consume_mention_body(text: &str, body_start: usize) -> (usize, String) {
         if ch == '\\' {
             // An escape needs a character after it; a trailing backslash with
             // nothing left contributes itself (the operator is mid-typing).
-            match chars.next() {
-                Some((_, escaped)) => path.push(escaped),
-                None => path.push('\\'),
+            match chars.peek() {
+                Some((_, escaped)) if is_reserved_after_backslash(*escaped) => {
+                    path.push(*escaped);
+                    chars.next();
+                }
+                // Not an escape: the backslash is path text (a Windows
+                // separator, or a file name carrying one).
+                _ => path.push('\\'),
             }
             continue;
         }
@@ -168,6 +188,26 @@ fn consume_mention_body(text: &str, body_start: usize) -> (usize, String) {
         path.push(ch);
     }
     (end, path)
+}
+
+/// Escapes a path so [`mentions_in`] reads it back as the SAME path
+/// (REQ-SHADOW-054-APPLY).
+///
+/// A completion candidate is written into the operator's line and the submit
+/// face parses that line with this same module, so the writer and the reader
+/// must agree on every reserved character. Both ride
+/// [`is_reserved_after_backslash`], so the two cannot drift: escape exactly the
+/// characters the reader un-escapes.
+#[must_use]
+pub fn mention_escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if is_reserved_after_backslash(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Every `@` mention in `text`, in buffer order (REQ-SHADOW-054-TOKEN).
@@ -502,6 +542,46 @@ mod tests {
         // "escape the next character" rule.
         let mentions = mentions_in("@dir\\\\x.rs");
         assert_eq!(mentions[0].path, "dir\\x.rs");
+    }
+
+    #[test]
+    fn test_mention_escape_round_trips_every_reserved_character() {
+        // REQ-SHADOW-054-APPLY: what the completion menu writes into the line
+        // must be what the submit face reads back. Whitespace, a terminator,
+        // the escape introducer and an `@` after a slash are all characters
+        // the grammar reserves for itself, so each has to survive the round
+        // trip as ordinary path text.
+        for path in [
+            "a b.txt",
+            "foo(1).txt",
+            "报告（2026）.md",
+            "a,b;c!.md",
+            "a\\b.txt",
+            "src/@scope/x.ts",
+            "my dir/notes, final.md",
+        ] {
+            let text = format!("@{}", mention_escape(path));
+            let mentions = mentions_in(&text);
+            assert_eq!(mentions.len(), 1, "{path:?} -> {text:?}: {mentions:?}");
+            assert_eq!(mentions[0].path, path, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_unrecognised_backslash_stays_a_path_separator() {
+        // A `\X` where `X` is not one of the characters the grammar reserves is
+        // NOT an escape: on Windows `@C:\Users\me\a.rs` must name the file the
+        // operator typed, and on Unix a name carrying a backslash must too.
+        // Only whitespace, a terminator, a backslash and `@` are escapable.
+        let mentions = mentions_in("@C:\\Users\\me\\a.rs");
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert_eq!(mentions[0].path, "C:\\Users\\me\\a.rs");
+        // The reserved set still escapes, so the round-trip writer keeps
+        // working for a path whose real name has a space or a terminator.
+        // `(` is an OPENER, not a terminator, so only the closing `)` is
+        // escaped — which is exactly what `mention_escape` emits.
+        assert_eq!(mentions_in("@a\\ b.txt")[0].path, "a b.txt");
+        assert_eq!(mentions_in("@a(1\\).txt")[0].path, "a(1).txt");
     }
 
     #[test]

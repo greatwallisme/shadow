@@ -25,10 +25,12 @@ REQ-SHADOW-054 的 CLI 面：词法在 tui、读面在 core，中间这一层负
 
 [REQ-SHADOW-054-CLI] 渲染 MUST 是纯函数、IO 在它外面，使「同一行 + 同一批读取结果 → 同一字节」可被
 单元测试钉住。块形状固定：文件 `<file path="…">`、目录 `<directory path="…" entries="N">`（超限带
-`omitted`）、二进制 `<file … binary="true" bytes="N"/>`。
+`omitted`）、二进制 `<file … binary="true" bytes="N"/>`。目录块的条目名 MUST 按不可信输入转义（控制
+字符与 `<`/`>`/`&`/`"`）：正文有 `sanitize_for_model_context` 兜底，列举没有，而名字来自仓库。
 
 [REQ-SHADOW-054-CLI] 单次提交 MUST 有聚合字符预算（取工具结果的聚合预算常量），耗尽后 MUST 逐条点名
-被跳过的路径；同一路径重复出现 MUST 只并入一次。
+被跳过的路径；同一路径重复出现 MUST 只并入一次。图片附件 MUST 另有张数上限（10）：图片不计入字符
+预算，但它随每一次后续请求重发，没有张数上限等于没有上限；超限的每张 MUST 逐条点名。
 
 [REQ-SHADOW-054-CLI] 告警 MUST 按失败种类分别命名（缺失、无效图片、不可读、沙箱拒绝），MUST 保留提及
 原文；裸词 MUST 静默；**目录 MUST NOT 告警**（它是补全菜单自己的产物）。
@@ -41,14 +43,19 @@ Scenario: 提交一行提及产出确定文本
   Then 模型文本 = 原行 + `<file path="a.rs">` 块；展示文本仍是原行；重复路径只并入一次
 
 Scenario: 目录并入列举且与菜单同源
-  Given 目录 `src/` 含两个文件、一个隐藏项与 `target/`，行里出现 `@src/`
+  Given 目录 `src/` 含两个文件、一个隐藏项与 `target/`，行里出现 `@src/`；另一个目录的条目名含换行与 `<>`
   When 展开
-  Then 生成 `<directory path="src/" entries="2">` 块，条目与补全菜单一致，零告警
+  Then 生成 `<directory path="src/" entries="2">` 块，条目与补全菜单一致，零告警；条目名里的控制字符与 `<>` 被转义
 
 Scenario: 每种失败都有自己的名字
   Given 缺失 / 二进制 / 不可读三种提及，以及一个目录；一个裸词 `@handle`；聚合预算只够第一个文件
   When 展开
   Then 三种失败各一条不同告警；目录零告警；裸词零告警；预算耗尽后每个剩余路径各一条告警
+
+Scenario: 图片附件有张数上限
+  Given 一行带 12 张 PNG（上限 10）
+  When 展开
+  Then 只并入 10 张；其余每张逐条点名并跳过，且不留元信息行
 
 ## Dependencies
 

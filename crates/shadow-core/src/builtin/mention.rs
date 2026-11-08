@@ -272,6 +272,11 @@ async fn read_text(
     char_budget: usize,
 ) -> Result<MentionRead, MentionReadError> {
     let window = total_bytes.min(SOURCE_WINDOW_BYTES);
+    // Contract 225: the mtime is captured BEFORE the content read. A post-read
+    // stat could bind a NEWER mtime to the OLDER content, and the dedup face
+    // compares mtime — the model would then be told a changed file is
+    // unchanged. The image branch captures it before its read too.
+    let observed = ctx.read_state().map(|tracker| tracker.observe_mtime(path));
     let path_owned = path.to_path_buf();
     let bytes = tokio::task::spawn_blocking(move || read_prefix(&path_owned, window))
         .await
@@ -280,9 +285,14 @@ async fn read_text(
     let Some(prefix) = decode_text_prefix(&bytes) else {
         // Not valid UTF-8 in the window: the byte-count fact, same answer the
         // `read` tool gives for a binary file.
-        if let Some(tracker) = ctx.read_state() {
-            let observed = tracker.observe_mtime(path);
-            tracker.record_read_bytes(path, &bytes, observed);
+        //
+        // Only a COMPLETE observation may enter the ledger: `record_read_bytes`
+        // stores a full-window entry, so hashing a window as the whole file
+        // would keep the write gate refusing that file forever.
+        if bytes.len() as u64 == total_bytes
+            && let Some(tracker) = ctx.read_state()
+        {
+            tracker.record_read_bytes(path, &bytes, observed.unwrap_or_default());
         }
         return Ok(MentionRead::Binary { total_bytes });
     };
@@ -305,9 +315,14 @@ async fn read_text(
     // Contract 225: the freshness ledger records the content as read, so a
     // later explicit `read` of an unchanged file answers with the short reply
     // instead of a second copy, and the write gate sees the file as observed.
-    if let Some(tracker) = ctx.read_state() {
-        let observed = tracker.observe_mtime(path);
-        tracker.record_read_observed(path, body_text, None, None, observed);
+    //
+    // Only a COMPLETE body may be recorded. A truncated body is a prefix, and
+    // a full-window entry would make a later `read` answer "File unchanged"
+    // (same mtime and window) while the model holds only the head, and the
+    // write gate — which compares the FULL disk hash — would refuse the file
+    // forever with no way to refresh it.
+    if !truncated && let Some(tracker) = ctx.read_state() {
+        tracker.record_read_observed(path, body_text, None, None, observed.unwrap_or_default());
     }
     Ok(MentionRead::Text(MentionText {
         body: shadow_sanitize::sanitize_for_model_context(body_text),
@@ -416,6 +431,48 @@ mod tests {
             .body
             .replace(shadow_protocol::EXTERNAL_DATA_BOUNDARY, "");
         assert_eq!(payload.matches('x').count(), SINGLE_RESULT_LIMIT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn test_mention_truncated_read_does_not_poison_the_dedup_ledger() {
+        // Contract 225: the freshness ledger exists so a later `read` can
+        // short-reply. Recording a TRUNCATED body as a full-window observation
+        // would make that short reply lie — the model holds only the head —
+        // and the write gate compares the whole disk hash, so it would refuse
+        // the file forever. A truncated read therefore records nothing.
+        let (dir, _guard) = temp_dir();
+        let path = dir.join("big.txt");
+        let body = "x".repeat(SINGLE_RESULT_LIMIT_CHARS + 5_000);
+        std::fs::write(&path, &body).expect("writes");
+        let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
+        let ctx = context(&dir).with_read_state(std::sync::Arc::clone(&tracker));
+        let read = read_mention_path(&ctx, &path, usize::MAX)
+            .await
+            .expect("text reads");
+        assert!(matches!(read, MentionRead::Text(ref text) if text.truncated));
+        assert!(
+            !tracker.unchanged_since_last_read(&path, None, None),
+            "a truncated body must not register as a full observation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mention_full_read_registers_the_ledger() {
+        // The other half of the rule: a COMPLETE read must still register, or
+        // the write gate would demand a second read of every mentioned file.
+        let (dir, _guard) = temp_dir();
+        let path = dir.join("small.txt");
+        std::fs::write(&path, "hello").expect("writes");
+        let tracker = crate::toolkit::read_state::ReadStateTracker::new_shared();
+        let ctx = context(&dir).with_read_state(std::sync::Arc::clone(&tracker));
+        let read = read_mention_path(&ctx, &path, usize::MAX)
+            .await
+            .expect("text reads");
+        assert!(matches!(read, MentionRead::Text(ref text) if !text.truncated));
+        assert!(
+            tracker.unchanged_since_last_read(&path, None, None),
+            "a complete body registers as a full observation"
+        );
     }
 
     #[tokio::test]

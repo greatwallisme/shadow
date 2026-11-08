@@ -711,6 +711,45 @@ fn test_prompt_submission_single_production_entry() {
 }
 
 #[test]
+fn test_both_submission_faces_share_the_display_text_rule() {
+    // REQ-SHADOW-054-CLI: the model text carries the folded blocks and the
+    // operator's line rides `display_text`, on BOTH faces. Headless `run -p`
+    // once passed an empty string, so a resumed session painted the whole file
+    // body as the operator's prompt. One shared helper keeps that from being
+    // re-decided per call site.
+    for file in ["run.rs", "interactive/turn_feed.rs"] {
+        let path = workspace_root().join("crates/shadow-cli/src").join(file);
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains("display_text_for("),
+            "{file} derives its display text through the shared rule"
+        );
+        assert!(
+            non_test.contains("submit_prompt_parts("),
+            "{file} submits through the single entry"
+        );
+    }
+}
+
+#[test]
+fn test_turn_feed_expands_mentions_only_through_the_origin_rule() {
+    // REQ-SHADOW-054-EXPAND: the one place a turn is created must consult
+    // `expands_mentions(origin)`. A plain call to `expand_mentions` there would
+    // fold `@path` prose from a delegation completion into the next request —
+    // files nobody typed. The predicate test proves the rule; this proves the
+    // production site asks it.
+    let path = workspace_root().join("crates/shadow-cli/src/interactive/turn_feed.rs");
+    let source = std::fs::read_to_string(&path).expect("turn_feed readable");
+    let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+    assert!(
+        non_test.contains("mention::expands_mentions(origin)"),
+        "the turn feed gates the scan on the origin rule"
+    );
+}
+
+#[test]
 fn test_prompt_entry_guard_detects_scattered_inject() {
     // Positive proof: a synthetic production body calling inject directly
     // (bypassing submit_prompt) is caught by the same call-point scan the

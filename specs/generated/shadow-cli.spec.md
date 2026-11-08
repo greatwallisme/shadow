@@ -3091,12 +3091,19 @@ body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模�
 展开发生在**提交点**，不在输入框：输入行始终只有路径，正文绝不进编辑器（与技能展开同一条定案）。
 展开结果是模型文本的追加块，操作者原文原样进 `display_text`——于是 TUI 渲染的仍是操作者打的
 那一行，正文不刷屏，但 `UserPrompt` 事件里存的是带正文的完整文本（恢复会话与后续请求重放同一
-字节，缓存前缀不因展开方式漂移）。
+字节，缓存前缀不因展开方式漂移）。**两个提交面都走 `display_text_for`**：交互回合与 headless
+`run -p` 各写一份会让其中一条把文件正文当成操作者原话持久化（`run -p` 曾传空串，恢复会话时
+整个文件正文被画成一整轮用户输入）。扫描只针对 `QueuedOrigin::User`：harness 回合（hook rewake、
+子代理完成）的正文里合法出现 `@path`，扫描它会把没人提的文件并进下一轮请求。
 
 块形状固定：文件是 `<file path="…">` 三行式（路径经属性转义，正文原样——core 已消毒并加过
 `<external-data>` 包裹，截断与二进制各自在块属性上标注）；目录是 `<directory path="…" entries="N">`
-块，条目一行一个、与补全菜单同源同序，超限时带 `omitted="K"`。渲染是纯函数，IO 在它外面，这样
-「同一行 + 同一批读取结果 → 同一字节」可以被单元测试钉住。
+块，条目一行一个、与补全菜单同源同序，超限时带 `omitted="K"`，且**条目名按不可信输入转义**（名字
+来自仓库：换行能伪造一行，`<>` 能移走标签边界——正文有 `sanitize_for_model_context` 兜底，列举没有）。
+渲染是纯函数，IO 在它外面，这样「同一行 + 同一批读取结果 → 同一字节」可以被单元测试钉住。
+
+预算有三条：单个块不超过单条工具结果预算、整次提交不超过聚合预算（耗尽后剩余文件逐一点名）、
+图片附件不超过 10 张（图片不计入字符预算，但它随每一次后续请求重发，没有张数上限就等于没有上限）。
 
 失败形状：缺失、无效图片、不可读、沙箱拒绝**各有自己的告警文本**且提及原文保留（不猜测、不替换）；
 裸词 `@handle` 跳过且不告警；聚合预算耗尽后剩余文件逐一点名。**目录不是失败**：它是补全菜单自己的
@@ -3108,11 +3115,16 @@ body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模�
     过滤: test_expand_mentions_appends_file_blocks_after_the_line
     过滤: test_expand_mentions_keeps_display_text_verbatim
     过滤: test_expand_mentions_dedups_the_same_path
+    过滤: test_display_text_for_keeps_the_operator_line_only_when_expanded
+    过滤: test_both_submission_faces_share_the_display_text_rule
+    过滤: test_expands_mentions_only_for_operator_lines
+    过滤: test_turn_feed_expands_mentions_only_through_the_origin_rule
   层级: 单元
-  假设 行 `@a.rs 解释一下`，`a.rs` 读取成功；同一行里 `@a.rs` 出现两次
+  假设 行 `@a.rs 解释一下`，`a.rs` 读取成功；同一行里 `@a.rs` 出现两次；harness 来源的回合正文
   当 展开
   那么 模型文本 = 原行 + 换行 + 一个 `<file path="a.rs">` 块；`display_text` 仍是原行；
-    重复路径只并入一次
+    重复路径只并入一次；两个提交面（交互与 `run -p`）都由 `display_text_for` 决定展示文本；
+    只有 `QueuedOrigin::User` 的行会被扫描——harness 正文原样进入，不并入任何文件
 
 场景: 每种失败都有自己的名字（critical）
   标签: critical
@@ -3130,27 +3142,35 @@ body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模�
   标签: critical
   测试:
     过滤: test_expand_mentions_directory_matches_the_menu_listing
+    过滤: test_render_directory_block_escapes_untrusted_entry_names
   层级: 单元
-  假设 目录 `src/` 含两个普通文件、一个隐藏项与一个 `target/`，行里出现 `@src/`
+  假设 目录 `src/` 含两个普通文件、一个隐藏项与一个 `target/`，行里出现 `@src/`；
+    另一个目录的条目名含换行与 `<>`
   当 展开
   那么 生成 `<directory path="src/" entries="2">` 块，条目与补全菜单完全一致（噪声被滤掉、
-    排序、目录带尾斜杠），零告警
+    排序、目录带尾斜杠），零告警；条目名里的控制字符与 `<>` 被转义（名字来自仓库，
+    不转义就能伪造一行或多移一个标签边界）
 
 场景: 图片提及走图片载体
   测试:
     过滤: test_expand_mentions_collects_image_parts
+    过滤: test_expand_mentions_caps_the_image_count_per_path
   层级: 单元
-  假设 行里同时有一个文本文件与一张 PNG
+  假设 行里同时有一个文本文件与一张 PNG；另一行带 12 张 PNG（上限 10）
   当 展开
-  那么 返回的图片列表带一张图，模型文本里该图片只留元信息行，不出现 base64
+  那么 返回的图片列表带一张图，模型文本里该图片只留元信息行，不出现 base64；超过上限的
+    每张图逐条点名被跳过，且不留元信息行（否则模型会以为收到了没收到的图）
 
 场景: 应用候选后提及仍可再解析（关键回归）
   标签: critical
   测试:
     过滤: test_tab_applies_file_candidate_with_trailing_space
     过滤: test_space_path_escaped_on_apply
+    过滤: test_special_char_path_round_trips_on_apply
     过滤: test_directory_candidate_appends_slash
   层级: 单元
-  假设 候选 `README.md`；候选 `my notes.txt`；候选目录 `src/`
+  假设 候选 `README.md`；候选 `my notes.txt`；候选目录 `src/`；候选 `报告（2026）.md`、
+    `src/@scope/x.ts`
   当 应用
-  那么 插入文本分别是 `@README.md `、`@my\ notes.txt `、`@src/`——三者都能被提及语法重新解析出同一路径
+  那么 插入文本分别是 `@README.md `、`@my\ notes.txt `、`@src/`——三者都能被提及语法重新解析出
+    同一路径；含终止符或 `@` 的候选同样往返成立（只转义空格会解析成前缀，文件永远进不了模型）

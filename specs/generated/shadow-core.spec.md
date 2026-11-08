@@ -4756,11 +4756,14 @@ core 读一个提及的文件，**不得**自建第二套策略：`read` 工具�
     过滤: test_mention_text_is_sanitized_and_wrapped
     过滤: test_mention_text_caps_at_single_result_budget
     过滤: test_mention_truncates_on_a_char_boundary
+    过滤: test_mention_truncated_read_does_not_poison_the_dedup_ledger
+    过滤: test_mention_full_read_registers_the_ledger
   层级: 单元
   假设 一个普通 UTF-8 文本文件；一个大于 50000 字符的文本文件；一个第 50000 字节落在多字节字符内部的文件
   当 读该提及
   那么 正文经 `sanitize_for_model_context` 处理（含 `<external-data>` 包裹）；超预算的只保留前缀并标注
-    truncated 与原始字符数；截断点回退到字符边界而不是产生无效 UTF-8
+    truncated 与原始字符数；截断点回退到字符边界而不是产生无效 UTF-8；截断的读取**不**登记为整窗读取
+    （否则后续 `read` 会答「未变更」而写入门永拒该文件）
 
 场景: 二进制与图片各有自己的形状（critical）
   标签: critical
