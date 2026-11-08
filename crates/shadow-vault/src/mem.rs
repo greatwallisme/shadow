@@ -131,8 +131,10 @@ impl SecretRegion {
     }
 
     /// The mapping's base address — the coordinate the `VmFlags` diagnostic
-    /// test uses to find this region in `smaps`.
-    #[cfg(test)]
+    /// test uses to find this region in `smaps`. Gated to the only target
+    /// whose test reads it: a plain `cfg(test)` gate leaves it dead code (and
+    /// a warning) on macOS/BSD test builds.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn base_address(&self) -> usize {
         self.ptr.as_ptr() as usize
     }
@@ -167,6 +169,10 @@ impl SecretRegion {
     ///
     /// Never — a `Box<[u8]>` allocation aborts the process on OOM, which is
     /// the platform's own policy.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the portable twin keeps the unix API shape (mmap there can fail), so callers need no cfg"
+    )]
     pub(crate) fn new(len: usize) -> Result<Self, VaultError> {
         Ok(Self {
             buf: vec![0_u8; len.max(1)].into_boxed_slice(),
@@ -184,13 +190,6 @@ impl SecretRegion {
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.buf[..self.len]
-    }
-
-    /// The portable fallback never pins, so this is a constant — kept behind
-    /// the same `cfg(test)` gate as the unix twin so the two surfaces match.
-    #[cfg(test)]
-    pub(crate) fn is_pinned(&self) -> bool {
-        false
     }
 }
 

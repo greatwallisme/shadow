@@ -113,6 +113,14 @@ Scenario: 临时文件不可预测且不跟随符号链接
   当 用该固定后缀走临时文件创建路径，并两次独立生成后缀
   Then EEXIST 拒绝且受害者文件不变、临时名不可预测（输出：不跟随、不覆盖、不可预判）
 
+Scenario: 写失败时临时文件被清理
+  测试:
+    过滤: test_vault_failed_write_removes_its_temp_file
+  层级: 集成
+  假设 一个已写入条目的库；进程装上 `RLIMIT_FSIZE` 并把 `SIGXFSZ` 设为忽略（内核返回 EFBIG 而非杀进程）
+  当 解锁后写入一个使整帧越过上限的条目值，随后列目录并读回原帧
+  Then 写入以 io 错误失败，目录内容与失败前逐项相同（临时帧由失败臂删除），旧帧逐字节不变
+
 Scenario: 明文折返路径不留裸缓冲
   测试:
     过滤: test_vault_persist_plaintext_is_wrapped_for_zeroize

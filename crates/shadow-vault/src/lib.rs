@@ -558,7 +558,10 @@ fn tmp_name(name: &std::ffi::OsStr, suffix: [u8; TMP_SUFFIX_BYTES]) -> std::ffi:
 /// # Errors
 ///
 /// [`io::ErrorKind::AlreadyExists`] for any pre-existing path (including a
-/// symlink — `create_new` never follows one), plus write/fsync failures.
+/// symlink — `create_new` never follows one), plus write/fsync failures. A
+/// write/fsync failure removes the temp file before returning: `create_new`
+/// has already created it, and the caller's cleanup only runs once it owns
+/// the path, so the `?` on this call would otherwise leave a partial frame.
 fn create_tmp_file(
     dir: &Path,
     name: &std::ffi::OsStr,
@@ -575,8 +578,11 @@ fn create_tmp_file(
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&tmp)?;
-    file.write_all(frame)?;
-    file.sync_all()?;
+    if let Err(error) = file.write_all(frame).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok((tmp, file))
 }
 

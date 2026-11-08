@@ -31,7 +31,11 @@ use crate::err_out;
 
 /// The environment variable carrying a pre-entered vault passphrase
 /// (automation/daemon channel; discouraged for daily interactive use).
-pub(crate) const PASSPHRASE_ENV: &str = "SHADOW_VAULT_PASSPHRASE";
+///
+/// Re-exported from the protocol's single source: the strip list and this
+/// read face must never drift apart, or the strip silently stops matching
+/// the variable this CLI actually reads.
+pub(crate) const PASSPHRASE_ENV: &str = shadow_protocol::child_env::VAULT_PASSPHRASE_ENV;
 
 /// The `set` value prompt prefix: single-sourced with the non-interactive
 /// routing in `vault_prompt` — change both together (the automation face

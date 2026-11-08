@@ -94,16 +94,20 @@ t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条
 
 ### Rule: scope-binding — AAD 绑定与原子落盘
 
-场景: 跨 scope AAD 拒绝 等 2 项见证
+场景: 跨 scope AAD 拒绝 等 3 项见证
   测试:
     过滤: test_vault_aad_scope_binding_rejected
     过滤: test_vault_atomic_write_and_permissions
+    过滤: test_vault_failed_write_removes_its_temp_file
     层级: 单元
-  假设 跨 scope AAD 拒绝：以 user scope 写入库文件；原子写零临时文件残留与 0600 权限：unix 环境对已有 project 库执行 set 触发整帧重写
-  当 跨 scope AAD 拒绝：以 project scope 打开同文件并以正确口令解锁；原子写零临时文件残留与 0600 权限：列目录并查最终文件权限
+  假设 跨 scope AAD 拒绝：以 user scope 写入库文件；原子写零临时文件残留与 0600 权限：unix 环境对已有 project 库执行 set 触发整帧重写；
+    失败路径清理：同一目录用 `RLIMIT_FSIZE` 让一次 set 的写入越过上限（忽略 `SIGXFSZ`，内核返回 EFBIG 而非杀掉进程）
+  当 跨 scope AAD 拒绝：以 project scope 打开同文件并以正确口令解锁；原子写零临时文件残留与 0600 权限：列目录并查最终文件权限；
+    失败路径清理：解锁后写入超限的条目值，再列目录并读回原帧
   那么 以下各条同时成立：
     - 跨 scope AAD 拒绝：返回 Decrypt——scope 标签绑进 AEAD 关联数据，跨 scope 搬文件是认证失败 而非成功解密
     - 原子写零临时文件残留与 0600 权限：目录内恰只剩 vault.enc 一个文件（临时文件随 rename 消失、失败路径亦清理）、 最终文件权限为 0600——临时文件在创建即带 0600（不存在 create 与 chmod 之间的 权限窗口）
+    - 失败路径清理：写入失败后目录内容与失败前逐项相同（临时帧由失败臂自己删除，不靠 rename 收尾）、旧帧逐字节不变—— 临时文件在 write_all/sync_all 之前就已创建，把 `?` 直接抛出会让半截帧永久留在库里
 
 场景: 临时文件不可预测且不跟随符号链接
   测试:

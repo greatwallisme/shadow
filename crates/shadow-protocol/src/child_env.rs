@@ -29,15 +29,23 @@
 
 use std::ffi::OsStr;
 
+/// The vault passphrase environment variable — the store's ROOT secret.
+///
+/// Named here rather than only inside [`SESSION_SECRET_ENV`] so the crate
+/// that READS the passphrase (`shadow-cli`) and the crate that STRIPS it
+/// share one literal. Two independent copies are exactly how a strip
+/// silently stops matching the variable the CLI reads.
+pub const VAULT_PASSPHRASE_ENV: &str = "SHADOW_VAULT_PASSPHRASE";
+
 /// Environment variables that carry a session secret and must never cross
 /// into a child process spawned from a model-drivable face.
 ///
-/// `SHADOW_VAULT_PASSPHRASE` is the vault's ROOT secret: one read of it
+/// [`VAULT_PASSPHRASE_ENV`] is the vault's ROOT secret: one read of it
 /// hands over every entry in the store, so it outranks the individual
-/// credentials the vault exists to protect. The list is matched exactly and
-/// case-sensitively (environment names are case-sensitive on unix and the
-/// operator sets these literally).
-pub const SESSION_SECRET_ENV: [&str; 1] = ["SHADOW_VAULT_PASSPHRASE"];
+/// credentials the vault exists to protect. Matching is exact on unix
+/// (environment names are case-sensitive there); on Windows the comparison
+/// in [`is_session_secret`] folds case because the OS does.
+pub const SESSION_SECRET_ENV: [&str; 1] = [VAULT_PASSPHRASE_ENV];
 
 /// Returns [`SESSION_SECRET_ENV`] as a slice (same single-editable-point
 /// rule as [`operational_env_seeds`]).
@@ -49,9 +57,22 @@ pub const fn session_secret_env() -> &'static [&'static str; 1] {
 /// True when `name` is one of the session-secret variables — the predicate
 /// `vault run` uses to refuse an `--env` spec that would re-inject a secret
 /// the strip step just removed.
+///
+/// Windows environment names are case-insensitive (`std::process::Command`
+/// compares them through `CompareStringOrdinal` with `bIgnoreCase`), so a
+/// `--env shadow_vault_passphrase=…` spec would otherwise slip past this
+/// refusal and still land in the child as the real variable. Unix names are
+/// case-sensitive, so the lower-case variant is a distinct (legitimate)
+/// variable there and must not be refused.
 #[must_use]
 pub fn is_session_secret(name: &str) -> bool {
-    SESSION_SECRET_ENV.contains(&name)
+    SESSION_SECRET_ENV.iter().any(|secret| {
+        if cfg!(windows) {
+            secret.eq_ignore_ascii_case(name)
+        } else {
+            *secret == name
+        }
+    })
 }
 
 /// Strips every [`SESSION_SECRET_ENV`] name from a std command's child
@@ -253,6 +274,15 @@ mod tests {
         // passphrase must be (under-matching would leak the root secret).
         assert!(is_session_secret("SHADOW_VAULT_PASSPHRASE"));
         assert!(!is_session_secret("SHADOW_VAULT_PASSPHRASE_FILE"));
+        // Windows env names fold case (the OS does), so the lower-case
+        // spelling IS the passphrase there; on unix it is a distinct,
+        // legitimate variable and must not be refused.
+        #[cfg(windows)]
+        assert!(
+            is_session_secret("shadow_vault_passphrase"),
+            "Windows env names are case-insensitive, so a case variant is the same secret"
+        );
+        #[cfg(not(windows))]
         assert!(!is_session_secret("shadow_vault_passphrase"));
         assert!(!is_session_secret("SHADOW_VAULT_ENTRY"));
         assert_eq!(session_secret_env(), &SESSION_SECRET_ENV);
