@@ -1150,6 +1150,17 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 执行
   那么 注入环境变量且不回显值；未知名字失败；env 规格形状被门控
 
+场景: run 不把库口令交给子进程
+  测试:
+    过滤: test_vault_run_strips_passphrase_from_child_env
+    过滤: test_vault_run_refuses_session_secret_env_specs
+  层级: 集成
+  假设 父进程设置 `SHADOW_VAULT_PASSPHRASE` 并用它解锁库；子进程命令回读该变量；
+    以及一次 `--env SHADOW_VAULT_PASSPHRASE=<条目>` 的注入尝试
+  当 执行 `vault run`
+  那么 子进程看到口令未设置（剥离走 `shadow-protocol` 的单源名单，条目值照常注入）；
+    `--env` 指向会话秘密名时在派生之前被拒并点名该变量——剥离后再注入等于开后门
+
 场景: 口令轮换与非交互
   测试:
     过滤: test_vault_passwd_rotates_with_distinct_new_passphrase

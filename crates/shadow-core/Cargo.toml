@@ -34,7 +34,7 @@ reqwest = { workspace = true }
 html2text = { workspace = true }
 globset = { workspace = true }
 libc = "0.2"
-shadow-protocol = { path = "../shadow-protocol" }
+shadow-protocol = { path = "../shadow-protocol", features = ["tokio-process"] }
 shadow-debug = { path = "../shadow-debug" }
 # The ssh login password rides `Zeroizing` memory (REQ-SHADOW-040-SSH).
 zeroize = { workspace = true }

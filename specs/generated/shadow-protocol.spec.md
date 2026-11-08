@@ -1023,6 +1023,11 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
 放行一次越界写，`seed_child_env` 多拷一个变量就等于把一个密钥交给子进程。两条都必须
 单源、且边界本身要有牙。
 
+第三面是**会话秘密的剥离**：`env_clear` 面（hooks/mcp/lsp/lua.process）天然拿不到口令，
+但**不清环境**的面（模型驱动的 bash 工具、沙箱执行器、`vault run`）会原样继承父进程的
+`SHADOW_VAULT_PASSPHRASE`——那是库的主口令，拿到它就等于拿到库里全部条目。名单与剥离
+函数都在这份单源里，任何 spawn 面都不得自建第二份名单。
+
 场景: path_within 覆盖根自身与前缀碰撞 等 2 项见证
   标签: critical
   测试:
@@ -1061,3 +1066,18 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   那么 以下各条同时成立：
     - 设了就读它，空串按未设处理
     - 除该单源外没有第二处直接读家目录环境变量（结构守卫）
+
+场景: 会话秘密只从不清环境的面剥离 等 3 项见证
+  标签: critical
+  测试:
+    过滤: strip_session_secrets_removes_only_session_secrets
+    过滤: session_secret_stripping_faces_stay_on_the_single_source
+    过滤: session_secret_names_are_recognized_only_by_the_list
+  层级: 单元
+  假设 父进程设置了 `SHADOW_VAULT_PASSPHRASE` 与一个无关变量；两个不清环境的面（bash 工具经
+    `strip_session_env`、`vault run` 经自身的 std `Command`）
+  当 构造子进程命令并剥离会话秘密；扫描两个面的源码
+  那么 以下各条同时成立：
+    - 口令名被剥离、无关变量仍在（剥离是定向的，不是又一次清空）
+    - 秘密名单只有一份，两个面都经它的剥离函数（结构守卫：自建 `env_remove` 会让它变红）
+    - 名单识别只认名单内的名字（判定函数与名单同源，不靠前缀猜测）

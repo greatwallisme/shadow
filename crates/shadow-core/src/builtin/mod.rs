@@ -456,8 +456,16 @@ pub fn spawn_child_capped(
 /// `local_shell` face AND the sandbox executors' `run_with_timeout` face
 /// (`shadow-sandbox`) — a per-face `env_remove` leaks through the face it
 /// missed.
+///
+/// It also carries the session-secret strip (2026-11-08 hardening): the
+/// faces that inherit the operator environment on purpose (this one and the
+/// sandbox executors) must not hand a model-drivable child the vault
+/// passphrase. The name list lives in `shadow_protocol::child_env`, so a
+/// future secret is added once and reaches every such face.
 pub fn strip_session_env(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
-    command.env_remove("SHADOW_MINIMAL")
+    command.env_remove("SHADOW_MINIMAL");
+    shadow_protocol::child_env::strip_session_secrets_tokio(command);
+    command
 }
 
 /// Collects a spawned child's piped output under the shared byte cap —
@@ -4848,6 +4856,13 @@ mod tests {
     // REQ-SHADOW-042-CORE scenario pins: the Bash child identity export and
     // the harvest chain. Direct `local_shell` calls (the same face the tool
     // dispatches through) with the identity bundle hand-built.
+
+    /// Serializes the tests that mutate THIS process's environment. The std
+    /// `set_var` contract excludes any concurrent env access, so two such
+    /// tests running in parallel is a formal race even when they touch
+    /// different names — and a concurrently spawned child would see a
+    /// half-applied window. One owner for the whole binary.
+    static ENV_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Reads a shadow-cli mode's source. `interactive` is a LAYER (the entry
     /// file plus every file under `interactive/`), so it is concatenated —
@@ -10843,6 +10858,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the process environment IS the serialized region: the child must spawn inside the window, so the guard spans the await by design (the ssh HOME-lock and mcp proxy-plan precedents)"
+    )]
     async fn test_bash_child_env_strips_shadow_minimal() {
         // Contract 205: the minimal switch never crosses the process
         // boundary — a nested `shadow` inside a bash tool call must not
@@ -10850,13 +10869,17 @@ mod tests {
         // execution: the var is set in THIS (parent) process, and the
         // child's env must not carry it. No other test in this binary
         // reads the variable, so no observed value can be perturbed.
+        let _env_guard = ENV_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, _guard) = temp_dir();
         let ctx = Arc::new(crate::toolkit::ToolContext::new(
             dir.clone(),
             std::env::temp_dir(),
         ));
-        // SAFETY: test process; matches the env-mutation discipline the
-        // shadow-mcp / shadow-ssh / shadow-lua test suites already use.
+        // SAFETY: test process, serialized by `ENV_MUTATION_LOCK`; matches
+        // the env-mutation discipline the shadow-mcp / shadow-ssh /
+        // shadow-lua test suites already use.
         // The std unsafe contract on `set_var` excludes CONCURRENT env
         // access (any `getenv` on another thread during the window is a
         // formal race, and a concurrently spawned child inherits the
@@ -10879,6 +10902,62 @@ mod tests {
         assert!(
             !output.is_error && output.text.contains("UNSET"),
             "the child env must not carry SHADOW_MINIMAL: {:?}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the process environment IS the serialized region: the child must spawn inside the window, so the guard spans the await by design (the ssh HOME-lock and mcp proxy-plan precedents)"
+    )]
+    async fn test_bash_child_env_strips_vault_passphrase() {
+        // 2026-11-08 hardening: the bash tool deliberately INHERITS the
+        // operator environment (it runs operator-authorized commands that
+        // need the toolchain), so an exported vault passphrase would ride
+        // straight into code the model can drive — one `printenv` away from
+        // every entry in the store. The strip is targeted: an unrelated
+        // operator variable must survive, otherwise the tool would run in a
+        // silently emptied environment.
+        let _env_guard = ENV_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, _guard) = temp_dir();
+        let ctx = Arc::new(crate::toolkit::ToolContext::new(
+            dir.clone(),
+            std::env::temp_dir(),
+        ));
+        // SAFETY: test process, serialized by `ENV_MUTATION_LOCK` (set
+        // immediately before the spawn, removed immediately after). Name
+        // ownership keeps the discipline real: no other test in this binary
+        // reads or writes either name.
+        unsafe { std::env::set_var("SHADOW_VAULT_PASSPHRASE", "root-secret") };
+        // SAFETY: as above, same window.
+        unsafe { std::env::set_var("SHADOW_OPERATOR_PROBE", "kept") }
+        let tool = BashTool;
+        let output = tool
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "command": "printf '%s|%s' \"${SHADOW_VAULT_PASSPHRASE-UNSET}\" \
+                                \"${SHADOW_OPERATOR_PROBE-UNSET}\""
+                }),
+            )
+            .await
+            .expect("bash runs");
+        // SAFETY: mirror of the set above; the child has exited by now.
+        unsafe { std::env::remove_var("SHADOW_VAULT_PASSPHRASE") };
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("SHADOW_OPERATOR_PROBE") }
+        assert!(!output.is_error, "bash runs: {:?}", output.text);
+        assert!(
+            output.text.contains("UNSET|kept"),
+            "the passphrase is stripped while unrelated operator vars survive: {:?}",
+            output.text
+        );
+        assert!(
+            !output.text.contains("root-secret"),
+            "the vault passphrase must never reach the child: {:?}",
             output.text
         );
     }

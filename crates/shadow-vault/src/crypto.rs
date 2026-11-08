@@ -22,27 +22,33 @@ const MAX_KDF_T: u32 = 64;
 const MAX_KDF_P: u32 = 64;
 
 /// Derives the 256-bit key encryption key from the passphrase with Argon2id
-/// (v0x13) under the header parameters. This is also the single point where
-/// header KDF parameters meet Argon2's domain validation.
+/// (v0x13) under the header parameters, into a pinned, non-dumpable region.
+/// This is also the single point where header KDF parameters meet Argon2's
+/// domain validation.
+///
+/// The key lands directly in the region: deriving into a stack array and
+/// copying afterwards would leave a second copy the caller has to remember to
+/// clear.
 ///
 /// # Errors
 ///
 /// [`VaultError::Corrupt`] when the header parameters exceed the sanity
 /// bounds; [`VaultError::Kdf`] when the parameters are outside Argon2's
-/// domain or derivation itself fails.
+/// domain or derivation itself fails; [`VaultError::Io`] when the region
+/// cannot be mapped.
 pub(crate) fn derive_kek(
     passphrase: &str,
     header: &Header,
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+) -> Result<crate::mem::SecretRegion, VaultError> {
     if header.kdf_m > MAX_KDF_M_KIB || header.kdf_t > MAX_KDF_T || header.kdf_p > MAX_KDF_P {
         return Err(VaultError::Corrupt("kdf params out of range"));
     }
     let params = Params::new(header.kdf_m, header.kdf_t, header.kdf_p, Some(32))
         .map_err(|err| VaultError::Kdf(format!("invalid header parameters: {err}")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut kek = Zeroizing::new([0_u8; 32]);
+    let mut kek = crate::mem::SecretRegion::new(32)?;
     argon
-        .hash_password_into(passphrase.as_bytes(), &header.salt, kek.as_mut())
+        .hash_password_into(passphrase.as_bytes(), &header.salt, kek.as_mut_slice())
         .map_err(|err| VaultError::Kdf(err.to_string()))?;
     Ok(kek)
 }
@@ -66,7 +72,7 @@ pub(crate) fn aad(scope: Scope) -> Vec<u8> {
 /// [`VaultError::Codec`] carrying the AEAD error on the practically
 /// unreachable encryption failure (message over the AEAD size bound).
 pub(crate) fn encrypt(
-    kek: &[u8; 32],
+    kek: &[u8],
     nonce: &[u8; 12],
     aad: &[u8],
     plaintext: &[u8],
@@ -90,15 +96,18 @@ pub(crate) fn encrypt(
 /// carries no detail to preserve — so the error is unified, not discarded
 /// silently.
 ///
+/// The plaintext comes back in a `Zeroizing` buffer: it is the whole entry
+/// table, and the caller's only job with it is to parse and drop it.
+///
 /// # Errors
 ///
 /// [`VaultError::Decrypt`] when the authentication tag does not verify.
 pub(crate) fn decrypt(
-    kek: &[u8; 32],
+    kek: &[u8],
     nonce: &[u8; 12],
     aad: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, VaultError> {
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(kek));
     match cipher.decrypt(
         Nonce::from_slice(nonce),
@@ -107,7 +116,7 @@ pub(crate) fn decrypt(
             aad,
         },
     ) {
-        Ok(plaintext) => Ok(plaintext),
+        Ok(plaintext) => Ok(Zeroizing::new(plaintext)),
         Err(_) => Err(VaultError::Decrypt),
     }
 }

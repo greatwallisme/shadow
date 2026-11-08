@@ -16,8 +16,62 @@
 //! variables keep `CreateProcess` itself from failing; and the platform
 //! home variable lets the toolchain (`git`, `npm`, `cargo`, `ssh`,
 //! language servers) find its configuration. Nothing else rides along.
+//!
+//! A second, complementary discipline lives here: **session-secret
+//! stripping** for the faces that deliberately do NOT clear the
+//! environment — the model-driven `bash` tool, the sandbox executors, and
+//! `vault run`. Those inherit the operator environment on purpose (they run
+//! operator-authorized commands that need the toolchain), which means an
+//! exported vault passphrase would ride along into code the model can
+//! drive. The secret list below is the single source for every such face; a
+//! face that hand-writes its own `env_remove` call leaks through whichever
+//! name it forgot.
 
 use std::ffi::OsStr;
+
+/// Environment variables that carry a session secret and must never cross
+/// into a child process spawned from a model-drivable face.
+///
+/// `SHADOW_VAULT_PASSPHRASE` is the vault's ROOT secret: one read of it
+/// hands over every entry in the store, so it outranks the individual
+/// credentials the vault exists to protect. The list is matched exactly and
+/// case-sensitively (environment names are case-sensitive on unix and the
+/// operator sets these literally).
+pub const SESSION_SECRET_ENV: [&str; 1] = ["SHADOW_VAULT_PASSPHRASE"];
+
+/// Returns [`SESSION_SECRET_ENV`] as a slice (same single-editable-point
+/// rule as [`operational_env_seeds`]).
+#[must_use]
+pub const fn session_secret_env() -> &'static [&'static str; 1] {
+    &SESSION_SECRET_ENV
+}
+
+/// True when `name` is one of the session-secret variables — the predicate
+/// `vault run` uses to refuse an `--env` spec that would re-inject a secret
+/// the strip step just removed.
+#[must_use]
+pub fn is_session_secret(name: &str) -> bool {
+    SESSION_SECRET_ENV.contains(&name)
+}
+
+/// Strips every [`SESSION_SECRET_ENV`] name from a std command's child
+/// environment. Call this on the faces that inherit the operator
+/// environment (they must keep it — this is a targeted removal, not a
+/// clear).
+pub fn strip_session_secrets(command: &mut std::process::Command) {
+    for name in SESSION_SECRET_ENV {
+        command.env_remove(name);
+    }
+}
+
+/// The tokio twin of [`strip_session_secrets`], same list, for
+/// `tokio::process::Command`.
+#[cfg(feature = "tokio-process")]
+pub fn strip_session_secrets_tokio(command: &mut tokio::process::Command) {
+    for name in SESSION_SECRET_ENV {
+        command.env_remove(name);
+    }
+}
 
 /// The operational environment variables re-seeded into a cleared child
 /// environment. `HOME` (unix) / `USERPROFILE` (windows) is the platform home
@@ -189,5 +243,80 @@ mod tests {
         assert!(is_operational_seed(OsStr::new("HOME")));
         assert!(!is_operational_seed(OsStr::new("AWS_SECRET_ACCESS_KEY")));
         assert!(!is_operational_seed(OsStr::new("RANDOM_THING")));
+    }
+
+    #[test]
+    fn session_secret_names_are_recognized_only_by_the_list() {
+        // The predicate is the list lookup, not a prefix guess: a name that
+        // merely looks similar must not be treated as a secret (over-matching
+        // would silently refuse legitimate operator variables), and the vault
+        // passphrase must be (under-matching would leak the root secret).
+        assert!(is_session_secret("SHADOW_VAULT_PASSPHRASE"));
+        assert!(!is_session_secret("SHADOW_VAULT_PASSPHRASE_FILE"));
+        assert!(!is_session_secret("shadow_vault_passphrase"));
+        assert!(!is_session_secret("SHADOW_VAULT_ENTRY"));
+        assert_eq!(session_secret_env(), &SESSION_SECRET_ENV);
+    }
+
+    #[test]
+    fn strip_session_secrets_removes_only_session_secrets() {
+        // Targeted removal, not a second clear: the invoking face keeps the
+        // operator environment (that is why these faces inherit it at all),
+        // and only the named secrets leave.
+        let mut command = std::process::Command::new("true");
+        command
+            .env_clear()
+            .env("SHADOW_VAULT_PASSPHRASE", "root-secret")
+            .env("OPERATOR_VAR", "kept");
+        strip_session_secrets(&mut command);
+        let debug = format!("{command:?}");
+        assert!(
+            !debug.contains("root-secret"),
+            "the vault passphrase must not ride the child env: {debug}"
+        );
+        assert!(
+            !debug.contains("SHADOW_VAULT_PASSPHRASE"),
+            "the passphrase name itself is removed: {debug}"
+        );
+        assert!(
+            debug.contains("OPERATOR_VAR") && debug.contains("kept"),
+            "unrelated operator variables survive the targeted strip: {debug}"
+        );
+    }
+
+    #[test]
+    fn session_secret_stripping_faces_stay_on_the_single_source() {
+        // Structural guard (2026-11-08 hardening): the faces that inherit the
+        // operator environment — the bash tool's spawn path and `vault run` —
+        // must strip through THIS module. A hand-written `env_remove` on one
+        // face is exactly the leak this test exists to prevent, and it is also
+        // where a future secret name would be forgotten. `serve --detach` is
+        // deliberately absent: it re-execs shadow itself from a same-trust
+        // parent and needs the passphrase to resolve the referenced token.
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let faces = [
+            (
+                "shadow-core/src/builtin/mod.rs",
+                "strip_session_secrets_tokio(command)",
+            ),
+            (
+                "shadow-cli/src/vault_cmd.rs",
+                "strip_session_secrets(&mut child)",
+            ),
+        ];
+        for (rel_path, strip_needle) in faces {
+            let source = std::fs::read_to_string(crates_dir.join(rel_path))
+                .unwrap_or_else(|error| panic!("{rel_path} readable: {error}"));
+            assert!(
+                source.contains(strip_needle),
+                "{rel_path} lost its session-secret strip — a model-drivable child would inherit \
+                 the vault passphrase: {strip_needle}"
+            );
+            assert!(
+                !source.contains("env_remove(\"SHADOW_VAULT_PASSPHRASE\")"),
+                "{rel_path} hand-writes the secret strip instead of routing through the single \
+                 source — a future secret name would be missed"
+            );
+        }
     }
 }

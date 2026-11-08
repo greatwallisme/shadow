@@ -8,21 +8,27 @@ satisfies: [REQ-SHADOW-040-VAULT]
 
 口令保护的加密凭据库（REQ-SHADOW-040）。Argon2id 口令派生（OWASP 基线 m=19456 KiB /
 t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条目名与值都进密文，
-明文永不落盘。KEK 仅存进程内存（`Zeroizing`，`lock`/`Drop` 双路 zeroize）。scope
-标签入 AEAD associated data——跨 scope 换文件即认证失败而非解密。零内部依赖
-（纯 RustCrypto + libc），基础层 crate。
+明文永不落盘。KEK 仅存进程内存（清零包装，`lock`/`Drop` 双路 zeroize，且 mlock +
+`MADV_DONTDUMP`）。scope 标签入 AEAD associated data——跨 scope 换文件即认证失败
+而非解密。零内部依赖（纯 RustCrypto + libc），基础层 crate。
 
-四条硬不变量：
+六条硬不变量：
 
 1. **密文域覆盖条目名与值**——vault 文件任何字节位置都搜不到一条目名或值的明文
    序列；诊断错误文案同样不携带条目名/值（逐字钉死）
 2. **每次 persist 换 nonce**——键跨 set/remove 复用，nonce 复用是 GCM 唯一不可
    饶恕项；`create` 返回的句柄由 persist 回填 `self.ciphertext`，同句柄
    lock→unlock 再解密的是本进程缓冲而非重新读盘
-3. **过期/损坏分类拒绝**——坏 magic、未知版本、截断帧、超大 KDF 参数、被篡改
-   密文域分别归入固定静态标签的错误类，绝不以多 GiB 分配中止进程
-4. **原子写零残留**——0600 临时文件 + rename + fsync + 目录 flock，目录级锁
-   （不锁文件：rename 换 inode 会废掉旧 fd 上的文件锁）；unix 下最终文件 0600
+3. **过期/损坏分类拒绝**——坏 magic、未知版本、截断帧、超上限帧、超大 KDF 参数、
+   被篡改密文域分别归入固定静态标签的错误类，绝不以多 GiB 分配中止进程
+4. **原子写零残留**——0600 随机名临时文件（`create_new`，不跟随符号链接）+ rename
+   + fsync + 目录 flock，目录级锁（不锁文件：rename 换 inode 会废掉旧 fd 上的
+   文件锁）；unix 下最终文件 0600
+5. **明文折返路径不留裸缓冲**——persist 的整表明文、unlock 的解密明文、覆盖/删除
+   的旧值、argon2 的派生工作区都在离开时清零（依赖 `zeroize` 特性 + 清零包装）
+6. **派生钥与明文表不进 swap、不进 core dump**——`mlock` + `MADV_DONTDUMP`，
+   best-effort：内核拒绝（容器 `RLIMIT_MEMLOCK=0`）时加密照常工作，绝不因加固
+   失败改变可用性
 
 消费面（config/hooks/lua/mcp/ssh/cli）一律经 `resolve_secret_text` 单点分类注入
 实现，禁止绕过本 crate 直读 vault 文件。并发写 = last-writer-wins（整文件重写的
@@ -49,6 +55,10 @@ t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条
 - 禁让引用解析退回行内字面量——引用意图（trim 后以 scheme 开头）解析失败是 分类畸形错误，不是静默降级
 - 禁在本 crate 直写命令分派、TUI 渲染或消费面接线——消费面测试属 shadow-cli / shadow-config / shadow-mcp 等 crate 合约
 - 禁升 aes-gcm 0.11（换 aead 0.6 `AeadInOut` API）——workspace 钉 0.10
+- 禁在 `open` 里整读未受限体积的帧——读取必须按帧上限 + 1 字节受限，超限归 Corrupt("oversized")
+- 禁用可预测名或非 O_EXCL 方式创建临时文件——符号链接会在 truncate 时把受害者文件截断
+- 禁让明文或派生工作区以裸缓冲离开作用域——persist/unlock 的明文与 argon2 工作区必须清零
+- 禁把内存加固做成硬前置——mlock 失败（容器 RLIMIT_MEMLOCK=0）时库必须照常可读写
 
 ## 完成条件
 
@@ -71,6 +81,17 @@ t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条
     - 损坏文件三形态分类拒绝且文案零条目名：坏 magic 报 Corrupt(magic)、截断报 Corrupt(truncated)、篡改报 Decrypt—— 三者分类可区分；任一错误文案逐字不含条目名（损坏文件的诊断面不泄密）
     - 超大 KDF 参数分类拒绝非分配中止：open 成功（头部字段照常解码）、unlock 报 Corrupt 类而非 panic—— 头内参数有独立合理性上界，损坏帧不能命令多 GiB 分配
 
+场景: 帧体积上界
+  测试:
+    过滤: test_vault_oversized_frame_classified_not_read_whole
+    过滤: test_vault_oversized_frame_read_stays_bounded
+    过滤: test_vault_frame_bound_covers_the_gcm_tag
+    层级: 单元
+  假设 目录里被塞进一个长度等于帧上限 + 1 的稀疏文件（非 vault 帧）；以及一个 512 MiB 的稀疏文件
+  当 open 这两个文件并读取进程 VmPeak
+  那么 均返回 Corrupt("oversized") 分类错误：读取按上限 + 1 字节封顶（不整读、不按文件长度分配），
+    VmPeak 增量远小于文件长度（整读会让它涨满文件大小），且错误文案不带任何文件内容
+
 ### Rule: scope-binding — AAD 绑定与原子落盘
 
 场景: 跨 scope AAD 拒绝 等 2 项见证
@@ -83,6 +104,15 @@ t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条
   那么 以下各条同时成立：
     - 跨 scope AAD 拒绝：返回 Decrypt——scope 标签绑进 AEAD 关联数据，跨 scope 搬文件是认证失败 而非成功解密
     - 原子写零临时文件残留与 0600 权限：目录内恰只剩 vault.enc 一个文件（临时文件随 rename 消失、失败路径亦清理）、 最终文件权限为 0600——临时文件在创建即带 0600（不存在 create 与 chmod 之间的 权限窗口）
+
+场景: 临时文件不可预测且不跟随符号链接
+  测试:
+    过滤: test_vault_tmp_path_is_random_and_refuses_preexisting_symlink
+    层级: 单元
+  假设 库目录里预置一个与**指定**临时名同名的符号链接，指向一个受害者文件；并两次独立生成后缀
+  当 用该固定后缀走临时文件创建路径，以及两次独立生成临时名
+  那么 创建以 EEXIST 拒绝且受害者文件逐字节不变（O_EXCL 不跟随链接、不覆盖既有路径）；
+    两次后缀互不相等——临时名不可预先占位，攻击者无法预判
 
 ### Rule: locking-lifecycle — 锁定生命周期与口令轮换
 
@@ -111,3 +141,40 @@ t=2 / p=1，参数随帧头存储）+ AES-256-GCM 整文件单一密文域：条
     - 引用整串严格解析：合法形态解析出正确 scope 与名、Display 往返拼回原文；五种近似形态全部 解析失败——整串严格，近似不构成引用
     - scheme 前缀条目名拒绝：返回 InvalidName——scheme 形状被引用解析器独占，直名条目会 unreachable， 名规则在引用解析与 set 两处同源拒绝
     - 配置值单点分类解析：非引用逐字节直通；畸形引用报分类错误且文案含原文；合法引用无 resolver 报 无 vault source 类错误且文案含引用指针（不含解析值）；resolver 拒绝透传其文案； 成功路径返回解析值——消费面（config/hooks/lua/mcp/ssh/cli）一律经此单点分类， 错误文案只携带引用指针永不携带密钥材料
+
+### Rule: secret-memory-hygiene — 密钥与明文的内存生命周期
+
+派生钥与整表明文是进程内仅有的两处「解开一切所需」的字节。它们必须（a）在离开作用域时
+清零，（b）被内核锁在物理内存里、不进 swap、不进 core dump。加固是 best-effort：容器里
+`RLIMIT_MEMLOCK` 常为 0，加密本身从不依赖它成功——加固失败只能降级为「没有这层减轻」，
+不能让库不可用。
+
+场景: 派生钥驻留期间进程锁定内存增加
+  测试:
+    过滤: test_vault_unlock_pins_kek_against_swap
+    层级: 集成
+  假设 一个已创建并写入条目的库；解锁前后各读一次 `/proc/self/status` 的 `VmLck`
+    （独占进程的集成测试二进制，锁定量不被并行测试扰动）
+  当 解锁（KEK 常驻）后再 drop 句柄
+  那么 解锁后锁定量至少增加一页（KEK 被 mlock）；drop 后回落到解锁前的量
+    （解锁时释放——只锁该锁的，不泄漏页锁）；`mlock` 被内核拒绝时退化为「库仍可往返」，
+    不把加固失败变成功能失败
+
+场景: 目标映射标记为不转储
+  测试:
+    过滤: test_pinned_region_is_marked_non_dumpable
+    层级: 单元
+  假设 一个 Pinned 缓冲区（本进程地址可寻）；Linux 的 `/proc/self/smaps`
+  当 读取覆盖该地址的映射的 `VmFlags`
+  那么 标志含 `dd`（`MADV_DONTDUMP` 生效）——派生钥不随 core dump 落盘；非 Linux 或
+    smaps 不可读时该断言不适用（加固是平台相关的能力）
+
+场景: 明文折返路径不留裸缓冲
+  测试:
+    过滤: test_vault_persist_plaintext_is_wrapped_for_zeroize
+    过滤: test_workspace_enables_argon2_zeroize_feature
+    层级: 单元
+  假设 源码形状：`persist` 的整表明文与 `unlock` 的解密明文；workspace 的 argon2 依赖声明
+  当 扫描 `lib.rs` 的 `persist` 函数体与根 `Cargo.toml`
+  那么 `persist` 的明文由清零（并可锁定）包装承载——裸 `Vec` 会让守卫变红；argon2 的
+    `zeroize` 特性被打开（否则 19 MiB 派生工作区在释放后留痕）

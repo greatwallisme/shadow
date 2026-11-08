@@ -23,6 +23,12 @@ AAD 绑定 scope，密文域 MUST 覆盖条目名与值；仅持文件与源码�
 MUST 失效。写入 MUST 原子替换且文件权限 MUST 为 0600（unix）。损坏文件（坏 magic/截断/
 篡改）MUST 以分类错误拒绝，错误文案 MUST NOT 区分具体条目。
 
+内存与输入面加固（2026-11-08）：帧读取 MUST 按帧体积上界（16 MiB）封顶，超限归分类
+`Corrupt` 而非整读分配；原子写的临时文件 MUST 以不可预测名 + `create_new` 创建（不跟随
+符号链接、不覆盖既有路径）。明文折返路径（persist 整表明文、unlock 解密明文、覆盖/删除
+的旧值）与 argon2 派生工作区 MUST 在离开作用域时清零。KEK 与整表明文 MUST 尽力
+（best-effort）`mlock` 并标记 `MADV_DONTDUMP`；加固失败 MUST NOT 使库不可用。
+
 ## Scenarios
 
 Scenario: 往返 set 与 get
@@ -88,6 +94,42 @@ Scenario: 损坏文件分类拒绝
   假设 分别构造坏 magic、截断、密文域被篡改三种文件
   当 打开并解锁
   Then 三者均以分类错误拒绝且文案不指向任何条目（输出：错误类可区分、条目名零出现）
+
+Scenario: 帧体积上界
+  测试:
+    过滤: test_vault_oversized_frame_classified_not_read_whole
+    过滤: test_vault_oversized_frame_read_stays_bounded
+    过滤: test_vault_frame_bound_covers_the_gcm_tag
+  层级: 单元
+  假设 目录里被塞进一个长度等于帧上限 + 1 的稀疏文件，以及一个 512 MiB 的稀疏文件
+  当 open 这两个文件并读取进程 VmPeak
+  Then 返回 oversized 分类错误且分配有界（输出：VmPeak 增量远小于文件长度）
+
+Scenario: 临时文件不可预测且不跟随符号链接
+  测试:
+    过滤: test_vault_tmp_path_is_random_and_refuses_preexisting_symlink
+    层级: 单元
+  假设 目录里预置与指定临时名同名的符号链接，指向受害者文件
+  当 用该固定后缀走临时文件创建路径，并两次独立生成后缀
+  Then EEXIST 拒绝且受害者文件不变、临时名不可预测（输出：不跟随、不覆盖、不可预判）
+
+Scenario: 明文折返路径不留裸缓冲
+  测试:
+    过滤: test_vault_persist_plaintext_is_wrapped_for_zeroize
+    过滤: test_workspace_enables_argon2_zeroize_feature
+    层级: 单元
+  假设 persist 的整表明文与 argon2 的依赖声明
+  当 扫描 persist 函数体与根 Cargo.toml
+  Then 明文由清零包装承载、argon2 zeroize 特性开启（输出：源码形状守卫通过）
+
+Scenario: 密钥内存不进 swap 与 core dump
+  测试:
+    过滤: test_vault_unlock_pins_kek_against_swap
+    过滤: test_pinned_region_is_marked_non_dumpable
+    层级: 集成
+  假设 解锁前后读出 VmLck；一个 Pinned 缓冲区所在的映射
+  当 解锁驻留 KEK 后再 drop；读 smaps 的 VmFlags
+  Then 锁定量先增后回落、目标映射含 dd 标志（输出：mlock 与 DONTDUMP 生效）
 
 ## Dependencies
 

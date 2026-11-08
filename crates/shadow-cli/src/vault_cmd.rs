@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
@@ -805,6 +808,16 @@ pub(crate) fn resolve_run_envs(
                 "run: malformed --env spec `{spec}` (empty variable name)"
             ));
         }
+        // A session secret must not be re-injected under the strip's nose:
+        // `cmd_run` removes the vault passphrase from the child env, and
+        // writing it back through `--env` would undo that with the operator's
+        // own hand. Refused by name, before any spawn.
+        if shadow_protocol::child_env::is_session_secret(var) {
+            return Err(format!(
+                "run: `--env {var}` would re-inject a session secret into the child environment \
+                 (the strip removed it on purpose)"
+            ));
+        }
         if VaultReference::is_reference_text(entry) && var == entry {
             return Err(format!(
                 "run: bare vault reference `{entry}` needs the aliased form `VAR={entry}`"
@@ -855,6 +868,11 @@ pub(crate) fn cmd_run(
     let pairs = resolve_run_envs(paths, global, specs, read)?;
     let mut child = std::process::Command::new(&command[0]);
     child.args(&command[1..]);
+    // The child inherits the operator environment (a user command needs its
+    // toolchain), but not the vault passphrase: that is the store's ROOT
+    // secret, one read away from every entry, and the command runs whatever
+    // the operator pointed at. The name list is the protocol single source.
+    shadow_protocol::child_env::strip_session_secrets(&mut child);
     for (var, value) in pairs {
         child.env(var, value);
     }
@@ -869,7 +887,6 @@ pub(crate) fn cmd_run(
 /// would surface as exit 1, indistinguishable from an ordinary failure.
 #[cfg(unix)]
 fn signal_exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
     128 + status.signal().unwrap_or(1)
 }
 
@@ -954,6 +971,12 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    /// Serializes the tests that mutate THIS process's environment: the std
+    /// `set_var` contract excludes concurrent env access, and a child spawned
+    /// during another test's window would see a half-applied state. One owner
+    /// per binary.
+    static ENV_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A RAII cleanup guard for a test fixture directory: removed on drop, so a
     /// test run leaves nothing under the system temp dir.
     struct TempDirGuard(std::path::PathBuf);
@@ -1005,6 +1028,92 @@ mod tests {
         assert!(
             !report.contains("s3cret-value"),
             "the value must never reach the output face: {report}"
+        );
+    }
+
+    #[test]
+    fn test_vault_run_strips_passphrase_from_child_env() {
+        // The passphrase is the store's ROOT secret: a `vault run` child that
+        // inherited it could read every entry, which is strictly worse than
+        // the one value it was given. The probe proves both halves of the
+        // targeted strip: the secret is gone AND the operator environment
+        // survives (these faces must not become an empty-shell environment).
+        let (dir, _dir_guard) = temp_dir("run-strip-pass");
+        let paths = paths_in(&dir);
+        let project = paths.project.clone();
+        let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
+        store.set("k", "s3cret-value").expect("set");
+        drop(store);
+        let read = static_reader("pass-alpha");
+
+        let _env_guard = ENV_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: test process, serialized by `ENV_MUTATION_LOCK` — set
+        // immediately before the spawn, removed immediately after, and no
+        // other test in this binary reads or writes either name. (Concurrent
+        // `getenv` during the window is a formal race the std contract
+        // excludes; the lock is what keeps that contract true here.)
+        unsafe { std::env::set_var("SHADOW_VAULT_PASSPHRASE", "root-secret") };
+        // SAFETY: as above, same window.
+        unsafe { std::env::set_var("OPERATOR_VAR", "kept") }
+        #[cfg(unix)]
+        let report = {
+            let probe = dir.join("probe-strip.sh");
+            std::fs::write(
+                &probe,
+                "#!/bin/sh\n\
+                 [ -z \"${SHADOW_VAULT_PASSPHRASE-}\" ] && [ \"${OPERATOR_VAR-}\" = kept ] && exit 0\n\
+                 exit 3\n",
+            )
+            .expect("write probe");
+            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod probe");
+            cmd_run(
+                &paths,
+                false,
+                &["RUN_PROBE=k".to_owned()],
+                &[probe.to_string_lossy().into_owned()],
+                &read,
+            )
+            .expect("run succeeds")
+        };
+        // SAFETY: mirror of the set above; the child has exited by now.
+        unsafe { std::env::remove_var("SHADOW_VAULT_PASSPHRASE") };
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("OPERATOR_VAR") }
+        #[cfg(unix)]
+        assert_eq!(
+            report, 0,
+            "the child must see the passphrase stripped and the operator env kept"
+        );
+        #[cfg(not(unix))]
+        let _ = (&dir, &read);
+    }
+
+    #[test]
+    fn test_vault_run_refuses_session_secret_env_specs() {
+        // Writing the passphrase back through `--env` would undo the strip
+        // with the operator's own hand, so the spec is refused BEFORE any
+        // spawn and the error names the variable.
+        let (dir, _dir_guard) = temp_dir("run-refuse-secret");
+        let paths = paths_in(&dir);
+        let project = paths.project.clone();
+        let mut store = VaultFile::create(&project, Scope::Project, "pass-alpha").expect("create");
+        store.set("k", "v").expect("set");
+        drop(store);
+        let read = static_reader("pass-alpha");
+
+        let error = resolve_run_envs(
+            &paths,
+            false,
+            &["SHADOW_VAULT_PASSPHRASE=k".to_owned()],
+            &read,
+        )
+        .expect_err("re-injecting a session secret is refused");
+        assert!(
+            error.contains("SHADOW_VAULT_PASSPHRASE") && error.contains("session secret"),
+            "the error names the variable and the reason: {error}"
         );
     }
 

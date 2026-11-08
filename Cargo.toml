@@ -72,7 +72,10 @@ sha2 = "0.11"
 # AES-256-GCM AEAD, no system crypto dependency, identical on all platforms.
 # aes-gcm pinned to the 0.10 line on purpose: 0.11 moves to aead 0.6 with the
 # AeadInOut API surface, so an unpinned bump would silently change call shapes.
-argon2 = "0.5"
+# argon2 carries the `zeroize` feature (2026-11-08): without it the 19 MiB
+# Argon2 working memory — a deterministic function of the passphrase — goes
+# back to the allocator un-cleared, which defeats zeroizing the derived key.
+argon2 = { version = "0.5", features = ["zeroize"] }
 aes-gcm = "0.10"
 rand = "0.8"
 zeroize = "1"
