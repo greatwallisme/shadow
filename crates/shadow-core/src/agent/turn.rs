@@ -12,15 +12,21 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 
-/// Resolves once the given cancel flag is set (contract 197): a polling
-/// wait — the flag is a plain `AtomicBool` set from foreign threads, and a
-/// 20ms poll is imperceptible next to the chunk/tool latencies it bounds.
+/// Resolves once the given cancel signal fires (contract 197).
+///
+/// Zero-poll: the signal carries a level flag AND a wake-up edge, so an
+/// already-cancelled signal resolves on the first read and a parked waiter is
+/// woken by `notify_waiters` the moment a cancel lands.
+///
+/// It used to poll `AtomicBool` every 20 ms. A flag alone cannot wake anyone,
+/// so every cancel-aware await — the provider connect race, the tool segment,
+/// the retry backoff, six compaction arms — armed a repeating timer for the
+/// whole time it was parked. On the single-core CPU budget that is pure idle
+/// wake-ups, and it still left up to 20 ms of latency on the cancel itself.
 /// Shared by the provider phase's connect race and the compaction staging
 /// request (the same hung-endpoint class, the 2026-10-15 review closure).
-pub(crate) async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
-    while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+pub(crate) async fn wait_cancelled(signal: crate::agent::CancelSignal) {
+    signal.cancelled().await;
 }
 
 /// How long the cancelled tool segment lets the in-flight batch unwind
@@ -495,28 +501,17 @@ pub(super) fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::
 }
 
 impl AgentLoop {
-    /// Runs one full turn, returning the produced event stream.
-    ///
-    /// The per-turn timeout covers the whole turn — provider phases *and* the
-    /// tool-execution segments — so a slow tool cannot run the turn far past
-    /// the deadline (contract 038). A terminal error (provider / timeout /
-    /// iteration exhaustion) pushes an [`EventKind::Error`] into the stream
-    /// before the error is returned, and the retained events stay readable via
-    /// [`AgentLoop::last_events`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a provider error (surfaced without crashing), cancellation, or
-    /// timeout.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the turn driver reads as one boundary-ordered script (drain, prompt face, start, compaction, lazy, todo, phases, completion); splitting arms would hide the ordering the boundary contract pins"
-    )]
     /// One message's contribution to the conversation digest: role, text
     /// content and tool-call id fold independently, so a rewrite changes
     /// at least one while pure appends leave every existing message's
     /// digest byte-identical. Cheap byte hashing — no serialization on
     /// this per-turn path.
+    ///
+    /// (A previous edit left `run_turn`'s doc comment and its
+    /// `too_many_lines` allow spliced above this leaf function: the doc
+    /// described a turn driver that is not here, and the allow suppressed the
+    /// lint for a thirty-line digest instead of for `run_turn` — which carries
+    /// its own `expect`. Both now sit where they belong.)
     fn conversation_message_digest(message: &shadow_provider::ChatMessage) -> u64 {
         let mut digest = shadow_protocol::fnv1a(message.role.as_bytes());
         if let Some(content) = &message.content {
@@ -1229,7 +1224,7 @@ impl AgentLoop {
         let mut text_index = 0u32;
         // The cancel handle for the retry backoff sleep (contract 216): the
         // stream poll already races the flag; the sleep must too.
-        let cancel_flag = self.cancel.flag();
+        let cancel_signal = self.cancel.signal();
         // Set when a reactive recovery arm fired (contract 198): the FIRST
         // provider phase that succeeds afterwards proves the chain worked
         // and resets the auto breaker (same reset a successful auto round
@@ -1410,7 +1405,7 @@ impl AgentLoop {
                         .await;
                         tokio::select! {
                             biased;
-                            () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                            () = wait_cancelled(cancel_signal.clone()) => {
                                 return Err(LoopError::Cancelled);
                             }
                             () = tokio::time::sleep(wait) => {}
@@ -1776,7 +1771,7 @@ impl AgentLoop {
         // unobserved until the OS-level connect error surfaced, and the
         // operator's Esc read as dead. The race makes the interrupt land
         // while the connection attempt is still in flight.
-        let cancel_flag = self.cancel.flag();
+        let cancel_signal = self.cancel.signal();
         // Zero-config endpoint tolerance (2026-10-15): a strict gateway's
         // param-rejection discovery is retried immediately inside the helper
         // (no retry budget spent); every discovery is COLLECTED here and the
@@ -1787,7 +1782,7 @@ impl AgentLoop {
         // arms (see `ConnectOutcome` above).
         let outcome = tokio::select! {
             biased;
-            () = wait_cancelled(Arc::clone(&cancel_flag)) => ConnectOutcome::Cancelled,
+            () = wait_cancelled(cancel_signal.clone()) => ConnectOutcome::Cancelled,
             stream = super::stream_with_param_tolerance(self.deps.provider(), &request, |param| {
                 adapted.push((param.to_owned(), request.model.clone()));
             }) => match stream {
@@ -1833,7 +1828,7 @@ impl AgentLoop {
             // next chunk to make the checkpoint fire.
             let next = tokio::select! {
                 biased;
-                () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                () = wait_cancelled(cancel_signal.clone()) => {
                     return Err(LoopError::Cancelled);
                 }
                 next = stream.next() => next,
@@ -2467,7 +2462,7 @@ impl AgentLoop {
         );
         tokio::pin!(tool_future);
         let mut live = live_receiver;
-        let cancel_flag = self.cancel.flag();
+        let cancel_signal = self.cancel.signal();
         let interrupted;
         let outcomes: Option<Vec<crate::toolkit::ToolCallOutcome>>;
         loop {
@@ -2501,7 +2496,7 @@ impl AgentLoop {
                 // salvaged below, and every remaining announced call is
                 // backfilled so the assistant_tool_calls message keeps its
                 // paired tool_result messages (contract 044's no-orphan rule).
-                () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                () = wait_cancelled(cancel_signal.clone()) => {
                     let grace = tokio::time::sleep(CANCEL_UNWIND_GRACE);
                     tokio::pin!(grace);
                     tokio::select! {
@@ -3860,7 +3855,7 @@ impl AgentLoop {
 
     /// Builds the next provider request from conversation state and the cached
     /// tool schema. The tool table is parsed back from the single
-    /// [`ContextManager`] cache, so the request never re-serializes the schema
+    /// [`PrefixLedger`] cache, so the request never re-serializes the schema
     /// independently (contract 039).
     pub(super) fn build_request(&mut self, schema_bytes: &[u8]) -> ChatRequest {
         // The frozen system prompt opens the request as a system message, so
@@ -3978,7 +3973,7 @@ impl AgentLoop {
     }
 
     /// The serialized tool table, computed once per session through the
-    /// [`ContextManager`] schema cache (contract 039). A toolset change
+    /// [`PrefixLedger`] schema cache (contract 039). A toolset change
     /// produces different bytes and the context manager invalidates its cached
     /// entry.
     pub(super) fn schema_bytes(&self) -> Vec<u8> {
@@ -4022,7 +4017,7 @@ impl AgentLoop {
     }
 
     /// Fingerprints the wire prefix this turn's request extends, built from
-    /// the same [`ContextManager`] prefix the request serializes (system
+    /// the same [`PrefixLedger`] prefix the request serializes (system
     /// prompt + current date + tool schema). The fingerprint and the wire
     /// prefix therefore share one implementation instead of two drifting
     /// copies (contract 039 / 005). Each section is hashed independently so a

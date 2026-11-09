@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -534,14 +533,7 @@ fn frame_within_bound(plaintext_len: usize) -> bool {
 /// our create. `create_new` then closes the remaining race window by refusing
 /// any pre-existing path.
 fn tmp_name(name: &std::ffi::OsStr, suffix: [u8; TMP_SUFFIX_BYTES]) -> std::ffi::OsString {
-    let hex: String = suffix.iter().fold(
-        String::with_capacity(TMP_SUFFIX_BYTES * 2),
-        |mut acc, byte| {
-            // Writing into a String cannot fail (it only allocates).
-            let _ = write!(acc, "{byte:02x}");
-            acc
-        },
-    );
+    let hex = shadow_protocol::hashing::hex_lower(&suffix);
     let mut out = std::ffi::OsString::from(".");
     out.push(name);
     out.push(".");

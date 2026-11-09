@@ -194,7 +194,7 @@ pub struct PromptLayers<'a> {
     /// prefix for no perceptibility gain. The value is the operator's LOCAL
     /// calendar day frozen at assembly (review fix PR-3: the former UTC day
     /// told UTC+8 operators "yesterday" until 08:00); the composition reads
-    /// the snapshot, never a live clock — `ContextManager::current_date`
+    /// the snapshot, never a live clock — `PrefixLedger::current_date`
     /// is the separate session-frozen UTC accessor and enters neither the
     /// fingerprint nor the request body (contract 005 revision PR-3/D3;
     /// CTX-10 retirement, batch 4b).
@@ -795,16 +795,23 @@ fn render_capabilities_open(baseline: &str) -> Result<String, String> {
 /// — the single source every assembly point (CLI entries, SDK harness)
 /// feeds `compose_system_prompt` with, so the prompt's tool listing and the
 /// wire's tool table can never diverge in shape or order.
+///
+/// Reads through [`ToolRegistry::snapshot`], ONE read guard for the whole
+/// listing. The previous shape walked `names()` and then re-locked once per
+/// name via `get()`, which is exactly the torn table `snapshot`'s own doc
+/// calls out: a late extension registration landing between those locks made
+/// the prompt list a tool whose successor was already visible to the wire —
+/// a cache-prefix break in the one place the workspace forbids one. A
+/// registration that happens mid-build now either fully precedes or fully
+/// follows this snapshot.
 #[must_use]
 pub fn registry_tool_pairs(registry: &crate::toolkit::ToolRegistry) -> Vec<(String, String)> {
     registry
-        .names()
-        .iter()
-        .filter_map(|name| {
-            registry.get(name).map(|tool| {
-                let definition = tool.definition();
-                (definition.name.clone(), definition.description.clone())
-            })
+        .snapshot()
+        .into_iter()
+        .map(|(_, tool)| {
+            let definition = tool.definition();
+            (definition.name.clone(), definition.description.clone())
         })
         .collect()
 }
@@ -2418,6 +2425,48 @@ mod tests {
             pairs.iter().all(|(_, description)| !description.is_empty()),
             "every builtin tool carries a description"
         );
+    }
+
+    /// The collector must read the registry ONCE. `names()` followed by a
+    /// `get()` per name takes one lock per tool, so a concurrent extension
+    /// registration lands in the middle of the listing and the prompt's tool
+    /// table genuinely differs from the folded one — the cache-prefix break
+    /// `ToolRegistry::snapshot` exists to prevent. Pinned structurally
+    /// because a torn table cannot be provoked deterministically from a test
+    /// without a seam the production path does not have.
+    #[test]
+    fn test_registry_tool_pairs_reads_the_table_once() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("pub fn registry_tool_pairs(")
+            .expect("collector present");
+        let body_end = source[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("collector body end");
+        // Whitespace-flattened: the call is written across lines
+        // (`registry\n    .snapshot()`), so a literal `registry.snapshot()`
+        // needle would never match a correct implementation.
+        let body: String = source[start..body_end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            body.contains(".snapshot()"),
+            "the collector must take ONE consistent snapshot: {body}"
+        );
+        // The per-name re-lock is the defect; neither call may reappear.
+        for banned in [".names()", ".get("] {
+            assert!(
+                !body.contains(banned),
+                "the collector must not re-lock per name ({banned}); a late \
+                 registration interleaves and tears the prompt's tool table"
+            );
+        }
     }
 
     #[test]

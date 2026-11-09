@@ -75,6 +75,20 @@ SSE 绝对 endpoint 纪律：https 会话遇到绝对 `http://` 端点直接拒�
     - streamable HTTP 连接：返回工具结果
     - SSE 连接：返回工具结果；endpoint 行按 move 语义接走，不留冗余拷贝（move 替代 clone 后行为不变）
 
+### Rule: stdio-unparsed-diagnostic — stdio 不可解析行留具名诊断
+
+stdio 读循环跳过不可解析行是合约 089 的要求（服务器会发心跳等非 JSON 流量），但**静默**跳过
+让「真的发坏了」与「心跳」在日志里完全同形：请求随后超时，却没有任何线索指向那一行。跳过
+保留，同时留一条带上限的诊断。
+
+场景: 不可解析行被具名记录
+  测试:
+    过滤: test_stdio_read_loop_names_unparseable_lines
+    层级: 单元
+  假设 stdio server 依次发出若干不可解析的行与一条正常响应
+  当 读循环处理这些行
+  那么 不可解析行被跳过（不影响后续响应），且每一条都留下 server 名、错误原因与截断摘录的告警；告警自身有上限（前几条 + 之后每百条），聊天型或恶意 server 不能刷屏
+
 ### Rule: tool-integration — 工具集成
 
 场景: MCP 工具同审批管线 等 4 项见证
@@ -134,6 +148,24 @@ SSE 绝对 endpoint 纪律：https 会话遇到绝对 `http://` 端点直接拒�
     - 非 2xx 状态以状态码上浮：错误为 Transport 且消息含 `404`（不报 malformed response）
     - 响应 body 封顶：返回封顶错误且进程内存不再增长（有界缓冲）
     - HTTP head 读取封顶：返回封顶错误（不再无限累积）
+
+### Rule: inbound-bounds — 入站面有界
+
+MCP 的服务器是第三方代码。三个入站面过去都没有上限：SSE 的 `data:` 行只有单行帽、没有事件
+聚合帽；server→client 请求每帧无条件 `tokio::spawn`；stdio 子进程只 `kill_on_drop` 直接子进程。
+
+场景: 事件聚合有界 等 3 项见证
+  测试:
+    过滤: test_sse_event_accumulation_is_bounded
+    过滤: test_mcp_stdio_transport_spawns_in_its_own_process_group
+    过滤: test_inbound_request_permits_bound_the_task_population
+    层级: 单元
+  假设 一个不发事件终止空行、持续吐 `data:` 行的 server；一个 `npx` 形态的 stdio server（会派生 node 孙进程）；一次反向请求洪流
+  当 读 SSE 流；drop 传输；server 连续发 `method` 帧
+  那么 以下各条同时成立：
+    - 单个事件（全部 `data:` 行拼接后）超过 `MAX_EVENT_BYTES` 即放弃该事件并关流——单行帽管不住行数，无终止符时可无限累积
+    - stdio 子进程以 `process_group(0)` 派生，Drop 时组杀整棵树——只管直接子进程会让孙进程继续持有管道写端，读端永不 EOF；MCP 是继 hooks/bash/lua 之后第五个必须这么做的 spawn 面
+    - 反向请求处理受 `MAX_INBOUND_REQUESTS` 信号量约束（与 lsp 同图），许可在派生任务内获取——在 spawn 前获取会把读循环连同响应路由一起堵住
 
 ### Rule: sse-reconnect — 瞬时断流可恢复
 

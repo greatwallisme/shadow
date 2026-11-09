@@ -25,7 +25,7 @@ pub use sandbox::{
 };
 pub use tool::{
     LuaCommandBinding, LuaHookBinding, LuaHookCallable, LuaTool, UserToolsLoad,
-    register_user_tools, register_user_tools_ext, unconsumed_registration_warnings,
+    register_user_tools, register_user_tools_ext, render_result, unconsumed_registration_warnings,
 };
 
 /// True when this build links the vendored Lua 5.4 sources (contract 015).

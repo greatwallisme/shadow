@@ -1017,7 +1017,7 @@ pub(crate) async fn drive_turn(
     history: Option<&shadow_rollout::HistoryLog>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &shadow_core::agent::CancelSignal,
     router: &mut RouterState,
     prompt: &mut crate::editing::LineEdit,
     history_nav: &mut crate::history::HistoryNav,
@@ -1108,7 +1108,7 @@ pub(crate) async fn drive_loop(
     recaller: Option<&std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &shadow_core::agent::CancelSignal,
     router: &mut RouterState,
     prompt: &mut crate::editing::LineEdit,
     history_nav: &mut crate::history::HistoryNav,
@@ -1761,14 +1761,14 @@ pub(crate) async fn drive_loop(
                 let action = key_router(&event, router, true, prompt.text(), prompt.cursor());
                 match action {
                     UiAction::Interrupt => {
-                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        cancel.cancel();
                         // A cancelled turn unwinds its parked ask
                         // as Deny (contract 153) instead of
                         // hanging on an unresolved dialog. No
                         // pre-decision injection: an ask that has
                         // not parked yet is settled by the
-                        // cancel-flag poll (≤50ms, contract 169
-                        // revision).
+                        // cancel-aware wait (contract 169 revision):
+                        // the signal wakes parked awaits directly.
                         approval_gate.cancel_all_deny();
                         // Every ask was just denied, so this necessarily
                         // clears the pane — but the resync is the single

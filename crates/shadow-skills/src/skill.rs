@@ -154,40 +154,7 @@ impl Skill {
 ///   skills NEW-4) and case-folding (matching is byte-sensitive on every
 ///   platform, unlike gitignore's case-insensitive default on Windows).
 fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
-    let pattern = pattern.trim_end_matches('/');
-    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
-    if pattern.is_empty() {
-        return false;
-    }
-    // A bare prefix has no glob metacharacters: match the entry, its subtree,
-    // and a same-named component at any depth (native Path comparison —
-    // separator-agnostic by construction).
-    if !pattern.contains(['*', '?', '[', ']']) {
-        let scope = Path::new(pattern);
-        if candidate == scope || candidate.starts_with(scope) {
-            return true;
-        }
-        return candidate
-            .components()
-            .any(|component| component.as_os_str() == scope.as_os_str());
-    }
-    // Glob branch: compare inside a `/`-separated candidate space so the
-    // `/`-written pattern meets the same separators on every platform.
-    let normalized = candidate
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    glob::Pattern::new(pattern).is_ok_and(|compiled| {
-        compiled.matches_with(
-            &normalized,
-            glob::MatchOptions {
-                case_sensitive: true,
-                require_literal_separator: true,
-                require_literal_leading_dot: false,
-            },
-        )
-    })
+    shadow_protocol::pathscope::path_in_scope(pattern, candidate)
 }
 
 /// The metadata fields parsed from a SKILL.md frontmatter block.

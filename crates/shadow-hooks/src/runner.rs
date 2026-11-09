@@ -267,14 +267,18 @@ pub const MAX_CONCURRENT_BACKGROUND_HOOKS: usize = 32;
 /// past `cap` — the one degradation discipline the runner's bounded trails
 /// share ([`REWAKE_RECORD_CAP`] / [`REWAKE_NOTICE_CAP`]: oldest first, FIFO
 /// survivors).
-fn push_bounded<T>(store: &Mutex<Vec<T>>, cap: usize, item: T) {
-    if let Ok(mut items) = store.lock() {
-        if items.len() >= cap {
-            let overflow = items.len() + 1 - cap;
-            items.drain(..overflow);
-        }
-        items.push(item);
+pub(crate) fn push_bounded<T>(store: &Mutex<Vec<T>>, cap: usize, item: T) {
+    // Poison recovery, not a silent drop: an `if let Ok` here discarded this
+    // update entirely, so one unrelated panic left the bounded trail frozen
+    // while every later push looked like it worked. The workspace policy is
+    // `shadow_protocol::lock` (recover); the state is a plain `Vec` whose
+    // writes are single pushes, so a post-panic read is usable.
+    let mut items = shadow_protocol::lock::lock(store);
+    if items.len() >= cap {
+        let overflow = items.len() + 1 - cap;
+        items.drain(..overflow);
     }
+    items.push(item);
 }
 
 /// Appends `record` to the shared store, dropping the oldest entries past
@@ -377,16 +381,13 @@ impl Rewakes {
     /// Snapshots the records completed as of this read.
     #[must_use]
     pub fn snapshot(&self) -> Vec<RewakeRecord> {
-        self.records
-            .lock()
-            .map(|records| records.clone())
-            .unwrap_or_default()
+        shadow_protocol::lock::lock(&self.records).clone()
     }
 
     /// Number of records completed as of this read.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.records.lock().map_or(0, |records| records.len())
+        shadow_protocol::lock::lock(&self.records).len()
     }
 
     /// True when no record has completed as of this read.
@@ -534,10 +535,7 @@ impl HookRunner {
     /// face drains first, and a second drain returns an empty vector.
     #[must_use]
     pub fn take_rewake_notices(&self) -> Vec<HookRewakeNotice> {
-        self.rewake_notices
-            .lock()
-            .map(|mut notices| std::mem::take(&mut *notices))
-            .unwrap_or_default()
+        std::mem::take(&mut *shadow_protocol::lock::lock(&self.rewake_notices))
     }
 
     /// Installs the session's debug sink (REQ-SHADOW-DEBUG): one row per
@@ -833,7 +831,8 @@ impl HookRunner {
         let notices = Arc::clone(&self.rewake_notices);
         let notices_notify = Arc::clone(&self.rewake_notify);
         let done: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
-        if let Ok(mut flights) = self.in_flight.lock() {
+        {
+            let mut flights = shadow_protocol::lock::lock(&self.in_flight);
             flights.push(InFlightHook {
                 label: label.clone(),
                 event,
@@ -892,9 +891,7 @@ impl HookRunner {
                         (detail, false, None)
                     }
                 };
-            if let Ok(mut slot) = done.lock() {
-                *slot = Some(outcome.clone());
-            }
+            *shadow_protocol::lock::lock(&done) = Some(outcome.clone());
             // REQ-SHADOW-041 review fix: the notice lands BEFORE the "ok"
             // self-removal, so `in_flight_len() == 0` is a deterministic
             // "the completion notice is enqueued" signal — the observation
@@ -934,13 +931,14 @@ impl HookRunner {
             // exit reaper needs (only failures / cancels ride out), so
             // keeping it was pure unbounded growth. A failed / timed-out
             // dispatch STAYS (the reaper must see it at exit).
-            if completed_ok
-                && let Ok(mut flights) = in_flight.lock()
-                && let Some(index) = flights
+            if completed_ok {
+                let mut flights = shadow_protocol::lock::lock(&in_flight);
+                if let Some(index) = flights
                     .iter()
                     .position(|flight| std::sync::Arc::ptr_eq(&flight.done, &done))
-            {
-                flights.remove(index);
+                {
+                    flights.remove(index);
+                }
             }
         });
     }
@@ -962,16 +960,18 @@ impl HookRunner {
     #[must_use]
     pub fn reap_completed(&self) -> Vec<(String, HookEvent, String)> {
         let mut reaped = Vec::new();
-        if let Ok(mut flights) = self.in_flight.lock() {
-            let mut index = 0;
-            while index < flights.len() {
-                match flights[index].reason() {
-                    Some(reason) => {
-                        let flight = flights.remove(index);
-                        reaped.push((flight.label, flight.event, reason));
-                    }
-                    None => index += 1,
+        // Recovery, not "return empty": a poisoned lock used to make this
+        // reaper silently report NO completed hooks, which is indistinguishable
+        // from "nothing finished" and hides every recorded failure reason.
+        let mut flights = shadow_protocol::lock::lock(&self.in_flight);
+        let mut index = 0;
+        while index < flights.len() {
+            match flights[index].reason() {
+                Some(reason) => {
+                    let flight = flights.remove(index);
+                    reaped.push((flight.label, flight.event, reason));
                 }
+                None => index += 1,
             }
         }
         reaped
@@ -989,18 +989,18 @@ impl HookRunner {
     #[must_use]
     pub fn reap_at_exit(&self) -> Vec<(String, HookEvent, String)> {
         let mut reaped = Vec::new();
-        if let Ok(mut flights) = self.in_flight.lock() {
-            reaped.extend(flights.drain(..).map(|flight| {
-                let reason = flight.reason().unwrap_or_else(|| {
-                    // Still running: cancel loudly and reap the marker.
-                    if let Ok(mut slot) = flight.done.lock() {
-                        *slot = Some("cancelled".to_owned());
-                    }
-                    "cancelled".to_owned()
-                });
-                (flight.label, flight.event, reason)
-            }));
-        }
+        // Same recovery discipline: the exit reaper's whole job is the LOUD
+        // cancel, so a silently empty return here is the one outcome it must
+        // never produce.
+        let mut flights = shadow_protocol::lock::lock(&self.in_flight);
+        reaped.extend(flights.drain(..).map(|flight| {
+            let reason = flight.reason().unwrap_or_else(|| {
+                // Still running: cancel loudly and reap the marker.
+                *shadow_protocol::lock::lock(&flight.done) = Some("cancelled".to_owned());
+                "cancelled".to_owned()
+            });
+            (flight.label, flight.event, reason)
+        }));
         reaped
     }
 }
@@ -1652,33 +1652,11 @@ fn export_identity_face(command: &mut Command, context: &HookContext, io: &HookI
     }
 }
 
-/// Kills the process tree rooted at `pgid` (group kill on unix, taskkill /T
-/// on windows). Shared by the timeout guard and any manual tree kill.
+/// Kills the process tree rooted at `pgid`. Shared by the timeout guard and
+/// any manual tree kill; the implementation (and its fail-closed `u32 -> i32`
+/// reading) lives in the workspace single source.
 fn kill_process_tree(pgid: u32) {
-    #[cfg(unix)]
-    {
-        // Fail closed: a group id that does not convert kills NOTHING. The
-        // old minus-one sentinel turned a failed conversion into
-        // `kill(-(-1)) == kill(1)` — PID 1 — a catastrophic target when
-        // running as root. Unreachable under Linux's default `pid_max`, but
-        // the fail-open shape must not survive (2026-09-23 audit fix).
-        let Ok(pgid) = i32::try_from(pgid) else {
-            return;
-        };
-        // SAFETY: `libc::kill` only inspects the integer process-group id;
-        // the group belongs to a child this runner spawned, so the id can
-        // only designate our tree while the guard alive.
-        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pgid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    shadow_protocol::process::kill_process_group_tree(pgid);
 }
 
 /// Group-kills the spawned tree when dropped — the timeout path drops the

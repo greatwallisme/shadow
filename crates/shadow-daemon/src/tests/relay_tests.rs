@@ -1,32 +1,72 @@
 //! Tests for relay argument parsing and HTTP request-line handling.
 
-use crate::relay::{BrowserCounts, extract_id, parse_bind_addrs};
+use crate::relay::{BrowserCounts, MAX_BROWSERS_PER_TUNNEL, extract_id, parse_bind_addrs};
+use std::sync::Arc;
 
 #[test]
-fn test_browser_counts_decrement_saturates_and_cleans_up() {
-    let counts = BrowserCounts::new();
+fn test_browser_admission_is_capped_and_released() {
+    let counts = Arc::new(BrowserCounts::new());
     let id = "a3f7d2b8c1e4f6a2a3f7d2b8c1e4f6a2";
 
-    // Two live browsers: count is 2.
-    let c = counts.count_for(id);
-    let _ = c.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
-    let c2 = counts.count_for(id);
-    assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Admission and the increment are one step, so a live count can never
+    // disagree with the number of outstanding leases.
+    let leases: Vec<_> = (0..MAX_BROWSERS_PER_TUNNEL)
+        .map(|i| {
+            counts
+                .admit(id)
+                .unwrap_or_else(|| panic!("admit {i} within cap"))
+        })
+        .collect();
+    assert_eq!(counts.count(id), MAX_BROWSERS_PER_TUNNEL);
+    assert!(
+        counts.admit(id).is_none(),
+        "one past the cap must be refused, and refusing must not move the count"
+    );
+    assert_eq!(counts.count(id), MAX_BROWSERS_PER_TUNNEL);
 
-    counts.decrement(id);
-    counts.decrement(id);
-    // Back to zero: the entry is removed so short-lived IDs do not leak.
+    // Every lease releases exactly one slot, and the entry is dropped once
+    // the last one goes so short-lived ids do not leak.
+    drop(leases);
+    assert_eq!(counts.count(id), 0);
     assert_eq!(counts.inner.len(), 0, "zero-count entry must be dropped");
 
-    // A stray decrement on an absent/zeroed entry must NOT wrap the counter
-    // to usize::MAX (which would silently disarm the per-tunnel cap).
-    counts.decrement(id);
-    let c3 = counts.count_for(id);
+    // A fresh admission after the entry was dropped starts from zero: the old
+    // shape's saturating `fetch_sub` could instead leave the counter at
+    // usize::MAX and answer 503 here forever.
+    let lease = counts.admit(id).expect("the tunnel accepts browsers again");
+    assert_eq!(counts.count(id), 1);
+    drop(lease);
+    assert_eq!(counts.count(id), 0);
+}
+
+/// The defect the old test could not reach: two stray decrements interleaving
+/// with each other could leave the counter at `usize::MAX`, after which
+/// `current >= MAX` held forever. The RAII lease removes the interleaving by
+/// construction — a decrement exists only while a matching admission does — so
+/// the property under test is that concurrent admit/drop pairs always settle
+/// back to zero.
+#[test]
+fn test_browser_admission_settles_to_zero_under_concurrency() {
+    let counts = Arc::new(BrowserCounts::new());
+    let id = "b1c2d3e4f5a6b7c8b1c2d3e4f5a6b7c8";
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let counts = Arc::clone(&counts);
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    if let Some(lease) = counts.admit(id) {
+                        drop(lease);
+                    }
+                }
+            });
+        }
+    });
     assert_eq!(
-        c3.load(std::sync::atomic::Ordering::SeqCst),
+        counts.count(id),
         0,
-        "stray decrement must not wrap the counter below zero"
+        "admit/drop pairs must settle at zero, never wedge below it"
     );
+    assert_eq!(counts.inner.len(), 0);
 }
 
 #[test]

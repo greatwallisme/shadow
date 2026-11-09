@@ -409,7 +409,7 @@ impl MemoryStore {
         // the line format and the search key are one coordinate system
         // (contract 109).
         let line = index_line(&name, &entry.description);
-        let mut index = self.read_index();
+        let mut index = self.read_index_checked()?;
         // Dedup matches the PARSED name coordinate (`index_line_name`), never
         // a substring of the whole line: the description tail is model-written
         // text, and a substring search would let a description like
@@ -433,8 +433,36 @@ impl MemoryStore {
     /// write face enforces, applied on the read side too.
     #[must_use]
     pub fn read_index(&self) -> Vec<String> {
-        let Ok(file) = std::fs::File::open(self.index_path()) else {
-            return Vec::new();
+        // A read failure here degrades to empty: every caller is a DISPLAY
+        // face (recall listing, CLI readout) and cannot corrupt anything by
+        // seeing fewer lines. The write path must NOT use this — see
+        // [`Self::read_index_checked`].
+        self.try_read_index().unwrap_or_default()
+    }
+
+    /// Reads the index lines, surfacing an I/O failure instead of degrading
+    /// to empty.
+    ///
+    /// [`Self::append`] rewrites the index from this result, so treating a
+    /// mid-read failure as EOF handed the writer a TRUNCATED list and the
+    /// follow-up write erased every entry past the failure point — the
+    /// "swallowed error wiped the index" shape this module's own comments
+    /// record. An ABSENT file is still `Ok(empty)`; only a file that exists
+    /// and cannot be read errs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::Io`] when the index file exists but cannot be
+    /// read.
+    fn read_index_checked(&self) -> Result<Vec<String>, MemoryError> {
+        self.try_read_index()
+    }
+
+    fn try_read_index(&self) -> Result<Vec<String>, MemoryError> {
+        let file = match std::fs::File::open(self.index_path()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(MemoryError::Io(e)),
         };
         // Read at most one byte beyond the cap: the excess proves the
         // file is oversized without loading all of it. Raw BYTES then a
@@ -446,12 +474,12 @@ impl MemoryStore {
         // that cut the common case, not the edge.
         let mut bytes = Vec::new();
         let mut capped = file.take(READ_INDEX_MAX_BYTES as u64 + 1);
-        let _unused = capped.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes)
+        capped.read_to_end(&mut bytes).map_err(MemoryError::Io)?;
+        Ok(String::from_utf8_lossy(&bytes)
             .lines()
             .filter(|l| !l.is_empty())
             .map(String::from)
-            .collect()
+            .collect())
     }
 
     /// Writes the index, pruning when it would exceed the caps.

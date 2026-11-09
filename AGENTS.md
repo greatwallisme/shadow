@@ -10,7 +10,7 @@
 - 禁 SQLite / 任何嵌入式数据库（会话 = append-only JSONL 事件日志，纯文件）
 - 禁 OpenAI Responses API（仅 `/chat/completions`）；禁 Ollama / llama.cpp 本地模型
 - 禁向量 / embedding / 语义检索（记忆 = 结构化 markdown 文件）
-- 禁绕过 provider 缓存能力模型直连厂商差异；**缓存前缀稳定是第一法则**，稳态命中率 ≥ 99%——system prompt 拼装、skills/记忆索引/指令文件注入次序、`FlagState::cache_key`（只指纹旗标名）一旦进入稳定前缀禁止变异
+- 禁绕过 provider 缓存能力模型直连厂商差异；**缓存前缀稳定是第一法则**，稳态命中率 ≥ 99%——system prompt 拼装、skills/记忆索引/指令文件注入次序、`FlagState` 旁路表（旗标值不进前缀，`test_flag_flip_preserves_request_bytes` 把守）一旦进入稳定前缀禁止变异
 - 禁为让测试通过而放宽 lint 标准
 - 硬件资源红线（单一主 agent 无 subagent 工作）：单核 CPU ≤ 4%，内存占用 ≤ 60MB
 

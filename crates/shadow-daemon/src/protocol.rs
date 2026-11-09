@@ -5,20 +5,14 @@
 //! browsers and shadow daemon clients is Noise-encrypted end-to-end; the relay
 //! sees only ciphertext.
 
-use std::fmt::Write as _;
-
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::key::DaemonIdentity;
 
-/// Hex-encode bytes.
+/// Hex-encode bytes (workspace single source).
 fn hex_encode_bytes(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len() * 2);
-    for byte in data {
-        let _ = write!(s, "{byte:02x}");
-    }
-    s
+    shadow_protocol::hashing::hex_lower(data)
 }
 
 /// Noise protocol parameters: XX pattern, Curve25519 DH, ChaChaPoly AEAD,

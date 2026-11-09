@@ -3649,7 +3649,6 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-frontmatter",
- "shadow-protocol",
  "thiserror 1.0.69",
 ]
 
@@ -3828,6 +3827,7 @@ dependencies = [
  "shadow-cli",
  "shadow-contract",
  "shadow-execpolicy",
+ "shadow-protocol",
  "snow",
  "tempfile",
  "thiserror 1.0.69",
@@ -3999,6 +3999,8 @@ name = "shadow-protocol"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "glob",
+ "libc",
  "rustls",
  "serde",
  "serde_json",
@@ -4169,6 +4171,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "shadow-protocol",
  "thiserror 1.0.69",
  "zeroize",
 ]

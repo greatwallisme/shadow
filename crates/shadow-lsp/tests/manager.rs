@@ -1,11 +1,11 @@
-//! Integration tests: the LspManager orchestration layer (contract 203):
+//! Integration tests: the LspRouter orchestration layer (contract 203):
 //! routing, lazy spawn, document LRU, crash restarts, settings push and
 //! start-failure isolation — driven by the JSON-scripted mock server.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shadow_lsp::{LspManager, LspServerConfig, LspServerState};
+use shadow_lsp::{LspRouter, LspServerConfig, LspServerState};
 
 /// The mock server binary path (cargo builds it for this test target).
 fn mock_bin() -> &'static str {
@@ -88,7 +88,7 @@ async fn test_lsp_route_first_registration_wins() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (first, first_log) = mock_server("first", dir.path(), &[("rs", "rust")], json!({}));
     let (second, second_log) = mock_server("second", dir.path(), &[("rs", "rust")], json!({}));
-    let manager = LspManager::new(vec![first, second], 50);
+    let manager = LspRouter::new(vec![first, second], 50);
     assert_eq!(manager.conflict_warnings().len(), 1, "one conflict warning");
     assert!(
         manager.conflict_warnings()[0].contains("second"),
@@ -119,7 +119,7 @@ async fn test_lsp_route_first_registration_wins() {
 async fn test_lsp_lazy_spawn_on_first_file_access() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, log) = mock_server("lazy", dir.path(), &[("rs", "rust")], json!({}));
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     assert_eq!(
         manager.server_status("lazy").map(|status| status.state),
         Some(LspServerState::NotStarted)
@@ -149,7 +149,7 @@ async fn test_lsp_lazy_spawn_on_first_file_access() {
 async fn test_lsp_lru_eviction_sends_did_close() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, log) = mock_server("lru", dir.path(), &[("rs", "rust")], json!({}));
-    let manager = LspManager::new(vec![config], 2);
+    let manager = LspRouter::new(vec![config], 2);
     let a = write_source(dir.path(), "a.rs");
     let b = write_source(dir.path(), "b.rs");
     let c = write_source(dir.path(), "c.rs");
@@ -183,7 +183,7 @@ async fn test_lsp_restart_exhaustion_permanent_error() {
     let (mut config, log) =
         mock_server("flaky", dir.path(), &[("rs", "rust")], crash_on_did_open());
     config.max_restarts = 2;
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     for cycle in 0..3 {
         let opened = manager.open_document(&source).await;
@@ -233,7 +233,7 @@ async fn test_lsp_restart_disabled_fails_immediately() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut config, log) = mock_server("once", dir.path(), &[("rs", "rust")], crash_on_did_open());
     config.restart_on_crash = false;
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     manager
         .open_document(&source)
@@ -289,7 +289,7 @@ async fn test_lsp_settings_push_and_configuration_reply() {
     config.settings = Some(
         json!({"rust-analyzer": {"check": {"command": "clippy"}, "cargo": {"features": "all"}}}),
     );
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     manager
         .open_document(&source)
@@ -320,7 +320,7 @@ async fn test_lsp_settings_push_and_configuration_reply() {
 }
 
 /// Waits until the named server's attached client reports dead.
-async fn wait_crash(manager: &LspManager, name: &str) -> bool {
+async fn wait_crash(manager: &LspRouter, name: &str) -> bool {
     wait_for(|| {
         !manager
             .server_status(name)
@@ -339,7 +339,7 @@ async fn test_lsp_manual_restart_independent_counter() {
         crash_on_did_open(),
     );
     config.max_restarts = 3;
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     manager.open_document(&source).await.expect("start 1");
     assert!(wait_crash(&manager, "counted").await, "crash 1 landed");
@@ -389,7 +389,7 @@ async fn test_lsp_shutdown_timeout_force_kill() {
         &[("rs", "rust")],
         json!({"respond_shutdown": false}),
     );
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     manager.open_document(&source).await.expect("started");
     let began = std::time::Instant::now();
@@ -418,7 +418,7 @@ async fn test_lsp_one_server_start_failure_isolated() {
     );
     broken.startup_timeout = Duration::from_millis(150);
     let (healthy, _healthy_log) = mock_server("healthy", dir.path(), &[("rs", "rust")], json!({}));
-    let manager = LspManager::new(vec![broken, healthy], 50);
+    let manager = LspRouter::new(vec![broken, healthy], 50);
     let python = write_source(dir.path(), "a.py");
     let rust = write_source(dir.path(), "a.rs");
 
@@ -465,7 +465,7 @@ async fn test_lsp_uppercase_extension_config_routes() {
     // lowercase queries read — `component.TS` behaves like `component.ts`.
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, log) = mock_server("upper", dir.path(), &[("TS", "typescript")], json!({}));
-    let manager = LspManager::new(vec![config], 50);
+    let manager = LspRouter::new(vec![config], 50);
     assert!(
         manager.routes_file(std::path::Path::new("component.TS")),
         "the uppercase declared key routes the uppercase queried path"
@@ -499,7 +499,7 @@ fn test_duplicate_server_name_registers_once_with_diagnostic() {
         vec!["rust-analyzer".to_owned()],
         vec![("rs".to_owned(), "rust".to_owned())],
     );
-    let manager = shadow_lsp::LspManager::new(vec![config.clone(), config], 4);
+    let manager = shadow_lsp::LspRouter::new(vec![config.clone(), config], 4);
     let names = manager.server_names();
     assert_eq!(names.len(), 1, "the name registers once: {names:?}");
     assert!(
@@ -523,7 +523,7 @@ fn test_direct_constructor_strips_leading_dot() {
         vec!["rust-analyzer".to_owned()],
         vec![(".RS".to_owned(), "rust".to_owned())],
     );
-    let manager = shadow_lsp::LspManager::new(vec![config], 4);
+    let manager = shadow_lsp::LspRouter::new(vec![config], 4);
     assert!(
         manager.routes_file(std::path::Path::new("a.rs")),
         "the dotted key routes like its dot-less twin"

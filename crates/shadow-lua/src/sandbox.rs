@@ -175,51 +175,48 @@ pub fn thread_cpu_time() -> Option<Duration> {
     }
     #[cfg(target_os = "macos")]
     {
-        // mach `thread_info(THREAD_BASIC_INFO)` — declared here so the face
-        // stays self-contained; `mach_task_self_` is the global the
-        // `mach_task_self()` macro aliases. The layout mirrors the XNU
-        // `struct thread_basic_info` in full (mach/thread_info.h): the kernel
-        // rejects the call with KERN_INVALID_ARGUMENT unless the caller's
-        // count covers `THREAD_BASIC_INFO_COUNT`, so every declared field is
-        // load-bearing — dropping the trailing fields makes the clock fail on
-        // every call (contract 227 review fix).
-        #[repr(C)]
-        #[derive(Default)]
-        struct TimeValue {
-            seconds: i32,
-            microseconds: i32,
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct ThreadBasicInfo {
-            user_time: TimeValue,
-            system_time: TimeValue,
-            cpu_usage: i32,
-            policy: i32,
-            run_state: i32,
-            flags: i32,
-            suspend_count: i32,
-            freeze_count: i32,
-            sleep_time: i32,
-        }
-        const THREAD_BASIC_INFO: u32 = 3;
-        extern "C" {
-            fn thread_info(
-                act: u32,
-                flavor: u32,
-                info: *mut ThreadBasicInfo,
-                count: *mut u32,
-            ) -> i32;
-            fn mach_thread_self() -> u32;
-            fn mach_port_deallocate(task: u32, name: u32) -> i32;
-            static mach_task_self_: u32;
-        }
-        let mut info = ThreadBasicInfo::default();
-        let mut count =
-            (std::mem::size_of::<ThreadBasicInfo>() / std::mem::size_of::<i32>()) as u32;
-        let thread = unsafe { mach_thread_self() };
-        let ok = unsafe { thread_info(thread, THREAD_BASIC_INFO, &mut info, &mut count) } == 0;
-        unsafe { mach_port_deallocate(mach_task_self_, thread) };
+        // mach `thread_info(THREAD_BASIC_INFO)` over `libc`'s own bindings.
+        //
+        // The struct used to be declared by hand here and carried a
+        // `freeze_count` field XNU does not have (mach/thread_info.h declares
+        // eight integer_t fields: user_time, system_time, cpu_usage, policy,
+        // run_state, flags, suspend_count, sleep_time). That made this
+        // struct one `integer_t` too wide, so `count` overshot
+        // `THREAD_BASIC_INFO_COUNT` and the kernel — which only rejects
+        // `count < THREAD_BASIC_INFO_COUNT`, never the reverse — answered
+        // KERN_SUCCESS and wrote the first ten integers back. Every field
+        // from the fabricated one onward read its neighbour's value:
+        // `freeze_count` held the kernel's `sleep_time` and `sleep_time` was
+        // always zero. The symptom stayed invisible only because the clock is
+        // computed from user_time + system_time, which sit before the shift.
+        //
+        // `shadow-debug`'s sampler already used this libc shape; this face now
+        // does too, so the layout has exactly one authority and no hand-copied
+        // C declaration can drift from it.
+        //
+        // SAFETY: `thread_basic_info` is a plain-old-data C struct; an
+        // all-zero bit pattern is a valid value (libc derives no `Default`).
+        let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // `pthread_mach_thread_np` translates the calling thread's pthread
+        // handle into a Mach port. Unlike `mach_thread_self` it grants no
+        // send right, so there is nothing to deallocate — and unlike
+        // `mach_thread_self` it is not deprecated in libc's bindings, which
+        // keeps this face on the supported surface.
+        // SAFETY: no arguments cross an ownership boundary; `pthread_self`
+        // simply names the calling thread.
+        let thread = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+        // SAFETY: `thread_info` writes at most `count` integers into `info`,
+        // whose size is exactly `THREAD_BASIC_INFO_COUNT` integers — both come
+        // from libc, so the buffer/count pair cannot disagree.
+        let ok = unsafe {
+            libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as u32,
+                std::ptr::from_mut(&mut info).cast(),
+                &mut count,
+            )
+        } == 0;
         if ok {
             let micros = i64::from(info.user_time.seconds) * 1_000_000
                 + i64::from(info.user_time.microseconds)

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shadow_core::toolkit::{Tool, ToolContext, ToolOutput};
-use shadow_lsp::{LspManager, LspServerConfig, LspTool};
+use shadow_lsp::{LspRouter, LspServerConfig, LspTool};
 
 /// The mock server binary path (cargo builds it for this test target).
 fn mock_bin() -> &'static str {
@@ -19,7 +19,7 @@ fn mock_manager(
     dir: &std::path::Path,
     extensions: &[(&str, &str)],
     script: Value,
-) -> (Arc<LspManager>, std::path::PathBuf) {
+) -> (Arc<LspRouter>, std::path::PathBuf) {
     let log = dir.join("mock.log");
     let mut script = script;
     script["log"] = json!(log);
@@ -42,7 +42,7 @@ fn mock_manager(
     );
     config.startup_timeout = Duration::from_secs(2);
     config.shutdown_timeout = Duration::from_millis(300);
-    (Arc::new(LspManager::new(vec![config], 50)), log)
+    (Arc::new(LspRouter::new(vec![config], 50)), log)
 }
 
 /// Reads a mock method log (`None` when the file was never created).
@@ -168,7 +168,7 @@ async fn test_lsp_tool_workspace_symbol_without_file_path() {
 #[tokio::test]
 async fn test_lsp_tool_unconfigured_returns_is_error() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(LspManager::new(Vec::new(), 50));
+    let manager = Arc::new(LspRouter::new(Vec::new(), 50));
     let tool = LspTool::new(manager);
     let ctx = tool_ctx(dir.path());
     let output = run_tool(

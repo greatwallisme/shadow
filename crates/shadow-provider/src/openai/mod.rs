@@ -163,37 +163,63 @@ pub struct OpenAIProvider {
 
 impl OpenAIProvider {
     /// Creates a provider from config.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the configured proxy plan cannot be projected onto a
+    /// reqwest client. Prefer [`Self::try_new`]: the proxy URL comes from
+    /// operator config and is therefore fallible input, and aborting the
+    /// process on a typo is not a behaviour this workspace accepts (the same
+    /// `proxy::apply` call in `shadow-core` surfaces a tool error for exactly
+    /// that reason).
     #[must_use]
     pub fn new(config: OpenAIProviderConfig) -> Self {
-        // Connection establishment AND the wait for response headers are
-        // bounded (a gateway that accepts the TCP connection but never sends
-        // headers must fail at request_timeout, not stall the turn). The body
-        // itself is not under a total deadline: a completion may legitimately
-        // stream for minutes, and each read may take up to request_timeout,
-        // so a flowing stream is never aborted mid-generation. The body
-        // read-gap backstop is the request timeout PLUS the idle window, so
-        // it always fires strictly AFTER `with_idle_timeout` — the provider
-        // idle wrapper stays the sole idle authority at every config
-        // (contract 091/216).
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout + config.stream_idle_timeout);
-        // Client identity (REQ-SHADOW-050): the User-Agent is a property of
-        // the client, so it rides the shared client instead of every request.
-        // The application point is shared with the other two adapters.
-        builder = crate::identity::apply_user_agent(builder, config.user_agent.as_deref());
-        let client = crate::proxy::apply(builder, config.proxy.as_ref())
-            .expect("the proxy URL passed the protocol parser")
-            .build()
-            .expect("reqwest client builds");
-        Self {
+        Self::try_new(config).expect("the constructed client is valid by construction")
+    }
+
+    /// Creates a provider from config, surfacing a bad proxy plan instead of
+    /// aborting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ProviderError::InvalidRequest`] when the proxy plan
+    /// projects to a URL reqwest rejects, or when the client itself cannot be
+    /// built (a TLS backend that failed to initialise).
+    pub fn try_new(config: OpenAIProviderConfig) -> Result<Self, crate::ProviderError> {
+        let client = Self::build_client(&config)?;
+        Ok(Self {
             config: Arc::new(config),
             capability: ProviderCapability::openai(),
             client,
             breaker: std::sync::Arc::new(std::sync::Mutex::new(CircuitBreaker::new())),
             effort_override: RwLock::new(None),
             debug_sink: None,
-        }
+        })
+    }
+
+    /// Builds the shared HTTP client (identity + proxy plan applied).
+    ///
+    /// The proxy projection is FALLIBLE on purpose: `proxy::apply` and
+    /// reqwest parse the URL with independent implementations, so a future
+    /// drift between them is reachable, and the URL is operator config. The
+    /// old shape called `.expect(...)` here, turning a config typo into a
+    /// process abort.
+    fn build_client(
+        config: &OpenAIProviderConfig,
+    ) -> Result<reqwest::Client, crate::ProviderError> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout);
+        builder = crate::identity::apply_user_agent(builder, config.user_agent.as_deref());
+        let built = crate::proxy::apply(builder, config.proxy.as_ref())
+            .map_err(crate::ProviderError::InvalidRequest)?
+            .build()
+            .map_err(|error| {
+                crate::ProviderError::InvalidRequest(format!(
+                    "provider HTTP client unavailable: {error}"
+                ))
+            })?;
+        Ok(built)
     }
 
     /// Attaches the `--debug` reporting sink (contract 191): constructor

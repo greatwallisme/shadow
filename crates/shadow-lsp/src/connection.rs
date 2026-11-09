@@ -271,6 +271,16 @@ impl Connection {
         };
         let mut process = tokio::process::Command::new(program);
         process.args(program_args).env_clear().kill_on_drop(true);
+        // Lead a new process group so termination reaches the whole tree.
+        // `kill_on_drop` only signals the DIRECT child, and the canonical
+        // language server is `npx -y <pkg>` / a wrapper script, which
+        // immediately spawns a GRANDCHILD inheriting the pipes: the direct
+        // child dies, the grandchild keeps the write ends open, and the read
+        // loop never sees EOF. The hooks runner, the bash tool, the Lua
+        // process stdlib and the MCP stdio transport all set this; this face
+        // was the one that did not.
+        #[cfg(unix)]
+        process.process_group(0);
         // A language server is third-party code (often `npx -y <pkg>`) with
         // a trust level below the shadow process; it must not inherit the
         // operator's full environment. Clear first, then re-seed the
@@ -684,7 +694,15 @@ async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
             }
         }
         () = shared.kill_signal.notified() => {
+            // Signal the GROUP, not just the direct child: an `npx` wrapper's
+            // grandchild inherits the pipes and would keep stdout open, so
+            // waiting on the direct child alone never unblocks the reader.
+            let pid = child.id();
             let _ = child.start_kill();
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                shadow_protocol::process::kill_process_group_tree(pid);
+            }
             let _ = child.wait().await;
             *lock(&shared.child_exited) = true;
         }

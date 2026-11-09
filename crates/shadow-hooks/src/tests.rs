@@ -297,25 +297,41 @@ async fn test_pre_tool_use_stdout_noise_on_failure_stays_plain_failure() {
 
 #[test]
 fn test_kill_tree_conversion_is_fail_closed() {
-    // Structural guard (2026-09-23 audit fix): the unix tree-kill must not
-    // fall back to the `-1` sentinel on a failed `u32 -> i32` conversion —
-    // `-(-1) == 1` targets PID 1. Conversion failure must kill NOTHING.
-    let source = include_str!("runner.rs");
+    // Structural guard, second shape. It used to assert that runner.rs
+    // itself carried `let Ok(pgid) = i32::try_from(pgid) else` — that pinned
+    // the fail-closed reading on ONE of four hand-written copies and said
+    // nothing about the other three, which stayed fail-open. The conversion
+    // and the kill now live in `shadow_protocol::process`; this crate's
+    // obligation is to hold no copy of its own and to call the single source.
+    //
     // The boundary is the LAST `#[cfg(test)]` (a trailing inline test
-    // module), NOT the first — a test seam embedded in the production
-    // region above `kill_process_tree` would truncate the scan and
-    // silently disarm both assertions (the same discipline as sandbox's
-    // family guard, contract 128 R9 F3).
+    // module), NOT the first — a test seam embedded in the production region
+    // would truncate the scan and silently disarm the assertions (the same
+    // discipline as sandbox's family guard, contract 128 R9 F3).
+    let source = include_str!("runner.rs");
     let non_test = source
         .rfind("#[cfg(test)]")
         .map_or(source, |pos| &source[..pos]);
+    // Scan code only: the doc comment above `kill_process_tree` names the old
+    // sentinel while explaining why it must not come back.
+    let code: String = non_test
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        !non_test.contains("unwrap_or(-1)"),
-        "kill_process_tree must fail closed: no `-1` sentinel"
+        !code.contains("unwrap_or(-1)"),
+        "no `-1` sentinel may reappear (it targets PID 1)"
     );
     assert!(
-        non_test.contains("let Ok(pgid) = i32::try_from(pgid) else"),
-        "kill_process_tree must bail out on an unconvertible group id"
+        !code.contains("libc::kill(-"),
+        "runner.rs must not spell the group kill itself; call \
+         shadow_protocol::process::kill_process_group_tree (the fail-closed \
+         conversion lives there, once, for all four spawners)"
+    );
+    assert!(
+        code.contains("shadow_protocol::process::kill_process_group_tree("),
+        "the tree kill must go through the single source"
     );
 }
 
@@ -347,6 +363,32 @@ fn test_rewake_store_caps_at_limit() {
         records.last().map(|record| record.outcome.as_str()),
         Some(format!("ok {}", pushed - 1).as_str()),
         "the newest record survived"
+    );
+}
+
+/// A poisoned mutex must not silently swallow the update. The old
+/// `if let Ok(mut items) = store.lock()` discarded the push entirely, so one
+/// unrelated panic left the bounded trail frozen while every later push looked
+/// like it had landed. Recovery is the workspace default, and the state is a
+/// plain `Vec` of single pushes, so a post-panic write is usable.
+#[test]
+fn test_push_bounded_recovers_from_a_poisoned_lock() {
+    let store: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = store.lock().expect("first acquisition is unpoisoned");
+        panic!("holder panics while holding the store lock");
+    }));
+    assert!(poisoned.is_err(), "the holder must actually have panicked");
+    assert!(store.is_poisoned(), "the lock is poisoned");
+
+    crate::runner::push_bounded(&store, 4, "after-poison".to_owned());
+    let items = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        items.as_slice(),
+        ["after-poison"],
+        "the push must land, not vanish because the lock was poisoned"
     );
 }
 

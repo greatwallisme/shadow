@@ -45,6 +45,7 @@ satisfies: [REQ-SHADOW-010-POLICY]
 - 禁把单引号内、双引号内 `<( … )`、`$((…))` 算术展开、转义 `\`` / `\$(` 当作执行
 - 禁在判定路径（`deny_anywhere` / `is_chained_destructive` / `is_safe` / `classify_segments`） 里二次调用 `split_segments`
 - 禁已批准前缀豁免链式破坏命令、敏感重定向、`find` 写动作或 `git` 写参数
+- 禁网络 allow 规则豁免链式破坏命令与敏感重定向——规则授予的是**可达性**，不是执行权
 - 禁把 `<no module>` 之外的猜测式宽松匹配用于敏感族（必须按路径段锚定，禁裸 `contains`）
 - 禁项目层 / 未受信层覆盖 `SecurityKey` 分类出的任一键（provider 凭据、telemetry、audit、 sandbox 强制与策略、autoMode、`permissions.mode`、bash 前缀、hooks 命令族、LSP/MCP 服务器族、 敏感叶名、web 搜索凭据、checkpointing、额外工作目录、`proxy.*`、`daemon.*`、`lua.fs_roots`）
 
@@ -60,6 +61,7 @@ satisfies: [REQ-SHADOW-010-POLICY]
     过滤: test_network_rule_matches_default_port_url
     过滤: test_network_rule_matches_ipv6_endpoint
     过滤: test_network_rule_matches_single_label_host
+    过滤: test_network_allow_rule_does_not_exempt_chained_destructive_work
     层级: 单元
   假设 前缀 allow 匹配：allow 规则为 `git status`；前缀 deny 匹配：deny 规则为 `curl`；网络 deny 规则决定网络命令：网络规则 deny `evil.example.com`；默认端口 URL 命中端口限定规则：网络规则 deny `evil.example.com:443`；IPv6 字面量整体识别：网络规则 deny `::1`；单标签主机同样可判定：网络规则 deny `intranet`、allow `build-node`
   当 前缀 allow 匹配：分别用 `git status`、`git status --short`、`git commit` 匹配；前缀 deny 匹配：分别用 `curl -s https://x` 与 `git status` 匹配；网络 deny 规则决定网络命令：evaluate(`curl https://evil.example.com/x`)；默认端口 URL 命中端口限定规则：evaluate(`curl https://evil.example.com/x`)（URL 未写端口）；IPv6 字面量整体识别：evaluate(`curl http://[::1]:8080/health`)；单标签主机同样可判定：分别 evaluate 指向这两个单标签主机的 curl

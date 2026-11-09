@@ -239,19 +239,21 @@ FIN），只有错误退出才用 abort——否则排空中的 FIN 会被丢弃
 
 ### Rule: daemon-relay-concurrency — 并发、泵与排空
 
-场景: 浏览器计数递减饱和并清理 等 6 项见证
+场景: 浏览器计数准入与归还 等 7 项见证
   测试:
-    过滤: test_browser_counts_decrement_saturates_and_cleans_up
+    过滤: test_browser_admission_is_capped_and_released
+    过滤: test_browser_admission_settles_to_zero_under_concurrency
     过滤: test_pump_returns_err_when_outbound_closed
     过滤: test_unknown_stream_sends_fin_back
     过滤: test_pumps_joined_on_tunnel_exit
     过滤: test_one_client_multiple_browsers
     过滤: test_clean_tunnel_exit_drains_writer
     层级: 单元
-  假设 浏览器计数递减饱和并清理：某隧道的浏览器计数被加到 2 后递减；泵在出站通道关闭时返回错误：浏览器泵的出站通道被关闭；未知 stream 回 FIN：隧道收到一个没有存活浏览器写入者的 stream_id；隧道退出时汇合并中止泵：一个隧道带着若干浏览器泵；一个客户端多个浏览器：一个已注册隧道；干净退出排空 writer：隧道事件循环以 Ok 退出且队列里还有帧（含 FIN）
-  当 浏览器计数递减饱和并清理：计数归零；泵在出站通道关闭时返回错误：泵写失败；未知 stream 回 FIN：处理；隧道退出时汇合并中止泵：隧道事件循环返回；一个客户端多个浏览器：多个浏览器连接；干净退出排空 writer：退出
+  假设 浏览器计数准入与归还：某隧道的浏览器连接被接纳到上限、再各归还一次；计数在多线程下归零：八个线程各做 500 次「接纳即归还」；泵在出站通道关闭时返回错误：浏览器泵的出站通道被关闭；未知 stream 回 FIN：隧道收到一个没有存活浏览器写入者的 stream_id；隧道退出时汇合并中止泵：一个隧道带着若干浏览器泵；一个客户端多个浏览器：一个已注册隧道；干净退出排空 writer：隧道事件循环以 Ok 退出且队列里还有帧（含 FIN）
+  当 浏览器计数准入与归还：接纳超限、逐个归还、再接纳一次；计数在多线程下归零：并发执行接纳/归还；泵在出站通道关闭时返回错误：泵写失败；未知 stream 回 FIN：处理；隧道退出时汇合并中止泵：隧道事件循环返回；一个客户端多个浏览器：多个浏览器连接；干净退出排空 writer：退出
   那么 以下各条同时成立：
-    - 浏览器计数递减饱和并清理：该条目从表中移除，且继续递减不会下溢（饱和）
+    - 浏览器计数准入与归还：超限的一次被拒绝且不移动计数；每个租约恰好归还一个槽位；最后一个归还后条目从表中移除；表为空后重新接纳从零开始——旧形态的饱和 `fetch_sub` 可把计数卡在 `usize::MAX`，此后该隧道每条连接都吃 503
+    - 计数在多线程下归零：终态恰为 0 且表为空——旧形态的两条「野减一」交错即可把计数永久卡在 `usize::MAX`；租约使「减一」与「准入」同寿，交错不再存在
     - 泵在出站通道关闭时返回错误：它把错误传播出去而非静默退出——调用方必须能区分「真实拆卸」与「丢失的 FIN」
     - 未知 stream 回 FIN：回一个 FIN 给客户端，让其释放本地连接（不泄漏 stream 条目）
     - 隧道退出时汇合并中止泵：它中止 JoinSet 中的全部泵并排空——没有任何泵能活过它所属的隧道

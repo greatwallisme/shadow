@@ -142,20 +142,7 @@ impl InstructionDoc {
 
 /// True when `candidate` matches one scope pattern (gitignore-style).
 fn path_matches(scope: &str, candidate: &Path) -> bool {
-    let scope = scope.trim_end_matches('/');
-    if scope.is_empty() {
-        return false;
-    }
-    if !scope.contains(['*', '?', '[', ']', '{', '}']) {
-        let prefix = Path::new(scope);
-        if candidate == prefix || candidate.starts_with(prefix) {
-            return true;
-        }
-        return candidate
-            .components()
-            .any(|component| component.as_os_str() == prefix);
-    }
-    glob::Pattern::new(scope).is_ok_and(|pattern| pattern.matches_path(candidate))
+    shadow_protocol::pathscope::path_in_scope(scope, candidate)
 }
 
 /// The merged, precedence-resolved instruction set for one session.

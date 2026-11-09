@@ -232,9 +232,9 @@ pub(super) struct CompactionPlan {
 /// Waits for a compaction round's OWN cancel token; parks forever when the
 /// caller passed none (a round with no driver-side cancel — the rpc face
 /// reaches the loop's session flag instead).
-async fn wait_round_cancel(flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
-    match flag {
-        Some(flag) => super::turn::wait_cancelled(flag).await,
+async fn wait_round_cancel(signal: Option<super::CancelSignal>) {
+    match signal {
+        Some(signal) => super::turn::wait_cancelled(signal).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -467,18 +467,18 @@ impl AgentLoop {
         // OS-level error, and a cancel must surface as Cancelled, never as
         // CompactionFailed (a failure reads as the summary-fallback face; a
         // cancel is an interrupt).
-        let cancel_flag = self.cancel.flag();
-        let round_flag = round_cancel.map(RoundCancel::flag);
+        let cancel_signal = self.cancel.signal();
+        let round_signal = round_cancel.map(RoundCancel::signal);
         let outcome = tokio::select! {
             biased;
-            () = wait_round_cancel(round_flag) => {
+            () = wait_round_cancel(round_signal.clone()) => {
                 // The operator abandoned THIS round (the spinner's Esc): their
                 // own token is armed, never the session flag, so a detached
                 // delegation still in flight keeps running.
                 self.compaction.clear_pending_compaction_turn();
                 return Err(LoopError::Cancelled);
             }
-            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+            () = super::turn::wait_cancelled(cancel_signal.clone()) => {
                 // Contract 229: the cancelled round consumes its own
                 // announcement too. The `pre_compact` face already fired
                 // under `compact-<n>`, and leaving the id in the pending
@@ -704,12 +704,12 @@ impl AgentLoop {
         // own `RoundCancel` token, and without this race the flag was set but
         // never observed — the round finished, forked and committed while the
         // UI had already reported the cancel.
-        let cancel_flag = self.cancel.flag();
-        let round_flag = round_cancel.map(RoundCancel::flag);
+        let cancel_signal = self.cancel.signal();
+        let round_signal = round_cancel.map(RoundCancel::signal);
         let outcome = tokio::select! {
             biased;
-            () = wait_round_cancel(round_flag) => return Err(LoopError::Cancelled),
-            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+            () = wait_round_cancel(round_signal.clone()) => return Err(LoopError::Cancelled),
+            () = super::turn::wait_cancelled(cancel_signal.clone()) => {
                 return Err(LoopError::Cancelled);
             }
             outcome = compactor.compact_partial(&messages, direction, pivot_index) => {
@@ -1150,10 +1150,10 @@ impl AgentLoop {
         plan: &CompactionPlan,
     ) -> Option<Result<crate::compaction::CompactionOutcome, crate::compaction::CompactionError>>
     {
-        let cancel_flag = self.cancel.flag();
+        let cancel_signal = self.cancel.signal();
         let raced = tokio::select! {
             biased;
-            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => None,
+            () = super::turn::wait_cancelled(cancel_signal.clone()) => None,
             round = self.execute_compaction_plan(plan) => Some(round),
         };
         if raced.is_none() {
@@ -1352,10 +1352,10 @@ impl AgentLoop {
         // endpoint must not hold the turn hostage until the OS-level connect
         // error. `None` on cancel lands in the burst loop's `is_cancelled`
         // head check, which stops the staging within one attempt.
-        let cancel_flag = self.cancel.flag();
+        let cancel_signal = self.cancel.signal();
         let mut streaming = tokio::select! {
             biased;
-            () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+            () = super::turn::wait_cancelled(cancel_signal.clone()) => {
                 return None;
             }
             // Zero-config endpoint tolerance (2026-10-15): a staging
@@ -1594,10 +1594,10 @@ impl AgentLoop {
             // class — the retry does not fire and the breaker does not
             // count (contract 198: 恢复不触发不计) — and the turn's next
             // checkpoint aborts.
-            let cancel_flag = self.cancel.flag();
+            let cancel_signal = self.cancel.signal();
             tokio::select! {
                 biased;
-                () = super::turn::wait_cancelled(std::sync::Arc::clone(&cancel_flag)) => {
+                () = super::turn::wait_cancelled(cancel_signal.clone()) => {
                     return RecoveryCompaction::Exhausted(false);
                 }
                 round = compactor.compact(

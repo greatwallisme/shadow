@@ -447,20 +447,40 @@ mod tests {
 
     #[test]
     fn test_idle_timeout_family_guard() {
-        // Structural guard (contract 084): every adapter's stream_chat tail
-        // wraps its SSE stream in the shared with_idle_timeout — a bare
-        // `parse_sse` tail re-opens the "stream never errors, never yields"
-        // defect this contract closes.
-        let mut missing = Vec::new();
-        for (path, production) in crate::test_support::adapter_sources() {
-            if !production.contains("with_idle_timeout") {
-                missing.push(path.display().to_string());
-            }
-        }
+        // Structural guard (contract 084). The property is that the idle
+        // wrapper is applied on the ONE dispatch path every adapter goes
+        // through, NOT that each adapter file mentions it.
+        //
+        // The previous shape scanned each adapter's production source for the
+        // substring `with_idle_timeout`, which is a tautology in the worst
+        // way: it passed on a COMMENT above the client builder, in all three
+        // adapters, while the real application lives here in `reliability.rs`.
+        // Deleting that stale comment during an unrelated refactor turned the
+        // guard red with the wrapper still correctly in place.
+        //
+        // Two facts, both about the dispatch path:
+        // 1. the wrapper is applied in `reliability.rs`;
+        // 2. no adapter hands back a stream without going through it — the
+        //    dispatch path is the only caller of `parse_stream`.
+        let reliability = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/reliability.rs"),
+        )
+        .expect("reliability source");
+        let production = reliability
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&reliability);
         assert!(
-            missing.is_empty(),
-            "adapters missing the with_idle_timeout wrapper: {missing:?} — every stream_chat tail must consume the shared wrapper"
+            production.contains("with_idle_timeout(stream, adapter.stream_idle_timeout())"),
+            "the dispatch path must wrap every adapter stream in the shared              idle wrapper (contract 084)"
         );
+        for (path, production) in crate::test_support::adapter_sources() {
+            assert!(
+                !production.contains("crate::with_idle_timeout("),
+                "{} applies the idle wrapper itself; the single dispatch path                  in reliability.rs owns that, so a second site can drift",
+                path.display()
+            );
+        }
     }
 
     #[test]

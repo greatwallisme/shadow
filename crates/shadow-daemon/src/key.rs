@@ -315,14 +315,10 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// Hex-encode bytes.
+/// Hex-encode bytes (workspace single source: the daemon id and public key
+/// ARE this string, so the shape must not be re-derived here).
 fn hex_encode(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(data.len() * 2);
-    for byte in data {
-        let _ = write!(s, "{byte:02x}");
-    }
-    s
+    shadow_protocol::hashing::hex_lower(data)
 }
 
 #[cfg(test)]

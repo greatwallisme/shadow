@@ -26,6 +26,20 @@ use crate::{
     parse_command_line, zip_prompt_arguments,
 };
 
+/// Wraps a drained registration in the host-facing binding the command face
+/// now takes (the same type `register_user_tools` produces in production).
+fn binding_of(
+    sandbox: Arc<LuaSandbox>,
+    command: shadow_lua::RegisteredCommand,
+) -> shadow_lua::LuaCommandBinding {
+    shadow_lua::LuaCommandBinding {
+        name: command.name,
+        script: PathBuf::from("test.lua"),
+        sandbox,
+        function: Arc::new(command.function),
+    }
+}
+
 /// Creates a unique temp root and returns a guard that removes it on drop.
 fn temp_root() -> (PathBuf, TempRootGuard) {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -106,12 +120,50 @@ async fn test_lua_command_execution() {
         .next()
         .expect("one lua command");
     let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register("greet", lua_command(Arc::new(sandbox), command));
+    dispatcher.register("greet", lua_command(binding_of(Arc::new(sandbox), command)));
     let result = dispatcher.dispatch_line("/greet world").await;
     assert_eq!(
         result.expansion(),
         Some("hello world"),
         "lua command output matches (the expansion shape)"
+    );
+}
+
+/// The command face and the tool face read the SAME VM, so they must render a
+/// Lua string the SAME way. This one used to call `to_string_lossy`, silently
+/// rewriting every non-UTF-8 byte into U+FFFD — while the tool face had already
+/// been fixed (L-5) to report an explicit length+hex form instead of corrupting
+/// the bytes. Two projections of one value drifting is exactly what happened.
+#[tokio::test]
+async fn test_lua_command_binary_output_is_marked_not_corrupted() {
+    let (root, _guard) = temp_root();
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    // A command returning a string with a 0xFF byte: not valid UTF-8.
+    sandbox
+        .exec(r#"shadow.register_command("bin", function() return "\xff\xfeAB" end)"#)
+        .expect("lua command registers");
+    let command = sandbox
+        .take_registrations()
+        .commands
+        .into_iter()
+        .next()
+        .expect("one lua command");
+    let mut dispatcher = CommandDispatcher::new();
+    dispatcher.register("bin", lua_command(binding_of(Arc::new(sandbox), command)));
+    let result = dispatcher.dispatch_line("/bin").await;
+    let output = result.expansion().expect("binary return still expands");
+    assert!(
+        !output.contains('\u{fffd}'),
+        "non-UTF-8 bytes must never be rewritten to U+FFFD: {output}"
+    );
+    assert!(
+        output.starts_with("<binary:"),
+        "a binary return is marked explicitly with its length and hex: {output}"
+    );
+    assert!(
+        output.contains("ff fe 41 42"),
+        "the bytes survive byte-identically in hex: {output}"
     );
 }
 
@@ -359,9 +411,7 @@ fn test_dispatch_lua_runs_off_executor() {
     // runs the VM face through tokio spawn_blocking, never inline on the
     // async worker.
     let source = include_str!("commands.rs");
-    let start = source
-        .find("Some(Command::Lua { sandbox, function })")
-        .expect("lua arm");
+    let start = source.find("Some(Command::Lua(binding))").expect("lua arm");
     let body = &source[start..];
     let arm_end = body
         .find("}\n        }\n    }\n}")
@@ -553,7 +603,7 @@ async fn test_lua_command_dispatch_expands_output() {
         .next()
         .expect("one lua command");
     let mut dispatcher = CommandDispatcher::new();
-    dispatcher.register("topic", lua_command(Arc::new(sandbox), command));
+    dispatcher.register("topic", lua_command(binding_of(Arc::new(sandbox), command)));
     let result = dispatcher.dispatch_line("/topic").await;
     assert_eq!(
         result.expansion(),

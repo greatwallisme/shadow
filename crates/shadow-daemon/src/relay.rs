@@ -232,33 +232,80 @@ impl BrowserCounts {
         Self::default()
     }
 
-    fn count_for(&self, id: &str) -> Arc<AtomicUsize> {
-        self.inner
+    /// Admits one browser connection to `id`, or refuses it because the
+    /// tunnel is at [`MAX_BROWSERS_PER_TUNNEL`].
+    ///
+    /// Admission and the increment are ONE step under the entry's lock, and
+    /// the returned [`BrowserLease`] owns the matching decrement, so a count
+    /// can neither be raised without a lease nor lowered by anything else.
+    /// The previous shape spread `fetch_add` / `fetch_sub` over three call
+    /// sites in two functions with no single owner; two concurrent stray
+    /// decrements could wedge a counter at `usize::MAX` (the `prev == 0`
+    /// undo only saturates when it is the sole decrement in the window),
+    /// which kept `current >= MAX` true forever and answered 503 to every
+    /// later connection on that tunnel.
+    fn admit(self: &Arc<Self>, id: &str) -> Option<BrowserLease> {
+        let entry = self
+            .inner
             .entry(id.to_owned())
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone()
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        let current = entry.value().load(Ordering::SeqCst);
+        if current >= MAX_BROWSERS_PER_TUNNEL {
+            return None;
+        }
+        entry.value().fetch_add(1, Ordering::SeqCst);
+        Some(BrowserLease {
+            counts: Arc::clone(self),
+            id: id.to_owned(),
+        })
     }
 
-    /// Decrement the count for `id`, saturating at zero (a stray decrement
-    /// must never wrap the counter to `usize::MAX` and silently disarm the
-    /// per-tunnel cap), and drop the entry once it returns to zero so
-    /// short-lived IDs do not accumulate forever.
-    fn decrement(&self, id: &str) {
-        let remove = if let Some(counter) = self.inner.get(id) {
-            let prev = counter.fetch_sub(1, Ordering::SeqCst);
-            if prev == 0 {
-                // Already zero: undo the stray decrement so the count can
-                // never wrap below zero into `usize::MAX`.
-                let _ = counter.fetch_add(1, Ordering::SeqCst);
-            }
-            counter.load(Ordering::SeqCst) == 0
-        } else {
-            false
-        };
+    /// The live count for `id`, or zero when nothing is tracked.
+    #[must_use]
+    pub fn count(&self, id: &str) -> usize {
+        self.inner
+            .get(id)
+            .map_or(0, |c| c.value().load(Ordering::SeqCst))
+    }
+
+    /// Drops one admission and removes the entry once it falls back to zero
+    /// so short-lived IDs do not accumulate forever.
+    ///
+    /// Only [`BrowserLease`]'s `Drop` reaches this, and every lease was
+    /// created by an [`Self::admit`] that counted the same id, so the
+    /// decrement can never under-flow: `fetch_sub` here is only reachable
+    /// while `count >= 1`.
+    fn release(&self, id: &str) {
+        let remove = self.inner.get(id).is_some_and(|counter| {
+            let prev = counter.value().fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev > 0, "a lease always matches an admission");
+            counter.value().load(Ordering::SeqCst) == 0
+        });
         if remove {
             self.inner
                 .remove_if(id, |_, c| c.load(Ordering::SeqCst) == 0);
         }
+    }
+}
+
+/// One admitted browser connection's claim on its tunnel's counter.
+///
+/// Owns the decrement (RAII), so every exit path — normal close, write
+/// failure, task abort, panic — releases exactly one slot exactly once.
+/// `move` into the pump task is what makes that possible: the old code ran
+/// `counts.decrement(&id)` unconditionally at the end of
+/// `pump_browser_to_tunnel` while `handle_browser` had already decremented
+/// on its own two rejection paths, so "how many times is this id decremented
+/// per connection" had no single answer.
+#[derive(Debug)]
+pub struct BrowserLease {
+    counts: Arc<BrowserCounts>,
+    id: String,
+}
+
+impl Drop for BrowserLease {
+    fn drop(&mut self) {
+        self.counts.release(&self.id);
     }
 }
 
@@ -306,7 +353,7 @@ async fn handle_registration(
     }
 
     let (browser_tx, browser_rx) =
-        mpsc::channel::<(TcpStream, String, Arc<BrowserCounts>)>(MAX_BROWSERS_PER_TUNNEL);
+        mpsc::channel::<(TcpStream, BrowserLease)>(MAX_BROWSERS_PER_TUNNEL);
     let handle = TunnelHandle {
         id: request.id.clone(),
         browser_tx,
@@ -363,7 +410,7 @@ async fn reject_and_close(
 async fn tunnel_loop(
     mut transport: crate::protocol::NoiseTransport,
     stream: TcpStream,
-    mut browser_rx: mpsc::Receiver<(TcpStream, String, Arc<BrowserCounts>)>,
+    mut browser_rx: mpsc::Receiver<(TcpStream, BrowserLease)>,
     _counts: Arc<BrowserCounts>,
 ) -> Result<(), Error> {
     let (mut read_half, write_half) = stream.into_split();
@@ -432,7 +479,7 @@ async fn tunnel_event_loop(
     frame_tx: &mpsc::Sender<Vec<u8>>,
     outbound_tx: &mpsc::Sender<RelayChunk>,
     outbound_rx: &mut mpsc::Receiver<RelayChunk>,
-    browser_rx: &mut mpsc::Receiver<(TcpStream, String, Arc<BrowserCounts>)>,
+    browser_rx: &mut mpsc::Receiver<(TcpStream, BrowserLease)>,
     pumps: &mut tokio::task::JoinSet<Result<(), Error>>,
 ) -> Result<(), Error> {
     let mut next_stream_id: u32 = 1;
@@ -449,7 +496,7 @@ async fn tunnel_event_loop(
                 }
             }
             maybe_browser = browser_rx.recv() => {
-                let Some((browser, id, counts)) = maybe_browser else { continue };
+                let Some((browser, lease)) = maybe_browser else { continue };
                 let stream_id = next_stream_id;
                 next_stream_id = next_stream_id.wrapping_add(1).max(1);
                 let (stream_tx, stream_rx) = mpsc::channel::<RelayChunk>(64);
@@ -458,8 +505,7 @@ async fn tunnel_event_loop(
                 pumps.spawn(pump_browser_to_tunnel(
                     browser,
                     stream_id,
-                    id,
-                    counts,
+                    lease,
                     outbound,
                     stream_rx,
                 ));
@@ -550,11 +596,16 @@ async fn recv_frame(
 
 /// Pump one browser connection: stream its bytes into tunnel chunks and feed
 /// tunnel→browser chunks back to the socket.
+///
+/// `lease` is the connection's admission claim; it is dropped when this task
+/// ends, so the slot is released exactly once no matter which arm breaks the
+/// loop (the `id` is no longer needed here — the old code took it only to
+/// `decrement` by name at the tail, which was the second of two decrement
+/// owners).
 async fn pump_browser_to_tunnel(
     browser: TcpStream,
     stream_id: u32,
-    id: String,
-    counts: Arc<BrowserCounts>,
+    lease: BrowserLease,
     outbound: mpsc::Sender<RelayChunk>,
     mut tunnel_rx: mpsc::Receiver<RelayChunk>,
 ) -> Result<(), Error> {
@@ -580,8 +631,7 @@ async fn pump_browser_to_tunnel(
             }
         }
     };
-    // The browser connection is done — release its slot.
-    counts.decrement(&id);
+    drop(lease);
     if failed {
         Err(Error::Network("tunnel outbound channel closed".to_owned()))
     } else {
@@ -606,20 +656,19 @@ async fn handle_browser(mut stream: TcpStream, table: RoutingTable, counts: Arc<
         return;
     };
 
-    let counter = counts.count_for(&id);
-    let current = counter.fetch_add(1, Ordering::SeqCst);
-    if current >= MAX_BROWSERS_PER_TUNNEL {
-        let _ = counter.fetch_sub(1, Ordering::SeqCst);
+    // Admission is one step: the cap check and the increment share the
+    // entry's lock, and the returned lease owns the decrement. A refusal
+    // therefore never has to undo a count it raised, and a handoff to the
+    // tunnel that fails releases the slot by dropping the lease — the old
+    // code had to `fetch_sub` by hand on both rejection paths, which is how
+    // the counter ended up with three owners across two functions.
+    let Some(lease) = counts.admit(&id) else {
         let _ = write_simple_response(&mut stream, 503, "Service Unavailable").await;
         return;
-    }
+    };
 
-    if let Err(e) = handle
-        .browser_tx
-        .try_send((stream, id.clone(), Arc::clone(&counts)))
-    {
-        let (mut s, _, _) = e.into_inner();
-        let _ = counter.fetch_sub(1, Ordering::SeqCst);
+    if let Err(e) = handle.browser_tx.try_send((stream, lease)) {
+        let (mut s, _) = e.into_inner();
         let _ = write_simple_response(&mut s, 503, "Service Unavailable").await;
     }
 }

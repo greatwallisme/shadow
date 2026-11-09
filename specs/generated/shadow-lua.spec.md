@@ -110,18 +110,20 @@ fs/require 根，兄弟模块结构性不可达，删目录即删模块，顶层
     - 背靠背执行不会残留陈旧期限：没有任何一次因上一次的期限残留而误判超时
     - 二进制返回值显式标注：合法文本逐字节一致、二进制渲染为显式长度加十六进制而非 U+FFFD 损坏
 
-场景: 报告面采样点与 CPU 时钟 等 2 项见证
+场景: 报告面采样点与 CPU 时钟 等 3 项见证
   测试:
     过滤: test_wall_sampled_before_watchdog_join_structural
     过滤: test_thread_cpu_time_sampling
     过滤: test_mach_thread_basic_info_layout_structural
+    过滤: test_mach_thread_basic_info_size_matches_its_count
     过滤: test_watchdog_ordering_relaxed
     过滤: test_sandbox_error_path_variant_absent
-  假设 报告面采样点与 CPU 时钟：一次工具调用与平台 CPU 时钟；错误变体表面：sandbox 源码
-  当 报告面采样点与 CPU 时钟：采样墙钟与 per-thread CPU 时间；错误变体表面：扫描错误枚举
+  假设 报告面采样点与 CPU 时钟：一次工具调用与平台 CPU 时钟；错误变体表面：sandbox 源码；mach 布局权威：macOS 的 `thread_basic_info` 绑定
+  当 报告面采样点与 CPU 时钟：采样墙钟与 per-thread CPU 时间；错误变体表面：扫描错误枚举；mach 布局权威：读结构与字段数常量
   那么 以下各条同时成立：
-    - 报告面采样点与 CPU 时钟：墙钟在 join watchdog 之前取（短脚本不吞 poll 延迟）；CPU 时间随真实工作前进； macOS 的 `THREAD_BASIC_INFO` 结构体按 XNU 完整布局声明；watchdog 面全 Relaxed 且无 SeqCst
+    - 报告面采样点与 CPU 时钟：墙钟在 join watchdog 之前取（短脚本不吞 poll 延迟）；CPU 时间随真实工作前进； macOS 的 `THREAD_BASIC_INFO` 结构体只取 libc 绑定、本 crate 不再手写 C 声明；watchdog 面全 Relaxed 且无 SeqCst
     - 错误变体表面：死变体 `SandboxError::Path` 不存在
+    - mach 布局权威：`size_of::<thread_basic_info>()` 恰等于 `THREAD_BASIC_INFO_COUNT` 个 `integer_t`，`user_time` 在偏移 0、`system_time` 紧随其后——结构体比常量宽一个整数时内核仍回 KERN_SUCCESS 并只写回前 N 个，多出的字段会读到邻居的值（原缺陷：`freeze_count` 读到内核的 `sleep_time`，真实 `sleep_time` 恒为 0）
 
 ### Rule: require-modules — 受控 require
 

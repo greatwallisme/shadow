@@ -96,10 +96,11 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_invalid_workspace_manifest_rejected
     过滤: test_core_crate_no_tui_dep
     过滤: test_no_banned_deps
+    过滤: test_no_production_eprintln_in_library_crates
   层级: 集成
-  假设 一份非法 workspace 清单、core 的依赖表、以及 workspace 依赖全集
-  当 检查
-  那么 非法清单被拒；core 不含 tui 依赖（方向不可逆）；被禁依赖（SQLite / reqwest 等）不在清单里
+  假设 一份非法 workspace 清单、core 的依赖表、以及 workspace 依赖全集；各库 crate 的 `src/` 生产源码
+  当 检查；扫描 `eprintln!`
+  那么 非法清单被拒；core 不含 tui 依赖（方向不可逆）；被禁依赖（SQLite / reqwest 等）不在清单里； 库 crate 的 `src/`（排除 `bin/` 与测试段）不出现 `eprintln!`——写 stderr 一律走调试发射面（`shadow-rollout` 曾是唯一生产违规）
 
 场景: 工具链钉定
   测试:

@@ -331,6 +331,65 @@ fn test_memory_sanitize_single_source() {
     );
 }
 
+/// The defect: `read_index` discarded the `read_to_end` result
+/// (`let _unused = capped.read_to_end(&mut bytes)`), so a mid-read failure
+/// looked exactly like EOF. `append` rewrites the index from whatever the read
+/// returned, so that shape handed the writer a truncated list and the
+/// follow-up write erased every entry past the failure point.
+///
+/// Two properties, and the fixture has to make the READ fail while leaving the
+/// path intact: pointing the index at a directory does that on Linux —
+/// `File::open` succeeds and the following read fails with EISDIR. (A test
+/// that only asserted `append` errors would not discriminate: the subsequent
+/// WRITE fails too and would mask a swallowed read.)
+#[test]
+fn test_index_read_failure_is_not_mistaken_for_eof() {
+    let (store, _guard) = store();
+    store
+        .append(&entry("keep-me", "survives", MemoryType::Project, "body"))
+        .expect("first append");
+    std::fs::remove_file(store.index_path()).expect("drop the index file");
+    std::fs::create_dir(store.index_path()).expect("index path becomes a directory");
+
+    // The write path's read must FAIL rather than report an empty index.
+    assert!(
+        store.read_index_checked().is_err(),
+        "a read failure must surface to the writer, not read as EOF"
+    );
+    // The display face still degrades gracefully — it cannot corrupt anything.
+    assert!(
+        store.read_index().is_empty(),
+        "display reads still degrade to empty"
+    );
+}
+
+/// Structural half: `append` is the ONLY caller that rewrites the index, so it
+/// must go through the fallible read. Without this, someone could "simplify"
+/// `append` back to the degrading accessor and both behaviours above would
+/// still pass while the truncation-on-failure defect came back.
+#[test]
+fn test_append_reads_the_index_through_the_fallible_accessor() {
+    let source = include_str!("lib.rs");
+    let start = source.find("pub fn append(").expect("append present");
+    let end = source[start..]
+        .find("\n    pub fn ")
+        .map(|i| start + i)
+        .expect("append body end");
+    let body: String = source[start..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains("self.read_index_checked()"),
+        "append must read the index fallibly: {body}"
+    );
+    assert!(
+        !body.contains("self.read_index()"),
+        "append must not use the display accessor (it degrades a failed read to EOF)"
+    );
+}
+
 #[test]
 fn test_append_and_index_109() {
     test_append_and_index();

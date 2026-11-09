@@ -197,6 +197,17 @@ shadow-core（160/180）。
     - 超大 CJK 索引截断后读行存活：帽内行读得出、append 不覆写空索引（先前 read_to_string InvalidData 致 empty append wipe 全部索引行的面封死）；预截断行在 append 后存活
     - 超大索引读有界：读长停在字节帽附近——外部超大索引不无限载入内存（MEM-N8 读侧）
 
+场景: 索引读失败不得被当作 EOF 覆写 等 1 项见证
+  测试:
+    过滤: test_index_read_failure_is_not_mistaken_for_eof
+    过滤: test_append_reads_the_index_through_the_fallible_accessor
+    层级: 单元
+  假设 索引路径被换成不可读的形态（存在但读失败，如目录）；扫描 append 源体
+  当 走写路径的读取；查 append 用的是哪个访问器
+  那么 以下各条同时成立：
+    - 读失败必须让写路径看见错误：`append` 从失败读取得到的不是空列表，因而拒绝重写；展示面（召回列表、CLI 读out）仍退化为空——它不写，退化不损坏任何东西
+    - `append` 只能走可失败访问器：用退化访问器会让「读失败」重新变成「EOF」，截断列表被写回、索引尾部全部丢失（本模块注释记录过的那次事故）
+
 ### Rule: lock-and-retirement — 锁面与退役守卫
 
 场景: consolidate 锁纪律 等 5 项见证

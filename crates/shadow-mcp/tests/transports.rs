@@ -2515,3 +2515,161 @@ async fn test_http_answer_body_frames_routed() {
     drop(recorded);
     server.abort();
 }
+
+/// A skipped unparseable stdio line must leave a NAMED diagnostic, not just
+/// vanish. Contract 089 keeps the skip (a server may emit non-JSON traffic such
+/// as heartbeats), but a silent skip made "genuinely malformed" indistinguishable
+/// from "heartbeat": the request then timed out with nothing to point at.
+///
+/// Two halves, both asserted here because neither is provable through the
+/// running transport without a tracing subscriber this crate does not depend on:
+///
+/// 1. the sampling bound (first few, then every hundredth) — without it a
+///    chatty or hostile server floods the log;
+/// 2. the excerpt cap and its char-boundary safety.
+#[test]
+fn test_stdio_read_loop_names_unparseable_lines() {
+    use shadow_mcp::transport::{
+        unparsed_diagnostic_emitted_for_test as emitted, unparsed_excerpt_for_test as excerpt,
+    };
+
+    // Sampling: the first occurrences are always shown, then only every 100th.
+    for count in 1..=3 {
+        assert!(
+            emitted(count),
+            "the first occurrences are always reported ({count})"
+        );
+    }
+    assert!(!emitted(4), "then sampling kicks in");
+    assert!(!emitted(99));
+    assert!(emitted(100), "every hundredth is reported");
+    assert!(!emitted(101));
+    assert!(emitted(200));
+
+    // Excerpt: capped, and never cut inside a multi-byte character.
+    let short = "not json";
+    assert_eq!(excerpt(short), short, "a short line is quoted whole");
+    let long = "x".repeat(1000);
+    assert_eq!(
+        excerpt(&long).len(),
+        200,
+        "a long line is capped so hostile traffic cannot flood the log"
+    );
+    let multibyte = "中".repeat(1000);
+    let cut = excerpt(&multibyte);
+    assert!(
+        cut.len() <= 200 && std::str::from_utf8(cut.as_bytes()).is_ok(),
+        "the excerpt lands on a char boundary ({} bytes)",
+        cut.len()
+    );
+}
+
+/// A server that never emits the blank terminator can feed `data:` lines
+/// forever. `read_line_limited` bounds ONE line; nothing bounded the event they
+/// reassemble into, so sixteen thousand 1 KiB lines (16 MiB in total) were
+/// accepted while a single 16 MiB line was refused.
+#[test]
+fn test_sse_event_accumulation_is_bounded() {
+    use shadow_mcp::transport::max_event_bytes_for_test;
+    let cap = max_event_bytes_for_test();
+    assert_eq!(cap, 16 * 1024 * 1024, "the event cap is 16 MiB");
+    // The splitter must stop collecting at the cap rather than growing the
+    // event without limit. Feed more data than the cap in small lines and
+    // assert the resulting single event never exceeds it.
+    let line = format!("data: {}\n", "x".repeat(1023));
+    let lines_needed = cap / 1024 + 8;
+    let body: String = std::iter::repeat_n(line, lines_needed).collect();
+    let events = shadow_mcp::transport::response_frames_for_test(&body);
+    for event in &events {
+        assert!(
+            event.len() <= cap,
+            "an assembled event must not exceed the cap ({} > {cap})",
+            event.len()
+        );
+    }
+}
+
+/// `kill_on_drop` signals only the direct child. The canonical stdio MCP
+/// server is `npx <pkg>`, which immediately spawns a `node` grandchild holding
+/// the pipe write ends: the direct child dies, the grandchild keeps stdout
+/// open, and the reader never sees EOF. Spawning the child as a process-group
+/// leader is what lets teardown reach the whole tree — the hooks runner, the
+/// bash tool and the Lua process stdlib all do it.
+#[test]
+fn test_mcp_stdio_transport_spawns_in_its_own_process_group() {
+    let source = include_str!("../src/transport.rs");
+    let start = source
+        .find("pub fn spawn_with_env(")
+        .expect("spawn_with_env present");
+    let end = source[start..]
+        .find("let mut child = command.spawn()")
+        .map(|i| start + i)
+        .expect("spawn call present");
+    let body: String = source[start..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains("process_group(0)"),
+        "the stdio server must lead its own process group: {body}"
+    );
+
+    // ...and Drop must actually use the group, not just `start_kill`.
+    let drop_start = source
+        .find("impl Drop for StdioTransport")
+        .expect("Drop present");
+    let drop_end = source[drop_start..]
+        .find("\n}\n")
+        .map(|i| drop_start + i)
+        .expect("Drop body end");
+    let drop_body: String = source[drop_start..drop_end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        drop_body.contains("kill_process_group_tree"),
+        "Drop must kill the GROUP, not only the direct child: {drop_body}"
+    );
+}
+
+/// Every inbound `method` frame used to `tokio::spawn` unconditionally, so a
+/// server could grow the task population without limit. `shadow-lsp` bounds the
+/// identical situation with a semaphore.
+#[test]
+fn test_inbound_request_permits_bound_the_task_population() {
+    use shadow_mcp::transport::max_inbound_requests_for_test;
+    assert_eq!(
+        max_inbound_requests_for_test(),
+        64,
+        "the reverse-request cap is the same figure shadow-lsp uses"
+    );
+    let source = include_str!("../src/transport.rs");
+    let start = source.find("fn route_frame(").expect("route_frame present");
+    let end = source[start..]
+        .find("if let Some(method) = frame.method {")
+        .map(|i| start + i)
+        .expect("method branch present");
+    let branch_end = source[end..]
+        .find("return;")
+        .map(|i| end + i)
+        .expect("branch end");
+    let branch: String = source[end..branch_end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        branch.contains("acquire_owned"),
+        "the spawned answer must hold a permit: {branch}"
+    );
+    // The permit is acquired INSIDE the task: acquiring before `tokio::spawn`
+    // would park the read loop and stall response routing too.
+    let spawn_at = branch.find("tokio::spawn").expect("spawn present");
+    let acquire_at = branch.find("acquire_owned").expect("acquire present");
+    assert!(
+        acquire_at > spawn_at,
+        "the permit must be acquired inside the spawned task, not before it: {branch}"
+    );
+}

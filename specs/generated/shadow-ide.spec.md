@@ -131,6 +131,17 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
   当 连接断开
   那么 `is_connected()` 转假且 `get()` 返回空——陈旧选区不得继续被当作当前上下文
 
+场景: 缓存锁中毒后仍可读写 等 2 项见证
+  测试:
+    过滤: test_disconnect_clears_cached_selection
+    过滤: test_poisoned_cache_lock_still_serves_reads
+    层级: 单元
+  假设 一个持锁线程 panic 造成 `RwLock` 中毒的选区缓存
+  当 在中毒后执行更新、读取、清空与 `is_connected`
+  那么 以下各条同时成立：
+    - 四个入口都走 `shadow_protocol::lock` 的恢复策略（结构守卫：源码里不得再出现 `expect("cached selection lock")`）
+    - 中毒后读写仍返回正确值——一次无关 panic 不得把瞬时故障放大成状态栏每次渲染都 panic
+
 ### Rule: ide-inject — 上下文渲染与状态片段
 
 场景: 带选区渲染完整上下文块 等 4 项见证

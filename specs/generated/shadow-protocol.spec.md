@@ -610,17 +610,21 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
 
 ### Rule: sanitize-url-userinfo — URL userinfo 脱敏专支（critical）
 
-场景: scheme://user:pass@host 的口令被脱敏 等 3 项见证
+场景: scheme://user:pass@host 的口令被脱敏 等 4 项见证
   标签: critical
   测试:
     过滤: test_sanitize_text_redacts_url_userinfo
+    过滤: test_sanitize_text_redacts_userinfo_anywhere_in_the_text
+    过滤: test_userinfo_probe_rejects_a_non_scheme_letter_run
     过滤: test_sanitize_text_covers_refresh_and_id_token_names
     过滤: test_sanitize_text_userinfo_non_ascii_does_not_smuggle
     层级: 单元
-  假设 scheme://user:pass@host 的口令被脱敏：https://alice:s3cret@api.corp/v1?q=1: unexpected status 401；refresh_token/id_token 复合名命中：{"refresh_token": "r3fresh", "id_token": "1d"}；userinfo 非 ASCII 不半脱敏：userinfo 含非 ASCII 字节 s3crét
-  当 scheme://user:pass@host 的口令被脱敏：sanitize_text；refresh_token/id_token 复合名命中：sanitize_text；userinfo 非 ASCII 不半脱敏：sanitize_text
+  假设 scheme://user:pass@host 的口令被脱敏：https://alice:s3cret@api.corp/v1?q=1: unexpected status 401；句中与包裹形态的 URL：句中、双引号内、单引号内、括号内、冒号之后，以及 http / 大写 HTTPS / `svn+ssh` 三种 scheme；scheme 前提判定：`a1://b:c@d` 与 `x_y://b:c@d` 两段非 scheme 的字母串，与 `x y://b:c@d` 这段真 URL；refresh_token/id_token 复合名命中：{"refresh_token": "r3fresh", "id_token": "1d"}；userinfo 非 ASCII 不半脱敏：userinfo 含非 ASCII 字节 s3crét
+  当 scheme://user:pass@host 的口令被脱敏：sanitize_text；句中与包裹形态的 URL：sanitize_text；scheme 前提判定：userinfo_secret_end；refresh_token/id_token 复合名命中：sanitize_text；userinfo 非 ASCII 不半脱敏：sanitize_text
   那么 以下各条同时成立：
     - scheme://user:pass@host 的口令被脱敏：s3cret 被脱敏、@ 之后逐字保留；裸 user（://user@）是登录提示不脱敏
+    - 句中与包裹形态的 URL：八种形态全部脱敏且 `@` 之后逐字保留——旧判定要求 scheme 之前的**全部**字节都是字母，只在 URL 位于串首时成立，句中/引号内/括号内的凭据因此原样流进错误消息与日志
+    - scheme 前提判定：真 scheme 才脱敏；`a1://` 与 `x_y://` 不是 scheme（字母串紧邻标识符字节），`x://` 前是分隔符则仍是 URL
     - refresh_token/id_token 复合名命中：两个复合名都脱敏（整词叶子匹配不再漏 token 子串）
     - userinfo 非 ASCII 不半脱敏：整段 userinfo 原样保留（拒半脱敏，切断凭据是谎言）
 
@@ -792,6 +796,25 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   那么 以下各条同时成立：
     - 输出字节稳定契约：输出钉死（持久指纹与 Lua 脚本依赖这些精确值）
     - 算法常量单源结构守卫：仅 hashing.rs 生产段可携带，其余 crate 一律调 shadow_protocol::fnv1a
+
+### Rule: hex-lower-single-source — 十六进制编码单源（critical）
+
+小写十六进制编码在本仓不是一个显示细节，而是**身份**：file-history 的 blob 键、守护进程的
+公钥与中继签名、vault 临时文件随机后缀、`shadow.hashing.sha256` 的 attestation，全部以这个
+字符串寻址或被逐字节比对。编码若在大小写、宽度、分隔符上分叉，产出的是「看起来对、指错对象」
+的字符串，而错误只在很久之后以「文件历史丢了内容」的形式浮现。
+
+场景: 编码形状钉死 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_hex_lower_shape_is_pinned
+    过滤: test_hex_encoding_is_single_source
+    层级: 单元
+  假设 编码形状：空串、`00 ff 1a`、单位节；单源结构守卫：全 workspace 生产源码
+  当 编码；扫描 `{byte:02x}` 格式化指令
+  那么 以下各条同时成立：
+    - 编码形状：小写、每字节恰两个字符、无分隔符、无前缀；带空格形态为 `00 ff 1a`
+    - 单源结构守卫：`{byte:02x}` 只出现在 `hashing.rs`；其余五个曾自拼编码的 crate 一律调 `hex_lower` / `hex_lower_spaced`
 
 ### Rule: log-headers — 会话/子代理日志头（critical）
 
@@ -1066,6 +1089,31 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
   那么 以下各条同时成立：
     - 设了就读它，空串按未设处理
     - 除该单源外没有第二处直接读家目录环境变量（结构守卫）
+
+### Rule: process-group-kill — 进程组终止单源
+
+四个面都会结束一棵派生出来的进程树：bash 工具（`shadow-core`）、生命周期钩子
+（`shadow-hooks`）、沙箱的 RAII 守卫（`shadow-sandbox`）、Lua 的 `process` stdlib。
+它们过去各自拼一遍杀法，于是同一个操作有了两种语义：hooks 用 `i32::try_from` 并在失败时
+返回（fail-closed），另外三处写 `-(pgid as i32)`——一个超过 `i32::MAX` 的组 id 取负后变成
+**正数**，`kill` 打中的是一个无关进程而不是这个组（fail-open）。
+
+fail-open 形态在 Linux 默认 `pid_max`（4194304）下不可达，所以它活了下来：没有任何测试走过
+那条路。`pid_max` 被调到 2^31 以上时它就不再不可达，而 Windows 的 `taskkill /PID` 吃的是同一
+个 `u32`。一次静默打错目标的组杀，只会以「一个无关进程死了」的形式出现，因此转换集中到本
+crate 一处，按 fail-closed 读法，并由工作区守卫挡住第五份拷贝。
+
+场景: 进程组杀单源且越界 id 失败关闭 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_group_id_above_i32_max_is_refused_not_flipped
+    过滤: test_group_kill_is_single_source
+    层级: 单元
+  假设 越界组 id：`u32::MAX` 与 `i32::MAX` 两个边界值；四个消费方的生产源码
+  当 做 `u32 -> i32` 转换判定；扫描 `crates/` 下全部生产代码
+  那么 以下各条同时成立：
+    - 越界 id 转换失败即什么都不杀（不得取负成正值去打无关进程）；边界值仍可转换且取负不溢出
+    - `libc::kill(-` 只出现在 `shadow-protocol/src/process.rs`；任何第四处自拼组杀都会让它变红
 
 场景: 会话秘密只从不清环境的面剥离 等 3 项见证
   标签: critical

@@ -159,13 +159,10 @@ pub(super) fn install_hashing(lua: &Lua) -> Result<Table, SandboxError> {
         lua.create_function(|_lua, text: String| {
             use sha2::Digest as _;
             let digest = sha2::Sha256::digest(text.as_bytes());
-            Ok(digest
-                .iter()
-                .fold(String::with_capacity(64), |mut out, byte| {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "{byte:02x}");
-                    out
-                }))
+            // The digest hex is an attestation the hooks compare against the
+            // planning plugin's own, so the encoding is the workspace single
+            // source — a divergent copy silently breaks the comparison.
+            Ok(shadow_protocol::hashing::hex_lower(&digest))
         })?,
     )?;
     Ok(hashing)

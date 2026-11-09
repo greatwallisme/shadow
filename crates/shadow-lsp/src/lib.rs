@@ -30,7 +30,7 @@ pub use diagnostics::{
 pub use error::{LspError, LspErrorKind};
 pub use frame::{FrameDecoder, FrameError, MAX_FRAME_BYTES, encode_frame};
 pub use manager::{
-    LspManager, LspServerConfig, LspServerState, MAX_FILE_BYTES, OpenDocument, ServerStatus,
+    LspRouter, LspServerConfig, LspServerState, MAX_FILE_BYTES, OpenDocument, ServerStatus,
     extension_of, path_for_uri, uri_for_path,
 };
 pub use protocol::{

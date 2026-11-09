@@ -679,16 +679,22 @@ mod tests {
         // parked — a ghost that `pending()` kept reporting until the next
         // park's stale replace. The arm now resolves the slot itself.
         let double = ParkedGate::new();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
             .with_question(Arc::clone(&double.gate) as Arc<dyn QuestionGate>);
-        let cancel_flag = Arc::clone(&cancel);
+        let cancel_flag = crate::agent::CancelSignal::from_flag(Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        // The firing handle must be the SAME signal the context holds: a
+        // signal's wake-up edge is private to it, so flipping a bare flag the
+        // context never sees would leave the parked arm asleep (the exact
+        // shape that made this test hang once the poller went edge-driven).
+        let firing = cancel_flag.clone();
         let handle = tokio::spawn(async move {
             // SAFETY-adjacent test-only env discipline: `cancel.set` is
             // must_use (it can refuse when a flag already exists) — the
             // refusal is irrelevant to this fresh context, and the lint's
             // own escape hatch names the intent.
-            let _ = ctx.cancel().set(Arc::clone(&cancel_flag));
+            let _ = ctx.cancel().set(cancel_flag.clone());
             Tool::run(&AskUserQuestionTool, &ctx, payload_json(1)).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -702,7 +708,7 @@ mod tests {
             double.gate.pending().is_some(),
             "the park is live before the cancel"
         );
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        firing.cancel();
         let output = handle.await.expect("task joins").expect("tool completes");
         assert!(output.is_error, "the cancelled ask declines");
         assert!(

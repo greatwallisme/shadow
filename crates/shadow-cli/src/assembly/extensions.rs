@@ -62,7 +62,7 @@ pub(crate) struct WiredExtensions {
     /// The context with the contract-204 LSP faces attached.
     pub context: ToolContext,
     /// Contract 204: the session-exit reaping face.
-    pub lsp_manager: Option<Arc<shadow_lsp::LspManager>>,
+    pub lsp_manager: Option<Arc<shadow_lsp::LspRouter>>,
     /// Contract 012: wiring failures for the session event stream. Only `run`
     /// owns a session at wiring time; the other entries route them to stderr.
     pub mcp_wiring_warnings: Vec<shadow_mcp::McpWiringWarning>,
@@ -165,7 +165,7 @@ fn wire_lsp(
     registry: &ToolRegistry,
     context: ToolContext,
     faces: &ExtensionFaces<'_>,
-) -> (Option<Arc<shadow_lsp::LspManager>>, ToolContext) {
+) -> (Option<Arc<shadow_lsp::LspRouter>>, ToolContext) {
     if !extension_gates_open(faces) {
         return (None, context);
     }

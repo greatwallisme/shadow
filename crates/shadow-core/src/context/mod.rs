@@ -204,7 +204,7 @@ impl Latch {
 
     /// Resets all latched flags. The production reset point is `/clear`
     /// ONLY — `/compact` deliberately RETAINS the table (contract 190); see
-    /// [`ContextManager::reset_latches`].
+    /// [`PrefixLedger::reset_latches`].
     pub fn reset(&self) {
         shadow_protocol::lock::write_verified(&self.values).clear();
     }
@@ -496,9 +496,17 @@ impl MessageStore {
     }
 }
 
-/// Manages prefix stability, latches and budgeting for one session.
+/// The frozen wire prefix for one session: the system prompt, the tool-schema
+/// cache, the latch table and the context budget.
+///
+/// Named for what it guarantees rather than `Manager` (M-CONCISE-NAMES): every
+/// code manages something, so the moniker adds no information. The single
+/// property this type exists to keep is that the bytes sent upstream are
+/// STABLE — the prompt freezes once (contract 005), the schema is compared
+/// byte-for-byte instead of re-serialized (contract 039), and the latches
+/// record the values the prefix was built from (contract 104).
 #[derive(Debug)]
-pub struct ContextManager {
+pub struct PrefixLedger {
     system_prompt: Arc<RwLock<Option<String>>>,
     current_date: DateTime<Utc>,
     schema_cache: Arc<RwLock<Option<Vec<u8>>>>,
@@ -506,8 +514,8 @@ pub struct ContextManager {
     budget: ContextBudget,
 }
 
-impl ContextManager {
-    /// Creates a manager from the RESOLVED session pair (contract 144): the
+impl PrefixLedger {
+    /// Creates a ledger from the RESOLVED session pair (contract 144): the
     /// context window and the model's resolved output ceiling, both feeding
     /// [`ContextBudget::new`].
     #[must_use]
@@ -558,7 +566,7 @@ impl ContextManager {
     /// batch 4b retirement): the fingerprint face is
     /// `AgentLoop::prefix_fingerprint` — system_prompt + tool_schema +
     /// model + latches + conversation node, NO current date — and no
-    /// production request is built from a ContextManager-side concatenation.
+    /// production request is built from a PrefixLedger-side concatenation.
     #[must_use]
     pub fn tool_schema(&self, schema: &[u8]) -> Vec<u8> {
         let mut cache = shadow_protocol::lock::write_verified_shared(&self.schema_cache);
@@ -627,7 +635,7 @@ impl ContextManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextBudget, ContextManager, ImmutabilityError, Latch, MessageStore};
+    use super::{ContextBudget, ImmutabilityError, Latch, MessageStore, PrefixLedger};
     use shadow_provider::ChatMessage;
 
     fn sample_schema() -> Vec<u8> {
@@ -640,7 +648,7 @@ mod tests {
 
     #[test]
     fn test_system_prompt_frozen_in_session() {
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
+        let manager = PrefixLedger::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("v1".to_owned());
         // A second set is a no-op.
         manager.set_system_prompt("v2".to_owned());
@@ -667,7 +675,7 @@ mod tests {
 
     #[test]
     fn test_tool_schema_serialized_once() {
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
+        let manager = PrefixLedger::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let schema = sample_schema();
         let a = manager.tool_schema(&schema);
         let b = manager.tool_schema(&schema);
@@ -900,7 +908,7 @@ mod tests {
 
     #[test]
     fn test_context_over_threshold_compacts() {
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
+        let manager = PrefixLedger::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let budget = manager.budget();
         // effective = 128k - 20k = 108k; threshold = 108k - 13k = 95k.
         assert_eq!(budget.effective_window, 108_000);
@@ -1087,7 +1095,7 @@ mod tests {
         // those bytes feed is pinned by the request-capture guards in
         // `agent` (005 revision CTX-3) — this layer pins the cache only,
         // `wire_prefix` retired with batch 4b CTX-10.
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
+        let manager = PrefixLedger::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let schema = sample_schema();
         let first = manager.tool_schema(&schema);
         let second = manager.tool_schema(&schema);
@@ -1100,7 +1108,7 @@ mod tests {
     fn test_schema_cache_invalidates_on_toolset_change() {
         // A changed toolset produces different schema bytes: the cache entry
         // is replaced, never stale (contract 039).
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
+        let manager = PrefixLedger::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
         let cached_a = manager.tool_schema(&schema_a);

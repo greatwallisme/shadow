@@ -329,7 +329,7 @@ pub struct SubagentRuntime {
     /// layer reads (contract 153). `None` in headless tests — those runs
     /// are then simply never interruptible, exactly like an un-gated
     /// approval park.
-    cancel_flag: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    cancel_flag: std::sync::OnceLock<crate::agent::CancelSignal>,
     /// The session's per-agent-name prefix fingerprints (contract 187):
     /// `agent_name -> fingerprint`. A second spawn of the same name whose
     /// composed prefix hash differs from the recorded one emits the
@@ -442,6 +442,7 @@ impl SubagentRuntime {
             return false;
         };
         entry.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        entry.notify.notify_waiters();
         true
     }
 
@@ -498,20 +499,22 @@ impl SubagentRuntime {
         agent_name: &str,
         parent_call_id: Option<&str>,
         started_at: chrono::DateTime<chrono::Utc>,
-    ) -> Arc<std::sync::atomic::AtomicBool> {
+    ) -> crate::agent::CancelSignal {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
         if let Ok(mut stops) = self.stops.lock() {
             stops.insert(
                 subagent_id.to_owned(),
                 StopEntry {
                     flag: Arc::clone(&flag),
+                    notify: Arc::clone(&notify),
                     agent_name: agent_name.to_owned(),
                     parent_call_id: parent_call_id.map(str::to_owned),
                     started_at,
                 },
             );
         }
-        flag
+        crate::agent::CancelSignal::from_shared(flag, notify)
     }
 
     /// Publishes one delegation's stop entry and returns it with the guard
@@ -526,13 +529,13 @@ impl SubagentRuntime {
         agent_name: &str,
         parent_call_id: Option<&str>,
         started_at: chrono::DateTime<chrono::Utc>,
-    ) -> (Arc<std::sync::atomic::AtomicBool>, StopGuard<'a>) {
-        let flag = self.publish_stop(subagent_id, agent_name, parent_call_id, started_at);
+    ) -> (crate::agent::CancelSignal, StopGuard<'a>) {
+        let signal = self.publish_stop(subagent_id, agent_name, parent_call_id, started_at);
         let guard = StopGuard {
             runtime: self,
             subagent_id: subagent_id.to_owned(),
         };
-        (flag, guard)
+        (signal, guard)
     }
 
     /// Removes one delegation's stop entry (2026-10-20).
@@ -633,13 +636,13 @@ impl SubagentRuntime {
     /// `Arc` `AgentLoop` puts into the tool context); an unset flag leaves
     /// spawns non-interruptible, matching the historical headless shape.
     #[must_use]
-    pub fn with_cancel_flag(self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        let _unused = self.cancel_flag.set(flag);
+    pub fn with_cancel_flag(self, signal: crate::agent::CancelSignal) -> Self {
+        let _unused = self.cancel_flag.set(signal);
         self
     }
 
     /// The parent turn's cancel flag, when one was installed.
-    fn cancel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    fn cancel_flag(&self) -> Option<crate::agent::CancelSignal> {
         self.cancel_flag.get().cloned()
     }
 
@@ -2145,6 +2148,13 @@ fn land_whole(
 /// holds them: the log is complete when the delegation returns. The lock is
 /// released before the await (a std guard must not cross it). Hands the
 /// outcome back unchanged.
+///
+/// The lifecycle append runs on the BLOCKING POOL, not inline: a lifecycle
+/// batch is `must_land`, so [`ChildRunLog::lifecycle`] polls its queue with a
+/// blocking `std::thread::sleep` for up to `LIFECYCLE_SEND_BUDGET`. Called
+/// directly from this async fn — while holding a `std::sync::Mutex` — that
+/// parks a tokio worker for the whole wait and holds a lock across it. The
+/// blocking pool is the only correct home for a blocking, lock-holding call.
 async fn close_run_log(
     run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
     finished: Result<(Vec<Event>, String), SubagentError>,
@@ -2154,13 +2164,18 @@ async fn close_run_log(
     else {
         return finished;
     };
-    let sink = run_log.and_then(|log| {
-        Some(shadow_protocol::lock::lock(log)).map(|mut log| {
-            log.lifecycle(records.get(lifecycle_start..).unwrap_or_default());
-            log.sink()
-        })
-    });
-    if let Some(sink) = sink {
+    let Some(log) = run_log else {
+        return finished;
+    };
+    let log = Arc::clone(log);
+    let tail: Vec<Event> = records.get(lifecycle_start..).unwrap_or_default().to_vec();
+    let appended = tokio::task::spawn_blocking(move || {
+        let mut guard = shadow_protocol::lock::lock(&log);
+        guard.lifecycle(&tail);
+        guard.sink()
+    })
+    .await;
+    if let Ok(sink) = appended {
         sink.flush().await;
     }
     finished
@@ -2242,6 +2257,10 @@ fn spawn_run_log_ticker(
 #[derive(Debug)]
 struct StopEntry {
     flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Wake-up edge for `flag`: a per-delegation stop is fired from another
+    /// task, and the child's cancel arm parks on it. Without the edge the arm
+    /// re-armed a 50 ms timer for the whole of every child's life.
+    notify: Arc<tokio::sync::Notify>,
     /// The agent definition name the child spawned from (the row's label).
     agent_name: String,
     /// The spawning `task` tool call's correlation id: the parent card key.
@@ -2537,8 +2556,8 @@ impl TaskRunner {
     /// 188 wiring): the assembly calls this once after the loop minted its
     /// flag. Later calls are no-ops (the first flag wins) — wiring runs
     /// before any spawn, so the slot is always free when it matters.
-    pub fn install_cancel_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
-        let _unused = self.runtime.cancel_flag.set(flag);
+    pub fn install_cancel_flag(&self, signal: crate::agent::CancelSignal) {
+        let _unused = self.runtime.cancel_flag.set(signal);
     }
 
     /// Installs the parent loop's date slot into the wrapped runtime
@@ -3509,8 +3528,8 @@ pub fn wire_runtime_capabilities_tuned(
     // flips it for both the tool layer (contract 153) and the in-flight /
     // queued child spawns. Unset means the loop never ran its constructor
     // path — nothing to propagate.
-    if let Some(flag) = wired.cancel().get() {
-        runner.install_cancel_flag(Arc::clone(flag));
+    if let Some(signal) = wired.cancel().get() {
+        runner.install_cancel_flag(signal.clone());
     }
     // Review round fix (date single source): the child prefix's
     // `Today's date` rides the SAME frozen slot the parent tail reads — one

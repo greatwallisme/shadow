@@ -204,6 +204,16 @@ impl WriteFace {
 pub(crate) struct FrameHub {
     server: String,
     pending: Mutex<std::collections::HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>,
+    /// Bounds the concurrent server-to-client request handlers.
+    ///
+    /// Every inbound `method` frame used to `tokio::spawn` unconditionally, so
+    /// a server could grow the task population without limit by emitting
+    /// requests faster than they are answered — one `roots/list` handler even
+    /// parks a `spawn_blocking`. `shadow-lsp` bounds the identical situation
+    /// with a semaphore; this face had nothing. The permit is acquired INSIDE
+    /// the spawned task (see [`Self::route_frame`]) so a slow answer never
+    /// stalls the read loop that routes responses.
+    reverse_permits: Arc<tokio::sync::Semaphore>,
     /// The read-loop death latch (2026-10-01 review fix): set by [`FrameHub::close`]
     /// (EOF / oversized line / blown answer-write budget). A request arriving
     /// after the latch resolves immediately with the closing error instead of
@@ -217,6 +227,7 @@ impl FrameHub {
         Arc::new(Self {
             server: server.to_owned(),
             pending: Mutex::new(std::collections::HashMap::new()),
+            reverse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_REQUESTS)),
             closed: Mutex::new(None),
             dispatcher,
         })
@@ -259,6 +270,30 @@ impl FrameHub {
 
     fn take(&self, id: u64) -> Option<oneshot::Sender<Result<Value, McpError>>> {
         shadow_protocol::lock::lock(&self.pending).remove(&id)
+    }
+
+    /// Records one unparseable stdio line without flooding the log.
+    ///
+    /// The skip itself is contract 089 (a server may emit non-JSON traffic,
+    /// e.g. a heartbeat), but a silent skip made a genuinely malformed
+    /// response indistinguishable from a heartbeat: the request then timed out
+    /// with nothing to point at. Warn on the first few and then every
+    /// hundredth, carrying a truncated excerpt so the line is identifiable.
+    fn record_unparsed(&self, line: &str, error: &serde_json::Error) {
+        use std::sync::atomic::AtomicU32;
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        let count = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if !unparsed_diagnostic_emitted(count) {
+            return;
+        }
+        let excerpt = unparsed_excerpt(line);
+        tracing::warn!(
+            server = %self.server,
+            count,
+            error = %error,
+            excerpt = %excerpt,
+            "mcp stdio: skipped an unparseable line"
+        );
     }
 
     /// Latches the hub closed and resolves every pending slot with `message`
@@ -304,7 +339,19 @@ impl FrameHub {
             let hub = Arc::clone(self);
             let write = write.clone();
             tokio::spawn(async move {
+                // Acquire INSIDE the task, never before spawning: parking the
+                // read loop here would stop response routing too, and the
+                // server's answers would then back up behind its own requests.
+                let Ok(permit) = std::sync::Arc::clone(&hub.reverse_permits)
+                    .acquire_owned()
+                    .await
+                else {
+                    // The semaphore is never closed; the error arm is
+                    // unreachable.
+                    return;
+                };
                 hub.answer_reverse(method, frame.id, &write, depth).await;
+                drop(permit);
             });
             return;
         }
@@ -474,6 +521,21 @@ pub struct StdioTransport {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     hub: Arc<FrameHub>,
     next_id: u64,
+    /// The direct child's pid (== its process-group id, since the child is
+    /// spawned with `process_group(0)`).
+    ///
+    /// Read once before `child` is moved anywhere: `Drop` needs it to reach
+    /// the GROUP, because `kill_on_drop` / `start_kill` only signal the direct
+    /// child and an `npx`-style server leaves a `node` grandchild holding the
+    /// pipe write ends.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "taskkill /T walks from /PID, which Drop reads from the child itself"
+        )
+    )]
+    pid: Option<u32>,
 }
 
 impl std::fmt::Debug for StdioTransport {
@@ -520,6 +582,16 @@ impl StdioTransport {
             // transport kills the child even when it ignores stdin EOF
             // (contract 078, same discipline as the hooks runner).
             .kill_on_drop(true);
+        // Lead a new process group so teardown can reach the whole tree.
+        // `kill_on_drop` only signals the DIRECT child, and the canonical
+        // stdio MCP server is `npx <pkg>`, which immediately spawns a `node`
+        // GRANDCHILD that inherits the pipes: the direct child dies, the
+        // grandchild keeps the write ends open, and the reader never sees
+        // EOF. The hooks runner, the bash tool and the Lua process stdlib all
+        // set this for exactly that reason; this face was the one that did
+        // not.
+        #[cfg(unix)]
+        command.process_group(0);
         // An MCP stdio server is third-party code with a trust level below
         // the shadow process itself; it must not inherit the operator's
         // full environment (every exported credential rides along by
@@ -559,6 +631,7 @@ impl StdioTransport {
             write.clone(),
         ));
         Ok(Self {
+            pid: child.id(),
             child,
             stdin,
             hub,
@@ -572,6 +645,52 @@ impl StdioTransport {
 /// response frame resolves its pending slot. The loop ends on EOF / read
 /// failure and fails every pending slot so requests never wait out their
 /// timeout against a dead stream.
+/// The cap on concurrent server-to-client request handlers.
+///
+/// The same figure `shadow-lsp` uses for the identical face: generous enough
+/// that a well-behaved server never notices, small enough that a hostile or
+/// runaway one cannot grow the task population without bound.
+pub const MAX_INBOUND_REQUESTS: usize = 64;
+
+/// The bytes cap on ONE reassembled SSE event (all its `data:` lines joined).
+///
+/// `read_line_limited` bounds a single LINE, but nothing bounded the total an
+/// event could accumulate: a server that keeps emitting `data:` lines without
+/// the blank terminator grows `data_lines` for as long as it likes. One 16 MiB
+/// line was refused; sixteen thousand 1 KiB lines were not. Past this cap the
+/// event is abandoned and the stream closed, the same "bounded then fail
+/// loudly" shape as the line cap.
+const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes cap on the excerpt an unparsed-line diagnostic carries.
+///
+/// A truncated excerpt is enough to identify the offending line; the whole
+/// line could be megabytes of hostile traffic.
+const UNPARSED_EXCERPT_MAX: usize = 200;
+
+/// Warn on the first few unparseable lines, then every hundredth.
+///
+/// The skip itself is contract 089 (a server may emit non-JSON traffic such as
+/// heartbeats); this only bounds the DIAGNOSTIC so a chatty or hostile server
+/// cannot flood the log.
+fn unparsed_diagnostic_emitted(count: u32) -> bool {
+    /// Always show the first occurrences — that is when a real protocol bug
+    /// first appears.
+    const WARN_FIRST: u32 = 3;
+    /// Then sample, so the log still shows the condition persisting.
+    const WARN_EVERY: u32 = 100;
+    count <= WARN_FIRST || count.is_multiple_of(WARN_EVERY)
+}
+
+/// A char-boundary-safe excerpt of `line` for a diagnostic.
+fn unparsed_excerpt(line: &str) -> String {
+    let mut end = line.len().min(UNPARSED_EXCERPT_MAX);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
+}
+
 async fn stdio_read_loop(mut stdout: BufReader<ChildStdout>, hub: Arc<FrameHub>, write: WriteFace) {
     loop {
         let mut line_buf = String::new();
@@ -593,9 +712,14 @@ async fn stdio_read_loop(mut stdout: BufReader<ChildStdout>, hub: Arc<FrameHub>,
                     continue;
                 }
                 // An unparseable line is skipped, not fatal (contract 089):
-                // a server may emit non-JSON traffic (heartbeats).
-                if let Ok(frame) = serde_json::from_str::<RpcResponse>(trimmed) {
-                    hub.route_frame(frame, &write, 0);
+                // a server may emit non-JSON traffic (heartbeats). Skipping
+                // silently made a genuinely malformed response
+                // indistinguishable from a heartbeat — a request then timed
+                // out with no clue why. Name it, capped so a chatty or
+                // hostile server cannot flood the log.
+                match serde_json::from_str::<RpcResponse>(trimmed) {
+                    Ok(frame) => hub.route_frame(frame, &write, 0),
+                    Err(e) => hub.record_unparsed(trimmed, &e),
                 }
             }
             Err(oversized) => {
@@ -680,10 +804,16 @@ impl JsonRpcTransport for StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         // Dropping stdin closes the pipe so a well-behaved server observes
-        // EOF and exits on its own; kill_on_drop then guarantees the process
-        // ends even when the server ignores EOF (contract 078 child
-        // lifecycle).
+        // EOF and exits on its own. A server that ignores EOF, and every
+        // descendant it started, then has to be signalled: `start_kill` alone
+        // reaches only the direct child, so an `npx` grandchild keeps the
+        // pipe write ends open and the reader never sees EOF. The group kill
+        // is the same single source the hooks runner and the bash tool use.
         let _ = self.child.start_kill();
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            shadow_protocol::process::kill_process_group_tree(pid);
+        }
     }
 }
 
@@ -1512,20 +1642,48 @@ pub(crate) fn fill_server(error: McpError, server: &str) -> McpError {
 fn sse_events(body: &str) -> Vec<String> {
     let mut events = Vec::new();
     let mut data_lines: Vec<String> = Vec::new();
+    // Running total for the event under construction (summing the vector per
+    // line would be quadratic in the line count).
+    let mut event_bytes: usize = 0;
+    // Set when the current event blew the cap: the rest of the body is not
+    // part of any usable event, so the walk stops and the oversized event is
+    // DROPPED — emitting a truncated one would hand the caller a partial JSON
+    // envelope that only fails later, further from the cause.
+    let mut over_cap = false;
     for line in body.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             // Event boundary.
+            if over_cap {
+                over_cap = false;
+                data_lines.clear();
+                event_bytes = 0;
+                continue;
+            }
             if !data_lines.is_empty() {
                 events.push(data_lines.join("\n"));
                 data_lines.clear();
+                event_bytes = 0;
             }
         } else if let Some(data) = trimmed.strip_prefix("data:") {
-            data_lines.push(data.trim().to_owned());
+            if over_cap {
+                continue;
+            }
+            let data = data.trim();
+            // A body already in memory is bounded by the transport's body cap,
+            // but apply the same per-event limit so both SSE readers agree on
+            // what "one event" may cost.
+            event_bytes = event_bytes.saturating_add(data.len() + 1);
+            if event_bytes > MAX_EVENT_BYTES {
+                over_cap = true;
+                data_lines.clear();
+                continue;
+            }
+            data_lines.push(data.to_owned());
         }
     }
     // A final event without a trailing blank line is still an event.
-    if !data_lines.is_empty() {
+    if !over_cap && !data_lines.is_empty() {
         events.push(data_lines.join("\n"));
     }
     events
@@ -1698,6 +1856,9 @@ async fn sse_event_loop(
     tx: mpsc::Sender<(u64, Result<Value, McpError>)>,
 ) {
     let mut data_lines: Vec<String> = Vec::new();
+    // Running total for the current event: summing the vector per line would
+    // make a hostile event quadratic in its own line count.
+    let mut event_bytes: usize = 0;
     loop {
         let mut line = String::new();
         match read_line_limited(&mut reader, &mut line).await {
@@ -1710,6 +1871,7 @@ async fn sse_event_loop(
                     if !data_lines.is_empty() {
                         let text = data_lines.join("\n");
                         data_lines.clear();
+                        event_bytes = 0;
                         if let Ok(response) = serde_json::from_str::<RpcResponse>(&text) {
                             // A server-to-client REQUEST or notification
                             // (frame carries a `method`) is never delivered
@@ -1742,7 +1904,18 @@ async fn sse_event_loop(
                         }
                     }
                 } else if let Some(data) = trimmed.strip_prefix("data:") {
-                    data_lines.push(data.trim().to_owned());
+                    let data = data.trim();
+                    // Bound the REASSEMBLED event, not just each line: the
+                    // per-line cap says nothing about how many lines an
+                    // event may carry.
+                    event_bytes = event_bytes.saturating_add(data.len() + 1);
+                    if event_bytes > MAX_EVENT_BYTES {
+                        hub.close(&format!(
+                            "an SSE event exceeded {MAX_EVENT_BYTES} bytes without a terminator"
+                        ));
+                        break;
+                    }
+                    data_lines.push(data.to_owned());
                 }
             }
         }
@@ -1901,11 +2074,43 @@ pub(crate) async fn dial_sse_socket_for_test(
     dial_sse_socket(server, base_url, host, port, authority, https, timeout).await
 }
 
+/// Test-visible alias for [`MAX_EVENT_BYTES`]: the reassembled-event cap.
+#[doc(hidden)]
+#[must_use]
+pub fn max_event_bytes_for_test() -> usize {
+    MAX_EVENT_BYTES
+}
+
+/// Test-visible alias for [`MAX_INBOUND_REQUESTS`].
+#[doc(hidden)]
+#[must_use]
+pub fn max_inbound_requests_for_test() -> usize {
+    MAX_INBOUND_REQUESTS
+}
+
+/// Test-visible alias for [`unparsed_diagnostic_emitted`]: the diagnostic's
+/// sampling bound (first few, then every hundredth) is what keeps a chatty or
+/// hostile server from flooding the log.
+#[doc(hidden)]
+#[must_use]
+pub fn unparsed_diagnostic_emitted_for_test(count: u32) -> bool {
+    unparsed_diagnostic_emitted(count)
+}
+
+/// Test-visible alias for [`unparsed_excerpt`]: the excerpt must be capped and
+/// land on a char boundary (a split code point corrupts the log line).
+#[doc(hidden)]
+#[must_use]
+pub fn unparsed_excerpt_for_test(line: &str) -> String {
+    unparsed_excerpt(line)
+}
+
 /// Test-visible alias for [`response_frames`]: the body-mode family
 /// (data-first / event-first / comment-first / id-line-first / plain JSON)
 /// is pinned table-driven (contract 089).
-#[cfg(test)]
-pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
+#[doc(hidden)]
+#[must_use]
+pub fn response_frames_for_test(body: &str) -> Vec<String> {
     response_frames(body)
 }
 

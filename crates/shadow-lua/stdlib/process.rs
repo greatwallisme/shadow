@@ -253,25 +253,11 @@ fn shell_command(command: &str) -> std::process::Command {
 /// Kills the process tree rooted at `pgid`, so pipe writers die and the reader
 /// threads reach EOF instead of blocking forever on a surviving grandchild.
 fn kill_tree(pgid: u32) {
-    #[cfg(unix)]
-    {
-        // The tree shares the child's process group (see `shell_command`), so
-        // a group-kill reaches every descendant, living or orphaned.
-        let pgid = pgid as i32;
-        // SAFETY: `libc::kill` only inspects the integer process-group id, and
-        // the group belongs to a child this host spawned; the id can only be
-        // recycled after the whole group was reaped, at which point it no
-        // longer designates our tree.
-        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    }
-    #[cfg(windows)]
-    {
-        // `cmd /C` may spawn its own children; taskkill /T removes the tree.
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pgid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    // The tree shares the child's process group (see `shell_command`), so a
+    // group-kill reaches every descendant, living or orphaned. The call shape
+    // (including the fail-closed `u32 -> i32` reading) is the workspace single
+    // source — a local `pgid as i32` here was one of the four copies that
+    // could flip the sign on an out-of-range id and signal an unrelated
+    // process.
+    shadow_protocol::process::kill_process_group_tree(pgid);
 }

@@ -235,8 +235,8 @@ pub struct SessionPromptContext {
     /// The assembly-time LOCAL calendar day (review fix PR-3): the prompt
     /// tail's `Today's date` reads this snapshot value — the former UTC day
     /// mislabeled mornings in east-of-UTC timezones, and re-reading a live
-    /// `ContextManager` per composition made the date a construction-order
-    /// accident instead of a structural freeze. `ContextManager::current_date`
+    /// `PrefixLedger` per composition made the date a construction-order
+    /// accident instead of a structural freeze. `PrefixLedger::current_date`
     /// keeps the separate UTC wire-prefix face (contract 005 revision).
     pub date: chrono::NaiveDate,
 }

@@ -6,9 +6,8 @@
 //! command yields an [`CommandError::UnknownCommand`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use shadow_lua::{LuaSandbox, RegisteredCommand};
+use shadow_lua::LuaSandbox;
 use thiserror::Error;
 
 /// The `plugin:<name>:<cmd>` separator.
@@ -77,10 +76,14 @@ pub enum Command {
         description: String,
     },
     /// A Lua script function executed in a shared sandbox.
-    Lua {
-        sandbox: Arc<LuaSandbox>,
-        function: std::sync::Arc<mlua::RegistryKey>,
-    },
+    ///
+    /// Carries the SAME `LuaCommandBinding` the host assembly already passes
+    /// around, rather than its own `(sandbox, RegistryKey)` pair: two spellings
+    /// of "one registered Lua command" drift, and this one leaked `mlua` into
+    /// the crate's public API — every consumer of `Command` had to name the
+    /// embedding library to pattern-match a slash command. The binding keeps
+    /// the handle opaque and adds the script attribution the host needs.
+    Lua(Box<shadow_lua::LuaCommandBinding>),
     /// An MCP server prompt registered as a slash command (contract 226).
     /// The dispatcher holds only the data; the execution face (`prompts/get`)
     /// belongs to the host that holds the connected clients — the
@@ -118,10 +121,7 @@ impl Command {
     /// binding can re-register after a reload table swap.
     #[must_use]
     pub fn lua(binding: &shadow_lua::LuaCommandBinding) -> Self {
-        Self::Lua {
-            sandbox: Arc::clone(&binding.sandbox),
-            function: Arc::clone(&binding.function),
-        }
+        Self::Lua(Box::new(binding.clone()))
     }
 }
 
@@ -463,15 +463,15 @@ impl CommandDispatcher {
                 message: "mcp prompt is interactive-only: run it from the TUI input line"
                     .to_owned(),
             }),
-            Some(Command::Lua { sandbox, function }) => {
+            Some(Command::Lua(binding)) => {
                 // The VM face runs on the blocking pool (commands N-2,
                 // 2026-10-05 批3c修订, user decision = async dispatcher): a
                 // long script must not pin the async worker the way the
                 // tool channel's 227 discipline already forbids.
                 let args = serde_json::json!({ "args": args.to_owned() });
                 let executed = {
-                    let sandbox = std::sync::Arc::clone(sandbox);
-                    let function = std::sync::Arc::clone(function);
+                    let sandbox = std::sync::Arc::clone(&binding.sandbox);
+                    let function = std::sync::Arc::clone(&binding.function);
                     tokio::task::spawn_blocking(move || {
                         sandbox
                             .json_to_lua(&args)
@@ -595,11 +595,8 @@ impl CommandDispatcher {
 
 /// Converts a registered Lua command into a dispatcher entry.
 #[must_use]
-pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Command {
-    Command::Lua {
-        sandbox,
-        function: std::sync::Arc::new(command.function),
-    }
+pub fn lua_command(binding: shadow_lua::LuaCommandBinding) -> Command {
+    Command::Lua(Box::new(binding))
 }
 
 /// Splits one submitted slash line into its command token and the argument
@@ -653,21 +650,16 @@ pub fn zip_prompt_arguments(arg_names: &[String], args: &str) -> serde_json::Val
     serde_json::Value::Object(map)
 }
 
-/// Renders a Lua call result as command output text. Structured results
-/// (tables, numbers, booleans) are JSON-serialized so the output carries the
-/// data instead of Lua's `table: 0x…` pointer string.
+/// Renders a Lua call result as command output text.
+///
+/// Delegates to the tool channel's projection ([`shadow_lua::render_result`])
+/// rather than keeping a second one: the two faces read the SAME VM, so a
+/// local copy drifts the moment either changes. It already had — this one
+/// rendered a string through `to_string_lossy`, silently rewriting every
+/// non-UTF-8 byte into U+FFFD, while the tool face had been fixed (L-5) to
+/// report an explicit length+hex form instead of corrupting the data.
 fn lua_text(sandbox: &LuaSandbox, value: mlua::Value) -> String {
-    match value {
-        mlua::Value::String(text) => text.to_string_lossy(),
-        mlua::Value::Nil => String::new(),
-        other => {
-            let fallback = other.to_string().unwrap_or_default();
-            match sandbox.value_to_json(other) {
-                Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
-                Err(_) => fallback,
-            }
-        }
-    }
+    shadow_lua::render_result(sandbox, value)
 }
 
 #[cfg(test)]

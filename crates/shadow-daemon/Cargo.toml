@@ -27,6 +27,9 @@ dashmap = "6"
 sha2.workspace = true
 rand.workspace = true
 ed25519-dalek = "3.0.0"
+# The daemon id, public key and relay signature are hex strings the peer
+# compares byte-for-byte; the encoder is the workspace single source.
+shadow-protocol = { path = "../shadow-protocol" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -149,7 +149,7 @@ struct ExecutedCall {
 /// JSON-serialized so the model receives usable data instead of Lua's
 /// `table: 0x…` pointer string — with the tostring form as the fallback when
 /// the JSON pipeline cannot represent the value.
-pub(crate) fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
+pub fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
     match result {
         mlua::Value::String(value) => {
             // L-5 (batch 4c2, third-party review): a binary return rendered
@@ -177,11 +177,8 @@ pub(crate) fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String
 /// The byte-faithful rendering for a non-UTF-8 Lua string return (L-5):
 /// length plus the first 256 bytes in hex, visibly marked as binary.
 fn render_binary_bytes(bytes: &[u8]) -> String {
-    let shown = bytes.iter().take(256);
-    let hex: String = shown
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let shown: Vec<u8> = bytes.iter().take(256).copied().collect();
+    let hex = shadow_protocol::hashing::hex_lower_spaced(&shown);
     let more = if bytes.len() > 256 {
         format!(" …(+{} more)", bytes.len() - 256)
     } else {

@@ -703,20 +703,11 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if self.armed {
-            // Best-effort group kill (contract 128 R9 F8): a direct
-            // `libc::kill` sends SIGKILL to `-pgid` without spawning a
-            // `kill` subprocess — drop can run on the async executor and
-            // must not block it. The libc syscall has no `kill -9 -- -pgid`
-            // option-parsing ambiguity.
-            //
-            // SAFETY: `pgid` is the child's own pid (positive < i32::MAX),
-            // so `-(pgid as i32)` is a valid process-group id; the child led
-            // its own group (`process_group(0)`), so the group exists for
-            // the run's lifetime. ESRCH/EPERM after a natural exit are
-            // ignored (best-effort).
-            unsafe {
-                libc::kill(-(self.pgid as i32), libc::SIGKILL);
-            }
+            // Best-effort group kill (contract 128 R9 F8): the single source
+            // calls `libc::kill` directly — no `kill` subprocess, so this can
+            // run from `Drop` on the async executor, and the syscall has no
+            // `kill -9 -- -pgid` option-parsing ambiguity.
+            shadow_protocol::process::kill_process_group_tree(self.pgid);
         }
     }
 }

@@ -52,7 +52,6 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Utc};
 use sha2::Digest as _;
 use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
-use std::fmt::Write as _;
 
 pub use fs::{
     CheckpointFs, FileStat, PoolEntry, RealFs, apply_mode, blob_path, is_blob_name, mode_of,
@@ -66,13 +65,10 @@ pub use sweep::{
 /// The SHA-256 content hash of `bytes`, lowercase hex (the blob key).
 #[must_use]
 pub fn content_hash(bytes: &[u8]) -> String {
-    let digest = sha2::Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        // 64 iterations; a table would be noise for a per-write cold path.
-        let _unused = write!(hex, "{byte:02x}");
-    }
-    hex
+    // The digest is the blob key, so its encoding comes from the workspace
+    // single source: a local copy that rendered different case or width would
+    // re-address every persisted blob while every write still "worked".
+    shadow_protocol::hashing::hex_lower(&sha2::Sha256::digest(bytes))
 }
 
 /// The latest observed state of one tracked path. `hash: None` is the

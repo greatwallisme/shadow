@@ -8787,7 +8787,9 @@ mod tests {
                 as std::sync::Arc<dyn shadow_core::toolkit::ApprovalGate>));
         context
             .cancel()
-            .set(std::sync::Arc::clone(&cancelled))
+            .set(shadow_core::agent::CancelSignal::from_flag(
+                std::sync::Arc::clone(&cancelled),
+            ))
             .expect("cancel flag unset");
         // The REAL bash path: the registered BashTool evaluates its command
         // Ask, parks via approve_or_cancelled, and must observe the flag

@@ -25,7 +25,7 @@ use std::sync::RwLock;
 
 use shadow_provider::ChatMessage;
 
-use crate::context::{ContextManager, MessageStore};
+use crate::context::{MessageStore, PrefixLedger};
 use crate::prompt::SessionPromptContext;
 
 use super::super::SessionDateSlot;
@@ -38,7 +38,7 @@ pub(crate) struct PrefixState {
     messages: MessageStore,
     /// The prefix-stability manager: system prompt, latches, budget and the
     /// tool-schema byte cache.
-    context_manager: Arc<ContextManager>,
+    context_manager: Arc<PrefixLedger>,
     /// The serialized tool table, computed once per session (contract 039).
     schema_memo: Arc<RwLock<Option<Vec<u8>>>>,
     /// The session-frozen environment snapshot (contract 158).
@@ -50,7 +50,7 @@ pub(crate) struct PrefixState {
 
 impl PrefixState {
     /// A fresh plane around a budget-resolved prefix manager.
-    pub(crate) fn new(context_manager: Arc<ContextManager>) -> Self {
+    pub(crate) fn new(context_manager: Arc<PrefixLedger>) -> Self {
         Self {
             messages: MessageStore::new(),
             context_manager,
@@ -89,13 +89,13 @@ impl PrefixState {
     }
 
     /// The prefix manager.
-    pub(crate) fn manager(&self) -> &Arc<ContextManager> {
+    pub(crate) fn manager(&self) -> &Arc<PrefixLedger> {
         &self.context_manager
     }
 
     /// Replaces the prefix manager (the `with_context_manager` builder and the
     /// budget rebuild — both assembly-time or budget-only).
-    pub(crate) fn set_manager(&mut self, manager: Arc<ContextManager>) {
+    pub(crate) fn set_manager(&mut self, manager: Arc<PrefixLedger>) {
         self.context_manager = manager;
     }
 

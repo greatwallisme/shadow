@@ -4427,6 +4427,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_compose_tools_listing_paired_with_usage
     过滤: test_compose_embeds_registry_tool_names
     过滤: test_registry_tool_pairs_matches_registry_order
+    过滤: test_registry_tool_pairs_reads_the_table_once
     过滤: test_prompt_layers_no_default_derive_structural
     过滤: test_prompt_date_rides_session_snapshot
     过滤: test_compose_includes_available_agents_layer
@@ -4475,7 +4476,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   当 层序与确定性：组装；标记与占位：组装；工具与技能列表：渲染列表；基线与子代理：检查；CJK 纪律：扫描；环境收集：收集
   那么 以下各条同时成立：
     - 层序与确定性：层序固定、字节确定；无配置也有基线；空层省略该节；纯空白层同样省略；空 skills 层省略； 环境块在层与尾部之间；环境尾部有 cwd 与日期行；环境收集的 cwd 与层的一致
-    - 标记与占位：标记与工具占位形状固定；缺标记的基线被拒；空工具列表被拒（否则模型看到的工具集为空却 不知道）；层标记无法被伪造（三档拼写全量转义）；层文本卫生保真；工具列表封顶五十行且与 用法说明成对；注册表工具名被嵌入且配对顺序与注册表一致；`PromptLayers` 没有 default 派生 （结构守卫）；日期来自会话快照而不是即时时钟
+    - 标记与占位：标记与工具占位形状固定；缺标记的基线被拒；空工具列表被拒（否则模型看到的工具集为空却 不知道）；层标记无法被伪造（三档拼写全量转义）；层文本卫生保真；工具列表封顶五十行且与 用法说明成对；注册表工具名被嵌入且配对顺序与注册表一致（收集器在单个读锁内取一次快照——逐名再取锁会让并发的扩展 注册插进列表中间，拼出与 wire 不同的工具表，正是缓存前缀禁止的撕裂）；`PromptLayers` 没有 default 派生 （结构守卫）；日期来自会话快照而不是即时时钟
     - 工具与技能列表：agent 列表带指导与 spec；空描述时省略分隔符；截断说明点名 agents；skill 列表渲染元信息 片段并在帽处截断（帽是具名常量）；尖括号被中性化；skills 的消费指导在场；空工具描述渲染成 裸名字行；外部描述压成单行；裸 CR 被剥掉
     - 基线与子代理：基线列能力但不枚举工具；含指令优先级与搜索纪律；markdown 编译自同一份源；shell 搜索 指导与基线一致；压缩摘要按纯文本透传；完整块可渲染；无版本行时省略
     - CJK 纪律：模型可见文本无 CJK（含多行字面量、原始字符串体与前缀边界）；资产无 CJK 与 emoji；守卫 自身能检出违规（非空转）；豁免文件仍存在且计数被钉定；文本面只有英文

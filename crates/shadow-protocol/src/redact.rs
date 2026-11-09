@@ -349,7 +349,26 @@ fn userinfo_secret_end(text: &str, i: usize) -> Option<usize> {
     } else {
         return None;
     };
-    if scheme_start == 0 || !bytes[..scheme_start].iter().all(u8::is_ascii_alphabetic) {
+    // The scheme must be a real scheme: ASCII letters only, at least one, and
+    // it must begin the scan run. The old predicate checked every byte from
+    // the START OF THE TEXT up to `scheme_start` (inclusive of position 0), so
+    // it only held when the URL was the very first thing in the string — a URL
+    // mid-sentence, inside quotes or parentheses was silently never scrubbed
+    // and its password rode into error messages and logs verbatim.
+    //
+    // Walk back from `scheme_start` over ASCII letters; the run must be
+    // non-empty and must end where the scheme legitimately may start (text
+    // start, or a non-alphanumeric delimiter). A digit or `_` immediately
+    // before the run means it is not a scheme but the tail of a longer token
+    // (`a1://b:c@d`), which is not a URL we may redact.
+    let mut run_start = scheme_start;
+    while run_start > 0 && bytes[run_start - 1].is_ascii_alphabetic() {
+        run_start -= 1;
+    }
+    let scheme_letters = scheme_start - run_start;
+    let boundary_ok = run_start == 0
+        || !(bytes[run_start - 1].is_ascii_alphanumeric() || bytes[run_start - 1] == b'_');
+    if scheme_letters == 0 || !boundary_ok {
         return None;
     }
     let userinfo_start = scheme_start + 3;
@@ -528,6 +547,62 @@ mod tests {
         // must not be redacted.
         let bare = super::sanitize_text("https://deploy@api.corp/v1");
         assert_eq!(bare, "https://deploy@api.corp/v1");
+    }
+
+    #[test]
+    fn test_sanitize_text_redacts_userinfo_anywhere_in_the_text() {
+        // The defect: `userinfo_secret_end` required every byte BEFORE the
+        // scheme to be ASCII-alphabetic (`bytes[..scheme_start]
+        // .iter().all(u8::is_ascii_alphabetic)`), which only holds when the
+        // URL starts the string. A URL mid-sentence, inside quotes, or in
+        // parentheses was therefore never scrubbed — the credential rode into
+        // error messages, config dumps and logs verbatim.
+        for (case, text) in [
+            (
+                "mid-sentence",
+                "request to https://alice:s3cret@api.corp/v1 failed",
+            ),
+            ("double-quoted", "url=\"https://alice:s3cret@api.corp/v1\""),
+            ("single-quoted", "url='https://alice:s3cret@api.corp/v1'"),
+            ("parenthesised", "(https://alice:s3cret@api.corp/v1)"),
+            ("after-colon", "endpoint: https://alice:s3cret@api.corp/v1"),
+            ("member-scheme", "http://alice:s3cret@api.corp/v1"),
+            ("uppercase-scheme", "HTTPS://alice:s3cret@api.corp/v1"),
+            ("plus-in-scheme", "svn+ssh://alice:s3cret@api.corp/v1"),
+        ] {
+            let scrubbed = super::sanitize_text(text);
+            assert!(
+                !scrubbed.contains("s3cret"),
+                "{case}: the credential must be redacted: {scrubbed}"
+            );
+            assert!(
+                scrubbed.contains("api.corp/v1"),
+                "{case}: everything after the `@` survives: {scrubbed}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_userinfo_probe_rejects_a_non_scheme_letter_run() {
+        // The other direction: the guard must still refuse when the letters
+        // before `://` are not a scheme (they run into a non-alphabetic byte
+        // other than the marker itself), so ordinary text cannot be turned
+        // into a false redaction.
+        assert!(
+            super::userinfo_secret_end("a1://b:c@d", 2).is_none(),
+            "a digit inside the scheme run is not a scheme"
+        );
+        assert!(
+            super::userinfo_secret_end("x_y://b:c@d", 3).is_none(),
+            "an underscore-joined run is one identifier, not a scheme"
+        );
+        // Over-redaction is the safe direction: a scheme at a real delimiter
+        // (`x y://b:c@d`, where `y://` starts after a space) IS a URL and must
+        // still be scrubbed.
+        assert!(
+            super::userinfo_secret_end("x y://b:c@d", 3).is_some(),
+            "a scheme after a delimiter is a real URL"
+        );
     }
 
     #[test]

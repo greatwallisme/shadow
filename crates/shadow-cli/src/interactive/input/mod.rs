@@ -240,7 +240,7 @@ pub(super) struct KeyCtx<'a> {
     /// The approval / question dialog wake signals (the idle select's arms).
     pub(super) notify_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     pub(super) question_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
-    pub(super) cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) cancel: &'a shadow_core::agent::CancelSignal,
     /// The loop's debug emitter (REQ-SHADOW-DEBUG): rows land on the session
     /// sink, never on the timeline.
     pub(super) debug: &'a shadow_core::agent::DebugEmitter,

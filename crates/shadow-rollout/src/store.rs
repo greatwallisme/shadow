@@ -1337,10 +1337,23 @@ impl SessionStore {
         if let Err(source) = file.sync_all() {
             // Best-effort durability warning: the lines are on disk for every
             // reader; only a power loss in this window can lose them.
-            eprintln!(
-                "shadow: warning: session flush sync failed for {}: {source}",
-                path.display()
-            );
+            //
+            // Emission goes through the crate's ONE debug surface instead of
+            // `eprintln!`. A library writing straight to process stderr is
+            // invisible to the sink's level gating and file rotation, lands in
+            // the middle of a TUI frame, and cannot be asserted on — this was
+            // the only such site in the workspace.
+            let session = session_id.to_owned();
+            let path_text = path.display().to_string();
+            shadow_debug::emit_if_armed(&*self.debug, || {
+                shadow_debug::DebugEvent::new(
+                    shadow_debug::DebugChannel::Store,
+                    format!(
+                        "session flush sync failed session={session} path={path_text}: {source}"
+                    ),
+                )
+                .field(shadow_debug::field::FIELD_OK, false)
+            });
         }
         self.refresh_facts_after_append(
             &path,

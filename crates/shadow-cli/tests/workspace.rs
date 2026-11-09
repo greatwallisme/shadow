@@ -234,6 +234,66 @@ fn test_core_crate_no_tui_dep() {
     }
 }
 
+/// A library crate must not write straight to process stderr.
+///
+/// `eprintln!` bypasses the workspace debug surface entirely: no level gating,
+/// no file rotation, and it interleaves with a live TUI frame. Every library
+/// crate has `shadow_debug` (or an owner that does) as the emission face, so
+/// the only remaining sites are executable entry points and tests.
+///
+/// `shadow-rollout` carried the single production offender (a session-flush
+/// sync warning); this guard keeps a second one from appearing.
+#[test]
+fn test_no_production_eprintln_in_library_crates() {
+    let root = workspace_root();
+    let crates_dir = root.join("crates");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&crates_dir).expect("crates dir") {
+        let current_crate = entry.expect("entry").path();
+        let src = current_crate.join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for path in rust_sources_under(&src) {
+            // Only `.rs` under `src/`, and NOT the `bin/` subtree: a binary
+            // entry point owns the process's stderr legitimately.
+            if path.components().any(|c| c.as_os_str() == "bin") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("source reads");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            let code: String = non_test
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if code.contains("eprintln!(") {
+                offenders.push(path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these library sources write to stderr directly; use the debug sink instead: {offenders:#?}"
+    );
+}
+
+fn rust_sources_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(rust_sources_under(&path));
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[test]
 fn test_no_banned_deps() {
     let root = workspace_root();

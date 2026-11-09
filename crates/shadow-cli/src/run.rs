@@ -128,14 +128,17 @@ pub(crate) fn build_provider_for_profile(
         .to_owned();
     match provider_name.as_str() {
         "deepseek" => {
-            let adapter = DeepSeekProvider::new(deepseek_config(config, effort, startup_profile)?);
+            let adapter =
+                DeepSeekProvider::try_new(deepseek_config(config, effort, startup_profile)?)
+                    .map_err(|e| e.to_string())?;
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
             }))
         }
         "openai" => {
-            let adapter = OpenAIProvider::new(openai_config(config, effort, startup_profile)?);
+            let adapter = OpenAIProvider::try_new(openai_config(config, effort, startup_profile)?)
+                .map_err(|e| e.to_string())?;
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
@@ -143,7 +146,8 @@ pub(crate) fn build_provider_for_profile(
         }
         "anthropic" => {
             let adapter =
-                AnthropicProvider::new(anthropic_config(config, effort, startup_profile)?);
+                AnthropicProvider::try_new(anthropic_config(config, effort, startup_profile)?)
+                    .map_err(|e| e.to_string())?;
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
@@ -1656,9 +1660,9 @@ pub(crate) fn declared_lsp_servers(
 pub(crate) fn wire_lsp_into_registry(
     registry: &shadow_core::toolkit::ToolRegistry,
     config: Option<&shadow_config::Config>,
-) -> Option<std::sync::Arc<shadow_lsp::LspManager>> {
+) -> Option<std::sync::Arc<shadow_lsp::LspRouter>> {
     let (servers, max_open_documents) = declared_lsp_servers(config)?;
-    let manager = std::sync::Arc::new(shadow_lsp::LspManager::new(servers, max_open_documents));
+    let manager = std::sync::Arc::new(shadow_lsp::LspRouter::new(servers, max_open_documents));
     for warning in manager.conflict_warnings() {
         err_out(format!("shadow: warning: {warning}"));
     }
@@ -1676,7 +1680,7 @@ pub(crate) fn wire_lsp_into_registry(
 /// half-wired entry, a single implementation does).
 pub(crate) fn attach_lsp_faces(
     context: shadow_core::ToolContext,
-    manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>,
+    manager: Option<&std::sync::Arc<shadow_lsp::LspRouter>>,
 ) -> shadow_core::ToolContext {
     match manager {
         Some(manager) => context
@@ -1697,7 +1701,7 @@ pub(crate) fn attach_lsp_faces(
 /// `serve` is the documented exemption: its manager's lifetime is the
 /// PROCESS lifetime (no session exit funnel; kill_on_drop is the
 /// backstop), so it never calls this.
-pub(crate) async fn reap_lsp(lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>) {
+pub(crate) async fn reap_lsp(lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspRouter>>) {
     if let Some(manager) = lsp_manager {
         manager.shutdown_all().await;
     }
@@ -4473,7 +4477,7 @@ async fn fail_turn(
     session_id: Option<&str>,
     agent: &AgentLoop,
     error: &shadow_core::agent::LoopError,
-    lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>,
+    lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspRouter>>,
 ) -> ExitCode {
     persist_terminal_events(store, session_id, agent);
     reap_lsp(lsp_manager).await;

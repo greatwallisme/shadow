@@ -18,27 +18,31 @@ impl CachedSelection {
     }
 
     /// Replace the cached value.
+    ///
+    /// Poisoned-lock recovery is the workspace default
+    /// (`shadow_protocol::lock`): a bare `expect` here turned one unrelated
+    /// panic into a cache the status bar could never read again, so every
+    /// later render panicked too — an occasional fault amplified into a
+    /// permanently broken panel.
     pub fn update(&self, params: SelectionChangedParams) {
-        let mut guard = self.inner.write().expect("cached selection lock");
-        *guard = Some(params);
+        *shadow_protocol::lock::write(&self.inner) = Some(params);
     }
 
     /// Read the current value.
     #[must_use]
     pub fn get(&self) -> Option<SelectionChangedParams> {
-        self.inner.read().expect("cached selection lock").clone()
+        shadow_protocol::lock::read(&self.inner).clone()
     }
 
     /// Clear the cache (on disconnect).
     pub fn clear(&self) {
-        let mut guard = self.inner.write().expect("cached selection lock");
-        *guard = None;
+        *shadow_protocol::lock::write(&self.inner) = None;
     }
 
     /// True when there is a cached selection.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.inner.read().expect("cached selection lock").is_some()
+        shadow_protocol::lock::read(&self.inner).is_some()
     }
 
     /// Render the status-bar fragment, e.g. `main.rs:10-15` (no prefix —
@@ -155,6 +159,40 @@ mod tests {
     fn test_render_ide_context_empty_when_no_snapshot() {
         let ctx = render_ide_context(&None);
         assert!(ctx.is_empty());
+    }
+
+    /// A poisoned lock must not take the cache down with it. The old code
+    /// called `.expect("cached selection lock")` on all four entry points, so
+    /// one unrelated panic while the lock was held turned every later status
+    /// bar render and selection read into a panic of its own.
+    #[test]
+    fn test_poisoned_cache_lock_still_serves_reads() {
+        let cache = CachedSelection::new();
+        cache.update(make_params("before", "/a.rs", 0, 1, false));
+
+        // Poison the inner lock: a thread panics while holding the write
+        // guard. `catch_unwind` keeps the panic from failing this test.
+        let inner = Arc::clone(&cache.inner);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = inner.write().expect("first acquisition is unpoisoned");
+            panic!("holder panics while holding the cache lock");
+        }));
+        assert!(poisoned.is_err(), "the holder must actually have panicked");
+        assert!(cache.inner.is_poisoned(), "the lock is poisoned");
+
+        // Every entry point keeps working: recovery, not a second failure.
+        assert!(cache.is_connected(), "reads recover");
+        assert_eq!(
+            cache.get().expect("cached value survives").file_path,
+            "/a.rs"
+        );
+        cache.update(make_params("after", "/b.rs", 5, 9, false));
+        assert_eq!(
+            cache.get().expect("cached value updates").file_path,
+            "/b.rs"
+        );
+        cache.clear();
+        assert!(!cache.is_connected(), "clears recover too");
     }
 
     // REQ-SHADOW-049-STATUS: status bar fragments.

@@ -27,6 +27,17 @@ webpki-roots = { workspace = true }
 # default so the lowest crate stays std-only; async spawners opt in.
 tokio = { workspace = true, optional = true, features = ["process"] }
 
+# Path-scope matching for the two declarative `paths` surfaces (a SKILL.md and
+# an instruction document). One implementation, so the two cannot disagree
+# about whether `*` crosses a separator.
+glob = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+# Process-group termination for the single-source tree kill (`process.rs`):
+# written here once so the four spawners cannot each re-derive the
+# `u32 -> i32` conversion with a different overflow reading.
+libc = "0.2"
+
 [features]
 default = []
 tokio-process = ["dep:tokio"]

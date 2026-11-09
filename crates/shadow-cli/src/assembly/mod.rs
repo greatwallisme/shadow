@@ -71,7 +71,7 @@ pub(crate) struct TuiAssembly {
     /// Contract 204: the LSP manager when `[lsp]` declared servers — the
     /// session-exit reaping face (every live server shuts down in the one
     /// exit funnel).
-    pub(crate) lsp_manager: Option<std::sync::Arc<shadow_lsp::LspManager>>,
+    pub(crate) lsp_manager: Option<std::sync::Arc<shadow_lsp::LspRouter>>,
     /// Carried through for the contract-182 display fold: the mode string
     /// already encodes the flag (ask + flag => never), but `display_mode`
     /// consumes the boolean face.

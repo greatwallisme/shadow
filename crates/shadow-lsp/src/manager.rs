@@ -299,8 +299,15 @@ pub struct OpenDocument {
     pub client: Arc<LspClient>,
 }
 
-/// The multi-server manager.
-pub struct LspManager {
+/// The multi-server router: which server owns which document, which documents
+/// are open, and the per-turn diagnostics buffer.
+///
+/// Named for the decision it makes rather than `Manager` (M-CONCISE-NAMES):
+/// the moniker told a reader nothing the module path did not already say, and
+/// this type's actual job — pick the server for a path, track open documents
+/// under an LRU, buffer diagnostic pushes for the turn boundary — has three
+/// distinct pieces of state a bare "manager" hides.
+pub struct LspRouter {
     servers: HashMap<String, LspServerConfig>,
     /// Declaration order (stable for `any_client` and status listings).
     order: Vec<String>,
@@ -320,16 +327,16 @@ pub struct LspManager {
     diagnostics_buffer: Arc<Mutex<DiagnosticsBuffer>>,
 }
 
-impl std::fmt::Debug for LspManager {
+impl std::fmt::Debug for LspRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LspManager")
+        f.debug_struct("LspRouter")
             .field("servers", &self.order)
             .field("max_open_documents", &self.max_open_documents)
             .finish_non_exhaustive()
     }
 }
 
-impl LspManager {
+impl LspRouter {
     /// Builds the route table only (lazy spawn: NO process starts here).
     /// Same-extension conflicts resolve first-registration-wins with a
     /// warning per loser (contract 203 路由决策).
@@ -937,7 +944,7 @@ impl LspManager {
     }
 }
 
-impl shadow_core::toolkit::LspEditHook for LspManager {
+impl shadow_core::toolkit::LspEditHook for LspRouter {
     fn file_edited<'a>(&'a self, path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async move {
             self.sync_edited_file(path).await;
@@ -945,7 +952,7 @@ impl shadow_core::toolkit::LspEditHook for LspManager {
     }
 }
 
-impl shadow_core::toolkit::LspDiagnosticsSource for LspManager {
+impl shadow_core::toolkit::LspDiagnosticsSource for LspRouter {
     fn drain_diagnostics_block(&self) -> Option<shadow_core::toolkit::LspDiagnosticsInjection> {
         lock(&self.diagnostics_buffer).drain_block()
     }
@@ -1029,7 +1036,7 @@ pub fn path_for_uri(uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::LspManager;
+    use super::LspRouter;
 
     #[test]
     fn test_reset_clears_open_locks() {
@@ -1037,7 +1044,7 @@ mod tests {
         // session state — left uncleared they grew once per distinct uri
         // forever (no LRU, no reset face). The reset drains them; the
         // entry face recreates on demand.
-        let manager = LspManager::new(Vec::new(), 4);
+        let manager = LspRouter::new(Vec::new(), 4);
         drop(manager.open_mutex("file:///a.rs"));
         drop(manager.open_mutex("file:///b.rs"));
         assert_eq!(manager.open_locks.lock().expect("map lock").len(), 2);

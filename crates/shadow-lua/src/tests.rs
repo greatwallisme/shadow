@@ -1244,19 +1244,73 @@ fn test_thread_cpu_time_sampling() {
 
 #[test]
 fn test_mach_thread_basic_info_layout_structural() {
-    // Contract 227 review fix: the self-declared mach THREAD_BASIC_INFO must
-    // mirror the XNU layout in full — the kernel rejects the call with
-    // KERN_INVALID_ARGUMENT unless the caller's count covers
-    // THREAD_BASIC_INFO_COUNT, so a shortened struct silently killed the CPU
-    // clock on every macOS call (cpu=None across the board).
+    // The previous shape of this guard asserted that the source contained
+    // `freeze_count:i32,` — it pinned the WRONG layout (XNU has no
+    // `freeze_count`) and stayed green while the macOS CPU clock read the
+    // kernel's `sleep_time` into that field and always reported 0 for the
+    // real one.
+    //
+    // The property that actually matters is "this crate holds no second
+    // authority for the C layout": the struct, the flavour and the field
+    // count all come from libc, so no hand-copied declaration can drift from
+    // the kernel again. Flipping the assertion is the point — a guard that
+    // demands a local declaration is a guard that forbids the fix.
     let source = include_str!("sandbox.rs");
-    let flat: String = source.split_whitespace().collect();
-    for field in ["run_state", "suspend_count", "freeze_count", "sleep_time"] {
+    // Scan CODE only. The explanatory comment above the field recount names
+    // `freeze_count` when it describes the defect, and a guard that trips on
+    // its own explanation would forbid documenting the bug it prevents.
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let flat: String = code.split_whitespace().collect();
+    for banned in [
+        "structThreadBasicInfo",
+        "structTimeValue",
+        "fnthread_info(",
+        "fnmach_thread_self(",
+        "freeze_count",
+    ] {
         assert!(
-            flat.contains(&format!("{field}:i32,")),
-            "ThreadBasicInfo must declare the full XNU layout (missing {field})"
+            !flat.contains(banned),
+            "sandbox.rs must not hand-declare the mach layout ({banned}): \
+             the struct, the flavour and the field count all come from libc"
         );
     }
+    for required in ["libc::thread_basic_info", "libc::THREAD_BASIC_INFO_COUNT"] {
+        assert!(
+            flat.contains(required),
+            "the macOS CPU clock must use libc's binding ({required})"
+        );
+    }
+}
+
+/// The libc layout must agree with its own field-count constant: the kernel
+/// writes exactly `THREAD_BASIC_INFO_COUNT` integers, so a struct one integer
+/// wider (or narrower) is the drift this crate is now protected from by
+/// construction. Runs only where the bindings exist; every other target
+/// `cfg`s it away and the structural guard above still holds the property.
+#[cfg(target_os = "macos")]
+#[test]
+fn test_mach_thread_basic_info_size_matches_its_count() {
+    assert_eq!(
+        std::mem::size_of::<libc::thread_basic_info>(),
+        libc::THREAD_BASIC_INFO_COUNT as usize * std::mem::size_of::<libc::integer_t>(),
+        "thread_basic_info must be exactly THREAD_BASIC_INFO_COUNT integers wide"
+    );
+    // The two fields the clock reads lead the struct, so their offsets are
+    // the part that must never move.
+    assert_eq!(
+        std::mem::offset_of!(libc::thread_basic_info, user_time),
+        0,
+        "user_time leads the struct"
+    );
+    assert_eq!(
+        std::mem::offset_of!(libc::thread_basic_info, system_time),
+        2 * std::mem::size_of::<libc::integer_t>(),
+        "system_time follows user_time (a two-integer time_value_t)"
+    );
 }
 
 #[test]

@@ -1390,7 +1390,7 @@ impl GrepSkipReason {
 /// cancellable and memory-bounded (contract 157).
 struct GrepSink<'a> {
     hits: Vec<GrepHit>,
-    cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&'a crate::agent::CancelSignal>,
     /// Collected output chars drawn from the tree-wide [`SINGLE_RESULT_LIMIT_CHARS`]
     /// pool shared by every file's sink (2026-09-27 contract-157 revision: the
     /// budget is one whole-tree allowance, not a per-file grant — twenty
@@ -1405,10 +1405,7 @@ struct GrepSink<'a> {
 }
 
 impl<'a> GrepSink<'a> {
-    fn new(
-        cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>,
-        remaining: &'a mut usize,
-    ) -> Self {
+    fn new(cancel: Option<&'a crate::agent::CancelSignal>, remaining: &'a mut usize) -> Self {
         Self {
             hits: Vec::new(),
             cancel,
@@ -1428,8 +1425,8 @@ impl grep_searcher::Sink for GrepSink<'_> {
         _searcher: &grep_searcher::Searcher,
         mat: &grep_searcher::SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        if let Some(flag) = self.cancel
-            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        if let Some(signal) = self.cancel
+            && signal.is_cancelled()
         {
             self.cancelled = true;
             return Ok(false);
@@ -1543,7 +1540,7 @@ fn adapt_pattern_anchors(pattern: &str) -> String {
 /// Runs the blocking walk+search on the tokio blocking pool and returns the
 /// joined output plus a cancelled marker (contract 157).
 async fn run_grep_kernel(
-    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
     root: PathBuf,
     pattern: String,
     include: Vec<String>,
@@ -1617,7 +1614,7 @@ fn grep_overrides(
 /// 09-27 contract-157 revision), so memory stays bounded no matter how wide
 /// the tree or pattern is.
 fn grep_walk_sync(
-    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
     root: &Path,
     pattern: &str,
     include: &[String],
@@ -1647,8 +1644,8 @@ fn grep_walk_sync(
         crate::toolkit::SINGLE_RESULT_LIMIT_CHARS - crate::toolkit::TRUNCATION_NOTE.len() - 1; // the writeln newline that rides the note
     let mut saw_entry = false;
     for entry in builder.build() {
-        if let Some(flag) = cancel
-            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        if let Some(signal) = cancel
+            && signal.is_cancelled()
         {
             outcome.cancelled = true;
             break;
@@ -2059,7 +2056,7 @@ fn glob_print_face(base: &Path, path: &Path, absolute: bool) -> String {
 /// carry the platform separator on Windows). A cancelled walk surfaces as a
 /// typed cancellation (the grep convention), never as a partial success.
 fn glob_walk(
-    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
     base: &Path,
     root: &Path,
     absolute: bool,
@@ -2097,8 +2094,8 @@ fn glob_walk(
     let mut budget: usize = crate::toolkit::SINGLE_RESULT_LIMIT_CHARS;
     let mut over_budget = false;
     for entry in ignore::WalkBuilder::new(root).max_depth(max_depth).build() {
-        if let Some(flag) = cancel
-            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        if let Some(signal) = cancel
+            && signal.is_cancelled()
         {
             return Err(ToolError::Execution {
                 tool: "glob".to_owned(),
@@ -3552,20 +3549,12 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if self.armed {
-            // Best-effort group kill (contract 128 R9): a direct `libc::kill`
-            // sends SIGKILL to `-pgid` without spawning a `kill` subprocess —
-            // drop can run on the async executor and must not block it; the
-            // negative pid targets the whole group (pgid == the child's own
-            // pid via `process_group(0)`), so grandchildren die with the shell.
-            //
-            // SAFETY: `pgid` is the child's own pid (positive < i32::MAX for
-            // real pids), so `-(pgid as i32)` is a valid negative process-group
-            // id for `kill`; the child led its own group at spawn, so the group
-            // exists for the run's lifetime. ESRCH and EPERM after a natural
-            // exit are ignored (best-effort).
-            unsafe {
-                libc::kill(-(self.pgid as i32), libc::SIGKILL);
-            }
+            // Best-effort group kill (contract 128 R9): the single source
+            // calls `libc::kill` directly — no `kill` subprocess, so this can
+            // run from `Drop` on the async executor — and targets the whole
+            // group (`pgid` == the child's own pid via `process_group(0)`), so
+            // grandchildren die with the shell.
+            shadow_protocol::process::kill_process_group_tree(self.pgid);
         }
     }
 }
@@ -4259,10 +4248,10 @@ async fn web_search_post(
     target: &crate::toolkit::WebSearchTarget,
     body: serde_json::Value,
     timeout: std::time::Duration,
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
 ) -> Result<serde_json::Value, ToolError> {
-    if let Some(flag) = cancel
-        && flag.load(std::sync::atomic::Ordering::Relaxed)
+    if let Some(signal) = cancel
+        && signal.is_cancelled()
     {
         return Err(ToolError::Execution {
             tool: "web_search".to_owned(),
@@ -4323,7 +4312,7 @@ async fn tavily_search(
     query: &str,
     count: usize,
     timeout: std::time::Duration,
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
 ) -> Result<Vec<WebSearchRow>, ToolError> {
     let max_results = count.min(TAVILY_MAX_RESULTS);
     let body = serde_json::json!({
@@ -4378,7 +4367,7 @@ async fn bocha_search(
     query: &str,
     count: usize,
     timeout: std::time::Duration,
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
 ) -> Result<Vec<WebSearchRow>, ToolError> {
     let count = count.min(BOCHA_MAX_COUNT);
     let body = serde_json::json!({
@@ -4712,14 +4701,14 @@ fn web_fetch_validate_head(response: &reqwest::Response) -> Result<String, ToolE
 /// the captured bytes and whether truncation happened.
 async fn web_fetch_capture(
     response: reqwest::Response,
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<&crate::agent::CancelSignal>,
 ) -> Result<(Vec<u8>, bool), ToolError> {
     use futures::StreamExt as _;
     let mut stream = response.bytes_stream();
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        if let Some(flag) = cancel
-            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        if let Some(signal) = cancel
+            && signal.is_cancelled()
         {
             return Err(web_fetch_error(
                 "canceled",
@@ -4762,8 +4751,8 @@ async fn web_fetch_execute(
         });
     }
     let cancel = ctx.cancel().get();
-    if let Some(flag) = cancel
-        && flag.load(std::sync::atomic::Ordering::Relaxed)
+    if let Some(signal) = cancel
+        && signal.is_cancelled()
     {
         return Err(web_fetch_error(
             "canceled",
@@ -7372,7 +7361,9 @@ mod tests {
         std::fs::write(dir.join("src/needle.txt"), "x").expect("hit");
         let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
         ctx.cancel()
-            .set(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+            .set(crate::agent::CancelSignal::from_flag(Arc::new(
+                std::sync::atomic::AtomicBool::new(true),
+            )))
             .expect("the cancel slot is free");
         let registry = builtin_registry();
         let err = registry
@@ -7627,8 +7618,10 @@ mod tests {
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "needle\n").expect("writes");
         let ctx = crate::toolkit::ToolContext::new(dir.clone(), std::env::temp_dir());
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let _ = ctx.cancel().set(flag);
+        let signal = crate::agent::CancelSignal::from_flag(Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        let _ = ctx.cancel().set(signal);
         let registry = builtin_registry();
         let err = registry
             .get("grep")
@@ -12909,8 +12902,10 @@ mod tests {
         let (dir, _guard) = temp_dir();
         let mut ctx = ToolContext::new(dir, std::env::temp_dir());
         ctx.set_timeout(std::time::Duration::from_secs(20));
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _ = ctx.cancel().set(std::sync::Arc::clone(&flag));
+        let signal = crate::agent::CancelSignal::from_flag(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let _ = ctx.cancel().set(signal.clone());
         let ctx = std::sync::Arc::new(ctx);
         let registry = {
             let mut r = ToolRegistry::new();
@@ -12931,7 +12926,7 @@ mod tests {
         });
         // Let the first chunk land, then flip the cancel flag.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        signal.cancel();
         let result = handle.await.expect("task joins");
         let error = result.expect_err("canceled fetch is an error");
         let ToolError::Execution { message, .. } = &error else {

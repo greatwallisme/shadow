@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shadow_core::toolkit::{LspDiagnosticsSource, LspEditHook};
-use shadow_lsp::{LspManager, LspServerConfig};
+use shadow_lsp::{LspRouter, LspServerConfig};
 
 /// The mock server binary path (cargo builds it for this test target).
 fn mock_bin() -> &'static str {
@@ -133,7 +133,7 @@ async fn test_lsp_diagnostics_injected_after_edit() {
         mock_server("rust", dir.path(), &[("rs", "rust")], script),
         dir.path().join("rust.log"),
     );
-    let manager = Arc::new(LspManager::new(vec![config], 50));
+    let manager = Arc::new(LspRouter::new(vec![config], 50));
     manager
         .open_document(&source_path)
         .await
@@ -158,7 +158,7 @@ async fn test_lsp_diagnostics_injected_after_edit() {
     // The edit hook: clear-delivered → didChange → didSave; the mock's
     // second push (same content, but the delivered state was cleared)
     // buffers again — the reinjection path.
-    let hook: Arc<dyn LspEditHook> = std::sync::Arc::<LspManager>::clone(&manager);
+    let hook: Arc<dyn LspEditHook> = std::sync::Arc::<LspRouter>::clone(&manager);
     hook.file_edited(&source_path).await;
     // The frames are written when the hook returns; the mock logs them
     // asynchronously — poll instead of reading once.
@@ -199,7 +199,7 @@ async fn test_lsp_diagnostics_disabled_per_server() {
         script_with_push(&uri, "hidden"),
     );
     config.diagnostics = false;
-    let manager = Arc::new(LspManager::new(vec![config], 50));
+    let manager = Arc::new(LspRouter::new(vec![config], 50));
     manager
         .open_document(&source_path)
         .await
@@ -252,7 +252,7 @@ async fn test_lsp_diagnostics_stale_drops_counted() {
         }),
     );
     let clean = mock_server("clean", dir.path(), &[("go", "go")], json!({}));
-    let manager = Arc::new(LspManager::new(vec![counted, clean], 50));
+    let manager = Arc::new(LspRouter::new(vec![counted, clean], 50));
     manager
         .open_document(&counted_source)
         .await
@@ -286,12 +286,12 @@ async fn test_lsp_edit_unrouted_file_skips_hook() {
     let source = write_source(dir.path(), "a.rs");
     let notes = write_source(dir.path(), "b.md");
     let config = mock_server("rust", dir.path(), &[("rs", "rust")], json!({}));
-    let manager = Arc::new(LspManager::new(vec![config], 50));
+    let manager = Arc::new(LspRouter::new(vec![config], 50));
     manager
         .open_document(&source)
         .await
         .expect("the rs doc opens");
-    let hook: Arc<dyn LspEditHook> = std::sync::Arc::<LspManager>::clone(&manager);
+    let hook: Arc<dyn LspEditHook> = std::sync::Arc::<LspRouter>::clone(&manager);
     // An unrouted (never-opened, no-route) edit: zero work, no hang, no
     // didChange.
     hook.file_edited(&notes).await;
@@ -312,7 +312,7 @@ async fn test_lsp_session_exit_reaps_all_servers() {
         mock_server("rust", dir.path(), &[("rs", "rust")], json!({})),
         mock_server("go", dir.path(), &[("go", "go")], json!({})),
     ];
-    let manager = Arc::new(LspManager::new(configs, 50));
+    let manager = Arc::new(LspRouter::new(configs, 50));
     let client_a = manager.open_document(&a).await.expect("a opens").client;
     let client_b = manager.open_document(&b).await.expect("b opens").client;
     let pid_a = client_a.child_id().expect("a has a child");
@@ -375,7 +375,7 @@ async fn test_lsp_clear_resets_diagnostics_state() {
         }
     }));
     let config = mock_server("rust", dir.path(), &[("rs", "rust")], script);
-    let manager = Arc::new(LspManager::new(vec![config], 50));
+    let manager = Arc::new(LspRouter::new(vec![config], 50));
     let document = manager
         .open_document(&source_path)
         .await
@@ -389,7 +389,7 @@ async fn test_lsp_clear_resets_diagnostics_state() {
         "the delivered set swallowed the re-pushes"
     );
     // /clear: the pending, delivered and document records all clear.
-    let source: Arc<dyn LspDiagnosticsSource> = std::sync::Arc::<LspManager>::clone(&manager);
+    let source: Arc<dyn LspDiagnosticsSource> = std::sync::Arc::<LspRouter>::clone(&manager);
     source.reset_diagnostics();
     // The request that detonates the scripted second push — strictly after
     // the reset above.

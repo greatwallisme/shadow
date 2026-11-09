@@ -265,7 +265,16 @@ impl PermissionModel {
                     kind: PermissionKind::Network,
                 };
             }
-            if decisions.iter().all(|d| d == &Some(true)) {
+            // An allow rule grants REACH, not shell execution. The same two
+            // whole-command demotions the allow-rule branch above applies
+            // (contract 052 / 074) apply here: without them
+            // `curl <allowed-host> && rm -rf /` was allowed outright, so a
+            // rule author who granted one CDN granted arbitrary execution to
+            // whatever that host's command line chained after it.
+            if decisions.iter().all(|d| d == &Some(true))
+                && !is_chained_destructive(self, &segments)
+                && !redirects_to_sensitive_target(command)
+            {
                 return PermissionVerdict {
                     decision: Decision::Allow,
                     kind: PermissionKind::Network,
@@ -1378,6 +1387,55 @@ mod tests {
                 "{command:?} must not be auto-allowed (got {decision:?})"
             );
         }
+    }
+
+    /// A network allow rule must not auto-allow a command that chains
+    /// destructive work. The allow-rule branch and the session allowlist both
+    /// carry `!is_chained_destructive(..)` and
+    /// `!redirects_to_sensitive_target(..)`; the network branch returned Allow
+    /// on a bare `decisions.iter().all(Some(true))` and skipped both, so
+    /// `curl <allowed-host> && rm -rf /` was allowed outright — the rule
+    /// granting network reach silently became a rule granting shell execution.
+    #[test]
+    fn test_network_allow_rule_does_not_exempt_chained_destructive_work() {
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: true,
+                host: "cdn.example.com".to_owned(),
+                port: None,
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+
+        // Premise: the plain form is allowed by the rule.
+        assert_eq!(
+            model.evaluate("curl https://cdn.example.com/x").decision,
+            Decision::Allow,
+            "the network allow rule still allows the plain command"
+        );
+
+        // The defect: a chained destructive tail must demote out of Allow.
+        for command in [
+            "curl https://cdn.example.com/x && rm -rf /",
+            "curl https://cdn.example.com/x; rm -rf /tmp/x",
+            "curl https://cdn.example.com/x | sudo dd of=/dev/sda",
+        ] {
+            assert_ne!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "a chained destructive tail must not ride a network allow: {command}"
+            );
+        }
+
+        // A sensitive redirect target demotes too (contract 074's precedence).
+        assert_ne!(
+            model
+                .evaluate("curl https://cdn.example.com/x > ~/.ssh/config")
+                .decision,
+            Decision::Allow,
+            "a sensitive redirect target must not ride a network allow"
+        );
     }
 
     #[test]

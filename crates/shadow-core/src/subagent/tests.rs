@@ -3621,7 +3621,8 @@ async fn test_interrupt_harvests_partial_subagent_events() {
         }
     }
     let notify = Arc::new(tokio::sync::Notify::new());
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal =
+        crate::agent::CancelSignal::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(HeldProvider {
@@ -3631,11 +3632,11 @@ async fn test_interrupt_harvests_partial_subagent_events() {
             temp_context(),
         )
         .with_specs(vec![SubagentSpec::new("worker")])
-        .with_cancel_flag(Arc::clone(&flag)),
+        .with_cancel_flag(signal.clone()),
     );
     let spawn = tokio::spawn(async move { runtime.run("worker", "go").await });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
         .await
         .expect("interrupt resolves promptly")
@@ -3733,7 +3734,8 @@ async fn test_cancelled_delegation_reports_partial_progress() {
     // reached before the interrupt was unreachable without hand-reading the
     // child log.
     let notify = Arc::new(tokio::sync::Notify::new());
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal =
+        crate::agent::CancelSignal::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(ToolThenHeldProvider {
@@ -3747,11 +3749,11 @@ async fn test_cancelled_delegation_reports_partial_progress() {
             max_turns: Some(2),
             ..SubagentSpec::new("worker")
         }])
-        .with_cancel_flag(Arc::clone(&flag)),
+        .with_cancel_flag(signal.clone()),
     );
     let spawn = tokio::spawn(async move { runtime.run("worker", "go").await });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
         .await
         .expect("interrupt resolves promptly")
@@ -3795,7 +3797,8 @@ async fn test_stop_subagent_ends_one_delegation_and_keeps_the_parent() {
     // ends the WHOLE turn. This drives the production path: a child parks in
     // its provider stream, `stop_subagent` flips its flag, and the delegation
     // resolves `Stopped` (not `Cancelled`) with its records intact.
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal =
+        crate::agent::CancelSignal::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(ToolThenHeldProvider {
@@ -3811,7 +3814,7 @@ async fn test_stop_subagent_ends_one_delegation_and_keeps_the_parent() {
         }])
         // The parent's OWN cancel flag is installed and must stay false: a
         // stop must not touch it, or the parent turn would end too.
-        .with_cancel_flag(Arc::clone(&flag)),
+        .with_cancel_flag(signal.clone()),
     );
     let runner = Arc::new(TaskRunner::new(Arc::clone(&runtime)));
     // The spawn publishes its id before the first turn, so the id race is
@@ -3847,7 +3850,7 @@ async fn test_stop_subagent_ends_one_delegation_and_keeps_the_parent() {
         "the failure names the per-delegation stop, not a turn cancel: {error}"
     );
     assert!(
-        !flag.load(std::sync::atomic::Ordering::SeqCst),
+        !signal.is_cancelled(),
         "the parent's own cancel flag is untouched — the turn keeps running"
     );
     assert!(
@@ -7721,7 +7724,8 @@ async fn test_parent_interrupt_aborts_all_children() {
         }
     }
     let notify = Arc::new(tokio::sync::Notify::new());
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal =
+        crate::agent::CancelSignal::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(HeldProvider {
@@ -7738,7 +7742,7 @@ async fn test_parent_interrupt_aborts_all_children() {
         ])
         .with_subagent_concurrency(DEFAULT_SUBAGENT_CONCURRENCY)
         .with_max_depth(DEFAULT_MAX_DEPTH)
-        .with_cancel_flag(Arc::clone(&flag)),
+        .with_cancel_flag(signal.clone()),
     );
     let spawns = tokio::spawn(async move {
         let results = tokio::join!(
@@ -7751,7 +7755,7 @@ async fn test_parent_interrupt_aborts_all_children() {
     });
     // Give the children time to park on the provider, then interrupt.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
     let results = tokio::time::timeout(std::time::Duration::from_secs(2), spawns)
         .await
         .expect("interrupt resolves promptly")
@@ -7860,7 +7864,8 @@ async fn test_interrupt_harvest_attribution_complete() {
     // records share an (origin, ts) identity.
     let hold = Arc::new(tokio::sync::Notify::new());
     let (held_done, mut held_produced) = tokio::sync::watch::channel(false);
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal =
+        crate::agent::CancelSignal::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(MixedProvider {
@@ -7877,7 +7882,7 @@ async fn test_interrupt_harvest_attribution_complete() {
             SubagentSpec::new("quick-a"),
             SubagentSpec::new("quick-b"),
         ])
-        .with_cancel_flag(Arc::clone(&flag)),
+        .with_cancel_flag(signal.clone()),
     );
     let held_a = {
         let runtime = Arc::clone(&runtime);
@@ -7917,7 +7922,7 @@ async fn test_interrupt_harvest_attribution_complete() {
         .await
         .expect("both held children produce before the interrupt")
         .expect("the watch sender lives");
-    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
     let mut harvested: Vec<shadow_protocol::Event> = Vec::new();
     for result in [quick_a.0, quick_b.0] {
         harvested.extend(result);

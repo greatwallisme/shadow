@@ -21,7 +21,7 @@ use shadow_core::toolkit::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::error::LspError;
-use crate::manager::{LspManager, OpenDocument, path_for_uri};
+use crate::manager::{LspRouter, OpenDocument, path_for_uri};
 use crate::protocol::{CallHierarchyItem, DocumentSymbol, Location, Position, WorkspaceSymbol};
 
 /// The total output budget (contract 203 已定决策): beyond it the output
@@ -98,7 +98,7 @@ struct Args {
 /// The single `lsp` tool.
 pub struct LspTool {
     definition: ToolDefinition,
-    manager: Arc<LspManager>,
+    manager: Arc<LspRouter>,
 }
 
 impl std::fmt::Debug for LspTool {
@@ -110,7 +110,7 @@ impl std::fmt::Debug for LspTool {
 impl LspTool {
     /// Builds the tool over a manager.
     #[must_use]
-    pub fn new(manager: Arc<LspManager>) -> Self {
+    pub fn new(manager: Arc<LspRouter>) -> Self {
         Self {
             definition: ToolDefinition {
                 name: "lsp".to_owned(),

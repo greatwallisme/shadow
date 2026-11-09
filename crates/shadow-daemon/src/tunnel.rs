@@ -26,11 +26,11 @@ pub struct TunnelHandle {
     /// The daemon ID (32 hex chars).
     pub id: String,
     /// Channel to send browser connections to the tunnel owner.
-    pub browser_tx: mpsc::Sender<(
-        TcpStream,
-        String,
-        std::sync::Arc<crate::relay::BrowserCounts>,
-    )>,
+    ///
+    /// The payload carries a [`crate::relay::BrowserLease`] rather than a
+    /// bare id: the lease owns the counter decrement, so the slot is released
+    /// exactly once whichever side of the handoff ends the connection.
+    pub browser_tx: mpsc::Sender<(TcpStream, crate::relay::BrowserLease)>,
     /// Remote address of the shadow daemon client (for debugging only).
     pub client_addr: std::net::SocketAddr,
 }

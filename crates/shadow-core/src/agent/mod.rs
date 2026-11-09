@@ -16,7 +16,7 @@ use shadow_provider::{
 };
 use thiserror::Error;
 
-use crate::context::{ContextManager, MessageStore};
+use crate::context::{MessageStore, PrefixLedger};
 use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint};
 use crate::toolkit::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
 mod compaction;
@@ -256,6 +256,21 @@ struct CancelFlag {
     /// Monotonic cancel generation; guards `reset` from undoing a newer
     /// `cancel` the in-flight turn has not yet observed.
     epoch: Arc<AtomicUsize>,
+    /// Edge wake-up for the flag.
+    ///
+    /// The flag is LEVEL-triggered (a late waiter still sees a cancel that
+    /// arrived early), which is what the protocol wants; but a level cannot
+    /// WAKE anyone. Every cancel-aware await therefore used to poll: a 20 ms
+    /// `sleep` loop in `wait_cancelled` and a 50 ms interval in
+    /// `cancel_poller`. Each such await woke a timer forever, even when
+    /// nothing was cancelled — pure idle wake-ups on the single-core CPU
+    /// budget, and up to one poll interval of latency on the cancel itself.
+    ///
+    /// Notify supplies the missing edge: `notify_waiters` on every cancel
+    /// wakes the waiters that are parked NOW, and the flag read on entry
+    /// covers everyone that arrives later. Together they give a zero-poll
+    /// wait with unchanged level semantics.
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl CancelFlag {
@@ -265,6 +280,9 @@ impl CancelFlag {
     fn cancel(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(true, Ordering::SeqCst);
+        // Wake everyone parked in a cancel-aware await. `notify_waiters`
+        // (not `notify_one`) because every waiter observes the same state.
+        self.notify.notify_waiters();
     }
 
     /// Clears a previous cancel so the loop can be driven again. The clear is
@@ -286,11 +304,12 @@ impl CancelFlag {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// A clone of the flag, so a driver can interrupt an in-flight turn
-    /// without borrowing the loop (contract 048) and the tool layer unwinds
-    /// a parked approval on interrupt (contract 153).
-    fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+    /// The raw flag plus its wake-up edge, for a cancel-aware `select!`.
+    fn signal(&self) -> CancelSignal {
+        CancelSignal {
+            cancelled: Arc::clone(&self.cancelled),
+            notify: Arc::clone(&self.notify),
+        }
     }
 
     /// A standalone cancel handle sharing this flag and epoch (contract
@@ -298,8 +317,88 @@ impl CancelFlag {
     fn handle(&self) -> CancelHandle {
         CancelHandle {
             cancelled: Arc::clone(&self.cancelled),
+            notify: Arc::clone(&self.notify),
             epoch: Arc::clone(&self.epoch),
         }
+    }
+}
+
+/// A cancel flag plus its wake-up edge: what a cancel-aware `select!` needs.
+///
+/// Level semantics are preserved — [`Self::is_cancelled`] answers "was a
+/// cancel requested at any point", so a waiter that arrives AFTER the cancel
+/// still sees it. The `Notify` only supplies the MISSING half: an already-parked
+/// waiter is woken immediately instead of discovering the flag up to one poll
+/// interval later.
+#[derive(Debug, Clone)]
+pub struct CancelSignal {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelSignal {
+    /// Requests cancellation through this signal.
+    ///
+    /// Plain store + wake, WITHOUT the epoch advance: this is the driver-facing
+    /// signal, and the generation guard exists only to protect [`CancelHandle`]
+    /// from a racing `reset`. A driver that needs the guarded protocol uses the
+    /// handle (rpc concurrent dispatch); a driver interrupting a turn it owns
+    /// uses this.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// A signal over an externally owned flag and its wake-up edge.
+    ///
+    /// For the slots whose flag is minted elsewhere (`SubagentRuntime`'s
+    /// per-delegation stop entry): the runtime owns both halves so it can fire
+    /// the edge when it sets the flag, and the waiting face only reads.
+    #[must_use]
+    pub(crate) fn from_shared(
+        cancelled: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self { cancelled, notify }
+    }
+
+    /// A signal over an externally minted flag, for tests and harnesses that
+    /// drive cancellation directly.
+    ///
+    /// The notify is private to this signal, so [`Self::cancel`] wakes its own
+    /// waiters; nothing outside can flip the level without going through the
+    /// signal. Production wiring always arrives through
+    /// [`AgentLoop::cancel_signal`], where the driver and the waiters share the
+    /// loop's own notify.
+    #[must_use]
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Whether cancellation has been requested (level-triggered).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once a cancel is requested — immediately when one already was.
+    ///
+    /// The double flag read around `notified()` closes the race where the
+    /// cancel lands between the first read and the future's registration;
+    /// `notify_waiters` takes no permit, so a missed notification is not
+    /// latched anywhere and the second read is what covers it.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -313,6 +412,7 @@ impl CancelFlag {
 pub struct CancelHandle {
     cancelled: Arc<AtomicBool>,
     epoch: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl CancelHandle {
@@ -323,12 +423,22 @@ impl CancelHandle {
     pub fn cancel(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     /// Whether cancellation was requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The flag plus its wake-up edge, for a cancel-aware `select!`.
+    #[must_use]
+    pub fn signal(&self) -> CancelSignal {
+        CancelSignal {
+            cancelled: Arc::clone(&self.cancelled),
+            notify: Arc::clone(&self.notify),
+        }
     }
 }
 
@@ -349,6 +459,7 @@ impl CancelHandle {
 #[derive(Debug, Clone, Default)]
 pub struct RoundCancel {
     cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl RoundCancel {
@@ -361,6 +472,7 @@ impl RoundCancel {
     /// Requests cancellation of this round.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     /// Whether this round was asked to cancel.
@@ -369,9 +481,13 @@ impl RoundCancel {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// The raw flag, for the round's own `select!` (the loop never stores it).
-    fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+    /// The flag plus its wake-up edge, for the round's own `select!` (the loop
+    /// never stores it).
+    fn signal(&self) -> CancelSignal {
+        CancelSignal {
+            cancelled: Arc::clone(&self.cancelled),
+            notify: Arc::clone(&self.notify),
+        }
     }
 }
 
@@ -638,7 +754,7 @@ impl AgentLoop {
         let cancel = CancelFlag::default();
         // The turn's cancel flag reaches the tool layer (contract 153): a
         // parked approval must unwind when the turn is interrupted.
-        let _unused = context.cancel().set(cancel.flag());
+        let _unused = context.cancel().set(cancel.signal());
         // The window/output pair comes from the provider's capability table
         // (the compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no constants of its own. The pair feeds the
@@ -660,7 +776,7 @@ impl AgentLoop {
                 context,
                 Arc::new(SystemClock),
             ),
-            prefix: PrefixState::new(Arc::new(ContextManager::new(
+            prefix: PrefixState::new(Arc::new(PrefixLedger::new(
                 capability_window,
                 capability_max_output,
             ))),
@@ -843,7 +959,7 @@ impl AgentLoop {
     /// half would run threshold judgements on the birth budget (shadow-147;
     /// contract 144 revision 2026-09-26 review fix F3).
     fn rebuild_budget(&mut self, context_window: u64, max_output_tokens: u64) {
-        self.prefix.set_manager(Arc::new(ContextManager::new(
+        self.prefix.set_manager(Arc::new(PrefixLedger::new(
             context_window,
             max_output_tokens,
         )));
@@ -913,7 +1029,7 @@ impl AgentLoop {
     /// Installs a prefix-stability manager (contract 039). Tests wire a shared
     /// manager so the loop's wire prefix and fingerprint are observable.
     #[must_use]
-    pub fn with_context_manager(mut self, manager: Arc<ContextManager>) -> Self {
+    pub fn with_context_manager(mut self, manager: Arc<PrefixLedger>) -> Self {
         self.prefix.set_manager(manager);
         self.publish_ctx_snapshot();
         self
@@ -957,7 +1073,7 @@ impl AgentLoop {
 
     /// The prefix-stability manager this loop builds requests through.
     #[must_use]
-    pub fn context_manager(&self) -> &ContextManager {
+    pub fn context_manager(&self) -> &PrefixLedger {
         self.prefix.manager()
     }
 
@@ -1032,7 +1148,16 @@ impl AgentLoop {
     ) -> Result<std::path::PathBuf, String> {
         let old = self.deps.context().cwd().get();
         self.deps.context().cwd().set(dir.clone());
-        let mut context = crate::prompt::collect_context(&dir);
+        // `collect_context` probes the platform tools with a blocking
+        // `thread::sleep` poll (up to ~2s per probed binary, two families), and
+        // this is an async fn: running it inline parks a tokio worker for
+        // seconds, stalling every other task on that worker. The blocking pool
+        // is the right home for it.
+        let collect_dir = dir.clone();
+        let mut context =
+            tokio::task::spawn_blocking(move || crate::prompt::collect_context(&collect_dir))
+                .await
+                .map_err(|error| format!("context collection failed: {error}"))?;
         context.date = self.frozen_session_date();
         self.prefix.recollect_environment(context);
         let hook_context = shadow_hooks::HookContext {
@@ -1135,13 +1260,18 @@ impl AgentLoop {
         self.cancel.cancel();
     }
 
-    /// A clone of the cancellation flag, so a driver can interrupt an in-flight
+    /// The session's cancel signal, so a driver can interrupt an in-flight
     /// [`Self::run_turn`] without borrowing the loop (contract 048): the rpc
-    /// loop stores a `cancel` line while the run future is pinned and flips
+    /// loop stores a `cancel` line while the run future is pinned and fires
     /// this signal, and the turn aborts at its next checkpoint.
+    ///
+    /// Returns the signal rather than the bare flag so firing it also wakes
+    /// every parked cancel-aware await. A bare `AtomicBool` is still readable
+    /// evidence of cancellation, but it cannot wake anyone — writing it
+    /// directly was how the old pollers came to exist.
     #[must_use]
-    pub fn cancel_signal(&self) -> Arc<AtomicBool> {
-        self.cancel.flag()
+    pub fn cancel_signal(&self) -> CancelSignal {
+        self.cancel.signal()
     }
 
     /// A cloneable cancel handle (contract 189): the concurrent rpc dispatch

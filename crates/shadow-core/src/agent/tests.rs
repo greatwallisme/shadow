@@ -3436,7 +3436,7 @@ fn interrupted_tool_round(cwd: &std::path::Path) -> AgentLoop {
 /// after the round begins).
 fn cancel_when(
     rx: tokio::sync::broadcast::Receiver<Event>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel: super::CancelSignal,
     wanted: fn(&EventKind) -> bool,
 ) -> tokio::task::JoinHandle<()> {
     cancel_when_after(rx, cancel, wanted, Duration::from_millis(50))
@@ -3446,7 +3446,7 @@ fn cancel_when(
 /// need a cancel that lands while a short tool is still running).
 fn cancel_when_after(
     mut rx: tokio::sync::broadcast::Receiver<Event>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel: super::CancelSignal,
     wanted: fn(&EventKind) -> bool,
     delay: Duration,
 ) -> tokio::task::JoinHandle<()> {
@@ -3454,7 +3454,7 @@ fn cancel_when_after(
         while let Ok(event) = rx.recv().await {
             if wanted(&event.kind) {
                 tokio::time::sleep(delay).await;
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancel.cancel();
                 return;
             }
         }
@@ -3720,6 +3720,71 @@ async fn test_cancel_interrupts_pending_stream() {
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "cancel lands inside the poll window, not on the next chunk"
+    );
+}
+
+/// The cancel wait must be EDGE-driven, not a poll loop.
+///
+/// `wait_cancelled` used to reload a plain `AtomicBool` every 20 ms. A flag
+/// alone cannot wake anyone, so every cancel-aware await — the provider
+/// connect race, the tool segment, the retry backoff, six compaction arms —
+/// armed a repeating timer for as long as it was parked, whether or not a
+/// cancel ever came. On the single-core CPU budget that is pure idle
+/// wake-ups, and it still left up to one interval of latency on the cancel
+/// itself.
+///
+/// Pinned structurally because "how often does this await wake" has no
+/// behavioural observable: the tests below it only prove the cancel ARRIVES.
+#[test]
+fn test_cancel_wait_is_edge_driven_structural() {
+    let turn = include_str!("turn.rs");
+    let start = turn
+        .find("pub(crate) async fn wait_cancelled(")
+        .expect("wait_cancelled present");
+    let end = turn[start..]
+        .find("\n}\n")
+        .map(|i| start + i)
+        .expect("wait_cancelled body end");
+    let body: String = turn[start..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for banned in ["tokio::time::sleep(", "tokio::time::interval(", ".load("] {
+        assert!(
+            !body.contains(banned),
+            "wait_cancelled must not poll ({banned}); the signal carries the \
+             wake-up edge: {body}"
+        );
+    }
+    assert!(
+        body.contains(".cancelled().await"),
+        "it must await the signal's edge: {body}"
+    );
+
+    // Same property for the tool-layer poller that serves the approval gate
+    // and the subagent runtime.
+    let toolkit = include_str!("../toolkit/mod.rs");
+    let poller = toolkit
+        .find("pub fn cancel_poller(")
+        .expect("cancel_poller present");
+    let poller_end = toolkit[poller..]
+        .find("\n}\n")
+        .map(|i| poller + i)
+        .expect("cancel_poller body end");
+    let poller_body: String = toolkit[poller..poller_end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !poller_body.contains("tokio::time::interval(")
+            && !poller_body.contains("tokio::time::sleep("),
+        "cancel_poller must not re-arm a timer: {poller_body}"
+    );
+    assert!(
+        poller_body.contains(".cancelled().await"),
+        "cancel_poller must await the signal's edge: {poller_body}"
     );
 }
 
@@ -5576,7 +5641,7 @@ async fn test_fingerprint_matches_wire_prefix() {
 
 #[test]
 fn test_agent_loop_uses_context_manager_wire_prefix() {
-    // The loop builds its request prefix through the ContextManager; it
+    // The loop builds its request prefix through the PrefixLedger; it
     // must not carry an independent fingerprint or schema rebuild path
     // (contract 039), and the standalone fnv1a copy is gone (contract 041).
     // Multi-file since the C1 decomposition: the loop text plus the turn
@@ -5591,15 +5656,15 @@ fn test_agent_loop_uses_context_manager_wire_prefix() {
     let non_test = non_test.as_str();
     assert!(
         non_test.contains("context_manager"),
-        "loop holds the ContextManager"
+        "loop holds the PrefixLedger"
     );
     assert!(
         non_test.contains("system_prompt"),
-        "system-prompt section hashed via ContextManager"
+        "system-prompt section hashed via PrefixLedger"
     );
     assert!(
         non_test.contains("tool_schema"),
-        "schema cached via ContextManager"
+        "schema cached via PrefixLedger"
     );
     assert!(
         !non_test.contains("fn fnv1a"),
@@ -10863,10 +10928,10 @@ impl crate::compaction::SummaryGenerator for HangingGenerator {
 
 /// Flips the cancel flag after `delay`, standing in for the operator's Esc (a
 /// test cannot borrow the loop while the round holds `&mut self`).
-fn cancel_after(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, delay: std::time::Duration) {
+fn cancel_after(signal: super::CancelSignal, delay: std::time::Duration) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        signal.cancel();
     });
 }
 
@@ -14161,7 +14226,7 @@ async fn test_cancel_settles_gate_as_deny() {
         result = &mut run => Some(result),
         () = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel.cancel();
             tokio::time::sleep(Duration::from_millis(400)).await;
         } => None,
     };
@@ -15562,7 +15627,7 @@ async fn test_seed_lazy_injected_from_events_resumes_dedup() {
 
 #[tokio::test]
 async fn test_prefix_survives_compaction_unchanged() {
-    // With the 158-layer prefix frozen into the ContextManager, a
+    // With the 158-layer prefix frozen into the PrefixLedger, a
     // compaction round must leave it byte-identical: the next request's
     // system message matches the pre-compaction one byte-for-byte
     // (contract 173 prefix-survival invariant; layer content never
@@ -18981,7 +19046,7 @@ async fn test_round_cancel_does_not_touch_the_session_or_the_delegations() {
     // the spinner's Esc.
     let (mut loop_, compactor, messages, seqs, _guard) = hanging_partial_round_loop();
     let session_flag = loop_.cancel_signal();
-    let session_before = session_flag.load(std::sync::atomic::Ordering::SeqCst);
+    let session_before = session_flag.is_cancelled();
     assert!(!session_before, "premise: the session flag starts clear");
     let round = super::RoundCancel::new();
     let waiter = round.clone();
@@ -19006,7 +19071,7 @@ async fn test_round_cancel_does_not_touch_the_session_or_the_delegations() {
         "the round honours its own token: {error}"
     );
     assert!(
-        !session_flag.load(std::sync::atomic::Ordering::SeqCst),
+        !session_flag.is_cancelled(),
         "the session flag (shared with the subagent runtime) was never armed"
     );
     assert!(round.is_cancelled(), "the round token was the one armed");

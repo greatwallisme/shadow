@@ -1254,7 +1254,7 @@ pub struct CallMeta {
     /// approval gate must unwind when the turn is interrupted, so the gate
     /// await races this flag. Set by `AgentLoop::new`; `None` in tests that
     /// build a context standalone (no cancellation then).
-    pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    pub cancel: std::sync::OnceLock<crate::agent::CancelSignal>,
 }
 
 /// Shared context handed to every tool invocation.
@@ -1619,7 +1619,7 @@ impl ToolContext {
     /// The owning turn's cancel flag cell (contract 153); empty on contexts
     /// built outside a turn.
     #[must_use]
-    pub fn cancel(&self) -> &std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> {
+    pub fn cancel(&self) -> &std::sync::OnceLock<crate::agent::CancelSignal> {
         &self.call.cancel
     }
 }
@@ -2688,36 +2688,23 @@ pub(crate) fn file_url(path: &std::path::Path) -> String {
 /// hand-rolling a sleep loop, so the poll cadence and the flag-read semantics
 /// cannot drift between sites.
 ///
-/// The cadence is the approval gate's documented coarse tick (50 ms,
-/// `MissedTickBehavior::Delay`): one tick of cancellation latency is
-/// invisible at interaction timescales, and `interval` does not accumulate
-/// backlog under load the way a sleep loop would.
+/// The wait is event-driven: the signal carries a wake-up edge, so the future
+/// resolves the moment a cancel lands instead of discovering it up to one poll
+/// tick later. It used to re-arm a 50 ms `interval` for the whole time it was
+/// parked, which woke a timer forever on an await that was usually never
+/// cancelled.
 #[must_use]
 pub fn cancel_poller(
-    flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    signal: Option<&crate::agent::CancelSignal>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-    match flag {
+    match signal {
         None => Box::pin(std::future::pending()),
-        Some(flag) => {
-            let flag = std::sync::Arc::clone(flag);
-            Box::pin(async move {
-                let mut tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                tick.tick().await; // interval fires immediately; skip the first tick
-                loop {
-                    tick.tick().await;
-                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        return;
-                    }
-                }
-            })
+        Some(signal) => {
+            let signal = signal.clone();
+            Box::pin(async move { signal.cancelled().await })
         }
     }
 }
-
-/// The cancel poller's coarse cadence (see [`cancel_poller`]): matched to
-/// the approval gate's documented tick, not a fresh tunable.
-const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The inverse of [`file_url`]: resolves a `Spilled` reference path (a
 /// `file://` URL carrying the encoder's percent-escaping) back to a local
@@ -3457,9 +3444,9 @@ mod tests {
         }
 
         assert!(
-            production
-                .contains("pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>"),
-            "cancel stays the OnceLock turn-cancel cell (contract 153)"
+            production.contains("pub cancel: std::sync::OnceLock<crate::agent::CancelSignal>"),
+            "cancel stays the OnceLock turn-cancel cell (contract 153); it now \
+             carries the wake-up edge as well as the level flag"
         );
         assert!(
             !production.contains(concat!("subagent_", "face: bool")),
