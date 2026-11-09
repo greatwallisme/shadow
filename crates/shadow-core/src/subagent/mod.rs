@@ -1217,8 +1217,13 @@ impl SubagentRuntime {
             }
         };
         let lifecycle_start = events.len();
+        // Resolve the child's transcript path BEFORE the id moves into the
+        // completion tail; the rows land via `close_run_log`, so the pointer is
+        // attached after that write (see `attach_transcript_pointer`).
+        let transcript = run_log_path(run_log.as_ref(), subagent_id.as_str());
         let finished = self.finish_gated(subagent_id, origin, now, events, result);
-        close_run_log(run_log.as_ref(), finished, lifecycle_start).await
+        let finished = close_run_log(run_log.as_ref(), finished, lifecycle_start).await;
+        attach_transcript_pointer(finished, transcript)
     }
 
     /// The cache-guard record when `fingerprint` drifts from the session's
@@ -2159,6 +2164,61 @@ async fn close_run_log(
         sink.flush().await;
     }
     finished
+}
+
+/// The child's run-log path, when the delegation was attributed enough to have
+/// one. Split from [`Self::run_gated`] so the transcript naming costs that
+/// function no lines.
+fn run_log_path(
+    run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
+    subagent_id: &str,
+) -> Option<std::path::PathBuf> {
+    run_log.and_then(|log| {
+        shadow_protocol::lock::lock(log)
+            .sink()
+            .path_for(subagent_id)
+    })
+}
+
+/// Appends the child's run-log path to a FAILED delegation's message.
+///
+/// A delegation that dies inside the child loop (a provider error, an
+/// interrupt, the whole-run clock) leaves its full transcript on disk even
+/// though its final answer never arrives. Naming that file turns "the child
+/// failed" into an actionable statement: the caller can read exactly what the
+/// child produced before it died — which is how a review finder's twelve
+/// findings were recovered after its final `report_findings` call was cut
+/// mid-stream.
+///
+/// Only a `Some` path on the failure arm is annotated. A success carries no
+/// pointer (its answer IS the deliverable), and an unattributed spawn never
+/// writes a run log, so it must not name a file that does not exist.
+fn attach_transcript_pointer(
+    finished: Result<(Vec<Event>, String), SubagentError>,
+    transcript: Option<std::path::PathBuf>,
+) -> Result<(Vec<Event>, String), SubagentError> {
+    let (Some(path), Err(_)) = (transcript, &finished) else {
+        return finished;
+    };
+    // Only a path the writer actually produced is worth naming: a store that
+    // refused the rows leaves nothing to read, and pointing at it would be
+    // worse than silence.
+    if !path.exists() {
+        return finished;
+    }
+    let pointer = format!("full transcript: {}", path.display());
+    match finished {
+        // `finished` is known to be Err here: the `let ... else` above took
+        // the only Ok path out.
+        Ok(_) => finished,
+        Err(SubagentError::FailedWithRecords { records, error }) => {
+            Err(SubagentError::FailedWithRecords {
+                records,
+                error: format!("{error}\n{pointer}"),
+            })
+        }
+        Err(other) => Err(SubagentError::Failed(format!("{other}\n{pointer}"))),
+    }
 }
 
 /// The run-log window ticker (contract 213 live view): lands the child

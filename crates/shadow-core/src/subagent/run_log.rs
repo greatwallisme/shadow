@@ -133,6 +133,26 @@ impl RunLogSink {
         self.send_batch(rows, false);
     }
 
+    /// The run-log file path for `subagent_id`, or `None` when no session
+    /// identity was ever wired.
+    ///
+    /// The layout is contract 211's: `sessions/<session_id>/subagents/<id>.jsonl`
+    /// under the store root. Derived here (rather than re-joined by callers)
+    /// so the failure face and the writer cannot disagree about where a
+    /// child's transcript lives — the whole point of naming this path to an
+    /// operator is that following it actually opens the file.
+    #[must_use]
+    pub fn path_for(&self, subagent_id: &str) -> Option<std::path::PathBuf> {
+        let session = shadow_protocol::lock::read(&self.session_id).clone()?;
+        Some(
+            self.store
+                .sessions_dir()
+                .join(session)
+                .join("subagents")
+                .join(format!("{subagent_id}.jsonl")),
+        )
+    }
+
     /// Queues one batch, choosing between shedding and blocking (2026-10-22
     /// review fixes).
     ///

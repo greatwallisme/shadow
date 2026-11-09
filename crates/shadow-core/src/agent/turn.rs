@@ -353,19 +353,27 @@ pub(super) fn rounds_since_todo_touch_next(current: u32, touched: bool) -> u32 {
 pub(super) const STREAM_RETRY_BUDGET: u32 = 3;
 
 /// True when a provider stream-phase failure is transient (contract 216):
-/// the idle kill, a mid-stream transport error, or a 5xx — the same
-/// transport+server family codex's `is_retryable` lets the stream loop
-/// re-send. Everything else fails the turn through the ordinary error
-/// face: 4xx / auth / in-band 200 error bodies are the upstream refusing
-/// the request (a re-send repeats the refusal), and the typed overflow
-/// families have their own recovery chains.
+/// the idle kill, a mid-stream transport error, a 5xx, or a tool-call
+/// argument payload CUT mid-stream — the same transport+server family
+/// codex's `is_retryable` lets the stream loop re-send. Everything else
+/// fails the turn through the ordinary error face: 4xx / auth / in-band 200
+/// error bodies are the upstream refusing the request (a re-send repeats the
+/// refusal), and the typed overflow families have their own recovery chains.
+///
+/// [`ProviderError::TruncatedToolArguments`] belongs here because the wire
+/// stopped, not the model: replaying the byte-identical request can produce a
+/// complete payload. Its sibling [`ProviderError::BadFrame`] does NOT — a
+/// completed-but-malformed tool call is the model's own output, so a replay
+/// reproduces it (see `shadow_provider::tool_args` for the split).
 fn is_transient_stream_error(error: &ProviderError) -> bool {
     match error {
         ProviderError::Upstream { status: 0, message } => {
             message == shadow_provider::STREAM_IDLE_MESSAGE
         }
         ProviderError::Upstream { status, .. } => (500..=599).contains(status),
-        ProviderError::Network(_) => true,
+        // A cut tool-argument payload rides the same transport family: the
+        // wire stopped, not the model.
+        ProviderError::Network(_) | ProviderError::TruncatedToolArguments { .. } => true,
         _ => false,
     }
 }
@@ -1371,6 +1379,62 @@ impl AgentLoop {
                             }
                             () = tokio::time::sleep(wait) => {}
                         }
+                    }
+                    // Retry budget exhausted on a CUT tool-argument payload:
+                    // do not kill the turn. The model never saw why its call
+                    // vanished, so give it the one piece of information that
+                    // lets it act — its JSON arguments were cut mid-stream and
+                    // it should resend with a smaller payload. Without this
+                    // arm the turn dies and the model has no second chance
+                    // (the failure mode that lost a review finder's whole
+                    // batch when its 6915-character `report_findings` payload
+                    // was truncated).
+                    //
+                    // Only the truncation class reaches here: `BadFrame` (the
+                    // model's own malformed output) still fails the turn
+                    // through the ordinary arm, because telling the model to
+                    // "resend smaller" would not fix invalid JSON.
+                    Err(LoopError::Provider(
+                        truncated @ ProviderError::TruncatedToolArguments { .. },
+                    )) => {
+                        // Observability first: the operator sees the cut even
+                        // though the turn continues.
+                        let message = truncated.to_string();
+                        let class = classify_loop_error(&LoopError::Provider(truncated));
+                        self.emit_event(
+                            events,
+                            Event {
+                                seq: next_seq(events),
+                                ts: self.deps.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::Error {
+                                    kind: class.clone(),
+                                    message,
+                                },
+                                origin: None,
+                            },
+                        )
+                        .await;
+                        // The correction rides an assistant turn so the next
+                        // request never produces a `[user, user]` adjacency
+                        // (contract 099), and its text tells the model what to
+                        // do next: resend a smaller payload. A harness-authored
+                        // assistant message is the one shape every adapter
+                        // serializes legally.
+                        self.prefix.messages_mut().push(ChatMessage::text(
+                            "assistant",
+                            format!(
+                                "{}{}] The tool call's JSON arguments were cut mid-stream, so \
+                                 the call never reached the tool. Resend the same call with a \
+                                 smaller payload (split a large batch into several calls); a \
+                                 fully-formed JSON payload will go through.",
+                                Self::FAILURE_PLACEHOLDER_PREFIX,
+                                class,
+                            ),
+                        ));
+                        self.prefix.messages_mut().mark_sent();
+                        self.publish_ctx_snapshot();
+                        // Continue the loop: the model gets another turn.
                     }
                     Err(error) => {
                         // A stream/provider failure surfaces as an error event
@@ -3920,10 +3984,32 @@ impl AgentLoop {
 
 #[cfg(test)]
 mod tests {
-    use super::interrupted_outcomes;
+    use super::{interrupted_outcomes, is_transient_stream_error};
     use crate::toolkit::{ToolCallOutcome, ToolCallRequest, ToolOrchestrator, ToolRegistry};
     use shadow_protocol::ToolResultRef;
+    use shadow_provider::ProviderError;
     use std::sync::Arc;
+
+    #[test]
+    fn test_truncated_tool_arguments_enters_the_stream_retry_face() {
+        // A tool-argument payload cut by the wire is retryable: replaying the
+        // byte-identical request can complete it. Its BadFrame sibling is the
+        // model's own bad output, so a replay reproduces it.
+        assert!(
+            is_transient_stream_error(&ProviderError::TruncatedToolArguments {
+                tool: "report_findings".to_owned(),
+                finish_reason: "<absent>".to_owned(),
+                detail: "expected `,` or `}`".to_owned(),
+            }),
+            "a cut tool-argument payload must reach the stream retry arm"
+        );
+        assert!(
+            !is_transient_stream_error(&ProviderError::BadFrame(
+                "tool `x` arguments are not valid JSON".to_owned()
+            )),
+            "a completed-but-malformed call must NOT be retried"
+        );
+    }
 
     #[test]
     fn test_interrupt_salvage_respects_aggregate_budget_197() {

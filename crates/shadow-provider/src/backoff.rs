@@ -13,17 +13,25 @@ use std::time::{Duration, Instant};
 use crate::error::ProviderError;
 
 /// True for transient errors a bounded retry can plausibly fix: rate limiting
-/// (429 / 503), transport failures, and the transient 5xx gateway family
+/// (429 / 503), transport failures, the transient 5xx gateway family
 /// (500 internal / 502 bad gateway / 504 gateway timeout — all classic
-/// "retry once, it was a blip" shapes). Permanent client errors (auth,
-/// invalid request, malformed frames) return false — retrying those only
-/// delays the inevitable failure. The three adapters share this single
+/// "retry once, it was a blip" shapes), and a stream cut mid-way through a
+/// tool call's arguments ([`ProviderError::TruncatedToolArguments`]: the wire
+/// stopped, not the model — replaying the same request can succeed).
+/// Permanent client errors (auth, invalid request, malformed frames) return
+/// false — retrying those only delays the inevitable failure, because a
+/// replay reproduces the same bytes. The three adapters share this single
 /// source; no adapter may keep a private copy (contract 091).
 #[must_use]
 pub fn is_retryable(error: &ProviderError) -> bool {
     matches!(
         error,
-        ProviderError::RateLimited { .. } | ProviderError::Network(_)
+        ProviderError::RateLimited { .. }
+            | ProviderError::Network(_)
+            // A tool-argument payload cut by the transport: the split from
+            // `BadFrame` is exactly what makes this retryable (see
+            // `crate::tool_args`).
+            | ProviderError::TruncatedToolArguments { .. }
     ) || matches!(
         error,
         ProviderError::Upstream { status, .. } if matches!(*status, 500 | 502 | 504)

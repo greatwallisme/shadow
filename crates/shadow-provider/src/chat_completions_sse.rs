@@ -46,6 +46,7 @@ where
         terminated: false,
         usage,
         require_usage,
+        finish_reason: None,
     };
     futures::stream::unfold(state, |mut state| async move {
         loop {
@@ -81,6 +82,7 @@ where
                     &mut state.tool_fragments,
                     state.usage,
                     &mut state.usage_emitted,
+                    &mut state.finish_reason,
                 ) {
                     Ok(chunks) => {
                         if !data.is_empty() {
@@ -115,7 +117,12 @@ where
                     // (e.g. a server that sends `[DONE]` without one, or just
                     // closes): flush any accumulated tool-call fragments so the
                     // requested call is not silently lost.
-                    let leftover = match flush_tool_fragments(&mut state.tool_fragments) {
+                    let leftover = match flush_tool_fragments(
+                        &mut state.tool_fragments,
+                        &crate::tool_args::FlushCause::from_finish_reason(
+                            state.finish_reason.as_deref(),
+                        ),
+                    ) {
                         Ok(leftover) => leftover,
                         Err(e) => {
                             state.terminated = true;
@@ -171,6 +178,15 @@ struct SseState<S> {
     /// request `include_usage` must not silently lose the cache-diagnostics
     /// turn (contract 052).
     require_usage: bool,
+    /// The last `finish_reason` spelling the stream reported, if any.
+    ///
+    /// Carried so a flush at end-of-stream can tell a CUT (`length`, or none
+    /// at all) from a COMPLETED-but-malformed tool call (`tool_calls`) — the
+    /// distinction that decides whether the error is retryable (see
+    /// [`crate::tool_args`]). Without it the two collapse into one permanent
+    /// `BadFrame`, which is how a transport truncation used to be reported as
+    /// an unretryable client defect.
+    finish_reason: Option<String>,
 }
 
 /// A single SSE `data:` payload parse result.
@@ -276,13 +292,19 @@ fn parse_data(
     tool_fragments: &mut BTreeMap<usize, ToolCallAccumulator>,
     usage: UsageMapper,
     usage_emitted: &mut bool,
+    finish_reason: &mut Option<String>,
 ) -> Result<Vec<ParsedChunk>, ProviderError> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
     if data == "[DONE]" {
         // Flush any tool-call fragments a server left without a finish_reason.
-        let mut out = flush_tool_fragments(tool_fragments)?;
+        // The recorded reason (if a chunk supplied one before `[DONE]`) is what
+        // separates a cut from the model's own malformed output.
+        let mut out = flush_tool_fragments(
+            tool_fragments,
+            &crate::tool_args::FlushCause::from_finish_reason(finish_reason.as_deref()),
+        )?;
         out.push(ParsedChunk::Done);
         return Ok(out);
     }
@@ -362,8 +384,15 @@ fn parse_data(
         {
             out.push(ParsedChunk::Emit(ProviderChunk::Text { text }));
         }
-        if choice.finish_reason.is_some() {
-            out.extend(flush_tool_fragments(tool_fragments)?);
+        if let Some(reason) = choice.finish_reason {
+            // Record before flushing: the verdict needs the reason, and a
+            // later end-of-stream flush (no further chunk) must still see the
+            // one an earlier chunk supplied.
+            *finish_reason = Some(reason.clone());
+            out.extend(flush_tool_fragments(
+                tool_fragments,
+                &crate::tool_args::FlushCause::from_finish_reason(Some(&reason)),
+            )?);
         }
     }
     Ok(out)
@@ -398,10 +427,14 @@ fn reasoning_text_of(delta: &SseDelta) -> Option<String> {
 ///
 /// Empty accumulated arguments mean the server sent no argument fragments
 /// (a no-argument call) and dispatch as JSON null. Non-empty arguments that
-/// fail to parse mean the stream was truncated mid-JSON; that surfaces as a
-/// bad-frame error instead of a null-arguments invocation.
+/// fail to parse are classified through [`crate::tool_args::verdict`]: a
+/// stream that COMPLETED (`finish_reason: "tool_calls"`) but carried bad JSON
+/// is the model's own output ([`ProviderError::BadFrame`]); a stream cut by
+/// `length` or with no finish reason at all had its output truncated mid-JSON
+/// ([`ProviderError::TruncatedToolArguments`], retryable).
 fn flush_tool_fragments(
     tool_fragments: &mut BTreeMap<usize, ToolCallAccumulator>,
+    cause: &crate::tool_args::FlushCause,
 ) -> Result<Vec<ParsedChunk>, ProviderError> {
     std::mem::take(tool_fragments)
         .into_iter()
@@ -409,12 +442,8 @@ fn flush_tool_fragments(
             let args: Value = if acc.arguments.is_empty() {
                 Value::Null
             } else {
-                serde_json::from_str(&acc.arguments).map_err(|e| {
-                    ProviderError::BadFrame(format!(
-                        "tool `{}` arguments truncated or malformed: {e}",
-                        acc.name
-                    ))
-                })?
+                serde_json::from_str(&acc.arguments)
+                    .map_err(|e| crate::tool_args::verdict(&acc.name, cause, &e.to_string()))?
             };
             Ok(ParsedChunk::Emit(ProviderChunk::ToolCall {
                 call_id: acc.id.unwrap_or_else(|| format!("call_{index}")),
@@ -714,6 +743,89 @@ mod tests {
             }
         }
         assert_eq!(usage, Some((8, 2)));
+    }
+
+    /// Collects the chunks of a fragment-only stream that ends WITHOUT a
+    /// finish reason (a server that just closed after the fragments).
+    #[tokio::test]
+    async fn test_tool_arguments_truncated_without_finish_reason() {
+        // The exact shape that killed a review finder in production: the
+        // stream stops mid-JSON with no finish_reason at all. It must be the
+        // RETRYABLE truncation, not the permanent BadFrame.
+        let chunks = collect_sse(
+            &[r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"report_findings","arguments":"{\"level\":\"high\",\"findings\":["}}]}}]}"#],
+            openai_usage,
+            false,
+        )
+        .await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("a cut argument payload surfaces");
+        assert!(
+            matches!(error, ProviderError::TruncatedToolArguments { .. }),
+            "a stream cut without a finish reason is a truncation, got {error:?}"
+        );
+        assert!(
+            crate::backoff::is_retryable(error),
+            "a cut must be retryable: {error:?}"
+        );
+    }
+
+    /// `finish_reason: "length"` is an explicit cut: retryable truncation.
+    #[tokio::test]
+    async fn test_tool_arguments_truncated_by_length_finish_reason() {
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"report_findings","arguments":"{\"level\":"}}]}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("a length cut surfaces");
+        assert!(
+            matches!(
+                error,
+                ProviderError::TruncatedToolArguments {
+                    finish_reason,
+                    ..
+                } if finish_reason == "length"
+            ),
+            "a length cut names its cause, got {error:?}"
+        );
+        assert!(crate::backoff::is_retryable(error));
+    }
+
+    /// `finish_reason: "tool_calls"` with bad JSON is the MODEL's own output:
+    /// permanent, never retried.
+    #[tokio::test]
+    async fn test_malformed_tool_arguments_with_tool_calls_finish_is_bad_frame() {
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"report_findings","arguments":"{not json"}}]}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("malformed arguments surface");
+        assert!(
+            matches!(error, ProviderError::BadFrame(_)),
+            "a completed-but-malformed call is BadFrame, got {error:?}"
+        );
+        assert!(
+            !crate::backoff::is_retryable(error),
+            "a model-side malformed call must never be retried"
+        );
     }
 
     #[tokio::test]

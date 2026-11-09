@@ -2792,6 +2792,27 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - Minimal 工具 schema 用单行描述：值等于该工具 search_hint 且短于完整 prompt
     - Minimal 工具清单收窄为六核心件：集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/TaskCreate/TaskUpdate/TaskGet/TaskList/web_search/web_fetch
 
+### Rule: subagent-failure-transcript-pointer — 子代理失败时回传运行日志路径
+
+场景: 子代理失败的结果文本携带可读的运行日志路径
+  标签: critical
+  测试:
+    过滤: test_failed_subagent_names_its_run_log_path
+    过滤: test_successful_subagent_reports_no_path
+  层级: 集成
+  假设 一次委派在子代理内部失败（provider 错误、被终止、超时），该子代理有归属的 `parent_call_id` 因而写了自己的运行日志；以及一次正常成功的委派
+  当 父 agent 收到 `task` 工具的返回值
+  那么 失败结果文本里出现该子代理运行日志的路径（形如 `sessions/<父会话>/subagents/<子代理>.jsonl`），且该路径在报告时**确实存在**；成功结果不携带该路径（不制造无意义的噪声）
+
+场景: 没有归属的 spawn 不伪造路径
+  标签: critical
+  测试:
+    过滤: test_unattributed_spawn_reports_no_run_log_path
+  层级: 单元
+  假设 一次 spawn 没有 `parent_call_id`（因而不写运行日志）
+  当 该 spawn 失败
+  那么 结果文本不携带任何路径——宁缺勿伪造一条指向不存在文件的路径
+
 ### Rule: subagent-budget-and-harvest — 子代理预算与部分结果收割（contract 208 收编）
 
 场景: task 工具免受 orchestrator 外层超时截杀 等 6 项见证

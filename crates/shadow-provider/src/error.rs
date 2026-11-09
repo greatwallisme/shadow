@@ -50,11 +50,39 @@ pub enum ProviderError {
     /// The stream ended without delivering a usage chunk.
     #[error("stream ended without usage")]
     MissingUsage,
-    /// A stream frame could not be parsed (e.g. truncated tool-call JSON);
-    /// distinct from an upstream-reported error so callers can tell a broken
-    /// stream apart from a server error payload.
+    /// A stream frame could not be parsed (e.g. a non-JSON frame, invalid
+    /// UTF-8, an upstream error object delivered over HTTP 200). Called out
+    /// from [`ProviderError::TruncatedToolArguments`] on purpose: a malformed
+    /// frame is the MODEL's own bad output, so replaying the request would
+    /// reproduce it byte for byte. Distinct from an upstream-reported error
+    /// so callers can tell a broken stream apart from a server error payload.
     #[error("malformed stream frame: {0}")]
     BadFrame(String),
+    /// The stream ended MID-WAY THROUGH a tool call's JSON arguments — the
+    /// transport stopped (or the upstream truncated the frame) before the
+    /// arguments were complete. This is NOT a model defect, so replaying the
+    /// same request can succeed; it is therefore retryable, unlike
+    /// [`ProviderError::BadFrame`].
+    ///
+    /// How the two are told apart (see `crate::tool_args`): a stream that
+    /// completed with `finish_reason: "tool_calls"` but carried unparseable
+    /// arguments is the model's bad output ([`ProviderError::BadFrame`]); a
+    /// stream whose `finish_reason` is `"length"` or absent (a server that
+    /// only sent `[DONE]` or closed) had its output cut, which is this
+    /// variant. The termination signal is carried so the diagnostic says
+    /// which arm fired instead of leaving the operator to guess.
+    #[error(
+        "tool `{tool}` arguments truncated mid-stream (finish_reason: {finish_reason}): {detail}"
+    )]
+    TruncatedToolArguments {
+        /// The tool whose arguments were cut off.
+        tool: String,
+        /// The stream's termination signal: `"length"`, or `"<absent>"` when
+        /// the server gave none.
+        finish_reason: String,
+        /// The underlying JSON parse error.
+        detail: String,
+    },
     /// The circuit breaker is open; the request was rejected before dispatch.
     #[error("circuit breaker open (cooling down)")]
     CircuitOpen,

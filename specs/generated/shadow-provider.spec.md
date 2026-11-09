@@ -1035,6 +1035,39 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
     - usage 映射参数化：两边读数各自正确（解析器共享，映射参数化）
     - 思考字段的三种拼写与优先级：优先级是 `reasoning_content` 先；只有网关拼写也产出思考分片；镜像只在两个字符串拼写都缺席 时读取——同一帧绝不把同一段思考发两次；usage 帧去重为一条
 
+### Rule: provider-tool-args-truncation — 工具参数截断与畸形帧的判别
+
+场景: 输出被截断报可重试的截断错误
+  标签: critical
+  测试:
+    过滤: test_truncated_tool_arguments_is_retryable
+    过滤: test_tool_arguments_truncated_by_length_finish_reason
+    过滤: test_tool_arguments_truncated_without_finish_reason
+    过滤: test_anthropic_truncated_tool_arguments_is_retryable
+  层级: 单元
+  假设 一条流在工具调用参数中途结束：`finish_reason` 为 `length`，以及流压根没有给出 `finish_reason`（服务器只发 `[DONE]` 或直接关流）
+  当 解析到流末并冲刷累积的工具参数
+  那么 返回 `ProviderError::TruncatedToolArguments`（不是 `BadFrame`），且该变体被判为可重试——同一请求重放即可修复
+
+场景: 模型真吐坏 JSON 仍是不可重试的畸形帧
+  标签: critical
+  测试:
+    过滤: test_malformed_tool_arguments_with_tool_calls_finish_is_bad_frame
+    过滤: test_bad_frame_stays_non_retryable
+  层级: 单元
+  假设 流显式以 `finish_reason: tool_calls` 完成，但累积的参数不是合法 JSON（模型自身输出错误，非传输截断）
+  当 冲刷累积的工具参数
+  那么 仍返回 `ProviderError::BadFrame`，且可重试判定为假——重试只会重复同一个坏输出
+
+场景: 截断判别在两个适配器上是同一份实现
+  标签: critical
+  测试:
+    过滤: test_tool_args_flush_verdict_is_single_source
+  层级: 单元
+  假设 chat-completions 与 Anthropic 两个适配器各自的流解析
+  当 检查工具参数冲刷的判定入口
+  那么 两者共用同一判别函数（截断 vs 畸形的判据只有一处定义，不得各写一份）
+
 ### Rule: provider-request-body — 请求体构造
 
 场景: system 首条不丢 等 6 项见证

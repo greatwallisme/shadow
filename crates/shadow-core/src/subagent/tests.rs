@@ -8426,6 +8426,149 @@ impl Provider for FragmentedTextProvider {
 }
 
 #[tokio::test]
+async fn test_cut_tool_arguments_give_the_model_a_second_chance() {
+    // The retry budget is spent on the cut, so the turn must NOT die: the model
+    // gets a correction telling it to resend a smaller payload, and the next
+    // turn succeeds. This is the recovery that was missing when a review
+    // finder's 6915-character `report_findings` payload was truncated — the
+    // child died with its findings unreported.
+    let cut = || -> Vec<Result<ProviderChunk, ProviderError>> {
+        vec![Err(ProviderError::TruncatedToolArguments {
+            tool: "report_findings".to_owned(),
+            finish_reason: "<absent>".to_owned(),
+            detail: "expected `,` or `}` at line 1 column 6915".to_owned(),
+        })]
+    };
+    let provider: Arc<dyn Provider> = Arc::new(StalledThenRecoveredProvider::new(vec![
+        cut(),
+        cut(),
+        cut(),
+        vec![
+            Ok(ProviderChunk::Text {
+                text: "reported with a smaller payload".to_owned(),
+            }),
+            Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 10,
+                completion_tokens: 5,
+            }),
+        ],
+    ]));
+    let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
+    let (_events, result) = runtime
+        .run("general-purpose", "report your findings")
+        .await
+        .expect("the turn recovers instead of dying on the cut");
+    assert!(
+        result.contains("reported with a smaller payload"),
+        "the model got its second chance: {result}"
+    );
+}
+
+#[tokio::test]
+async fn test_successful_subagent_reports_no_path() {
+    // A success IS its deliverable: naming a transcript on it would be noise.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let session = store
+        .create("m", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    let session_cell = Arc::new(std::sync::RwLock::new(Some(session)));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(EchoProvider::default()),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("general-purpose")])
+        .with_run_log(super::RunLogSink::new(store, session_cell)),
+    );
+    let (_records, result) = runtime
+        .run("general-purpose", "work")
+        .await
+        .expect("the delegation succeeds");
+    assert!(
+        !result.contains("full transcript: "),
+        "a successful delegation carries no transcript pointer: {result}"
+    );
+}
+
+#[tokio::test]
+async fn test_unattributed_spawn_reports_no_run_log_path() {
+    // No `parent_call_id` means no run-log attribution: naming a path here
+    // would point at a file that never exists.
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(FailingProvider),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("general-purpose")]),
+    );
+    let error = runtime
+        .run("general-purpose", "work")
+        .await
+        .expect_err("the child fails");
+    assert!(
+        !error.to_string().contains("full transcript: "),
+        "an unattributed spawn must not fabricate a path: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_failed_subagent_names_its_run_log_path() {
+    // A delegation that dies inside the child loop leaves its full transcript
+    // on disk. Naming that file in the failure message is what lets the parent
+    // (or an operator) read back everything the child produced before it died
+    // — the recovery path for a final `report_findings` call cut mid-stream.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let session = store
+        .create("m", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    let session_cell = Arc::new(std::sync::RwLock::new(Some(session.clone())));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(FailingProvider),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("general-purpose")])
+        .with_run_log(super::RunLogSink::new(store.clone(), session_cell)),
+    );
+    let error = runtime
+        .run("general-purpose", "work")
+        .await
+        .expect_err("the child fails");
+    let message = match error {
+        crate::subagent::SubagentError::FailedWithRecords { records, error } => {
+            // The lifecycle records still travel with the failure.
+            assert!(!records.is_empty(), "records survive the failure");
+            error
+        }
+        other => panic!("expected a record-carrying failure, got {other:?}"),
+    };
+    assert!(
+        message.contains("full transcript: "),
+        "the failure names the child's transcript: {message}"
+    );
+    let path = message
+        .rsplit_once("full transcript: ")
+        .map(|(_, tail)| tail.trim())
+        .expect("the pointer is present");
+    // The point of naming a path is that following it works.
+    assert!(
+        std::path::Path::new(path).exists(),
+        "the named transcript actually exists: {path}"
+    );
+    let contents = std::fs::read_to_string(path).expect("the transcript is readable");
+    assert!(
+        contents.contains("shadow-subagent-log"),
+        "the file carries the subagent log header"
+    );
+}
+
+#[tokio::test]
 async fn test_run_log_written_producer_side_in_order() {
     // 2026-10-21 single-writer form: the runtime writes the child's run log
     // itself — start, the child's folded blocks (one line per block, not one

@@ -27,6 +27,7 @@ pub mod proxy;
 pub mod reduce;
 pub mod reliability;
 pub mod sse_frame;
+pub mod tool_args;
 
 pub use backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
 pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};

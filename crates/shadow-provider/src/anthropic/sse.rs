@@ -32,6 +32,7 @@ where
         usage_emitted: false,
         saw_stream_data: false,
         terminated: false,
+        stop_reason: None,
     };
     futures::stream::unfold(state, |mut state| async move {
         loop {
@@ -46,7 +47,12 @@ where
                     if !data.is_empty() {
                         state.saw_stream_data = true;
                     }
-                    match parse_data(&data, &mut state.tool_use, &mut state.usage_emitted) {
+                    match parse_data(
+                        &data,
+                        &mut state.tool_use,
+                        &mut state.usage_emitted,
+                        &mut state.stop_reason,
+                    ) {
                         Ok(chunks) => {
                             for chunk in chunks {
                                 state.pending.push_back(chunk);
@@ -74,8 +80,11 @@ where
                     // the invocation (contract 052, same policy as the shared
                     // chat-completions parser).
                     if !state.tool_use.is_empty() {
+                        let cause = crate::tool_args::FlushCause::from_finish_reason(
+                            state.stop_reason.as_deref(),
+                        );
                         for (index, acc) in std::mem::take(&mut state.tool_use) {
-                            match tool_call_chunk(acc, index) {
+                            match tool_call_chunk(acc, index, &cause) {
                                 Ok(chunk) => state.pending.push_back(chunk),
                                 Err(e) => {
                                     state.terminated = true;
@@ -122,6 +131,12 @@ struct SseState<S> {
     usage_emitted: bool,
     saw_stream_data: bool,
     terminated: bool,
+    /// The last `stop_reason` the stream reported (`message_delta.delta`), if
+    /// any. Anthropic's spelling of the chat-completions `finish_reason`; it
+    /// separates a CUT (`max_tokens`) from the model's own malformed tool
+    /// arguments (`tool_use`), which decides retryability (see
+    /// [`crate::tool_args`]).
+    stop_reason: Option<String>,
 }
 
 /// Minimal Anthropic streaming event shape.
@@ -144,7 +159,11 @@ enum AnthropicEvent {
     #[serde(rename = "content_block_stop")]
     ContentBlockStop { index: usize },
     #[serde(rename = "message_delta")]
-    MessageDelta { usage: Option<AnthropicUsage> },
+    MessageDelta {
+        #[serde(default)]
+        delta: Option<AnthropicDeltaStop>,
+        usage: Option<AnthropicUsage>,
+    },
     #[serde(rename = "message_stop")]
     MessageStop,
     #[serde(rename = "ping")]
@@ -186,6 +205,14 @@ struct AnthropicDelta {
     partial_json: Option<String>,
 }
 
+/// The `delta` object of a `message_delta` event: only `stop_reason` matters
+/// to the provider stream's truncation verdict.
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicDeltaStop {
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
 /// Accumulates one tool-use block's fragments between `content_block_start`
 /// and `content_block_stop` (same shape as the OpenAI adapter's accumulator).
 #[derive(Debug, Default)]
@@ -225,6 +252,7 @@ fn parse_data(
     data: &str,
     tool_use: &mut std::collections::BTreeMap<usize, ToolUseAccumulator>,
     usage_emitted: &mut bool,
+    stop_reason: &mut Option<String>,
 ) -> Result<Vec<ProviderChunk>, ProviderError> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -311,10 +339,21 @@ fn parse_data(
         }
         AnthropicEvent::ContentBlockStop { index } => {
             if let Some(acc) = tool_use.remove(&index) {
-                out.push(tool_call_chunk(acc, index)?);
+                // A block that closed normally is complete by construction, so
+                // malformed arguments here are the model's own output.
+                out.push(tool_call_chunk(
+                    acc,
+                    index,
+                    &crate::tool_args::FlushCause::Completed,
+                )?);
             }
         }
-        AnthropicEvent::MessageDelta { usage } => {
+        AnthropicEvent::MessageDelta { delta, usage } => {
+            // Record the termination signal first: a later `message_stop` flush
+            // needs it to tell a cut (`max_tokens`) from a completed tool block.
+            if let Some(stop) = delta.and_then(|d| d.stop_reason) {
+                *stop_reason = Some(stop);
+            }
             // Server-tool streams restate the full usage (including the
             // input-side cache fields) here. The restatement only becomes a
             // chunk when no earlier frame carried the input side — the core
@@ -331,8 +370,9 @@ fn parse_data(
         // `message_stop` flushes any tool blocks still open when a stream is
         // truncated before their `content_block_stop`.
         AnthropicEvent::MessageStop => {
+            let cause = crate::tool_args::FlushCause::from_finish_reason(stop_reason.as_deref());
             for (index, acc) in std::mem::take(tool_use) {
-                out.push(tool_call_chunk(acc, index)?);
+                out.push(tool_call_chunk(acc, index, &cause)?);
             }
         }
         // `ping` is a keep-alive and carries nothing the provider stream needs;
@@ -357,16 +397,16 @@ fn parse_data(
 /// fail to parse mean the stream was truncated mid-JSON; that surfaces as a
 /// bad-frame error instead of a null-arguments invocation (same policy as
 /// the OpenAI adapter).
-fn tool_call_chunk(acc: ToolUseAccumulator, index: usize) -> Result<ProviderChunk, ProviderError> {
+fn tool_call_chunk(
+    acc: ToolUseAccumulator,
+    index: usize,
+    cause: &crate::tool_args::FlushCause,
+) -> Result<ProviderChunk, ProviderError> {
     let args: Value = if acc.arguments.is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&acc.arguments).map_err(|e| {
-            ProviderError::BadFrame(format!(
-                "tool `{}` arguments truncated or malformed: {e}",
-                acc.name
-            ))
-        })?
+        serde_json::from_str(&acc.arguments)
+            .map_err(|e| crate::tool_args::verdict(&acc.name, cause, &e.to_string()))?
     };
     let call_id = if acc.id.is_empty() {
         format!("call_{index}")
@@ -405,6 +445,57 @@ mod tests {
             .map(|p| Ok(Bytes::from(format!("data: {p}\n\n").to_owned())))
             .collect::<Vec<_>>();
         futures::stream::iter(chunks)
+    }
+
+    /// A tool block cut by `max_tokens` is the RETRYABLE truncation.
+    #[tokio::test]
+    async fn test_anthropic_truncated_tool_arguments_is_retryable() {
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"report_findings"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"findings\":["}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":89}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("a cut tool block surfaces");
+        assert!(
+            matches!(
+                error,
+                crate::error::ProviderError::TruncatedToolArguments {
+                    finish_reason,
+                    ..
+                } if finish_reason == "length"
+            ),
+            "max_tokens is the length cut, got {error:?}"
+        );
+        assert!(crate::backoff::is_retryable(error));
+    }
+
+    /// A normally-closed tool block with bad JSON is the model's own output:
+    /// permanent, never retried.
+    #[tokio::test]
+    async fn test_anthropic_malformed_tool_arguments_block_stop_is_bad_frame() {
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"report_findings"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("malformed arguments surface");
+        assert!(
+            matches!(error, crate::error::ProviderError::BadFrame(_)),
+            "a completed-but-malformed block is BadFrame, got {error:?}"
+        );
+        assert!(!crate::backoff::is_retryable(error));
     }
 
     #[test]
