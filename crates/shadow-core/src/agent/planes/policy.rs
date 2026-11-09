@@ -35,6 +35,15 @@ pub(crate) struct TurnPolicy {
     stream_retry_remaining: u32,
     /// The stop-hook suppression latch (contract 198's death-spiral guard).
     suppress_stop_hooks: OnceGate,
+    /// How many times this turn has already told the model its tool-call
+    /// arguments were cut and asked it to resend smaller.
+    ///
+    /// Bounded by [`crate::agent::turn::TRUNCATION_RECOVERY_CAP`] for the same
+    /// reason the stop-continuation chain is bounded: a model that keeps
+    /// producing an over-large payload must not loop the phase loop forever,
+    /// growing the store one frozen correction per pass. Reset at every turn
+    /// head with the rest of the policy.
+    truncation_recovery_used: usize,
 }
 
 impl TurnPolicy {
@@ -47,6 +56,7 @@ impl TurnPolicy {
             recovery: RecoveryGates::default(),
             stream_retry_budget,
             stream_retry_remaining: stream_retry_budget,
+            truncation_recovery_used: 0,
             suppress_stop_hooks: OnceGate::default(),
         }
     }
@@ -109,6 +119,23 @@ impl TurnPolicy {
     /// Whether this round may still re-send.
     pub(crate) fn may_retry(&self) -> bool {
         self.stream_retry_remaining > 0
+    }
+
+    /// Whether the truncation-recovery arm may still fire this turn.
+    ///
+    /// Separate from `may_retry` on purpose: that budget is per ROUND and
+    /// re-arms at every dispatch, while this one is per TURN and monotonic —
+    /// it is what bounds a model that truncates its payload on every single
+    /// round.
+    pub(crate) fn may_recover_truncation(&self) -> bool {
+        self.truncation_recovery_used < crate::agent::turn::TRUNCATION_RECOVERY_CAP
+    }
+
+    /// Spends one truncation recovery and returns the pass number the caller
+    /// reports (`1` for the first correction).
+    pub(crate) fn spend_truncation_recovery(&mut self) -> usize {
+        self.truncation_recovery_used += 1;
+        self.truncation_recovery_used
     }
 
     /// Spends one retry and returns the attempt number the `StreamRetried`

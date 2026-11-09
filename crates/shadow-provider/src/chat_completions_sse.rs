@@ -119,7 +119,7 @@ where
                     // requested call is not silently lost.
                     let leftover = match flush_tool_fragments(
                         &mut state.tool_fragments,
-                        &crate::tool_args::FlushCause::from_finish_reason(
+                        &crate::tool_args::FlushedSignal::from_finish_reason(
                             state.finish_reason.as_deref(),
                         ),
                     ) {
@@ -303,7 +303,7 @@ fn parse_data(
         // separates a cut from the model's own malformed output.
         let mut out = flush_tool_fragments(
             tool_fragments,
-            &crate::tool_args::FlushCause::from_finish_reason(finish_reason.as_deref()),
+            &crate::tool_args::FlushedSignal::from_finish_reason(finish_reason.as_deref()),
         )?;
         out.push(ParsedChunk::Done);
         return Ok(out);
@@ -391,7 +391,7 @@ fn parse_data(
             *finish_reason = Some(reason.clone());
             out.extend(flush_tool_fragments(
                 tool_fragments,
-                &crate::tool_args::FlushCause::from_finish_reason(Some(&reason)),
+                &crate::tool_args::FlushedSignal::from_finish_reason(Some(&reason)),
             )?);
         }
     }
@@ -434,7 +434,7 @@ fn reasoning_text_of(delta: &SseDelta) -> Option<String> {
 /// ([`ProviderError::TruncatedToolArguments`], retryable).
 fn flush_tool_fragments(
     tool_fragments: &mut BTreeMap<usize, ToolCallAccumulator>,
-    cause: &crate::tool_args::FlushCause,
+    signal: &crate::tool_args::FlushedSignal,
 ) -> Result<Vec<ParsedChunk>, ProviderError> {
     std::mem::take(tool_fragments)
         .into_iter()
@@ -443,7 +443,7 @@ fn flush_tool_fragments(
                 Value::Null
             } else {
                 serde_json::from_str(&acc.arguments)
-                    .map_err(|e| crate::tool_args::verdict(&acc.name, cause, &e.to_string()))?
+                    .map_err(|e| crate::tool_args::verdict(&acc.name, signal, &e.to_string()))?
             };
             Ok(ParsedChunk::Emit(ProviderChunk::ToolCall {
                 call_id: acc.id.unwrap_or_else(|| format!("call_{index}")),

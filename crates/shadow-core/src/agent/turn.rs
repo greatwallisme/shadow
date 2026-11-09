@@ -249,6 +249,17 @@ fn without_legacy_failure_bodies(messages: Vec<ChatMessage>) -> Vec<ChatMessage>
 /// refuses that failure mode by construction.
 pub(super) const STOP_CONTINUATION_CAP: usize = 5;
 
+/// How many times one turn may answer a cut tool-argument payload with a
+/// "resend smaller" correction.
+///
+/// The truncation-recovery arm keeps the turn alive instead of failing it, so
+/// it needs the same kind of bound `STOP_CONTINUATION_CAP` gives the hook
+/// continuation chain: a model that keeps producing an over-large payload
+/// would otherwise loop the phase loop forever, appending one frozen
+/// correction message per pass. Three matches the stream-retry budget: enough
+/// for a model that needs to split a batch twice, far short of a spin.
+pub(super) const TRUNCATION_RECOVERY_CAP: usize = 3;
+
 /// Builds the interrupted round's outcome list (contract 197): a call whose
 /// real outcome the witness captured keeps it; every UNCOMPLETED announced
 /// call gets the failed placeholder — the provider wire never sees an
@@ -375,6 +386,31 @@ fn is_transient_stream_error(error: &ProviderError) -> bool {
         // wire stopped, not the model.
         ProviderError::Network(_) | ProviderError::TruncatedToolArguments { .. } => true,
         _ => false,
+    }
+}
+
+/// Emits one `DebugTrace` event into the timeline.
+///
+/// `DebugTrace` is the non-terminal diagnostic channel: the TUI renders it as
+/// a trace line, `--debug` surfaces it, and `hook_face_for` maps it to NO hook
+/// face — so a recovery that keeps the turn alive never fires an operator's
+/// `StopFailure` hook and never paints a red error.
+fn debug_trace_event(
+    turn_id: &str,
+    ts: chrono::DateTime<chrono::Utc>,
+    seq: u64,
+    category: &str,
+    message: String,
+) -> Event {
+    Event {
+        seq,
+        ts,
+        turn_id: turn_id.to_owned(),
+        kind: EventKind::DebugTrace {
+            category: category.to_owned(),
+            message,
+        },
+        origin: None,
     }
 }
 
@@ -1396,45 +1432,74 @@ impl AgentLoop {
                     // "resend smaller" would not fix invalid JSON.
                     Err(LoopError::Provider(
                         truncated @ ProviderError::TruncatedToolArguments { .. },
-                    )) => {
-                        // Observability first: the operator sees the cut even
-                        // though the turn continues.
-                        let message = truncated.to_string();
+                    )) if self.policy.may_recover_truncation() => {
+                        let pass = self.policy.spend_truncation_recovery();
+                        let detail = truncated.to_string();
                         let class = classify_loop_error(&LoopError::Provider(truncated));
-                        self.emit_event(
-                            events,
-                            Event {
-                                seq: next_seq(events),
-                                ts: self.deps.now(),
-                                turn_id: turn_id.to_owned(),
-                                kind: EventKind::Error {
-                                    kind: class.clone(),
-                                    message,
-                                },
-                                origin: None,
-                            },
-                        )
-                        .await;
-                        // The correction rides an assistant turn so the next
-                        // request never produces a `[user, user]` adjacency
-                        // (contract 099), and its text tells the model what to
-                        // do next: resend a smaller payload. A harness-authored
-                        // assistant message is the one shape every adapter
-                        // serializes legally.
-                        self.prefix.messages_mut().push(ChatMessage::text(
-                            "assistant",
+                        // The operator needs to SEE the cut, but an `Error`
+                        // event is the terminal-failure vocabulary: the TUI
+                        // renders it red and `hook_face_for` maps it to
+                        // `StopFailure`, so an operator hook would fire on a
+                        // turn that then recovered. A `DebugTrace` carries the
+                        // same diagnostic into the timeline and `--debug`
+                        // without claiming the turn died.
+                        let trace = debug_trace_event(
+                            turn_id,
+                            self.deps.now(),
+                            next_seq(events),
+                            shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST,
                             format!(
-                                "{}{}] The tool call's JSON arguments were cut mid-stream, so \
-                                 the call never reached the tool. Resend the same call with a \
-                                 smaller payload (split a large batch into several calls); a \
-                                 fully-formed JSON payload will go through.",
-                                Self::FAILURE_PLACEHOLDER_PREFIX,
-                                class,
+                                "tool-argument truncation recovered (attempt \
+                                 {pass}/{TRUNCATION_RECOVERY_CAP}): {detail}"
                             ),
-                        ));
-                        self.prefix.messages_mut().mark_sent();
+                        );
+                        self.emit_event(events, trace).await;
+                        // Re-arm the round budget before the re-dispatch: this
+                        // request is a GENUINE new dispatch (contract 216
+                        // revision re-arms at every dispatch round), so a
+                        // following idle-timeout must still be re-sendable.
+                        // The overflow arm above does the same.
+                        self.policy.arm_round();
+                        // Reuse the failure-placeholder shape so the echo
+                        // guard recognizes it (contract 099/107: role-based
+                        // dedup below, and the `]`-terminated form the
+                        // recognizer matches). The instruction rides AFTER the
+                        // closed tag, inside the same message.
+                        let correction = format!(
+                            "{}{}] The tool call's JSON arguments were cut mid-stream, so the \
+                             call never reached the tool. Resend the same call with a smaller \
+                             payload (split a large batch into several calls); a fully-formed \
+                             JSON payload will go through.",
+                            Self::FAILURE_PLACEHOLDER_PREFIX,
+                            class,
+                        );
+                        // Role-based dedup, the exact rule
+                        // `inject_assistant_failure_placeholder` follows: two
+                        // consecutive corrections would manufacture an
+                        // `[assistant, assistant]` adjacency that
+                        // `ensure_role_alternation` can never cull (it only
+                        // repairs UNSENT members, and `mark_sent` freezes
+                        // these). The first correction already carries the
+                        // instruction, and the model reads it in the request
+                        // either way, so a repeat is unnecessary.
+                        let tail_is_assistant = self
+                            .prefix
+                            .conversation()
+                            .last()
+                            .is_some_and(|message| message.role == "assistant");
+                        if !tail_is_assistant {
+                            self.prefix
+                                .messages_mut()
+                                .push(ChatMessage::text("assistant", correction));
+                            self.prefix.messages_mut().mark_sent();
+                        }
                         self.publish_ctx_snapshot();
-                        // Continue the loop: the model gets another turn.
+                        // Fall through to re-dispatch: this arm is the inner
+                        // loop's last statement, so the next iteration is the
+                        // re-send itself (the same shape the overflow arm
+                        // above reaches by returning `true`). The round's
+                        // retry budget was re-armed, so the re-send carries a
+                        // full stream-retry budget of its own.
                     }
                     Err(error) => {
                         // A stream/provider failure surfaces as an error event

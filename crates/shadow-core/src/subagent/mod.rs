@@ -2173,11 +2173,7 @@ fn run_log_path(
     run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
     subagent_id: &str,
 ) -> Option<std::path::PathBuf> {
-    run_log.and_then(|log| {
-        shadow_protocol::lock::lock(log)
-            .sink()
-            .path_for(subagent_id)
-    })
+    run_log.and_then(|log| shadow_protocol::lock::lock(log).path_for(subagent_id))
 }
 
 /// Appends the child's run-log path to a FAILED delegation's message.

@@ -80,11 +80,11 @@ where
                     // the invocation (contract 052, same policy as the shared
                     // chat-completions parser).
                     if !state.tool_use.is_empty() {
-                        let cause = crate::tool_args::FlushCause::from_finish_reason(
+                        let signal = crate::tool_args::FlushedSignal::from_finish_reason(
                             state.stop_reason.as_deref(),
                         );
                         for (index, acc) in std::mem::take(&mut state.tool_use) {
-                            match tool_call_chunk(acc, index, &cause) {
+                            match tool_call_chunk(acc, index, &signal) {
                                 Ok(chunk) => state.pending.push_back(chunk),
                                 Err(e) => {
                                     state.terminated = true;
@@ -344,7 +344,7 @@ fn parse_data(
                 out.push(tool_call_chunk(
                     acc,
                     index,
-                    &crate::tool_args::FlushCause::Completed,
+                    &complete_signal(stop_reason.as_deref()),
                 )?);
             }
         }
@@ -370,9 +370,10 @@ fn parse_data(
         // `message_stop` flushes any tool blocks still open when a stream is
         // truncated before their `content_block_stop`.
         AnthropicEvent::MessageStop => {
-            let cause = crate::tool_args::FlushCause::from_finish_reason(stop_reason.as_deref());
+            let signal =
+                crate::tool_args::FlushedSignal::from_finish_reason(stop_reason.as_deref());
             for (index, acc) in std::mem::take(tool_use) {
-                out.push(tool_call_chunk(acc, index, &cause)?);
+                out.push(tool_call_chunk(acc, index, &signal)?);
             }
         }
         // `ping` is a keep-alive and carries nothing the provider stream needs;
@@ -400,13 +401,13 @@ fn parse_data(
 fn tool_call_chunk(
     acc: ToolUseAccumulator,
     index: usize,
-    cause: &crate::tool_args::FlushCause,
+    signal: &crate::tool_args::FlushedSignal,
 ) -> Result<ProviderChunk, ProviderError> {
     let args: Value = if acc.arguments.is_empty() {
         Value::Null
     } else {
         serde_json::from_str(&acc.arguments)
-            .map_err(|e| crate::tool_args::verdict(&acc.name, cause, &e.to_string()))?
+            .map_err(|e| crate::tool_args::verdict(&acc.name, signal, &e.to_string()))?
     };
     let call_id = if acc.id.is_empty() {
         format!("call_{index}")
@@ -418,6 +419,25 @@ fn tool_call_chunk(
         tool_name: acc.name,
         arguments: args,
     })
+}
+
+/// The termination signal for a block that closed via `content_block_stop`.
+///
+/// A closed block is COMPLETE by construction: Anthropic's observed truncation
+/// shape does not emit `content_block_stop` at all for a `max_tokens` cut
+/// (the stream goes `message_delta` -> `message_stop`, which the other flush
+/// arms cover), so reaching this arm with no reason means the model really did
+/// emit the block and its arguments really are bad -> `Completed` (BadFrame).
+///
+/// The exception a stream could legitimately produce: `stop_reason` already
+/// known (a server that reports the cut before closing the block). Then the
+/// known reason wins, keeping a `max_tokens` cut retryable instead of blaming
+/// the model for output the wire cut.
+fn complete_signal(known: Option<&str>) -> crate::tool_args::FlushedSignal {
+    match known {
+        Some(reason) => crate::tool_args::FlushedSignal::from_finish_reason(Some(reason)),
+        None => crate::tool_args::FlushedSignal::completed_block(),
+    }
 }
 
 /// Maps Anthropic usage to the provider chunk's hit/miss fields.
@@ -468,9 +488,9 @@ mod tests {
                 crate::error::ProviderError::TruncatedToolArguments {
                     finish_reason,
                     ..
-                } if finish_reason == "length"
+                } if finish_reason == "max_tokens"
             ),
-            "max_tokens is the length cut, got {error:?}"
+            "the Anthropic cut keeps its own spelling, got {error:?}"
         );
         assert!(crate::backoff::is_retryable(error));
     }

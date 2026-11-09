@@ -120,8 +120,10 @@ where
 ///
 /// Success is recorded only when the stream ends WITHOUT an error. A failed
 /// body records a failure, but only for the classes that mean the upstream is
-/// unhealthy ([`is_retryable`]) — a client-side defect must not open the
-/// circuit, the same discipline the dispatch-time arms used.
+/// unhealthy ([`backoff::counts_toward_breaker`] — narrower than
+/// [`is_retryable`], so a deterministic `length` cut never opens the circuit)
+/// — a client-side defect must not open the circuit, the same discipline the
+/// dispatch-time arms used.
 ///
 /// It owns the breaker handle because the adapters' own record methods take
 /// `&self` and cannot outlive the returned stream; the no-panic `if let Ok`
@@ -143,7 +145,7 @@ where
                     // frame cannot retract it, and the flag stops a second
                     // count.
                     if !seen_error
-                        && is_retryable(&error)
+                        && crate::backoff::counts_toward_breaker(&error)
                         && let Ok(mut guard) = breaker.lock()
                     {
                         guard.record_failure();

@@ -50,12 +50,20 @@ pub enum ProviderError {
     /// The stream ended without delivering a usage chunk.
     #[error("stream ended without usage")]
     MissingUsage,
-    /// A stream frame could not be parsed (e.g. a non-JSON frame, invalid
-    /// UTF-8, an upstream error object delivered over HTTP 200). Called out
-    /// from [`ProviderError::TruncatedToolArguments`] on purpose: a malformed
-    /// frame is the MODEL's own bad output, so replaying the request would
-    /// reproduce it byte for byte. Distinct from an upstream-reported error
-    /// so callers can tell a broken stream apart from a server error payload.
+    /// A stream frame could not be parsed (e.g. a non-JSON data frame, invalid
+    /// UTF-8, an oversized event, an upstream error object delivered over an
+    /// HTTP 200, or a 200 body with no SSE data at all).
+    ///
+    /// Called out from [`ProviderError::TruncatedToolArguments`] because the
+    /// two need different retry verdicts, NOT because every `BadFrame` is a
+    /// model defect: tool-call arguments that are already invalid once the
+    /// stream reported a COMPLETED call (via
+    /// [`crate::tool_args::FlushCause::Completed`]) are the model's own
+    /// output and a replay reproduces them, but the transport/protocol shapes
+    /// above are not. Both are classified non-retryable today; a future
+    /// retryable transport arm must NOT assume this variant means "model
+    /// defect". Distinct from an upstream-reported error so callers can tell
+    /// a broken stream apart from a server error payload.
     #[error("malformed stream frame: {0}")]
     BadFrame(String),
     /// The stream ended MID-WAY THROUGH a tool call's JSON arguments — the

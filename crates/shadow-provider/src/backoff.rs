@@ -38,6 +38,27 @@ pub fn is_retryable(error: &ProviderError) -> bool {
     )
 }
 
+/// True when `error` means the UPSTREAM is unhealthy — the only class that may
+/// count toward the circuit breaker.
+///
+/// Deliberately narrower than [`is_retryable`]. A tool-argument payload cut by
+/// `finish_reason: length` is retryable (a replay can complete it) but it is a
+/// DETERMINISTIC payload-size condition, not upstream unhealthiness: counting
+/// it would let one oversized `report_findings` turn (1 dispatch + 3 stream
+/// retries) plus a second such turn reach the 5-failure threshold and open the
+/// breaker for the whole session, after which every healthy request fails with
+/// `CircuitOpen` and the real cause is hidden. The typed overflow families
+/// ([`ProviderError::PromptTooLong`], [`ProviderError::RequestTooLarge`]) are
+/// kept out of the counting set for exactly this reason; the truncation cut
+/// joins them.
+///
+/// Everything else that [`is_retryable`] admits (429, 503, 500/502/504,
+/// transport errors) IS upstream unhealthiness and keeps counting.
+#[must_use]
+pub fn counts_toward_breaker(error: &ProviderError) -> bool {
+    is_retryable(error) && !matches!(error, ProviderError::TruncatedToolArguments { .. })
+}
+
 /// True for permanent client errors a retry or circuit breaker can never fix:
 /// authentication failures, invalid requests, and 4xx upstream statuses. Such
 /// errors must NOT count toward the circuit breaker — recording one would

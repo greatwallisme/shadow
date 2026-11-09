@@ -38,60 +38,103 @@ use crate::error::ProviderError;
 /// permanent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlushCause {
-    /// The stream completed with `finish_reason: "tool_calls"` — the tool call
-    /// is supposed to be complete.
+    /// The stream completed with a "the tool call finished" signal
+    /// (`tool_calls` on the chat-completions wire, `tool_use` on Anthropic's)
+    /// — the tool call is supposed to be complete.
     Completed,
-    /// The stream completed with `finish_reason: "length"` — the output hit
-    /// the token ceiling.
+    /// The stream completed with a "the output hit the ceiling" signal
+    /// (`length` on the chat-completions wire, `max_tokens` on Anthropic's).
     Length,
     /// The stream ended with no usable finish reason (only `[DONE]`, a bare
     /// close, or an unrecognized spelling).
     Absent,
 }
 
-impl FlushCause {
-    /// Classifies an upstream `finish_reason` string.
+/// A classified termination signal plus the verbatim spelling the upstream
+/// sent.
+///
+/// The spelling travels beside the classification because the diagnostic must
+/// quote what the vendor actually said: an operator grepping a session log for
+/// `max_tokens` (the Anthropic term, and what their docs call it) must not
+/// find a rewritten `length`. Classification drives the verdict; the spelling
+/// drives the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlushedSignal {
+    /// Which verdict arm this signal selects.
+    pub cause: FlushCause,
+    /// The upstream's own spelling, or `None` when it sent no finish reason.
+    pub spelling: Option<String>,
+}
+
+impl FlushedSignal {
+    /// Classifies an upstream `finish_reason`/`stop_reason` value, keeping the
+    /// verbatim spelling for the diagnostic.
     ///
     /// `None` (no finish reason was ever seen) and any unrecognized spelling
-    /// both map to [`FlushCause::Absent`]: the conservative direction, because
+    /// both select [`FlushCause::Absent`]: the conservative direction, because
     /// `Absent` is the arm that keeps a cut retryable.
     #[must_use]
     pub fn from_finish_reason(reason: Option<&str>) -> Self {
-        match reason {
-            Some("tool_calls" | "tool_use") => Self::Completed,
-            Some("length" | "max_tokens") => Self::Length,
-            _ => Self::Absent,
+        let cause = match reason {
+            Some("tool_calls" | "tool_use") => FlushCause::Completed,
+            Some("length" | "max_tokens") => FlushCause::Length,
+            _ => FlushCause::Absent,
+        };
+        Self {
+            cause,
+            spelling: reason.map(str::to_owned),
         }
     }
 
-    /// The spelling carried into the error's diagnostic.
+    /// A block that closed normally with no reason reported: the model really
+    /// emitted it, so malformed arguments are its own output.
     #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Completed => "tool_calls",
-            Self::Length => "length",
-            Self::Absent => "<absent>",
+    pub fn completed_block() -> Self {
+        Self {
+            cause: FlushCause::Completed,
+            spelling: None,
         }
+    }
+
+    /// The spelling carried into the error's diagnostic: the upstream's own
+    /// when it sent one, else the explicit `"<absent>"` marker.
+    #[must_use]
+    pub fn diagnostic_spelling(&self) -> &str {
+        self.spelling.as_deref().unwrap_or("<absent>")
+    }
+}
+
+impl FlushCause {
+    /// Classifies an upstream `finish_reason` string, discarding the spelling.
+    ///
+    /// Used where only the verdict matters (a block that closed normally).
+    /// [`FlushedSignal::from_finish_reason`] is the diagnostic-carrying form.
+    #[must_use]
+    pub fn from_finish_reason(reason: Option<&str>) -> Self {
+        FlushedSignal::from_finish_reason(reason).cause
     }
 }
 
 /// Decides which error an incomplete tool-call argument payload produces.
 ///
-/// `tool` names the call for the diagnostic; `cause` is the stream's
-/// termination signal; `detail` is the underlying `serde_json` error.
+/// `tool` names the call for the diagnostic; `signal` is the stream's
+/// termination signal (classification + the upstream's own spelling);
+/// `detail` is the underlying `serde_json` error.
 ///
 /// Returns [`ProviderError::BadFrame`] only for [`FlushCause::Completed`];
 /// the other two arms are cuts and yield
-/// [`ProviderError::TruncatedToolArguments`] (retryable).
+/// [`ProviderError::TruncatedToolArguments`] (retryable). The diagnostic
+/// quotes the VERBATIM upstream spelling, so an operator grepping for the
+/// vendor's term (`max_tokens`) finds it.
 #[must_use]
-pub fn verdict(tool: &str, cause: &FlushCause, detail: &str) -> ProviderError {
-    match cause {
+pub fn verdict(tool: &str, signal: &FlushedSignal, detail: &str) -> ProviderError {
+    match signal.cause {
         FlushCause::Completed => ProviderError::BadFrame(format!(
             "tool `{tool}` arguments are not valid JSON after a completed tool call: {detail}"
         )),
         FlushCause::Length | FlushCause::Absent => ProviderError::TruncatedToolArguments {
             tool: tool.to_owned(),
-            finish_reason: cause.as_str().to_owned(),
+            finish_reason: signal.diagnostic_spelling().to_owned(),
             detail: detail.to_owned(),
         },
     }
@@ -99,7 +142,7 @@ pub fn verdict(tool: &str, cause: &FlushCause, detail: &str) -> ProviderError {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushCause, verdict};
+    use super::{FlushCause, FlushedSignal, verdict};
     use crate::backoff::is_retryable;
     use crate::error::ProviderError;
 
@@ -107,24 +150,78 @@ mod tests {
     fn test_truncated_tool_arguments_is_retryable() {
         // The whole point of the split: a cut is repaired by replaying the
         // same request, so the retry predicates must say so.
-        for cause in [FlushCause::Length, FlushCause::Absent] {
-            let error = verdict("report_findings", &cause, "expected `,` or `}`");
+        for spelling in ["length", "max_tokens", "stop", ""] {
+            let reason = (!spelling.is_empty()).then_some(spelling);
+            let signal = FlushedSignal::from_finish_reason(reason);
+            assert_ne!(signal.cause, FlushCause::Completed, "{spelling}");
+            let error = verdict("report_findings", &signal, "expected `,` or `}`");
             assert!(
                 matches!(error, ProviderError::TruncatedToolArguments { .. }),
-                "{cause:?} must be a truncation, got {error:?}"
+                "{spelling} must be a truncation, got {error:?}"
             );
             assert!(
                 is_retryable(&error),
-                "{cause:?} truncation must be retryable"
+                "{spelling} truncation must be retryable"
             );
         }
+    }
+
+    #[test]
+    fn test_truncation_is_not_counted_toward_the_breaker() {
+        // Retryable but deterministic: an oversized payload must not open the
+        // circuit for the whole session (the PromptTooLong/RequestTooLarge
+        // precedent).
+        let signal = FlushedSignal::from_finish_reason(Some("length"));
+        let error = verdict("report_findings", &signal, "expected `,`");
+        assert!(is_retryable(&error));
+        assert!(
+            !crate::backoff::counts_toward_breaker(&error),
+            "a deterministic cut must not count as upstream unhealthiness"
+        );
+        // The genuine upstream-unhealthy classes still count.
+        assert!(crate::backoff::counts_toward_breaker(
+            &ProviderError::RateLimited {
+                status: 429,
+                message: "slow down".to_owned(),
+            }
+        ));
+        // 502/504/500 are the retryable 5xx family; 503 is RateLimited's
+        // sibling and is exercised through its own variant below.
+        assert!(crate::backoff::counts_toward_breaker(
+            &ProviderError::Upstream {
+                status: 502,
+                message: "bad gateway".to_owned(),
+            }
+        ));
+    }
+
+    #[test]
+    fn test_diagnostic_preserves_the_upstream_spelling() {
+        // An Anthropic cut says `max_tokens`; the message must say so rather
+        // than rewriting it to the OpenAI term.
+        let signal = FlushedSignal::from_finish_reason(Some("max_tokens"));
+        let error = verdict("report_findings", &signal, "expected `,`");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("max_tokens"),
+            "the vendor spelling survives: {rendered}"
+        );
+        assert!(
+            !rendered.contains("finish_reason: length"),
+            "no rewrite to the other wire's term: {rendered}"
+        );
+        // No finish reason at all still gets an explicit marker.
+        let absent = FlushedSignal::from_finish_reason(None);
+        let error = verdict("report_findings", &absent, "expected `,`");
+        assert!(error.to_string().contains("<absent>"));
     }
 
     #[test]
     fn test_malformed_tool_arguments_with_tool_calls_finish_is_bad_frame() {
         // The model completed its tool call and still produced bad JSON:
         // replaying the request reproduces it, so it stays permanent.
-        let error = verdict("report_findings", &FlushCause::Completed, "expected `,`");
+        let signal = FlushedSignal::from_finish_reason(Some("tool_calls"));
+        let error = verdict("report_findings", &signal, "expected `,`");
         assert!(
             matches!(error, ProviderError::BadFrame(_)),
             "a completed-but-malformed call must be BadFrame, got {error:?}"
@@ -198,9 +295,20 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_cause_diagnostic_spelling() {
-        assert_eq!(FlushCause::Completed.as_str(), "tool_calls");
-        assert_eq!(FlushCause::Length.as_str(), "length");
-        assert_eq!(FlushCause::Absent.as_str(), "<absent>");
+    fn test_flushed_signal_diagnostic_spelling() {
+        // The spelling is the upstream's own; only "no reason at all" gets a
+        // synthesized marker.
+        assert_eq!(
+            FlushedSignal::from_finish_reason(Some("tool_calls")).diagnostic_spelling(),
+            "tool_calls"
+        );
+        assert_eq!(
+            FlushedSignal::from_finish_reason(Some("max_tokens")).diagnostic_spelling(),
+            "max_tokens"
+        );
+        assert_eq!(
+            FlushedSignal::from_finish_reason(None).diagnostic_spelling(),
+            "<absent>"
+        );
     }
 }

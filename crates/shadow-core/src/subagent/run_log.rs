@@ -133,8 +133,17 @@ impl RunLogSink {
         self.send_batch(rows, false);
     }
 
-    /// The run-log file path for `subagent_id`, or `None` when no session
-    /// identity was ever wired.
+    /// The session identity the shared cell currently names, if any.
+    ///
+    /// Used once at [`ChildRunLog::new`] so a delegation pins the session its
+    /// rows land under.
+    #[must_use]
+    pub fn current_session(&self) -> Option<String> {
+        shadow_protocol::lock::read(&self.session_id).clone()
+    }
+
+    /// The run-log file path for `subagent_id` under `session`, or `None` when
+    /// the caller has no session identity.
     ///
     /// The layout is contract 211's: `sessions/<session_id>/subagents/<id>.jsonl`
     /// under the store root. Derived here (rather than re-joined by callers)
@@ -142,15 +151,12 @@ impl RunLogSink {
     /// child's transcript lives — the whole point of naming this path to an
     /// operator is that following it actually opens the file.
     #[must_use]
-    pub fn path_for(&self, subagent_id: &str) -> Option<std::path::PathBuf> {
-        let session = shadow_protocol::lock::read(&self.session_id).clone()?;
-        Some(
-            self.store
-                .sessions_dir()
-                .join(session)
-                .join("subagents")
-                .join(format!("{subagent_id}.jsonl")),
-        )
+    pub fn path_for_session(&self, session: &str, subagent_id: &str) -> std::path::PathBuf {
+        self.store
+            .sessions_dir()
+            .join(session)
+            .join("subagents")
+            .join(format!("{subagent_id}.jsonl"))
     }
 
     /// Queues one batch, choosing between shedding and blocking (2026-10-22
@@ -292,6 +298,15 @@ impl RunLogSink {
 pub(super) struct ChildRunLog {
     sink: RunLogSink,
     origin: EventOrigin,
+    /// The session this log's rows are written under, captured at OPEN time.
+    ///
+    /// Pinned here (not re-read from the shared cell at completion) because a
+    /// detached delegation can outlive its parent turn: a later `/resume` or
+    /// new session re-points the shared cell, and the rows written before the
+    /// switch live under the OLD session. Reporting the current cell would
+    /// name a file holding only the tail of the transcript while calling it
+    /// "full transcript".
+    session: Option<String>,
     /// The highest child-turn seq already handed to the writer.
     landed: u64,
     /// The spawn-scoped seq the next written row carries: the child log's
@@ -302,12 +317,24 @@ pub(super) struct ChildRunLog {
 
 impl ChildRunLog {
     pub(super) fn new(sink: RunLogSink, origin: EventOrigin) -> Self {
+        let session = sink.current_session();
         Self {
             sink,
             origin,
+            session,
             landed: 0,
             next_seq: 1,
         }
+    }
+
+    /// The child's run-log path under the session this log was OPENED for.
+    ///
+    /// `None` when the delegation had no session identity (nothing was ever
+    /// written, so naming a path would be a lie).
+    pub(super) fn path_for(&self, subagent_id: &str) -> Option<std::path::PathBuf> {
+        self.session
+            .as_deref()
+            .map(|session| self.sink.path_for_session(session, subagent_id))
     }
 
     /// Writes runtime-produced lifecycle rows (start, guard, error, usage,
