@@ -53,11 +53,21 @@ impl LockFile {
     }
 
     /// True when every required field is present and well-formed.
+    ///
+    /// The token must be EXACTLY 32 lowercase hex characters — not merely
+    /// "hex-ish". `is_ascii_hexdigit` accepts uppercase too, so it cannot be
+    /// the shape predicate: a lock carrying `A3F1…` is not the shape the
+    /// extension writes, and accepting it would let a malformed credential
+    /// through the one gate the contract names (REQ-SHADOW-049-AUTH /
+    /// REQ-SHADOW-049-LOCK: "32 个小写十六进制").
     #[must_use]
     pub fn is_valid(&self) -> bool {
         !self.auth_token.is_empty()
             && self.auth_token.len() == 32
-            && self.auth_token.chars().all(|c| c.is_ascii_hexdigit())
+            && self
+                .auth_token
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
             && self.pid > 0
     }
 }
@@ -224,6 +234,25 @@ mod tests {
         let bad = make_lock_json(1, "not-hex!");
         let lock = LockFile::parse(&bad).expect("json parses");
         assert!(!lock.is_valid(), "non-hex token must be rejected");
+    }
+
+    // REQ-SHADOW-049-AUTH: uppercase hex is NOT the contract shape. The
+    // extension writes lowercase, so an uppercase token is malformed and must
+    // be refused — `is_ascii_hexdigit` alone accepts it and would let a
+    // shape-invalid credential pass the one gate.
+    #[test]
+    fn test_lock_file_rejects_uppercase_token() {
+        let upper = make_lock_json(1, "A3F1C2D4E5F60718293A4B5C6D7E8F90");
+        let lock = LockFile::parse(&upper).expect("json parses");
+        assert!(
+            !lock.is_valid(),
+            "uppercase hex is not the 32-lowercase-hex shape"
+        );
+        // Same token lowercased IS the shape: the fix is about case, not
+        // about rejecting the value itself.
+        let lower = make_lock_json(1, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let lock = LockFile::parse(&lower).expect("json parses");
+        assert!(lock.is_valid(), "the lowercase spelling is the valid shape");
     }
 
     // REQ-SHADOW-049-DISCOVER: malformed lock files are skipped, not fatal.

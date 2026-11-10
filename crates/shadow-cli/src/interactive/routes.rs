@@ -113,25 +113,22 @@ pub(super) struct RouteCtx<'a> {
 /// `match`) becomes that arm's body, so a handled command still cannot be
 /// re-submitted as a prompt (the control-plane boundary the
 /// `test_handled_route_never_reaches_drive_turn` guard pins).
+///
+/// IDE-context injection happens HERE and nowhere else. The routing decision is
+/// made first, then the resulting turn-driving outcome is wrapped once — a
+/// skill line, a custom-command expansion and an MCP prompt all come back as
+/// `Turn` / `TurnWithDisplay` from their own arms, and the same choke point
+/// prefixes the IDE block for every one of them. Prefixing inside the Prompt
+/// arm (the pre-fix shape) made the block a property of "how the operator
+/// typed it" instead of "a turn is about to run", so `/commit fix it` carried
+/// no selection while a bare prompt did.
 pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcome {
-    match super::route_submit(line) {
+    // Captured before the `match` consumes `ctx`: the injection is read at
+    // submit time (REQ-SHADOW-049-CACHE), never at notification time.
+    let ide_block = shadow_ide::render_ide_context(&ctx.ide_cache.get());
+    let outcome = match super::route_submit(line) {
         SubmitRoute::Quit => on_quit(ctx),
-        SubmitRoute::Prompt => {
-            // REQ-SHADOW-049-INJECT: prepend the IDE context block when the
-            // cache holds a selection or an active file. The injection is
-            // read at submit time, never at notification time. The display
-            // text is the operator's original line — the TUI renders that
-            // instead of the `<ide-context>` block.
-            let ide_block = shadow_ide::render_ide_context(&ctx.ide_cache.get());
-            if ide_block.is_empty() {
-                RouteOutcome::Turn(line.to_owned())
-            } else {
-                RouteOutcome::TurnWithDisplay {
-                    model_text: format!("{ide_block}{line}"),
-                    display_text: line.to_owned(),
-                }
-            }
-        }
+        SubmitRoute::Prompt => on_prompt(ctx, line),
         SubmitRoute::CompactSelect => on_compact_select(ctx),
         SubmitRoute::Compact(instructions) => on_compact(ctx, instructions).await,
         SubmitRoute::Clear => on_clear(ctx),
@@ -151,7 +148,49 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Experimental(parsed) => on_experimental(ctx, parsed).await,
         SubmitRoute::Effort(parsed) => on_effort(ctx, parsed),
         SubmitRoute::Bang { excluded, command } => on_bang(ctx, excluded, command).await,
+    };
+    with_ide_context(outcome, &ide_block)
+}
+
+/// Prefixes the IDE context block onto a turn-driving outcome.
+///
+/// The single place the block joins a submission (see [`dispatch_route`]):
+/// only `Turn` / `TurnWithDisplay` carry it — a `Handled`, `Exit`, `Reloaded` or
+/// `Quit` outcome drives no turn, so prefixing it would attach context to
+/// something the model never sees. `TurnWithDisplay` keeps the caller's
+/// operator-facing `display_text` (a skill body's expansion, the typed skill
+/// line) so the block never leaks into the visible message.
+fn with_ide_context(outcome: RouteOutcome, ide_block: &str) -> RouteOutcome {
+    if ide_block.is_empty() {
+        return outcome;
     }
+    match outcome {
+        RouteOutcome::Turn(model_text) => {
+            // The block is the model-facing prefix; the operator typed
+            // `model_text` verbatim, so it is also the display text.
+            RouteOutcome::TurnWithDisplay {
+                model_text: format!("{ide_block}{model_text}"),
+                display_text: model_text,
+            }
+        }
+        RouteOutcome::TurnWithDisplay {
+            model_text,
+            display_text,
+        } => {
+            // An expansion already carries its own display text: keep it.
+            RouteOutcome::TurnWithDisplay {
+                model_text: format!("{ide_block}{model_text}"),
+                display_text,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The plain-prompt arm: an ordinary prompt drives a turn with its text
+/// unchanged (the IDE block rides the [`with_ide_context`] choke point).
+fn on_prompt(_ctx: RouteCtx<'_>, line: &str) -> RouteOutcome {
+    RouteOutcome::Turn(line.to_owned())
 }
 
 fn on_quit(ctx: RouteCtx<'_>) -> RouteOutcome {
@@ -1326,6 +1365,32 @@ pub(super) fn on_ide_with_locks(
         ..
     } = ctx;
 
+    match arg {
+        // Explicit teardown is ALWAYS available, even with no lock file: an
+        // operator who turned the integration off must be able to say so again
+        // (idempotent), and the resume arm below would otherwise treat a bare
+        // `/ide` as "never connected" and re-spawn it.
+        Some("disconnect") => {
+            if let Some(client) = ide_client.take() {
+                client.disconnect();
+            }
+            ide_cache.clear_all();
+            model.info_notice("IDE integration: disconnected.".to_owned());
+            return RouteOutcome::Handled;
+        }
+        // Re-enable after an explicit disconnect: drop the stale handle (its
+        // cancel channel is already flipped, so a pump spawned on it would exit
+        // immediately) and fall through to the connect arm with the current
+        // locks. This is what makes `/ide disconnect` then `/ide` a real
+        // reconnect instead of a one-way door.
+        Some("on" | "enable" | "connect") => {
+            if let Some(client) = ide_client.take() {
+                client.disconnect();
+            }
+        }
+        _ => {}
+    }
+
     if locks.is_empty() {
         model.info_notice(
             "IDE integration: no VSCode extension detected.\n\
@@ -1337,20 +1402,26 @@ pub(super) fn on_ide_with_locks(
     }
 
     if let Some(client) = ide_client {
-        // Already connected: show status or disconnect.
-        if arg == Some("disconnect") {
-            client.disconnect();
-            ide_cache.clear();
-            model.info_notice("IDE integration: disconnected.".to_owned());
+        // Already connected: show status.
+        if ide_cache.connected_count() == 0 {
+            // Connected but NO window has reported a selection yet. This is a
+            // different state from "not connected" and needs a different next
+            // action: open a file in the editor.
+            model.info_notice(
+                "IDE integration: connected, but no editor has reported a file yet. \
+                 Open a file in the VSCode window to start sending its path."
+                    .to_owned(),
+            );
         } else {
             let fragment = ide_cache
                 .status_bar_fragment()
-                .unwrap_or_else(|| "connected (no file open)".to_owned());
+                .unwrap_or_else(|| "connected".to_owned());
+            let _ = &client;
             model.info_notice(format!("IDE integration: {fragment}"));
         }
     } else {
-        // Not connected: try to connect (from the same locks the caller
-        // scanned, so a test injecting tempdir locks spawns real pumps).
+        // Not connected: connect from the same locks the caller scanned, so a
+        // test injecting tempdir locks spawns real pumps.
         let client = shadow_ide::IdeClient::new();
         let spawned = shadow_ide::spawn_from_locks(&client, ide_cache, locks);
         *ide_client = Some(client);

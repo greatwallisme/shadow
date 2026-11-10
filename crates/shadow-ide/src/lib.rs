@@ -17,13 +17,17 @@ pub mod selection;
 #[path = "tests/ws_integration.rs"]
 mod ws_integration_tests;
 
-pub use client::{IdeClient, spawn_connections, spawn_from_locks};
+pub use client::{
+    IdeClient, spawn_connections, spawn_from_locks, spawn_inner, spawn_with_discover,
+};
 pub use lock::{
     DiscoveredLock, LockFile, LockFileError, default_lock_dir, discover_lock_files,
     scan_lock_directory,
 };
 pub use protocol::{JsonRpcMessage, SelectionChangedParams};
-pub use selection::{CachedSelection, SelectionSnapshot, render_ide_context};
+pub use selection::{
+    CachedSelection, IDE_TEXT_BUDGET_CHARS, SelectionSnapshot, render_ide_context,
+};
 
 /// The directory (under the user's home) where IDE extensions write lock
 /// files.

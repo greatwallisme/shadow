@@ -2479,11 +2479,39 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_prompt_injects_file_path_only_when_no_selection
     过滤: test_prompt_no_injection_when_no_context
     过滤: test_prompt_uses_latest_cached_selection
+    过滤: test_ide_cmd_reconnects_after_disconnect
+    过滤: test_ide_cmd_distinguishes_connected_without_file
   层级: 集成
   假设 各类 `/ide` 与选区注入
   当 处理
   那么 无锁文件时给安装提示；已连接时断开、未连接时连上；有选区时注入选区上下文、无选区时只注入
-    文件路径、无上下文时不注入；使用最新缓存的选区
+    文件路径、无上下文时不注入；使用最新缓存的选区；断开后再次 `/ide` 能重新连上（断开不是单向门）；
+    「已连接但没打开文件」与「未连接」给不同的可行动提示
+
+场景: 命令与 skill 输入同样携带 IDE 上下文
+  标签: critical
+  测试:
+    过滤: test_skill_line_injects_ide_context
+    过滤: test_custom_command_expansion_injects_ide_context
+    过滤: test_handled_route_never_gets_ide_context
+    过滤: test_ide_context_is_never_duplicated
+  层级: 集成
+  假设 缓存里有一处选区；提交的内容分别是用户可调用 skill 行、自定义命令模板、宿主管辖命令（`/ide` / `/clear` 一类 Handled 分支）、以及已经自带 `<ide-context>` 的展开文本
+  当 路由并驱动回合
+  那么 以下各条同时成立：
+    - 提上 turn 的输入（普通 Prompt / skill 行 / 自定义命令模板）的模型文本都带上 IDE 上下文块——注入不因「谁提交」而不同，不再是 `SubmitRoute::Prompt` 的特例（choke point 在 `dispatch_route` 收口，由 `with_ide_context` 对 `Turn`/`TurnWithDisplay` 统一前置）
+    - 宿主管辖的 Handled 分支不带上下文——上下文只随真正会驱动回合的输入走
+    - 同一次提交里上下文只出现一次（注入不得重复叠加）
+
+场景: IDE 上下文不进入操作者可见文本
+  标签: critical
+  测试:
+    过滤: test_ide_context_not_in_display_text
+    过滤: test_resolved_display_text_prefers_caller_display
+  层级: 集成
+  假设 缓存里有一处选区；提交的普通提示词里同时含一个 `@file` 提及
+  当 驱动回合
+  那么 `display_text`（TUI 渲染、会话回放、历史展示的可见面）始终是操作者原话，`<ide-context>` 只出现在模型面文本里——两种注入叠加时也不得让块漏进可见文本
 
 场景: 会话结束钩子
   测试:

@@ -23,6 +23,12 @@ futures = { workspace = true }
 # directory lives under `~/.shadow/ide/`, resolved through the same
 # platform-aware helper every other crate uses.
 shadow-protocol = { path = "../shadow-protocol" }
+# Single-source prompt-injection defense (contract 033): the selected text the
+# editor reports is workspace file content — untrusted input — and must cross
+# the same `sanitize_for_model_context` boundary the `@`-mention path uses, so
+# a selection cannot forge the `<ide-context>` block's structure or smuggle
+# invisible/bidi characters into the stable prefix.
+shadow-sanitize = { path = "../shadow-sanitize" }
 # WebSocket client for the IDE event channel (REQ-SHADOW-049-WS): the
 # extension speaks JSON-RPC 2.0 over WebSocket; the crate is a pure client,
 # loopback-only, authenticated by a per-activation token from the lock file.

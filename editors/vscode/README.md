@@ -45,14 +45,12 @@ code --extensionDevelopmentPath="$PWD/editors/vscode"
 
 ## 验证已连通
 
-在已装扩展的 VSCode 窗口里打开任意文件、选中几行，然后在 shadow CLI 里：
+在已装扩展的 VSCode 窗口里打开任意文件、选中几行。shadow CLI **会话启动时会自动扫描并连接**，
+不需要先敲 `/ide`；TUI 状态栏尾部随即出现 `ide: <文件名>`（有选区时带行范围）。
+敲 `/ide` 可查看当前连接与选区摘要。
 
-```
-/ide
-```
-
-预期显示 `已连接：VS Code` 及当前文件/选区摘要，TUI 状态栏尾部出现 `ide: <文件名>`。
-提交任意消息后，模型上下文里出现 `<ide-context>` 块。
+提交任意消息（普通提示词、`/skill` 行或自定义命令）后，模型上下文里出现 `<ide-context>` 块；
+该块只进模型面，界面上显示的仍是你输入的原话。
 
 ## 工作原理（排查问题时对照）
 
@@ -81,7 +79,7 @@ VSCode 窗口                              shadow CLI 进程
 |------|----------|
 | `/ide` 显示「未安装」 | 1) `ls ~/.shadow/ide/` 是否有 `.lock` 文件；2) 无 → 扩展未激活，看 `Help → Toggle Developer Tools → Console` 里有无 `shadow-ide:` 报错；3) 有锁文件但 `/ide` 仍说未安装 → 锁文件 pid 已死，扩展崩溃残留，删掉该 `.lock` 重启 VSCode |
 | `/ide` 显示「已安装未连接」 | 1) 扩展 Developer Tools Console 有无 `shadow-ide:` 报错；2) `cat ~/.shadow/ide/<port>.lock` 的 `authToken` 与扩展 Console 打印的是否一致（每次激活都会变）；3) 端口被占或防火墙拦 loopback（极罕见） |
-| 连接后状态栏无 `ide:` 段 | 1) 打开任意文件触发一次 `selection_changed`；2) 确认 TUI 是新版（ide 段只在 connected 时渲染） |
+| 连接后状态栏无 `ide:` 段 | 1) 在窗口里打开一个文件（扩展在连上时会立刻推一次当前状态）；2) `/ide` 看是否提示「已连接但没有文件」；3) 确认 TUI 是新版（ide 段只在 connected 时渲染） |
 | 模型上下文无 `<ide-context>` | 1) 提交消息前选区非空；2) `/ide` 确认已连接且显示当前选区；3) 确认没有手动 `@` 覆盖 |
 
 看扩展日志：`Help → Toggle Developer Tools → Console`，过滤 `shadow-ide:`。
@@ -89,7 +87,7 @@ VSCode 窗口                              shadow CLI 进程
 
 ## 协议参考
 
-完整协议（锁文件字段、消息格式、`/ide` 三态、错误处理）见 `../../doc/ide-design.md`。
+完整协议（锁文件字段、消息格式、`/ide` 状态与控制、错误处理）见 `../../doc/ide-design.md`。
 合约与需求：`../../specs/generated/shadow-ide.spec.md`、`../../knowledge/requirements/req-shadow-049.md`。
 
 ## 不做

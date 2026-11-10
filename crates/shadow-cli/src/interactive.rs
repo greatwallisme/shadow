@@ -2212,11 +2212,20 @@ async fn event_loop(
         session_id: std::sync::Arc::clone(host.session_id_cell()),
         effort: std::sync::Arc::clone(host.effort_cell()),
     });
-    // REQ-SHADOW-049-CACHE: the IDE integration's shared selection cache and
-    // client handle. The client starts as `None`; `/ide` spawns the
-    // WebSocket pump tasks on first connect.
+    // REQ-SHADOW-049-CACHE + REQ-SHADOW-049-DISCOVER: the IDE integration's
+    // shared selection cache and client handle. The client starts connected:
+    // a session that never types `/ide` must still sense the editor (the
+    // contract says the scan happens at startup). The supervisor set keeps
+    // watching for windows opened later; `/ide disconnect` tears it down and
+    // `/ide on` brings it back.
     let ide_cache = shadow_ide::CachedSelection::new();
-    let mut ide_client: Option<shadow_ide::IdeClient> = None;
+    let ide_client_handle = shadow_ide::IdeClient::new();
+    let ide_spawned = shadow_ide::spawn_connections(&ide_client_handle, &ide_cache);
+    // `None` when nothing was live at startup, so a later `/ide` message can
+    // distinguish "never connected" from "connected"; `Some` once the pumps
+    // run. Either way `/ide on` re-enables.
+    let mut ide_client: Option<shadow_ide::IdeClient> =
+        (ide_spawned > 0).then_some(ide_client_handle);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // REQ-SHADOW-043-CLI: the custom commands register here — global
     // markdown, trust-gated project markdown, then the startup Lua
@@ -14844,6 +14853,31 @@ mod tests {
         line: &str,
         command_face: shadow_protocol::StartupProfile,
     ) -> (super::RouteOutcome, bool) {
+        let cache = shadow_ide::CachedSelection::new();
+        submit_custom_command_with_cache(line, command_face, &cache).await
+    }
+
+    /// The cache-parameterized core of [`submit_custom_command`]: the caller
+    /// supplies the IDE cache so a test can prime it and prove the injection
+    /// reaches the custom-command / skill / prompt arms, not just the bare
+    /// prompt arm.
+    async fn submit_custom_command_with_cache(
+        line: &str,
+        command_face: shadow_protocol::StartupProfile,
+        ide_cache: &shadow_ide::CachedSelection,
+    ) -> (super::RouteOutcome, bool) {
+        submit_custom_command_with_skills(line, command_face, ide_cache, &[]).await
+    }
+
+    /// The skills-parameterized core: a slash line naming a user-invocable
+    /// skill routes through the skill arm, which must also receive the IDE
+    /// context.
+    async fn submit_custom_command_with_skills(
+        line: &str,
+        command_face: shadow_protocol::StartupProfile,
+        ide_cache: &shadow_ide::CachedSelection,
+        skills: &[shadow_skills::Skill],
+    ) -> (super::RouteOutcome, bool) {
         let mut agent = resume_test_agent();
         let mut model = Model::new();
         let mut terminal =
@@ -14880,7 +14914,7 @@ mod tests {
             session_id: std::sync::Arc::clone(host.session_id_cell()),
             effort: std::sync::Arc::clone(host.effort_cell()),
         });
-        let sources = crate::completion::build_sources(&[], &[]);
+        let sources = crate::completion::build_sources(&[], skills);
         let mut mcp_background = crate::run::McpBackgroundWiring {
             servers: Vec::new(),
             outcomes: None,
@@ -14896,7 +14930,6 @@ mod tests {
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let mut ide_client: Option<shadow_ide::IdeClient> = None;
         let sharing = super::submit::BranchShare::for_test();
-        let ide_cache = shadow_ide::CachedSelection::new();
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -14942,10 +14975,61 @@ mod tests {
             false,
             &sharing,
             &mut ide_client,
-            &ide_cache,
+            ide_cache,
         )
         .await;
         (outcome, model.pending_expanded_submission)
+    }
+
+    /// REQ-SHADOW-049-INJECT: submit a line of ANY shape against a primed IDE
+    /// cache and return the route outcome. Shares the custom-command
+    /// dispatcher so a skill / custom-command / MCP-prompt line is exercised
+    /// the same way a bare prompt is — the injection must not depend on which
+    /// arm produced the turn.
+    async fn submit_with_ide_cache(
+        line: &str,
+        cache: &shadow_ide::CachedSelection,
+    ) -> super::RouteOutcome {
+        let (outcome, _) =
+            submit_custom_command_with_cache(line, shadow_protocol::StartupProfile::Full, cache)
+                .await;
+        outcome
+    }
+
+    /// Like [`submit_with_ide_cache`] but with a skill table, so the skill arm
+    /// can be driven.
+    async fn submit_skill_with_ide_cache(
+        line: &str,
+        cache: &shadow_ide::CachedSelection,
+        skills: &[shadow_skills::Skill],
+    ) -> super::RouteOutcome {
+        let (outcome, _) = submit_custom_command_with_skills(
+            line,
+            shadow_protocol::StartupProfile::Full,
+            cache,
+            skills,
+        )
+        .await;
+        outcome
+    }
+
+    /// One user-invocable skill named `deploy`, for the IDE-injection tests.
+    fn one_skill() -> shadow_skills::Skill {
+        shadow_skills::Skill {
+            name: "deploy".to_owned(),
+            description: String::new(),
+            when_to_use: None,
+            version: None,
+            license: None,
+            compatibility: None,
+            metadata: std::collections::BTreeMap::default(),
+            allowed_tools: Vec::new(),
+            paths: Vec::new(),
+            user_invocable: true,
+            disable_model_invocation: false,
+            source_path: std::path::PathBuf::from("/tmp/deploy/SKILL.md"),
+            body: "Ship the release.".to_owned(),
+        }
     }
 
     /// REQ-SHADOW-049-INJECT: submit a bare prompt with a primed IDE cache
@@ -14955,91 +15039,14 @@ mod tests {
         line: &str,
         cache: &shadow_ide::CachedSelection,
     ) -> super::RouteOutcome {
-        let mut agent = resume_test_agent();
-        let mut model = Model::new();
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
-        let renderer = shadow_tui::render::Renderer::new(
-            shadow_tui::render::Palette::default(),
-            shadow_tui::env::ColorMode::None,
-        );
-        let mut session_id: Option<String> = None;
-        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
-        let mut prompt = crate::editing::LineEdit::new();
-        let mut router = RouterState {
-            exit_pending: false,
-        };
-        let mut exec_counter = 0u64;
-        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let dispatcher = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
-        let sources = crate::completion::build_sources(&[], &[]);
-        let mut mcp_background = crate::run::McpBackgroundWiring {
-            servers: Vec::new(),
-            outcomes: None,
-            layers: None,
-            reserved: Vec::new(),
-            agent_specs: Vec::new(),
-            t0_hub: None,
-        };
-        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
-        let mcp_failed: Vec<String> = Vec::new();
-        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
-        let mut rename_target: Option<String> = None;
-        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
-        let mut ide_client: Option<shadow_ide::IdeClient> = None;
-        let sharing = super::submit::BranchShare::for_test();
-        super::submit_route(
-            line,
-            &mut agent,
-            &mut model,
-            &mut terminal,
-            &renderer,
-            None,
-            &mut session_id,
-            &mut runtime_effort,
-            &mut prompt,
-            &mut router,
-            &mut exec_counter,
-            &mut rx,
-            shutdown_rx,
-            &tool_context,
-            None,
-            &mut None,
-            None,
-            &dispatcher,
-            None,
-            shadow_protocol::StartupProfile::Full,
-            &sources,
-            &mut mcp_background,
-            &mcp_reports,
-            &mcp_failed,
-            &shadow_mcp::McpCapabilityFace::default(),
-            &mut resume_all,
-            &mut rename_target,
-            &mut rewind_checkpoints,
-            &mut Vec::new(),
-            &mut None,
-            &mut None,
-            &mut None,
-            false,
-            false,
-            &[],
-            &mut Vec::new(),
-            &shadow_tui::render::PermissionMode::Ask,
-            &mut None,
-            &mut None,
-            None,
-            &mut Vec::new(),
-            false,
-            &sharing,
-            &mut ide_client,
-            cache,
-        )
-        .await
+        submit_with_ide_cache(line, cache).await
     }
+
+    /// The connection key the IDE test fixtures write their selections
+    /// under. A single key keeps every pre-existing assertion meaningful: these
+    /// tests exercise ONE window, and the multi-window behaviour has its own
+    /// tests in `shadow-ide`.
+    const TEST_IDE_PORT: u16 = 57001;
 
     fn ide_selection_params(
         text: &str,
@@ -15200,7 +15207,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_live_lock(dir.path(), 57021, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
         let cache = shadow_ide::CachedSelection::new();
-        cache.update(ide_selection_params("x", "/p/a.rs", 0, 1, false));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("x", "/p/a.rs", 0, 1, false),
+        );
         let mut ide_client = Some(shadow_ide::IdeClient::new());
         let notices = run_ide_core(
             Some("disconnect"),
@@ -15235,16 +15245,61 @@ mod tests {
         );
     }
 
+    /// REQ-SHADOW-049-RECONNECT: `/ide disconnect` must be followed by a
+    /// working `/ide` — the pre-fix code kept the (already-cancelled) client
+    /// handle in the slot, so every later `/ide` saw `Some` and could never
+    /// reconnect that session.
+    #[tokio::test]
+    async fn test_ide_cmd_reconnects_after_disconnect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57041, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        // Disconnect: the handle leaves the slot.
+        let first = run_ide_core(
+            Some("disconnect"),
+            Some(dir.path()),
+            &mut ide_client,
+            &cache,
+        );
+        assert!(
+            first.iter().any(|n| n.contains("disconnected")),
+            "disconnect notice: {first:?}"
+        );
+        assert!(ide_client.is_none(), "disconnect clears the handle slot");
+        // A later bare `/ide` reconnects.
+        let second = run_ide_core(None, Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            second.iter().any(|n| n.contains("connected to")),
+            "a second /ide must reconnect: {second:?}"
+        );
+        assert!(ide_client.is_some(), "the reconnect stores a fresh handle");
+    }
+
+    /// REQ-SHADOW-049-IDE-CMD: "connected but no window has reported a file"
+    /// is a distinct state from "not connected" and needs its own next action.
+    #[tokio::test]
+    async fn test_ide_cmd_distinguishes_connected_without_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57051, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        let notices = run_ide_core(None, Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("no editor has reported a file")),
+            "the no-file state names its own next action: {notices:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_prompt_injects_selection_context() {
         let cache = shadow_ide::CachedSelection::new();
-        cache.update(ide_selection_params(
-            "fn main() {}",
-            "/p/main.rs",
-            9,
-            14,
-            false,
-        ));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
         let outcome = submit_prompt_with_ide_cache("explain this", &cache).await;
         match outcome {
             super::RouteOutcome::TurnWithDisplay {
@@ -15280,7 +15335,10 @@ mod tests {
     #[tokio::test]
     async fn test_prompt_injects_file_path_only_when_no_selection() {
         let cache = shadow_ide::CachedSelection::new();
-        cache.update(ide_selection_params("", "/p/lib.rs", 0, 0, true));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("", "/p/lib.rs", 0, 0, true),
+        );
         let outcome = submit_prompt_with_ide_cache("what is this file", &cache).await;
         match outcome {
             super::RouteOutcome::TurnWithDisplay {
@@ -15323,8 +15381,14 @@ mod tests {
     #[tokio::test]
     async fn test_prompt_uses_latest_cached_selection() {
         let cache = shadow_ide::CachedSelection::new();
-        cache.update(ide_selection_params("old", "/p/a.rs", 0, 1, false));
-        cache.update(ide_selection_params("new text", "/p/b.rs", 4, 9, false));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("old", "/p/a.rs", 0, 1, false),
+        );
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("new text", "/p/b.rs", 4, 9, false),
+        );
         let outcome = submit_prompt_with_ide_cache("review", &cache).await;
         match outcome {
             super::RouteOutcome::TurnWithDisplay {
@@ -15344,6 +15408,177 @@ mod tests {
             }
             other => panic!("a prompt drives a turn: {other:?}"),
         }
+    }
+
+    /// REQ-SHADOW-049-INJECT: a user-invocable skill line carries the IDE
+    /// context exactly like a bare prompt. The pre-fix shape injected ONLY in
+    /// `SubmitRoute::Prompt`, so `/deploy prod` reached the model with no
+    /// selection even though the cache held one.
+    #[tokio::test]
+    async fn test_skill_line_injects_ide_context() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let outcome = submit_skill_with_ide_cache("/deploy prod", &cache, &[one_skill()]).await;
+        match outcome {
+            super::RouteOutcome::TurnWithDisplay {
+                model_text,
+                display_text,
+            } => {
+                assert!(
+                    model_text.contains("<ide-context>"),
+                    "skill line must carry the block: {model_text}"
+                );
+                assert!(
+                    model_text.contains("selected: lines 10-15"),
+                    "range rides too: {model_text}"
+                );
+                assert!(
+                    model_text.contains("Ship the release."),
+                    "the skill body is still the turn text: {model_text}"
+                );
+                assert_eq!(
+                    display_text, "/deploy prod",
+                    "the operator's line is the display text"
+                );
+            }
+            other => panic!("a skill line drives a turn: {other:?}"),
+        }
+    }
+
+    /// REQ-SHADOW-049-INJECT: a custom-command expansion carries the IDE
+    /// context too — the third pre-fix hole.
+    #[tokio::test]
+    async fn test_custom_command_expansion_injects_ide_context() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let outcome = submit_with_ide_cache("/mynote ship it", &cache).await;
+        match outcome {
+            super::RouteOutcome::TurnWithDisplay { model_text, .. } => {
+                assert!(
+                    model_text.contains("<ide-context>"),
+                    "custom-command expansion must carry the block: {model_text}"
+                );
+                assert!(
+                    model_text.contains("remember this: ship it"),
+                    "the expansion body is still the turn text: {model_text}"
+                );
+            }
+            other => panic!("a custom command drives a turn: {other:?}"),
+        }
+    }
+
+    /// REQ-SHADOW-049-INJECT: a host-handled command must NOT get the block —
+    /// no turn runs, so the block would attach to nothing the model sees.
+    #[tokio::test]
+    async fn test_handled_route_never_gets_ide_context() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        for line in ["/clear", "/ide disconnect"] {
+            let outcome = submit_with_ide_cache(line, &cache).await;
+            assert!(
+                matches!(outcome, super::RouteOutcome::Handled),
+                "{line} must stay handled: {outcome:?}"
+            );
+        }
+    }
+
+    /// REQ-SHADOW-049-INJECT: one submission carries exactly one block.
+    #[tokio::test]
+    async fn test_ide_context_is_never_duplicated() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let outcome = submit_with_ide_cache("explain", &cache).await;
+        let super::RouteOutcome::TurnWithDisplay { model_text, .. } = outcome else {
+            panic!("a prompt drives a turn");
+        };
+        assert_eq!(
+            model_text.matches("<ide-context>").count(),
+            1,
+            "the block must appear exactly once: {model_text}"
+        );
+    }
+
+    /// REQ-SHADOW-049-INJECT: the block never reaches the operator-visible
+    /// display text — proven on the plain `Turn` arm (which the choke point
+    /// converts to `TurnWithDisplay`). This pins the display face the
+    /// pre-fix `turn_feed` dropped on the non-expansion path.
+    #[tokio::test]
+    async fn test_ide_context_not_in_display_text() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let outcome = submit_prompt_with_ide_cache("explain this", &cache).await;
+        let super::RouteOutcome::TurnWithDisplay {
+            model_text,
+            display_text,
+        } = outcome
+        else {
+            panic!("a prompt drives a turn");
+        };
+        assert!(model_text.contains("<ide-context>"));
+        assert_eq!(
+            display_text, "explain this",
+            "the operator-visible text must be the typed line, not the block"
+        );
+        assert!(
+            !display_text.contains("ide-context"),
+            "no block text in the display face"
+        );
+    }
+
+    /// REQ-SHADOW-049-INJECT: the IDE selected-text budget must equal the
+    /// mention aggregate budget. `shadow-ide` cannot depend on `shadow-core`
+    /// to borrow the constant (it is the lean sensing layer), so the two
+    /// numbers are pinned here — a drift in either turns this red instead of
+    /// silently letting one selection outspend a whole tool batch.
+    #[test]
+    fn test_ide_text_budget_matches_mention_budget() {
+        assert_eq!(
+            shadow_ide::IDE_TEXT_BUDGET_CHARS,
+            shadow_core::toolkit::AGGREGATE_LIMIT_CHARS,
+            "the IDE selection budget must mirror the mention aggregate budget"
+        );
+    }
+
+    /// REQ-SHADOW-049-INJECT: the display-text resolver. This is the unit the
+    /// TUI actually renders — the route outcome's `display_text` flows into
+    /// `snapshot_turn` and then through here. The pre-fix non-expansion branch
+    /// ignored the caller's display entirely.
+    #[test]
+    fn test_resolved_display_text_prefers_caller_display() {
+        // A caller-supplied display (the IDE block's operator line) WINS, even
+        // when no `@`-mention expanded.
+        assert_eq!(
+            super::turn_feed::resolved_display_text("the typed line", "the typed line", false),
+            "the typed line",
+            "the caller's display must survive the non-expansion path"
+        );
+        // With no caller display, a real fold-in mints the operator line.
+        assert_eq!(
+            super::turn_feed::resolved_display_text("", "see @a.rs", true),
+            "see @a.rs",
+            "a real mention fold-in labels the expansion with the typed line"
+        );
+        // With no caller display and no fold-in, stay plain.
+        assert_eq!(
+            super::turn_feed::resolved_display_text("", "plain", false),
+            "",
+            "no display text when nothing diverged"
+        );
     }
 
     #[tokio::test]

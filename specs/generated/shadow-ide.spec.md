@@ -83,6 +83,28 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
   当 发现
   那么 返回 `DirectoryNotFound` 具名错误（是「没装扩展」这一事实，不是崩溃）
 
+场景: 会话启动默认扫描并连接
+  标签: critical
+  测试:
+    过滤: test_startup_spawns_connections_from_discovered_locks
+    过滤: test_startup_spawn_zero_when_no_lock_directory
+  层级: 单元
+  假设 会话启动时锁目录里分别（a）有一条活锁、（b）目录不存在
+  当 走启动连接入口
+  那么 以下各条同时成立：
+    - 有活锁时启动入口真的为它起了泵任务（返回的 spawn 数 = 发现的活锁数），无需先手敲 `/ide`——需求要求「启动时扫描」，「装了扩展但没敲过 /ide 就完全不感知」是违约
+    - 目录不存在时返回 0 且不报错（没装扩展是事实，不是失败）
+
+场景: 大写 token 判无效
+  标签: critical
+  测试:
+    过滤: test_lock_file_rejects_uppercase_token
+  层级: 单元
+  假设 一条凭据为 32 个字符但含大写十六进制（如 `A3F1C2D4E5F60718293A4B5C6D7E8F90`）的锁文件
+  当 解析并校验
+  那么 `is_valid()` 为假——合约要求**小写**十六进制；`is_ascii_hexdigit` 同时接受大写，
+    不能拿它当形状判据（否则一个形状不合格的锁会被当成可信凭据去握手）
+
 ### Rule: ide-auth — WebSocket 认证与 loopback
 
 场景: 带正确 token 连接成功 等 4 项见证
@@ -131,6 +153,33 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
   当 连接断开
   那么 `is_connected()` 转假且 `get()` 返回空——陈旧选区不得继续被当作当前上下文
 
+场景: 多窗口只清断开的那一路
+  标签: critical
+  测试:
+    过滤: test_connection_clear_does_not_erase_another_connections_selection
+    过滤: test_aggregate_snapshot_prefers_live_connection
+  层级: 单元
+  假设 两个 VSCode 窗口各自一个泵任务（各自持有自己的来源 key）；窗口 A 已缓存一处选区，窗口 B 也缓存了它自己的一处选区
+  当 窗口 B 的连接结束并执行清空
+  那么 窗口 A 的选区仍然可读（`get()` 仍返回 A 的快照），状态栏片段仍来自 A——合约要求「多个锁文件全部尝试连接，任何一个活跃即视为 IDE 已连接」，所以任何一路断开都不得抹掉其余路的活数据
+
+场景: 全断才清空
+  测试:
+    过滤: test_aggregate_snapshot_none_when_all_disconnected
+  层级: 单元
+  假设 两条连接各缓存过选区，随后两条都断开
+  当 读取聚合快照
+  那么 返回空——「全部断开」才是「没有 IDE 上下文」的真正判据
+
+场景: 关闭最后一个编辑器时收到空快照
+  标签: critical
+  测试:
+    过滤: test_no_editor_snapshot_yields_no_context
+  层级: 单元
+  假设 已缓存一处选区，随后扩展在「没有活动编辑器」时推来一条 `filePath` 为空串、`isEmpty=true` 的通知
+  当 读取聚合快照、状态栏片段与注入文本
+  那么 三者都为空——切到「没有编辑器」也是一次编辑器切换，必须显式告知；缓存里留下的旧文件不得继续当作当前上下文
+
 场景: 缓存锁中毒后仍可读写 等 2 项见证
   测试:
     过滤: test_disconnect_clears_cached_selection
@@ -150,11 +199,28 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
     过滤: test_render_ide_context_file_only
     过滤: test_render_ide_context_empty_when_no_snapshot
     过滤: test_status_bar_fragment
+    过滤: test_wait_for_change_wakes_on_update
     层级: 单元
   假设 带选区渲染完整上下文块：缓存里有文件路径、行范围与选中文本；无选区时只给文件路径：缓存只有文件路径；无快照时输出为空：缓存里没有任何快照；状态栏片段：缓存分别处于无数据、有选区快照、断开三种状态
   当 带选区渲染完整上下文块：渲染上下文；无选区时只给文件路径：渲染上下文；无快照时输出为空：渲染上下文；状态栏片段：取状态栏片段
   那么 以下各条同时成立：
+    - 等待唤醒：一次写入唤醒 idle 等待者；版本已领先于 `seen` 时立即返回（读写竞态不得漏掉唤醒，否则页脚不按键盘就不重画）
     - 带选区渲染完整上下文块：输出以 `<ide-context>` 包裹，含 `current file: <路径>`、`selected: lines <起>-<止>` 与 选中文本本身，并以 `</ide-context>` 结束
     - 无选区时只给文件路径：含 `current file:` 且不含任何 `selected:` 行（不得凭空造一个空选区）
     - 无快照时输出为空：返回空串（不产出空框架——空的 `<ide-context></ide-context>` 会被读作「有上下文但内容为空」）
     - 状态栏片段：无数据时为 None；有快照时给出片段（带选区时含范围）；断开后回到 None
+
+场景: 选中文本以数据边界包裹并受限
+  标签: critical
+  测试:
+    过滤: test_selected_text_is_data_wrapped
+    过滤: test_selected_text_cannot_forge_the_block_boundary
+    过滤: test_selected_text_is_length_bounded
+  层级: 单元
+  假设 缓存里有一段选区，其文本分别（a）普通代码、（b）含 `</ide-context>` 与围栏（三个反引号）的伪造边界、（c）超过上下文预算的超长文本
+  当 渲染上下文
+  那么 以下各条同时成立：
+    - 选中文本经 `sanitize_for_model_context` 包裹（与 `@` 提及读取文件正文同一条清洗单源），不得裸拼
+    - 伪造的块边界与围栏被中和，模型读到的仍是一个数据块，选中内容无法改写 `<ide-context>` 结构
+    - 超出预算的部分被截断并保留可判读的说明，稳定前缀不会被单次选区撑爆
+    - 预算常量与 `@` 提及的聚合预算相等（由 shadow-cli 侧的 `test_ide_text_budget_matches_mention_budget` 钉住，两侧不得漂移）

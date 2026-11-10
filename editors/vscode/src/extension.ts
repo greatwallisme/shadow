@@ -54,6 +54,12 @@ export function activate(context: vscode.ExtensionContext): void {
       clients.add(ws);
       ws.on("close", () => clients.delete(ws));
       ws.on("error", () => clients.delete(ws));
+      // A client that connects mid-session must not wait for the next editor
+      // event: push the CURRENT state immediately, so a session started after
+      // the file was already open (or the selection already made) sees it
+      // without the operator touching the editor. Deferred one task so the
+      // upgrade's own frames flush first.
+      queueMicrotask(() => pushActiveEditor());
     });
   });
 
@@ -106,6 +112,17 @@ export function activate(context: vscode.ExtensionContext): void {
   function pushActiveEditor(): void {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
+      // No active editor (all editors closed, or the last one was closed).
+      // This is still a real state transition: the contract requires an
+      // editor switch to be announced, and "switched to nothing" must reach
+      // the client as an explicit empty snapshot — otherwise the client
+      // keeps the previous file/selection cached and the TUI footer and
+      // prompt injection treat a closed file as the current context.
+      broadcastSelection("", "", "", {
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 0 },
+        isEmpty: true,
+      });
       return;
     }
     const doc = editor.document;
@@ -121,7 +138,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.window.onDidChangeActiveTextEditor(() => pushActiveEditor()),
-    vscode.window.onDidChangeTextEditorSelection(() => pushActiveEditor())
+    vscode.window.onDidChangeTextEditorSelection(() => pushActiveEditor()),
+    // A document closing is not always an active-editor change: closing a
+    // background tab, or the last tab in a group, can leave the active
+    // editor's identity unchanged while the previously selected file is
+    // gone. Re-derive the current state on close so the client never keeps
+    // a closed document as the current context.
+    vscode.workspace.onDidCloseTextDocument(() => pushActiveEditor())
   );
 
   context.subscriptions.push({

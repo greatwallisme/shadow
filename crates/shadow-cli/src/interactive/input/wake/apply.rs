@@ -28,10 +28,13 @@ pub(in crate::interactive) async fn land(
         // The head-of-loop draw renders every state these arms applied
         // in the select itself. `BranchTick` belongs here for the same
         // reason: the loop head's `refresh_stats` is what re-reads the
-        // repository HEAD (contract 230 revision).
+        // repository HEAD (contract 230 revision). `IdeChanged` likewise:
+        // `sync_frame` re-reads the selection cache at the loop head
+        // (REQ-SHADOW-049-STATUS), so the arm only has to re-enter.
         IdleWake::Debounce
         | IdleWake::BandTick
         | IdleWake::BranchTick
+        | IdleWake::IdeChanged
         | IdleWake::Memory
         | IdleWake::DiagAlert => Ok(Wake::Reenter),
         IdleWake::Approval => {

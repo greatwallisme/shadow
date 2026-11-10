@@ -258,6 +258,13 @@ pub(crate) enum IdleWake {
     /// `git switch` made outside the session reaches the footer on an idle
     /// session — no keystroke required. This marker only routes the wake.
     BranchTick,
+    /// The IDE selection cache changed (REQ-SHADOW-049-STATUS): a pump task
+    /// wrote a new selection, or a connection ended and retired its entry. The
+    /// loop head re-reads the cache through `sync_frame`, so the footer's
+    /// `ide:` segment follows the editor without a keystroke — without this
+    /// wake the idle loop parked on the keyboard and the footer kept drawing
+    /// the previous file/range.
+    IdeChanged,
     /// A park-driven dialog signal arrived while idle (contract 169
     /// revision): a late park whose turn died right after — the idle arm
     /// consumes (drains) it so the stale signal can never linger into the

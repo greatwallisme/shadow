@@ -72,6 +72,17 @@ impl SelectionChangedParams {
         !self.selection.is_empty
     }
 
+    /// True when this notification says "no editor is open at all".
+    ///
+    /// The extension sends an EMPTY snapshot (`filePath` empty, `isEmpty`)
+    /// when the last editor closes — the "switched to nothing" transition the
+    /// contract requires, since otherwise the client keeps a closed file as
+    /// the current context. Such a snapshot carries no file to inject.
+    #[must_use]
+    pub fn is_no_editor(&self) -> bool {
+        self.file_path.is_empty() && !self.has_selection()
+    }
+
     /// The 1-based start line for display.
     #[must_use]
     pub fn start_line_display(&self) -> u32 {

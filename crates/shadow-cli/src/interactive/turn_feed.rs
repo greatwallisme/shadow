@@ -638,6 +638,35 @@ pub(crate) struct TurnLive {
     subagent_runner: Option<std::sync::Arc<dyn shadow_core::toolkit::SubagentRunner>>,
 }
 
+/// The operator-facing `display_text` a NON-expansion submission carries.
+///
+/// Three sources, in priority order:
+///
+/// 1. The caller's `display_text` when it passed one. An IDE-context injection
+///    (or any other non-expansion prefix) supplies the operator's original line
+///    here so the `<ide-context>` block never reaches the timeline.
+/// 2. A real `@`-mention fold-in mints one (`operator_line`), so the timeline
+///    shows what the operator typed rather than the appended file blocks.
+/// 3. Otherwise empty — a line whose mentions all failed reads exactly as the
+///    operator typed it, and labelling it an expansion would put a redundant
+///    `display_text` on the wire and in the session file forever.
+///
+/// The pre-fix shape read ONLY source 2, so a caller-supplied display (the IDE
+/// block's operator line) was silently dropped on the non-expansion path and the
+/// raw `<ide-context>` text rendered as the visible user message.
+#[must_use]
+pub(crate) fn resolved_display_text<'a>(
+    display_text: &'a str,
+    operator_line: &'a str,
+    expanded: bool,
+) -> &'a str {
+    if display_text.is_empty() {
+        crate::mention::display_text_for(operator_line, expanded)
+    } else {
+        display_text
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one turn's pre-run face: the submission, the 224 injection-source installation, the live-handle captures and the prompt persistence are ONE ordered act — every handle must be taken before the run future pins `agent`, so splitting them would scatter that ordering and make the borrow rule invisible"
@@ -848,11 +877,7 @@ pub(super) async fn snapshot_turn(
         };
         agent.submit_prompt_parts(effective_line, display, expansion.images, true)
     } else {
-        // Only a real fold-in gets a display text: a line whose mentions all
-        // failed reads exactly as the operator typed it, so labelling it an
-        // expansion would put a redundant `display_text` on the wire and in
-        // the session file forever.
-        let display = crate::mention::display_text_for(operator_line, expansion.expanded);
+        let display = resolved_display_text(display_text, operator_line, expansion.expanded);
         agent.submit_prompt_parts(effective_line, display, expansion.images, false)
     };
     let prompt_event = match submit_result {

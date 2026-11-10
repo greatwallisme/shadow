@@ -68,6 +68,10 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // POLLER's "label moved" signal. Borrowed here (not inside the arm) so
     // the arm body holds no other field's borrow.
     let branch = ctx.branch;
+    // REQ-SHADOW-049-STATUS: the IDE cache's change clock (the same re-borrow
+    // discipline as `branch` — the arm body holds no other field's borrow).
+    let ide_cache = ctx.ide_cache;
+    let ide_seen = ide_cache.version();
     // REQ-SHADOW-041: the completion wake source, re-read PER ITERATION — a
     // /reload swaps the runner mid-session and an old handle would go silent
     // forever. `None` (no hooks) retires the arm.
@@ -351,6 +355,17 @@ pub(in crate::interactive) async fn select(ctx: &mut KeyCtx<'_>) -> Option<IdleW
     // pure cost with no visible change.
     () = branch.moved() => {
         IdleWake::BranchTick
+    }
+    // REQ-SHADOW-049-STATUS: the IDE selection cache's own clock. The pump
+    // tasks write from their own tasks, so without this arm a selection (or a
+    // connection ending) never wakes the idle loop — it parked on the keyboard
+    // and the footer kept drawing the previous file/range until the operator
+    // pressed a key (the "status bar still shows the closed file" report).
+    // `ide_seen` is the version read at the same point the frame reads the
+    // cache, so a write that landed between that read and this wait resolves
+    // immediately instead of being missed.
+    () = ide_cache.wait_for_change(ide_seen) => {
+        IdleWake::IdeChanged
     }
     };
     Some(idle)
