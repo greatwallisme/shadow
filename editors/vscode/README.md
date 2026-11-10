@@ -25,6 +25,46 @@ npm run compile # tsc -p ./，产物到 out/
 `out/` 与 `node_modules/` 已 `.gitignore`，不入库——仓库只留源码，
 发布形态是 VSIX 或本地开发加载。
 
+## 从源码打包 VSIX
+
+`vsce`（`@vscode/vsce`）负责把扩展打成 `.vsix`。前提是上面的「编译」已经跑过——
+`package.json` 的 `main` 指向 `./out/extension.js`，`out/` 不存在就只会打出一个装不上的包。
+
+```bash
+cd editors/vscode
+
+# 1) 依赖 + 编译（若已做过可跳过）
+npm ci
+npm run compile
+
+# 2) 打包。vsce 可用全局或 npx 调用：
+vsce package
+#   没装全局时： npx @vscode/vsce package
+
+# 3) 产物在当前目录：shadow-ide-<版本>.vsix（版本取自 package.json，当前 0.1.0）
+```
+
+`*.vsix` 已 `.gitignore`，打包产物不入库。装这个包：
+
+```bash
+code --install-extension shadow-ide-0.1.0.vsix
+```
+
+或在 VSCode 里 `F1` → `Extensions: Install from VSIX...` 选中该文件。
+
+**注意包内容**：仓库目前没有 `.vscodeignore`，也没有在 `package.json` 里写 `files`，
+所以 `vsce` 会把 `node_modules/@types`、`src/` 一并打进去（约 530 KB / 143 个文件），
+其中只有 `out/extension.js` 与运行时依赖 `ws` 是真正需要的。要出一个精简包，
+在该目录加一个 `.vscodeignore`（例如排除 `src/`、`node_modules/@types`、`**/*.map`、
+`tsconfig.json`），或用 `vsce package --no-dependencies` 显式排除 `node_modules`——
+但**不能**直接这样发：`out/extension.js` 里有 `require("ws")`（未打 bundle），
+`--no-dependencies` 打出的包（9 个文件 / 约 11 KB）运行时会因缺 `ws` 在激活时抛错。
+要精简又不缺依赖，先把 `ws` bundle 进产物（esbuild 之类），再 `--no-dependencies`。
+
+**打包前务必重新编译**：`vsce` 打的是 `out/` 里的现有产物，**不会**替你编译。
+`out/` 与 `src/` 的时间戳不一致就说明产物是旧的——一个旧 VSIX 会把已经修好的行为
+（例如关闭编辑器时的空快照推送）重新打回旧版本。所以每次打包都先 `npm run compile`。
+
 ## 安装
 
 两种装法：
@@ -35,7 +75,7 @@ npm run compile # tsc -p ./，产物到 out/
 code --extensionDevelopmentPath="$PWD/editors/vscode"
 ```
 
-或直接打开 VSCode → `F1` → `Extensions: Install from VSIX...`（需先 `npm install -g @vscode/vsce && vsce package` 打出 VSIX）。
+或先按上一节打出 VSIX，再用 `code --install-extension shadow-ide-0.1.0.vsix` 安装。
 
 **B. marketplace 安装（等发布）**
 
