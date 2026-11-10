@@ -205,13 +205,29 @@ struct ToolCallAccumulator {
     arguments: String,
 }
 
+/// Deserializes a field that a gateway may spell as JSON `null` into its
+/// default instead of failing the whole frame.
+///
+/// `#[serde(default)]` alone only covers a MISSING key; an explicit null
+/// still reaches the field's own `Deserialize` impl and kills the stream
+/// ("invalid type: null, expected a sequence" — observed against gateway
+/// backends that serialize empty sequences as null). This is the sequence
+/// sibling of PN-6's `error: null` tolerance.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Minimal OpenAI-compatible streaming chunk shape.
 ///
 /// `usage` stays as a raw [`Value`] so the adapter's usage mapper decides how
 /// to read the vendor-specific cache fields.
 #[derive(Debug, Deserialize)]
 struct SseChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     choices: Vec<SseChoice>,
     #[serde(default)]
     usage: Option<Value>,
@@ -248,9 +264,9 @@ struct SseDelta {
     /// same text as its sibling, so it is read ONLY when neither of the two
     /// string fields is present — the fallback keeps one reasoning chunk per
     /// frame instead of double-counting the same deliberation.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     reasoning_details: Vec<SseReasoningDetail>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<SseToolCallDelta>,
 }
 
@@ -330,7 +346,13 @@ fn parse_data(
     }
     let chunk: SseChunk = serde_json::from_value(value).map_err(|e| ProviderError::Upstream {
         status: 200,
-        message: format!("malformed SSE chunk: {e}"),
+        // The excerpt mirrors the unparseable-JSON path above: a shape error
+        // must name the offending frame so the field that broke the parse is
+        // identifiable without a wire capture.
+        message: format!(
+            "malformed SSE chunk: {e}; frame: {}",
+            data.chars().take(120).collect::<String>()
+        ),
     })?;
 
     let mut out = Vec::new();
@@ -573,6 +595,73 @@ mod tests {
         )
         .await;
         assert!(out[0].is_err(), "a real error object still errors");
+    }
+
+    #[tokio::test]
+    async fn test_null_sequence_fields_are_not_fatal() {
+        // Some backends in a gateway pool spell an empty sequence as JSON
+        // null instead of omitting the field (`choices: null`,
+        // `delta.tool_calls: null`, `delta.reasoning_details: null`). One
+        // such frame killed whole turns in production with "invalid type:
+        // null, expected a sequence"; the parser must read it as empty — the
+        // same tolerance class as PN-6's `error: null`.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":null}"#,
+                r#"{"choices":[{"delta":{"content":"hi","tool_calls":null}}]}"#,
+                r#"{"choices":[{"delta":{"reasoning":"thought","reasoning_details":null}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let texts: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reasoning: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            chunks.iter().all(|c| c.is_ok()),
+            "no null-sequence frame may fail the stream: {chunks:?}"
+        );
+        assert_eq!(texts, vec!["hi"]);
+        assert_eq!(reasoning, vec!["thought"]);
+    }
+
+    #[tokio::test]
+    async fn test_malformed_chunk_error_carries_frame_excerpt() {
+        // A chunk that is valid JSON but the wrong SHAPE surfaces as Upstream
+        // with the offending frame's excerpt, so the field that broke the
+        // parse is identifiable on the spot — the unparseable-JSON path
+        // already carries one; the shape-error path must not be quieter.
+        let chunks = collect_sse(
+            &[r#"{"choices":[{"delta":{"content":42}}]}"#],
+            openai_usage,
+            false,
+        )
+        .await;
+        let error = chunks[0].as_ref().expect_err("shape error surfaces");
+        let message = error.to_string();
+        assert!(
+            message.contains("malformed SSE chunk"),
+            "names the malformed chunk face: {message}"
+        );
+        assert!(
+            message.contains(r#""content":42"#),
+            "carries the frame excerpt: {message}"
+        );
     }
 
     #[test]

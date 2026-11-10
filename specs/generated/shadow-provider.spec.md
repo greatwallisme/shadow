@@ -1035,6 +1035,17 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
     - usage 映射参数化：两边读数各自正确（解析器共享，映射参数化）
     - 思考字段的三种拼写与优先级：优先级是 `reasoning_content` 先；只有网关拼写也产出思考分片；镜像只在两个字符串拼写都缺席 时读取——同一帧绝不把同一段思考发两次；usage 帧去重为一条
 
+场景: null 序列字段不杀流 等 2 项见证
+  测试:
+    过滤: test_null_sequence_fields_are_not_fatal
+    过滤: test_malformed_chunk_error_carries_frame_excerpt
+    层级: 单元
+  假设 null 序列字段不杀流：一个 `choices` 为 null 的帧、一个 `delta.tool_calls` 为 null 的内容帧、一个 `delta.reasoning_details` 为 null 的思考帧（网关池里部分后端把空序列写成 null 而非省略，一个这样的帧曾杀死整个回合）；畸形 chunk 带帧摘录：一个合法 JSON 但 delta 形状错误的帧
+  当 null 序列字段不杀流：逐帧解析到流结束；畸形 chunk 带帧摘录：解析该帧
+  那么 以下各条同时成立：
+    - null 序列字段不杀流：三帧都按空序列解析（不产生错误、流活到 `[DONE]`），内容帧照常产出文本，思考帧照常产出思考分片
+    - 畸形 chunk 带帧摘录：报 Upstream 错误且消息携带该帧的前 120 字符摘录（与 BadFrame 路径同形状，现场即可定位是哪个字段）
+
 ### Rule: provider-tool-args-truncation — 工具参数截断与畸形帧的判别
 
 场景: 输出被截断报可重试的截断错误
